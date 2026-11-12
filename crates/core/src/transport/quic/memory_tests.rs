@@ -989,3 +989,265 @@ fn an_unordered_reader_leaves_quinn_within_the_window_charge() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// TEMPORARY measurement (quic-6031, 2026-11-12, not for a PR): CPU cost of
+// the QUIC handshake, Retry, and early rejection, against the legacy intro
+// decrypt. Run with:
+//   HSCOST_N=2000 cargo test --release -p freenet --lib -- hscost --ignored --nocapture
+// ---------------------------------------------------------------------------
+
+/// This thread's CPU time, in nanoseconds.
+fn hscost_thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid pointer to a timespec; the clock id is a constant.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(rc, 0);
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// A client and a server endpoint with our real configs, the server's TLS
+/// pinned to the client's key, as `EndpointCore::accept` builds it.
+fn hscost_endpoints() -> (ProtoPeer, ProtoPeer, quinn::ClientConfig) {
+    use crate::simulation::RealTime;
+    let settings = settings();
+    let (a_keys, b_keys) = (TransportKeypair::new(), TransportKeypair::new());
+    let a_identity = super::identity::QuicIdentity::new(&a_keys).expect("a");
+    let b_identity = super::identity::QuicIdentity::new(&b_keys).expect("b");
+    let a_peer = super::identity::PeerKey::of(a_keys.public()).expect("a key");
+    let b_peer = super::identity::PeerKey::of(b_keys.public()).expect("b key");
+    let real = RealTime::new();
+    let server = super::config::server_config(
+        Arc::new(b_identity.server_tls(&a_peer).expect("server tls")),
+        Arc::new(super::config::transport_config(&settings, &real)),
+        super::config::system_clock(real.clone()),
+    )
+    .expect("server config");
+    let receiver = ProtoPeer {
+        addr: "10.129.0.2:5000".parse().unwrap(),
+        endpoint: quinn_proto::Endpoint::new(
+            Arc::new(super::config::endpoint_config().expect("endpoint config")),
+            Some(Arc::new(server)),
+            false,
+            None,
+        ),
+        conn: None,
+    };
+    let client = super::config::client_config(
+        Arc::new(a_identity.client_tls(&b_peer).expect("client tls")),
+        Arc::new(super::config::transport_config(&settings, &real)),
+    );
+    let sender = ProtoPeer {
+        addr: "10.129.0.1:5000".parse().unwrap(),
+        endpoint: quinn_proto::Endpoint::new(
+            Arc::new(super::config::endpoint_config().expect("endpoint config")),
+            None,
+            false,
+            None,
+        ),
+        conn: None,
+    };
+    (receiver, sender, client)
+}
+
+/// One full handshake; returns the server's CPU ns inside its own calls.
+fn hscost_one_handshake() -> u64 {
+    let (mut receiver, mut sender, client) = hscost_endpoints();
+    let mut now = Instant::now();
+    sender.conn = Some(
+        sender
+            .endpoint
+            .connect(now, client, receiver.addr, super::config::SERVER_NAME)
+            .expect("connect"),
+    );
+    let mut server_ns = 0u64;
+    for _ in 0..200 {
+        let mut quiet = true;
+        for datagram in sender.transmit(now) {
+            quiet = false;
+            let t = hscost_thread_cpu_ns();
+            let replies = receiver.receive(now, sender.addr, &datagram);
+            server_ns += hscost_thread_cpu_ns() - t;
+            for reply in replies {
+                sender.receive(now, receiver.addr, &reply);
+            }
+        }
+        let t = hscost_thread_cpu_ns();
+        let out = receiver.transmit(now);
+        server_ns += hscost_thread_cpu_ns() - t;
+        for datagram in out {
+            quiet = false;
+            for reply in sender.receive(now, receiver.addr, &datagram) {
+                let t = hscost_thread_cpu_ns();
+                receiver.receive(now, sender.addr, &reply);
+                server_ns += hscost_thread_cpu_ns() - t;
+            }
+        }
+        if quiet
+            && sender.conn.is_some()
+            && receiver.conn.is_some()
+            && !sender.conn().is_handshaking()
+            && !receiver.conn().is_handshaking()
+        {
+            break;
+        }
+        now += Duration::from_millis(1);
+    }
+    assert!(!receiver.conn().is_handshaking(), "handshake done");
+    server_ns
+}
+
+/// Retry: server CPU for (first Initial handled to an `Incoming`) and
+/// `retry()`, then the token-bearing Initial handled (token validated), and
+/// the same first-Initial handling followed by `ignore()`.
+fn hscost_one_retry() -> (u64, u64, u64, u64) {
+    let (mut receiver, mut sender, client) = hscost_endpoints();
+    let now = Instant::now();
+    sender.conn = Some(
+        sender
+            .endpoint
+            .connect(now, client, receiver.addr, super::config::SERVER_NAME)
+            .expect("connect"),
+    );
+    let initial = sender.transmit(now).into_iter().next().expect("an Initial");
+    let mut buf = Vec::new();
+    // First Initial: decode, initial keys, up to an Incoming.
+    let t = hscost_thread_cpu_ns();
+    let event = receiver.endpoint.handle(
+        now,
+        sender.addr,
+        None,
+        None,
+        bytes::BytesMut::from(&initial[..]),
+        &mut buf,
+    );
+    let first_ns = hscost_thread_cpu_ns() - t;
+    let Some(quinn_proto::DatagramEvent::NewConnection(incoming)) = event else {
+        panic!("expected an Incoming");
+    };
+    assert!(!incoming.remote_address_validated());
+    buf.clear();
+    let t = hscost_thread_cpu_ns();
+    let transmit = receiver.endpoint.retry(incoming, &mut buf).expect("retry");
+    let retry_ns = hscost_thread_cpu_ns() - t;
+    let retry_packet = buf[..transmit.size].to_vec();
+    // The client takes the Retry and sends a token-bearing Initial.
+    sender.receive(now, receiver.addr, &retry_packet);
+    let tokened = sender.transmit(now).into_iter().next().expect("a second Initial");
+    let mut buf = Vec::new();
+    let t = hscost_thread_cpu_ns();
+    let event = receiver.endpoint.handle(
+        now,
+        sender.addr,
+        None,
+        None,
+        bytes::BytesMut::from(&tokened[..]),
+        &mut buf,
+    );
+    let tokened_ns = hscost_thread_cpu_ns() - t;
+    let Some(quinn_proto::DatagramEvent::NewConnection(incoming)) = event else {
+        panic!("expected a validated Incoming");
+    };
+    assert!(incoming.remote_address_validated(), "the token validated");
+    let t = hscost_thread_cpu_ns();
+    receiver.endpoint.ignore(incoming);
+    let ignore_ns = hscost_thread_cpu_ns() - t;
+    (first_ns, retry_ns, tokened_ns, ignore_ns)
+}
+
+fn hscost_stats(name: &str, mut samples: Vec<u64>) {
+    samples.sort_unstable();
+    let n = samples.len();
+    let mean = samples.iter().sum::<u64>() as f64 / n as f64;
+    let p = |q: f64| samples[((n as f64 * q) as usize).min(n - 1)] as f64;
+    eprintln!(
+        "HSCOST {name}: n {n} mean {:.1} us p50 {:.1} us p90 {:.1} us p99 {:.1} us => {:.0}/s per core (at mean)",
+        mean / 1e3,
+        p(0.5) / 1e3,
+        p(0.9) / 1e3,
+        p(0.99) / 1e3,
+        1e9 / mean
+    );
+}
+
+#[test]
+#[ignore = "measurement, run by hand in release"]
+fn hscost_measure() {
+    let n: usize = std::env::var("HSCOST_N").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+    eprintln!("HSCOST start");
+    let t = std::time::Instant::now();
+    let one = hscost_one_handshake();
+    eprintln!("HSCOST one handshake {one} ns cpu, {:?} wall", t.elapsed());
+    let t = std::time::Instant::now();
+    let r = hscost_one_retry();
+    eprintln!("HSCOST one retry {r:?}, {:?} wall", t.elapsed());
+    // Warm up.
+    for _ in 0..50 {
+        hscost_one_handshake();
+        hscost_one_retry();
+    }
+    eprintln!("HSCOST warmed");
+    // (a) Full handshake, server side.
+    let hs: Vec<u64> = (0..n).map(|_| hscost_one_handshake()).collect();
+    hscost_stats("a_server_handshake", hs);
+    // (a') Per-attempt TLS config the accept loop builds.
+    let keys = TransportKeypair::new();
+    let identity = super::identity::QuicIdentity::new(&keys).expect("id");
+    let peer = super::identity::PeerKey::of(TransportKeypair::new().public()).expect("peer");
+    let cfg: Vec<u64> = (0..n)
+        .map(|_| {
+            let t = hscost_thread_cpu_ns();
+            let tls = identity.server_tls(&peer).expect("tls");
+            std::hint::black_box(&tls);
+            hscost_thread_cpu_ns() - t
+        })
+        .collect();
+    hscost_stats("a_per_attempt_server_tls", cfg);
+    // (b) Retry.
+    let (mut first, mut retry, mut tokened, mut ignore) = (vec![], vec![], vec![], vec![]);
+    for _ in 0..n {
+        let (f, r, t, i) = hscost_one_retry();
+        first.push(f);
+        retry.push(r);
+        tokened.push(t);
+        ignore.push(i);
+    }
+    hscost_stats("b_first_initial_to_incoming", first);
+    hscost_stats("b_retry_issue", retry);
+    hscost_stats("b_tokened_initial_to_validated_incoming", tokened);
+    hscost_stats("c2_ignore_after_incoming", ignore);
+    // (c) The demux reject path for a source not on the allow-set:
+    // first-byte class, allow-set lookup, the outcome count.
+    let allowed: dashmap::DashMap<SocketAddr, ()> = dashmap::DashMap::new();
+    for i in 0..4096u32 {
+        allowed.insert(SocketAddr::from(([10, 130, (i >> 8) as u8, i as u8], 5000)), ());
+    }
+    let datagram = vec![0xC3u8; 1200];
+    let reps = 1_000_000usize;
+    let mut rejects = Vec::new();
+    for round in 0..5 {
+        let t = hscost_thread_cpu_ns();
+        for i in 0..reps {
+            let from = SocketAddr::from(([10, 131, (round as u8), (i % 251) as u8], 5000 + (i % 1000) as u16));
+            let class = crate::transport::demux::classify(std::hint::black_box(&datagram));
+            if class == crate::transport::metrics::DemuxClass::Quic && !allowed.contains_key(&from) {
+                crate::transport::metrics::TRANSPORT_METRICS
+                    .record_quic_ingress(crate::transport::metrics::QuicIngressOutcome::NotAllowed);
+            }
+        }
+        rejects.push((hscost_thread_cpu_ns() - t) / reps as u64);
+    }
+    eprintln!("HSCOST c_demux_reject ns per datagram, 5 rounds of 1e6: {rejects:?}");
+    // Legacy: the X25519 decrypt of one intro (version + receive key).
+    let gw = TransportKeypair::new();
+    let intro = gw.public().encrypt(&[7u8; 24]);
+    let legacy: Vec<u64> = (0..n)
+        .map(|_| {
+            let t = hscost_thread_cpu_ns();
+            let out = gw.secret().decrypt(std::hint::black_box(&intro)).expect("decrypt");
+            std::hint::black_box(out);
+            hscost_thread_cpu_ns() - t
+        })
+        .collect();
+    hscost_stats("legacy_intro_decrypt", legacy);
+}
