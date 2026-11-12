@@ -968,7 +968,8 @@ async fn udp_bulk_both_ways(loss: f64, seed: u64, horizon: Duration) -> String {
 
 #[test]
 fn udp_bulk_both_ways_cell() {
-    for loss in [0.02, 0.05, 0.10, 0.15] {
+    let losses: Vec<f64> = std::env::var("CELL_LOSSES").map(|v| v.split(',').map(|x| x.parse().unwrap()).collect()).unwrap_or(vec![0.02, 0.05, 0.10, 0.15]);
+    for loss in losses {
         for seed in [0x5940_3c01u64, 0x5940_3c02] {
             if std::env::var("UDPCELL_QUICK").is_ok() && (loss != 0.02 || seed != 0x5940_3c01) { continue; }
             let row = block_on_seeded(seed, udp_bulk_both_ways(loss, seed, Duration::from_secs(400)));
