@@ -898,3 +898,81 @@ fn an_outage_under_a_cap_matches_or_beats_main() {
         failures.join("\n")
     );
 }
+
+/// TEMPORARY measurement (quic-6031, not for a PR): the 3c honest bulk cell
+/// over legacy UDP. Two peers, 40 ms one way, no rate limit, Bernoulli loss on
+/// both uplinks, six 2 MiB messages each way at once, default controller.
+async fn udp_bulk_both_ways(loss: f64, seed: u64, horizon: Duration) -> String {
+    let vt = VirtualTime::new();
+    let driver = tokio::spawn(drive_virtual_time(vt.clone()));
+    let host = HostLink {
+        uplink_bps: 0,
+        queue_bytes: 1 << 24,
+        one_way_delay: ONE_WAY_DELAY,
+        loss: Loss::Bernoulli(loss),
+    };
+    let link = Arc::new(LinkModel::new(host.clone(), seed));
+    let channels: Channels = Arc::new(DashMap::new());
+    let (pub_a, mut peer_a, addr_a) =
+        create_mock_peer_with_link_model_and_cap(link.clone(), channels.clone(), vt.clone(), None, None)
+            .await
+            .expect("peer a");
+    let (pub_b, mut peer_b, addr_b) =
+        create_mock_peer_with_link_model_and_cap(link.clone(), channels.clone(), vt.clone(), None, None)
+            .await
+            .expect("peer b");
+    link.set_host_link(addr_a, host.clone());
+    link.set_host_link(addr_b, host);
+    let (ca, cb) = futures::join!(peer_a.connect(pub_b, addr_b), peer_b.connect(pub_a, addr_a));
+    let (ca, cb) = connect_pair(ca, cb).await;
+    let (mut ca, mut cb) = (ca.expect("connect a"), cb.expect("connect b"));
+    let start = vt.now_nanos();
+    const N: usize = 6;
+    const LEN: usize = 2 * 1024 * 1024;
+    for i in 0..N {
+        ca.send(vec![0xA0 | i as u8; LEN]).await.expect("send a");
+        cb.send(vec![0xB0 | i as u8; LEN]).await.expect("send b");
+    }
+    let deadline = start + horizon.as_nanos() as u64;
+    let run = |mut c: crate::transport::peer_connection::PeerConnection<_, VirtualTime>, vt: VirtualTime| async move {
+        let mut got = Vec::new();
+        let mut until = vt.sleep_until(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                r = c.recv() => match r {
+                    Ok(msg) if msg.len() >= LEN => got.push((vt.now_nanos() - start) as f64 / 1e9),
+                    Ok(msg) => eprintln!("UDPCELL small message {}", msg.len()),
+                    Err(_) => break,
+                },
+                _ = &mut until => break,
+            }
+        }
+        (got, c.congestion_probe())
+    };
+    let (ra, rb) = futures::join!(run(ca, vt.clone()), run(cb, vt.clone()));
+    driver.abort();
+    drop((peer_a, peer_b));
+    let fmt = |(got, p): &(Vec<f64>, CongestionProbe)| {
+        format!(
+            "got {}/{N} last {:?}s, failed out {}, retx {}, rto {}",
+            got.len(),
+            got.iter().cloned().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x)))),
+            p.outbound_streams_failed,
+            p.retransmissions,
+            p.rto_expiries
+        )
+    };
+    format!("UDPCELL loss {loss} seed {seed}: a received [{}] b received [{}]", fmt(&ra), fmt(&rb))
+}
+
+#[test]
+fn udp_bulk_both_ways_cell() {
+    for loss in [0.02, 0.05, 0.10, 0.15] {
+        for seed in [0x5940_3c01u64, 0x5940_3c02] {
+            if std::env::var("UDPCELL_QUICK").is_ok() && (loss != 0.02 || seed != 0x5940_3c01) { continue; }
+            let row = block_on_seeded(seed, udp_bulk_both_ways(loss, seed, Duration::from_secs(400)));
+            eprintln!("{row}");
+        }
+    }
+}
