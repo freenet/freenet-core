@@ -4297,11 +4297,11 @@ fn a_send_in_flight_on_a_poisoned_connection_does_not_abort() {
                 let _seed = GlobalRng::seed_guard(SEED);
                 let net = crate::transport::test_net::subnet();
                 let pair = pair("quic-panic-send-in-flight", net.addr(1), net.addr(2), None).await;
-                let (_, client, _server) =
+                let (_, client, server) =
                     pair.transfer(payload(100), Duration::from_secs(60)).await;
                 let (path, _inbound) = QuicPath::new(client, pair.time.clone());
-                // Larger than the peer's window, which nobody reads: the
-                // write blocks on flow control.
+                // Larger than the peer's stream window (at most 8 MiB), which
+                // nobody reads: the write blocks on flow control.
                 let time = pair.time.clone();
                 let send = tokio::spawn(async move {
                     let sent = path
@@ -4310,7 +4310,7 @@ fn a_send_in_flight_on_a_poisoned_connection_does_not_abort() {
                             Duration::from_secs(120),
                             crate::transport::StreamId::next(),
                             None,
-                            bytes::Bytes::from(vec![7u8; 8 << 20]),
+                            bytes::Bytes::from(vec![7u8; 32 << 20]),
                             None,
                         )
                         .await;
@@ -4322,15 +4322,27 @@ fn a_send_in_flight_on_a_poisoned_connection_does_not_abort() {
                     time.sleep(Duration::from_secs(2)).await;
                 })
                 .await;
-                assert!(!send.is_finished(), "the send was not blocked");
+                if send.is_finished() {
+                    panic!("the send was not blocked: {:?}", send.await);
+                }
                 pair.a.faults().panic_next_writable_in_quinn();
+                // An empty stream from the peer makes this side's connection
+                // driver transmit (its acknowledgement) at once, while the
+                // send is blocked.
+                let peer = server.inner().clone();
+                let poke = tokio::spawn(async move {
+                    let mut stream = peer.open_uni().await.ok()?;
+                    stream.finish().ok()
+                });
                 let mut availability = pair.a.availability();
-                let state = drive(&pair.time, Duration::from_secs(60), async move {
+                let state = drive(&pair.time, Duration::from_secs(1), async move {
                     availability.not_up().await
                 })
                 .await;
                 assert_eq!(state, QuicAvailability::Down);
-                assert!(!send.is_finished(), "the send ended before its deadline");
+                if send.is_finished() {
+                    panic!("the send ended before its deadline: {:?}", send.await);
+                }
                 // Past the send's deadline: it is polled on the poisoned lock.
                 let time = pair.time.clone();
                 drive(&pair.time, Duration::from_secs(300), async move {
@@ -4339,6 +4351,8 @@ fn a_send_in_flight_on_a_poisoned_connection_does_not_abort() {
                 .await;
                 assert!(send.is_finished(), "the send outlived its deadline");
                 let _sent_or_panicked = send.await;
+                poke.abort();
+                drop(server);
             });
         },
     );
