@@ -2422,6 +2422,9 @@ struct Outgoing {
     /// The path's count of cancelled sends waiting for their acknowledgement
     /// without a permit ([`AckWaits`]).
     ack_waits: Option<Arc<AckWaits>>,
+    /// The connection's closer, which tells whether a quinn panic may have
+    /// poisoned its lock (#6184, [`super::QuicCloser::quinn_may_be_poisoned`]).
+    closer: Option<super::QuicCloser>,
     /// The stream, counted live in its path's counts until this is dropped
     /// (`recycle::LiveStream`), which a stream waiting for its
     /// acknowledgement in a task after its send ended keeps.

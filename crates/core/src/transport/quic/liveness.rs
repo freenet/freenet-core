@@ -179,7 +179,9 @@ const DRIVER_PANIC_REPORT_WAIT: std::time::Duration = std::time::Duration::from_
 /// within [`DRIVER_PANIC_REPORT_WAIT`], and `record` (the listener's
 /// once-per-process `breaker::note_endpoint_down_exit_once`) recorded the
 /// death. Otherwise the failure keeps its own exit.
-pub(crate) async fn driver_death_restart(record: impl FnOnce(std::time::SystemTime) -> bool) -> bool {
+pub(crate) async fn driver_death_restart(
+    record: impl FnOnce(std::time::SystemTime) -> bool,
+) -> bool {
     if !ENDPOINT_DEATH_EXITS.load(Ordering::Relaxed) {
         return false;
     }

@@ -2501,7 +2501,8 @@ pub(in crate::transport) async fn route_attempts_queued_before_a_driver_panic() 
     .await;
     assert_eq!(state, QuicAvailability::Down);
     let monitor = BackgroundTaskMonitor::new();
-    h.hub.spawn_attempt_router(&monitor.late_registrar(), queued);
+    h.hub
+        .spawn_attempt_router(&monitor.late_registrar(), queued);
     let failed = tokio::spawn(monitor.wait_for_any_exit());
     for _ in 0..16 {
         tokio::task::yield_now().await;
