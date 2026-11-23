@@ -587,7 +587,10 @@ const GATEWAY_NATIVE_JOIN_CAP: Duration = Duration::from_secs(9);
 /// The longest a gateway join with a native attempt may take in all: the
 /// native attempt, then the UDP fallback with what is left of this. The
 /// fallback gets at most `OUTBOUND_CONNECT_TIMEOUT` (10 s), so after the
-/// worst native attempt (9 s) it has 7 s. The event loop's resend waiter for
+/// worst native attempt (9 s) it has 7 s. The bootstrap's silent-round
+/// clock (`GATEWAY_ANSWER_DEADLINE`, 15 s) starts before the dial, so a join
+/// rescued late in this budget can count as one silent round; that happens
+/// at most once per cooldown per gateway. The event loop's resend waiter for
 /// the message that caused the dial gives up after
 /// `RESEND_WAITER_SECS` (20 s), so a join ends at least 4 s before it.
 const GATEWAY_JOIN_BUDGET: Duration = Duration::from_secs(16);
