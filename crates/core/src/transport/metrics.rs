@@ -2329,7 +2329,20 @@ impl TransportMetrics {
     /// This node closed a QUIC connection to `remote` with `code`
     /// (`remote` is never exported).
     /// A QUIC-native setup ended with `outcome`.
-    pub(crate) fn record_connect_native_setup(&self, outcome: NativeSetupOutcome) {
+    ///
+    /// `remote` is the peer's address, kept only in test builds, where
+    /// `quic_events_of(remote)` shows the setups counted for it (as
+    /// `("setup", outcome)`): the A+ pair comparison reads these counts, and
+    /// a gateway join must stay out of them.
+    pub(crate) fn record_connect_native_setup(
+        &self,
+        outcome: NativeSetupOutcome,
+        remote: SocketAddr,
+    ) {
+        #[cfg(test)]
+        self.note_quic_event(remote, ("setup", outcome));
+        #[cfg(not(test))]
+        let _ = remote;
         self.connect_native_setup[outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -6491,7 +6504,7 @@ mod tests {
     #[test]
     fn connect_native_setup_outcomes_count_snapshot_and_reset() {
         check_quic_family(
-            |m, slot, _| m.record_connect_native_setup(NativeSetupOutcome::ALL[slot]),
+            |m, slot, remote| m.record_connect_native_setup(NativeSetupOutcome::ALL[slot], remote),
             |snap| snap.connect_native_setup,
         );
     }
