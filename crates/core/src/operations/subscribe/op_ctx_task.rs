@@ -1196,14 +1196,17 @@ async fn drive_client_subscribe_inner(
                 // is itself the best (or only) host near the key a NotFound is
                 // the structural result of the requester being excluded, not a
                 // routing failure of this peer.
+                // A wrong-key reply is the peer's own misbehaviour whether or
+                // not we are renewing, so it stays attributable.
+                let wrong_key = matches!(reply_class, ReplyClass::WrongKey);
                 recorder.record_attempt(
                     Some(&current_target),
-                    if matches!(reply_class, ReplyClass::WrongKey) {
+                    if wrong_key {
                         crate::operations::route_attempt::AttemptFailure::WrongReply
                     } else {
                         crate::operations::route_attempt::AttemptFailure::NotFound
                     },
-                    !is_renewal,
+                    wrong_key || !is_renewal,
                 );
                 match advance_to_next_peer(
                     op_manager,
@@ -2385,7 +2388,8 @@ async fn relay_subscribe_forward_once(
             recorder.record_attempt(
                 Some(&next_hop),
                 crate::operations::route_attempt::AttemptFailure::WrongReply,
-                !is_renewal,
+                // Attributable even for a renewal: only NotFound is exempt.
+                true,
             );
             SubscribeForwardOutcome::NotFound {
                 hop_count: our_depth,
@@ -5046,6 +5050,121 @@ mod route_attempt_driver_tests {
         }
     }
 
+    fn wrong_key(msg: &NetMessage, instance_id: ContractInstanceId) -> NetMessage {
+        let other = ContractInstanceId::new([0xEEu8; 32]);
+        assert_ne!(other, instance_id);
+        NetMessage::from(SubscribeMsg::Response {
+            id: *msg.id(),
+            instance_id,
+            result: SubscribeMsgResult::Subscribed {
+                key: freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                    other,
+                    freenet_stdlib::prelude::CodeHash::new([9u8; 32]),
+                ),
+            },
+            hop_count: 1,
+        })
+    }
+
+    /// A `Subscribed` naming another contract is the peer's own fault, so it is
+    /// labelled `WrongReply` on the originator path even for a renewal, where
+    /// a NotFound stays exempt.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_wrong_key_reply_is_labelled_even_on_renewal() {
+        for (label, is_renewal) in [("sub-wk-renewal", true), ("sub-wk-plain", false)] {
+            let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
+            let instance_id = ContractInstanceId::new([52u8; 32]);
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Subscribe,
+                move |i, msg, _| Step {
+                    hop: None,
+                    answer: Answer::Reply(if i == 0 {
+                        wrong_key(msg, instance_id)
+                    } else {
+                        subscribed(msg, instance_id)
+                    }),
+                },
+            );
+            let _ = run_subscribe(&op_manager, instance_id, is_renewal, peers[0].clone())
+                .await
+                .expect("driver returns an outcome");
+            let failures = failed_addrs(&op_manager);
+            assert_eq!(
+                failures.len(),
+                1,
+                "{label}: wrong-key reply labelled: {failures:?}"
+            );
+            assert_eq!(
+                op_manager.ring.wrong_reply_route_failure_count(
+                    crate::node::network_status::OpType::Subscribe
+                ),
+                1,
+                "{label}: labelled as WrongReply"
+            );
+        }
+    }
+
+    /// Relay side of the same rule: a renewal's wrong-key reply is labelled,
+    /// a renewal's NotFound is not.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_wrong_key_reply_is_labelled_on_renewal_but_not_found_is_not() {
+        for (label, wrong, is_renewal) in [
+            ("sub-relay-wk-renewal", true, true),
+            ("sub-relay-wk-plain", true, false),
+            ("sub-relay-nf-renewal", false, true),
+        ] {
+            let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
+            let instance_id = ContractInstanceId::new([53u8; 32]);
+            let upstream = peers[0].socket_addr().unwrap();
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Subscribe,
+                move |_, msg, target| {
+                    if !is_request(msg) || target == Some(upstream) {
+                        return Step {
+                            hop: None,
+                            answer: Answer::DropWaiter,
+                        };
+                    }
+                    Step {
+                        hop: None,
+                        answer: Answer::Reply(if wrong {
+                            wrong_key(msg, instance_id)
+                        } else {
+                            not_found(msg, instance_id)
+                        }),
+                    }
+                },
+            );
+            let _relay_result = drive_relay_subscribe(
+                &op_manager,
+                Transaction::new::<SubscribeMsg>(),
+                instance_id,
+                3,
+                VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
+                is_renewal,
+                upstream,
+            )
+            .await;
+            let failures = failed_addrs(&op_manager);
+            if wrong {
+                assert!(!failures.is_empty(), "{label}: wrong-key reply labelled");
+                assert!(
+                    op_manager.ring.wrong_reply_route_failure_count(
+                        crate::node::network_status::OpType::Subscribe
+                    ) >= 1,
+                    "{label}: labelled as WrongReply"
+                );
+                assert!(!failures.contains(&upstream), "{label}: {failures:?}");
+            } else {
+                assert!(failures.is_empty(), "{label}: {failures:?}");
+            }
+        }
+    }
+
     /// #5657 item 4, relay side: `relay_subscribe_forward_once`'s send-failure
     /// arm blames only a disconnect of its own hop. A local callback drop and a
     /// disconnect of some other peer label nothing.
@@ -5201,6 +5320,28 @@ mod route_attempt_driver_tests {
             driver.matches("&mut recorder,").count(),
             2,
             "both the greedy forward and the consult forward must share it"
+        );
+    }
+
+    /// Source pin: a wrong-key reply stays attributable on both paths, so the
+    /// renewal exemption (`!is_renewal`) applies only to NotFound.
+    #[test]
+    fn wrong_key_label_is_not_gated_on_renewal() {
+        use crate::operations::route_attempt::driver_test_support::production_fn_body;
+        let src = include_str!("op_ctx_task.rs");
+        let fwd = production_fn_body(src, "async fn relay_subscribe_forward_once(");
+        let at = fwd
+            .find("AttemptFailure::WrongReply,")
+            .expect("relay WrongReply");
+        let call = &fwd[at..at + 200.min(fwd.len() - at)];
+        assert!(
+            !call.contains("is_renewal"),
+            "relay WrongReply gated on renewal"
+        );
+        let body = production_fn_body(src, "async fn drive_client_subscribe_inner(");
+        assert!(
+            body.contains("wrong_key || !is_renewal,"),
+            "originator WrongReply must stay attributable on renewals"
         );
     }
 
