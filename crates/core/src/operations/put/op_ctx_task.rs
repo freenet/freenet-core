@@ -38,6 +38,7 @@ use crate::operations::OpError;
 use crate::operations::bootstrap::bootstrap_gateway_target;
 use crate::operations::op_ctx::{
     AdvanceOutcome, AttemptOutcome, OpCtx, RetryDriver, RetryLoopOutcome, drive_retry_loop,
+    reply_key_matches_request,
 };
 use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
 use crate::ring::{HopSelection, Location, PeerKeyLocation, is_strictly_closer};
@@ -416,6 +417,12 @@ async fn drive_client_put_inner(
         /// `on_not_found_hop`, which `drive_retry_loop` calls with that
         /// attempt's recorded hop on every `Retry`.
         last_reply_overloaded: bool,
+        /// The last classified reply named a different contract than the one
+        /// asked for. Like `last_reply_overloaded`, it puts the answering hop
+        /// in the first-pick exclusions, so a retry never re-picks a peer that
+        /// lied while an honest candidate exists; `retry_failure_label` then
+        /// consumes it.
+        last_reply_wrong_key: bool,
     }
 
     impl RetryDriver for PutRetryDriver<'_> {
@@ -452,9 +459,10 @@ async fn drive_client_put_inner(
         }
 
         fn classify(&mut self, reply: NetMessage) -> AttemptOutcome<Self::Terminal> {
-            match classify_reply(&reply) {
-                ReplyClass::Stored { key, hop_count } => {
-                    AttemptOutcome::Terminal((Ok(key), Some(hop_count)))
+            self.last_reply_wrong_key = false;
+            match classify_reply(self.key.id(), &reply) {
+                ReplyClass::Stored { hop_count } => {
+                    AttemptOutcome::Terminal((Ok(self.key), Some(hop_count)))
                 }
                 // LocalCompletion = no remote hops traversed (originator
                 // is the storer). Forward depth is exactly 0.
@@ -462,6 +470,12 @@ async fn drive_client_put_inner(
                 ReplyClass::TerminalError { cause } => AttemptOutcome::Terminal((Err(cause), None)),
                 ReplyClass::Overloaded => {
                     self.last_reply_overloaded = true;
+                    AttemptOutcome::Retry
+                }
+                // A reply for another contract is a failed attempt: try the
+                // next peer, never report the PUT as stored under that key.
+                ReplyClass::WrongKey => {
+                    self.last_reply_wrong_key = true;
                     AttemptOutcome::Retry
                 }
                 ReplyClass::Unexpected => AttemptOutcome::Unexpected,
@@ -509,16 +523,26 @@ async fn drive_client_put_inner(
         }
 
         // Called on every `Retry`, with the hop the loopback relay forwarded
-        // that attempt to. For PUT only an overload reply produces `Retry`;
-        // the flag keeps it so if that ever changes.
+        // that attempt to. For PUT only an overload reply or a reply for
+        // another contract produces `Retry`; the flags keep it so if that
+        // ever changes.
         fn on_not_found_hop(&mut self, hop: Option<&PeerKeyLocation>) {
-            if !std::mem::take(&mut self.last_reply_overloaded) {
+            let overloaded = std::mem::take(&mut self.last_reply_overloaded);
+            if !overloaded && !self.last_reply_wrong_key {
                 return;
             }
             if let Some(addr) = hop.and_then(|h| h.socket_addr())
                 && !self.overloaded_hops.contains(&addr)
             {
                 self.overloaded_hops.push(addr);
+            }
+        }
+
+        fn retry_failure_label(&mut self) -> crate::operations::route_attempt::AttemptFailure {
+            if std::mem::take(&mut self.last_reply_wrong_key) {
+                crate::operations::route_attempt::AttemptFailure::WrongReply
+            } else {
+                crate::operations::route_attempt::AttemptFailure::NotFound
             }
         }
     }
@@ -592,6 +616,7 @@ async fn drive_client_put_inner(
         terminal_hop: None,
         overloaded_hops: Vec::new(),
         last_reply_overloaded: false,
+        last_reply_wrong_key: false,
     };
 
     let loop_result = drive_retry_loop(op_manager, client_tx, "put", &mut driver).await;
@@ -1031,6 +1056,19 @@ async fn try_summary_first_put(
 
     #[allow(clippy::wildcard_enum_match_arm)]
     let (holder_found, probe_hop_count, holder_summary, reverse_delta) = match reply {
+        NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse { key: reply_key, .. }))
+            if !reply_key_matches_request(key.id(), &reply_key) =>
+        {
+            tracing::debug!(
+                tx = %client_tx,
+                probe_tx = %probe_tx,
+                contract = %key,
+                reply_key = %reply_key,
+                phase = "summary_first_reply_key_mismatch",
+                "PUT summary-first: probe reply names another contract; falling through to full-state driver"
+            );
+            return SummaryFirstOutcome::FallThrough;
+        }
         NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
             holder_found,
             hop_count,
@@ -1326,8 +1364,11 @@ enum ReplyClass {
     /// `NetEventLog::from_inbound_msg_v1` — without this, the
     /// originator's two `PutSuccess` events for the same tx would
     /// disagree (one populated, one `None`).
+    ///
+    /// Deliberately carries no key: the reply's key matched the requested
+    /// INSTANCE id, but its code hash is the peer's to choose, so the driver
+    /// reports the key the caller asked for.
     Stored {
-        key: ContractKey,
         hop_count: usize,
     },
     /// Local completion: process_message stored locally but found no
@@ -1349,15 +1390,30 @@ enum ReplyClass {
     /// (`PUT_RELAY_OVERLOADED_CAUSE`). Not terminal: the driver tries its
     /// next peer.
     Overloaded,
+    /// A `Response` / `ResponseStreaming` that names a contract other than
+    /// the one being PUT. Not terminal: the driver tries its next peer.
+    WrongKey,
     Unexpected,
 }
 
-fn classify_reply(msg: &NetMessage) -> ReplyClass {
+/// `requested` is the contract the PUT is for. A stored-reply for any other
+/// contract is [`ReplyClass::WrongKey`], so nothing (local-access flag,
+/// child subscribe, client response) is keyed by the reply's own key.
+fn classify_reply(requested: &ContractInstanceId, msg: &NetMessage) -> ReplyClass {
     match msg {
-        NetMessage::V1(NetMessageV1::Put(PutMsg::Response { key, hop_count, .. }))
-        | NetMessage::V1(NetMessageV1::Put(PutMsg::ResponseStreaming { key, hop_count, .. })) => {
+        NetMessage::V1(NetMessageV1::Put(
+            PutMsg::Response { key, .. } | PutMsg::ResponseStreaming { key, .. },
+        )) if !reply_key_matches_request(requested, key) => {
+            tracing::warn!(
+                requested = %requested,
+                reply_key = %key,
+                "put: reply key differs from the requested key; treating as a failed attempt"
+            );
+            ReplyClass::WrongKey
+        }
+        NetMessage::V1(NetMessageV1::Put(PutMsg::Response { hop_count, .. }))
+        | NetMessage::V1(NetMessageV1::Put(PutMsg::ResponseStreaming { hop_count, .. })) => {
             ReplyClass::Stored {
-                key: *key,
                 hop_count: *hop_count,
             }
         }
@@ -3002,6 +3058,40 @@ where
     // future routing decisions are informed by relay-observed outcomes,
     // not just events from ops this node originated.
     match reply {
+        // A reply for another contract is not an acknowledgement of this PUT:
+        // do not bubble it, and do not credit the hop. This node stored the
+        // contract in step 1, so it answers as the storer (as for an
+        // overloaded next hop below).
+        NetMessage::V1(NetMessageV1::Put(
+            PutMsg::Response { key: reply_key, .. }
+            | PutMsg::ResponseStreaming { key: reply_key, .. },
+        )) if !reply_key_matches_request(key.id(), &reply_key) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                contract = %key,
+                reply_key = %reply_key,
+                target = %next_addr,
+                phase = "relay_put_reply_key_mismatch",
+                "PUT relay: downstream replied for a different key; reporting this node as the storer"
+            );
+            crate::operations::record_relay_route_event(
+                op_manager,
+                next_peer.clone(),
+                crate::ring::Location::from(&key),
+                crate::router::RouteOutcome::Failure,
+                crate::node::network_status::OpType::Put,
+            );
+            let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+            relay_put_finalize_local(
+                op_manager,
+                incoming_tx,
+                key,
+                merged_value,
+                upstream_addr,
+                hop_count,
+            )
+            .await
+        }
         NetMessage::V1(NetMessageV1::Put(PutMsg::Response {
             key: reply_key,
             hop_count: downstream_hop_count,
@@ -4776,6 +4866,36 @@ where
         op_manager.release_pending_op_slot(incoming_tx).await;
 
         match reply {
+            // A reply for another contract is not an acknowledgement of this
+            // PUT: do not bubble it and do not credit the hop. This node stored
+            // the contract in step 6, so it reports its own key and depth (as
+            // the timeout arm above does).
+            NetMessage::V1(NetMessageV1::Put(
+                PutMsg::Response { key: reply_key, .. }
+                | PutMsg::ResponseStreaming { key: reply_key, .. },
+            )) if !reply_key_matches_request(key.id(), &reply_key) => {
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    contract = %key,
+                    reply_key = %reply_key,
+                    phase = "relay_put_streaming_reply_key_mismatch",
+                    "PUT streaming relay: downstream replied for a different key; \
+                     reporting this node as the storer"
+                );
+                if let Some(ref peer) = next_hop {
+                    crate::operations::record_relay_route_event(
+                        op_manager,
+                        peer.clone(),
+                        crate::ring::Location::from(&key),
+                        crate::router::RouteOutcome::Failure,
+                        crate::node::network_status::OpType::Put,
+                    );
+                }
+                let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+                relay_put_send_response(op_manager, incoming_tx, key, upstream_addr, hop_count)
+                    .await
+                    .map_err(RelayStreamingFailure::ReplyDispatch)
+            }
             NetMessage::V1(NetMessageV1::Put(PutMsg::Response {
                 key: reply_key,
                 hop_count: downstream_hop_count,
@@ -5416,6 +5536,13 @@ async fn drive_relay_probe(
     #[allow(clippy::wildcard_enum_match_arm)]
     let failure = match round_trip {
         Ok(Ok(NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
+            key: reply_key, ..
+        }))))
+            if !reply_key_matches_request(key.id(), &reply_key) =>
+        {
+            "reply for another key"
+        }
+        Ok(Ok(NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
             holder_found,
             hop_count: downstream_hop_count,
             holder_summary,
@@ -5676,6 +5803,17 @@ async fn drive_relay_probe_reconcile(
 mod tests {
     use super::*;
     use crate::ring::is_strictly_closer;
+
+    /// The contract a stored-reply names, for tests that classify a reply
+    /// against its own key.
+    pub(super) fn requested_of(msg: &NetMessage) -> ContractInstanceId {
+        match msg {
+            NetMessage::V1(NetMessageV1::Put(
+                PutMsg::Response { key, .. } | PutMsg::ResponseStreaming { key, .. },
+            )) => *key.id(),
+            _ => ContractInstanceId::new([0u8; 32]),
+        }
+    }
 
     fn dummy_key() -> ContractKey {
         ContractKey::from_id_and_code(ContractInstanceId::new([1u8; 32]), CodeHash::new([2u8; 32]))
@@ -6739,6 +6877,90 @@ mod tests {
         );
     }
 
+    /// A stored-reply for another contract is a failed attempt, not a
+    /// success under that key.
+    #[test]
+    fn classify_reply_for_another_key_is_wrong_key() {
+        let requested = dummy_key();
+        let other = ContractKey::from_id_and_code(
+            ContractInstanceId::new([9u8; 32]),
+            CodeHash::new([2u8; 32]),
+        );
+        for msg in [
+            NetMessage::V1(NetMessageV1::Put(PutMsg::Response {
+                id: dummy_tx(),
+                key: other,
+                hop_count: 0,
+            })),
+            NetMessage::V1(NetMessageV1::Put(PutMsg::ResponseStreaming {
+                id: dummy_tx(),
+                key: other,
+                continue_forwarding: false,
+                hop_count: 0,
+            })),
+        ] {
+            assert!(
+                matches!(classify_reply(requested.id(), &msg), ReplyClass::WrongKey),
+                "a stored-reply for another key must not classify as Stored"
+            );
+        }
+    }
+
+    /// Source pins: the driver classifies against the PUT's own key and maps
+    /// the mismatch to a retry; both relays check the key before they credit
+    /// the hop or bubble a reply upstream.
+    #[test]
+    fn reply_key_comparison_is_applied_by_every_put_consumer() {
+        let src = include_str!("op_ctx_task.rs");
+        let src = src
+            .split("#[cfg(test)]\nmod ")
+            .next()
+            .expect("production source");
+        assert!(
+            src.contains("classify_reply(self.key.id(), &reply)"),
+            "the originator driver must classify against the PUT's own key"
+        );
+        assert!(
+            src.contains(
+                "ReplyClass::WrongKey => {\n                    self.last_reply_wrong_key = true;\n                    AttemptOutcome::Retry"
+            ),
+            "a reply for another key must advance to the next peer and flag the hop"
+        );
+        assert!(
+            src.contains("AttemptOutcome::Terminal((Ok(self.key), Some(hop_count)))"),
+            "the originator must report the requested key, never the reply's"
+        );
+        assert!(
+            src.contains("if !overloaded && !self.last_reply_wrong_key"),
+            "a hop that answered for another key must join the first-pick exclusions"
+        );
+        assert!(
+            src.contains("AttemptFailure::WrongReply"),
+            "a reply for another key is a definite routing failure"
+        );
+        for (anchor, label) in [
+            (
+                "PutMsg::Response {\n            key: reply_key,\n            hop_count: downstream_hop_count,",
+                "relay",
+            ),
+            (
+                "PutMsg::Response {\n                key: reply_key,\n                hop_count: downstream_hop_count,",
+                "streaming relay",
+            ),
+        ] {
+            let at = src
+                .find(anchor)
+                .unwrap_or_else(|| panic!("{label} bubble arm"));
+            let guard = src[..at]
+                .rfind("reply_key_matches_request(key.id(), &reply_key)")
+                .unwrap_or_else(|| panic!("{label}: no comparison before the bubble arm"));
+            assert!(
+                at - guard < 4000,
+                "{label}: the comparison must sit directly before the bubble arm"
+            );
+        }
+    }
+
     #[test]
     fn classify_reply_response_is_stored() {
         let tx = dummy_tx();
@@ -6748,7 +6970,10 @@ mod tests {
             key,
             hop_count: 0,
         }));
-        assert!(matches!(classify_reply(&msg), ReplyClass::Stored { .. }));
+        assert!(matches!(
+            classify_reply(&requested_of(&msg), &msg),
+            ReplyClass::Stored { .. }
+        ));
     }
 
     #[test]
@@ -6761,7 +6986,10 @@ mod tests {
             continue_forwarding: false,
             hop_count: 0,
         }));
-        assert!(matches!(classify_reply(&msg), ReplyClass::Stored { .. }));
+        assert!(matches!(
+            classify_reply(&requested_of(&msg), &msg),
+            ReplyClass::Stored { .. }
+        ));
     }
 
     /// Regression pin: `classify_reply` MUST extract the wire-carried
@@ -6792,17 +7020,14 @@ mod tests {
             // re-introduced `Stored { key }` without the field would
             // silently revert PutSuccess from `finalize_put_at_originator`
             // back to `None` (codex review of #4248).
-            match classify_reply(&msg) {
-                ReplyClass::Stored {
-                    key: got_key,
-                    hop_count: got_hc,
-                } => {
-                    assert_eq!(got_key, key, "Stored.key preserved");
+            match classify_reply(&requested_of(&msg), &msg) {
+                ReplyClass::Stored { hop_count: got_hc } => {
                     assert_eq!(got_hc, hc, "Stored.hop_count preserved ({hc})");
                 }
                 other @ (ReplyClass::LocalCompletion { .. }
                 | ReplyClass::TerminalError { .. }
                 | ReplyClass::Overloaded
+                | ReplyClass::WrongKey
                 | ReplyClass::Unexpected) => {
                     panic!("expected Stored, got {other:?} for hc={hc}")
                 }
@@ -6815,12 +7040,8 @@ mod tests {
                 continue_forwarding: false,
                 hop_count: hc,
             }));
-            match classify_reply(&msg) {
-                ReplyClass::Stored {
-                    key: got_key,
-                    hop_count: got_hc,
-                } => {
-                    assert_eq!(got_key, key, "ResponseStreaming Stored.key preserved");
+            match classify_reply(&requested_of(&msg), &msg) {
+                ReplyClass::Stored { hop_count: got_hc } => {
                     assert_eq!(
                         got_hc, hc,
                         "ResponseStreaming Stored.hop_count preserved ({hc})"
@@ -6829,6 +7050,7 @@ mod tests {
                 other @ (ReplyClass::LocalCompletion { .. }
                 | ReplyClass::TerminalError { .. }
                 | ReplyClass::Overloaded
+                | ReplyClass::WrongKey
                 | ReplyClass::Unexpected) => {
                     panic!("expected Stored, got {other:?} for hc={hc}")
                 }
@@ -6893,7 +7115,10 @@ mod tests {
             contract_key: key,
         }));
         assert!(
-            matches!(classify_reply(&msg), ReplyClass::Unexpected),
+            matches!(
+                classify_reply(&requested_of(&msg), &msg),
+                ReplyClass::Unexpected
+            ),
             "ForwardingAck must NOT be classified as terminal"
         );
     }
@@ -6912,7 +7137,7 @@ mod tests {
             id: tx,
             cause: cause.clone(),
         }));
-        match classify_reply(&msg) {
+        match classify_reply(&requested_of(&msg), &msg) {
             ReplyClass::TerminalError { cause: c } => assert_eq!(
                 c.as_str(),
                 cause.as_str(),
@@ -6935,6 +7160,7 @@ mod tests {
             ReplyClass::Overloaded => {
                 panic!("an ordinary error cause must NOT classify as Overloaded")
             }
+            ReplyClass::WrongKey => panic!("an error envelope carries no key"),
         }
     }
 
@@ -6949,7 +7175,7 @@ mod tests {
             id: tx,
             cause: String::new(),
         }));
-        match classify_reply(&msg) {
+        match classify_reply(&requested_of(&msg), &msg) {
             ReplyClass::TerminalError { cause } => assert_eq!(
                 cause.as_str(),
                 "",
@@ -6959,6 +7185,7 @@ mod tests {
             ReplyClass::Stored { .. }
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
+            | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!("expected TerminalError with empty cause")
             }
@@ -6978,7 +7205,7 @@ mod tests {
             id: tx,
             cause: cause.clone(),
         }));
-        match classify_reply(&msg) {
+        match classify_reply(&requested_of(&msg), &msg) {
             ReplyClass::TerminalError { cause: c } => {
                 assert!(
                     c.as_str().len() <= PUT_TERMINAL_CAUSE_MAX_BYTES,
@@ -6992,6 +7219,7 @@ mod tests {
             ReplyClass::Stored { .. }
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
+            | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!("expected TerminalError with truncated cause")
             }
@@ -7007,11 +7235,12 @@ mod tests {
             id: tx,
             cause: cause.clone(),
         }));
-        match classify_reply(&msg) {
+        match classify_reply(&requested_of(&msg), &msg) {
             ReplyClass::TerminalError { cause: c } => assert_eq!(c.as_str(), cause.as_str()),
             ReplyClass::Stored { .. }
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
+            | ReplyClass::WrongKey
             | ReplyClass::Unexpected => panic!("expected TerminalError"),
         }
     }
@@ -7118,7 +7347,7 @@ mod tests {
             id: tx,
             cause: cause.clone(),
         }));
-        match classify_reply(&reply) {
+        match classify_reply(&requested_of(&reply), &reply) {
             ReplyClass::TerminalError { cause: c } => {
                 assert_eq!(
                     c.as_str(),
@@ -7132,6 +7361,7 @@ mod tests {
             ReplyClass::Stored { .. }
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
+            | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!(
                     "PutMsg::Error must classify as TerminalError — \
@@ -7269,7 +7499,10 @@ mod tests {
         // An Aborted message (non-PUT) should be Unexpected.
         let tx = dummy_tx();
         let msg = NetMessage::V1(NetMessageV1::Aborted(tx));
-        assert!(matches!(classify_reply(&msg), ReplyClass::Unexpected));
+        assert!(matches!(
+            classify_reply(&requested_of(&msg), &msg),
+            ReplyClass::Unexpected
+        ));
     }
 
     /// Behavioral regression for issue #4001: the client-PUT driver's
@@ -7525,7 +7758,7 @@ mod tests {
             skip_list: HashSet::new(),
         }));
         assert!(matches!(
-            classify_reply(&msg),
+            classify_reply(&requested_of(&msg), &msg),
             ReplyClass::LocalCompletion { .. }
         ));
     }
@@ -11846,7 +12079,10 @@ mod relay_sender_bound_tests {
             cause: errors[0].clone(),
         });
         assert!(
-            matches!(classify_reply(&reply), ReplyClass::Overloaded),
+            matches!(
+                classify_reply(&super::tests::requested_of(&reply), &reply),
+                ReplyClass::Overloaded
+            ),
             "the originator must try its next peer"
         );
         drop(held);

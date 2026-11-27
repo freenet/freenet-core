@@ -24,6 +24,9 @@ pub(crate) mod op_ctx;
 pub(crate) mod orphan_streams;
 pub(crate) mod put;
 pub(crate) mod relay_admission;
+pub(crate) mod reply_key_fault_injection;
+#[cfg(all(test, feature = "simulation_tests"))]
+mod reply_key_sim_e2e_tests;
 pub(crate) mod route_attempt;
 pub(crate) mod stream_progress;
 pub(crate) mod subscribe;

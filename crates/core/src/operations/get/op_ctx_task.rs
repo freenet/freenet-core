@@ -49,6 +49,7 @@ use crate::node::OpManager;
 #[rustfmt::skip]
 use crate::operations::op_ctx::{
     AdvanceOutcome, AttemptOutcome, RetryDriver, RetryLoopOutcome, drive_retry_loop,
+    reply_key_matches_request,
 };
 use crate::operations::OpError;
 use crate::operations::VisitedPeers;
@@ -462,6 +463,7 @@ async fn drive_client_get_inner(
         ),
         terminal_hop: None,
         not_found_hops: Vec::new(),
+        last_reply_wrong_key: false,
         asked_hops: Vec::new(),
         guesses_exhausted: false,
         first_hop_pin: None,
@@ -946,6 +948,10 @@ struct GetRetryDriver<'a> {
     /// exclusions (see `first_hop_exclusions`), so a retry starts from a
     /// different peer.
     not_found_hops: Vec<SocketAddr>,
+    /// The last classified reply named a different contract than the one
+    /// asked for; `retry_failure_label` consumes it. That hop is already in
+    /// `not_found_hops` through `on_not_found_hop`, so retries skip it.
+    last_reply_wrong_key: bool,
     /// Every peer an attempt of this GET was actually forwarded to, whatever
     /// the outcome, with the number of attempts forwarded to it. `advance`
     /// falls back on these when its own `tried` guesses run out. An attempt
@@ -1019,8 +1025,44 @@ enum Terminal {
 
 /// Classify a reply into a driver outcome. Extracted from the
 /// `RetryDriver::classify` impl so it's reachable from unit tests.
-fn classify(reply: NetMessage) -> AttemptOutcome<Terminal> {
+///
+/// `requested` is the contract the request was for. A `Found` or streaming
+/// reply carrying any other key is a failed attempt (`Retry`), so the caller
+/// advances to the next candidate and nothing is cached, forwarded or
+/// credited under the reply's key. Every caller (client driver, sub-op
+/// driver, relay) goes through this function, so the comparison lives in one
+/// place.
+/// The reply is a `Found` or a streaming header naming a different contract
+/// than `requested`. `classify` turns it into a `Retry`; callers use this to
+/// label that retry as the peer's misbehaviour rather than a `NotFound`.
+fn reply_is_for_another_key(requested: &ContractInstanceId, reply: &NetMessage) -> bool {
+    matches!(
+        reply,
+        NetMessage::V1(NetMessageV1::Get(
+            GetMsg::Response {
+                result: GetMsgResult::Found { key, .. },
+                ..
+            } | GetMsg::ResponseStreaming { key, .. },
+        )) if !reply_key_matches_request(requested, key)
+    )
+}
+
+fn classify(requested: &ContractInstanceId, reply: NetMessage) -> AttemptOutcome<Terminal> {
     match reply {
+        NetMessage::V1(NetMessageV1::Get(
+            GetMsg::Response {
+                result: GetMsgResult::Found { key, .. },
+                ..
+            }
+            | GetMsg::ResponseStreaming { key, .. },
+        )) if !reply_key_matches_request(requested, &key) => {
+            tracing::warn!(
+                requested = %requested,
+                reply_key = %key,
+                "get: reply key differs from the requested key; treating as a failed attempt"
+            );
+            AttemptOutcome::Retry
+        }
         NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
             result:
                 GetMsgResult::Found {
@@ -1160,15 +1202,17 @@ impl RetryDriver for GetRetryDriver<'_> {
     }
 
     fn classify(&mut self, reply: NetMessage) -> AttemptOutcome<Terminal> {
-        let outcome = classify(reply);
+        self.last_reply_wrong_key = reply_is_for_another_key(&self.instance_id, &reply);
+        let outcome = classify(&self.instance_id, reply);
         if matches!(outcome, AttemptOutcome::Terminal(_)) {
             // Only capture on Terminal so non-terminal Retry/Unexpected
             // outcomes leave the field as None until a terminal arrives.
             self.response_received_at = Some(tokio::time::Instant::now());
         }
-        // GET's ONLY source of `AttemptOutcome::Retry` is a
-        // `GetMsg::Response{NotFound}` (see the free `classify` fn — the
-        // NotFound arm is the sole `Retry` producer). Record it so the
+        // GET's sources of `AttemptOutcome::Retry` are a
+        // `GetMsg::Response{NotFound}` and a reply for a different key (see
+        // the free `classify` fn; a mismatched key is treated like a peer
+        // that could not serve the request). Record it so the
         // terminal-telemetry event can report `not_found` vs
         // `timeout_exhausted` on exhaustion. If a future non-NotFound Retry
         // source is added to `classify`, this must be narrowed accordingly.
@@ -1246,6 +1290,14 @@ impl RetryDriver for GetRetryDriver<'_> {
             if !self.not_found_hops.contains(&addr) {
                 self.not_found_hops.push(addr);
             }
+        }
+    }
+
+    fn retry_failure_label(&mut self) -> AttemptFailure {
+        if std::mem::take(&mut self.last_reply_wrong_key) {
+            AttemptFailure::WrongReply
+        } else {
+            AttemptFailure::NotFound
         }
     }
 
@@ -3091,6 +3143,7 @@ fn sub_op_driver<'a>(
         ),
         terminal_hop: None,
         not_found_hops: Vec::new(),
+        last_reply_wrong_key: false,
         asked_hops: Vec::new(),
         guesses_exhausted: false,
         first_hop_pin,
@@ -5057,7 +5110,8 @@ where
         };
 
         // Classify the reply.
-        let attempt_outcome = classify(reply);
+        let reply_for_another_key = reply_is_for_another_key(&instance_id, &reply);
+        let attempt_outcome = classify(&instance_id, reply);
         // Terminal-consult telemetry is NOT recorded here: attributing a Found
         // reply from a consulted host at classify time would be premature,
         // because delivery of that Found can still fail by a fallible
@@ -5529,7 +5583,15 @@ where
                     target = %peer,
                     "GET relay: downstream returned NotFound; advancing to next peer"
                 );
-                recorder.record_attempt(Some(&peer), AttemptFailure::NotFound, true);
+                recorder.record_attempt(
+                    Some(&peer),
+                    if reply_for_another_key {
+                        AttemptFailure::WrongReply
+                    } else {
+                        AttemptFailure::NotFound
+                    },
+                    true,
+                );
                 // Mark the failed peer so future iterations don't re-select it.
                 new_visited.mark_visited(peer_addr);
                 // Loop iterates to next peer.
@@ -5794,7 +5856,7 @@ mod tests {
             hop_count: 0,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::InlineFound { .. })
         ));
     }
@@ -5824,7 +5886,7 @@ mod tests {
                 },
                 hop_count: hc,
             }));
-            match classify(msg) {
+            match classify(dummy_key().id(), msg) {
                 AttemptOutcome::Terminal(Terminal::InlineFound { hop_count, .. }) => {
                     assert_eq!(
                         hop_count, hc,
@@ -5840,6 +5902,110 @@ mod tests {
         }
     }
 
+    fn other_key() -> ContractKey {
+        ContractKey::from_id_and_code(ContractInstanceId::new([9u8; 32]), CodeHash::new([2u8; 32]))
+    }
+
+    /// A reply for a different contract is a failed attempt, never a terminal
+    /// success, whether it is inline or the header of a stream.
+    #[test]
+    fn classify_found_for_another_key_is_retry() {
+        let requested = dummy_key();
+        for state in [Some(WrappedState::new(vec![1u8])), None] {
+            let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                id: dummy_tx(),
+                instance_id: *requested.id(),
+                result: GetMsgResult::Found {
+                    key: other_key(),
+                    value: StoreResponse {
+                        state,
+                        contract: None,
+                    },
+                },
+                hop_count: 0,
+            }));
+            assert!(
+                matches!(classify(requested.id(), msg), AttemptOutcome::Retry),
+                "a Found for another key must advance to the next candidate"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_streaming_for_another_key_is_retry() {
+        let requested = dummy_key();
+        let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreaming {
+            id: dummy_tx(),
+            instance_id: *requested.id(),
+            stream_id: crate::transport::StreamId::next(),
+            key: other_key(),
+            total_size: 1024,
+            includes_contract: true,
+        }));
+        assert!(matches!(
+            classify(requested.id(), msg),
+            AttemptOutcome::Retry
+        ));
+    }
+
+    /// The same key with a different code hash is the same instance: the
+    /// comparison is on the instance id, which is what the request names.
+    #[test]
+    fn classify_found_with_other_code_hash_for_same_instance_is_accepted() {
+        let requested = dummy_key();
+        let same_instance =
+            ContractKey::from_id_and_code(*requested.id(), CodeHash::new([7u8; 32]));
+        let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+            id: dummy_tx(),
+            instance_id: *requested.id(),
+            result: GetMsgResult::Found {
+                key: same_instance,
+                value: StoreResponse {
+                    state: Some(WrappedState::new(vec![1u8])),
+                    contract: None,
+                },
+            },
+            hop_count: 0,
+        }));
+        assert!(matches!(
+            classify(requested.id(), msg),
+            AttemptOutcome::Terminal(Terminal::InlineFound { .. })
+        ));
+    }
+
+    /// Source pins: every GET reply classification goes through the one
+    /// `classify`, which consults the shared comparison, and the driver and
+    /// relay hand it the REQUESTED id.
+    #[test]
+    fn reply_key_comparison_is_applied_by_every_get_classify_caller() {
+        let src = production_source();
+        let free = extract_fn_body(
+            src,
+            "fn classify(requested: &ContractInstanceId, reply: NetMessage)",
+        );
+        assert!(
+            free.contains("reply_key_matches_request(requested, &key)"),
+            "GET classify must compare the reply key with the requested key"
+        );
+        let driver = extract_fn_body(src, "fn classify(&mut self, reply: NetMessage)");
+        assert!(
+            driver.contains("classify(&self.instance_id, reply)"),
+            "the client and sub-op driver must classify against the requested id"
+        );
+        let relay = extract_fn_body(src, "async fn drive_relay_get_inner<CB>(");
+        assert!(
+            relay.contains("classify(&instance_id, reply)"),
+            "the relay must classify against the requested id before forwarding or crediting"
+        );
+        // The relay credits a route success only inside the Found arm, which
+        // classify gates.
+        let classify_at = relay.find("classify(&instance_id, reply)").unwrap();
+        let credit_at = relay
+            .find("RouteOutcome::SuccessUntimed")
+            .expect("relay Found arm credits the route");
+        assert!(classify_at < credit_at);
+    }
+
     #[test]
     fn classify_response_notfound_is_retry() {
         let tx = dummy_tx();
@@ -5850,7 +6016,10 @@ mod tests {
             result: GetMsgResult::NotFound,
             hop_count: 0,
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Retry));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Retry
+        ));
     }
 
     #[test]
@@ -5866,7 +6035,7 @@ mod tests {
             includes_contract: true,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::Streaming { .. })
         ));
     }
@@ -5880,7 +6049,7 @@ mod tests {
             instance_id: *key.id(),
         }));
         assert!(
-            matches!(classify(msg), AttemptOutcome::Unexpected),
+            matches!(classify(dummy_key().id(), msg), AttemptOutcome::Unexpected),
             "ForwardingAck must NOT be classified as terminal"
         );
     }
@@ -5892,7 +6061,10 @@ mod tests {
             id: tx,
             stream_id: crate::transport::StreamId::next(),
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
@@ -5911,7 +6083,7 @@ mod tests {
             subscribe: false,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::LocalCompletion)
         ));
     }
@@ -5935,14 +6107,20 @@ mod tests {
             },
             hop_count: 0,
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
     fn classify_unexpected_for_non_get_message() {
         let tx = dummy_tx();
         let msg = NetMessage::V1(NetMessageV1::Aborted(tx));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
@@ -6399,6 +6577,7 @@ mod tests {
             ),
             terminal_hop: None,
             not_found_hops: Vec::new(),
+            last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
             first_hop_pin: None,
@@ -8139,8 +8318,8 @@ mod tests {
         let src = production_source();
         let body = extract_fn_body(src, "async fn drive_relay_get_inner<CB>(");
         assert!(
-            body.contains("classify(reply)"),
-            "drive_relay_get_inner must call `classify(reply)` to classify \
+            body.contains("classify(&instance_id, reply)"),
+            "drive_relay_get_inner must call `classify(&instance_id, reply)` to classify \
              downstream replies — reusing the client driver's classify avoids \
              duplicate terminal-variant handling"
         );
@@ -8839,9 +9018,9 @@ mod tests {
             .expect("round_trip match must exist");
         let tail = &body[round_trip..];
         // Clip at the end of the match (the `classify(reply)` call that
-        // follows it — now bound to `let attempt_outcome = classify(reply);`).
+        // follows it — now bound to `let attempt_outcome = classify(&instance_id, reply);`).
         let clip = tail
-            .find("classify(reply)")
+            .find("classify(&instance_id, reply)")
             .expect("classify call must follow round_trip match");
         let match_body = &tail[..clip];
         // Channel-error arm: `Ok(Err(err)) => { ... continue; }`.
@@ -9575,7 +9754,11 @@ mod tests {
             // SuccessUntimed.
             (
                 "downstream returned NotFound; advancing",
-                &["recorder.record_attempt(Some(&peer), AttemptFailure::NotFound, true);"][..],
+                &[
+                    "recorder.record_attempt(",
+                    "AttemptFailure::WrongReply",
+                    "AttemptFailure::NotFound",
+                ][..],
             ),
         ] {
             let pos = body.unwrap_or_default_pos(log_phrase);
@@ -9949,6 +10132,7 @@ mod route_attempt_driver_tests {
             ),
             terminal_hop: None,
             not_found_hops: Vec::new(),
+            last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
             first_hop_pin: None,
@@ -10856,7 +11040,14 @@ mod route_attempt_driver_tests {
                 false,
             )
             .await;
-            let expected = if proof { vec![addr(&peers[2])] } else { vec![] };
+            // Without proof the NotFound hop stays untrained. The stand-in for
+            // "not proof" is a Found for another contract, whose sender is
+            // itself labelled a failure.
+            let expected = if proof {
+                vec![addr(&peers[2])]
+            } else {
+                vec![addr(&peers[1])]
+            };
             assert_eq!(failed_addrs(&op_manager), expected, "{label}");
         }
     }
@@ -10892,7 +11083,13 @@ mod route_attempt_driver_tests {
                 },
             );
             run_relay(&op_manager, &upstream).await;
-            let expected = if proof { vec![greedy_addr] } else { vec![] };
+            // Without proof the greedy hop's NotFound stays untrained; the
+            // host that answered for another contract is itself a failure.
+            let expected = if proof {
+                vec![greedy_addr]
+            } else {
+                vec![host_addr]
+            };
             assert_eq!(failed_addrs(&op_manager), expected, "{label}");
         }
     }

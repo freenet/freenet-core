@@ -402,6 +402,25 @@ impl OpCtx {
 use crate::config::OPERATION_TTL;
 use crate::node::OpManager;
 
+/// Whether a reply's contract key is the one the request was for.
+///
+/// Every driver's `classify`/`classify_reply` (and every relay that forwards
+/// or credits a reply) must consult this before accepting a reply that
+/// carries a contract key: a reply for any other contract is a failed
+/// attempt, never a terminal success, and nothing may be keyed by it.
+#[inline]
+pub(crate) fn reply_key_matches_request(
+    requested: &freenet_stdlib::prelude::ContractInstanceId,
+    reply_key: &freenet_stdlib::prelude::ContractKey,
+) -> bool {
+    let matches = reply_key.id() == requested;
+    #[cfg(any(test, feature = "testing"))]
+    if !matches {
+        crate::operations::reply_key_fault_injection::seam::note_refused(requested);
+    }
+    matches
+}
+
 /// What `classify` returns for each terminal reply.
 #[allow(dead_code)] // Retry used by SUBSCRIBE; all variants needed for future ops
 pub(crate) enum AttemptOutcome<T> {
@@ -512,6 +531,15 @@ pub(crate) trait RetryDriver {
     /// dropped, so the peer may still be the only route to a host. Timeouts
     /// and disconnects are not reported here. Default: ignore.
     fn on_not_found_hop(&mut self, _hop: Option<&crate::ring::PeerKeyLocation>) {}
+
+    /// How the router labels the attempt that just ended in
+    /// [`AttemptOutcome::Retry`]. Defaults to `NotFound`; a driver whose
+    /// `classify` saw a reply for a different contract than the one requested
+    /// returns `WrongReply`, a definite failure for the peer that sent it.
+    /// Called once per `Retry`, after [`Self::on_not_found_hop`].
+    fn retry_failure_label(&mut self) -> crate::operations::route_attempt::AttemptFailure {
+        crate::operations::route_attempt::AttemptFailure::NotFound
+    }
 
     /// Called once per attempt, before its outcome is handled, with the peer
     /// the attempt was actually forwarded to (`None` when none was recorded).
@@ -982,11 +1010,8 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                 // ANT-2026-K0YQ8CG4). Both are recorded as a NotFound-class
                 // attempt failure against that hop.
                 driver.on_not_found_hop(attempt_hop.as_ref());
-                record_attempt_failure(
-                    driver,
-                    attempt_hop,
-                    crate::operations::route_attempt::AttemptFailure::NotFound,
-                );
+                let retry_label = driver.retry_failure_label();
+                record_attempt_failure(driver, attempt_hop, retry_label);
                 match driver.advance() {
                     AdvanceOutcome::Next => continue,
                     AdvanceOutcome::Exhausted => {
