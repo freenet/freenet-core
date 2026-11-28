@@ -275,9 +275,25 @@ struct RouteFailureCauseCounts {
     not_found: std::sync::atomic::AtomicU64,
     timeout: std::sync::atomic::AtomicU64,
     send_failure: std::sync::atomic::AtomicU64,
+    /// Replies for a different contract than the one requested, by operation
+    /// (`Get`, `Put`, `Update`, `Subscribe`; see `op_slot`).
+    wrong_reply: [std::sync::atomic::AtomicU64; 4],
     /// The subset of `timeout` recorded as the originator of the operation,
     /// excluding labels recorded while relaying other nodes' operations.
     originator_timeout: std::sync::atomic::AtomicU64,
+}
+
+/// Index of an operation type in [`RouteFailureCauseCounts::wrong_reply`]. A
+/// label with no operation type shares the `Update` slot, which no reply-key
+/// check labels.
+fn op_slot(op: Option<crate::node::network_status::OpType>) -> usize {
+    use crate::node::network_status::OpType;
+    match op {
+        Some(OpType::Get) => 0,
+        Some(OpType::Put) => 1,
+        Some(OpType::Subscribe) => 3,
+        Some(OpType::Update) | None => 2,
+    }
 }
 
 /// Copy the joiner/acceptor bootstrap counters (#4787, #5858) onto a router
@@ -4712,6 +4728,9 @@ impl Ring {
             AttemptFailure::NotFound => &self.route_failure_causes.not_found,
             AttemptFailure::Timeout => &self.route_failure_causes.timeout,
             AttemptFailure::SendFailure => &self.route_failure_causes.send_failure,
+            AttemptFailure::WrongReply => {
+                &self.route_failure_causes.wrong_reply[op_slot(event.op_type)]
+            }
         };
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if cause == AttemptFailure::Timeout
@@ -4760,7 +4779,11 @@ impl Ring {
     /// restores `routing_finished` failure events that bypass them too.
     ///
     /// `(not_found, timeout, send_failure)` failure labels this node has fed
-    /// its router, by cause (#5657).
+    /// its router, by cause (#5657). Labels for a reply naming another
+    /// contract (`AttemptFailure::WrongReply`) are the fourth cause and are
+    /// counted separately per operation type, not in this tuple; they are
+    /// readable only in tests through `wrong_reply_route_failure_count`.
+    /// None of the four counters is exported to telemetry or diagnostics.
     #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
     pub(crate) fn route_failure_cause_counts(&self) -> (u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -4769,6 +4792,17 @@ impl Ring {
             self.route_failure_causes.timeout.load(Relaxed),
             self.route_failure_causes.send_failure.load(Relaxed),
         )
+    }
+
+    /// Failure labels this node recorded for a reply naming a different
+    /// contract than the one requested, for one operation type.
+    #[cfg(test)]
+    pub(crate) fn wrong_reply_route_failure_count(
+        &self,
+        op: crate::node::network_status::OpType,
+    ) -> u64 {
+        self.route_failure_causes.wrong_reply[op_slot(Some(op))]
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Timeout failure labels this node recorded as the originator of an

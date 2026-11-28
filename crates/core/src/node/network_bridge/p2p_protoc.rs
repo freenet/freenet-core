@@ -2030,6 +2030,14 @@ impl P2pConnManager {
                                 .await?;
                         }
                         ConnEvent::OutboundMessageWithTarget { target_addr, msg } => {
+                            // Test seam: every outbound message (bridge sends and
+                            // op-driver sends alike) passes here. Identity in
+                            // release builds.
+                            let msg = crate::operations::reply_key_fault_injection::outbound(
+                                &ctx.bridge.op_manager,
+                                target_addr,
+                                msg,
+                            );
                             // This variant uses an explicit target address from P2pBridge::send(),
                             // which is critical for NAT scenarios where the address in the message
                             // differs from the actual transport address we should send to.

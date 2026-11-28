@@ -24,6 +24,9 @@ pub(crate) mod op_ctx;
 pub(crate) mod orphan_streams;
 pub(crate) mod put;
 pub(crate) mod relay_admission;
+pub(crate) mod reply_key_fault_injection;
+#[cfg(all(test, feature = "simulation_tests"))]
+mod reply_key_sim_e2e_tests;
 pub(crate) mod route_attempt;
 pub(crate) mod stream_progress;
 pub(crate) mod subscribe;
@@ -1056,6 +1059,29 @@ pub(crate) fn record_relay_route_event(
             outcome,
             op_type: Some(op_type),
         },
+        crate::router::dataset::RouteSource::Relay,
+    );
+}
+
+/// Label `next_hop` a failure for answering with a reply that names another
+/// contract than the one requested, as a relay that forwarded the request.
+/// Router-only, like [`record_relay_route_event`], and counted under
+/// `AttemptFailure::WrongReply` for `op_type`.
+pub(crate) fn record_relay_wrong_reply(
+    op_manager: &OpManager,
+    next_hop: PeerKeyLocation,
+    contract_location: Location,
+    op_type: crate::node::network_status::OpType,
+) {
+    count_relay_route_event(op_type);
+    op_manager.ring.record_route_failure(
+        crate::router::RouteEvent {
+            peer: next_hop,
+            contract_location,
+            outcome: crate::router::RouteOutcome::Failure,
+            op_type: Some(op_type),
+        },
+        route_attempt::AttemptFailure::WrongReply,
         crate::router::dataset::RouteSource::Relay,
     );
 }
