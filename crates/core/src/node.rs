@@ -847,11 +847,26 @@ impl NodeConfig {
                     continue;
                 }
             };
-            gateway_addrs.push(address);
             let peer_key_location = PeerKeyLocation::new(transport_pub_key, address);
-            let location = location
-                .map(Location::new)
-                .unwrap_or_else(|| Location::from_address(&address));
+            let location = match location {
+                Some(loc) => match Location::try_from(*loc) {
+                    Ok(valid) => valid,
+                    Err(error) => {
+                        tracing::warn!(
+                            address = %address,
+                            location = %loc,
+                            error = %error,
+                            "Skipping gateway with invalid configured location"
+                        );
+                        skipped_reasons.push(format!(
+                            "{address}: invalid configured gateway location {loc}: {error}"
+                        ));
+                        continue;
+                    }
+                },
+                None => Location::from_address(&address),
+            };
+            gateway_addrs.push(address);
             gateways.push(InitPeerNode::new(peer_key_location, location).with_native(*native));
         }
         // A gateway may run with no bootstrap peers (isolated gateways are a
@@ -906,6 +921,16 @@ impl NodeConfig {
         }
         let connection_limit = config.network_api.connection_limit();
         connection_limit.log();
+        let location = config
+            .location
+            .map(Location::try_from)
+            .transpose()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid configured node location {:?} (expected a finite value in [0.0, 1.0]): {e}",
+                    config.location
+                )
+            })?;
         Ok(NodeConfig {
             should_connect: true,
             is_gateway: config.is_gateway,
@@ -914,7 +939,7 @@ impl NodeConfig {
             own_addr: config.peer_id.clone().map(|p| p.socket_addr()),
             network_listener_ip: config.network_api.address,
             network_listener_port: config.network_api.port,
-            location: config.location.map(Location::new),
+            location,
             config: Arc::new(config.clone()),
             max_hops_to_live: None,
             rnd_if_htl_above: None,
@@ -17233,6 +17258,108 @@ mod tests {
                 "an operator who enabled the event log must keep every segment \
                  across restarts (#5035)"
             );
+        }
+    }
+
+    mod configured_location_validation {
+        use super::*;
+        use crate::config::{Address, GatewayConfig};
+        use crate::contract::OperationMode;
+
+        #[tokio::test]
+        async fn node_config_rejects_invalid_configured_node_location_at_startup() {
+            for bad in [1.5, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let temp_dir = tempfile::tempdir().expect("tempdir");
+                let mut config =
+                    crate::config::event_log_test_args(temp_dir.path(), OperationMode::Network)
+                        .build()
+                        .await
+                        .expect("build Config");
+                config.is_gateway = true;
+                config.gateways.clear();
+                config.location = Some(bad);
+
+                let err = NodeConfig::new(config)
+                    .await
+                    .expect_err("invalid configured node location must fail startup");
+                assert!(
+                    err.to_string().contains("invalid configured node location"),
+                    "unexpected error for {bad}: {err:#}"
+                );
+            }
+
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let mut config =
+                crate::config::event_log_test_args(temp_dir.path(), OperationMode::Network)
+                    .build()
+                    .await
+                    .expect("build Config");
+            config.is_gateway = true;
+            config.gateways.clear();
+            config.location = Some(0.5);
+
+            let node_config = NodeConfig::new(config)
+                .await
+                .expect("valid configured node location must succeed");
+            assert_eq!(node_config.location, Some(Location::new(0.5)));
+        }
+
+        #[tokio::test]
+        async fn node_config_skips_remote_gateway_with_invalid_configured_location() {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let dir = temp_dir.path();
+            let mut config = crate::config::event_log_test_args(dir, OperationMode::Network)
+                .build()
+                .await
+                .expect("build Config");
+            config.is_gateway = false;
+            let key_path = dir.join("bad_loc_gw.pub");
+            std::fs::write(&key_path, hex::encode([9u8; 32])).expect("write pubkey");
+            config.gateways = vec![GatewayConfig {
+                address: Address::HostAddress("5.9.111.215:31337".parse().expect("addr")),
+                public_key_path: key_path,
+                location: Some(1.5),
+                native: false,
+            }];
+
+            let err = NodeConfig::new(config)
+                .await
+                .expect_err("sole gateway with invalid location must fail startup");
+            assert!(
+                err.to_string()
+                    .contains("invalid configured gateway location"),
+                "unexpected error: {err:#}"
+            );
+
+            // When a valid gateway is also configured alongside an invalid one,
+            // startup skips only the invalid gateway and preserves the valid
+            // gateway's explicit configured location.
+            let mut mixed_config = crate::config::event_log_test_args(dir, OperationMode::Network)
+                .build()
+                .await
+                .expect("build Config");
+            mixed_config.is_gateway = false;
+            let good_key_path = dir.join("good_loc_gw.pub");
+            std::fs::write(&good_key_path, hex::encode([10u8; 32])).expect("write good pubkey");
+            mixed_config.gateways = vec![
+                GatewayConfig {
+                    address: Address::HostAddress("5.9.111.215:31337".parse().expect("addr")),
+                    public_key_path: dir.join("bad_loc_gw.pub"),
+                    location: Some(1.5),
+                    native: false,
+                },
+                GatewayConfig {
+                    address: Address::HostAddress("5.9.111.216:31337".parse().expect("addr")),
+                    public_key_path: good_key_path,
+                    location: Some(0.42),
+                    native: false,
+                },
+            ];
+            let node_config = NodeConfig::new(mixed_config)
+                .await
+                .expect("valid gateway alongside skipped invalid gateway must succeed");
+            assert_eq!(node_config.gateways.len(), 1);
+            assert_eq!(node_config.gateways[0].location, Location::new(0.42));
         }
     }
 }

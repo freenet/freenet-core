@@ -5601,3 +5601,126 @@ async fn runtime_refuses_params_that_do_not_derive_the_key()
     );
     Ok(())
 }
+
+/// Drive `Runtime::process_outbound` directly across all six context-mutating
+/// outbound arms (`ContextUpdated` plus the five `processed == true` request
+/// and inter-delegate arms) to pin that every call site enforces
+/// `< DelegateContext::MAX_SIZE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_process_outbound_bounds_context_across_all_six_mutating_arms()
+-> Result<(), Box<dyn std::error::Error>> {
+    use freenet_stdlib::prelude::{
+        ContractCode, ContractContainer, ContractInstanceId, ContractWasmAPIVersion,
+        GetContractRequest, PutContractRequest, RelatedContracts, SubscribeContractRequest,
+        UpdateContractRequest, UpdateData, WrappedContract, WrappedState,
+    };
+    use std::collections::VecDeque;
+
+    let (mut runtime, _temp_dir) = bare_runtime().await;
+    let delegate_key = DelegateKey::new([3u8; 32], CodeHash::new([4u8; 32]));
+    let target = DelegateKey::new([5u8; 32], CodeHash::new([6u8; 32]));
+    let contract_id = ContractInstanceId::new([7u8; 32]);
+    let contract = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+        std::sync::Arc::new(ContractCode::from(b"wasm".to_vec())),
+        Parameters::from(Vec::new()),
+    )));
+    let handle = InstanceHandle { id: 0 };
+    let params: Parameters = Vec::new().into();
+
+    let forge_ctx = |len: usize| -> DelegateContext {
+        let raw = bincode::serialize(&vec![0x77u8; len]).expect("serialize raw vec");
+        bincode::deserialize(&raw).expect("deserialize forged DelegateContext")
+    };
+
+    let build_six = |len: usize| -> Vec<(&'static str, OutboundDelegateMsg)> {
+        let ctx = || forge_ctx(len);
+        let mut dm = DelegateMessage::new(target.clone(), delegate_key.clone(), b"m".to_vec());
+        dm.processed = true;
+        dm.context = ctx();
+        vec![
+            ("ContextUpdated", OutboundDelegateMsg::ContextUpdated(ctx())),
+            (
+                "GetContractRequest(processed)",
+                OutboundDelegateMsg::GetContractRequest(GetContractRequest {
+                    contract_id,
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "PutContractRequest(processed)",
+                OutboundDelegateMsg::PutContractRequest(PutContractRequest {
+                    contract: contract.clone(),
+                    state: WrappedState::new(b"s".to_vec()),
+                    related_contracts: RelatedContracts::default(),
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "UpdateContractRequest(processed)",
+                OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest {
+                    contract_id,
+                    update: UpdateData::State(freenet_stdlib::prelude::State::from(b"u".to_vec())),
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "SubscribeContractRequest(processed)",
+                OutboundDelegateMsg::SubscribeContractRequest(SubscribeContractRequest {
+                    contract_id,
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "SendDelegateMessage(processed)",
+                OutboundDelegateMsg::SendDelegateMessage(dm),
+            ),
+        ]
+    };
+
+    for (name, msg) in build_six(DelegateContext::MAX_SIZE - 1) {
+        let mut outbound = VecDeque::from(vec![msg]);
+        let mut context = b"prior".to_vec();
+        let mut results = Vec::new();
+        runtime.process_outbound(
+            &delegate_key,
+            &handle,
+            0,
+            &params,
+            None,
+            &mut outbound,
+            &mut context,
+            &mut results,
+        )?;
+        assert_eq!(
+            context.len(),
+            DelegateContext::MAX_SIZE - 1,
+            "{name} at MAX_SIZE - 1 must update context"
+        );
+    }
+
+    for (name, msg) in build_six(DelegateContext::MAX_SIZE) {
+        let mut outbound = VecDeque::from(vec![msg]);
+        let mut context = b"prior".to_vec();
+        let mut results = Vec::new();
+        runtime.process_outbound(
+            &delegate_key,
+            &handle,
+            0,
+            &params,
+            None,
+            &mut outbound,
+            &mut context,
+            &mut results,
+        )?;
+        assert!(
+            context.is_empty(),
+            "{name} at MAX_SIZE must clear context instead of storing oversize bytes"
+        );
+    }
+
+    Ok(())
+}

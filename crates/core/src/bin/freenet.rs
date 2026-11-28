@@ -1956,15 +1956,29 @@ fn parse_listening_inode(contents: &str, port_hex: &str) -> Option<String> {
     None
 }
 
+/// Format the two-line stdout emitted by `freenet --version`.
+pub(crate) fn format_version_output(
+    version: &str,
+    git_commit: &str,
+    git_dirty: &str,
+    build_timestamp: &str,
+) -> String {
+    format!(
+        "Freenet version: {version} ({git_commit}{git_dirty})\nBuild timestamp: {build_timestamp}\n"
+    )
+}
+
 fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
     if config_args.version {
-        println!(
-            "Freenet version: {} ({}{})",
-            config_args.current_version(),
-            build_info::GIT_COMMIT,
-            build_info::GIT_DIRTY
+        print!(
+            "{}",
+            format_version_output(
+                config_args.current_version(),
+                build_info::GIT_COMMIT,
+                build_info::GIT_DIRTY,
+                build_info::BUILD_TIMESTAMP,
+            )
         );
-        println!("Build timestamp: {}", build_info::BUILD_TIMESTAMP);
         return Ok(());
     }
 
