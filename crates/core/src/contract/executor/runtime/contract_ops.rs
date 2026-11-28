@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Concrete contract operations for `Executor<Runtime>`.
 //!
 //! These are the local-mode PUT/UPDATE/GET/verify/reclaim implementations
@@ -18,7 +19,7 @@ impl Executor<Runtime> {
         let key = contract.key();
         let params = contract.params();
 
-        if self.get_local_contract(key.id()).await.is_ok() {
+        if self.has_local_contract(key.id()).await {
             // The container's key and params drive the merge and the commit below,
             // so verify they belong together first. `store_contract` is the store's
             // guarded ingress: it refuses a key not derived from the container's code
@@ -411,25 +412,11 @@ impl Executor<Runtime> {
         Ok(new_state)
     }
 
-    async fn get_local_contract(
-        &self,
-        id: &ContractInstanceId,
-    ) -> Result<State<'static>, Either<Box<RequestError>, anyhow::Error>> {
+    async fn has_local_contract(&self, id: &ContractInstanceId) -> bool {
         let Some(full_key) = self.lookup_key(id) else {
-            return Err(Either::Right(
-                StdContractError::MissingRelated { key: *id }.into(),
-            ));
+            return false;
         };
-        let Ok(contract) = self.state_store.get(&full_key).await else {
-            return Err(Either::Right(
-                StdContractError::MissingRelated { key: *id }.into(),
-            ));
-        };
-        // SAFETY: `contract` is alive for the remainder of this function,
-        // and `state` does not escape this scope, so the reborrowed slice
-        // remains valid for its entire use.
-        let state: &[u8] = unsafe { std::mem::transmute::<&[u8], &'_ [u8]>(contract.as_ref()) };
-        Ok(State::from(state))
+        self.state_store.get(&full_key).await.is_ok()
     }
 
     /// Verify and store a contract with depth=1 related contract resolution.

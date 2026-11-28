@@ -769,7 +769,7 @@ impl StreamHandle {
                 return Err(StreamError::Cancelled);
             }
 
-            // Try to assemble (lock-free access to buffer)
+            // Try to assemble from buffer
             if self.buffer.is_complete() {
                 if let Some(data) = self.buffer.assemble() {
                     return Ok(data);
@@ -953,9 +953,9 @@ impl StreamingInboundStream {
     /// defence in depth: it keeps this exit tied to what THIS reader yielded,
     /// not only to what the buffer received.
     fn reached_end(&self, next_idx: u32) -> bool {
-        self.handle.buffer.is_complete()
-            && self.handle.buffer.get(next_idx).is_none()
-            && self.bytes_read >= self.handle.buffer.total_bytes()
+        self.bytes_read >= self.handle.buffer.total_bytes()
+            && self.handle.buffer.is_complete()
+            && !self.handle.buffer.has_fragment(next_idx)
     }
 
     /// The checks that must follow every `listen()` (the event_listener
@@ -1002,7 +1002,7 @@ impl StreamingInboundStream {
             self.handle.buffer.take(idx)
         } else {
             // Clone, leaving the fragment in place for other consumers
-            self.handle.buffer.get(idx).cloned()
+            self.handle.buffer.get(idx)
         }
     }
 }
@@ -1068,7 +1068,7 @@ impl Stream for StreamingInboundStream {
             return Poll::Ready(None);
         }
 
-        // Try to get the next fragment (lock-free fast path)
+        // Try to get the next fragment (fast path)
         if let Some(data) = self.try_get_fragment(next_idx) {
             self.listener = None;
             self.next_fragment = next_idx + 1;
@@ -3184,5 +3184,112 @@ mod tests {
             "stream must end once every advertised byte has been forwarded, \
              even though the allocated overflow slot is still empty"
         );
+    }
+
+    /// Intentionally mixes `stream_with_reclaim()` with `stream()` and
+    /// `try_assemble()` on forks/clones of the same `StreamHandle`: while the
+    /// single-consumer contract says callers should not rely on the non-reclaim
+    /// reader receiving every fragment, safe Rust must never exhibit UB or data
+    /// corruption when they race concurrently.
+    #[test]
+    fn concurrent_stream_assemble_and_stream_with_reclaim_are_sound() {
+        use super::super::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        use std::sync::Barrier;
+        use std::thread;
+
+        let frag_count = 300usize;
+        let payload_len = FRAGMENT_PAYLOAD_SIZE;
+        let total = (frag_count * payload_len) as u64;
+        let expected_full: Vec<u8> = (1..=frag_count)
+            .flat_map(|i| std::iter::repeat_n((i & 0xff) as u8, payload_len))
+            .collect();
+
+        for _ in 0..20 {
+            let handle = StreamHandle::new(make_stream_id(), total);
+            for i in 1..=frag_count {
+                handle
+                    .push_fragment(i as u32, Bytes::from(vec![(i & 0xff) as u8; payload_len]))
+                    .unwrap();
+            }
+
+            let barrier = Arc::new(Barrier::new(3));
+
+            let h_stream = handle.fork();
+            let bar_stream = Arc::clone(&barrier);
+            let t_stream = thread::spawn(move || {
+                let mut s = h_stream.stream();
+                let waker = futures::task::noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                bar_stream.wait();
+                let mut idx = 1usize;
+                loop {
+                    match s.poll_next_unpin(&mut cx) {
+                        Poll::Ready(Some(Ok(chunk))) => {
+                            assert_eq!(chunk.len(), payload_len);
+                            assert!(chunk.iter().all(|&b| b == (idx & 0xff) as u8));
+                            idx += 1;
+                        }
+                        Poll::Ready(Some(Err(e))) => {
+                            panic!("unexpected stream error at fragment {idx}: {e:?}");
+                        }
+                        Poll::Ready(None) => {
+                            assert_eq!(idx - 1, frag_count);
+                            break;
+                        }
+                        Poll::Pending => {
+                            // Allowed only when `t_reclaim` already reclaimed
+                            // fragment `idx` before this reader reached it.
+                            assert!(idx <= frag_count);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let h_asm = handle.clone();
+            let bar_asm = Arc::clone(&barrier);
+            let exp_asm = expected_full.clone();
+            let t_asm = thread::spawn(move || {
+                bar_asm.wait();
+                if let Some(assembled) = h_asm.try_assemble() {
+                    assert_eq!(assembled, exp_asm);
+                }
+            });
+
+            let h_reclaim = handle.fork();
+            let bar_reclaim = Arc::clone(&barrier);
+            let t_reclaim = thread::spawn(move || {
+                let mut s = h_reclaim.stream_with_reclaim();
+                let waker = futures::task::noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                bar_reclaim.wait();
+                let mut idx = 1usize;
+                loop {
+                    match s.poll_next_unpin(&mut cx) {
+                        Poll::Ready(Some(Ok(chunk))) => {
+                            assert_eq!(chunk.len(), payload_len);
+                            assert!(chunk.iter().all(|&b| b == (idx & 0xff) as u8));
+                            idx += 1;
+                        }
+                        Poll::Ready(Some(Err(e))) => {
+                            panic!("unexpected reclaim stream error at fragment {idx}: {e:?}");
+                        }
+                        Poll::Ready(None) => {
+                            assert_eq!(idx - 1, frag_count);
+                            break;
+                        }
+                        Poll::Pending => {
+                            panic!(
+                                "sole reclaiming consumer stalled at fragment {idx} of {frag_count}"
+                            );
+                        }
+                    }
+                }
+            });
+
+            t_stream.join().unwrap();
+            t_asm.join().unwrap();
+            t_reclaim.join().unwrap();
+        }
     }
 }
