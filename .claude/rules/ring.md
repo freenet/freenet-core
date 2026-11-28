@@ -491,6 +491,14 @@ shared handle_peer_interests_hashes helper):
     state store so an evicted-but-on-disk contract (state present, not in the
     hosting cache, still in_use) keeps summarizing — keying on is_hosting_contract
     there would wrongly drop it.
+  → #5212: `summary_if_hosted_or_in_use` returns a three-way
+    `SummaryProbeOutcome` (`NotHeld` / `Available` / `ShedOrFailed`). Reply
+    producers (`Interests`, `InterestsDigest`, `SummaryRequest`,
+    `ChangeInterests`) MUST match exhaustively and omit `ShedOrFailed` entries
+    rather than shipping `None` (which clears good cached summaries at
+    neighbors), while still charging the `#5338` summarize budget and passing
+    covered window positions to `record_summary_cursor`. Never call
+    `into_local_summary()` in a reply producer.
   → #4612 (root fix for the phantoms the #4610 gate only filters): the 30s
     recovery loop reconciles the downstream-driven in-use set against the
     state store (HostingManager::reconcile_phantom_in_use). A contract in_use

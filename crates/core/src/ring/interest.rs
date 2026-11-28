@@ -4369,12 +4369,14 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         }
     }
 
-    /// Record the entries actually included in `peer`'s periodic summary reply,
-    /// so the next reply resumes after them and the cycle count tracks the
-    /// ground covered.
+    /// Record the contiguous window positions covered by `peer`'s periodic
+    /// summary reply, so the next reply resumes after them and the cycle count
+    /// tracks the ground covered.
     ///
-    /// Takes what was SENT, not what was selected: the byte budget can cut a
-    /// window short, and advancing past entries we dropped would skip them
+    /// Takes what was COVERED (including positions omitted on `ShedOrFailed`,
+    /// #5212, so a shed contract advances the rotation rather than parking it),
+    /// not the full selected window: the byte or summarize budget can cut a
+    /// window short, and advancing past unvisited positions would skip them
     /// until the rotation wrapped all the way round.
     ///
     /// `sorted` must be the SAME snapshot the window was built from. That is

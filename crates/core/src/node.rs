@@ -4725,7 +4725,7 @@ async fn handle_interest_sync_message(
                         let our_summary = if costs_a_summarize || emit_confirmed {
                             summary_if_hosted_or_in_use(op_manager, &contract)
                                 .await
-                                .summary
+                                .into_local_summary()
                         } else {
                             None
                         };
@@ -5342,7 +5342,8 @@ async fn handle_interest_sync_message(
                             if !local_summaries.contains_key(contract.id()) {
                                 let fetched =
                                     summary_if_hosted_or_in_use(op_manager, &contract).await;
-                                local_summaries.insert(*contract.id(), fetched.summary);
+                                local_summaries
+                                    .insert(*contract.id(), fetched.into_local_summary());
                                 crate::config::GlobalTestMetrics::note_summary_cache_size(
                                     local_summaries.len(),
                                 );
@@ -5637,10 +5638,18 @@ async fn handle_interest_sync_message(
             let mut entries = Vec::with_capacity(matching.len());
             for contract in matching {
                 let hash = contract_hash(&contract);
-                let summary = summary_if_hosted_or_in_use(op_manager, &contract)
-                    .await
-                    .summary;
-                entries.push(SummaryEntry::from_summary(hash, summary.as_ref()));
+                match summary_if_hosted_or_in_use(op_manager, &contract).await {
+                    SummaryProbeOutcome::NotHeld => {
+                        entries.push(SummaryEntry::from_summary(hash, None));
+                    }
+                    SummaryProbeOutcome::Available(summary) => {
+                        entries.push(SummaryEntry::from_summary(hash, Some(&summary)));
+                    }
+                    SummaryProbeOutcome::ShedOrFailed => {
+                        // #5212: omit rather than shipping a false `None` that
+                        // would clear the peer's good cached summary.
+                    }
+                }
             }
 
             if entries.is_empty() {
@@ -5813,10 +5822,17 @@ async fn handle_interest_sync_message(
                         // that is the residual of this family; bounding it
                         // needs a mechanism that cannot drop a new interest,
                         // not the rotation the periodic arms use.
-                        let summary = summary_if_hosted_or_in_use(op_manager, &contract)
-                            .await
-                            .summary;
-                        entries.push(SummaryEntry::from_summary(hash, summary.as_ref()));
+                        match summary_if_hosted_or_in_use(op_manager, &contract).await {
+                            SummaryProbeOutcome::NotHeld => {
+                                entries.push(SummaryEntry::from_summary(hash, None));
+                            }
+                            SummaryProbeOutcome::Available(summary) => {
+                                entries.push(SummaryEntry::from_summary(hash, Some(&summary)));
+                            }
+                            SummaryProbeOutcome::ShedOrFailed => {
+                                // #5212: omit rather than shipping a false `None`.
+                            }
+                        }
                     }
                 }
             }
@@ -6394,7 +6410,7 @@ async fn handle_peer_interests_hashes(
     // A bounded window that rotates from where the last reply to this peer
     // stopped, so successive rounds cover the whole set instead of re-sending
     // the same prefix forever. The resume point is derived from the last
-    // contract id SENT rather than a stored index, which survives contract
+    // contract id covered rather than a stored index, which survives contract
     // churn between rounds (see `first_index_after`).
     //
     // #5238: the digest path is windowed too because every entry of either
@@ -6402,8 +6418,8 @@ async fn handle_peer_interests_hashes(
     //
     // #5338: the cap counts entries that COST a summarize call, and the window
     // is walked up to `MAX_SUMMARY_ENTRIES_PER_MESSAGE` candidate positions to
-    // fill it (unhosted tracked contracts return `None` through the in-memory
-    // gate at zero CPU cost).
+    // fill it (unhosted tracked contracts return `SummaryProbeOutcome::NotHeld`
+    // through the in-memory gate at zero CPU cost).
     let summarize_cap = match form {
         SummaryReplyForm::Digests => MAX_DIGEST_SUMMARIES_PER_REPLY,
         SummaryReplyForm::FullBytes => MAX_FALLBACK_SUMMARIES_PER_REPLY,
@@ -6473,7 +6489,11 @@ async fn handle_peer_interests_hashes(
     // (#5338 review D).
     let mut entries = Vec::with_capacity(window.len());
     let mut summary_bytes_used = 0usize;
-    let mut last_included: Option<ContractInstanceId> = None;
+    let mut last_covered: Option<ContractInstanceId> = None;
+    // Positions visited in this window (including entries omitted on
+    // `ShedOrFailed`), passed to `record_summary_cursor` so a shed contract
+    // advances the rotation cursor instead of stalling it (#5181, #5212).
+    let mut covered = 0usize;
     // Entries that cost a `summary_if_hosted_or_in_use` round trip (#5338).
     let mut summarized = 0usize;
     for &index in &window {
@@ -6497,25 +6517,37 @@ async fn handle_peer_interests_hashes(
         // Only summarize contracts we host or actively serve (#4473).
         let probe = summary_if_hosted_or_in_use(op_manager, &contract).await;
         // Charged from the probe's own report of what it did, never re-derived
-        // from whether a summary came back.
-        if probe.summarized {
-            summarized += 1;
+        // from whether a summary came back: a shed/failed round trip still cost
+        // a contract-handler trip and MUST be charged (#5338), while its entry
+        // is omitted rather than shipping a false `None` (#5212).
+        match probe {
+            SummaryProbeOutcome::NotHeld => {
+                entries.push(SummaryEntry::from_summary(hash, None));
+            }
+            SummaryProbeOutcome::Available(summary) => {
+                summarized += 1;
+                summary_bytes_used += summary.as_ref().len();
+                entries.push(SummaryEntry::from_summary(hash, Some(&summary)));
+            }
+            SummaryProbeOutcome::ShedOrFailed => {
+                summarized += 1;
+            }
         }
-        summary_bytes_used += probe.summary.as_ref().map_or(0, |s| s.as_ref().len());
-        entries.push(SummaryEntry::from_summary(hash, probe.summary.as_ref()));
-        last_included = Some(*contract.id());
+        covered += 1;
+        last_covered = Some(*contract.id());
     }
 
-    // Advance the rotation to what was actually SENT, recording the entry count
-    // alongside the last id (#5181, #5238, #5313, #5338) keyed by peer pubkey
-    // so NAT port changes preserve rotation progress. Accepted imprecisions
-    // (send-attempt advance, concurrent duplicate rounds, byte-budget cut
-    // differences, churn, peer-chosen set size) can end a cycle early but never
-    // permanently skip a contract because the window wraps.
-    if let (Some(pk), Some(last)) = (peer_key.as_ref(), last_included) {
+    // Advance the rotation to what was actually covered, recording the covered
+    // count alongside the last id (#5181, #5238, #5313, #5338) keyed by peer
+    // pubkey so NAT port changes preserve rotation progress. Accepted
+    // imprecisions (send-attempt advance, concurrent duplicate rounds,
+    // byte-budget cut differences, churn, peer-chosen set size) can end a
+    // cycle early but never permanently skip a contract because the window
+    // wraps.
+    if let (Some(pk), Some(last)) = (peer_key.as_ref(), last_covered) {
         op_manager
             .interest_manager
-            .record_summary_cursor(pk, last, entries.len(), &matching);
+            .record_summary_cursor(pk, last, covered, &matching);
     }
 
     if entries.is_empty() {
@@ -6621,7 +6653,9 @@ async fn get_contract_summary(
 
 /// Compute our summary for `key` for interest-sync, but ONLY if we host it or
 /// are actively serving it (a live local-client or downstream subscriber);
-/// otherwise return `None` without touching the contract-handling loop.
+/// otherwise return [`SummaryProbeOutcome::NotHeld`] without touching the
+/// contract-handling loop (or [`SummaryProbeOutcome::ShedOrFailed`] when the
+/// background summarize ran and was shed or failed, #5212).
 ///
 /// A node can carry *interest* in a contract it neither hosts nor serves —
 /// phantom interest advertised by peers in the InterestSync heartbeat, e.g. the
@@ -6660,61 +6694,82 @@ async fn get_contract_summary(
 async fn summary_if_hosted_or_in_use(
     op_manager: &Arc<OpManager>,
     key: &freenet_stdlib::prelude::ContractKey,
-) -> SummaryProbe {
+) -> SummaryProbeOutcome {
     if op_manager.ring.should_summarize_or_broadcast(key) {
         // Periodic interest-sync summarize: best-effort background work, so it
         // yields the contract loop to client/relay traffic (#4534 / #4473).
-        SummaryProbe {
-            summary: get_contract_summary(op_manager, key, crate::contract::Priority::Background)
-                .await,
-            summarized: true,
+        match get_contract_summary(op_manager, key, crate::contract::Priority::Background).await {
+            Some(summary) => SummaryProbeOutcome::Available(summary),
+            None => SummaryProbeOutcome::ShedOrFailed,
         }
     } else {
-        SummaryProbe {
-            summary: None,
-            summarized: false,
-        }
+        SummaryProbeOutcome::NotHeld
     }
 }
 
-/// What one [`summary_if_hosted_or_in_use`] call produced, together with
-/// whether it actually paid for it.
+/// Three-way outcome of one [`summary_if_hosted_or_in_use`] call (#5338, #5212).
 ///
-/// The two are reported together on purpose (#5338). The rotation window exists
-/// to bound the number of contract-handler round trips a reply makes, so its
-/// budget must be charged by the code that decides whether to make one — not
-/// re-derived by the caller from `summary.is_none()`, which conflates "the gate
-/// declined, nothing was spent" with "the round trip ran and came back empty".
-/// See the "metric describing a filtering decision" entry in
-/// `.claude/rules/bug-prevention-patterns.md` for the general shape and the
-/// three wrong counts it produced last time.
+/// The outcome and whether a round trip ran are encoded together on purpose
+/// (#5338). The rotation window exists to bound the number of contract-handler
+/// round trips a reply makes, so its budget must be charged from this enum
+/// rather than re-derived by the caller from `Option::is_none()`, which
+/// conflated "the gate declined, nothing was spent" (`NotHeld`) with "the round
+/// trip ran and came back empty" (`ShedOrFailed`). See the "metric describing a
+/// filtering decision" entry in `.claude/rules/bug-prevention-patterns.md` for
+/// the general shape and the three wrong counts it produced last time.
 ///
-/// For the population this matters for — a contract we track only because a
-/// peer registered interest in it — the gate really is pure in-memory work:
+/// Separately (#5212), reply producers (`Interests`, `InterestsDigest`,
+/// `SummaryRequest`, `ChangeInterests`) MUST omit `ShedOrFailed` entries rather
+/// than shipping `None`, which on the wire means "I have no state" and clears
+/// good cached summaries at every neighbor (`ClearedByNoneReport`).
+///
+/// For the population this matters for (a contract we track only because a peer
+/// registered interest in it), the gate really is pure in-memory work:
 /// `should_summarize_or_broadcast` is
 /// `(is_hosting_contract || contract_in_use) && contract_state_present`, and
 /// `&&` short-circuits, so a contract that is neither hosted nor in use never
 /// reaches the state-store lookup at all. It costs two map reads.
 ///
 /// The one declining class that DOES pay a state-store point lookup is the
-/// hosted-or-in-use contract with no stored state — the #4610 phantom — which
-/// is a small population by construction and still makes no contract-handler
-/// round trip and runs no WASM, which is the cost the budget is sized against.
+/// hosted-or-in-use contract with no stored state (the #4610 phantom), which is
+/// a small population by construction and still makes no contract-handler round
+/// trip and runs no WASM, which is the cost the budget is sized against.
 ///
 /// This paragraph is load-bearing for anyone retuning
 /// [`MAX_SUMMARY_ENTRIES_PER_MESSAGE`], which is why it is stated precisely
 /// rather than hedged. An earlier version of it claimed the gate was "not
 /// literally free" because of that state-store lookup, without noting the
-/// short-circuit — and a comment that overstates what walking past a free entry
+/// short-circuit, and a comment that overstates what walking past a free entry
 /// costs is an invitation to tighten the ceiling in order to buy back a cost
 /// that is not there. The costs that ceiling really rations are on the RECEIVE
 /// side and on the wire; see the constant.
-struct SummaryProbe {
-    /// Our summary. Absent when the gate declined OR when the round trip ran
-    /// and produced nothing; `summarized` is what tells those apart.
-    summary: Option<freenet_stdlib::prelude::StateSummary<'static>>,
-    /// Whether the contract-handler round trip actually ran.
-    summarized: bool,
+#[must_use]
+enum SummaryProbeOutcome {
+    /// Gate declined (`!should_summarize_or_broadcast`): no contract-handler
+    /// round trip ran; we hold no state for this contract.
+    NotHeld,
+    /// Gate passed and the contract-handler round trip returned our summary.
+    Available(freenet_stdlib::prelude::StateSummary<'static>),
+    /// Gate passed and the contract-handler round trip ran, but summarize was
+    /// shed under load or failed. Reply producers MUST omit the entry rather
+    /// than shipping a false `None` (#5212).
+    ShedOrFailed,
+}
+
+impl SummaryProbeOutcome {
+    /// Extract our local summary for RECEIVE/comparison callers (`Summaries`,
+    /// `SummaryDigests`), where `NotHeld` and `ShedOrFailed` both mean "no
+    /// local summary available to compare against".
+    ///
+    /// NEVER call this in a reply producer (`Interests`, `InterestsDigest`,
+    /// `SummaryRequest`, `ChangeInterests`): collapsing `ShedOrFailed` into
+    /// `None` would reintroduce #5212.
+    fn into_local_summary(self) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
+        match self {
+            Self::Available(summary) => Some(summary),
+            Self::NotHeld | Self::ShedOrFailed => None,
+        }
+    }
 }
 
 /// Get the PeerKey for a socket address.
@@ -13131,6 +13186,10 @@ mod tests {
             /// bound: it counts the EXPENSIVE operation directly, rather than
             /// a proxy that could stay flat while the work still happened.
             summary_queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            /// Contract keys whose `GetSummaryQuery` returns
+            /// `Err(ContractQueueFull)` to simulate `Priority::Background`
+            /// shedding under load (#5212).
+            shed_summary_keys: std::sync::Arc<parking_lot::Mutex<HashSet<ContractKey>>>,
             _guard: Box<dyn std::any::Any>,
         }
 
@@ -13275,6 +13334,8 @@ mod tests {
             let handler_key = key;
             let summary_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let queries_for_handler = std::sync::Arc::clone(&summary_queries);
+            let shed_summary_keys = std::sync::Arc::new(parking_lot::Mutex::new(HashSet::new()));
+            let shed_for_handler = std::sync::Arc::clone(&shed_summary_keys);
             let handler = tokio::spawn(async move {
                 while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
                     #[allow(
@@ -13288,10 +13349,14 @@ mod tests {
                     let response = match ev {
                         ContractHandlerEvent::GetSummaryQuery { key } => {
                             queries_for_handler.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            ContractHandlerEvent::GetSummaryResponse {
-                                key,
-                                summary: Ok(StateSummary::from(summary_for_handler.clone())),
-                            }
+                            let summary = if shed_for_handler.lock().contains(&key) {
+                                Err(crate::contract::ExecutorError::other(
+                                    crate::contract::ContractQueueFull,
+                                ))
+                            } else {
+                                Ok(StateSummary::from(summary_for_handler.clone()))
+                            };
+                            ContractHandlerEvent::GetSummaryResponse { key, summary }
                         }
                         ContractHandlerEvent::GetQuery { .. } => {
                             ContractHandlerEvent::GetResponse {
@@ -13344,6 +13409,7 @@ mod tests {
                 new_peer,
                 old_peer,
                 summary_queries,
+                shed_summary_keys,
                 _guard: guard,
             }
         }
@@ -13799,6 +13865,540 @@ mod tests {
                 unknown_reply.is_none(),
                 "InterestsRequest from unknown peer must be ignored, got {unknown_reply:?}"
             );
+        }
+
+        /// Regression test for #5212: when `Priority::Background` summarize is
+        /// shed or fails for a contract we genuinely hold, all reply producers
+        /// (`Interests`, `InterestsDigest`, `SummaryRequest`, `ChangeInterests`)
+        /// MUST omit that contract rather than shipping `None`, so the receiver
+        /// keeps its existing cached summary instead of clearing it via
+        /// `ClearedByNoneReport`. Truthful `NotHeld` contracts (gate declined)
+        /// still emit `None` without touching the contract handler.
+        #[tokio::test]
+        async fn shed_summarize_is_omitted_and_preserves_receiver_cached_summary_5212() {
+            use std::sync::atomic::Ordering;
+
+            let h = build_harness("hf-shed-5212", 17028, vec![11u8; 64]).await;
+            let k1 = h.key;
+            let extra = host_many(&h, 1);
+            let k2 = extra[0];
+            let hash1 = contract_hash(&k1);
+            let hash2 = contract_hash(&k2);
+
+            // A third contract with local interest (phantom interest, not
+            // hosted in the ring and not in use): `should_summarize_or_broadcast`
+            // is false -> truthful None, while `has_local_interest` is true so
+            // the receiver processes the `None` report in Step 6.
+            let unhosted_key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([0x77u8; 32]),
+                CodeHash::new([0x88u8; 32]),
+            );
+            let unhosted_hash = contract_hash(&unhosted_key);
+            let new_pk = h.peer_key_of(h.new_peer);
+            h.op_manager
+                .interest_manager
+                .register_local_hosting(&unhosted_key);
+
+            // Shed summarize ONLY for k1; k2 succeeds.
+            h.shed_summary_keys.lock().insert(k1);
+
+            // 1. Interests (digest-capable peer) with ONLY the shed contract -> None.
+            let only_shed = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::Interests {
+                    hashes: vec![hash1],
+                },
+            )
+            .await;
+            assert!(
+                only_shed.is_none(),
+                "Interests reply for a solely shed contract must be omitted (None), got {only_shed:?}"
+            );
+
+            // 2. Interests (digest-capable peer) with [k1 (shed), k2 (ok), unhosted (NotHeld)]:
+            //    k1 is omitted, k2 has Some(digest), unhosted has None without
+            //    hitting the contract handler.
+            let before_queries = h.summary_queries.load(Ordering::Relaxed);
+            let digest_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::Interests {
+                    hashes: vec![hash1, hash2, unhosted_hash],
+                },
+            )
+            .await;
+            let step2_queries = h.summary_queries.load(Ordering::Relaxed) - before_queries;
+            assert_eq!(
+                step2_queries, 2,
+                "k1 and k2 must each issue one GetSummaryQuery while unhosted NotHeld must issue 0"
+            );
+            match &digest_reply {
+                Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                    assert_eq!(
+                        entries.len(),
+                        2,
+                        "expected only k2 and unhosted_key (k1 omitted), got {entries:?}"
+                    );
+                    assert!(
+                        entries.iter().all(|e| e.hash != hash1),
+                        "shed contract k1 must be omitted from SummaryDigests, got {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == hash2 && e.summary_digest.is_some()),
+                        "healthy contract k2 must keep its digest, got {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == unhosted_hash && e.summary_digest.is_none()),
+                        "genuinely unhosted contract must still report truthful None, got {entries:?}"
+                    );
+                }
+                other => panic!("expected SummaryDigests reply, got {other:?}"),
+            }
+
+            // 3. Interests (legacy full-bytes peer) with [k1 (shed), k2 (ok)]:
+            //    k1 is omitted, k2 carries full bytes.
+            let full_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::Interests {
+                    hashes: vec![hash1, hash2],
+                },
+            )
+            .await;
+            match &full_reply {
+                Some(InterestMessage::Summaries { entries, .. }) => {
+                    assert_eq!(entries.len(), 1, "shed k1 must be omitted: {entries:?}");
+                    assert_eq!(entries[0].hash, hash2);
+                    assert_eq!(
+                        entries[0].summary_bytes.as_deref(),
+                        Some(h.our_summary.as_slice())
+                    );
+                }
+                other => panic!("expected full Summaries with only k2, got {other:?}"),
+            }
+
+            // 4. SummaryRequest for solely-shed [k1] -> None; for [k1, k2, unhosted] ->
+            //    omits k1, carries full bytes for k2, and reports truthful None for unhosted.
+            let req_only_shed = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::SummaryRequest {
+                    hashes: vec![hash1],
+                },
+            )
+            .await;
+            assert!(
+                req_only_shed.is_none(),
+                "SummaryRequest for a solely shed contract must return None, got {req_only_shed:?}"
+            );
+            let req_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::SummaryRequest {
+                    hashes: vec![hash1, hash2, unhosted_hash],
+                },
+            )
+            .await;
+            match &req_reply {
+                Some(InterestMessage::Summaries { entries, .. }) => {
+                    assert_eq!(
+                        entries.len(),
+                        2,
+                        "SummaryRequest must omit shed k1 and keep k2 + unhosted: {entries:?}"
+                    );
+                    assert!(
+                        entries.iter().all(|e| e.hash != hash1),
+                        "SummaryRequest must omit shed k1: {entries:?}"
+                    );
+                    assert!(
+                        entries.iter().any(|e| e.hash == hash2
+                            && e.summary_bytes.as_deref() == Some(h.our_summary.as_slice())),
+                        "SummaryRequest must return full bytes for k2: {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == unhosted_hash && e.summary_bytes.is_none()),
+                        "SummaryRequest must preserve truthful None for NotHeld unhosted_key: {entries:?}"
+                    );
+                }
+                other => {
+                    panic!("expected SummaryRequest reply with k2 and unhosted, got {other:?}")
+                }
+            }
+
+            // 5. ChangeInterests for solely-shed [k1] -> None; for [k1, k2, unhosted] ->
+            //    omits k1, carries digest for k2, and reports truthful None for unhosted.
+            let change_only_shed = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::ChangeInterests {
+                    added: vec![hash1],
+                    removed: vec![],
+                },
+            )
+            .await;
+            assert!(
+                change_only_shed.is_none(),
+                "ChangeInterests for a solely shed contract must return None, got {change_only_shed:?}"
+            );
+            let change_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::ChangeInterests {
+                    added: vec![hash1, hash2, unhosted_hash],
+                    removed: vec![],
+                },
+            )
+            .await;
+            match &change_reply {
+                Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                    assert_eq!(
+                        entries.len(),
+                        2,
+                        "ChangeInterests must omit shed k1 and keep k2 + unhosted: {entries:?}"
+                    );
+                    assert!(
+                        entries.iter().all(|e| e.hash != hash1),
+                        "ChangeInterests must omit shed k1: {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == hash2 && e.summary_digest.is_some()),
+                        "ChangeInterests must keep digest for k2: {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == unhosted_hash && e.summary_digest.is_none()),
+                        "ChangeInterests must preserve truthful None for NotHeld unhosted_key: {entries:?}"
+                    );
+                }
+                other => {
+                    panic!("expected ChangeInterests reply with k2 and unhosted, got {other:?}")
+                }
+            }
+
+            // 6. End-to-end receiver check: seed cached summaries for BOTH k1
+            //    (omitted because shed) and unhosted_key (truthful None). Feed
+            //    the digest reply and full reply into the receiver; verify k1
+            //    survives intact while unhosted_key IS cleared by its truthful
+            //    None report (positive control).
+            let good_summary = freenet_stdlib::prelude::StateSummary::from(vec![0xABu8; 32]);
+            h.op_manager.interest_manager.upsert_peer_summary_bounded(
+                &k1,
+                &new_pk,
+                good_summary.clone(),
+                crate::ring::interest::SummaryPopulationSource::InterestSummary,
+                None,
+            );
+            h.op_manager.interest_manager.upsert_peer_summary_bounded(
+                &unhosted_key,
+                &new_pk,
+                good_summary.clone(),
+                crate::ring::interest::SummaryPopulationSource::InterestSummary,
+                None,
+            );
+            let _ = handle_interest_sync_message(&h.op_manager, h.new_peer, digest_reply.unwrap())
+                .await;
+            assert_eq!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_summary(&k1, &new_pk)
+                    .as_deref()
+                    .map(|s| s.to_vec()),
+                Some(good_summary.as_ref().to_vec()),
+                "receiver's cached summary for k1 must survive a shed SummaryDigests reply"
+            );
+            assert!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_summary(&unhosted_key, &new_pk)
+                    .is_none(),
+                "positive control: receiver must still clear a truthful NotHeld None report"
+            );
+            let _ =
+                handle_interest_sync_message(&h.op_manager, h.new_peer, full_reply.unwrap()).await;
+            assert_eq!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_summary(&k1, &new_pk)
+                    .as_deref()
+                    .map(|s| s.to_vec()),
+                Some(good_summary.as_ref().to_vec()),
+                "receiver's cached summary for k1 must survive a shed full Summaries reply"
+            );
+
+            // 7. Matched InterestsDigest with [k1 (shed), k2 (ok)] also omits k1.
+            let (d12, c12) = crate::ring::interest::interest_hashes_digest(&[hash1, hash2]);
+            h.op_manager
+                .interest_manager
+                .evict_peer_interest_hash_cache(&new_pk);
+            h.op_manager
+                .interest_manager
+                .record_peer_interest_hashes(&new_pk, &[hash1, hash2]);
+            let digest_hb_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsDigest {
+                    digest: d12,
+                    count: c12,
+                },
+            )
+            .await;
+            match &digest_hb_reply {
+                Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                    assert_eq!(
+                        entries.len(),
+                        1,
+                        "InterestsDigest must omit shed k1: {entries:?}"
+                    );
+                    assert_eq!(entries[0].hash, hash2);
+                    assert!(
+                        entries[0].summary_digest.is_some(),
+                        "InterestsDigest must carry k2's digest: {entries:?}"
+                    );
+                }
+                other => panic!("expected SummaryDigests from InterestsDigest, got {other:?}"),
+            }
+        }
+
+        /// Mutation-killing coverage for #5212 budget charging and cursor
+        /// advancement in `handle_peer_interests_hashes`:
+        /// - Case A (mixed shed + healthy >64): shedding 20 of the first 64
+        ///   contracts still charges 64 summarize calls (kills deleting
+        ///   `summarized += 1`), emits 44 entries, records 0 cursor rejections,
+        ///   and resumes round 2 at index 64 (kills passing `entries.len()`
+        ///   instead of `covered` to `record_summary_cursor`).
+        /// - Case B (all-64-shed window + 16 healthy): round 1 returns `None`
+        ///   yet still advances the cursor across all 64 shed positions with 0
+        ///   rejections so round 2 emits the remaining 16 healthy contracts
+        ///   without stalling.
+        /// - Case C (`FullBytes` legacy fallback with leading shed contracts
+        ///   before an oversized healthy summary): the first healthy oversized
+        ///   summary still goes out and the rotation cursor advances cleanly
+        ///   with 0 rejections.
+        #[tokio::test]
+        async fn shed_summarize_charges_budget_and_advances_rotation_cursor_5212() {
+            use std::sync::atomic::Ordering;
+
+            // Case A: 80 hosted contracts, shed sorted[0..20].
+            {
+                let h = build_harness("hf-shed-cursor-a", 17032, vec![13u8; 64]).await;
+                let keys = host_many(&h, 80);
+                let hashes = distinct_hashes(&keys);
+                let mut sorted = keys.clone();
+                sorted.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
+
+                {
+                    let mut shed = h.shed_summary_keys.lock();
+                    for k in &sorted[0..20] {
+                        shed.insert(*k);
+                    }
+                }
+                let pk = h.peer_key_of(h.new_peer);
+                h.op_manager
+                    .interest_manager
+                    .seed_summary_cursor_at_origin(&pk, &sorted, 0);
+
+                let before = h.summary_queries.load(Ordering::Relaxed);
+                let round1 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.new_peer,
+                    InterestMessage::Interests {
+                        hashes: hashes.clone(),
+                    },
+                )
+                .await;
+                let round1_queries = h.summary_queries.load(Ordering::Relaxed) - before;
+                assert_eq!(
+                    round1_queries, 64,
+                    "shed contracts must still charge the 64-call summarize budget"
+                );
+                let round1_hashes = digest_hashes(round1);
+                let expected_r1: Vec<u32> = sorted[20..64].iter().map(contract_hash).collect();
+                assert_eq!(
+                    round1_hashes, expected_r1,
+                    "round 1 must omit sorted[0..20] and emit sorted[20..64]"
+                );
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "cursor record with covered=64 must not be rejected"
+                );
+
+                let before_r2 = h.summary_queries.load(Ordering::Relaxed);
+                let round2 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.new_peer,
+                    InterestMessage::Interests { hashes },
+                )
+                .await;
+                let round2_queries = h.summary_queries.load(Ordering::Relaxed) - before_r2;
+                assert_eq!(
+                    round2_queries, 64,
+                    "round 2 must again bound summarize queries at 64 across the wrap"
+                );
+                let round2_hashes = digest_hashes(round2);
+                // Round 2 starts at index 64 (16 healthy), wraps through
+                // sorted[0..20] (20 shed, omitted), and emits sorted[20..48]
+                // (28 healthy) before hitting the 64-call budget.
+                let expected_r2: Vec<u32> = sorted[64..80]
+                    .iter()
+                    .chain(sorted[20..48].iter())
+                    .map(contract_hash)
+                    .collect();
+                assert_eq!(
+                    round2_hashes, expected_r2,
+                    "round 2 must resume at index 64 (sorted[64..80]), skip shed sorted[0..20], and emit sorted[20..48]"
+                );
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "round 2 cursor record must not be rejected"
+                );
+            }
+
+            // Case B: 80 hosted contracts, shed sorted[0..64] (entire first window).
+            {
+                let h = build_harness("hf-shed-cursor-b", 17036, vec![14u8; 64]).await;
+                let keys = host_many(&h, 80);
+                let hashes = distinct_hashes(&keys);
+                let mut sorted = keys.clone();
+                sorted.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
+
+                {
+                    let mut shed = h.shed_summary_keys.lock();
+                    for k in &sorted[0..64] {
+                        shed.insert(*k);
+                    }
+                }
+                let pk = h.peer_key_of(h.new_peer);
+                h.op_manager
+                    .interest_manager
+                    .seed_summary_cursor_at_origin(&pk, &sorted, 0);
+
+                let before = h.summary_queries.load(Ordering::Relaxed);
+                let round1 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.new_peer,
+                    InterestMessage::Interests {
+                        hashes: hashes.clone(),
+                    },
+                )
+                .await;
+                let round1_queries = h.summary_queries.load(Ordering::Relaxed) - before;
+                assert!(
+                    round1.is_none(),
+                    "all-shed first window must suppress reply (None), got {round1:?}"
+                );
+                assert_eq!(
+                    round1_queries, 64,
+                    "all-shed first window must still bound summarize queries at 64"
+                );
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "all-shed window must still advance cursor without rejection"
+                );
+
+                let round2 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.new_peer,
+                    InterestMessage::Interests { hashes },
+                )
+                .await;
+                let round2_hashes = digest_hashes(round2);
+                let expected_r2: Vec<u32> = sorted[64..80].iter().map(contract_hash).collect();
+                assert_eq!(
+                    round2_hashes, expected_r2,
+                    "round 2 after an all-shed window must advance to sorted[64..80]"
+                );
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "round 2 cursor record must not be rejected"
+                );
+            }
+
+            // Case C: FullBytes legacy fallback with leading shed contracts
+            // before an oversized (> 9 KiB) healthy summary.
+            {
+                let h = build_harness("hf-shed-cursor-c", 17040, vec![15u8; 20_000]).await;
+                assert!(
+                    h.our_summary.len() > MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY,
+                    "premise: summary must exceed the full-bytes reply budget"
+                );
+                let keys = host_many(&h, 8);
+                let hashes = distinct_hashes(&keys);
+                let mut sorted = keys.clone();
+                sorted.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
+
+                {
+                    let mut shed = h.shed_summary_keys.lock();
+                    for k in &sorted[0..3] {
+                        shed.insert(*k);
+                    }
+                }
+                let pk = h.peer_key_of(h.old_peer);
+                h.op_manager
+                    .interest_manager
+                    .seed_summary_cursor_at_origin(&pk, &sorted, 0);
+
+                let round1 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.old_peer,
+                    InterestMessage::Interests {
+                        hashes: hashes.clone(),
+                    },
+                )
+                .await;
+                match round1 {
+                    Some(InterestMessage::Summaries { entries, .. }) => {
+                        assert_eq!(
+                            entries.len(),
+                            1,
+                            "round 1 must omit sorted[0..3] and send the first oversized healthy entry sorted[3]"
+                        );
+                        assert_eq!(entries[0].hash, contract_hash(&sorted[3]));
+                    }
+                    other => panic!("round 1: expected full Summaries, got {other:?}"),
+                }
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "round 1 legacy fallback cursor record must not be rejected"
+                );
+
+                let round2 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.old_peer,
+                    InterestMessage::Interests { hashes },
+                )
+                .await;
+                match round2 {
+                    Some(InterestMessage::Summaries { entries, .. }) => {
+                        assert_eq!(
+                            entries.len(),
+                            1,
+                            "round 2 must advance past sorted[3] to sorted[4]"
+                        );
+                        assert_eq!(entries[0].hash, contract_hash(&sorted[4]));
+                    }
+                    other => panic!("round 2: expected full Summaries, got {other:?}"),
+                }
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "round 2 legacy fallback cursor record must not be rejected"
+                );
+            }
         }
 
         // ===== #5155: bounded, rotating full-bytes summary fallback =====
