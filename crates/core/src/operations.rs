@@ -1063,6 +1063,29 @@ pub(crate) fn record_relay_route_event(
     );
 }
 
+/// Label `next_hop` a failure for answering with a reply that names another
+/// contract than the one requested, as a relay that forwarded the request.
+/// Router-only, like [`record_relay_route_event`], and counted under
+/// `AttemptFailure::WrongReply` for `op_type`.
+pub(crate) fn record_relay_wrong_reply(
+    op_manager: &OpManager,
+    next_hop: PeerKeyLocation,
+    contract_location: Location,
+    op_type: crate::node::network_status::OpType,
+) {
+    count_relay_route_event(op_type);
+    op_manager.ring.record_route_failure(
+        crate::router::RouteEvent {
+            peer: next_hop,
+            contract_location,
+            outcome: crate::router::RouteOutcome::Failure,
+            op_type: Some(op_type),
+        },
+        route_attempt::AttemptFailure::WrongReply,
+        crate::router::dataset::RouteSource::Relay,
+    );
+}
+
 /// Advance the per-op-type `RELAY_*_ROUTE_EVENT_COUNT` test hook. A no-op in
 /// production builds. Shared by [`record_relay_route_event`] and the relay-side
 /// [`route_attempt::RouteAttemptRecorder`], so relay successes and relay

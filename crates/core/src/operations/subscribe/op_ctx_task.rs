@@ -2846,7 +2846,7 @@ mod tests {
     }
 
     /// The instance id the request was for, read from the reply envelope
-    /// (the honest wire carries the requested id there).
+    /// (a normal reply carries the requested id there).
     fn envelope_instance(msg: &NetMessage) -> ContractInstanceId {
         match msg {
             NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
@@ -2885,6 +2885,9 @@ mod tests {
     fn reply_key_comparison_is_applied_by_every_subscribe_consumer() {
         let src = include_str!("op_ctx_task.rs");
         let src = src.split("#[cfg(test)]").next().expect("production source");
+        // Comments stripped, so commented-out code does not satisfy a pin.
+        let src = crate::contract::source_pin_util::strip_comments(src);
+        let src = src.as_str();
         assert!(
             src.contains("classify_reply(&instance_id, &reply)"),
             "the originator must classify against the requested instance id"
@@ -5118,11 +5121,17 @@ mod route_attempt_driver_tests {
             let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
             let instance_id = ContractInstanceId::new([53u8; 32]);
             let upstream = peers[0].socket_addr().unwrap();
+            let sent_upstream: std::sync::Arc<std::sync::Mutex<Vec<NetMessage>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sent_upstream_in = sent_upstream.clone();
             serve_attempts(
                 op_manager.clone(),
                 rx,
                 crate::message::TransactionType::Subscribe,
                 move |_, msg, target| {
+                    if target == Some(upstream) {
+                        sent_upstream_in.lock().unwrap().push(msg.clone());
+                    }
                     if !is_request(msg) || target == Some(upstream) {
                         return Step {
                             hop: None,
@@ -5149,6 +5158,8 @@ mod route_attempt_driver_tests {
                 upstream,
             )
             .await;
+            // Let the stubbed event loop record the relay's last send.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             let failures = failed_addrs(&op_manager);
             if wrong {
                 assert!(!failures.is_empty(), "{label}: wrong-key reply labelled");
@@ -5159,6 +5170,26 @@ mod route_attempt_driver_tests {
                     "{label}: labelled as WrongReply"
                 );
                 assert!(!failures.contains(&upstream), "{label}: {failures:?}");
+                // The relay answers upstream with NotFound, never the
+                // downstream's `Subscribed` for another contract.
+                let sent = sent_upstream.lock().unwrap();
+                let results: Vec<_> = sent
+                    .iter()
+                    .filter_map(|m| match m {
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                            result,
+                            ..
+                        })) => Some(result.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    !results.is_empty()
+                        && results
+                            .iter()
+                            .all(|r| matches!(r, SubscribeMsgResult::NotFound)),
+                    "{label}: upstream must get NotFound, got {results:?}"
+                );
             } else {
                 assert!(failures.is_empty(), "{label}: {failures:?}");
             }

@@ -4779,7 +4779,11 @@ impl Ring {
     /// restores `routing_finished` failure events that bypass them too.
     ///
     /// `(not_found, timeout, send_failure)` failure labels this node has fed
-    /// its router, by cause (#5657).
+    /// its router, by cause (#5657). Labels for a reply naming another
+    /// contract (`AttemptFailure::WrongReply`) are the fourth cause and are
+    /// counted separately per operation type, not in this tuple; they are
+    /// readable only in tests through `wrong_reply_route_failure_count`.
+    /// None of the four counters is exported to telemetry or diagnostics.
     #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
     pub(crate) fn route_failure_cause_counts(&self) -> (u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;

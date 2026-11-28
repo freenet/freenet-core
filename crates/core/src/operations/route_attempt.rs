@@ -116,8 +116,8 @@ pub(crate) enum AttemptFailure {
     /// streamed reply that never arrived.
     SendFailure,
     /// The peer answered with a reply for a different contract than the one
-    /// asked for. Clear misbehaviour, so it is a definite failure for routing
-    /// (unlike `NotFound`, which is ambiguous).
+    /// asked for. Unlike `NotFound`, which is ambiguous, this is a definite
+    /// failure for routing.
     WrongReply,
 }
 
@@ -247,6 +247,10 @@ impl RouteFailureSink for crate::ring::Ring {
 /// The reply-side condition for existence proof for this operation's routing
 /// labels; callers also require that this node stored the reply's state (see
 /// the module docs).
+///
+/// The key comparison is defence in depth: the GET drivers reject a reply for
+/// another contract before this point, so only the envelope comparison can
+/// fail for a reply that was accepted.
 pub(crate) fn is_existence_proof(
     requested: &ContractInstanceId,
     key: &freenet_stdlib::prelude::ContractKey,

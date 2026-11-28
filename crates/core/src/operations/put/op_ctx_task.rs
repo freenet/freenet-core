@@ -38,7 +38,7 @@ use crate::operations::OpError;
 use crate::operations::bootstrap::bootstrap_gateway_target;
 use crate::operations::op_ctx::{
     AdvanceOutcome, AttemptOutcome, OpCtx, RetryDriver, RetryLoopOutcome, drive_retry_loop,
-    reply_key_matches_request,
+    reply_full_key_matches_request,
 };
 use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
 use crate::ring::{HopSelection, Location, PeerKeyLocation, is_strictly_closer};
@@ -312,26 +312,29 @@ async fn drive_client_put_inner(
     // a summary-first failure must never break a PUT (risk-bounded graceful
     // fallback; the full-state path remains the default and the fallback,
     // per the hosting redesign's demand-driven invariants).
+    let mut initial_exclusions: Vec<SocketAddr> = Vec::new();
     if let Some(target_addr) = current_target.socket_addr() {
         if op_manager
             .ring
             .connection_manager
             .supports_summary_first_put(target_addr)
         {
-            if let SummaryFirstOutcome::ReconciledExisting { target, hop_count } =
-                try_summary_first_put(
-                    op_manager,
-                    client_tx,
-                    key,
-                    &contract,
-                    &related,
-                    &value,
-                    htl,
-                    &current_target,
-                    target_addr,
-                )
-                .await
-            {
+            let summary_first = try_summary_first_put(
+                op_manager,
+                client_tx,
+                key,
+                &contract,
+                &related,
+                &value,
+                htl,
+                &current_target,
+                target_addr,
+            )
+            .await;
+            if let SummaryFirstOutcome::FallThroughExcluding(addr) = &summary_first {
+                initial_exclusions.push(*addr);
+            }
+            if let SummaryFirstOutcome::ReconciledExisting { target, hop_count } = summary_first {
                 // Existing-mesh delta case: the reconcile (if any delta was
                 // needed) has already been dispatched best-effort and the
                 // PUT is complete. The originator already holds a
@@ -419,8 +422,8 @@ async fn drive_client_put_inner(
         last_reply_overloaded: bool,
         /// The last classified reply named a different contract than the one
         /// asked for. Like `last_reply_overloaded`, it puts the answering hop
-        /// in the first-pick exclusions, so a retry never re-picks a peer that
-        /// lied while an honest candidate exists; `retry_failure_label` then
+        /// in the first-pick exclusions, so a retry does not re-pick that peer
+        /// while another candidate exists; `retry_failure_label` then
         /// consumes it.
         last_reply_wrong_key: bool,
     }
@@ -460,7 +463,7 @@ async fn drive_client_put_inner(
 
         fn classify(&mut self, reply: NetMessage) -> AttemptOutcome<Self::Terminal> {
             self.last_reply_wrong_key = false;
-            match classify_reply(self.key.id(), &reply) {
+            match classify_reply(&self.key, &reply) {
                 ReplyClass::Stored { hop_count } => {
                     AttemptOutcome::Terminal((Ok(self.key), Some(hop_count)))
                 }
@@ -614,7 +617,7 @@ async fn drive_client_put_inner(
             crate::operations::route_attempt::AttemptOrigin::Originator,
         ),
         terminal_hop: None,
-        overloaded_hops: Vec::new(),
+        overloaded_hops: initial_exclusions,
         last_reply_overloaded: false,
         last_reply_wrong_key: false,
     };
@@ -903,6 +906,10 @@ enum SummaryFirstOutcome {
     /// failed — the caller falls through to the unchanged full-state
     /// `PutRetryDriver` loop.
     FallThrough,
+    /// [`Self::FallThrough`], after the probed peer answered for another
+    /// contract: the full-state driver starts with that peer excluded from its
+    /// first-hop pick.
+    FallThroughExcluding(SocketAddr),
 }
 
 /// Summary-first PUT attempt: best-effort front-end to the full-state
@@ -1057,7 +1064,7 @@ async fn try_summary_first_put(
     #[allow(clippy::wildcard_enum_match_arm)]
     let (holder_found, probe_hop_count, holder_summary, reverse_delta) = match reply {
         NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse { key: reply_key, .. }))
-            if !reply_key_matches_request(key.id(), &reply_key) =>
+            if !reply_full_key_matches_request(&key, &reply_key) =>
         {
             tracing::debug!(
                 tx = %client_tx,
@@ -1067,7 +1074,19 @@ async fn try_summary_first_put(
                 phase = "summary_first_reply_key_mismatch",
                 "PUT summary-first: probe reply names another contract; falling through to full-state driver"
             );
-            return SummaryFirstOutcome::FallThrough;
+            // A failed attempt for the probed peer: label it, and keep it out
+            // of the full-state pick that follows.
+            op_manager.ring.record_route_failure(
+                crate::router::RouteEvent {
+                    peer: target.clone(),
+                    contract_location: crate::ring::Location::from(&key),
+                    outcome: crate::router::RouteOutcome::Failure,
+                    op_type: Some(crate::node::network_status::OpType::Put),
+                },
+                crate::operations::route_attempt::AttemptFailure::WrongReply,
+                crate::router::dataset::RouteSource::Originator,
+            );
+            return SummaryFirstOutcome::FallThroughExcluding(target_addr);
         }
         NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
             holder_found,
@@ -1365,9 +1384,8 @@ enum ReplyClass {
     /// originator's two `PutSuccess` events for the same tx would
     /// disagree (one populated, one `None`).
     ///
-    /// Deliberately carries no key: the reply's key matched the requested
-    /// INSTANCE id, but its code hash is the peer's to choose, so the driver
-    /// reports the key the caller asked for.
+    /// Carries no key: the reply's key equalled the requested key, so the
+    /// driver reports the key the caller asked for.
     Stored {
         hop_count: usize,
     },
@@ -1396,14 +1414,15 @@ enum ReplyClass {
     Unexpected,
 }
 
-/// `requested` is the contract the PUT is for. A stored-reply for any other
-/// contract is [`ReplyClass::WrongKey`], so nothing (local-access flag,
-/// child subscribe, client response) is keyed by the reply's own key.
-fn classify_reply(requested: &ContractInstanceId, msg: &NetMessage) -> ReplyClass {
+/// `requested` is the full key of the contract the PUT is for (instance id and
+/// code hash, both known to the PUT's originator and relays). A stored-reply
+/// for any other key is [`ReplyClass::WrongKey`], so nothing (local-access
+/// flag, child subscribe, client response) is keyed by the reply's own key.
+fn classify_reply(requested: &ContractKey, msg: &NetMessage) -> ReplyClass {
     match msg {
         NetMessage::V1(NetMessageV1::Put(
             PutMsg::Response { key, .. } | PutMsg::ResponseStreaming { key, .. },
-        )) if !reply_key_matches_request(requested, key) => {
+        )) if !reply_full_key_matches_request(requested, key) => {
             tracing::warn!(
                 requested = %requested,
                 reply_key = %key,
@@ -3065,7 +3084,7 @@ where
         NetMessage::V1(NetMessageV1::Put(
             PutMsg::Response { key: reply_key, .. }
             | PutMsg::ResponseStreaming { key: reply_key, .. },
-        )) if !reply_key_matches_request(key.id(), &reply_key) => {
+        )) if !reply_full_key_matches_request(&key, &reply_key) => {
             tracing::warn!(
                 tx = %incoming_tx,
                 contract = %key,
@@ -3074,11 +3093,10 @@ where
                 phase = "relay_put_reply_key_mismatch",
                 "PUT relay: downstream replied for a different key; reporting this node as the storer"
             );
-            crate::operations::record_relay_route_event(
+            crate::operations::record_relay_wrong_reply(
                 op_manager,
                 next_peer.clone(),
                 crate::ring::Location::from(&key),
-                crate::router::RouteOutcome::Failure,
                 crate::node::network_status::OpType::Put,
             );
             let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
@@ -4873,7 +4891,7 @@ where
             NetMessage::V1(NetMessageV1::Put(
                 PutMsg::Response { key: reply_key, .. }
                 | PutMsg::ResponseStreaming { key: reply_key, .. },
-            )) if !reply_key_matches_request(key.id(), &reply_key) => {
+            )) if !reply_full_key_matches_request(&key, &reply_key) => {
                 tracing::warn!(
                     tx = %incoming_tx,
                     contract = %key,
@@ -4882,12 +4900,16 @@ where
                     "PUT streaming relay: downstream replied for a different key; \
                      reporting this node as the storer"
                 );
+                #[cfg(any(test, feature = "testing"))]
+                crate::operations::reply_key_fault_injection::seam::note_refused_at(
+                    key.id(),
+                    crate::operations::reply_key_fault_injection::seam::SITE_PUT_STREAMING_RELAY,
+                );
                 if let Some(ref peer) = next_hop {
-                    crate::operations::record_relay_route_event(
+                    crate::operations::record_relay_wrong_reply(
                         op_manager,
                         peer.clone(),
                         crate::ring::Location::from(&key),
-                        crate::router::RouteOutcome::Failure,
                         crate::node::network_status::OpType::Put,
                     );
                 }
@@ -5408,7 +5430,7 @@ async fn drive_relay_probe(
         None
     };
 
-    let next_addr = match next_hop {
+    let (next_peer, next_addr) = match next_hop {
         Some(peer) => {
             let hop = hop_ctx.resolve(peer);
             let peer = hop.peer;
@@ -5426,7 +5448,7 @@ async fn drive_relay_probe(
                 .await;
             }
             match peer.socket_addr() {
-                Some(a) => a,
+                Some(a) => (peer, a),
                 None => {
                     return relay_probe_send_response(
                         op_manager,
@@ -5538,8 +5560,14 @@ async fn drive_relay_probe(
         Ok(Ok(NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
             key: reply_key, ..
         }))))
-            if !reply_key_matches_request(key.id(), &reply_key) =>
+            if !reply_full_key_matches_request(&key, &reply_key) =>
         {
+            crate::operations::record_relay_wrong_reply(
+                op_manager,
+                next_peer.clone(),
+                crate::ring::Location::from(&key),
+                crate::node::network_status::OpType::Put,
+            );
             "reply for another key"
         }
         Ok(Ok(NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
@@ -5806,12 +5834,15 @@ mod tests {
 
     /// The contract a stored-reply names, for tests that classify a reply
     /// against its own key.
-    pub(super) fn requested_of(msg: &NetMessage) -> ContractInstanceId {
+    pub(super) fn requested_of(msg: &NetMessage) -> ContractKey {
         match msg {
             NetMessage::V1(NetMessageV1::Put(
                 PutMsg::Response { key, .. } | PutMsg::ResponseStreaming { key, .. },
-            )) => *key.id(),
-            _ => ContractInstanceId::new([0u8; 32]),
+            )) => *key,
+            _ => ContractKey::from_id_and_code(
+                ContractInstanceId::new([0u8; 32]),
+                CodeHash::new([0u8; 32]),
+            ),
         }
     }
 
@@ -6900,65 +6931,111 @@ mod tests {
             })),
         ] {
             assert!(
-                matches!(classify_reply(requested.id(), &msg), ReplyClass::WrongKey),
+                matches!(classify_reply(&requested, &msg), ReplyClass::WrongKey),
                 "a stored-reply for another key must not classify as Stored"
             );
         }
     }
 
-    /// Source pins: the driver classifies against the PUT's own key and maps
-    /// the mismatch to a retry; both relays check the key before they credit
-    /// the hop or bubble a reply upstream.
+    /// A reply with the requested instance id but another code hash is not the
+    /// contract that was PUT: a PUT names the full key, so it is compared in
+    /// full.
+    #[test]
+    fn classify_reply_with_same_instance_but_other_code_hash_is_wrong_key() {
+        let requested = dummy_key();
+        let other_code = ContractKey::from_id_and_code(*requested.id(), CodeHash::new([7u8; 32]));
+        assert_ne!(requested.code_hash(), other_code.code_hash());
+        for msg in [
+            NetMessage::V1(NetMessageV1::Put(PutMsg::Response {
+                id: dummy_tx(),
+                key: other_code,
+                hop_count: 0,
+            })),
+            NetMessage::V1(NetMessageV1::Put(PutMsg::ResponseStreaming {
+                id: dummy_tx(),
+                key: other_code,
+                continue_forwarding: false,
+                hop_count: 0,
+            })),
+        ] {
+            assert!(matches!(
+                classify_reply(&requested, &msg),
+                ReplyClass::WrongKey
+            ));
+        }
+        let same = NetMessage::V1(NetMessageV1::Put(PutMsg::Response {
+            id: dummy_tx(),
+            key: requested,
+            hop_count: 0,
+        }));
+        assert!(matches!(
+            classify_reply(&requested, &same),
+            ReplyClass::Stored { .. }
+        ));
+    }
+
+    /// Source pins, read with comments stripped: the driver classifies
+    /// against the PUT's own key and maps the mismatch to a retry; both
+    /// relays and both probe consumers check the key in their guard arm and
+    /// label the downstream peer `WrongReply` there.
     #[test]
     fn reply_key_comparison_is_applied_by_every_put_consumer() {
+        use crate::contract::source_pin_util::strip_comments;
         let src = include_str!("op_ctx_task.rs");
         let src = src
             .split("#[cfg(test)]\nmod ")
             .next()
             .expect("production source");
+        let code = strip_comments(src);
         assert!(
-            src.contains("classify_reply(self.key.id(), &reply)"),
+            code.contains("classify_reply(&self.key, &reply)"),
             "the originator driver must classify against the PUT's own key"
         );
         assert!(
-            src.contains(
+            code.contains(
                 "ReplyClass::WrongKey => {\n                    self.last_reply_wrong_key = true;\n                    AttemptOutcome::Retry"
             ),
             "a reply for another key must advance to the next peer and flag the hop"
         );
         assert!(
-            src.contains("AttemptOutcome::Terminal((Ok(self.key), Some(hop_count)))"),
+            code.contains("AttemptOutcome::Terminal((Ok(self.key), Some(hop_count)))"),
             "the originator must report the requested key, never the reply's"
         );
-        assert!(
-            src.contains("if !overloaded && !self.last_reply_wrong_key"),
-            "a hop that answered for another key must join the first-pick exclusions"
-        );
-        assert!(
-            src.contains("AttemptFailure::WrongReply"),
-            "a reply for another key is a definite routing failure"
-        );
-        for (anchor, label) in [
+        let squashed: String = code.split_whitespace().collect();
+        for (guard, then, label) in [
             (
-                "PutMsg::Response {\n            key: reply_key,\n            hop_count: downstream_hop_count,",
+                "if!reply_full_key_matches_request(&key,&reply_key)=>{tracing::warn!(tx=%incoming_tx,contract=%key,reply_key=%reply_key,target=%next_addr,",
+                "record_relay_wrong_reply(",
                 "relay",
             ),
             (
-                "PutMsg::Response {\n                key: reply_key,\n                hop_count: downstream_hop_count,",
+                "if!reply_full_key_matches_request(&key,&reply_key)=>{tracing::warn!(tx=%incoming_tx,contract=%key,reply_key=%reply_key,phase=\"relay_put_streaming_reply_key_mismatch\"",
+                "record_relay_wrong_reply(",
                 "streaming relay",
             ),
+            (
+                "if!reply_full_key_matches_request(&key,&reply_key)=>{crate::operations::record_relay_wrong_reply(",
+                "\"replyforanotherkey\"",
+                "relay probe",
+            ),
         ] {
-            let at = src
-                .find(anchor)
-                .unwrap_or_else(|| panic!("{label} bubble arm"));
-            let guard = src[..at]
-                .rfind("reply_key_matches_request(key.id(), &reply_key)")
-                .unwrap_or_else(|| panic!("{label}: no comparison before the bubble arm"));
+            let squashed_guard =
+                squashed.replace("\"reply for another key\"", "\"replyforanotherkey\"");
+            let at = squashed_guard
+                .find(guard)
+                .unwrap_or_else(|| panic!("{label}: guard arm not found"));
+            let tail = &squashed_guard[at..];
+            let arm = &tail[..tail.len().min(1800)];
             assert!(
-                at - guard < 4000,
-                "{label}: the comparison must sit directly before the bubble arm"
+                arm.contains(then),
+                "{label}: the guard arm must label the downstream peer WrongReply"
             );
         }
+        assert!(
+            squashed.contains("if!reply_full_key_matches_request(&key,&reply_key)=>{tracing::debug!(tx=%client_tx,")
+                && squashed.contains("AttemptFailure::WrongReply,crate::router::dataset::RouteSource::Originator,);returnSummaryFirstOutcome::FallThroughExcluding(target_addr);"),
+            "the originator probe must label the peer and exclude it from the full-state pick"
+        );
     }
 
     #[test]
@@ -10674,6 +10751,77 @@ mod streaming_relay_failure_tests {
         );
     }
 
+    /// A downstream reply naming another contract is not an acknowledgement:
+    /// the relay answers upstream with its own key (it stored the contract),
+    /// labels the hop `WrongReply`, and never credits it.
+    ///
+    /// FALSIFY: change `record_relay_wrong_reply` in the streaming relay's
+    /// mismatch arm to a `SuccessUntimed` route event, or delete the arm's
+    /// guard (the other contract's key is then bubbled upstream).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn downstream_reply_for_another_key_is_answered_with_own_key_and_labelled() {
+        let replies: [fn(Transaction) -> NetMessage; 2] = [
+            |tx| {
+                NetMessage::from(PutMsg::Response {
+                    id: tx,
+                    key: contract(b"another contract").key(),
+                    hop_count: 1,
+                })
+            },
+            |tx| {
+                NetMessage::from(PutMsg::ResponseStreaming {
+                    id: tx,
+                    key: contract(b"another contract").key(),
+                    continue_forwarding: false,
+                    hop_count: 1,
+                })
+            },
+        ];
+        for (n, reply) in replies.into_iter().enumerate() {
+            let label = format!("put-stream-downstream-other-key-{n}");
+            let (op_manager, rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store(&label, 3).await;
+            let upstream = peers[0].socket_addr().expect("peer address");
+            let sent = record_sends(rx, Some(reply));
+            let stream_id = StreamId::next();
+            // The sibling tests' contract, so the relay pipes to one hop.
+            let announced = contract(b"put-stream-downstream-error");
+            let bytes = payload(&announced, op_manager.streaming_threshold + 4096);
+            op_manager.orphan_stream_registry().register_test_orphan(
+                upstream,
+                stream_id,
+                complete_stream(stream_id, &bytes),
+            );
+            let (replies, _) = run_relay(
+                &op_manager,
+                &sent,
+                stream_id,
+                announced.key(),
+                bytes.len() as u64,
+                upstream,
+            )
+            .await;
+            let forwarded = forwarded_to(&sent);
+            assert_eq!(forwarded.len(), 1, "{label}: the relay pipes to one hop");
+            assert!(
+                matches!(replies.as_slice(), [PutMsg::Response { key, .. }] if *key == announced.key()),
+                "{label}: one Response carrying this relay's own key, got {replies:?}"
+            );
+            assert!(
+                failure_window(&op_manager).contains(&(Some(forwarded[0]), 1.0)),
+                "{label}: the hop is labelled a failure: {:?}",
+                failure_window(&op_manager)
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .wrong_reply_route_failure_count(crate::node::network_status::OpType::Put),
+                1,
+                "{label}: counted as WrongReply"
+            );
+        }
+    }
+
     /// ANT-2026-K0YQ8CG4: a downstream that answers the overload cause gets
     /// the same best-effort Response upstream, but its hop is NOT labelled a
     /// failure: declining work under load is not a routing failure.
@@ -10837,6 +10985,8 @@ mod relay_probe_failure_tests {
         NeverAnswers,
         /// Something other than a `ProbeResponse` comes back.
         WrongReply,
+        /// A `ProbeResponse` for another contract reports a holder.
+        OtherKeyProbe,
     }
 
     fn upstream() -> SocketAddr {
@@ -10882,6 +11032,21 @@ mod relay_probe_failure_tests {
                         })
                         .expect("the forward's waiter accepts its reply"),
                     Downstream::NeverAnswers => held.push(reply_tx),
+                    Downstream::OtherKeyProbe => reply_tx
+                        .try_send(WaiterReply::Reply(NetMessage::from(
+                            PutMsg::ProbeResponse {
+                                id: *msg.id(),
+                                key: ContractKey::from_id_and_code(
+                                    ContractInstanceId::new([59u8; 32]),
+                                    CodeHash::new([39u8; 32]),
+                                ),
+                                holder_found: true,
+                                hop_count: 1,
+                                holder_summary: Some(StateSummary::from(vec![2u8; 16])),
+                                reverse_delta: None,
+                            },
+                        )))
+                        .expect("the forward's waiter accepts its reply"),
                     Downstream::WrongReply => reply_tx
                         .try_send(WaiterReply::Reply(NetMessage::from(
                             PutMsg::ForwardingAck {
@@ -11020,6 +11185,44 @@ mod relay_probe_failure_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn relay_answers_no_holder_when_downstream_replies_wrongly() {
         assert_immediate_no_holder(Downstream::WrongReply).await;
+    }
+
+    /// A downstream probe reply naming another contract is not passed upstream
+    /// as a holder: the relay answers no-holder and labels the hop `WrongReply`.
+    ///
+    /// FALSIFY: delete the `reply_full_key_matches_request` guard arm in
+    /// `drive_relay_probe` (the holder claim is then passed upstream).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_answers_no_holder_and_labels_a_probe_reply_for_another_key() {
+        let label = "relay-probe-other-key";
+        let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 1).await;
+        let next_hop = peers[0].socket_addr().expect("peer address");
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(next_hop, Some(PROBE_CAPABLE_VERSION));
+        let sent = stub_event_loop(rx, Downstream::OtherKeyProbe);
+        let tx = Transaction::new::<PutMsg>();
+        drive_relay_probe(
+            &op_manager,
+            tx,
+            key(),
+            StateSummary::from(vec![1u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream(),
+        )
+        .await
+        .expect("answering upstream is the relay's success path");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_single_no_holder("OtherKeyProbe", &upstream_replies(&sent, tx));
+        assert_eq!(
+            op_manager
+                .ring
+                .wrong_reply_route_failure_count(crate::node::network_status::OpType::Put),
+            1,
+            "the downstream hop is labelled WrongReply"
+        );
     }
 
     /// A relay whose downstream never answers gives up and answers no-holder
@@ -12112,6 +12315,8 @@ mod overloaded_first_hop_failover_tests {
     enum Answer {
         Overloaded,
         Stored,
+        /// A stored-reply naming another contract.
+        OtherKey,
     }
 
     /// Play the event loop. A client attempt (a `PutMsg::Request` with no
@@ -12184,6 +12389,14 @@ mod overloaded_first_hop_failover_tests {
                                 key: contract.key(),
                                 hop_count: 1,
                             }),
+                            Answer::OtherKey => NetMessage::from(PutMsg::Response {
+                                id: *id,
+                                key: crate::operations::test_utils::make_test_contract(
+                                    b"another contract",
+                                )
+                                .key(),
+                                hop_count: 1,
+                            }),
                         };
                         if let Some(waiter) = waiters.remove(msg.id()) {
                             waiter
@@ -12250,6 +12463,46 @@ mod overloaded_first_hop_failover_tests {
             forwards[1].1
         );
         assert!(store.lock().is_some(), "the loopback stored the local copy");
+    }
+
+    /// A first hop that answers for another contract is skipped on the next
+    /// attempt, and the client is told the requested key, not the reply's.
+    ///
+    /// FALSIFY: drop `&& !self.last_reply_wrong_key` from
+    /// `PutRetryDriver::on_not_found_hop` (the loopback may re-pick the same
+    /// peer: this test fails when it does).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_wrong_key_first_hop_is_skipped_on_the_next_attempt() {
+        let label = "put-wrong-key-failover";
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 4).await;
+        let first_hops = serve_through_loopback(op_manager.clone(), rx, |attempt| {
+            if attempt == 0 {
+                Answer::OtherKey
+            } else {
+                Answer::Stored
+            }
+        });
+        let outcome = client_put(&op_manager, label).await;
+        let hops: Vec<SocketAddr> = first_hops.lock().iter().map(|(hop, _)| *hop).collect();
+        assert!(
+            matches!(
+                &outcome,
+                DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+                    ContractResponse::PutResponse { key }
+                ))) if *key == crate::operations::test_utils::make_test_contract(label.as_bytes()).key()
+            ),
+            "the second hop's reply completes the PUT under the requested key: {hops:?}"
+        );
+        assert_eq!(hops.len(), 2, "one retry: {hops:?}");
+        assert_ne!(hops[0], hops[1], "the retry must not re-pick that peer");
+        assert_eq!(
+            op_manager
+                .ring
+                .wrong_reply_route_failure_count(crate::node::network_status::OpType::Put),
+            1,
+            "the reply for another key is labelled WrongReply, once"
+        );
     }
 
     /// (b) Every first hop answers the overload cause, with more candidates

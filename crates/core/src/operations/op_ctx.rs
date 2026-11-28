@@ -421,6 +421,24 @@ pub(crate) fn reply_key_matches_request(
     matches
 }
 
+/// [`reply_key_matches_request`] for a request that names the full contract
+/// key (instance id and code hash), as a PUT does. A reply with the same
+/// instance id but another code hash does not match. (`ContractKey`'s `==`
+/// compares the instance id only, so the code hash is compared explicitly.)
+#[inline]
+pub(crate) fn reply_full_key_matches_request(
+    requested: &freenet_stdlib::prelude::ContractKey,
+    reply_key: &freenet_stdlib::prelude::ContractKey,
+) -> bool {
+    let matches =
+        reply_key.id() == requested.id() && reply_key.code_hash() == requested.code_hash();
+    #[cfg(any(test, feature = "testing"))]
+    if !matches {
+        crate::operations::reply_key_fault_injection::seam::note_refused(requested.id());
+    }
+    matches
+}
+
 /// What `classify` returns for each terminal reply.
 #[allow(dead_code)] // Retry used by SUBSCRIBE; all variants needed for future ops
 pub(crate) enum AttemptOutcome<T> {

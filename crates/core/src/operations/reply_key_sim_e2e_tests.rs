@@ -1,11 +1,10 @@
 //! Simulation coverage for a neighbour that answers a request with a different
 //! contract key than the one requested.
 //!
-//! Every node except the requester and the gateway answers the contract under
-//! test with another contract's key (`reply_key_fault_injection`), and the
-//! gateway holds the contract honestly. The requester must end up with the
-//! requested contract from the honest candidate, and nothing may be hosted,
-//! subscribed or stored under the key the dishonest neighbours claimed.
+//! In each scenario `reply_key_fault_injection` makes some nodes answer the
+//! contract under test with another contract's key, while the gateway holds
+//! the contract. The requester must end up with the requested contract, and
+//! nothing may be hosted, subscribed or stored under the substituted key.
 //!
 //! The module name carries `sim_e2e_tests` so the simulation job's filter
 //! (`test(sim_e2e_tests)`) selects these.
@@ -35,21 +34,34 @@ struct Topo {
     nodes: usize,
     max_connections: usize,
     min_connections: usize,
-    liars: Vec<usize>,
+    mismatch_nodes: Vec<usize>,
     /// Payloads above this many bytes are streamed (off in every simulation
     /// unless set).
     streaming_threshold: Option<usize>,
+    /// Also apply the rule to the gateway, so a reply from whichever node
+    /// answers passes through it (control runs).
+    gateway_rule: bool,
 }
 
 impl Topo {
-    /// Everyone is connected to everyone; nodes 2..=4 lie.
+    /// [`Self::direct`] with the rule on every node that can answer. For
+    /// control runs whose rule leaves the key naming the requested contract.
+    fn control() -> Self {
+        Self {
+            gateway_rule: true,
+            ..Self::direct()
+        }
+    }
+
+    /// Everyone is connected to everyone; nodes 2..=4 answer with another key.
     fn direct() -> Self {
         Self {
             nodes: NODES,
             max_connections: 10,
             min_connections: 2,
-            liars: (2..=NODES).collect(),
+            mismatch_nodes: (2..=NODES).collect(),
             streaming_threshold: None,
+            gateway_rule: false,
         }
     }
 }
@@ -83,15 +95,15 @@ struct Scenario {
     network: String,
     requested: ContractKey,
     claimed: ContractKey,
-    liars: Vec<std::net::SocketAddr>,
+    mismatch_nodes: Vec<std::net::SocketAddr>,
     nodes: usize,
     requester_addr: std::net::SocketAddr,
 }
 
 impl Scenario {
-    /// Route events the requester recorded against the dishonest neighbours
+    /// Route events the requester recorded against the mismatching neighbours
     /// for the requested contract, as (is_success, op_type).
-    fn liar_route_outcomes(&self) -> Vec<bool> {
+    fn mismatch_node_route_outcomes(&self) -> Vec<bool> {
         let location = crate::ring::Location::from(self.requested.id());
         self.logs
             .iter()
@@ -101,7 +113,7 @@ impl Scenario {
                         && re
                             .peer
                             .socket_addr()
-                            .is_some_and(|a| self.liars.contains(&a)) =>
+                            .is_some_and(|a| self.mismatch_nodes.contains(&a)) =>
                 {
                     l.kind.route_outcome_is_success()
                 }
@@ -110,20 +122,20 @@ impl Scenario {
             .collect()
     }
 
-    /// A dishonest neighbour that answered with another key is never credited
+    /// A mismatching neighbour that answered with another key is never credited
     /// with a route success for the contract.
-    /// No honest node put the claimed key on the wire.
-    fn assert_no_honest_node_forwarded_the_lie(&self) {
+    /// No correct node put the claimed key on the wire.
+    fn assert_no_other_node_forwarded_the_claimed_key(&self) {
         assert_eq!(
             seam::claimed_key_forwarded(self.requested.id()),
             0,
-            "an honest node passed a reply carrying the claimed key to its upstream"
+            "a correct node passed a reply carrying the claimed key to its upstream"
         );
     }
 
-    fn assert_liars_get_no_route_success(&self) {
-        self.assert_no_honest_node_forwarded_the_lie();
-        // An accepted lie is reported against the key the reply NAMES, so no
+    fn assert_mismatch_nodes_get_no_route_success(&self) {
+        self.assert_no_other_node_forwarded_the_claimed_key();
+        // An accepted wrong-key reply is reported against the key the reply NAMES, so no
         // route event for the claimed contract may exist at all.
         let claimed_location = crate::ring::Location::from(self.claimed.id());
         let recorded_for_claimed: Vec<_> = self
@@ -138,10 +150,10 @@ impl Scenario {
             .collect();
         assert!(
             recorded_for_claimed.is_empty(),
-            "a route outcome was recorded for the key a dishonest neighbour claimed: \
+            "a route outcome was recorded for the key a mismatching neighbour claimed: \
              {recorded_for_claimed:?}"
         );
-        let outcomes = self.liar_route_outcomes();
+        let outcomes = self.mismatch_node_route_outcomes();
         assert!(
             !outcomes.iter().any(|ok| *ok),
             "a neighbour that answered with another key was credited with a route success: {outcomes:?}"
@@ -174,59 +186,95 @@ impl Scenario {
         txs.len()
     }
 
-    /// No honest node ever sends a PUT response for the claimed key: a relay
-    /// that received a lying reply answers upstream as the storer, with its
+    /// No correct node ever sends a PUT response for the claimed key: a relay
+    /// that received a mismatching reply answers upstream as the storer, with its
     /// own (requested) key.
-    fn assert_honest_nodes_never_answer_for_claimed_key(&self) {
+    fn assert_other_nodes_never_answer_for_claimed_key(&self) {
         for l in &self.logs {
             if let EventKind::Put(crate::tracing::event_kind::PutEvent::ResponseSent {
                 key, ..
             }) = &l.kind
             {
                 let sender = l.peer_id.socket_addr();
-                if self.liars.contains(&sender) {
+                if self.mismatch_nodes.contains(&sender) {
                     continue;
                 }
                 assert_ne!(
                     key.id(),
                     self.claimed.id(),
-                    "an honest node answered a PUT for the key a dishonest neighbour claimed"
+                    "a correct node answered a PUT for the key a mismatching neighbour claimed"
                 );
             }
         }
     }
 
-    /// The requester has no direct connection to a dishonest node, so every
-    /// request that reaches one is forwarded by an honest relay.
-    fn assert_requester_is_not_adjacent_to_a_liar(&self) {
+    /// The requester has no direct connection to a mismatching node, so every
+    /// request that reaches one is forwarded by a correct relay.
+    fn assert_requester_is_not_adjacent_to_a_mismatch_node(&self) {
         let ring = self.result.node_rings.get(&self.requester()).expect("ring");
         let connected = ring.connection_manager.connected_peer_addrs();
         assert!(
-            !connected.iter().any(|a| self.liars.contains(a)),
-            "precondition: the requester must reach the dishonest node through a relay; \
-             connected to {connected:?}, liars {:?}",
-            self.liars
+            !connected.iter().any(|a| self.mismatch_nodes.contains(a)),
+            "precondition: the requester must reach the mismatching node through a relay; \
+             connected to {connected:?}, mismatch_nodes {:?}",
+            self.mismatch_nodes
         );
     }
 
-    /// A node recorded a reply for another key as a definite routing failure
-    /// for this operation type (a `NotFound` label for an unproven contract
-    /// would count as untrained instead).
-    fn assert_wrong_reply_labelled(&self, op: crate::node::network_status::OpType) {
-        let counted: u64 = self
+    /// `label`'s node recorded a reply for another key as a definite routing
+    /// failure for this operation type (a `NotFound` label for an unproven
+    /// contract would count as untrained instead).
+    fn assert_wrong_reply_labelled_by(
+        &self,
+        op: crate::node::network_status::OpType,
+        label: &NodeLabel,
+    ) {
+        let counted = self
             .result
             .node_rings
-            .values()
-            .map(|ring| ring.wrong_reply_route_failure_count(op))
-            .sum();
+            .get(label)
+            .map_or(0, |ring| ring.wrong_reply_route_failure_count(op));
         assert!(
             counted >= 1,
-            "a {op:?} reply for another key must be recorded as a routing failure"
+            "{label:?} must record a {op:?} reply for another key as a routing failure"
         );
     }
 
-    /// The honest gateway holds the contract's state: the PUT reached an
-    /// honest node, not only the requester's own store.
+    /// A forwarding node (neither the requester nor a mismatching node)
+    /// recorded the failure, and the requester did not: it received the
+    /// relay's own answer, not the mismatching reply.
+    fn assert_wrong_reply_labelled_by_a_relay(&self, op: crate::node::network_status::OpType) {
+        let requester = self.requester();
+        let relay_counts: Vec<(NodeLabel, u64)> = self
+            .result
+            .node_rings
+            .iter()
+            .filter(|(label, ring)| {
+                **label != requester
+                    && !ring
+                        .connection_manager
+                        .get_own_addr()
+                        .is_some_and(|a| self.mismatch_nodes.contains(&a))
+            })
+            .map(|(label, ring)| (label.clone(), ring.wrong_reply_route_failure_count(op)))
+            .collect();
+        assert!(
+            relay_counts.iter().any(|(_, n)| *n >= 1),
+            "a forwarding node must record a {op:?} reply for another key as a routing \
+             failure: {relay_counts:?}"
+        );
+        assert_eq!(
+            self.result
+                .node_rings
+                .get(&requester)
+                .map_or(0, |ring| ring.wrong_reply_route_failure_count(op)),
+            0,
+            "the requester received the relay's answer, not the mismatching reply"
+        );
+    }
+
+    /// The correct gateway holds the contract's state: the PUT reached an
+    /// correct node, not only the requester's own store.
     fn gateway_stored_requested(&self) -> bool {
         self.result
             .node_storages
@@ -250,12 +298,12 @@ impl Scenario {
         for label in self.every_label() {
             assert!(
                 !self.result.is_node_hosting(&label, &self.claimed),
-                "{label:?} hosts the key a dishonest neighbour claimed"
+                "{label:?} hosts the key a mismatching neighbour claimed"
             );
             if let Some(storage) = self.result.node_storages.get(&label) {
                 assert!(
                     storage.get_stored_state(&self.claimed).is_none(),
-                    "{label:?} stored state under the key a dishonest neighbour claimed"
+                    "{label:?} stored state under the key a mismatching neighbour claimed"
                 );
             }
             if let Some(ring) = self.result.node_rings.get(&label) {
@@ -323,13 +371,19 @@ fn run(
     let sim_requester_addr = sim
         .node_address(&NodeLabel::node(&network, 1))
         .expect("requester has an address");
-    let mut liars = Vec::new();
-    for &n in &topo.liars {
+    let mut mismatch_nodes = Vec::new();
+    for &n in &topo.mismatch_nodes {
         let addr = sim
             .node_address(&NodeLabel::node(&network, n))
             .expect("node has an address");
         seam::answer_with_other_key(addr, *requested.id(), claimed);
-        liars.push(addr);
+        mismatch_nodes.push(addr);
+    }
+    if topo.gateway_rule {
+        let addr = sim
+            .node_address(&NodeLabel::gateway(&network, 0))
+            .expect("gateway has an address");
+        seam::answer_with_other_key(addr, *requested.id(), claimed);
     }
 
     let ops = operations(&network);
@@ -348,7 +402,7 @@ fn run(
         network,
         requested,
         claimed,
-        liars,
+        mismatch_nodes,
         nodes: topo.nodes,
         requester_addr: sim_requester_addr,
     }
@@ -379,8 +433,8 @@ fn get_ops(
     ops
 }
 
-/// The gateway (honest) and every dishonest node hold a demandless hosted copy (a subscribed seed would broadcast it to the requester, which would then answer its own GET), so a
-/// dishonest node has a body to answer with. The requester does not.
+/// The gateway (correct) and every mismatching node hold a demandless hosted copy (a subscribed seed would broadcast it to the requester, which would then answer its own GET), so a
+/// mismatching node has a body to answer with. The requester does not.
 fn seed_gateway_and(
     holders: &[usize],
     network: &str,
@@ -406,10 +460,12 @@ fn seed_gateway_and(
     ops
 }
 
-fn assert_get_recovered(s: &Scenario) {
+/// `by_requester`: the requester asked the mismatching node itself (direct
+/// topology), so it records the failure; otherwise a relay does.
+fn assert_get_recovered(s: &Scenario, by_requester: bool) {
     assert!(
         seam::replies_rewritten(s.requested.id()) > 0,
-        "precondition: a dishonest neighbour must have answered, or this run proves nothing"
+        "precondition: a mismatching neighbour must have answered, or this run proves nothing"
     );
     assert!(
         seam::replies_refused(s.requested.id()) > 0,
@@ -423,7 +479,7 @@ fn assert_get_recovered(s: &Scenario) {
         .and_then(|st| st.get_stored_state(&s.requested));
     assert!(
         stored.is_some(),
-        "the requester must obtain the requested contract from the honest candidate; \
+        "the requester must obtain the requested contract from the correct candidate; \
          client GET outcomes: {:?}",
         s.client_get_outcomes()
     );
@@ -435,26 +491,37 @@ fn assert_get_recovered(s: &Scenario) {
         s.client_get_outcomes()
     );
     // A retry never re-asks a neighbour that already answered for another
-    // key while an honest candidate exists: every liar answered at most once.
-    for liar in &s.liars {
+    // key while a correct candidate exists: every mismatch_node answered at most once.
+    for mismatch_node in &s.mismatch_nodes {
         let n: usize = [seam::GET_RESPONSE, seam::GET_STREAMING]
             .iter()
-            .map(|v| seam::replies_rewritten_between(s.requested.id(), v, *liar, s.requester_addr))
+            .map(|v| {
+                seam::replies_rewritten_between(
+                    s.requested.id(),
+                    v,
+                    *mismatch_node,
+                    s.requester_addr,
+                )
+            })
             .sum();
         assert!(
             n <= 1,
-            "a GET re-asked {liar} after it answered for another key ({n} lying replies)"
+            "a GET re-asked {mismatch_node} after it answered for another key ({n} mismatching replies)"
         );
     }
-    s.assert_wrong_reply_labelled(crate::node::network_status::OpType::Get);
+    if by_requester {
+        s.assert_wrong_reply_labelled_by(crate::node::network_status::OpType::Get, &requester);
+    } else {
+        s.assert_wrong_reply_labelled_by_a_relay(crate::node::network_status::OpType::Get);
+    }
     s.assert_nothing_under_claimed_key();
-    s.assert_liars_get_no_route_success();
+    s.assert_mismatch_nodes_get_no_route_success();
 }
 
 /// An inline Found for another key is a failed attempt: the requester asks the
 /// next candidate and succeeds.
 #[test_log::test]
-fn get_inline_found_for_another_key_advances_to_the_honest_candidate() {
+fn get_inline_found_for_another_key_advances_to_the_matching_candidate() {
     const SEED: u64 = 0x6880_0001_0001;
     let (contract, claimed) = contract_pair(0xA1);
     let requested = contract.key();
@@ -467,20 +534,20 @@ fn get_inline_found_for_another_key_advances_to_the_honest_candidate() {
         claimed,
         |network| {
             get_ops(
-                &Topo::direct().liars,
+                &Topo::direct().mismatch_nodes,
                 network,
                 contract,
                 SimOperation::create_test_state(0xA1),
             )
         },
     );
-    assert_get_recovered(&s);
+    assert_get_recovered(&s, true);
     seam::clear(requested.id());
 }
 
 /// The same with a state large enough to be answered as a stream.
 #[test_log::test]
-fn get_streaming_header_for_another_key_advances_to_the_honest_candidate() {
+fn get_streaming_header_for_another_key_advances_to_the_matching_candidate() {
     const SEED: u64 = 0x6880_0001_0002;
     let (contract, claimed) = contract_pair(0xA2);
     let requested = contract.key();
@@ -496,7 +563,7 @@ fn get_streaming_header_for_another_key_advances_to_the_honest_candidate() {
         claimed,
         |network| {
             get_ops(
-                &Topo::direct().liars,
+                &Topo::direct().mismatch_nodes,
                 network,
                 contract,
                 SimOperation::create_large_state(300 * 1024, 0xA2),
@@ -505,19 +572,19 @@ fn get_streaming_header_for_another_key_advances_to_the_honest_candidate() {
     );
     assert!(
         seam::replies_rewritten_as(requested.id(), seam::GET_STREAMING) >= 1,
-        "precondition: a lying streaming GET header must have been sent"
+        "precondition: a mismatching streaming GET header must have been sent"
     );
-    assert_get_recovered(&s);
+    assert_get_recovered(&s, true);
     seam::clear(requested.id());
 }
 
 /// A `Subscribed` for another key is a failed attempt: the requester ends up
-/// subscribed to the requested contract through the honest candidate, and no
+/// subscribed to the requested contract through the correct candidate, and no
 /// lease, interest or body fetch exists under the claimed key.
 #[test_log::test]
-fn subscribe_reply_for_another_key_advances_to_the_honest_candidate() {
+fn subscribe_reply_for_another_key_advances_to_the_matching_candidate() {
     // The contract id decides which peer the requester asks first; this one
-    // reaches a dishonest neighbour before the honest gateway (checked by the
+    // reaches a mismatching neighbour before the correct gateway (checked by the
     // precondition below, so a topology change fails loudly).
     const SEED: u64 = 0x6880_0001_0003;
     const CONTRACT_SEED: u8 = 0x02;
@@ -532,7 +599,7 @@ fn subscribe_reply_for_another_key_advances_to_the_honest_candidate() {
         claimed,
         |network| {
             let mut ops = seed_gateway_and(
-                &Topo::direct().liars,
+                &Topo::direct().mismatch_nodes,
                 network,
                 &contract,
                 &SimOperation::create_test_state(CONTRACT_SEED),
@@ -561,7 +628,7 @@ fn subscribe_reply_for_another_key_advances_to_the_honest_candidate() {
     );
     assert!(
         seam::replies_rewritten(requested.id()) > 0,
-        "precondition: a dishonest neighbour must have answered"
+        "precondition: a mismatching neighbour must have answered"
     );
     assert!(
         seam::replies_refused(requested.id()) > 0,
@@ -576,9 +643,12 @@ fn subscribe_reply_for_another_key_advances_to_the_honest_candidate() {
         ring.is_subscribed(&requested) || ring.is_receiving_updates(&requested),
         "the requester must end up subscribed to the requested contract"
     );
-    s.assert_wrong_reply_labelled(crate::node::network_status::OpType::Subscribe);
+    s.assert_wrong_reply_labelled_by(
+        crate::node::network_status::OpType::Subscribe,
+        &s.requester(),
+    );
     s.assert_nothing_under_claimed_key();
-    s.assert_liars_get_no_route_success();
+    s.assert_mismatch_nodes_get_no_route_success();
     seam::clear(requested.id());
 }
 
@@ -610,7 +680,7 @@ fn put_reply_for_another_key_is_not_accepted() {
     );
     assert!(
         seam::replies_rewritten(requested.id()) > 0,
-        "precondition: a dishonest neighbour must have answered"
+        "precondition: a mismatching neighbour must have answered"
     );
     assert!(
         seam::replies_refused(requested.id()) > 0,
@@ -622,31 +692,31 @@ fn put_reply_for_another_key_is_not_accepted() {
         .get(&s.requester())
         .and_then(|st| st.get_stored_state(&requested));
     assert!(stored.is_some(), "the requester holds the contract it PUT");
-    // Every non-requester node but the gateway lies, so the PUT only
-    // completes by recovering through the honest gateway, and each liar is
+    // Every non-requester node but the gateway mismatches, so the PUT only
+    // completes by recovering through the correct gateway, and each mismatch_node is
     // asked at most once on the way (the answering hop is excluded from the
     // next first-hop pick).
     assert!(
         s.gateway_stored_requested(),
-        "the PUT must recover through the honest gateway"
+        "the PUT must recover through the correct gateway"
     );
     let mut answered_requester = 0;
-    for liar in &s.liars {
+    for mismatch_node in &s.mismatch_nodes {
         let n = seam::replies_rewritten_between(
             requested.id(),
             seam::PUT_RESPONSE,
-            *liar,
+            *mismatch_node,
             s.requester_addr,
         );
         assert!(
             n <= 1,
-            "{liar} was asked as first hop {n} times and answered for another key each time"
+            "{mismatch_node} was asked as first hop {n} times and answered for another key each time"
         );
         answered_requester += n;
     }
     assert!(
         answered_requester >= 1,
-        "precondition: a lying first hop must have answered the requester directly"
+        "precondition: a mismatching first hop must have answered the requester directly"
     );
     assert!(
         s.requester_put_attempts() >= 2,
@@ -654,45 +724,46 @@ fn put_reply_for_another_key_is_not_accepted() {
          but the requester made {} attempt(s)",
         s.requester_put_attempts()
     );
-    s.assert_wrong_reply_labelled(crate::node::network_status::OpType::Put);
-    s.assert_honest_nodes_never_answer_for_claimed_key();
+    s.assert_wrong_reply_labelled_by(crate::node::network_status::OpType::Put, &s.requester());
+    s.assert_other_nodes_never_answer_for_claimed_key();
     s.assert_nothing_under_claimed_key();
-    s.assert_liars_get_no_route_success();
+    s.assert_mismatch_nodes_get_no_route_success();
     seam::clear(requested.id());
 }
 
 // ---------------------------------------------------------------------------
-// Relay forwarding: the dishonest node is reached through an honest relay.
+// Relay forwarding: the mismatching node is reached through a correct relay.
 // ---------------------------------------------------------------------------
 
-/// Six nodes, each connected to at most three others, one dishonest node
-/// (node `liar`) that holds the contract and answers with another key. The
-/// gateway holds it honestly. The requester must not be adjacent to the liar,
-/// so a request that reaches it is forwarded by an honest relay, which must
-/// treat the lying reply as a failed attempt.
-fn relay_topo(liar: usize) -> Topo {
+/// Six nodes, each connected to at most three others, one mismatching node
+/// (node `mismatch_node`) that holds the contract and answers with another key. The
+/// gateway holds it. The requester must not be adjacent to the mismatching node,
+/// so a request that reaches it is forwarded by a correct relay, which must
+/// treat the mismatching reply as a failed attempt.
+fn relay_topo(mismatch_node: usize) -> Topo {
     Topo {
         nodes: 6,
         max_connections: 3,
         min_connections: 2,
-        liars: vec![liar],
+        mismatch_nodes: vec![mismatch_node],
         streaming_threshold: None,
+        gateway_rule: false,
     }
 }
 
 #[test_log::test]
-fn relay_subscribe_forwarding_to_a_lying_hop_does_not_subscribe_under_its_key() {
-    // The seed and the dishonest node's index are chosen so that the request
+fn relay_subscribe_forwarding_to_a_mismatching_hop_does_not_subscribe_under_its_key() {
+    // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
     let seed: u64 = 0x0688_0000_2003;
-    let liar: usize = 6;
-    let topo = relay_topo(liar);
+    let mismatch_node: usize = 6;
+    let topo = relay_topo(mismatch_node);
     let (contract, claimed) = contract_pair(0xB1);
     let requested = contract.key();
     seam::clear(requested.id());
     let s = run("relay-sub", seed, &topo, requested, claimed, |network| {
         let mut ops = seed_gateway_and(
-            &topo.liars,
+            &topo.mismatch_nodes,
             network,
             &contract,
             &SimOperation::create_test_state(0xB1),
@@ -717,28 +788,28 @@ fn relay_subscribe_forwarding_to_a_lying_hop_does_not_subscribe_under_its_key() 
     });
     assert!(
         seam::replies_rewritten(requested.id()) > 0,
-        "precondition: the dishonest node must have answered"
+        "precondition: the mismatching node must have answered"
     );
-    s.assert_requester_is_not_adjacent_to_a_liar();
-    s.assert_wrong_reply_labelled(crate::node::network_status::OpType::Subscribe);
+    s.assert_requester_is_not_adjacent_to_a_mismatch_node();
+    s.assert_wrong_reply_labelled_by_a_relay(crate::node::network_status::OpType::Subscribe);
     s.assert_nothing_under_claimed_key();
-    s.assert_liars_get_no_route_success();
+    s.assert_mismatch_nodes_get_no_route_success();
     seam::clear(requested.id());
 }
 
 #[test_log::test]
-fn relay_get_forwarding_to_a_lying_hop_is_a_failed_attempt() {
-    // The seed and the dishonest node's index are chosen so that the request
+fn relay_get_forwarding_to_a_mismatching_hop_is_a_failed_attempt() {
+    // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
     let seed: u64 = 0x6880_0002_0003;
-    let liar: usize = 4;
-    let topo = relay_topo(liar);
+    let mismatch_node: usize = 4;
+    let topo = relay_topo(mismatch_node);
     let (contract, claimed) = contract_pair(0xB2);
     let requested = contract.key();
     seam::clear(requested.id());
     let s = run("relay-get", seed, &topo, requested, claimed, |network| {
         get_ops(
-            &topo.liars,
+            &topo.mismatch_nodes,
             network,
             contract,
             SimOperation::create_test_state(0xB2),
@@ -746,20 +817,20 @@ fn relay_get_forwarding_to_a_lying_hop_is_a_failed_attempt() {
     });
     assert!(
         seam::replies_rewritten(requested.id()) > 0,
-        "precondition: the dishonest node must have answered"
+        "precondition: the mismatching node must have answered"
     );
-    s.assert_requester_is_not_adjacent_to_a_liar();
-    assert_get_recovered(&s);
+    s.assert_requester_is_not_adjacent_to_a_mismatch_node();
+    assert_get_recovered(&s, false);
     seam::clear(requested.id());
 }
 
 #[test_log::test]
-fn relay_put_forwarding_to_a_lying_hop_is_answered_as_the_storer() {
-    // The seed and the dishonest node's index are chosen so that the request
+fn relay_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
+    // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
     let seed: u64 = 0x0688_0000_2003;
-    let liar: usize = 6;
-    let topo = relay_topo(liar);
+    let mismatch_node: usize = 6;
+    let topo = relay_topo(mismatch_node);
     let (contract, claimed) = contract_pair(0x66);
     let requested = contract.key();
     seam::clear(requested.id());
@@ -775,14 +846,14 @@ fn relay_put_forwarding_to_a_lying_hop_is_answered_as_the_storer() {
     });
     assert!(
         seam::replies_rewritten(requested.id()) > 0,
-        "precondition: the dishonest node must have answered"
+        "precondition: the mismatching node must have answered"
     );
-    s.assert_requester_is_not_adjacent_to_a_liar();
-    // The lie must be a PUT reply (not only a probe reply), received by an
-    // honest relay, which answers as the storer instead of passing it on.
+    s.assert_requester_is_not_adjacent_to_a_mismatch_node();
+    // The mismatching reply must be a PUT reply (not only a probe reply), received by an
+    // correct relay, which answers as the storer instead of passing it on.
     assert!(
         seam::replies_rewritten_as(requested.id(), seam::PUT_RESPONSE) >= 1,
-        "precondition: a lying PUT Response must have reached an honest relay"
+        "precondition: a mismatching PUT Response must have reached a correct relay"
     );
     assert_eq!(
         s.requester_put_attempts(),
@@ -791,23 +862,24 @@ fn relay_put_forwarding_to_a_lying_hop_is_answered_as_the_storer() {
     );
     assert!(
         seam::replies_refused(requested.id()) >= 1,
-        "the relay must have refused the lying reply at the shared comparison"
+        "the relay must have refused the mismatching reply at the shared comparison"
     );
-    s.assert_honest_nodes_never_answer_for_claimed_key();
+    s.assert_wrong_reply_labelled_by_a_relay(crate::node::network_status::OpType::Put);
+    s.assert_other_nodes_never_answer_for_claimed_key();
     s.assert_nothing_under_claimed_key();
-    s.assert_liars_get_no_route_success();
+    s.assert_mismatch_nodes_get_no_route_success();
     seam::clear(requested.id());
 }
 
 /// The same through the streaming relay path: a state above the streaming
-/// threshold, so the lying reply is a streaming-path PUT reply.
+/// threshold, so the mismatching reply is a streaming-path PUT reply.
 #[test_log::test]
-fn relay_streaming_put_forwarding_to_a_lying_hop_is_answered_as_the_storer() {
+fn relay_streaming_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
     let seed: u64 = 0x0688_0000_2003;
-    let liar: usize = 6;
+    let mismatch_node: usize = 6;
     let topo = Topo {
         streaming_threshold: Some(STREAMING_THRESHOLD),
-        ..relay_topo(liar)
+        ..relay_topo(mismatch_node)
     };
     let (contract, claimed) = contract_pair(0x75);
     let requested = contract.key();
@@ -829,20 +901,27 @@ fn relay_streaming_put_forwarding_to_a_lying_hop_is_answered_as_the_storer() {
             )]
         },
     );
-    s.assert_requester_is_not_adjacent_to_a_liar();
-    let lies = seam::replies_rewritten_as(requested.id(), seam::PUT_STREAMING)
-        + seam::replies_rewritten_as(requested.id(), seam::PUT_RESPONSE);
+    s.assert_requester_is_not_adjacent_to_a_mismatch_node();
     assert!(
-        lies >= 1,
-        "precondition: a lying streaming-path PUT reply must have reached an honest relay"
+        seam::replies_rewritten(requested.id()) >= 1,
+        "precondition: the mismatching node must have answered"
     );
+    // The streaming relay's own arm acted on the reply (counted at that arm,
+    // not at the shared comparison every site uses), and the originator needed
+    // one attempt because the relay answered as the storer.
     assert!(
-        seam::replies_refused(requested.id()) >= 1,
-        "the streaming relay must have refused the lying reply"
+        seam::refused_at(requested.id(), seam::SITE_PUT_STREAMING_RELAY) >= 1,
+        "the streaming PUT relay must have refused the mismatching reply in its own arm"
     );
-    s.assert_honest_nodes_never_answer_for_claimed_key();
+    assert_eq!(
+        s.requester_put_attempts(),
+        1,
+        "the relay answers as the storer, so the originator needs exactly one attempt"
+    );
+    s.assert_wrong_reply_labelled_by_a_relay(crate::node::network_status::OpType::Put);
+    s.assert_other_nodes_never_answer_for_claimed_key();
     s.assert_nothing_under_claimed_key();
-    s.assert_liars_get_no_route_success();
+    s.assert_mismatch_nodes_get_no_route_success();
     seam::clear(requested.id());
 }
 
@@ -860,17 +939,21 @@ struct ProbeShape {
 }
 
 /// Runs the summary-first scenario and returns how many probes ended in a
-/// delta reconcile with the holder. `holder_lies` makes the holder answer
+/// delta reconcile with the holder. `holder_mismatches` makes the holder answer
 /// with another contract's key.
 ///
 /// The contract uses CRDT emulation so a delta can be computed at all, and
 /// the shapes follow `test_summary_first_put_holder_found_ships_delta`: a
 /// probe only passes the version gate towards a peer whose version this node
 /// learned on its own connection.
-fn probe_reconciles(shape: &ProbeShape, holder_lies: bool, contract_seed: u8) -> (u64, Scenario) {
+fn probe_reconciles(
+    shape: &ProbeShape,
+    holder_mismatches: bool,
+    contract_seed: u8,
+) -> (u64, Scenario) {
     use crate::config::GlobalTestMetrics;
 
-    let network = format!("{}-{holder_lies}", shape.network);
+    let network = format!("{}-{holder_mismatches}", shape.network);
     reset_simulation_state(shape.seed);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -908,7 +991,7 @@ fn probe_reconciles(shape: &ProbeShape, holder_lies: bool, contract_seed: u8) ->
         NodeLabel::node(&network, shape.prober)
     };
     let holder_addr = sim.node_address(&holder).expect("holder address");
-    if holder_lies {
+    if holder_mismatches {
         seam::answer_with_other_key(holder_addr, *requested.id(), claimed);
     }
     let prober_addr = sim.node_address(&prober);
@@ -953,7 +1036,7 @@ fn probe_reconciles(shape: &ProbeShape, holder_lies: bool, contract_seed: u8) ->
         network,
         requested,
         claimed,
-        liars: vec![holder_addr],
+        mismatch_nodes: vec![holder_addr],
         nodes: shape.nodes,
         requester_addr: prober_addr.expect("prober address"),
     };
@@ -962,7 +1045,7 @@ fn probe_reconciles(shape: &ProbeShape, holder_lies: bool, contract_seed: u8) ->
 
 /// A holder's probe reply naming another contract is refused: the PUT does
 /// not reconcile against it and carries on with the full-state attempt.
-/// The honest run shows the counter this relies on does move.
+/// The correct run shows the counter this relies on does move.
 #[test_log::test]
 fn put_probe_reply_for_another_key_from_a_holder_is_refused() {
     let shape = ProbeShape {
@@ -973,12 +1056,12 @@ fn put_probe_reply_for_another_key_from_a_holder_is_refused() {
         holder: 1,
         prober: 0,
     };
-    let (honest, _) = probe_reconciles(&shape, false, 0x5E);
+    let (correct, _) = probe_reconciles(&shape, false, 0x5E);
     assert_eq!(
-        honest, 1,
-        "control: an honest fresh holder is reconciled against"
+        correct, 1,
+        "control: a correct fresh holder is reconciled against"
     );
-    let (lying, s) = probe_reconciles(&shape, true, 0x5F);
+    let (mismatching, s) = probe_reconciles(&shape, true, 0x5F);
     assert!(
         seam::replies_rewritten_as(s.requested.id(), seam::PUT_PROBE) >= 1,
         "precondition: the holder must have answered the probe with another key"
@@ -988,19 +1071,19 @@ fn put_probe_reply_for_another_key_from_a_holder_is_refused() {
         "the probe reply for another key must have been refused"
     );
     assert_eq!(
-        lying, 0,
+        mismatching, 0,
         "a probe reply for another key must not be reconciled against"
     );
     seam::clear(s.requested.id());
 }
 
-/// The same with the holder reached through an honest relay, which forwards
+/// The same with the holder reached through a correct relay, which forwards
 /// the probe. It must answer upstream `holder_found = false` rather than pass
 /// the holder's claim on under its own (correct) key.
 #[test_log::test]
-fn relay_forwarding_a_probe_to_a_lying_holder_does_not_launder_its_claim() {
+fn relay_forwarding_a_probe_to_a_mismatching_holder_does_not_launder_its_claim() {
     // The prober reaches the holder through a relay (checked below), and the
-    // contract id lies closest to the holder so the relay forwards onward.
+    // contract id mismatches closest to the holder so the relay forwards onward.
     let shape = ProbeShape {
         network: "reply-key-put-probe-relay",
         seed: 0x0688_0000_2003,
@@ -1011,12 +1094,12 @@ fn relay_forwarding_a_probe_to_a_lying_holder_does_not_launder_its_claim() {
         // `probe_reconciles`), so the gateway is the prober.
         prober: 0,
     };
-    let (honest, _) = probe_reconciles(&shape, false, 0x1C);
+    let (correct, _) = probe_reconciles(&shape, false, 0x1C);
     assert_eq!(
-        honest, 1,
-        "control: the probe reaches the honest holder through the relay"
+        correct, 1,
+        "control: the probe reaches the correct holder through the relay"
     );
-    let (lying, s) = probe_reconciles(&shape, true, 0x1C);
+    let (mismatching, s) = probe_reconciles(&shape, true, 0x1C);
     let gateway_ring = s
         .result
         .node_rings
@@ -1026,7 +1109,7 @@ fn relay_forwarding_a_probe_to_a_lying_holder_does_not_launder_its_claim() {
         !gateway_ring
             .connection_manager
             .connected_peer_addrs()
-            .contains(&s.liars[0]),
+            .contains(&s.mismatch_nodes[0]),
         "precondition: the probe must reach the holder through a relay"
     );
     assert!(
@@ -1038,8 +1121,195 @@ fn relay_forwarding_a_probe_to_a_lying_holder_does_not_launder_its_claim() {
         "the probe reply for another key must have been refused"
     );
     assert_eq!(
-        lying, 0,
-        "a relay must not pass a lying holder's claim upstream"
+        mismatching, 0,
+        "a relay must not pass a mismatching holder's claim upstream"
     );
     seam::clear(s.requested.id());
+}
+
+// ---------------------------------------------------------------------------
+// Control runs: replies that name the requested contract are accepted.
+//
+// Each run configures a rule for the contract (so refusals are counted) that
+// rewrites the reply to a key naming the requested instance, so any refusal
+// would show in `replies_refused`.
+// ---------------------------------------------------------------------------
+
+fn assert_nothing_refused(s: &Scenario) {
+    assert!(
+        seam::replies_rewritten(s.requested.id()) > 0,
+        "precondition: a node must have sent a reply the rule applies to"
+    );
+    assert_eq!(
+        seam::replies_refused(s.requested.id()),
+        0,
+        "a reply naming the requested contract must not be refused"
+    );
+}
+
+/// The reply key equals the requested key.
+#[test_log::test]
+fn get_reply_naming_the_requested_key_is_accepted() {
+    const SEED: u64 = 0x6880_0003_0001;
+    let (contract, _) = contract_pair(0xC1);
+    let requested = contract.key();
+    seam::clear(requested.id());
+    let s = run(
+        "control-get",
+        SEED,
+        &Topo::control(),
+        requested,
+        requested,
+        |network| {
+            get_ops(
+                &Topo::direct().mismatch_nodes,
+                network,
+                contract,
+                SimOperation::create_test_state(0xC1),
+            )
+        },
+    );
+    assert_nothing_refused(&s);
+    assert!(
+        s.result
+            .node_storages
+            .get(&s.requester())
+            .and_then(|st| st.get_stored_state(&s.requested))
+            .is_some(),
+        "the requester must obtain the contract"
+    );
+    assert!(
+        s.client_get_outcomes()
+            .iter()
+            .all(|o| matches!(o, GetTerminalOutcome::Success)),
+        "the client GET must succeed: {:?}",
+        s.client_get_outcomes()
+    );
+    seam::clear(requested.id());
+}
+
+/// A GET names the instance id only, so the shared comparison does not refuse
+/// a reply for the same instance with another code hash. (Whether the GET then
+/// completes is decided later, by the cache's own code-hash check, and is not
+/// what this pins.)
+#[test_log::test]
+fn get_reply_with_another_code_hash_for_the_same_instance_is_not_refused_by_the_comparison() {
+    const SEED: u64 = 0x6880_0003_0002;
+    let (contract, _) = contract_pair(0xC2);
+    let requested = contract.key();
+    let same_instance = ContractKey::from_id_and_code(
+        *requested.id(),
+        freenet_stdlib::prelude::CodeHash::new([0x5Au8; 32]),
+    );
+    assert_ne!(same_instance.code_hash(), requested.code_hash());
+    seam::clear(requested.id());
+    let _s = run(
+        "control-get-code-hash",
+        SEED,
+        &Topo::control(),
+        requested,
+        same_instance,
+        |network| {
+            get_ops(
+                &Topo::direct().mismatch_nodes,
+                network,
+                contract,
+                SimOperation::create_test_state(0xC2),
+            )
+        },
+    );
+    assert!(
+        seam::replies_rewritten(requested.id()) > 0,
+        "precondition: a node must have sent a reply the rule applies to"
+    );
+    assert_eq!(
+        seam::replies_refused(requested.id()),
+        0,
+        "the same instance id with another code hash must not be refused"
+    );
+    seam::clear(requested.id());
+}
+
+#[test_log::test]
+fn put_reply_naming_the_requested_key_is_accepted() {
+    const SEED: u64 = 0x6880_0003_0003;
+    let (contract, _) = contract_pair(0xC3);
+    let requested = contract.key();
+    seam::clear(requested.id());
+    let s = run(
+        "control-put",
+        SEED,
+        &Topo::control(),
+        requested,
+        requested,
+        |network| {
+            vec![ScheduledOperation::new(
+                NodeLabel::node(network, 1),
+                SimOperation::Put {
+                    state: SimOperation::create_test_state(0xC3),
+                    contract: contract.clone(),
+                    subscribe: false,
+                },
+            )]
+        },
+    );
+    assert_nothing_refused(&s);
+    assert_eq!(
+        s.requester_put_attempts(),
+        1,
+        "an accepted reply needs no second attempt"
+    );
+    seam::clear(requested.id());
+}
+
+#[test_log::test]
+fn subscribe_reply_naming_the_requested_key_is_accepted() {
+    const SEED: u64 = 0x6880_0003_0004;
+    const CONTRACT_SEED: u8 = 0xC4;
+    let (contract, _) = contract_pair(CONTRACT_SEED);
+    let requested = contract.key();
+    seam::clear(requested.id());
+    let s = run(
+        "control-subscribe",
+        SEED,
+        &Topo::control(),
+        requested,
+        requested,
+        |network| {
+            let mut ops = seed_gateway_and(
+                &Topo::direct().mismatch_nodes,
+                network,
+                &contract,
+                &SimOperation::create_test_state(CONTRACT_SEED),
+            );
+            ops.insert(
+                0,
+                ScheduledOperation::new(
+                    NodeLabel::node(network, 1),
+                    SimOperation::SeedContract {
+                        contract: contract.clone(),
+                        state: SimOperation::create_test_state(CONTRACT_SEED),
+                    },
+                ),
+            );
+            ops.push(ScheduledOperation::new(
+                NodeLabel::node(network, 1),
+                SimOperation::Subscribe {
+                    contract_id: *contract.key().id(),
+                },
+            ));
+            ops
+        },
+    );
+    assert_nothing_refused(&s);
+    let ring = s
+        .result
+        .node_rings
+        .get(&s.requester())
+        .expect("requester ring");
+    assert!(
+        ring.is_subscribed(&requested) || ring.is_receiving_updates(&requested),
+        "the requester must end up subscribed"
+    );
+    seam::clear(requested.id());
 }

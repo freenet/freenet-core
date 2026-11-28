@@ -1,15 +1,14 @@
-//! Test seam for a neighbour that answers a request with a different
-//! contract key than the one asked for.
+//! Test seam that makes one node reply with a different contract key than
+//! the one requested.
 //!
-//! A rule names the SENDER's address and the requested contract id. Every
-//! reply that sender puts on the wire for that contract (`GET` Found and
-//! streaming header, `SUBSCRIBE` Subscribed, `PUT` Response and probe
-//! response) carries `claimed` instead of the requested key. The envelope
-//! instance id is left alone, so the reply is routed exactly as an honest one.
+//! A rule names the sender's address and the requested contract id. Every
+//! reply that sender sends for that contract (`GET` Found and streaming
+//! header, `SUBSCRIBE` Subscribed, `PUT` Response and probe response)
+//! carries another key. The envelope instance id is unchanged, so the reply
+//! is routed like any other.
 //!
-//! The rewrite runs where every outbound message passes (the
-//! `OutboundMessageWithTarget` handler in `p2p_protoc.rs`), so op-driver sends
-//! and bridge sends are both covered.
+//! The rewrite runs in the `OutboundMessageWithTarget` handler in
+//! `p2p_protoc.rs`, which covers op-driver sends and bridge sends.
 //!
 //! Process-wide and keyed by contract: simulation tests run in parallel in
 //! one process, so each test uses its own contract.
@@ -40,6 +39,8 @@ pub mod seam {
         /// `told`, split by (requested, variant, sender, receiver).
         told_between: HashMap<(ContractInstanceId, &'static str, SocketAddr, SocketAddr), usize>,
         rejected: HashMap<ContractInstanceId, usize>,
+        /// Refusals by the code site that acted on them (`SITE_*`).
+        refused_at: HashMap<(ContractInstanceId, &'static str), usize>,
         forwarded: HashMap<ContractInstanceId, usize>,
     }
 
@@ -99,6 +100,31 @@ pub mod seam {
     pub const PUT_STREAMING: &str = "PUT_STREAMING";
     pub const PUT_PROBE: &str = "PUT_PROBE";
 
+    /// The streaming PUT relay's arm for a downstream reply with another key.
+    pub const SITE_PUT_STREAMING_RELAY: &str = "PUT_STREAMING_RELAY";
+
+    /// Count that the code at `site` acted on a refused reply for `requested`.
+    /// Like [`note_refused`], only while a rule exists for `requested`.
+    pub(crate) fn note_refused_at(requested: &ContractInstanceId, site: &'static str) {
+        if !ANY_RULE.load(Ordering::Acquire) {
+            return;
+        }
+        let mut s = state();
+        if s.rules.keys().any(|(_, id)| id == requested) {
+            *s.refused_at.entry((*requested, site)).or_insert(0) += 1;
+        }
+    }
+
+    /// Refusals acted on at `site` for `requested` since it was last cleared.
+    pub fn refused_at(requested: &ContractInstanceId, site: &str) -> usize {
+        state()
+            .refused_at
+            .iter()
+            .filter(|((id, s), _)| id == requested && *s == site)
+            .map(|(_, n)| *n)
+            .sum()
+    }
+
     /// Replies rewritten for `requested` since it was last cleared.
     pub fn replies_rewritten(requested: &ContractInstanceId) -> usize {
         state().told.get(requested).copied().unwrap_or(0)
@@ -106,20 +132,30 @@ pub mod seam {
 
     /// Replies a node refused because their key was not the requested one,
     /// counted at the shared comparison (`reply_key_matches_request`), for
-    /// `requested` since it was last cleared.
+    /// `requested` since it was last cleared. Counted only while a rule
+    /// exists for `requested`.
     pub fn replies_refused(requested: &ContractInstanceId) -> usize {
         state().rejected.get(requested).copied().unwrap_or(0)
     }
 
-    /// Replies a node that is NOT lying sent on the wire carrying the key a
-    /// dishonest neighbour claimed for `requested`: a relay that passed a
-    /// lying reply upstream instead of refusing it.
+    /// Replies sent on the wire carrying the substituted key for `requested`
+    /// by a node that has no rule for it: a relay that passed a wrong-key
+    /// reply upstream instead of refusing it.
     pub fn claimed_key_forwarded(requested: &ContractInstanceId) -> usize {
         state().forwarded.get(requested).copied().unwrap_or(0)
     }
 
+    /// Count a refused reply, but only for a contract a test has configured a
+    /// rule for: `testing` builds (fdev) must not grow this map from ordinary
+    /// network traffic.
     pub(crate) fn note_refused(requested: &ContractInstanceId) {
-        *state().rejected.entry(*requested).or_insert(0) += 1;
+        if !ANY_RULE.load(Ordering::Acquire) {
+            return;
+        }
+        let mut s = state();
+        if s.rules.keys().any(|(_, id)| id == requested) {
+            *s.rejected.entry(*requested).or_insert(0) += 1;
+        }
     }
 
     /// Forget the rules and the counts for `requested`.
@@ -133,6 +169,7 @@ pub mod seam {
             ANY_RULE.store(false, Ordering::Release);
         }
         s.rejected.remove(requested);
+        s.refused_at.retain(|(id, _), _| id != requested);
         s.forwarded.remove(requested);
     }
 
@@ -184,16 +221,16 @@ pub mod seam {
                     .entry((requested, variant, sender, target))
                     .or_insert(0) += 1;
             } else {
-                // Not lying about this key. If the reply nevertheless carries
-                // a claimed key, this node passed a lie along.
-                let lied_about = s
+                // No rule for this sender and key. If the reply nevertheless
+                // carries a substituted key, this node passed it along.
+                let substituted_for = s
                     .rules
                     .iter()
                     .find(|((_, req), claimed)| {
                         claimed.id() == &requested && !s.rules.contains_key(&(sender, *req))
                     })
                     .map(|((_, req), _)| *req);
-                if let Some(req) = lied_about {
+                if let Some(req) = substituted_for {
                     *s.forwarded.entry(req).or_insert(0) += 1;
                 }
             }
