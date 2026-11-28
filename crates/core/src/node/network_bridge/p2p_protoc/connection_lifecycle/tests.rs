@@ -1845,6 +1845,75 @@ fn zombie_sweep_reap_of_a_native_transport_closes_it_for_the_remote() {
     );
 }
 
+/// The sweep applied to a real connection map (cap 2, from
+/// `max_connections` 4): of four in-use unpromoted transports, the two least
+/// recently used are cap-evicted, EXCEPT one whose remote sent a
+/// ConnectRequest (stamped through the listener's own
+/// `record_link_use_request`) within the protection window, which survives
+/// although it is the least recently used. Evicted transports leave the map
+/// and each logs its eviction line.
+#[tokio::test(start_paused = true)]
+async fn sweep_cap_evicts_least_recent_but_spares_a_transport_mid_join() {
+    let mut h = Harness::with_config("zombie-sweep-cap-mid-join", |config| {
+        config.max_number_of_connections(4);
+    })
+    .await;
+    let fresh: SocketAddr = "198.51.100.61:7001".parse().unwrap();
+    let recent: SocketAddr = "198.51.100.62:7001".parse().unwrap();
+    let stale: SocketAddr = "198.51.100.63:7001".parse().unwrap();
+    let mid_join: SocketAddr = "198.51.100.64:7001".parse().unwrap();
+    for addr in [fresh, recent, stale, mid_join] {
+        h.accept(addr).await;
+    }
+    // Past the zombie age threshold, so all four are candidates for the cap.
+    tokio::time::advance(Duration::from_secs(1000)).await;
+    let now = tokio::time::Instant::now();
+    let stamp = |addr: SocketAddr, idle_secs: u64| {
+        h.mgr.connections[&addr]
+            .link_use
+            .record(now - Duration::from_secs(idle_secs));
+    };
+    stamp(fresh, 1);
+    stamp(recent, 20);
+    stamp(stale, 40);
+    // The least recently used, but its remote sent a ConnectRequest 60 s ago:
+    // stamped by the function the listener calls on every inbound message.
+    let tx = Transaction::new::<ConnectMsg>();
+    let request = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+        id: tx,
+        payload: ConnectRequest {
+            desired_location: Location::new(0.5),
+            joiner: PeerKeyLocation::new(key(), mid_join),
+            ttl: 4,
+            visited: VisitedPeers::new(&tx),
+            uphill_budget: 8,
+            native_offer: None,
+        },
+    }));
+    assert!(zombie_sweep::record_link_use_request(
+        &h.mgr.connections[&mid_join].link_use,
+        &request,
+        now - Duration::from_secs(60),
+    ));
+
+    let handshake = h.handshake.clone();
+    let mut state = zombie_sweep::ZombieSweepState::new(now);
+    h.mgr
+        .sweep_zombie_transports(&handshake, &mut state, true)
+        .await;
+
+    assert!(h.mgr.connections.contains_key(&mid_join), "mid-join spared");
+    assert!(h.mgr.connections.contains_key(&fresh), "most recent kept");
+    assert!(!h.mgr.connections.contains_key(&recent), "evicted by cap");
+    assert!(!h.mgr.connections.contains_key(&stale), "evicted by cap");
+    assert_eq!(state.cap_evictions_total, 2);
+    assert_eq!(
+        state.eviction_lines_logged_total(),
+        2,
+        "each cap eviction logs its info line"
+    );
+}
+
 /// The source a connection's identity was bound from, if it has one.
 fn bound_source(h: &Harness, addr: SocketAddr) -> Option<IdentitySource> {
     h.mgr.connections[&addr].identity.source()

@@ -105,6 +105,12 @@ pub(super) const ZOMBIE_BACKLOG_SWEEP_INTERVAL: Duration = Duration::from_secs(1
 /// took. See [`slice_spacing`].
 const ZOMBIE_BACKLOG_IDLE_FACTOR: u32 = 4;
 
+/// Detailed cap-eviction info lines allowed per [`EVICTION_LOG_WINDOW`].
+const EVICTION_LOG_LINES_PER_WINDOW: usize = 10;
+
+/// The window [`EVICTION_LOG_LINES_PER_WINDOW`] is counted in.
+const EVICTION_LOG_WINDOW: Duration = Duration::from_secs(60);
+
 /// How long the event loop waits after a slice that took `last_slice_took`
 /// before starting a spaced slice (see [`ZombieSweepState::slice_due`]): the
 /// longer of [`ZOMBIE_BACKLOG_SWEEP_INTERVAL`] and [`ZOMBIE_BACKLOG_IDLE_FACTOR`]
@@ -605,51 +611,49 @@ pub(super) fn plan_zombie_sweep(
     });
 
     // Mid-join transports (a ConnectRequest within
-    // [`CONNECT_REQUEST_PROTECTION`]) are admitted first, but only into
-    // `protected_slots`: half the global cap. A remote that refreshes a
-    // ConnectRequest over many transports can therefore take at most half the
-    // cap, and links that are in use always keep the other half. A protected
-    // transport beyond the slots queues behind the others (below).
+    // [`CONNECT_REQUEST_PROTECTION`]) are admitted first, in recency order, but
+    // only into `protected_slots`: half the global cap. A slot counts only
+    // when the candidate passes the per-IP cap, so many ports on one IP (each
+    // refused after the per-IP cap) cannot use up slots that joiners on other
+    // IPs need. A protected transport beyond the slots is an ordinary
+    // candidate in recency order, ranked no lower than one that never sent a
+    // ConnectRequest.
     let protected_slots = (global_cap / 2).max(1).min(global_cap);
-    let mut first = Vec::new();
-    let mut rest = Vec::new();
-    for c in exempt {
-        if c.connect_protected() && first.len() < protected_slots {
-            first.push(c);
-        } else {
-            rest.push(c);
-        }
-    }
-
-    // A protected transport beyond the slots takes only what recency leaves:
-    // it queues behind every other transport (stable sort, recency order kept
-    // within each group), so it cannot displace a link in use.
-    rest.sort_by_key(SweepCandidate::connect_protected);
-
     let mut per_key: HashMap<(IpAddr, u16), usize> = HashMap::new();
     let mut over_cap: Vec<SweepCandidate> = Vec::new();
-    // The per-IP cap applies to every transport, protected or not. A protected
-    // one the per-IP cap refuses is evicted like any other.
-    let mut admit = |plan: &mut ZombieSweepPlan, candidate: SweepCandidate, global_limit: usize| {
+    // Returns whether the candidate was kept. The per-IP cap applies to every
+    // transport, protected or not.
+    let mut admit = |plan: &mut ZombieSweepPlan, candidate: SweepCandidate| -> bool {
         let held = per_key
             .entry(link_use_exemption_key(candidate.addr))
             .or_insert(0);
         if *held >= per_ip_cap {
             plan.over_per_ip_cap += 1;
             over_cap.push(candidate);
-        } else if plan.kept_for_link_use.len() >= global_limit {
+            false
+        } else if plan.kept_for_link_use.len() >= global_cap {
             plan.over_global_cap += 1;
             over_cap.push(candidate);
+            false
         } else {
             *held += 1;
             plan.kept_for_link_use.push(candidate.addr);
+            true
         }
     };
-    for candidate in first {
-        admit(&mut plan, candidate, global_cap);
+    let mut protected_kept = 0;
+    let mut rest = Vec::new();
+    for candidate in exempt {
+        if candidate.connect_protected() && protected_kept < protected_slots {
+            if admit(&mut plan, candidate) {
+                protected_kept += 1;
+            }
+        } else {
+            rest.push(candidate);
+        }
     }
     for candidate in rest {
-        admit(&mut plan, candidate, global_cap);
+        admit(&mut plan, candidate);
     }
 
     // Least recently used first, then oldest.
@@ -739,6 +743,13 @@ pub(super) struct ZombieSweepState {
     last_slice_global_cap: usize,
     dropped_since_report: u64,
     cap_evictions_at_last_report: u64,
+    /// Start of the current eviction-log window, and the detailed eviction
+    /// lines logged in it (see [`ZombieSweepState::should_log_eviction`]).
+    eviction_log_window_start: Option<Instant>,
+    eviction_lines_in_window: usize,
+    /// Detailed eviction lines logged, and suppressed, since the last report.
+    eviction_lines_logged_total: u64,
+    eviction_lines_suppressed_since_report: u64,
 }
 
 impl ZombieSweepState {
@@ -756,6 +767,38 @@ impl ZombieSweepState {
             last_slice_global_cap: 0,
             dropped_since_report: 0,
             cap_evictions_at_last_report: 0,
+            eviction_log_window_start: None,
+            eviction_lines_in_window: 0,
+            eviction_lines_logged_total: 0,
+            eviction_lines_suppressed_since_report: 0,
+        }
+    }
+
+    /// Whether a cap eviction at `now` may log its own info line: at most
+    /// [`EVICTION_LOG_LINES_PER_WINDOW`] per [`EVICTION_LOG_WINDOW`]. A
+    /// backlog slice can evict 64 transports a second, so the rest are counted
+    /// (`eviction_lines_suppressed_since_last_report` in the stats report)
+    /// instead of logged.
+    #[cfg(test)]
+    pub(super) fn eviction_lines_logged_total(&self) -> u64 {
+        self.eviction_lines_logged_total
+    }
+
+    pub(super) fn should_log_eviction(&mut self, now: Instant) -> bool {
+        match self.eviction_log_window_start {
+            Some(start) if now.saturating_duration_since(start) < EVICTION_LOG_WINDOW => {}
+            _ => {
+                self.eviction_log_window_start = Some(now);
+                self.eviction_lines_in_window = 0;
+            }
+        }
+        if self.eviction_lines_in_window < EVICTION_LOG_LINES_PER_WINDOW {
+            self.eviction_lines_in_window += 1;
+            self.eviction_lines_logged_total += 1;
+            true
+        } else {
+            self.eviction_lines_suppressed_since_report += 1;
+            false
         }
     }
 
@@ -861,11 +904,14 @@ impl ZombieSweepState {
                 zombies_dropped_since_last_report = self.dropped_since_report,
                 cap_evictions_since_last_report = cap_evictions,
                 cap_evictions_total = self.cap_evictions_total,
+                eviction_lines_suppressed_since_last_report =
+                    self.eviction_lines_suppressed_since_report,
                 backlog = self.backlog,
                 "Zombie transport sweep (not promoted to ring)"
             );
         }
         self.dropped_since_report = 0;
+        self.eviction_lines_suppressed_since_report = 0;
         self.cap_evictions_at_last_report = self.cap_evictions_total;
     }
 }
@@ -966,17 +1012,17 @@ impl P2pConnManager {
 
         let slice = plan.slice(MAX_ZOMBIE_CLEANUP_PER_CYCLE);
         for addr in &slice.reap {
-            // One line per cap eviction: at most MAX_ZOMBIE_CLEANUP_PER_CYCLE
-            // per slice, so the volume is bounded without a separate limiter.
             if plan.over_cap.contains(addr) {
                 if let Some(c) = candidates.iter().find(|c| c.addr == *addr) {
-                    tracing::info!(
-                        evicted_addr = %addr,
-                        age_secs = c.age.as_secs(),
-                        idle_secs = c.idle.as_secs(),
-                        connect_idle_secs = ?c.connect_idle.map(|d| d.as_secs()),
-                        "Zombie sweep cap eviction of a transport still in use"
-                    );
+                    if state.should_log_eviction(started) {
+                        tracing::info!(
+                            evicted_addr = %addr,
+                            age_secs = c.age.as_secs(),
+                            idle_secs = c.idle.as_secs(),
+                            connect_idle_secs = ?c.connect_idle.map(|d| d.as_secs()),
+                            "Zombie sweep cap eviction of a transport still in use"
+                        );
+                    }
                 }
             }
             self.drop_zombie_connection(*addr, handshake_cmd_sender)
@@ -1248,17 +1294,16 @@ mod tests {
         assert_eq!(plan.over_cap.len(), 2);
     }
 
-    /// The protection is bounded to half the cap: an attacker-shaped input of
-    /// 40 transports from distinct IPs, each refreshing a ConnectRequest and
-    /// each more recently used than any real link, cannot displace more than
-    /// half the cap; in-use links keep the other half.
+    /// The protection is bounded to half the cap: 40 transports from distinct
+    /// IPs, each refreshing a ConnectRequest but less recently used than the
+    /// 10 real links, hold at most half the cap; the real links keep the rest.
     #[test]
-    fn mid_join_protection_leaves_half_the_cap_to_links_in_use() {
+    fn mid_join_protection_takes_at_most_half_the_cap() {
         let cap = 10;
         let mut candidates: Vec<_> = (1..=40)
-            .map(|i| mid_join(&format!("203.0.113.{i}:1"), 1, 1))
+            .map(|i| mid_join(&format!("203.0.113.{i}:1"), 80, 1))
             .collect();
-        candidates.extend((1..=10).map(|i| exempt(&format!("198.51.100.{i}:1"), 30 + i)));
+        candidates.extend((1..=10).map(|i| exempt(&format!("198.51.100.{i}:1"), 4 + i)));
         let plan = plan_zombie_sweep(candidates, 2, cap);
         assert_eq!(plan.kept_for_link_use.len(), cap);
         let legit_kept = plan
@@ -1269,14 +1314,87 @@ mod tests {
         assert_eq!(legit_kept, cap / 2, "kept: {:?}", plan.kept_for_link_use);
     }
 
-    /// The sweep's cap never exceeds the QUIC connection cap at the node's own
-    /// connection limit, so neither does the protected set (at most half of it).
+    /// Many ports on one IP, all refreshing ConnectRequests, do not use up the
+    /// protected slots: only the per-IP cap's worth are admitted, and joiners
+    /// on other IPs still get their slots (5 slots, 2 taken by the one IP).
     #[test]
-    fn global_cap_stays_within_the_quic_connection_cap() {
+    fn many_ports_on_one_ip_cannot_exhaust_the_protected_slots() {
+        let cap = 10;
+        let mut candidates: Vec<_> = (1..=30)
+            .map(|port| mid_join(&format!("203.0.113.9:{port}"), 1, 1))
+            .collect();
+        let joiners: Vec<_> = (1..=3)
+            .map(|i| mid_join(&format!("192.0.2.{i}:1"), 60, 5))
+            .collect();
+        candidates.extend(joiners.iter().copied());
+        candidates.extend((1..=10).map(|i| exempt(&format!("198.51.100.{i}:1"), 10 + i)));
+        let plan = plan_zombie_sweep(candidates, 2, cap);
+        for joiner in &joiners {
+            assert!(
+                plan.kept_for_link_use.contains(&joiner.addr),
+                "joiner {} must keep its slot: {:?}",
+                joiner.addr,
+                plan.kept_for_link_use
+            );
+        }
+        let one_ip = plan
+            .kept_for_link_use
+            .iter()
+            .filter(|a| a.ip().to_string() == "203.0.113.9")
+            .count();
+        assert_eq!(one_ip, 2, "the per-IP cap still holds");
+    }
+
+    /// A protected transport beyond the slots is ranked by recency like any
+    /// other, not below transports that never sent a ConnectRequest.
+    #[test]
+    fn overflow_protected_transport_ranks_by_recency() {
+        // cap 4, so 2 protected slots.
+        let plan = plan_zombie_sweep(
+            [
+                mid_join("198.51.100.1:1", 1, 1),
+                mid_join("198.51.100.2:1", 2, 1),
+                mid_join("198.51.100.3:1", 35, 1),
+                exempt("198.51.100.4:1", 30),
+                exempt("198.51.100.5:1", 40),
+            ],
+            2,
+            4,
+        );
+        assert!(plan.kept_for_link_use.contains(&addr("198.51.100.3:1")));
+        assert_eq!(plan.over_cap, vec![addr("198.51.100.5:1")]);
+    }
+
+    /// Cap-eviction info lines are limited per window; the rest are counted.
+    #[test]
+    fn eviction_log_lines_are_rate_limited() {
+        let t0 = Instant::now();
+        let mut state = ZombieSweepState::new(t0);
+        let logged = (0..64).filter(|_| state.should_log_eviction(t0)).count();
+        assert_eq!(logged, EVICTION_LOG_LINES_PER_WINDOW);
+        assert_eq!(
+            state.eviction_lines_suppressed_since_report,
+            64 - EVICTION_LOG_LINES_PER_WINDOW as u64
+        );
+        assert!(state.should_log_eviction(t0 + EVICTION_LOG_WINDOW));
+    }
+
+    /// At the node's own connection limit the sweep cap is at most half the
+    /// limit (pins the divisor) and within the QUIC connection cap. Holds from
+    /// 1 GiB up; below that `connection_limit_for` never lowers the limit under
+    /// `min_connections`, so the sweep cap can exceed the QUIC cap there, as
+    /// the ring's own limit can.
+    #[test]
+    fn global_cap_is_half_the_limit_and_within_the_quic_connection_cap() {
         for gib in [1usize, 2, 4, 8] {
             let memory = gib << 30;
             let limit = crate::config::connection_limit_for(200, 10, true, memory);
             let cap = link_use_exempt_global_cap(limit.max);
+            assert!(
+                cap * 2 <= limit.max,
+                "{gib} GiB: sweep cap {cap} over half the limit {}",
+                limit.max
+            );
             assert!(
                 cap <= crate::transport::quic::config::quic_connection_cap(memory),
                 "{gib} GiB: sweep cap {cap} over the QUIC cap"
