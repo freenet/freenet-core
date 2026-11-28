@@ -12372,7 +12372,9 @@ mod overloaded_first_hop_failover_tests {
                 err.to_string().contains("stored locally"),
                 "the error must say the state is stored locally: {err}"
             ),
-            other => panic!("expected a failure, got {other:?}"),
+            other @ (DriverOutcome::Publish(_) | DriverOutcome::InfrastructureError(_)) => {
+                panic!("expected a failure, got {other:?}")
+            }
         }
     }
 
@@ -12404,7 +12406,9 @@ mod overloaded_first_hop_failover_tests {
                 err.to_string().contains("stored locally"),
                 "the error must say the state is stored locally: {err}"
             ),
-            other => panic!("expected a failure, got {other:?}"),
+            other @ (DriverOutcome::Publish(_) | DriverOutcome::InfrastructureError(_)) => {
+                panic!("expected a failure, got {other:?}")
+            }
         }
         assert_eq!(
             first_hops.lock().len(),
