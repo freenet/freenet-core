@@ -1855,7 +1855,7 @@ impl Ring {
                 let cached_neighbor_digest = op_manager
                     .neighbor_hosting
                     .cached_neighbor_digest(&peer_pub_key);
-                let (interest_msg, hosting_msg) = select_heartbeat_messages(
+                let (interest_msg, hosting_msg) = Self::select_heartbeat_messages(
                     use_digests,
                     live_interests_digest,
                     || op_manager.interest_manager.get_all_interest_hashes(),
@@ -1940,6 +1940,50 @@ impl Ring {
                 }),
             );
         }
+    }
+
+    /// Pure per-peer message selection for `interest_heartbeat` (#5157).
+    ///
+    /// Decides whether to send digest-first (`InterestsDigest` /
+    /// `HostingStateDigestRequest`) or legacy full-set (`Interests` /
+    /// `HostingStateRequest`) messages based on the peer's version capability
+    /// and whether we hold a cached neighbor hosting digest.
+    fn select_heartbeat_messages(
+        use_digests: bool,
+        live_interests_digest: (u64, u32),
+        legacy_hashes: impl FnOnce() -> Vec<u32>,
+        cached_neighbor_digest: Option<(u64, u32)>,
+    ) -> (
+        Option<crate::message::InterestMessage>,
+        crate::message::NeighborHostingMessage,
+    ) {
+        let interest_msg = if use_digests {
+            let (digest, count) = live_interests_digest;
+            if count > 0 {
+                Some(crate::message::InterestMessage::InterestsDigest { digest, count })
+            } else {
+                None
+            }
+        } else {
+            let hashes = legacy_hashes();
+            if hashes.is_empty() {
+                None
+            } else {
+                Some(crate::message::InterestMessage::Interests { hashes })
+            }
+        };
+
+        let hosting_msg = if use_digests {
+            if let Some((digest, count)) = cached_neighbor_digest {
+                crate::message::NeighborHostingMessage::HostingStateDigestRequest { digest, count }
+            } else {
+                crate::message::NeighborHostingMessage::HostingStateRequest
+            }
+        } else {
+            crate::message::NeighborHostingMessage::HostingStateRequest
+        };
+
+        (interest_msg, hosting_msg)
     }
 
     /// Register events with the event system.
@@ -11050,60 +11094,23 @@ mod futile_repair_wiring_pin {
 /// harness. These source-scrape pins lock that: the re-request rides
 /// `interest_heartbeat`, and it carries only contract IDs (no state), so it can't
 /// re-arm the #4440/#4473 summarize storm.
-/// Pure per-peer message selection for `interest_heartbeat` (#5157).
-///
-/// Decides whether to send digest-first (`InterestsDigest` /
-/// `HostingStateDigestRequest`) or legacy full-set (`Interests` /
-/// `HostingStateRequest`) messages based on the peer's version capability and
-/// whether we hold a cached neighbor hosting digest.
-fn select_heartbeat_messages(
-    use_digests: bool,
-    live_interests_digest: (u64, u32),
-    legacy_hashes: impl FnOnce() -> Vec<u32>,
-    cached_neighbor_digest: Option<(u64, u32)>,
-) -> (
-    Option<crate::message::InterestMessage>,
-    crate::message::NeighborHostingMessage,
-) {
-    let interest_msg = if use_digests {
-        let (digest, count) = live_interests_digest;
-        if count > 0 {
-            Some(crate::message::InterestMessage::InterestsDigest { digest, count })
-        } else {
-            None
-        }
-    } else {
-        let hashes = legacy_hashes();
-        if hashes.is_empty() {
-            None
-        } else {
-            Some(crate::message::InterestMessage::Interests { hashes })
-        }
-    };
-
-    let hosting_msg = if use_digests {
-        if let Some((digest, count)) = cached_neighbor_digest {
-            crate::message::NeighborHostingMessage::HostingStateDigestRequest { digest, count }
-        } else {
-            crate::message::NeighborHostingMessage::HostingStateRequest
-        }
-    } else {
-        crate::message::NeighborHostingMessage::HostingStateRequest
-    };
-
-    (interest_msg, hosting_msg)
-}
-
 #[cfg(test)]
 mod hosting_heartbeat_pin_test {
-    use super::select_heartbeat_messages;
+    use super::Ring;
     use crate::message::{InterestMessage, NeighborHostingMessage};
+
+    fn strip_line_comments(s: &str) -> String {
+        s.lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     fn extract_fn_body(fn_head: &str) -> &'static str {
         let src = include_str!("ring.rs");
         let (production, _) = src
-            .split_once("\n#[cfg(test)]\nmod hosting_heartbeat_pin_test {")
-            .expect("hosting_heartbeat_pin_test module must exist");
+            .split_once("\n#[cfg(test)]\nmod ")
+            .expect("first #[cfg(test)] module must exist in ring.rs");
         let start = production
             .find(fn_head)
             .unwrap_or_else(|| panic!("`{fn_head}` must exist in ring.rs production code"));
@@ -11135,15 +11142,43 @@ mod hosting_heartbeat_pin_test {
 
     #[test]
     fn hosting_re_request_is_piggybacked_on_interest_heartbeat() {
-        let body = extract_interest_heartbeat_body();
-        let selector = extract_fn_body(&["fn ", "select_heartbeat_messages("].concat());
+        let body = strip_line_comments(extract_interest_heartbeat_body());
+        let selector = strip_line_comments(extract_fn_body(
+            &["fn ", "select_heartbeat_messages("].concat(),
+        ));
+
+        // Scope to the `for` peer loop inside `interest_heartbeat` so a post-loop
+        // telemetry call cannot satisfy the live-digest check.
+        let loop_start = body
+            .find("for (i, (peer_addr, peer_pub_key)) in peers.into_iter().enumerate()")
+            .expect("per-peer loop must exist inside interest_heartbeat");
+        let loop_open = loop_start + body[loop_start..].find('{').unwrap();
+        let mut depth = 0i32;
+        let mut loop_end = loop_open;
+        for (i, ch) in body[loop_open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        loop_end = loop_open + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let peer_loop = &body[loop_start..loop_end];
+
         assert!(
-            body.contains("select_heartbeat_messages(")
-                && body.contains("supports_anti_entropy_digests(")
-                && body.contains("current_interest_hashes_digest("),
-            "interest_heartbeat must gate digest-first anti-entropy through \
-             supports_anti_entropy_digests, read live current_interest_hashes_digest \
-             inside the peer loop, and route through select_heartbeat_messages (#5157)"
+            peer_loop.contains("supports_anti_entropy_digests(")
+                && peer_loop.contains("current_interest_hashes_digest(")
+                && peer_loop.contains("select_heartbeat_messages(")
+                && peer_loop.contains("NetMessageV1::NeighborHosting")
+                && peer_loop.contains("message: hosting_msg"),
+            "interest_heartbeat peer loop must gate via supports_anti_entropy_digests, \
+             read live current_interest_hashes_digest per peer, route through \
+             select_heartbeat_messages, and actually send NeighborHosting(hosting_msg) (#5157)"
         );
         assert!(
             selector.contains("HostingStateRequest")
@@ -11161,7 +11196,7 @@ mod hosting_heartbeat_pin_test {
         // 1. Pre-floor peer with non-empty interests and warm neighbor cache:
         //    must still send legacy Interests + HostingStateRequest.
         let (interest, hosting) =
-            select_heartbeat_messages(false, (0x1234, 2), || vec![10, 20], Some((0xabcd, 5)));
+            Ring::select_heartbeat_messages(false, (0x1234, 2), || vec![10, 20], Some((0xabcd, 5)));
         assert!(matches!(
             interest,
             Some(InterestMessage::Interests { ref hashes }) if hashes == &[10, 20]
@@ -11170,13 +11205,13 @@ mod hosting_heartbeat_pin_test {
 
         // 2. Pre-floor peer with empty interests: None + HostingStateRequest.
         let (interest, hosting) =
-            select_heartbeat_messages(false, (0, 0), Vec::new, Some((0xabcd, 5)));
+            Ring::select_heartbeat_messages(false, (0, 0), Vec::new, Some((0xabcd, 5)));
         assert!(interest.is_none());
         assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
 
         // 3. Capable peer with warm neighbor cache and non-empty interests:
         //    InterestsDigest + HostingStateDigestRequest without touching legacy_hashes.
-        let (interest, hosting) = select_heartbeat_messages(
+        let (interest, hosting) = Ring::select_heartbeat_messages(
             true,
             (0x1234, 2),
             || panic!("legacy_hashes must not be called on digest path"),
@@ -11199,7 +11234,7 @@ mod hosting_heartbeat_pin_test {
 
         // 4. Capable peer with cold neighbor cache and empty interests:
         //    None + HostingStateRequest fallback.
-        let (interest, hosting) = select_heartbeat_messages(
+        let (interest, hosting) = Ring::select_heartbeat_messages(
             true,
             (0, 0),
             || panic!("legacy_hashes must not be called on digest path"),
@@ -11207,6 +11242,40 @@ mod hosting_heartbeat_pin_test {
         );
         assert!(interest.is_none());
         assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
+
+        // 5. Capable peer with non-empty interests and cold neighbor cache:
+        //    InterestsDigest + HostingStateRequest (proves the two arms are independent).
+        let (interest, hosting) = Ring::select_heartbeat_messages(
+            true,
+            (0x5678, 3),
+            || panic!("legacy_hashes must not be called on digest path"),
+            None,
+        );
+        assert!(matches!(
+            interest,
+            Some(InterestMessage::InterestsDigest {
+                digest: 0x5678,
+                count: 3
+            })
+        ));
+        assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
+
+        // 6. Capable peer with empty interests and warm neighbor cache:
+        //    None + HostingStateDigestRequest (pure relay still reconciles neighbor hosting).
+        let (interest, hosting) = Ring::select_heartbeat_messages(
+            true,
+            (0, 0),
+            || panic!("legacy_hashes must not be called on digest path"),
+            Some((0x9999, 7)),
+        );
+        assert!(interest.is_none());
+        assert_eq!(
+            hosting,
+            NeighborHostingMessage::HostingStateDigestRequest {
+                digest: 0x9999,
+                count: 7
+            }
+        );
     }
 
     #[test]

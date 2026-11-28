@@ -124,6 +124,7 @@ impl NeighborHostingResult {
 /// hashes stays order-independent and O(1)-maintainable on insert/remove.
 pub(crate) fn contract_id_digest64(id: &ContractInstanceId) -> u64 {
     let h = blake3::hash(id.as_bytes());
+    // infallible: blake3::Hash::as_bytes() is always 32 bytes.
     u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("blake3 is 32 bytes"))
 }
 
@@ -236,6 +237,7 @@ impl NeighborHostingManager {
             my_contracts_digest: Mutex::new((0, 0)),
             neighbor_contracts: DashMap::new(),
             hosting_request_throttle: Mutex::new(LruCache::new(
+                // infallible: HOSTING_STATE_THROTTLE_CACHE_SIZE is 1024 (> 0).
                 NonZeroUsize::new(HOSTING_STATE_THROTTLE_CACHE_SIZE)
                     .expect("HOSTING_STATE_THROTTLE_CACHE_SIZE must be > 0"),
             )),
@@ -345,13 +347,18 @@ impl NeighborHostingManager {
     /// is a newly hosted contract, or `None` if we already had it.
     pub fn on_contract_hosted(&self, contract_key: &ContractKey) -> Option<NeighborHostingMessage> {
         let contract_id = *contract_key.id();
+        let id_hash = contract_id_digest64(&contract_id);
 
         let inserted = match self.my_contracts.entry(contract_id) {
             dashmap::mapref::entry::Entry::Occupied(_) => false,
             dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(*contract_key);
+                // Lock order: hold the DashMap shard guard (`vac`) while
+                // acquiring `my_contracts_digest` BEFORE `vac.insert(...)`
+                // consumes/drops the guard, so insert + digest/count stay
+                // strictly atomic against concurrent removals.
                 let mut state = self.my_contracts_digest.lock();
-                state.0 ^= contract_id_digest64(&contract_id);
+                let _guard = vac.insert(*contract_key);
+                state.0 ^= id_hash;
                 state.1 += 1;
                 true
             }
@@ -400,12 +407,16 @@ impl NeighborHostingManager {
         contract_key: &ContractKey,
     ) -> Option<NeighborHostingMessage> {
         let contract_id = *contract_key.id();
+        let id_hash = contract_id_digest64(&contract_id);
 
         let removed = match self.my_contracts.entry(contract_id) {
             dashmap::mapref::entry::Entry::Occupied(occ) => {
-                occ.remove();
+                // Acquire `my_contracts_digest` BEFORE `occ.remove()` drops
+                // the DashMap shard guard so removal + digest/count update
+                // cannot interleave with a concurrent insert of the same key.
                 let mut state = self.my_contracts_digest.lock();
-                state.0 ^= contract_id_digest64(&contract_id);
+                occ.remove();
+                state.0 ^= id_hash;
                 state.1 = state.1.saturating_sub(1);
                 true
             }
@@ -470,8 +481,8 @@ impl NeighborHostingManager {
         let id_hash = contract_id_digest64(&contract_id);
         match self.my_contracts.entry(contract_id) {
             dashmap::mapref::entry::Entry::Occupied(occ) => {
-                occ.remove();
                 let mut state = self.my_contracts_digest.lock();
+                occ.remove();
                 state.0 ^= id_hash;
                 state.1 = state.1.saturating_sub(1);
             }
@@ -482,8 +493,8 @@ impl NeighborHostingManager {
             // emit nothing. Neighbors never observed the removal.
             if let dashmap::mapref::entry::Entry::Vacant(vac) = self.my_contracts.entry(contract_id)
             {
-                vac.insert(*contract_key);
                 let mut state = self.my_contracts_digest.lock();
+                let _guard = vac.insert(*contract_key);
                 state.0 ^= id_hash;
                 state.1 += 1;
             }
@@ -507,10 +518,9 @@ impl NeighborHostingManager {
         })
     }
 
-    /// Process an incoming neighbor hosting message from a neighbor.
-    ///
-    /// Returns a [`NeighborHostingResult`] containing an optional response message
-    /// and any overlapping contracts discovered (for proactive state sync).
+    /// Process an incoming neighbor hosting message from a neighbor (test
+    /// convenience wrapper using wall-clock `Instant::now()`).
+    #[cfg(test)]
     pub fn handle_message(
         &self,
         from: &TransportPublicKey,
@@ -932,10 +942,11 @@ impl NeighborHostingManager {
         let mut count = 0;
         for key in contract_keys {
             let id = *key.id();
+            let id_hash = contract_id_digest64(&id);
             if let dashmap::mapref::entry::Entry::Vacant(vac) = self.my_contracts.entry(id) {
-                vac.insert(key);
                 let mut state = self.my_contracts_digest.lock();
-                state.0 ^= contract_id_digest64(&id);
+                let _guard = vac.insert(key);
+                state.0 ^= id_hash;
                 state.1 += 1;
                 count += 1;
             }

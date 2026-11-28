@@ -4530,6 +4530,8 @@ pub mod stale_peer_heal_observations {
 ///
 /// This function processes the interest exchange protocol:
 /// - `Interests`: Connection-time discovery of shared contract interests
+/// - `InterestsDigest`: Digest-first periodic interest heartbeat (#5157)
+/// - `InterestsRequest`: Full-list fallback on `InterestsDigest` miss/mismatch (#5157)
 /// - `Summaries`: State summaries for shared contracts
 /// - `SummaryDigests`: hash-first advertisement of those same summaries (#4965)
 /// - `SummaryRequest`: the bytes-on-mismatch follow-up to `SummaryDigests`
@@ -6231,6 +6233,17 @@ async fn handle_interest_sync_message(
                 );
                 return None;
             }
+            if op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_pub_key(&pk.0)
+                .is_none()
+            {
+                op_manager
+                    .interest_manager
+                    .evict_peer_interest_hash_cache(pk);
+                return None;
+            }
             if let Some(cached_view) = op_manager
                 .interest_manager
                 .matching_peer_interest_hashes(pk, digest, count)
@@ -6268,6 +6281,17 @@ async fn handle_interest_sync_message(
                     from = %source,
                     "InterestsRequest throttled by per-peer rate limit"
                 );
+                return None;
+            }
+            if op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_pub_key(&pk.0)
+                .is_none()
+            {
+                op_manager
+                    .interest_manager
+                    .evict_peer_interest_hash_cache(pk);
                 return None;
             }
             let hashes = op_manager.interest_manager.get_all_interest_hashes();
@@ -7236,25 +7260,31 @@ mod tests {
     #[test]
     fn interest_sync_periodic_arms_summarize_only_hosted_or_in_use_pin() {
         let src = include_str!("node.rs");
+        // Restrict every scrape to production source so no needle can ever
+        // self-match this test's own literals (`bug-prevention-patterns.md`).
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("test module must be locatable");
+        let strip_comments = |s: &str| -> String {
+            s.lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
 
         // The helper must gate the expensive call on the SINGLE composed
         // predicate `Ring::should_summarize_or_broadcast`, which is
         // `(is_hosting_contract || contract_in_use) && contract_state_present`.
-        // The composition (incl. the load-bearing `&&` vs `||` — an `||` would
-        // let a phantom pass and re-open the #4610 storm) is behaviourally
-        // verified by `summarize_gate_skips_stateless_phantom_keeps_stateful_4610`
-        // in ring/hosting.rs. Here we only pin that the helper DELEGATES to it
-        // rather than re-inlining a partial gate.
-        let helper_start = src
+        let helper_start = production
             .find("async fn summary_if_hosted_or_in_use(")
-            .expect("summary_if_hosted_or_in_use helper not found");
+            .expect("summary_if_hosted_or_in_use helper not found in production code");
         // Bound the slice to the helper body (its closing `}` at column 0) so the
         // gate-condition assertions below can't false-pass on a neighboring fn.
         let helper_end = helper_start
-            + src[helper_start..]
+            + production[helper_start..]
                 .find("\n}\n")
                 .expect("summary_if_hosted_or_in_use body end not found");
-        let helper_src = &src[helper_start..helper_end];
+        let helper_src = strip_comments(&production[helper_start..helper_end]);
         assert!(
             helper_src.contains("should_summarize_or_broadcast"),
             "summary_if_hosted_or_in_use must gate on the composed \
@@ -7262,12 +7292,6 @@ mod tests {
              #4610), not re-inline a partial (is_hosting || in_use) gate that \
              would re-admit phantom stateless contracts"
         );
-
-        // Restrict every scrape to production source so no needle can ever
-        // self-match this test's own literals (`bug-prevention-patterns.md`).
-        let (production, _) = src
-            .split_once("\n#[cfg(test)]\nmod tests {")
-            .expect("test module must be locatable");
 
         let handler_start = production
             .find("async fn handle_interest_sync_message(")
@@ -7286,8 +7310,8 @@ mod tests {
             .expect("InterestsDigest arm not found");
         // Periodic arms = everything before ResyncRequest PLUS the appended
         // InterestsDigest / InterestsRequest arms after ResyncResponse.
-        let periodic_pre_resync = &handler_body[..resync_off];
-        let periodic_post_resync = &handler_body[digest_off..];
+        let periodic_pre_resync = strip_comments(&handler_body[..resync_off]);
+        let periodic_post_resync = strip_comments(&handler_body[digest_off..]);
 
         let interests_helper_start = production
             .find("async fn handle_peer_interests_hashes(")
@@ -7296,7 +7320,8 @@ mod tests {
             + production[interests_helper_start..]
                 .find("\n}\n")
                 .expect("handle_peer_interests_hashes body end not found");
-        let interests_helper = &production[interests_helper_start..interests_helper_end];
+        let interests_helper =
+            strip_comments(&production[interests_helper_start..interests_helper_end]);
 
         assert!(
             !periodic_pre_resync.contains("get_contract_summary(")
@@ -7842,8 +7867,8 @@ mod tests {
              liveness closure passed to handle_message_unless_disconnected"
         );
         assert!(
-            !arm.contains(".handle_message("),
-            "NeighborHosting dispatch must not call the unguarded handle_message"
+            !arm.contains(".handle_message(") && !arm.contains(".handle_message_at("),
+            "NeighborHosting dispatch must not call an unguarded handle_message / handle_message_at"
         );
     }
 
@@ -13589,7 +13614,31 @@ mod tests {
                 "full Interests must return SummaryDigests for capable peer, got {seeded:?}"
             );
 
-            // 3. Matching InterestsDigest produces the same SummaryDigests reply.
+            // Seed a cached summary on `h.key` AND a stale peer interest on an
+            // unrelated contract to verify `PeerHashesInput::Cached` preserves
+            // live cached summaries while removing stale entries.
+            let stale_key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([0xEEu8; 32]),
+                CodeHash::new([0xDDu8; 32]),
+            );
+            h.op_manager.interest_manager.register_peer_interest_from(
+                &stale_key,
+                pk.clone(),
+                None,
+                false,
+                crate::ring::interest::InterestRegistrationSource::Interests,
+            );
+            let live_summary = freenet_stdlib::prelude::StateSummary::from(vec![42u8; 16]);
+            h.op_manager.interest_manager.upsert_peer_summary_bounded(
+                &h.key,
+                &pk,
+                live_summary.clone(),
+                crate::ring::interest::SummaryPopulationSource::InterestSummary,
+                None,
+            );
+
+            // 3. Matching InterestsDigest produces the same SummaryDigests reply,
+            //    removes the stale interest, and preserves the live cached summary.
             let matched = handle_interest_sync_message(
                 &h.op_manager,
                 h.new_peer,
@@ -13609,6 +13658,22 @@ mod tests {
                     panic!("matching InterestsDigest must return SummaryDigests, got {other:?}")
                 }
             }
+            assert!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_interest(&stale_key, &pk)
+                    .is_none(),
+                "InterestsDigest full-replace must remove stale peer interest absent from view"
+            );
+            assert_eq!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_summary(&h.key, &pk)
+                    .as_deref()
+                    .map(|s| s.to_vec()),
+                Some(live_summary.as_ref().to_vec()),
+                "InterestsDigest refresh must preserve existing cached summary for live contract"
+            );
 
             // 4. ChangeInterests (adding a second contract + keeping `hash` via
             //    overlapping added/removed) updates the cached digest in sync.

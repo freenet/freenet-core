@@ -731,4 +731,47 @@ mod tests {
                 .with_max_entry_bytes(usize::MAX);
         assert_eq!(clamped.max_entry_bytes(), 1000);
     }
+
+    #[test]
+    fn pop_reclaims_bytes_and_updates_gauges() {
+        let gauges = Arc::new(ByteLruGauges::default());
+        let entry_w = 100 + CACHE_ENTRY_OVERHEAD_BYTES;
+        let budget = 2 * entry_w;
+        let mut cache: ByteBoundedLruCache<u64, Vec<u8>> =
+            ByteBoundedLruCache::new(NonZeroUsize::new(8).unwrap(), budget, vec_len)
+                .with_gauges(Arc::clone(&gauges));
+
+        // Popping a missing key is a no-op.
+        assert!(cache.pop(&99).is_none());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+
+        cache.put(1, vec![1u8; 100]);
+        cache.put(2, vec![2u8; 100]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 2 * entry_w);
+        assert_eq!(gauges.snapshot().entries, 2);
+        assert_eq!(gauges.snapshot().bytes, (2 * entry_w) as u64);
+
+        // Popping key 1 reclaims its exact weight and updates gauges.
+        let popped = cache.pop(&1).expect("key 1 must be present");
+        assert_eq!(popped.len(), 100);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), entry_w);
+        assert_eq!(gauges.snapshot().entries, 1);
+        assert_eq!(gauges.snapshot().bytes, entry_w as u64);
+
+        // Reclaimed budget lets key 3 fit without evicting key 2.
+        cache.put(3, vec![3u8; 100]);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&2).is_some(), "key 2 must not have been evicted");
+        assert_eq!(cache.evictions(), 0);
+
+        drop(cache);
+        let snap = gauges.snapshot();
+        assert_eq!(
+            (snap.entries, snap.bytes, snap.budget_bytes, snap.count_cap),
+            (0, 0, 0, 0)
+        );
+    }
 }

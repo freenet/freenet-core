@@ -443,42 +443,19 @@ const PEER_INTEREST_HASH_CACHE_SIZE: usize = 256;
 /// entry is dropped and future digests fall back safely to `InterestsRequest`.
 const MAX_CACHED_INTEREST_HASHES_PER_PEER: usize = 16_384;
 
-/// RAM divisor for `peer_interest_hashes`: 1/2048 of usable RAM (512 KiB on
-/// 1 GiB, 1 MiB on 2 GiB, 2 MiB ceiling on >=4 GiB).
-const PEER_INTEREST_HASH_CACHE_RAM_DIVISOR: usize = 2048;
-
-/// Floor for the peer interest-hash cache byte budget (256 KiB).
-const PEER_INTEREST_HASH_CACHE_MIN_BYTES: usize = 256 * 1024;
-
-/// Ceiling for the peer interest-hash cache byte budget (2 MiB, matching the
-/// `< 2 MiB` ceiling of `VERDICT_CACHE_MAX_BYTES`; holds ~524k `u32` hashes
-/// across connected peers, i.e., ~80 peers at 6,500 contracts each).
+/// Hard byte cap for `InterestManager::peer_interest_hashes` (2 MiB, matching
+/// the `<= 2 MiB` ceiling of `VERDICT_CACHE_MAX_BYTES`; holds ~524k `u32`
+/// hashes across connected peers, e.g. ~80 peers at 6,500 contracts each).
+/// Excluded from `declared_cache_ceiling` in `NOT_SUMMED` because it is a
+/// fixed <=2 MiB cap at any host size and LRU eviction fails safe to
+/// `InterestsRequest`.
 const PEER_INTEREST_HASH_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
-
-/// Fallback total-RAM estimate (1 GiB) when the OS query fails.
-const PEER_INTEREST_HASH_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
-
-/// Byte budget for `InterestManager::peer_interest_hashes`, scaled to usable
-/// RAM (#5157). Declared in `contract::executor::declared_cache_ceiling`.
-pub(crate) fn peer_interest_hash_cache_budget_bytes() -> usize {
-    peer_interest_hash_budget_for(
-        crate::wasm_runtime::read_total_ram_bytes()
-            .unwrap_or(PEER_INTEREST_HASH_CACHE_FALLBACK_TOTAL_RAM_BYTES),
-    )
-}
-
-/// Pure sizing math behind [`peer_interest_hash_cache_budget_bytes`].
-pub(crate) fn peer_interest_hash_budget_for(total_ram: usize) -> usize {
-    (total_ram / PEER_INTEREST_HASH_CACHE_RAM_DIVISOR).clamp(
-        PEER_INTEREST_HASH_CACHE_MIN_BYTES,
-        PEER_INTEREST_HASH_CACHE_MAX_BYTES,
-    )
-}
 
 /// Deterministic 64-bit hash of a 32-bit FNV-1a contract interest hash for
 /// order-independent XOR set digests (#5157).
 pub(crate) fn interest_hash_digest64(hash: u32) -> u64 {
     let h = blake3::hash(&hash.to_le_bytes());
+    // infallible: blake3::Hash::as_bytes() is always 32 bytes.
     u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("blake3 is 32 bytes"))
 }
 
@@ -1708,16 +1685,19 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             futile_repair: FutileRepairDetector::new(),
             local_interest_digest: Mutex::new((0, 0)),
             peer_interest_hashes: Mutex::new(ByteBoundedLruCache::new(
+                // infallible: PEER_INTEREST_HASH_CACHE_SIZE is 256 (> 0).
                 NonZeroUsize::new(PEER_INTEREST_HASH_CACHE_SIZE)
                     .expect("PEER_INTEREST_HASH_CACHE_SIZE must be > 0"),
-                peer_interest_hash_cache_budget_bytes(),
+                PEER_INTEREST_HASH_CACHE_MAX_BYTES,
                 peer_interest_hash_view_bytes,
             )),
             interests_request_throttle: Mutex::new(LruCache::new(
+                // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
             )),
             interests_digest_throttle: Mutex::new(LruCache::new(
+                // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
             )),
@@ -3681,6 +3661,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// `local_interest_digest` atomically under the shard guard.
     fn index_contract_hash(&self, contract: &ContractKey) {
         let hash = contract_hash(contract);
+        let h64 = interest_hash_digest64(hash);
         match self.contract_hash_index.entry(hash) {
             dashmap::mapref::entry::Entry::Occupied(mut occ) => {
                 if !occ.get().contains(contract) {
@@ -3688,9 +3669,12 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 }
             }
             dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(vec![*contract]);
+                // Lock order: hold the DashMap shard guard (`vac`) while
+                // acquiring `local_interest_digest` BEFORE `vac.insert(...)`
+                // drops it, preventing concurrent remove/insert count drift.
                 let mut state = self.local_interest_digest.lock();
-                state.0 ^= interest_hash_digest64(hash);
+                let _guard = vac.insert(vec![*contract]);
+                state.0 ^= h64;
                 state.1 += 1;
             }
         }
@@ -3700,14 +3684,18 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// `local_interest_digest` atomically under the shard guard.
     fn unindex_contract_hash(&self, contract: &ContractKey) {
         let hash = contract_hash(contract);
+        let h64 = interest_hash_digest64(hash);
         if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
             self.contract_hash_index.entry(hash)
         {
             occ.get_mut().retain(|c| c != contract);
             if occ.get().is_empty() {
-                occ.remove();
+                // Acquire `local_interest_digest` BEFORE `occ.remove()` drops
+                // the DashMap shard guard so removal + digest/count update
+                // stay atomic against concurrent insertions of the same hash.
                 let mut state = self.local_interest_digest.lock();
-                state.0 ^= interest_hash_digest64(hash);
+                occ.remove();
+                state.0 ^= h64;
                 state.1 = state.1.saturating_sub(1);
             }
         }
