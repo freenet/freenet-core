@@ -29,6 +29,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use either::Either;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Serialize;
@@ -160,7 +162,9 @@ pub(crate) struct TelemetryLocalMetricsSnapshot {
     /// at the per-second rate limiter. Always exactly
     /// `KNOWN_EVENT_TYPES.len()` rows, so the exported cardinality is fixed.
     /// Counts only events that reached the worker; channel-full drops before
-    /// it are in `enqueue_dropped_full_total`, not per type.
+    /// it are in `enqueue_dropped_full_total`, not per type. Collector-
+    /// discarded types (`ignored`, `transfer_started`) are peer-prefiltered
+    /// before enqueue and stay `[0, 0]`.
     pub event_type_admissions: Vec<[u64; 2]>,
 }
 
@@ -584,13 +588,13 @@ pub(crate) const KNOWN_EVENT_TYPES: [&str; 78] = [
     "update_broadcast_applied",
     "update_failure",
     "update_broadcast_delivery_summary",
-    "transfer_started",
+    "transfer_started", // peer-prefiltered; kept for append-only `tel_t` index stability
     "transfer_completed",
     "transfer_failed",
     "route_success",
     "route_success_untimed",
     "route_failure",
-    "ignored",
+    "ignored", // peer-prefiltered; kept for append-only `tel_t` index stability
     "timeout",
     "peer_startup",
     "peer_shutdown",
@@ -635,6 +639,38 @@ fn event_type_index(event_type: &str) -> usize {
         .iter()
         .position(|known| *known == event_type)
         .unwrap_or(OTHER_EVENT_TYPE_INDEX)
+}
+
+/// Event types unconditionally discarded by the central collector's ingress
+/// filters (`/etc/otelcol-contrib/config.yaml`: `filter/reduce_noise` drops
+/// `ignored` at ~29% of raw volume and `filter/drop_transfer_started` drops
+/// `transfer_started` at ~9.5%). Dropping them on the peer avoids serializing,
+/// rate-limiting, buffering, and uploading bytes the collector throws away.
+fn is_collector_discarded_event_type(event_type: &str) -> bool {
+    matches!(event_type, "ignored" | "transfer_started")
+}
+
+#[derive(Debug, thiserror::Error)]
+enum BatchSendError {
+    #[error("failed to gzip-encode OTLP telemetry batch: {0}")]
+    Encode(#[from] std::io::Error),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+}
+
+/// Serialize `events` into OTLP JSON and gzip-compress through a `BufWriter`
+/// into a `Vec<u8>` without an intermediate uncompressed string buffer. Uses
+/// `Compression::fast()` so repetitive JSON shrinks ~7-10x with minimal time
+/// spent on the async worker thread.
+fn encode_otlp_gzip_payload(events: &[TelemetryEvent]) -> std::io::Result<Vec<u8>> {
+    let otlp_payload = to_otlp_logs(events);
+    let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut writer = std::io::BufWriter::new(encoder);
+    serde_json::to_writer(&mut writer, &otlp_payload).map_err(std::io::Error::other)?;
+    let encoder = writer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
+    encoder.finish()
 }
 
 /// Send a standalone telemetry event from any context.
@@ -686,6 +722,9 @@ pub fn send_standalone_shadow_event_with_peer_id(
 }
 
 fn send_standalone_event_inner(event_type: &str, peer_id: &str, event_data: serde_json::Value) {
+    if is_collector_discarded_event_type(event_type) {
+        return;
+    }
     if let Some(channel) = TELEMETRY_SENDER.get() {
         let event = standalone_event(event_type, peer_id, event_data);
         try_enqueue_event(&channel.sender, &channel.metrics, event);
@@ -1076,6 +1115,12 @@ impl NetEventRegister for TelemetryReporter {
         async move {
             for log_msg in NetLogMessage::to_log_message(logs) {
                 let event_type = event_kind_to_string(&log_msg.kind);
+                // Drop collector-discarded events before JSON serialization
+                // and channel enqueue so they neither contend for `self.sender`
+                // nor skew `enqueue_succeeded_total` against `admit_event`.
+                if is_collector_discarded_event_type(&event_type) {
+                    continue;
+                }
                 // Aggregate connect-emission counts onto the periodic
                 // RouterSnapshot (`connect_accepts_emitted`/`_rejects_emitted`).
                 // This is the exact point the per-event `connect_connected` /
@@ -1339,6 +1384,22 @@ impl TelemetryWorker {
         }
     }
 
+    /// Handle one transport-layer transfer event, dropping `Started` before
+    /// JSON serialization (`transfer_started` is dropped unconditionally by
+    /// the collector; `Completed` and `Failed` carry the outcome, byte count,
+    /// and duration). Exhaustive match so any future `TransferEvent` variant
+    /// is reviewed explicitly.
+    async fn handle_transfer_event(&mut self, transfer_event: super::TransferEvent) {
+        match transfer_event {
+            super::TransferEvent::Started { .. } => {}
+            other @ (super::TransferEvent::Completed { .. }
+            | super::TransferEvent::Failed { .. }) => {
+                let event = self.transfer_event_to_telemetry(other);
+                self.handle_event(event).await;
+            }
+        }
+    }
+
     async fn run(mut self) {
         let mut batch_interval = tokio::time::interval(Duration::from_secs(BATCH_INTERVAL_SECS));
         // `Delay`, not tokio's default `Burst`: after a stall, Burst fires
@@ -1406,10 +1467,9 @@ impl TelemetryWorker {
                     }
                 },
                 transfer_event = self.transfer_event_receiver.recv() => {
-                    // Handle per-transfer telemetry events from transport layer
+                    // Handle per-transfer telemetry events from transport layer.
                     if let Some(transfer_event) = transfer_event {
-                        let event = self.transfer_event_to_telemetry(transfer_event);
-                        self.handle_event(event).await;
+                        self.handle_transfer_event(transfer_event).await;
                     }
                 },
                 _ = batch_interval.tick() => {
@@ -1512,6 +1572,13 @@ impl TelemetryWorker {
     }
 
     async fn handle_event(&mut self, event: TelemetryEvent) {
+        // Defense-in-depth guard: producer paths (`register_events` and
+        // `emit_transfer_started`) already skip collector-discarded types,
+        // and any standalone caller hitting `handle_event` directly is also
+        // filtered before consuming operational rate-limit tokens.
+        if is_collector_discarded_event_type(&event.event_type) {
+            return;
+        }
         let is_efficiency = is_network_efficiency_event(&event);
         // Rate limiting (periodic streams bypass the cap, #6001)
         if !self.admit_event(event.priority, &event.event_type, Instant::now()) {
@@ -1624,7 +1691,16 @@ impl TelemetryWorker {
                 self.backoff_ms = 0;
                 self.last_send = Instant::now();
             }
-            Err(e) => {
+            Err(BatchSendError::Encode(e)) => {
+                // Local JSON/gzip encoding error is deterministic for this
+                // batch: log and drop rather than requeuing and wedging the
+                // upload buffer indefinitely.
+                tracing::warn!(error = %e, batch_len = events.len(), "Failed to encode telemetry batch; dropping");
+                self.metrics
+                    .batch_send_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(BatchSendError::Http(e)) => {
                 tracing::warn!(error = %e, "Failed to send telemetry batch, will retry with backoff");
 
                 // Exponential backoff with jitter (0-25% of base backoff) to prevent thundering herd
@@ -1677,19 +1753,25 @@ impl TelemetryWorker {
         self.buffer.extend(events.into_iter().take(retained));
     }
 
-    async fn send_batch(&self, events: &[TelemetryEvent]) -> Result<(), reqwest::Error> {
-        // Convert to OTLP JSON format
-        let otlp_payload = to_otlp_logs(events);
-
+    async fn send_batch(&self, events: &[TelemetryEvent]) -> Result<(), BatchSendError> {
+        let compressed = encode_otlp_gzip_payload(events)?;
         let url = format!("{}/v1/logs", self.endpoint);
 
-        self.http_client
+        let response = self
+            .http_client
             .post(&url)
             .header("Content-Type", "application/json")
-            .json(&otlp_payload)
+            .header("Content-Encoding", "gzip")
+            .body(compressed)
             .send()
             .await?
             .error_for_status()?;
+        // Drain the tiny OTLP response body (`{}` / `{"partialSuccess":{}}`) so
+        // hyper can pool and reuse the HTTP/1.1 keep-alive connection across
+        // periodic batches.
+        if let Err(err) = response.bytes().await {
+            tracing::debug!(error = %err, "Failed to drain OTLP 200 OK response body");
+        }
 
         Ok(())
     }
@@ -7285,10 +7367,43 @@ mod tests {
         assert_eq!(event.event_type, "router_snapshot");
         assert_eq!(event.priority, EventPriority::Periodic);
 
-        // And an operation event from the same path stays under the cap.
-        let event = queued_by_register_events(EventKind::Ignored).await;
-        assert_eq!(event.event_type, "ignored");
+        // And an operational event from the same path stays under the cap.
+        let event = queued_by_register_events(EventKind::Timeout {
+            id: *Transaction::NULL,
+            timestamp: 1,
+            op_type: "get".to_string(),
+            target_peer: None,
+        })
+        .await;
+        assert_eq!(event.event_type, "timeout");
         assert_eq!(event.priority, EventPriority::Operational);
+
+        // Collector-discarded EventKind::Ignored must be dropped before enqueue.
+        let (sender, mut receiver) = mpsc::channel(8);
+        let (network_efficiency_sender, _ne_rx) = mpsc::channel(1);
+        let metrics = Arc::new(TelemetryLocalMetrics::default());
+        let reporter = TelemetryReporter {
+            sender,
+            network_efficiency_sender,
+            metrics: Arc::clone(&metrics),
+            local_peer_id: "test-peer".to_string(),
+        };
+        reporter
+            .register_events(Either::Left(NetEventLog {
+                tx: Transaction::NULL,
+                peer_id: crate::node::PeerId::random(),
+                kind: EventKind::Ignored,
+            }))
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "EventKind::Ignored must be pre-filtered before channel enqueue"
+        );
+        assert_eq!(
+            metrics.snapshot().enqueue_attempts_total,
+            0,
+            "pre-filtered Ignored events must not inflate enqueue_attempts_total"
+        );
     }
 
     #[test]
@@ -8949,5 +9064,332 @@ mod tests {
             );
             assert_eq!(json[key.as_str()], 5, "value for {key}");
         }
+    }
+
+    #[test]
+    fn test_otlp_gzip_encoding_round_trip_and_compression_ratio() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let events: Vec<TelemetryEvent> = (0..50)
+            .map(|i| TelemetryEvent {
+                timestamp: 1_700_000_000_000 + i,
+                peer_id: "peer-1234567890abcdef".to_string(),
+                transaction_id: format!("01ARZ3NDEKTSV4RRFFQ69G5FA{i:02}"),
+                event_type: "update_broadcast_applied".to_string(),
+                event_data: serde_json::json!({
+                    "type": "update_broadcast_applied",
+                    "contract": "ABCDEF1234567890",
+                    "changed": false,
+                    "bytes": 4096,
+                }),
+                priority: EventPriority::Operational,
+            })
+            .collect();
+
+        let expected = to_otlp_logs(&events);
+        let raw_bytes = serde_json::to_vec(&expected).expect("serialize raw OTLP JSON");
+        let gz_bytes = encode_otlp_gzip_payload(&events).expect("gzip-encode OTLP JSON");
+
+        // Must carry valid gzip magic header and achieve meaningful compression.
+        assert!(gz_bytes.len() >= 2 && gz_bytes[0] == 0x1f && gz_bytes[1] == 0x8b);
+        assert!(
+            gz_bytes.len() * 4 < raw_bytes.len(),
+            "expected >4x gzip compression on repetitive OTLP JSON, got {} vs {} bytes",
+            gz_bytes.len(),
+            raw_bytes.len()
+        );
+
+        let mut decoded_str = String::new();
+        GzDecoder::new(gz_bytes.as_slice())
+            .read_to_string(&mut decoded_str)
+            .expect("gunzip OTLP payload");
+        let decoded: serde_json::Value =
+            serde_json::from_str(&decoded_str).expect("parse gunzipped OTLP JSON");
+        assert_eq!(decoded, expected);
+
+        // Empty batch boundary also produces a valid gzip OTLP envelope.
+        let empty_gz = encode_otlp_gzip_payload(&[]).expect("gzip-encode empty batch");
+        assert!(empty_gz.len() >= 2 && empty_gz[0] == 0x1f && empty_gz[1] == 0x8b);
+        let mut empty_str = String::new();
+        GzDecoder::new(empty_gz.as_slice())
+            .read_to_string(&mut empty_str)
+            .expect("gunzip empty OTLP payload");
+        let empty_val: serde_json::Value =
+            serde_json::from_str(&empty_str).expect("parse empty OTLP JSON");
+        assert_eq!(empty_val, to_otlp_logs(&[]));
+    }
+
+    async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut buf).await.expect("read headers");
+            assert!(n > 0, "unexpected EOF before HTTP headers completed");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let content_len: usize = header_text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .expect("reqwest body(Vec<u8>) must send Content-Length");
+        while raw.len() - header_end < content_len {
+            let n = stream.read(&mut buf).await.expect("read body");
+            assert!(n > 0, "unexpected EOF reading body");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let body = raw[header_end..header_end + content_len].to_vec();
+        (header_text, body)
+    }
+
+    #[tokio::test]
+    async fn test_send_batch_sends_gzip_content_encoding_and_valid_otlp_json() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP test listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let (header_text, body) = read_full_http_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .expect("write 200 OK");
+            drop(stream.shutdown().await);
+            (header_text, body)
+        });
+
+        let mut worker = rate_limit_test_worker();
+        worker.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build loopback reqwest client");
+        worker.endpoint = format!("http://{addr}");
+        let events = vec![
+            test_telemetry_event("update_broadcast_applied", EventPriority::Operational),
+            test_telemetry_event("transfer_completed", EventPriority::Operational),
+        ];
+        worker
+            .send_batch(&events)
+            .await
+            .expect("send_batch must succeed against 200 OK");
+
+        let (headers, body) = server.await.expect("server join");
+        assert!(
+            headers.starts_with("POST /v1/logs HTTP/1.1\r\n"),
+            "unexpected request line: {headers}"
+        );
+        let parsed_headers: Vec<(String, String)> = headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                Some((k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
+            })
+            .collect();
+        assert!(
+            parsed_headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "application/json"),
+            "missing exact Content-Type: application/json header: {headers}"
+        );
+        assert!(
+            parsed_headers
+                .iter()
+                .any(|(k, v)| k == "content-encoding" && v == "gzip"),
+            "missing exact Content-Encoding: gzip header: {headers}"
+        );
+
+        let mut gunzipped = String::new();
+        GzDecoder::new(body.as_slice())
+            .read_to_string(&mut gunzipped)
+            .expect("HTTP body must be valid gzip");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&gunzipped).expect("gunzipped body must be valid OTLP JSON");
+        assert_eq!(parsed, to_otlp_logs(&events));
+    }
+
+    #[tokio::test]
+    async fn test_flush_backs_off_and_requeues_on_http_error() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP error listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let (_headers, _body) = read_full_http_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write 500");
+            drop(stream.shutdown().await);
+        });
+
+        let mut worker = rate_limit_test_worker();
+        worker.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build loopback reqwest client");
+        worker.endpoint = format!("http://{addr}");
+        worker.buffer.push(test_telemetry_event(
+            "transfer_completed",
+            EventPriority::Operational,
+        ));
+
+        worker.flush().await;
+        server.await.expect("server join");
+
+        assert!(
+            worker.backoff_ms >= INITIAL_BACKOFF_MS,
+            "HTTP 500 must arm exponential backoff"
+        );
+        assert_eq!(
+            worker.buffer.len(),
+            1,
+            "HTTP 500 must requeue the failed batch"
+        );
+        assert_eq!(worker.metrics.snapshot().batch_send_failures_total, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_prefilter_drops_collector_discarded_events_without_consuming_rate_limit() {
+        use crate::tracing::{TransferDirection, TransferEvent, TransferTransport};
+
+        let mut worker = rate_limit_test_worker();
+        // Prevent flush on buffer full during this test.
+        worker.backoff_ms = MAX_BACKOFF_MS;
+        worker.last_send = Instant::now();
+
+        let peer_addr: std::net::SocketAddr = "127.0.0.1:31337".parse().unwrap();
+        for i in 0..20u64 {
+            worker
+                .handle_event(test_telemetry_event("ignored", EventPriority::Operational))
+                .await;
+            worker
+                .handle_event(test_telemetry_event(
+                    "transfer_started",
+                    EventPriority::Operational,
+                ))
+                .await;
+            worker
+                .handle_transfer_event(TransferEvent::Started {
+                    stream_id: i,
+                    peer_addr,
+                    expected_bytes: 1024,
+                    direction: TransferDirection::Send,
+                    tx_id: None,
+                    transport: TransferTransport::Udp,
+                    timestamp: i,
+                })
+                .await;
+        }
+
+        assert!(
+            worker.buffer.is_empty(),
+            "collector-discarded events must never enter the upload buffer"
+        );
+        assert_eq!(
+            worker.events_this_second, 0,
+            "collector-discarded events must not consume operational rate-limit tokens"
+        );
+        let snap = worker.metrics.snapshot();
+        assert_eq!(
+            snap.event_type_admissions[event_type_index("ignored")],
+            [0, 0]
+        );
+        assert_eq!(
+            snap.event_type_admissions[event_type_index("transfer_started")],
+            [0, 0]
+        );
+
+        // TransferEvent::Completed and TransferEvent::Failed through
+        // handle_transfer_event must still be buffered and admitted.
+        worker
+            .handle_transfer_event(TransferEvent::Completed {
+                stream_id: 1,
+                peer_addr,
+                bytes_transferred: 2048,
+                elapsed_ms: 10,
+                avg_throughput_bps: 204_800,
+                peak_cwnd_bytes: None,
+                final_cwnd_bytes: None,
+                slowdowns_triggered: None,
+                final_srtt_ms: None,
+                final_ssthresh_bytes: None,
+                min_ssthresh_floor_bytes: None,
+                total_timeouts: None,
+                min_rtt_ms: None,
+                peak_flightsize_bytes: None,
+                direction: TransferDirection::Send,
+                transport: TransferTransport::Quic,
+                timestamp: 100,
+            })
+            .await;
+        worker
+            .handle_transfer_event(TransferEvent::Failed {
+                stream_id: 2,
+                peer_addr,
+                bytes_transferred: 512,
+                reason: "timeout".to_string(),
+                elapsed_ms: 50,
+                direction: TransferDirection::Receive,
+                transport: TransferTransport::Udp,
+                timestamp: 101,
+            })
+            .await;
+        assert_eq!(worker.buffer.len(), 2);
+
+        // Remaining operational budget up to MAX_EVENTS_PER_SECOND is admitted,
+        // and the next event beyond the cap is rate-limited.
+        for _ in 2..MAX_EVENTS_PER_SECOND {
+            worker
+                .handle_event(test_telemetry_event(
+                    "update_broadcast_applied",
+                    EventPriority::Operational,
+                ))
+                .await;
+        }
+        assert_eq!(worker.buffer.len(), MAX_EVENTS_PER_SECOND);
+        assert_eq!(worker.events_this_second, MAX_EVENTS_PER_SECOND);
+
+        worker
+            .handle_event(test_telemetry_event(
+                "update_broadcast_applied",
+                EventPriority::Operational,
+            ))
+            .await;
+        assert_eq!(
+            worker.buffer.len(),
+            MAX_EVENTS_PER_SECOND,
+            "operational event past MAX_EVENTS_PER_SECOND must be rate-limited"
+        );
     }
 }

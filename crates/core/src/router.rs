@@ -329,7 +329,10 @@ pub(crate) struct NetworkEfficiencyV1 {
     /// events that reached the worker: channel-full drops before it are
     /// `tel[2]`, not per type. The admitted column does not reconcile with
     /// `tel[4] + tel[15]` alone: the `router_snapshot` row also counts the
-    /// snapshots carrying this block, whose admissions are `eff[3]`. A `Vec` only
+    /// snapshots carrying this block, whose admissions are `eff[3]`. Collector-
+    /// discarded types (`ignored`, `transfer_started`) are peer-prefiltered
+    /// before enqueue and therefore remain `[0, 0]` while keeping their
+    /// append-only row indices stable. A `Vec` only
     /// because serde does not implement arrays longer than 32. Added so the
     /// mix of event types a node offers, and which ones the cap drops, can be
     /// measured instead of inferred from the aggregate `tel` counts.
