@@ -421,7 +421,7 @@ async fn drive_client_put_inner(
         /// gateway's worst-case wall-clock budget for one client PUT
         /// stays at `STREAMING_ATTEMPT_TIMEOUT_CAP` (≤ 600s) instead
         /// of `4 × cap` (≤ 40 min); known-undelivered attempts raise it, within
-        /// one shared budget (`streaming_retry_budget_left`). See `MAX_PEER_ADVANCEMENTS_*`
+        /// one shared budget (`streaming_attempt_plan`). See `MAX_PEER_ADVANCEMENTS_*`
         /// rustdoc and freenet-git#53 for the failure mode this
         /// addresses.
         max_advancements: usize,
@@ -466,9 +466,14 @@ async fn drive_client_put_inner(
         /// An attempt after an undelivered one finished locally because no
         /// peer was left to forward to: the PUT never left this node.
         isolated_after_undelivered: bool,
-        /// When the driver started: streaming retries share one wall-clock
-        /// budget (`streaming_retry_budget_left`).
-        started: tokio::time::Instant,
+        /// When the driver started, on the streaming `TimeSource` (the clock
+        /// the ceiling sleep uses; `tokio::time::Instant` would not advance
+        /// under VirtualTime). Streaming retries share one budget
+        /// (`streaming_attempt_plan`). `ZERO` for a non-streaming PUT.
+        started: std::time::Duration,
+        /// Ceiling for the attempt about to start, decided in `advance()` from
+        /// one clock reading (the full cap for the first attempt).
+        next_ceiling: std::time::Duration,
     }
 
     impl PutRetryDriver<'_> {
@@ -565,11 +570,18 @@ async fn drive_client_put_inner(
             // attempt may run up to the cap, so without this a hop that
             // trickles fragments and then drops could be followed by three
             // more of the same (about 40 min and four uplink transfers).
-            if self.stream_progress.is_some()
-                && !streaming_retry_budget_left(self.started.elapsed())
-            {
-                return AdvanceOutcome::Exhausted;
-            }
+            // One clock reading decides both whether to start another attempt
+            // and what ceiling it gets, so the ceiling cannot be zero.
+            let planned_ceiling = match &self.stream_progress {
+                Some(progress) => {
+                    let elapsed = progress.now().saturating_sub(self.started);
+                    match streaming_attempt_plan(elapsed) {
+                        Some(ceiling) => Some(ceiling),
+                        None => return AdvanceOutcome::Exhausted,
+                    }
+                }
+                None => None,
+            };
             match advance_to_next_peer(
                 self.op_manager,
                 &self.key,
@@ -580,6 +592,9 @@ async fn drive_client_put_inner(
                 Some((next_target, _next_addr)) => {
                     crate::config::GlobalTestMetrics::record_put_retry_advance();
                     self.current_target = next_target;
+                    if let Some(ceiling) = planned_ceiling {
+                        self.next_ceiling = ceiling;
+                    }
                     AdvanceOutcome::Next
                 }
                 None => AdvanceOutcome::Exhausted,
@@ -591,7 +606,7 @@ async fn drive_client_put_inner(
         }
 
         fn streaming_attempt_ceiling(&self) -> std::time::Duration {
-            streaming_attempt_ceiling_left(self.started.elapsed())
+            self.next_ceiling
         }
 
         fn stream_progress(&self) -> Option<crate::operations::stream_progress::StreamProgress> {
@@ -690,6 +705,9 @@ async fn drive_client_put_inner(
         None
     };
 
+    let started = stream_progress
+        .as_ref()
+        .map_or(std::time::Duration::ZERO, |p| p.now());
     let mut driver = PutRetryDriver {
         op_manager,
         key,
@@ -715,7 +733,8 @@ async fn drive_client_put_inner(
         undelivered_attempts: 0,
         last_failure_undelivered: false,
         isolated_after_undelivered: false,
-        started: tokio::time::Instant::now(),
+        started,
+        next_ceiling: crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
     };
 
     let loop_result = drive_retry_loop(op_manager, client_tx, "put", &mut driver).await;
@@ -1638,29 +1657,29 @@ pub(crate) const MAX_PEER_ADVANCEMENTS_NON_STREAMING: usize = 3;
 /// [`MAX_PEER_ADVANCEMENTS_NON_STREAMING`], so a dead first hop does not end
 /// the PUT in a false local success. Ambiguous stalls never raise it, and
 /// the retries of one streaming PUT share a single wall-clock budget
-/// ([`streaming_retry_budget_left`], [`streaming_attempt_ceiling_left`]), so
+/// ([`streaming_attempt_plan`]), so
 /// the bound above still holds.
 pub(crate) const MAX_PEER_ADVANCEMENTS_STREAMING: usize = 0;
 
-/// Whether a streaming PUT may still start another attempt `elapsed` after it
-/// began. Streaming retries (only ever raised by a known-undelivered attempt)
-/// share the one `STREAMING_ATTEMPT_TIMEOUT_CAP` budget a single attempt may
-/// use, so a streaming PUT's total wall-clock stays within that cap (each later
-/// attempt's ceiling is what is left of it, `streaming_attempt_ceiling_left`),
-/// not `4 x cap` (freenet-git#53).
-fn streaming_retry_budget_left(elapsed: std::time::Duration) -> bool {
-    elapsed < crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP
-}
+/// The least time a streaming attempt may be given: one inactivity window.
+/// An attempt with less than a full `STREAM_OP_INACTIVITY_TIMEOUT` of budget
+/// cannot reach a stall verdict, so it would end as a ceiling timeout that
+/// blames a hop which never had time to answer. Below this the PUT is
+/// exhausted instead of starting a sliver attempt.
+const MIN_STREAMING_ATTEMPT: std::time::Duration =
+    crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT;
 
-/// Hard ceiling for a streaming attempt that starts `elapsed` after the PUT
-/// began: what is left of the shared `STREAMING_ATTEMPT_TIMEOUT_CAP` budget.
-/// Without it a retry would run a full cap after the first attempt and the
-/// PUT's wall-clock could reach twice the cap. There is no floor: the budget
-/// check in `advance()` already refused an attempt with nothing left, and an
-/// attempt that begins with a sliver left ends in a ceiling timeout and then
-/// exhausts, which is the intended bound.
-fn streaming_attempt_ceiling_left(elapsed: std::time::Duration) -> std::time::Duration {
-    crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP.saturating_sub(elapsed)
+/// Decide, from ONE reading of `elapsed` since the PUT began, whether a
+/// streaming PUT may start another attempt and with what ceiling. Streaming
+/// retries (only ever raised by a known-undelivered attempt) share the one
+/// `STREAMING_ATTEMPT_TIMEOUT_CAP` budget a single attempt may use, so the
+/// total stays within that cap, not `4 x cap` (freenet-git#53). The ceiling is
+/// what is left of the budget; `None` when less than
+/// [`MIN_STREAMING_ATTEMPT`] is left, so a started attempt always has a ceiling
+/// of at least that.
+fn streaming_attempt_plan(elapsed: std::time::Duration) -> Option<std::time::Duration> {
+    let remaining = crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP.saturating_sub(elapsed);
+    (remaining >= MIN_STREAMING_ATTEMPT).then_some(remaining)
 }
 
 /// Peer advancements allowed for a PUT: the base cap plus one per attempt known
@@ -7746,13 +7765,13 @@ mod tests {
         );
     }
 
-    /// Behavioural #5458 sequence at the decision table: a streaming PUT whose
-    /// last attempt stalled with the connection up (flag false, as
-    /// `new_attempt_tx` resets it) after an earlier undelivered attempt is
-    /// still a local success; the same state with the LAST attempt undelivered
-    /// is not.
+    /// A restatement of the #5458 decision-table rows, NOT a behavioural test:
+    /// the per-attempt reset of the flag is hard-coded here (`false`), so this
+    /// only pins that `exhausted_attempt_is_local_success` keys on the LAST
+    /// attempt's flag. A streaming PUT whose last attempt is not undelivered
+    /// is a local success; the same state with it undelivered is not.
     #[test]
-    fn stall_with_connection_up_at_exhaustion_is_local_success_for_streaming() {
+    fn decision_table_keys_on_last_attempts_undelivered_flag() {
         // attempt 1 undelivered, attempt 2 stalls: the flag is per attempt.
         let last_failure_undelivered_after_stall = false;
         assert!(exhausted_attempt_is_local_success(
@@ -7796,25 +7815,51 @@ mod tests {
         assert!(undelivered.contains("stored locally"));
     }
 
-    /// A later streaming attempt's ceiling is what is left of the shared
-    /// budget, so the whole PUT cannot reach twice the cap.
+    /// The pure decision at its boundaries: the ceiling is what is left of the
+    /// shared budget, and no attempt starts with less than one inactivity window.
     #[test]
-    fn streaming_attempt_ceiling_is_the_remaining_budget() {
+    fn streaming_attempt_plan_boundaries() {
         use crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP as CAP;
         let sec = std::time::Duration::from_secs;
+        let min = MIN_STREAMING_ATTEMPT;
+        assert_eq!(streaming_attempt_plan(std::time::Duration::ZERO), Some(CAP));
+        assert_eq!(streaming_attempt_plan(sec(100)), Some(CAP - sec(100)));
+        // Exactly the minimum left: allowed, ceiling == minimum.
+        assert_eq!(streaming_attempt_plan(CAP - min), Some(min));
+        // One nanosecond under the minimum: exhausted.
         assert_eq!(
-            streaming_attempt_ceiling_left(std::time::Duration::ZERO),
-            CAP
+            streaming_attempt_plan(CAP - min + std::time::Duration::from_nanos(1)),
+            None
         );
-        assert_eq!(streaming_attempt_ceiling_left(sec(599)), CAP - sec(599));
-        assert_eq!(
-            streaming_attempt_ceiling_left(CAP),
-            std::time::Duration::ZERO
-        );
-        assert_eq!(
-            streaming_attempt_ceiling_left(CAP + sec(5)),
-            std::time::Duration::ZERO
-        );
+        assert_eq!(streaming_attempt_plan(CAP - sec(1)), None);
+        assert_eq!(streaming_attempt_plan(CAP), None);
+        assert_eq!(streaming_attempt_plan(CAP + sec(5)), None);
+        // Never a zero or sub-minimum ceiling.
+        for e in 0..=700u64 {
+            if let Some(c) = streaming_attempt_plan(sec(e)) {
+                assert!(c >= min, "elapsed {e}s gave ceiling {c:?}");
+            }
+        }
+    }
+
+    /// The budget clock is the streaming `TimeSource`, not tokio's clock:
+    /// under VirtualTime tokio time does not move, so a tokio-based
+    /// `started.elapsed()` would read ~0 forever and the budget would never
+    /// expire. `StreamProgress::now()` over a VirtualTime advanced past the
+    /// cap must yield an exhausted plan.
+    #[test]
+    fn streaming_budget_reads_the_time_source_clock() {
+        use crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP as CAP;
+        use crate::operations::stream_progress::StreamProgress;
+        use crate::simulation::VirtualTime;
+        let vt = VirtualTime::new();
+        let progress = StreamProgress::new(vt.clone());
+        let started = progress.now();
+        assert!(streaming_attempt_plan(progress.now().saturating_sub(started)).is_some());
+        vt.advance(CAP + std::time::Duration::from_secs(1));
+        let elapsed = progress.now().saturating_sub(started);
+        assert!(elapsed >= CAP, "the VirtualTime clock must have advanced");
+        assert_eq!(streaming_attempt_plan(elapsed), None);
     }
 
     /// #5458: the decision table for `exhausted_attempt_is_local_success`.
@@ -12651,16 +12696,10 @@ mod overloaded_first_hop_failover_tests {
         );
     }
 
-    /// Streaming retries share one wall-clock budget: no further attempt
-    /// once a single attempt's cap has elapsed.
+    /// `advance()` must decide from one clock reading on the stream's
+    /// `TimeSource`, and the ceiling must come from that reading.
     #[test]
-    fn streaming_retries_share_one_wall_clock_budget() {
-        use crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP as CAP;
-        assert!(streaming_retry_budget_left(std::time::Duration::ZERO));
-        assert!(streaming_retry_budget_left(
-            CAP - std::time::Duration::from_secs(1)
-        ));
-        assert!(!streaming_retry_budget_left(CAP));
+    fn advance_reads_the_stream_clock_once_and_plans_the_ceiling() {
         let src = include_str!("op_ctx_task.rs");
         let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let advance = production
@@ -12669,9 +12708,19 @@ mod overloaded_first_hop_failover_tests {
             .and_then(|r| r.split("fn attempt_timeout").next())
             .expect("PutRetryDriver::advance");
         let advance = crate::contract::source_pin_util::strip_comments(advance);
+        assert_eq!(
+            advance.matches("progress.now()").count(),
+            1,
+            "advance() must read the stream clock exactly once"
+        );
         assert!(
-            advance.contains("streaming_retry_budget_left(self.started.elapsed())"),
-            "advance() must stop streaming retries once the shared budget is spent"
+            advance.contains("streaming_attempt_plan(elapsed)")
+                && advance.contains("self.next_ceiling = ceiling"),
+            "advance() must exhaust or set the ceiling from that one reading"
+        );
+        assert!(
+            !advance.contains("tokio::time::Instant"),
+            "the budget clock must not be tokio's"
         );
     }
 }

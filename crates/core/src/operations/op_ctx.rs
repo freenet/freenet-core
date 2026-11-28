@@ -652,11 +652,15 @@ impl TimeoutCause {
     /// constants. Logging `attempt_timeout` for those is what made #4912 hard
     /// to read — pair this with [`Self::label`] so a reader can tell which
     /// bound the number refers to.
-    fn budget(self, attempt_timeout: std::time::Duration) -> std::time::Duration {
+    fn budget(
+        self,
+        attempt_timeout: std::time::Duration,
+        stream_ceiling: std::time::Duration,
+    ) -> std::time::Duration {
         match self {
             Self::Deadline => attempt_timeout,
             Self::StreamStall => crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT,
-            Self::StreamCeiling => crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+            Self::StreamCeiling => stream_ceiling,
         }
     }
 }
@@ -820,6 +824,9 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         let attempt_started = tokio::time::Instant::now();
 
         let attempt_timeout = driver.attempt_timeout();
+        // Read once per attempt: the ceiling the streaming path enforces and
+        // the one the timeout log reports are the same value.
+        let stream_ceiling = driver.streaming_attempt_ceiling();
         let mut ctx = op_manager.op_ctx(attempt_tx);
 
         // `round_trip: Result<Result<NetMessage, OpError>, TimeoutCause>` —
@@ -849,13 +856,7 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     attempt_tx,
                     progress.handle(),
                 );
-                await_streaming_attempt(
-                    &mut ctx,
-                    request,
-                    &progress,
-                    driver.streaming_attempt_ceiling(),
-                )
-                .await
+                await_streaming_attempt(&mut ctx, request, &progress, stream_ceiling).await
             }
         };
 
@@ -961,7 +962,7 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     attempt = attempt_count,
                     outcome = "timeout",
                     timeout_kind = cause.label(),
-                    timeout_secs = cause.budget(attempt_timeout).as_secs(),
+                    timeout_secs = cause.budget(attempt_timeout, stream_ceiling).as_secs(),
                     "{op_label}: attempt timed out; advancing"
                 );
                 // Blame the hop only if the loopback relay's local dispatch
@@ -3134,25 +3135,32 @@ mod tests {
         let attempt_timeout = Duration::from_secs(117);
 
         assert_eq!(
-            TimeoutCause::Deadline.budget(attempt_timeout),
+            TimeoutCause::Deadline.budget(attempt_timeout, STREAMING_ATTEMPT_TIMEOUT_CAP),
             attempt_timeout,
             "the fixed-deadline path IS bounded by attempt_timeout"
         );
         assert_eq!(
-            TimeoutCause::StreamStall.budget(attempt_timeout),
+            TimeoutCause::StreamStall.budget(attempt_timeout, STREAMING_ATTEMPT_TIMEOUT_CAP),
             STREAM_OP_INACTIVITY_TIMEOUT,
             "a stream stall is bounded by the inactivity window, NOT attempt_timeout"
         );
         assert_eq!(
-            TimeoutCause::StreamCeiling.budget(attempt_timeout),
+            TimeoutCause::StreamCeiling.budget(attempt_timeout, STREAMING_ATTEMPT_TIMEOUT_CAP),
             STREAMING_ATTEMPT_TIMEOUT_CAP,
             "the hard ceiling is bounded by the cap, NOT attempt_timeout"
+        );
+        // A shortened (retry) ceiling is what the log must report, not the cap.
+        let shortened = Duration::from_secs(321);
+        assert_eq!(
+            TimeoutCause::StreamCeiling.budget(attempt_timeout, shortened),
+            shortened,
+            "the ceiling reported is the one this attempt actually ran under"
         );
 
         // The specific #4912 misreport: a stall must never be described
         // using the driver's per-attempt budget.
         assert_ne!(
-            TimeoutCause::StreamStall.budget(attempt_timeout),
+            TimeoutCause::StreamStall.budget(attempt_timeout, STREAMING_ATTEMPT_TIMEOUT_CAP),
             attempt_timeout,
             "#4912 regression: a stream stall reported as a 117s \
              attempt deadline is exactly the misattribution this fixes"
@@ -3268,7 +3276,7 @@ mod tests {
             "the timeout warning MUST name which condition fired via timeout_kind"
         );
         assert!(
-            window.contains("timeout_secs = cause.budget(attempt_timeout)"),
+            window.contains("timeout_secs = cause.budget(attempt_timeout, stream_ceiling)"),
             "the timeout warning MUST report the budget that actually governed \
              the attempt, derived from the cause"
         );

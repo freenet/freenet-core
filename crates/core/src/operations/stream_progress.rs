@@ -208,6 +208,7 @@ impl crate::transport::StreamProgressObserver for StreamProgressHandle {
 pub(crate) struct StreamProgress {
     handle: StreamProgressHandle,
     sleep: Arc<dyn Fn(Duration) -> BoxFuture + Send + Sync>,
+    now: Arc<dyn Fn() -> Duration + Send + Sync>,
 }
 
 impl StreamProgress {
@@ -215,11 +216,20 @@ impl StreamProgress {
     /// closure share this one clock, guaranteeing the single-epoch invariant.
     pub(crate) fn new<T: TimeSource>(time_source: T) -> Self {
         let handle = StreamProgressHandle::new(time_source.clone());
-        let sleep_ts = time_source;
+        let sleep_ts = time_source.clone();
+        let now_ts = time_source;
         Self {
             handle,
             sleep: Arc::new(move |d| sleep_ts.sleep(d)),
+            now: Arc::new(move || now_ts.now()),
         }
+    }
+
+    /// The current time on the driver's `TimeSource` (VirtualTime-aware). The
+    /// streaming retry budget must read this same clock the ceiling sleep
+    /// uses, or under DST the budget never advances.
+    pub(crate) fn now(&self) -> Duration {
+        (self.now)()
     }
 
     /// The progress handle (cloned).
