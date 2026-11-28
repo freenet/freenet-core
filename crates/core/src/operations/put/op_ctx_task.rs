@@ -601,6 +601,10 @@ async fn drive_client_put_inner(
             }
         }
 
+        fn attempt_timeout(&self) -> std::time::Duration {
+            self.attempt_timeout
+        }
+
         fn on_infra_retry(&mut self) -> bool {
             // A same-peer retry skips `advance`, so re-plan from the stream
             // clock here or it would keep the previous attempt's full allowance.
@@ -611,10 +615,6 @@ async fn drive_client_put_inner(
                 ),
                 None => true,
             }
-        }
-
-        fn attempt_timeout(&self) -> std::time::Duration {
-            self.attempt_timeout
         }
 
         fn streaming_attempt_ceiling(&self) -> std::time::Duration {
