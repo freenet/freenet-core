@@ -35,18 +35,18 @@
 //!
 //! It deliberately does NOT count as a crash:
 //!   * exit 0 (graceful shutdown), 43 (another instance already running),
-//!   * exit 42. On a systemd unit (which sets [`SYSTEMD_FAST_CRASH_ENV_VAR`])
-//!     a real sub-60s crash uses 45, so a 42 is the node *voluntarily*
-//!     stepping forward to a newer release — counting it would cause a
-//!     spurious backward rollback during a release+hotfix cascade. On the
-//!     macOS/in-process wrappers (no fast-crash marker) the node emits 42 for
-//!     *both* a fatal-listener boot-wedge and a voluntary update, so 42 is
-//!     irreducibly ambiguous there; we treat it as NOT-a-crash to avoid the
-//!     spurious rollback, accepting that a fatal-listener boot-wedge under
-//!     those wrappers is bounded by the wrapper's own consecutive-failure cap
-//!     rather than auto-rolled-back (unchanged from pre-#4073). Panics /
-//!     signals / early errors under those wrappers DO roll back, since they
-//!     use unambiguous crash codes.
+//!   * exit 42. Under a systemd unit or the macOS launchd CLI wrapper (both set
+//!     [`SYSTEMD_FAST_CRASH_ENV_VAR`]) a real sub-60s crash uses 45, so a 42 is
+//!     the node *voluntarily* stepping forward to a newer release: counting it
+//!     would cause a spurious backward rollback during a release+hotfix cascade.
+//!     Under the in-process DMG/Windows run-wrapper (no fast-crash marker) the
+//!     node emits 42 for *both* a fatal-listener boot-wedge and a voluntary
+//!     update, so 42 is irreducibly ambiguous there; we treat it as NOT-a-crash
+//!     to avoid the spurious rollback, accepting that a fatal-listener
+//!     boot-wedge under the in-process wrapper is bounded by the wrapper's own
+//!     consecutive-failure cap rather than auto-rolled-back (unchanged from
+//!     pre-#4073). Panics / signals / early errors under those wrappers DO roll
+//!     back, since they use unambiguous crash codes.
 //!
 //! Every supervisor that runs `freenet update` after the node stops forwards
 //! the node's exit status via [`POST_STOP_EXIT_CODE_ENV_VAR`]; `freenet update`

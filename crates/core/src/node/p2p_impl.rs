@@ -42,9 +42,11 @@ use super::{OpManager, background_task_monitor::BackgroundTaskMonitor};
 /// loop restart forever — so a fatal exit that happens too soon after start uses
 /// [`FAST_CRASH_EXIT_CODE`] instead (see [`fatal_listener_exit_code`]).
 ///
-/// Caveat (macOS): the macOS service wrapper treats a non-zero `freenet update`
-/// result (the no-op "already up to date" exit) as a failure and applies restart
-/// backoff. Production gateways are Linux, so this only slows restart on macOS.
+/// Caveat (macOS): the in-process DMG/Windows wrapper treats a non-zero
+/// `freenet update` result (including "already up to date") as a failure and
+/// applies restart backoff; the macOS launchd CLI wrapper exports
+/// `FREENET_SYSTEMD_FAST_CRASH=1` so sub-60s fatal exits emit 45 and take the
+/// same backoff and give-up path. Production gateways are Linux.
 const FATAL_LISTENER_EXIT_CODE: i32 = 42;
 
 /// The exit code a gateway's planned restart for QUIC takes, an endpoint
@@ -67,12 +69,13 @@ pub const QUIC_RESTART_EXIT_CODE: i32 = FATAL_LISTENER_EXIT_CODE;
 /// separate process that can succeed even when `freenet network` crashes at
 /// startup). Counting and self-heal are independent.
 ///
-/// Emitted ONLY when the binary opted in via [`enable_fast_crash_exit_code`] — which
-/// happens solely under a regenerated Freenet systemd unit that advertises 45 support
-/// (see [`EMIT_FAST_CRASH_EXIT_CODE`]). Under the macOS/Windows in-process run-wrapper
-/// (understands only exit 42; self-heals + bounds via its own backoff/50-cap), an old
-/// or custom systemd unit, or unsupervised, the node keeps emitting 42 so its existing
-/// self-heal is preserved.
+/// Emitted ONLY when the binary opted in via [`enable_fast_crash_exit_code`],
+/// which happens under supervisors that advertise exit-45 support (regenerated
+/// Freenet systemd units, the macOS launchd CLI wrapper, and Docker; see
+/// [`EMIT_FAST_CRASH_EXIT_CODE`]). Under the in-process macOS DMG/Windows
+/// run-wrapper (understands only exit 42; self-heals + bounds via its own
+/// backoff/50-cap), an old or custom systemd unit, or unsupervised, the node
+/// keeps emitting 42 so its existing self-heal is preserved.
 ///
 /// NOT `44`: that is `EXIT_CODE_BUNDLE_UPDATE_STAGED`, an internal `freenet update`
 /// code never emitted by `freenet network`.
@@ -105,8 +108,9 @@ const MIN_HEALTHY_UPTIME_FOR_UPDATE_EXIT: Duration = Duration::from_secs(60);
 ///   `freenet update` self-heal hook.
 ///
 /// `fast_crash_enabled` comes from [`EMIT_FAST_CRASH_EXIT_CODE`], which the binary
-/// turns on ONLY under a regenerated Freenet systemd unit (the only supervisor that
-/// handles 45). See that flag's docs for why every other supervisor must keep 42.
+/// turns on only when the supervisor advertises exit-45 support (regenerated
+/// systemd units, the macOS launchd CLI wrapper, or Docker). See that flag's
+/// docs for why other supervisors keep 42.
 ///
 /// Extracted as a pure function so the decision can be unit-tested without the
 /// surrounding `process::exit` (per `.claude/rules/deployment.md`).
@@ -210,26 +214,21 @@ pub(crate) async fn exit_for_quic_bind_failure() -> ! {
 /// When `true`, a sub-[`MIN_HEALTHY_UPTIME_FOR_UPDATE_EXIT`] fatal listener exit
 /// uses the distinct [`FAST_CRASH_EXIT_CODE`] (45) instead of the default
 /// [`FATAL_LISTENER_EXIT_CODE`] (42). Off by default; the binary opts in (via
-/// [`enable_fast_crash_exit_code`]) ONLY when the supervisor is known to understand
-/// exit 45 — i.e. the freshly-generated Freenet systemd unit, detected by the
-/// supervisor marker it sets.
+/// [`enable_fast_crash_exit_code`]) only when the supervisor advertises exit-45
+/// support via `FREENET_SYSTEMD_FAST_CRASH` (regenerated systemd units, the
+/// macOS launchd CLI wrapper, and Docker).
 ///
-/// Gating is essential: exit 45 only helps under the regenerated systemd unit, where
-/// `SuccessExitStatus` excludes it (so it counts toward `StartLimitBurst`) and
-/// `ExecStopPost` runs `freenet update` on 42 OR 45 (boot-crash self-heal). Under any
-/// other supervisor, emitting 45 would be a generic failure that LOSES the exit-42
-/// self-heal: the macOS/Windows in-process run-wrapper only knows 42 (it self-heals
-/// and bounds the loop via its own backoff and 50-failure cap); an OLD or custom
-/// systemd unit (e.g. a node auto-updated to this binary but whose unit file was not
-/// regenerated) lacks the 45 handling; an unsupervised run is moot. So the default
-/// (flag off) keeps emitting 42 everywhere.
+/// Gating is essential: under supervisors that do not handle exit 45 (such as
+/// the in-process macOS DMG/Windows run-wrapper or an old/custom systemd unit),
+/// emitting 45 would bypass exit-42 self-heal. Keeping the default off preserves
+/// exit 42 there.
 static EMIT_FAST_CRASH_EXIT_CODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Opt in to the distinct [`FAST_CRASH_EXIT_CODE`] for fast boot-crashes (#4551).
 /// Call ONLY from the production node entry point, and ONLY after confirming the
-/// supervising systemd unit advertises support for exit 45 (see the entry point's
-/// marker check). See [`EMIT_FAST_CRASH_EXIT_CODE`].
+/// supervisor advertises support for exit 45 (see the entry point's marker
+/// check). See [`EMIT_FAST_CRASH_EXIT_CODE`].
 pub fn enable_fast_crash_exit_code() {
     EMIT_FAST_CRASH_EXIT_CODE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
