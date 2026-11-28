@@ -2833,6 +2833,10 @@ mod tests {
                 "RAM fallback for interest_delta_budget_for",
             ),
             (
+                "PEER_INTEREST_HASH_CACHE_MAX_BYTES",
+                "digest-first Interests hash cache (#5157), flat 2 MiB ceiling at any host size (like VERDICT_CACHE_MAX_BYTES), so there is no host-size scaling to sum and LRU eviction fails safe to InterestsRequest",
+            ),
+            (
                 "MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES",
                 "clamp inside budget_for_ram",
             ),

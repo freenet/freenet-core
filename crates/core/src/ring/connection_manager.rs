@@ -607,6 +607,9 @@ pub(crate) struct ConnectionManager {
     /// BEHAVIOUR, not just an encoding — so a sim opts in explicitly via
     /// `SimNetwork::enable_broadcast_target_list`. See `NodeConfig`.
     broadcast_target_list_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the digest-first anti-entropy version floor
+    /// (#5157). `None` in production (`ANTI_ENTROPY_DIGEST_MIN_VERSION`).
+    anti_entropy_digest_floor_override: Option<(u8, u8, u16)>,
     /// Rotating start offset for the per-new-peer migration scan. The scan
     /// examines at most `MIGRATION_SCAN_CAP_PER_NEW_PEER` hosted contracts per
     /// event; advancing this cursor each event makes successive events cover
@@ -806,6 +809,7 @@ impl ConnectionManager {
         );
         cm.native_connect = Arc::new(native_connect);
         cm.broadcast_target_list_floor_override = config.broadcast_target_list_floor_override;
+        cm.anti_entropy_digest_floor_override = config.anti_entropy_digest_floor_override;
         cm
     }
 
@@ -853,6 +857,7 @@ impl ConnectionManager {
             summary_first_put_declined_unknown_version: Arc::new(AtomicU64::new(0)),
             summary_first_put_declined_pre_floor: Arc::new(AtomicU64::new(0)),
             broadcast_target_list_floor_override: None,
+            anti_entropy_digest_floor_override: None,
             migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
             transient_connections: Arc::new(DashMap::new()),
             open_transports: Arc::new(dashmap::DashSet::new()),
@@ -1938,6 +1943,17 @@ impl ConnectionManager {
             .broadcast_target_list_floor_override
             .unwrap_or(crate::node::BROADCAST_TARGET_LIST_MIN_VERSION);
         crate::node::version_supports_broadcast_target_list(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports digest-first `NeighborHosting` and
+    /// `Interests` heartbeat anti-entropy (#5157). Fail-closed on unknown or
+    /// pre-floor versions; fallback is legacy full `HostingStateRequest` and
+    /// `Interests`.
+    pub(crate) fn supports_anti_entropy_digests(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .anti_entropy_digest_floor_override
+            .unwrap_or(crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION);
+        crate::node::version_supports_anti_entropy_digests(self.remote_version(addr), floor)
     }
 
     /// Reserve the next `window`-sized slice of the hosting set for a migration
@@ -4734,6 +4750,99 @@ mod tests {
              variant index. Emitting to those peers fails to decode and drops \
              the connection.",
             crate::node::BROADCAST_TARGET_LIST_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_anti_entropy_digests_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9300)), 1, 10, false);
+
+        let unknown = make_addr(9301);
+        assert!(
+            !cm.supports_anti_entropy_digests(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9302);
+        cm.record_remote_version(pre_floor, Some((0, 2, 167)));
+        assert!(
+            !cm.supports_anti_entropy_digests(pre_floor),
+            "0.2.167 does not carry anti-entropy digest variants and must fail closed"
+        );
+
+        let at_floor = make_addr(9303);
+        cm.record_remote_version(at_floor, Some(crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION));
+        assert!(
+            cm.supports_anti_entropy_digests(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9304);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_anti_entropy_digests(newer),
+            "versions above floor must be accepted"
+        );
+
+        // Floor override raises/lowers the effective cutoff per node config.
+        let mut cm_override = make_connection_manager(Some(make_addr(9310)), 1, 10, false);
+        cm_override.anti_entropy_digest_floor_override = Some((0, 2, 170));
+        let below_override = make_addr(9311);
+        cm_override.record_remote_version(below_override, Some((0, 2, 169)));
+        assert!(
+            !cm_override.supports_anti_entropy_digests(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9312);
+        cm_override.record_remote_version(at_override, Some((0, 2, 170)));
+        assert!(
+            cm_override.supports_anti_entropy_digests(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn anti_entropy_digest_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::ANTI_ENTROPY_DIGEST_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "ANTI_ENTROPY_DIGEST_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and ANTI_ENTROPY_DIGEST_SHIPPED_IN is None. Set ANTI_ENTROPY_DIGEST_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(shipped, floor);
+                assert!(floor <= current);
+            }
+        }
+    }
+
+    #[test]
+    fn anti_entropy_digest_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 167);
+        assert!(
+            crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "ANTI_ENTROPY_DIGEST_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION,
         );
     }
 

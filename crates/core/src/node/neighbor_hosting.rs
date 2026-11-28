@@ -25,14 +25,18 @@
 
 use std::{
     collections::HashSet,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
 use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
+use lru::LruCache;
+use parking_lot::Mutex;
 use tracing::{debug, info, trace};
 
 use crate::message::NeighborHostingMessage;
@@ -113,6 +117,61 @@ impl NeighborHostingResult {
     }
 }
 
+/// Deterministic 64-bit per-contract hash for XOR set digests (#5157).
+///
+/// Uses `blake3` over the 32-byte `ContractInstanceId` so every peer computes
+/// identical digests across platforms and Rust versions, and XORing member
+/// hashes stays order-independent and O(1)-maintainable on insert/remove.
+pub(crate) fn contract_id_digest64(id: &ContractInstanceId) -> u64 {
+    let h = blake3::hash(id.as_bytes());
+    // infallible: blake3::Hash::as_bytes() is always 32 bytes.
+    u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("blake3 is 32 bytes"))
+}
+
+/// Minimum interval between full `HostingStateResponse` replies to the same
+/// peer (#5157). Bounds bandwidth and CPU amplification from repeated
+/// `HostingStateRequest` or mismatching `HostingStateDigestRequest` floods
+/// while sitting far below `INTEREST_HEARTBEAT_INTERVAL` (~5 min).
+pub(crate) const HOSTING_STATE_REQUEST_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Bound on per-peer throttle entries for full `HostingStateResponse` replies.
+const HOSTING_STATE_THROTTLE_CACHE_SIZE: usize = 1024;
+
+/// Cached hosting view for one connected neighbor, pairing its contract set
+/// with an incrementally maintained XOR digest so periodic anti-entropy checks
+/// read `(digest, count)` in O(1).
+#[derive(Default)]
+struct NeighborView {
+    contracts: HashSet<ContractInstanceId>,
+    digest: u64,
+    /// True when the neighbor advertised more than
+    /// `MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR` ids so our local view is
+    /// truncated. When set, `cached_neighbor_digest` returns `None` so we fall
+    /// back directly to legacy `HostingStateRequest` rather than sending a
+    /// guaranteed-mismatching digest every heartbeat.
+    truncated: bool,
+}
+
+impl NeighborView {
+    fn insert(&mut self, id: ContractInstanceId) -> bool {
+        if self.contracts.insert(id) {
+            self.digest ^= contract_id_digest64(&id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&mut self, id: &ContractInstanceId) -> bool {
+        if self.contracts.remove(id) {
+            self.digest ^= contract_id_digest64(id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Manages neighbor hosting tracking for UPDATE forwarding.
 ///
 /// Tracks:
@@ -127,11 +186,27 @@ pub struct NeighborHostingManager {
     /// (#5782).
     my_contracts: Arc<DashMap<ContractInstanceId, ContractKey>>,
 
+    /// Paired `(xor_digest, exact_count)` over every id currently in
+    /// `my_contracts`, updated atomically under the `my_contracts` shard guard
+    /// on every insert/remove (#5157). Keeping both fields behind one leaf
+    /// lock eliminates torn `(digest, count)` reads and transient count
+    /// underflow under concurrent host/unhost calls.
+    ///
+    /// Lock order: `my_contracts` shard guard -> `my_contracts_digest`.
+    /// Readers take only `my_contracts_digest`.
+    my_contracts_digest: Mutex<(u64, usize)>,
+
     /// What we know about our neighbors' hosted contracts.
-    /// Maps neighbor public key to the set of contracts they're hosting.
-    /// Keyed by TransportPublicKey (stable identity) rather than SocketAddr (mutable
-    /// due to NAT/reconnection), so entries survive address changes.
-    neighbor_contracts: DashMap<TransportPublicKey, HashSet<ContractInstanceId>>,
+    /// Maps neighbor public key to the set of contracts they're hosting plus
+    /// its incrementally maintained XOR digest. Keyed by TransportPublicKey
+    /// (stable identity) rather than SocketAddr (mutable due to
+    /// NAT/reconnection), so entries survive address changes.
+    neighbor_contracts: DashMap<TransportPublicKey, NeighborView>,
+
+    /// Per-peer rate limit for full `HostingStateResponse` replies (#5157).
+    hosting_request_throttle: Mutex<LruCache<TransportPublicKey, Instant>>,
+    /// Release-visible count of throttled full `HostingStateResponse` requests.
+    hosting_request_throttled: AtomicU64,
 
     /// Messages whose ids were partly dropped by the per-neighbour cap.
     over_cap_messages: AtomicU64,
@@ -159,11 +234,65 @@ impl NeighborHostingManager {
     pub fn new() -> Self {
         Self {
             my_contracts: Arc::new(DashMap::new()),
+            my_contracts_digest: Mutex::new((0, 0)),
             neighbor_contracts: DashMap::new(),
+            hosting_request_throttle: Mutex::new(LruCache::new(
+                // infallible: HOSTING_STATE_THROTTLE_CACHE_SIZE is 1024 (> 0).
+                NonZeroUsize::new(HOSTING_STATE_THROTTLE_CACHE_SIZE)
+                    .expect("HOSTING_STATE_THROTTLE_CACHE_SIZE must be > 0"),
+            )),
+            hosting_request_throttled: AtomicU64::new(0),
             over_cap_messages: AtomicU64::new(0),
             over_cap_ids: AtomicU64::new(0),
             sync_budget_hits: AtomicU64::new(0),
         }
+    }
+
+    /// Current `(xor_digest, count)` of our locally advertised hosted set.
+    pub(crate) fn my_contracts_digest_and_count(&self) -> (u64, u32) {
+        let state = self.my_contracts_digest.lock();
+        (state.0, u32::try_from(state.1).unwrap_or(u32::MAX))
+    }
+
+    /// Cached `(xor_digest, count)` of our view of `peer`'s hosted set, or
+    /// `None` if we have no cached view for `peer` yet (or if the cached view
+    /// was truncated at `MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR`), signaling the
+    /// caller to fall back to a full `HostingStateRequest`.
+    pub fn cached_neighbor_digest(&self, peer: &TransportPublicKey) -> Option<(u64, u32)> {
+        self.neighbor_contracts.get(peer).and_then(|entry| {
+            if entry.truncated {
+                None
+            } else {
+                Some((
+                    entry.digest,
+                    u32::try_from(entry.contracts.len()).unwrap_or(u32::MAX),
+                ))
+            }
+        })
+    }
+
+    fn try_allow_hosting_state_reply(&self, from: &TransportPublicKey, now: Instant) -> bool {
+        let mut cache = self.hosting_request_throttle.lock();
+        if let Some(&last) = cache.get(from) {
+            if now.duration_since(last) < HOSTING_STATE_REQUEST_MIN_INTERVAL {
+                drop(cache);
+                let throttled = self
+                    .hosting_request_throttled
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if is_log_point(throttled) {
+                    info!(
+                        peer = %from,
+                        throttled_total = throttled,
+                        min_interval_secs = HOSTING_STATE_REQUEST_MIN_INTERVAL.as_secs(),
+                        "NEIGHBOR_HOSTING: throttled repeat full HostingStateResponse request (logged at power-of-two counts)"
+                    );
+                }
+                return false;
+            }
+        }
+        cache.put(from.clone(), now);
+        true
     }
 
     /// Record that `dropped` ids from `from` exceeded the per-neighbour cap.
@@ -218,12 +347,24 @@ impl NeighborHostingManager {
     /// is a newly hosted contract, or `None` if we already had it.
     pub fn on_contract_hosted(&self, contract_key: &ContractKey) -> Option<NeighborHostingMessage> {
         let contract_id = *contract_key.id();
+        let id_hash = contract_id_digest64(&contract_id);
 
-        if self
-            .my_contracts
-            .insert(contract_id, *contract_key)
-            .is_none()
-        {
+        let inserted = match self.my_contracts.entry(contract_id) {
+            dashmap::mapref::entry::Entry::Occupied(_) => false,
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                // Lock order: hold the DashMap shard guard (`vac`) while
+                // acquiring `my_contracts_digest` BEFORE `vac.insert(...)`
+                // consumes/drops the guard, so insert + digest/count stay
+                // strictly atomic against concurrent removals.
+                let mut state = self.my_contracts_digest.lock();
+                let _guard = vac.insert(*contract_key);
+                state.0 ^= id_hash;
+                state.1 += 1;
+                true
+            }
+        };
+
+        if inserted {
             info!(
                 contract = %contract_key,
                 "NEIGHBOR_HOSTING: Added contract to locally hosted"
@@ -266,8 +407,23 @@ impl NeighborHostingManager {
         contract_key: &ContractKey,
     ) -> Option<NeighborHostingMessage> {
         let contract_id = *contract_key.id();
+        let id_hash = contract_id_digest64(&contract_id);
 
-        if self.my_contracts.remove(&contract_id).is_some() {
+        let removed = match self.my_contracts.entry(contract_id) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => {
+                // Acquire `my_contracts_digest` BEFORE `occ.remove()` drops
+                // the DashMap shard guard so removal + digest/count update
+                // cannot interleave with a concurrent insert of the same key.
+                let mut state = self.my_contracts_digest.lock();
+                occ.remove();
+                state.0 ^= id_hash;
+                state.1 = state.1.saturating_sub(1);
+                true
+            }
+            dashmap::mapref::entry::Entry::Vacant(_) => false,
+        };
+
+        if removed {
             debug!(
                 contract = %contract_key,
                 "NEIGHBOR_HOSTING: Removed contract from locally hosted (retracting advertisement)"
@@ -322,11 +478,26 @@ impl NeighborHostingManager {
         still_hosted: impl FnOnce() -> bool,
     ) -> Option<NeighborHostingMessage> {
         let contract_id = *contract_key.id();
-        self.my_contracts.remove(&contract_id)?;
+        let id_hash = contract_id_digest64(&contract_id);
+        match self.my_contracts.entry(contract_id) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => {
+                let mut state = self.my_contracts_digest.lock();
+                occ.remove();
+                state.0 ^= id_hash;
+                state.1 = state.1.saturating_sub(1);
+            }
+            dashmap::mapref::entry::Entry::Vacant(_) => return None,
+        }
         if still_hosted() {
             // Re-host / re-subscribe raced us: put the advertisement back and
             // emit nothing. Neighbors never observed the removal.
-            self.my_contracts.insert(contract_id, *contract_key);
+            if let dashmap::mapref::entry::Entry::Vacant(vac) = self.my_contracts.entry(contract_id)
+            {
+                let mut state = self.my_contracts_digest.lock();
+                let _guard = vac.insert(*contract_key);
+                state.0 ^= id_hash;
+                state.1 += 1;
+            }
             trace!(
                 contract = %contract_key,
                 "NEIGHBOR_HOSTING: eviction retraction skipped — contract re-hosted \
@@ -347,14 +518,25 @@ impl NeighborHostingManager {
         })
     }
 
-    /// Process an incoming neighbor hosting message from a neighbor.
-    ///
-    /// Returns a [`NeighborHostingResult`] containing an optional response message
-    /// and any overlapping contracts discovered (for proactive state sync).
+    /// Process an incoming neighbor hosting message from a neighbor (test
+    /// convenience wrapper using wall-clock `Instant::now()`).
+    #[cfg(test)]
     pub fn handle_message(
         &self,
         from: &TransportPublicKey,
         message: NeighborHostingMessage,
+    ) -> NeighborHostingResult {
+        self.handle_message_at(from, message, Instant::now())
+    }
+
+    /// Process an incoming neighbor hosting message using an explicit clock
+    /// reading (`now`) for per-peer full-snapshot rate limiting (#5157),
+    /// keeping simulation runs and unit tests deterministic.
+    pub fn handle_message_at(
+        &self,
+        from: &TransportPublicKey,
+        message: NeighborHostingMessage,
+        now: Instant,
     ) -> NeighborHostingResult {
         match message {
             NeighborHostingMessage::HostingAnnounce {
@@ -378,19 +560,20 @@ impl NeighborHostingManager {
                 {
                     let removed_set: HashSet<ContractInstanceId> =
                         removed.iter().copied().collect();
-                    let mut apply = |set: &mut HashSet<ContractInstanceId>| {
+                    let mut apply = |view: &mut NeighborView| {
                         for id in &removed_set {
-                            set.remove(id);
+                            view.remove(id);
                         }
                         for id in &added {
-                            if removed_set.contains(id) || set.contains(id) {
+                            if removed_set.contains(id) || view.contracts.contains(id) {
                                 continue;
                             }
-                            if set.len() >= MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR {
+                            if view.contracts.len() >= MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR {
                                 over_cap += 1;
+                                view.truncated = true;
                                 continue;
                             }
-                            set.insert(*id);
+                            view.insert(*id);
                             newly_added.push(*id);
                         }
                     };
@@ -411,13 +594,7 @@ impl NeighborHostingManager {
                 let neighbor_contracts: usize = self
                     .neighbor_contracts
                     .get(from)
-                    .map(
-                        |entry: dashmap::mapref::one::Ref<
-                            '_,
-                            TransportPublicKey,
-                            HashSet<ContractInstanceId>,
-                        >| entry.value().len(),
-                    )
+                    .map(|entry| entry.value().contracts.len())
                     .unwrap_or(0);
 
                 info!(
@@ -472,24 +649,43 @@ impl NeighborHostingManager {
             }
 
             NeighborHostingMessage::HostingStateRequest => {
-                let mut contracts: Vec<ContractInstanceId> =
-                    self.my_contracts.iter().map(|r| *r.key()).collect();
-                // Sort for deterministic message order (DashSet iteration is non-deterministic).
-                // ContractInstanceId doesn't impl Ord, so compare raw bytes. Do NOT sort by
-                // `to_string()`: that base58-encodes per comparison (~O(n log n) encodes per
-                // request) and was ~40% of CPU on a peer hosting ~6,200 contracts. Ids are
-                // unique, so an unstable sort is still deterministic.
-                contracts.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                if !self.try_allow_hosting_state_reply(from, now) {
+                    return NeighborHostingResult::empty();
+                }
+                NeighborHostingResult::response_only(self.build_hosting_state_response(from))
+            }
 
-                debug!(
+            NeighborHostingMessage::HostingStateDigestRequest { digest, count } => {
+                let (my_digest, my_count) = self.my_contracts_digest_and_count();
+                if digest == my_digest && count == my_count {
+                    trace!(
+                        peer = %from,
+                        hosted_count = my_count,
+                        "NEIGHBOR_HOSTING: Hosting digest matched, replying unchanged"
+                    );
+                    NeighborHostingResult::response_only(
+                        NeighborHostingMessage::HostingStateUnchanged,
+                    )
+                } else {
+                    if !self.try_allow_hosting_state_reply(from, now) {
+                        return NeighborHostingResult::empty();
+                    }
+                    debug!(
+                        peer = %from,
+                        peer_count = count,
+                        my_count,
+                        "NEIGHBOR_HOSTING: Hosting digest mismatch, replying full state"
+                    );
+                    NeighborHostingResult::response_only(self.build_hosting_state_response(from))
+                }
+            }
+
+            NeighborHostingMessage::HostingStateUnchanged => {
+                trace!(
                     peer = %from,
-                    hosted_count = contracts.len(),
-                    "NEIGHBOR_HOSTING: Responding to hosting state request"
+                    "NEIGHBOR_HOSTING: Neighbor confirmed cached hosting view is unchanged"
                 );
-
-                NeighborHostingResult::response_only(NeighborHostingMessage::HostingStateResponse {
-                    contracts,
-                })
+                NeighborHostingResult::empty()
             }
 
             NeighborHostingMessage::HostingStateResponse { contracts } => {
@@ -519,16 +715,22 @@ impl NeighborHostingManager {
                 // `MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR`. `shared` records, in
                 // message order, each id we also host that made it into the view,
                 // so a repeated id is reported once and an over-cap id never.
-                let mut view: HashSet<ContractInstanceId> =
-                    HashSet::with_capacity(count.min(MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR));
+                let mut view = NeighborView {
+                    contracts: HashSet::with_capacity(
+                        count.min(MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR),
+                    ),
+                    digest: 0,
+                    truncated: false,
+                };
                 let mut shared: Vec<ContractInstanceId> = Vec::new();
                 let mut over_cap = 0usize;
                 for id in &contracts {
-                    if view.contains(id) {
+                    if view.contracts.contains(id) {
                         continue;
                     }
-                    if view.len() >= MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR {
+                    if view.contracts.len() >= MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR {
                         over_cap += 1;
+                        view.truncated = true;
                         continue;
                     }
                     view.insert(*id);
@@ -545,6 +747,7 @@ impl NeighborHostingManager {
                 let previously_known: HashSet<ContractInstanceId> = self
                     .neighbor_contracts
                     .insert(from.clone(), view)
+                    .map(|old| old.contracts)
                     .unwrap_or_default();
                 crate::config::GlobalTestMetrics::record_neighbor_hosting_update();
 
@@ -593,6 +796,25 @@ impl NeighborHostingManager {
         }
     }
 
+    fn build_hosting_state_response(&self, from: &TransportPublicKey) -> NeighborHostingMessage {
+        let mut contracts: Vec<ContractInstanceId> =
+            self.my_contracts.iter().map(|r| *r.key()).collect();
+        // Sort for deterministic message order (DashMap iteration is non-deterministic).
+        // ContractInstanceId doesn't impl Ord, so compare raw bytes. Do NOT sort by
+        // `to_string()`: that base58-encodes per comparison (~O(n log n) encodes per
+        // request) and was ~40% of CPU on a peer hosting ~6,200 contracts. Ids are
+        // unique, so an unstable sort is still deterministic.
+        contracts.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+
+        debug!(
+            peer = %from,
+            hosted_count = contracts.len(),
+            "NEIGHBOR_HOSTING: Responding to hosting state request"
+        );
+
+        NeighborHostingMessage::HostingStateResponse { contracts }
+    }
+
     /// [`Self::handle_message`] for a message from a ring neighbour, with the
     /// ring-membership check made AFTER the message is applied (ANT-2026-VLEFNWN1).
     ///
@@ -614,9 +836,10 @@ impl NeighborHostingManager {
         &self,
         from: &TransportPublicKey,
         message: NeighborHostingMessage,
+        now: Instant,
         still_connected: impl FnOnce() -> bool,
     ) -> Option<NeighborHostingResult> {
-        let result = self.handle_message(from, message);
+        let result = self.handle_message_at(from, message, now);
         if still_connected() {
             Some(result)
         } else {
@@ -648,20 +871,8 @@ impl NeighborHostingManager {
         let mut neighbors: Vec<TransportPublicKey> = self
             .neighbor_contracts
             .iter()
-            .filter(
-                |entry: &dashmap::mapref::multiple::RefMulti<
-                    '_,
-                    TransportPublicKey,
-                    HashSet<ContractInstanceId>,
-                >| entry.value().contains(contract_id),
-            )
-            .map(
-                |entry: dashmap::mapref::multiple::RefMulti<
-                    '_,
-                    TransportPublicKey,
-                    HashSet<ContractInstanceId>,
-                >| entry.key().clone(),
-            )
+            .filter(|entry| entry.value().contracts.contains(contract_id))
+            .map(|entry| entry.key().clone())
             .collect();
 
         // Sort for deterministic iteration order (DashMap iteration is non-deterministic)
@@ -692,14 +903,16 @@ impl NeighborHostingManager {
     ) -> HashSet<ContractInstanceId> {
         self.neighbor_contracts
             .get(pub_key)
-            .map(|entry| entry.value().clone())
+            .map(|entry| entry.value().contracts.clone())
             .unwrap_or_default()
     }
 
-    /// Handle peer disconnection by removing their hosting state.
+    /// Handle peer disconnection by removing their hosting state and clearing
+    /// any full-snapshot rate-limit entry so a quick reconnect syncs promptly.
     pub fn on_peer_disconnected(&self, pub_key: &TransportPublicKey) {
+        self.hosting_request_throttle.lock().pop(pub_key);
         if let Some((_, removed_cache)) = self.neighbor_contracts.remove(pub_key) {
-            let count = removed_cache.len();
+            let count = removed_cache.contracts.len();
             debug!(
                 peer = %pub_key,
                 hosted_contracts = count,
@@ -728,8 +941,15 @@ impl NeighborHostingManager {
     pub fn initialize_from_hosting_cache(&self, contract_keys: impl Iterator<Item = ContractKey>) {
         let mut count = 0;
         for key in contract_keys {
-            self.my_contracts.insert(*key.id(), key);
-            count += 1;
+            let id = *key.id();
+            let id_hash = contract_id_digest64(&id);
+            if let dashmap::mapref::entry::Entry::Vacant(vac) = self.my_contracts.entry(id) {
+                let mut state = self.my_contracts_digest.lock();
+                let _guard = vac.insert(key);
+                state.0 ^= id_hash;
+                state.1 += 1;
+                count += 1;
+            }
         }
         if count > 0 {
             info!(
@@ -1965,14 +2185,15 @@ mod tests {
             // write), then the check reports the sender gone. The clean-up
             // alone cannot be relied on here: in the opposite order it finds
             // nothing, which is the race this guards.
-            let result = manager.handle_message_unless_disconnected(&peer, msg, || {
-                assert!(
-                    !manager.contracts_for_peer(&peer).is_empty(),
-                    "the message must already be written when liveness is checked"
-                );
-                manager.on_peer_disconnected(&peer);
-                false
-            });
+            let result =
+                manager.handle_message_unless_disconnected(&peer, msg, Instant::now(), || {
+                    assert!(
+                        !manager.contracts_for_peer(&peer).is_empty(),
+                        "the message must already be written when liveness is checked"
+                    );
+                    manager.on_peer_disconnected(&peer);
+                    false
+                });
             assert!(result.is_none(), "no reply or sync toward a departed peer");
             assert!(
                 manager.contracts_for_peer(&peer).is_empty() && manager.neighbor_count() == 0,
@@ -1993,6 +2214,7 @@ mod tests {
             NeighborHostingMessage::HostingStateResponse {
                 contracts: vec![id_n(1)],
             },
+            Instant::now(),
             || false,
         );
         assert!(result.is_none());
@@ -2062,9 +2284,399 @@ mod tests {
         let manager = NeighborHostingManager::new();
         let peer = make_pub_key(1);
         let result = manager
-            .handle_message_unless_disconnected(&peer, announce(vec![id_n(1)], vec![]), || true)
+            .handle_message_unless_disconnected(
+                &peer,
+                announce(vec![id_n(1)], vec![]),
+                Instant::now(),
+                || true,
+            )
             .expect("a connected sender's message is applied");
         assert!(result.response.is_none());
         assert_eq!(manager.neighbors_with_contract_id(&id_n(1)), vec![peer]);
+    }
+
+    #[test]
+    fn digest_request_returns_unchanged_on_match_and_full_snapshot_on_mismatch() {
+        let manager_a = NeighborHostingManager::new();
+        let manager_b = NeighborHostingManager::new();
+        let peer_a = make_pub_key(10);
+        let peer_b = make_pub_key(11);
+        let mut now = Instant::now();
+
+        let k1 = test_contract_key();
+        let k2 = test_contract_key_2();
+        let k3 = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x33u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([0x44u8; 32]),
+        );
+        manager_b.on_contract_hosted(&k1);
+        manager_b.on_contract_hosted(&k2);
+
+        // Idempotent host and absent unhost preserve `(digest, count)`.
+        let before = manager_b.my_contracts_digest_and_count();
+        assert!(manager_b.on_contract_hosted(&k1).is_none());
+        assert!(manager_b.on_contract_unhosted(&k3).is_none());
+        assert_eq!(manager_b.my_contracts_digest_and_count(), before);
+
+        // Before initial snapshot, A has no cached digest for B.
+        assert!(manager_a.cached_neighbor_digest(&peer_b).is_none());
+
+        // Initial full sync seeds A's view of B.
+        let init_resp = manager_b
+            .handle_message_at(&peer_a, NeighborHostingMessage::HostingStateRequest, now)
+            .response
+            .expect("initial HostingStateResponse");
+        manager_a.handle_message_at(&peer_b, init_resp, now);
+
+        let (digest, count) = manager_a
+            .cached_neighbor_digest(&peer_b)
+            .expect("cached digest after snapshot");
+        assert_eq!(count, 2);
+        assert_eq!((digest, count), manager_b.my_contracts_digest_and_count());
+
+        // Digest request with matching view returns tiny HostingStateUnchanged
+        // even immediately within the full-snapshot throttle window.
+        let match_res = manager_b.handle_message_at(
+            &peer_a,
+            NeighborHostingMessage::HostingStateDigestRequest { digest, count },
+            now,
+        );
+        assert_eq!(
+            match_res.response,
+            Some(NeighborHostingMessage::HostingStateUnchanged)
+        );
+        assert!(match_res.overlapping_contracts.is_empty());
+
+        // Handling HostingStateUnchanged is a pure no-op and preserves the view.
+        let unchanged_res = manager_a.handle_message_at(
+            &peer_b,
+            NeighborHostingMessage::HostingStateUnchanged,
+            now,
+        );
+        assert!(unchanged_res.response.is_none());
+        assert!(unchanged_res.overlapping_contracts.is_empty());
+        assert_eq!(manager_a.cached_neighbor_digest(&peer_b), Some((digest, 2)));
+
+        // Advance past the 30s rate limit so mismatch replies are allowed.
+        now += HOSTING_STATE_REQUEST_MIN_INTERVAL;
+
+        // Mismatch with SAME count but DIFFERENT digest (dropped swap k2 -> k3)
+        // must NOT falsely return HostingStateUnchanged.
+        manager_b.on_contract_unhosted(&k2);
+        manager_b.on_contract_hosted(&k3);
+        let swap_mismatch = manager_b.handle_message_at(
+            &peer_a,
+            NeighborHostingMessage::HostingStateDigestRequest { digest, count },
+            now,
+        );
+        assert!(
+            matches!(
+                swap_mismatch.response,
+                Some(NeighborHostingMessage::HostingStateResponse { ref contracts }) if contracts.len() == 2
+            ),
+            "same count with different digest must return full snapshot, got {:?}",
+            swap_mismatch.response
+        );
+
+        // Mismatch with SAME digest but DIFFERENT count must also return full snapshot.
+        now += HOSTING_STATE_REQUEST_MIN_INTERVAL;
+        let (cur_digest, cur_count) = manager_b.my_contracts_digest_and_count();
+        let count_mismatch = manager_b.handle_message_at(
+            &peer_a,
+            NeighborHostingMessage::HostingStateDigestRequest {
+                digest: cur_digest,
+                count: cur_count + 1,
+            },
+            now,
+        );
+        assert!(
+            matches!(
+                count_mismatch.response,
+                Some(NeighborHostingMessage::HostingStateResponse { .. })
+            ),
+            "same digest with different count must return full snapshot, got {:?}",
+            count_mismatch.response
+        );
+
+        // Simulate a dropped retraction: B unhosts k3 without A receiving the announce.
+        now += HOSTING_STATE_REQUEST_MIN_INTERVAL;
+        manager_b.on_contract_unhosted(&k3);
+        let mismatch_res = manager_b.handle_message_at(
+            &peer_a,
+            NeighborHostingMessage::HostingStateDigestRequest { digest, count },
+            now,
+        );
+        match mismatch_res.response {
+            Some(NeighborHostingMessage::HostingStateResponse { contracts }) => {
+                assert_eq!(contracts, vec![*k1.id()]);
+                // Applying the healed full snapshot updates A's cached digest to match B again.
+                manager_a.handle_message_at(
+                    &peer_b,
+                    NeighborHostingMessage::HostingStateResponse { contracts },
+                    now,
+                );
+                let (healed_digest, healed_count) = manager_a
+                    .cached_neighbor_digest(&peer_b)
+                    .expect("healed digest");
+                assert_eq!(healed_count, 1);
+                assert_eq!(
+                    (healed_digest, healed_count),
+                    manager_b.my_contracts_digest_and_count()
+                );
+                let after_heal = manager_b.handle_message_at(
+                    &peer_a,
+                    NeighborHostingMessage::HostingStateDigestRequest {
+                        digest: healed_digest,
+                        count: healed_count,
+                    },
+                    now,
+                );
+                assert_eq!(
+                    after_heal.response,
+                    Some(NeighborHostingMessage::HostingStateUnchanged)
+                );
+            }
+            other => panic!("expected full HostingStateResponse on mismatch, got {other:?}"),
+        }
+
+        // Disconnect clears cached_neighbor_digest.
+        manager_a.on_peer_disconnected(&peer_b);
+        assert!(manager_a.cached_neighbor_digest(&peer_b).is_none());
+    }
+
+    #[test]
+    fn neighbor_view_remove_swap_and_over_cap_digest_semantics() {
+        let manager_a = NeighborHostingManager::new();
+        let manager_b = NeighborHostingManager::new();
+        let peer_a = make_pub_key(30);
+        let peer_b = make_pub_key(31);
+        let now = Instant::now();
+
+        let k1 = test_contract_key();
+        let k2 = test_contract_key_2();
+        let k3 = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x55u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([0x66u8; 32]),
+        );
+        manager_b.on_contract_hosted(&k1);
+        manager_b.on_contract_hosted(&k2);
+
+        let snap = manager_b
+            .handle_message_at(&peer_a, NeighborHostingMessage::HostingStateRequest, now)
+            .response
+            .unwrap();
+        manager_a.handle_message_at(&peer_b, snap, now);
+        assert_eq!(
+            manager_a.cached_neighbor_digest(&peer_b),
+            Some(manager_b.my_contracts_digest_and_count())
+        );
+
+        // Incremental HostingAnnounce removal updates NeighborView.digest.
+        let retract = manager_b.on_contract_unhosted(&k2).unwrap();
+        manager_a.handle_message_at(&peer_b, retract, now);
+        assert_eq!(
+            manager_a.cached_neighbor_digest(&peer_b),
+            Some(manager_b.my_contracts_digest_and_count())
+        );
+
+        // Removing an absent id and re-adding a duplicate id leave digest unchanged.
+        let expected_after_remove = manager_b.my_contracts_digest_and_count();
+        manager_a.handle_message_at(
+            &peer_b,
+            NeighborHostingMessage::HostingAnnounce {
+                added: vec![*k1.id()],
+                removed: vec![*k3.id()],
+                is_response: true,
+            },
+            now,
+        );
+        assert_eq!(
+            manager_a.cached_neighbor_digest(&peer_b),
+            Some(expected_after_remove)
+        );
+
+        // Swap (add k3, remove k1) updates digest to {k3}.
+        manager_a.handle_message_at(
+            &peer_b,
+            NeighborHostingMessage::HostingAnnounce {
+                added: vec![*k3.id()],
+                removed: vec![*k1.id()],
+                is_response: true,
+            },
+            now,
+        );
+        assert_eq!(
+            manager_a.cached_neighbor_digest(&peer_b),
+            Some((contract_id_digest64(k3.id()), 1))
+        );
+
+        // Over-cap snapshot marks NeighborView truncated so cached_neighbor_digest
+        // returns None (direct fallback to legacy HostingStateRequest).
+        let over_cap_ids: Vec<ContractInstanceId> = (0..=MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR
+            as u32)
+            .map(id_n)
+            .collect();
+        manager_a.handle_message_at(
+            &peer_b,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: over_cap_ids,
+            },
+            now,
+        );
+        assert!(
+            manager_a.cached_neighbor_digest(&peer_b).is_none(),
+            "truncated NeighborView must return None from cached_neighbor_digest"
+        );
+    }
+
+    #[test]
+    fn hosting_state_full_response_is_rate_limited_per_peer_and_cleared_on_disconnect() {
+        let manager = NeighborHostingManager::new();
+        let peer_a = make_pub_key(40);
+        let peer_b = make_pub_key(41);
+        let mut now = Instant::now();
+
+        manager.on_contract_hosted(&test_contract_key());
+
+        // First full HostingStateRequest succeeds.
+        assert!(matches!(
+            manager
+                .handle_message_at(&peer_a, NeighborHostingMessage::HostingStateRequest, now)
+                .response,
+            Some(NeighborHostingMessage::HostingStateResponse { .. })
+        ));
+
+        // Immediate mismatching HostingStateDigestRequest from same peer is throttled.
+        assert!(
+            manager
+                .handle_message_at(
+                    &peer_a,
+                    NeighborHostingMessage::HostingStateDigestRequest {
+                        digest: 0,
+                        count: 999,
+                    },
+                    now,
+                )
+                .response
+                .is_none()
+        );
+        assert_eq!(manager.hosting_request_throttled.load(Ordering::Relaxed), 1);
+
+        // Other peer is unaffected.
+        assert!(matches!(
+            manager
+                .handle_message_at(&peer_b, NeighborHostingMessage::HostingStateRequest, now)
+                .response,
+            Some(NeighborHostingMessage::HostingStateResponse { .. })
+        ));
+
+        // Just before interval elapses: still throttled.
+        now += HOSTING_STATE_REQUEST_MIN_INTERVAL - Duration::from_millis(1);
+        assert!(
+            manager
+                .handle_message_at(&peer_a, NeighborHostingMessage::HostingStateRequest, now)
+                .response
+                .is_none()
+        );
+
+        // At interval boundary: allowed again.
+        now += Duration::from_millis(1);
+        assert!(matches!(
+            manager
+                .handle_message_at(&peer_a, NeighborHostingMessage::HostingStateRequest, now)
+                .response,
+            Some(NeighborHostingMessage::HostingStateResponse { .. })
+        ));
+
+        // Disconnect clears peer_a's throttle so a fast reconnect syncs immediately.
+        manager.on_peer_disconnected(&peer_a);
+        assert!(matches!(
+            manager
+                .handle_message_at(&peer_a, NeighborHostingMessage::HostingStateRequest, now)
+                .response,
+            Some(NeighborHostingMessage::HostingStateResponse { .. })
+        ));
+
+        // `handle_message_unless_disconnected` returns None if peer disconnects during digest check.
+        let (d, c) = manager.my_contracts_digest_and_count();
+        assert!(
+            manager
+                .handle_message_unless_disconnected(
+                    &peer_a,
+                    NeighborHostingMessage::HostingStateDigestRequest {
+                        digest: d,
+                        count: c,
+                    },
+                    now,
+                    || false,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn empty_hosted_set_matches_digest_after_empty_snapshot_and_rehost_preserves_digest() {
+        let manager_a = NeighborHostingManager::new();
+        let manager_b = NeighborHostingManager::new();
+        let peer_a = make_pub_key(20);
+        let peer_b = make_pub_key(21);
+
+        // Empty snapshot still populates A's view with (0, 0).
+        let init_resp = manager_b
+            .handle_message(&peer_a, NeighborHostingMessage::HostingStateRequest)
+            .response
+            .expect("empty snapshot");
+        manager_a.handle_message(&peer_b, init_resp);
+        assert_eq!(manager_a.cached_neighbor_digest(&peer_b), Some((0, 0)));
+
+        let match_empty = manager_b.handle_message(
+            &peer_a,
+            NeighborHostingMessage::HostingStateDigestRequest {
+                digest: 0,
+                count: 0,
+            },
+        );
+        assert_eq!(
+            match_empty.response,
+            Some(NeighborHostingMessage::HostingStateUnchanged)
+        );
+
+        // `on_contract_unhosted_unless_rehosted` when `still_hosted() == true` must
+        // keep my_contracts_digest_and_count exact.
+        let k1 = test_contract_key();
+        manager_b.on_contract_hosted(&k1);
+        let before = manager_b.my_contracts_digest_and_count();
+        assert!(
+            manager_b
+                .on_contract_unhosted_unless_rehosted(&k1, || true)
+                .is_none()
+        );
+        assert_eq!(manager_b.my_contracts_digest_and_count(), before);
+
+        // When `still_hosted() == false`, digest and count drop back to (0, 0).
+        assert!(
+            manager_b
+                .on_contract_unhosted_unless_rehosted(&k1, || false)
+                .is_some()
+        );
+        assert_eq!(manager_b.my_contracts_digest_and_count(), (0, 0));
+
+        // Incremental HostingAnnounce keeps A's digest synchronized with B.
+        let ann = manager_b.on_contract_hosted(&k1).expect("announce");
+        manager_a.handle_message(&peer_b, ann);
+        assert_eq!(
+            manager_a.cached_neighbor_digest(&peer_b),
+            Some(manager_b.my_contracts_digest_and_count())
+        );
+
+        // initialize_from_hosting_cache deduplicates and updates digest/count once.
+        let manager_c = NeighborHostingManager::new();
+        manager_c.initialize_from_hosting_cache([k1, k1, test_contract_key_2()].into_iter());
+        let expected_digest =
+            contract_id_digest64(k1.id()) ^ contract_id_digest64(test_contract_key_2().id());
+        assert_eq!(
+            manager_c.my_contracts_digest_and_count(),
+            (expected_digest, 2)
+        );
     }
 }

@@ -2150,9 +2150,15 @@ impl OpManager {
         let dropped_contracts = self.neighbor_hosting.contracts_for_peer(pub_key);
 
         // Production disconnect bookkeeping (unchanged).
+        let peer_key = PeerKey::from(pub_key.clone());
         self.neighbor_hosting.on_peer_disconnected(pub_key);
+        // Evict cached interest-hash digest view and per-peer digest/request
+        // throttles immediately on disconnect (#5157): reconnects always send
+        // fresh `Interests`, so retaining this cache for the 90s grace period
+        // only wastes RAM and lets churning peers pin cache capacity.
         self.interest_manager
-            .schedule_deferred_removal(&PeerKey::from(pub_key.clone()));
+            .evict_peer_interest_hash_cache(&peer_key);
+        self.interest_manager.schedule_deferred_removal(&peer_key);
 
         // FLIP: this site used to only RECORD a shadow ("production never re-roots
         // on a connection drop today"). It now DRIVES a storm-safe PROMPT re-root —

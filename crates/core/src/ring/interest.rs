@@ -423,6 +423,90 @@ pub(crate) fn interest_delta_budget_for(total_ram: usize) -> usize {
 /// `operations::update::op_ctx_task::resend_dropped_broadcast_resync_request`.
 pub(crate) const RESYNC_REQUEST_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Minimum interval between replies to `InterestMessage::InterestsRequest` from
+/// the same peer (#5157). Bounds amplification if a peer repeatedly asks for
+/// our full interest hash list.
+pub(crate) const INTERESTS_REQUEST_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Minimum interval between handling `InterestMessage::InterestsDigest` from
+/// the same peer (#5157). Bounds CPU/summary-probe amplification from flooded
+/// 16-byte digest packets while sitting well below `INTEREST_HEARTBEAT_INTERVAL`.
+pub(crate) const INTERESTS_DIGEST_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Bound on the number of peers whose full interest hash set is cached for
+/// digest-first heartbeat checks (#5157). Exceeds `DEFAULT_MAX_CONNECTIONS`
+/// (200); LRU eviction fails safe by triggering one `InterestsRequest` round-trip.
+const PEER_INTEREST_HASH_CACHE_SIZE: usize = 256;
+
+/// Bound on distinct interest hashes cached per peer (16,384 hashes = 64 KiB
+/// exact payload in a sorted `Box<[u32]>`). Above this cap the peer's cache
+/// entry is dropped and future digests fall back safely to `InterestsRequest`.
+const MAX_CACHED_INTEREST_HASHES_PER_PEER: usize = 16_384;
+
+/// Hard byte cap for `InterestManager::peer_interest_hashes` (2 MiB, matching
+/// the `<= 2 MiB` ceiling of `VERDICT_CACHE_MAX_BYTES`; holds ~524k `u32`
+/// hashes across connected peers, e.g. ~80 peers at 6,500 contracts each).
+/// Excluded from `declared_cache_ceiling` in `NOT_SUMMED` because it is a
+/// fixed <=2 MiB cap at any host size and LRU eviction fails safe to
+/// `InterestsRequest`.
+const PEER_INTEREST_HASH_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Deterministic 64-bit hash of a 32-bit FNV-1a contract interest hash for
+/// order-independent XOR set digests (#5157).
+pub(crate) fn interest_hash_digest64(hash: u32) -> u64 {
+    let h = blake3::hash(&hash.to_le_bytes());
+    // infallible: blake3::Hash::as_bytes() is always 32 bytes.
+    u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("blake3 is 32 bytes"))
+}
+
+/// Compute `(xor_digest, unique_count)` over a slice of interest hashes
+/// (#5157). Deduplicates if the slice is sorted or unsorted so sender and
+/// receiver always agree on the set digest.
+pub(crate) fn interest_hashes_digest(hashes: &[u32]) -> (u64, u32) {
+    let mut seen = HashSet::with_capacity(hashes.len());
+    let mut digest = 0u64;
+    for &h in hashes {
+        if seen.insert(h) {
+            digest ^= interest_hash_digest64(h);
+        }
+    }
+    (digest, u32::try_from(seen.len()).unwrap_or(u32::MAX))
+}
+
+/// Cached interest hash set for one connected peer, stored as a compact sorted,
+/// deduplicated slice paired with its XOR digest (#5157). Wrapped in `Arc` in
+/// the cache so `matching_peer_interest_hashes` clones in O(1) under the lock
+/// and membership checks use binary search with zero extra `HashSet` allocation.
+pub(crate) struct PeerInterestHashView {
+    hashes: Box<[u32]>,
+    digest: u64,
+}
+
+impl PeerInterestHashView {
+    fn from_sorted_unique(hashes: Vec<u32>) -> Self {
+        let mut digest = 0u64;
+        for &h in &hashes {
+            digest ^= interest_hash_digest64(h);
+        }
+        Self {
+            hashes: hashes.into_boxed_slice(),
+            digest,
+        }
+    }
+
+    pub(crate) fn hashes(&self) -> &[u32] {
+        &self.hashes
+    }
+
+    pub(crate) fn contains(&self, hash: u32) -> bool {
+        self.hashes.binary_search(&hash).is_ok()
+    }
+}
+
+fn peer_interest_hash_view_bytes(view: &Arc<PeerInterestHashView>) -> usize {
+    view.hashes.len().saturating_mul(std::mem::size_of::<u32>())
+}
+
 /// Bound on the number of (contract, peer) entries in the queue-full
 /// `ResyncRequest` throttle. The key is influenced by remote peers (any peer
 /// can broadcast any contract to us), so it MUST be bounded — see the
@@ -1505,6 +1589,31 @@ pub struct InterestManager<T: TimeSource> {
     /// commutative. Observes only: it never gates, throttles, or suppresses a
     /// heal. See [`crate::ring::futile_repair`].
     futile_repair: FutileRepairDetector,
+
+    /// Incrementally maintained `(xor_digest, unique_hash_count)` over the
+    /// keys of `contract_hash_index` (#5157), updated under the
+    /// `contract_hash_index` shard guard in `index_contract_hash` /
+    /// `unindex_contract_hash` so `interest_heartbeat` can read a live digest
+    /// for each peer in O(1) without torn reads or stale cycle-start snapshots.
+    local_interest_digest: Mutex<(u64, usize)>,
+
+    /// Byte- and count-bounded per-peer cache of received `Interests` hash
+    /// sets paired with their XOR digest so `InterestsDigest` heartbeats can
+    /// skip shipping the full hash list when nothing changed (#5157).
+    peer_interest_hashes: Mutex<ByteBoundedLruCache<PeerKey, Arc<PeerInterestHashView>>>,
+
+    /// Per-peer rate limit for replying to `InterestsRequest` (#5157),
+    /// bounding amplification from repeated full-set requests.
+    interests_request_throttle: Mutex<LruCache<PeerKey, Instant>>,
+
+    /// Per-peer rate limit for handling `InterestsDigest` (#5157), bounding
+    /// CPU and summary-probe amplification from flooded 16-byte digest packets.
+    interests_digest_throttle: Mutex<LruCache<PeerKey, Instant>>,
+
+    /// Release-visible counters for #5157 digest-cache caps and rate limits.
+    peer_interest_hashes_over_cap: AtomicU64,
+    interests_request_throttled: AtomicU64,
+    interests_digest_throttled: AtomicU64,
 }
 
 /// Delivery-gated lifecycle accounting. Dropping an unmarked guard records no
@@ -1574,6 +1683,27 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             summary_bound_trims: AtomicU64::new(0),
             summary_bound_trimmed_bytes: AtomicU64::new(0),
             futile_repair: FutileRepairDetector::new(),
+            local_interest_digest: Mutex::new((0, 0)),
+            peer_interest_hashes: Mutex::new(ByteBoundedLruCache::new(
+                // infallible: PEER_INTEREST_HASH_CACHE_SIZE is 256 (> 0).
+                NonZeroUsize::new(PEER_INTEREST_HASH_CACHE_SIZE)
+                    .expect("PEER_INTEREST_HASH_CACHE_SIZE must be > 0"),
+                PEER_INTEREST_HASH_CACHE_MAX_BYTES,
+                peer_interest_hash_view_bytes,
+            )),
+            interests_request_throttle: Mutex::new(LruCache::new(
+                // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
+                NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
+                    .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
+            )),
+            interests_digest_throttle: Mutex::new(LruCache::new(
+                // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
+                NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
+                    .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
+            )),
+            peer_interest_hashes_over_cap: AtomicU64::new(0),
+            interests_request_throttled: AtomicU64::new(0),
+            interests_digest_throttled: AtomicU64::new(0),
         }
     }
 
@@ -3096,6 +3226,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         // (a `ChangeInterests` message) does not throw away live attempts.
         self.futile_repair
             .discard_peer_attempts(peer, contracts.iter());
+        self.evict_peer_interest_hash_cache(peer);
 
         if removed_count > 0 {
             tracing::debug!(removed_count, "Removed peer interests on disconnect");
@@ -3526,24 +3657,46 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         }
     }
 
-    /// Index a contract by its hash for fast lookup.
+    /// Index a contract by its hash for fast lookup, maintaining
+    /// `local_interest_digest` atomically under the shard guard.
     fn index_contract_hash(&self, contract: &ContractKey) {
         let hash = contract_hash(contract);
-        let mut entry = self.contract_hash_index.entry(hash).or_default();
-        // Only add if not already present (dedup without Ord)
-        if !entry.contains(contract) {
-            entry.push(*contract);
+        let h64 = interest_hash_digest64(hash);
+        match self.contract_hash_index.entry(hash) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                if !occ.get().contains(contract) {
+                    occ.get_mut().push(*contract);
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                // Lock order: hold the DashMap shard guard (`vac`) while
+                // acquiring `local_interest_digest` BEFORE `vac.insert(...)`
+                // drops it, preventing concurrent remove/insert count drift.
+                let mut state = self.local_interest_digest.lock();
+                let _guard = vac.insert(vec![*contract]);
+                state.0 ^= h64;
+                state.1 += 1;
+            }
         }
     }
 
-    /// Remove a contract from the hash index.
+    /// Remove a contract from the hash index, maintaining
+    /// `local_interest_digest` atomically under the shard guard.
     fn unindex_contract_hash(&self, contract: &ContractKey) {
         let hash = contract_hash(contract);
-        if let Some(mut entry) = self.contract_hash_index.get_mut(&hash) {
-            entry.retain(|c| c != contract);
-            if entry.is_empty() {
-                drop(entry);
-                self.contract_hash_index.remove(&hash);
+        let h64 = interest_hash_digest64(hash);
+        if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
+            self.contract_hash_index.entry(hash)
+        {
+            occ.get_mut().retain(|c| c != contract);
+            if occ.get().is_empty() {
+                // Acquire `local_interest_digest` BEFORE `occ.remove()` drops
+                // the DashMap shard guard so removal + digest/count update
+                // stay atomic against concurrent insertions of the same hash.
+                let mut state = self.local_interest_digest.lock();
+                occ.remove();
+                state.0 ^= h64;
+                state.1 = state.1.saturating_sub(1);
             }
         }
     }
@@ -3775,6 +3928,246 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         hashes
     }
 
+    /// Live `(xor_digest, unique_hash_count)` over our current interest hash
+    /// index in O(1) (#5157). Used per-peer inside `interest_heartbeat` so
+    /// interest churn during the 5-minute spread loop never sends a stale
+    /// cycle-start digest.
+    pub(crate) fn current_interest_hashes_digest(&self) -> (u64, u32) {
+        let state = self.local_interest_digest.lock();
+        (state.0, u32::try_from(state.1).unwrap_or(u32::MAX))
+    }
+
+    /// Immediately evict `peer`'s cached interest-hash digest view and
+    /// per-peer digest/request rate-limit entries (#5157). Called both on
+    /// immediate disconnect (`on_ring_connection_lost`) and on deferred
+    /// interest removal (`remove_all_peer_interests_for`).
+    pub(crate) fn evict_peer_interest_hash_cache(&self, peer: &PeerKey) {
+        self.peer_interest_hashes.lock().pop(peer);
+        self.interests_request_throttle.lock().pop(peer);
+        self.interests_digest_throttle.lock().pop(peer);
+    }
+
+    fn note_peer_interest_hashes_over_cap(&self, peer: &PeerKey, offered: usize) {
+        let count = self
+            .peer_interest_hashes_over_cap
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if count.is_power_of_two() {
+            tracing::info!(
+                peer = %peer.0,
+                offered,
+                cap = MAX_CACHED_INTEREST_HASHES_PER_PEER,
+                over_cap_events = count,
+                "InterestSync: peer interest hash set exceeded digest cache cap; falling back to full Interests (logged at power-of-two counts)"
+            );
+        }
+    }
+
+    /// Record the full interest hash set received from `peer` in an
+    /// `InterestMessage::Interests` message so subsequent `InterestsDigest`
+    /// heartbeats can verify agreement in O(1) (#5157).
+    ///
+    /// Rejects raw slices exceeding `MAX_CACHED_INTEREST_HASHES_PER_PEER` in
+    /// O(1) before allocating or iterating so a large duplicate-padded message
+    /// cannot burn CPU or RAM. Over-cap peers have any stale view popped so
+    /// future digest checks fail safe by requesting full `Interests`.
+    pub(crate) fn record_peer_interest_hashes(&self, peer: &PeerKey, hashes: &[u32]) {
+        if hashes.len() > MAX_CACHED_INTEREST_HASHES_PER_PEER {
+            self.peer_interest_hashes.lock().pop(peer);
+            self.note_peer_interest_hashes_over_cap(peer, hashes.len());
+            return;
+        }
+        let mut sorted = hashes.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let view = Arc::new(PeerInterestHashView::from_sorted_unique(sorted));
+        let mut cache = self.peer_interest_hashes.lock();
+        if !cache.would_admit(&view) {
+            cache.pop(peer);
+            drop(cache);
+            self.note_peer_interest_hashes_over_cap(peer, view.hashes.len());
+            return;
+        }
+        cache.put(peer.clone(), view);
+    }
+
+    /// Incrementally apply a `ChangeInterests` delta to our cached hash view
+    /// for `peer`, if one is already cached (#5157).
+    ///
+    /// Does not create a partial entry for an uncached peer: until a full
+    /// `Interests` snapshot seeds the cache, `InterestsDigest` must miss and
+    /// request one. Removals are applied BEFORE additions (added-wins on a
+    /// hash listed in both, matching `node.rs`'s `ChangeInterests` handler),
+    /// and raw slice lengths are capped in O(1) before locking or allocating.
+    pub(crate) fn apply_peer_interest_changes(
+        &self,
+        peer: &PeerKey,
+        added: &[u32],
+        removed: &[u32],
+    ) {
+        if added.len() > MAX_CACHED_INTEREST_HASHES_PER_PEER
+            || removed.len() > MAX_CACHED_INTEREST_HASHES_PER_PEER
+        {
+            self.peer_interest_hashes.lock().pop(peer);
+            self.note_peer_interest_hashes_over_cap(peer, added.len().max(removed.len()));
+            return;
+        }
+        let mut removed_sorted = removed.to_vec();
+        removed_sorted.sort_unstable();
+        removed_sorted.dedup();
+        let mut added_sorted = added.to_vec();
+        added_sorted.sort_unstable();
+        added_sorted.dedup();
+
+        let mut cache = self.peer_interest_hashes.lock();
+        let Some(existing) = cache.get(peer).cloned() else {
+            return;
+        };
+
+        // Apply removals first, then union additions (sorted merge -> exact
+        // added-wins semantics matching `node.rs` and capacity-neutral swaps).
+        let mut after_remove = Vec::with_capacity(existing.hashes.len());
+        let (mut i, mut r) = (0usize, 0usize);
+        let old = existing.hashes();
+        while i < old.len() {
+            while r < removed_sorted.len() && removed_sorted[r] < old[i] {
+                r += 1;
+            }
+            if r < removed_sorted.len() && removed_sorted[r] == old[i] {
+                r += 1;
+            } else {
+                after_remove.push(old[i]);
+            }
+            i += 1;
+        }
+
+        let mut merged = Vec::with_capacity(
+            after_remove
+                .len()
+                .saturating_add(added_sorted.len())
+                .min(MAX_CACHED_INTEREST_HASHES_PER_PEER),
+        );
+        let (mut a, mut b) = (0usize, 0usize);
+        while a < after_remove.len() && b < added_sorted.len() {
+            if merged.len() >= MAX_CACHED_INTEREST_HASHES_PER_PEER {
+                cache.pop(peer);
+                drop(cache);
+                self.note_peer_interest_hashes_over_cap(
+                    peer,
+                    after_remove.len().saturating_add(added_sorted.len()),
+                );
+                return;
+            }
+            match after_remove[a].cmp(&added_sorted[b]) {
+                std::cmp::Ordering::Less => {
+                    merged.push(after_remove[a]);
+                    a += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push(added_sorted[b]);
+                    b += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(after_remove[a]);
+                    a += 1;
+                    b += 1;
+                }
+            }
+        }
+        let tail_len = (after_remove.len() - a) + (added_sorted.len() - b);
+        if merged.len().saturating_add(tail_len) > MAX_CACHED_INTEREST_HASHES_PER_PEER {
+            cache.pop(peer);
+            drop(cache);
+            self.note_peer_interest_hashes_over_cap(peer, merged.len().saturating_add(tail_len));
+            return;
+        }
+        merged.extend_from_slice(&after_remove[a..]);
+        merged.extend_from_slice(&added_sorted[b..]);
+
+        let new_view = Arc::new(PeerInterestHashView::from_sorted_unique(merged));
+        if !cache.would_admit(&new_view) {
+            cache.pop(peer);
+            drop(cache);
+            self.note_peer_interest_hashes_over_cap(peer, new_view.hashes.len());
+            return;
+        }
+        cache.put(peer.clone(), new_view);
+    }
+
+    /// If our cached interest hash view for `peer` matches `(digest, count)`,
+    /// return an `Arc` to it in O(1) so the caller can run the exact same TTL
+    /// refresh and rotating summary reply as a full `Interests` message (#5157).
+    pub(crate) fn matching_peer_interest_hashes(
+        &self,
+        peer: &PeerKey,
+        digest: u64,
+        count: u32,
+    ) -> Option<Arc<PeerInterestHashView>> {
+        let mut cache = self.peer_interest_hashes.lock();
+        let view = cache.get(peer)?;
+        if view.digest == digest && u32::try_from(view.hashes.len()).ok() == Some(count) {
+            Some(Arc::clone(view))
+        } else {
+            None
+        }
+    }
+
+    /// Rate-limit replies to `InterestMessage::InterestsRequest` per peer
+    /// (#5157). Returns `true` if enough time (`INTERESTS_REQUEST_MIN_INTERVAL`)
+    /// has elapsed since our last reply to `peer`.
+    pub(crate) fn try_allow_interests_request_reply(&self, peer: &PeerKey) -> bool {
+        let now = self.time_source.now();
+        let mut cache = self.interests_request_throttle.lock();
+        if let Some(&last) = cache.get(peer) {
+            if now.duration_since(last) < INTERESTS_REQUEST_MIN_INTERVAL {
+                drop(cache);
+                let count = self
+                    .interests_request_throttled
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if count.is_power_of_two() {
+                    tracing::info!(
+                        peer = %peer.0,
+                        throttled_total = count,
+                        min_interval_secs = INTERESTS_REQUEST_MIN_INTERVAL.as_secs(),
+                        "InterestSync: throttled repeat InterestsRequest reply (logged at power-of-two counts)"
+                    );
+                }
+                return false;
+            }
+        }
+        cache.put(peer.clone(), now);
+        true
+    }
+
+    /// Rate-limit handling of `InterestMessage::InterestsDigest` per peer
+    /// (#5157). Prevents 16-byte digest packets from amplifying into repeated
+    /// summary-probe bursts faster than `INTERESTS_DIGEST_MIN_INTERVAL`.
+    pub(crate) fn try_allow_interests_digest_reply(&self, peer: &PeerKey) -> bool {
+        let now = self.time_source.now();
+        let mut cache = self.interests_digest_throttle.lock();
+        if let Some(&last) = cache.get(peer) {
+            if now.duration_since(last) < INTERESTS_DIGEST_MIN_INTERVAL {
+                drop(cache);
+                let count = self
+                    .interests_digest_throttled
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if count.is_power_of_two() {
+                    tracing::info!(
+                        peer = %peer.0,
+                        throttled_total = count,
+                        min_interval_secs = INTERESTS_DIGEST_MIN_INTERVAL.as_secs(),
+                        "InterestSync: throttled repeat InterestsDigest message (logged at power-of-two counts)"
+                    );
+                }
+                return false;
+            }
+        }
+        cache.put(peer.clone(), now);
+        true
+    }
+
     /// Contracts that have at least one neighbour record, sorted (#5780 sim
     /// assertions).
     #[cfg(any(test, feature = "testing"))]
@@ -3795,6 +4188,20 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             .flat_map(|entry| entry.value().clone())
             .collect();
         // Sort by contract ID bytes for deterministic ordering (critical for simulation tests)
+        contracts.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
+        contracts
+    }
+
+    /// Same as [`Self::get_matching_contracts`] for an already-sorted slice of
+    /// hashes, using binary search to avoid allocating a temporary `HashSet`
+    /// on the `InterestsDigest` hot path (#5157).
+    pub(crate) fn get_matching_contracts_sorted(&self, sorted_hashes: &[u32]) -> Vec<ContractKey> {
+        let mut contracts: Vec<ContractKey> = self
+            .contract_hash_index
+            .iter()
+            .filter(|entry| sorted_hashes.binary_search(entry.key()).is_ok())
+            .flat_map(|entry| entry.value().clone())
+            .collect();
         contracts.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
         contracts
     }
@@ -12678,5 +13085,176 @@ mod tests {
             completions > 0,
             "OBSERVATION: the cycle count never resets again"
         );
+    }
+
+    #[test]
+    fn interest_hash_digest_tracks_full_and_incremental_updates_and_disconnect() {
+        let time = crate::util::time_source::MockTimeSource::new(Instant::now());
+        let mgr = InterestManager::new(time.clone());
+        let peer = PeerKey::from(crate::transport::TransportKeypair::new().public().clone());
+
+        // Empty slice produces zero digest and count.
+        assert_eq!(interest_hashes_digest(&[]), (0, 0));
+
+        // Cold cache misses any digest.
+        let (d0, c0) = interest_hashes_digest(&[10, 20, 30]);
+        assert_eq!(c0, 3);
+        assert!(mgr.matching_peer_interest_hashes(&peer, d0, c0).is_none());
+
+        // Order-independent and deduplicated digest calculation.
+        assert_eq!(interest_hashes_digest(&[30, 10, 20, 10]), (d0, 3));
+
+        // Recording full Interests seeds the view so digest matches.
+        mgr.record_peer_interest_hashes(&peer, &[10, 20, 30]);
+        let matched = mgr
+            .matching_peer_interest_hashes(&peer, d0, c0)
+            .expect("matching digest returns cached hashes");
+        assert_eq!(matched.hashes(), &[10, 20, 30]);
+
+        // Incremental ChangeInterests keeps digest synchronized without full resend.
+        mgr.apply_peer_interest_changes(&peer, &[40], &[20]);
+        let (d1, c1) = interest_hashes_digest(&[10, 30, 40]);
+        assert!(mgr.matching_peer_interest_hashes(&peer, d0, c0).is_none());
+        let matched_after = mgr
+            .matching_peer_interest_hashes(&peer, d1, c1)
+            .expect("digest matches after ChangeInterests");
+        assert_eq!(matched_after.hashes(), &[10, 30, 40]);
+
+        // Same hash in both `added` and `removed` follows added-wins (matching node.rs).
+        mgr.apply_peer_interest_changes(&peer, &[30, 50], &[30, 50]);
+        let (d2, c2) = interest_hashes_digest(&[10, 30, 40, 50]);
+        let matched_both = mgr
+            .matching_peer_interest_hashes(&peer, d2, c2)
+            .expect("added-wins on overlapping added/removed");
+        assert_eq!(matched_both.hashes(), &[10, 30, 40, 50]);
+
+        // Disconnect clears cached hashes so reconnecting peer re-syncs cleanly.
+        mgr.remove_all_peer_interests(&peer);
+        assert!(mgr.matching_peer_interest_hashes(&peer, d2, c2).is_none());
+
+        // ChangeInterests on an uncached peer does NOT create a partial cache entry.
+        mgr.apply_peer_interest_changes(&peer, &[99], &[]);
+        let (d99, c99) = interest_hashes_digest(&[99]);
+        assert!(mgr.matching_peer_interest_hashes(&peer, d99, c99).is_none());
+
+        // Over-cap raw slice pops existing cache entry and bumps counter.
+        mgr.record_peer_interest_hashes(&peer, &[1, 2]);
+        let (d12, c12) = interest_hashes_digest(&[1, 2]);
+        assert!(mgr.matching_peer_interest_hashes(&peer, d12, c12).is_some());
+        let oversized = vec![7u32; MAX_CACHED_INTEREST_HASHES_PER_PEER + 1];
+        mgr.record_peer_interest_hashes(&peer, &oversized);
+        assert!(mgr.matching_peer_interest_hashes(&peer, d12, c12).is_none());
+        assert_eq!(mgr.peer_interest_hashes_over_cap.load(Ordering::Relaxed), 1);
+
+        // Exact cap allows capacity-neutral swaps and duplicate re-adds, but drops on +1.
+        let at_cap: Vec<u32> = (0..MAX_CACHED_INTEREST_HASHES_PER_PEER as u32).collect();
+        mgr.record_peer_interest_hashes(&peer, &at_cap);
+        let (d_cap, c_cap) = interest_hashes_digest(&at_cap);
+        assert!(
+            mgr.matching_peer_interest_hashes(&peer, d_cap, c_cap)
+                .is_some()
+        );
+        // Duplicate add at cap stays cached.
+        mgr.apply_peer_interest_changes(&peer, &[0], &[]);
+        assert!(
+            mgr.matching_peer_interest_hashes(&peer, d_cap, c_cap)
+                .is_some()
+        );
+        // Capacity-neutral swap at cap stays cached.
+        let replacement = MAX_CACHED_INTEREST_HASHES_PER_PEER as u32 + 100;
+        mgr.apply_peer_interest_changes(&peer, &[replacement], &[0]);
+        let expected_swap_digest =
+            d_cap ^ interest_hash_digest64(0) ^ interest_hash_digest64(replacement);
+        assert!(
+            mgr.matching_peer_interest_hashes(&peer, expected_swap_digest, c_cap)
+                .is_some(),
+            "capacity-neutral swap at cap must stay cached"
+        );
+        // Exceeding cap via ChangeInterests pops the entry.
+        mgr.apply_peer_interest_changes(&peer, &[replacement + 1], &[]);
+        assert!(
+            mgr.matching_peer_interest_hashes(&peer, expected_swap_digest, c_cap)
+                .is_none(),
+            "exceeding cap via ChangeInterests must evict cached view"
+        );
+        assert_eq!(mgr.peer_interest_hashes_over_cap.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn interests_request_and_digest_replies_are_rate_limited_and_cleared_on_disconnect() {
+        let (mgr, time) = make_manager();
+        let peer_a = PeerKey::from(crate::transport::TransportKeypair::new().public().clone());
+        let peer_b = PeerKey::from(crate::transport::TransportKeypair::new().public().clone());
+
+        assert!(mgr.try_allow_interests_request_reply(&peer_a));
+        assert!(
+            !mgr.try_allow_interests_request_reply(&peer_a),
+            "second request within INTERESTS_REQUEST_MIN_INTERVAL must be throttled"
+        );
+        assert_eq!(mgr.interests_request_throttled.load(Ordering::Relaxed), 1);
+        assert!(
+            mgr.try_allow_interests_request_reply(&peer_b),
+            "other peer must not be affected by peer_a's throttle"
+        );
+
+        assert!(mgr.try_allow_interests_digest_reply(&peer_a));
+        assert!(
+            !mgr.try_allow_interests_digest_reply(&peer_a),
+            "second digest within INTERESTS_DIGEST_MIN_INTERVAL must be throttled"
+        );
+        assert_eq!(mgr.interests_digest_throttled.load(Ordering::Relaxed), 1);
+
+        time.advance_time(INTERESTS_REQUEST_MIN_INTERVAL - Duration::from_millis(1));
+        assert!(!mgr.try_allow_interests_request_reply(&peer_a));
+        assert!(!mgr.try_allow_interests_digest_reply(&peer_a));
+
+        time.advance_time(Duration::from_millis(1));
+        assert!(mgr.try_allow_interests_request_reply(&peer_a));
+        assert!(mgr.try_allow_interests_digest_reply(&peer_a));
+
+        // Disconnect clears both throttles immediately.
+        assert!(!mgr.try_allow_interests_request_reply(&peer_a));
+        assert!(!mgr.try_allow_interests_digest_reply(&peer_a));
+        mgr.remove_all_peer_interests(&peer_a);
+        assert!(mgr.try_allow_interests_request_reply(&peer_a));
+        assert!(mgr.try_allow_interests_digest_reply(&peer_a));
+    }
+
+    #[test]
+    fn current_interest_hashes_digest_tracks_local_index_live() {
+        let (mgr, _time) = make_manager();
+        assert_eq!(mgr.current_interest_hashes_digest(), (0, 0));
+
+        let k1 = ContractKey::from_id_and_code(
+            ContractInstanceId::new([1u8; 32]),
+            CodeHash::new([2u8; 32]),
+        );
+        let k2 = ContractKey::from_id_and_code(
+            ContractInstanceId::new([3u8; 32]),
+            CodeHash::new([4u8; 32]),
+        );
+        mgr.register_local_hosting(&k1);
+        assert_eq!(
+            mgr.current_interest_hashes_digest(),
+            interest_hashes_digest(&mgr.get_all_interest_hashes())
+        );
+        mgr.register_local_hosting(&k2);
+        assert_eq!(
+            mgr.current_interest_hashes_digest(),
+            interest_hashes_digest(&mgr.get_all_interest_hashes())
+        );
+        // Duplicate registration must not double-XOR.
+        mgr.register_local_hosting(&k1);
+        assert_eq!(
+            mgr.current_interest_hashes_digest(),
+            interest_hashes_digest(&mgr.get_all_interest_hashes())
+        );
+        mgr.unregister_local_hosting(&k1);
+        assert_eq!(
+            mgr.current_interest_hashes_digest(),
+            interest_hashes_digest(&mgr.get_all_interest_hashes())
+        );
+        mgr.unregister_local_hosting(&k2);
+        assert_eq!(mgr.current_interest_hashes_digest(), (0, 0));
     }
 }
