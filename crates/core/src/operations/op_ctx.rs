@@ -457,6 +457,14 @@ pub(crate) trait RetryDriver {
     /// Pick the next peer or signal exhaustion.
     fn advance(&mut self) -> AdvanceOutcome;
 
+    /// Called when a local callback drop is about to be retried on the same
+    /// peer, which does not go through [`advance`](Self::advance). Return
+    /// `false` when the driver's own budget no longer allows another attempt;
+    /// the loop then exhausts. Default: always allow (GET / SUBSCRIBE).
+    fn on_infra_retry(&mut self) -> bool {
+        true
+    }
+
     /// Per-attempt wall-clock timeout. Defaults to [`OPERATION_TTL`].
     ///
     /// PUT overrides this to scale with payload size: large streaming
@@ -914,6 +922,14 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                 let jitter_factor = crate::config::GlobalRng::random_range::<f64, _>(0.8..1.2);
                 let sleep_ms = (base_ms as f64 * jitter_factor) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                if !driver.on_infra_retry() {
+                    return RetryLoopOutcome::Exhausted(format!(
+                        "{op_label} budget spent after {} peer attempt(s) \
+                         ({infra_retries} infra-retries on same peer; last error: \
+                         callback dropped)",
+                        attempt_count.saturating_sub(infra_retries)
+                    ));
+                }
                 continue;
             }
             Ok(Err(err)) => {
@@ -2067,6 +2083,18 @@ mod tests {
             "infra-retry arm MUST NOT call driver.advance() — the whole \
              point is to decouple cheap callback-drop retries from the \
              slow peer-stall budget. Arm body:\n{infra_arm}"
+        );
+        let hook_line = infra_arm
+            .lines()
+            .position(|l| l.trim_start().starts_with("if !driver.on_infra_retry() {"))
+            .expect("infra-retry arm must call driver.on_infra_retry() at statement position");
+        let continue_line = infra_arm
+            .lines()
+            .position(|l| l.trim() == "continue;")
+            .expect("infra-retry arm must `continue;`");
+        assert!(
+            hook_line < continue_line,
+            "on_infra_retry must be consulted before the infra-retry `continue;`"
         );
         assert!(
             infra_arm.contains("continue;"),

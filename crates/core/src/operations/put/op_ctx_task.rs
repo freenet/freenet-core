@@ -601,6 +601,18 @@ async fn drive_client_put_inner(
             }
         }
 
+        fn on_infra_retry(&mut self) -> bool {
+            // A same-peer retry skips `advance`, so re-plan from the stream
+            // clock here or it would keep the previous attempt's full allowance.
+            match &self.stream_progress {
+                Some(progress) => replan_streaming_ceiling(
+                    progress.now().saturating_sub(self.started),
+                    &mut self.next_ceiling,
+                ),
+                None => true,
+            }
+        }
+
         fn attempt_timeout(&self) -> std::time::Duration {
             self.attempt_timeout
         }
@@ -1666,6 +1678,12 @@ pub(crate) const MAX_PEER_ADVANCEMENTS_STREAMING: usize = 0;
 /// cannot reach a stall verdict, so it would end as a ceiling timeout that
 /// blames a hop which never had time to answer. Below this the PUT is
 /// exhausted instead of starting a sliver attempt.
+///
+/// Once less than this is left (after about 360 s of the 600 s budget) a
+/// failed streaming attempt is not retried. That is acceptable: a dead first
+/// hop is detected early, and a retry with under one inactivity window cannot
+/// carry a large payload, so it could only end in a ceiling timeout that
+/// blames a hop.
 const MIN_STREAMING_ATTEMPT: std::time::Duration =
     crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT;
 
@@ -1680,6 +1698,21 @@ const MIN_STREAMING_ATTEMPT: std::time::Duration =
 fn streaming_attempt_plan(elapsed: std::time::Duration) -> Option<std::time::Duration> {
     let remaining = crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP.saturating_sub(elapsed);
     (remaining >= MIN_STREAMING_ATTEMPT).then_some(remaining)
+}
+
+/// Re-plan `ceiling` from `elapsed` for a same-peer retry. Returns `false`
+/// (leaving `ceiling` unchanged) when the shared budget is spent.
+fn replan_streaming_ceiling(
+    elapsed: std::time::Duration,
+    ceiling: &mut std::time::Duration,
+) -> bool {
+    match streaming_attempt_plan(elapsed) {
+        Some(c) => {
+            *ceiling = c;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Peer advancements allowed for a PUT: the base cap plus one per attempt known
@@ -7817,6 +7850,23 @@ mod tests {
 
     /// The pure decision at its boundaries: the ceiling is what is left of the
     /// shared budget, and no attempt starts with less than one inactivity window.
+    #[test]
+    fn replan_streaming_ceiling_shrinks_and_exhausts() {
+        let sec = std::time::Duration::from_secs;
+        let mut c = crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP;
+        assert!(replan_streaming_ceiling(sec(100), &mut c));
+        assert_eq!(
+            c,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP - sec(100)
+        );
+        let before = c;
+        assert!(!replan_streaming_ceiling(
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+            &mut c
+        ));
+        assert_eq!(c, before);
+    }
+
     #[test]
     fn streaming_attempt_plan_boundaries() {
         use crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP as CAP;
