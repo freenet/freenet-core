@@ -9,6 +9,21 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 const SYSTEM_SERVICE_PATH: &str = "/etc/systemd/system/freenet.service";
 
+/// Standard permissions for root-owned system systemd unit files and sidecars
+/// under `/etc/systemd/system/`. Explicit `chmod` is required because `main()`
+/// tightens the process umask to `0o077` for secret files (#4196).
+#[cfg(target_os = "linux")]
+pub(crate) const SYSTEM_UNIT_FILE_MODE: u32 = 0o644;
+
+/// Mode for newly created XDG parent directories (`~/.local`, `~/.local/state`)
+/// when `sudo freenet service install --system` creates them for the service user.
+#[cfg(target_os = "linux")]
+const XDG_PARENT_DIR_MODE: u32 = 0o755;
+
+/// Mode for Freenet's own state/log directory (`~/.local/state/freenet`).
+#[cfg(target_os = "linux")]
+const LOG_DIR_MODE: u32 = 0o700;
+
 /// The `ExecStartPre` orphan reaper shared VERBATIM by the user and system
 /// units (#3967, #5187). The reap conditions and the escaping rules are
 /// documented in the user unit template, next to where it is rendered. It is
@@ -70,34 +85,911 @@ fn has_user_service() -> bool {
         .unwrap_or(false)
 }
 
-/// Recursively chown a directory to the given user (best-effort).
-/// Used after creating directories with sudo so the service user can write to them.
+/// Validate a Linux service username before using it in `getent`, systemd unit
+/// templates, or path fallbacks. Rejects empty strings, `root`, `.`/`..`,
+/// leading `-` (option injection), `:` (`chown` group separator), `/` or `\`
+/// (path traversal), and whitespace/control bytes (unit directive injection).
 #[cfg(target_os = "linux")]
-fn chown_to_user(path: &Path, username: &str) {
-    let _status = std::process::Command::new("chown")
-        .args(["-R", username, &path.display().to_string()])
-        .status();
+fn validate_service_username(username: &str) -> Result<()> {
+    if username == "root" {
+        anyhow::bail!(
+            "Refusing to install system service running as root.\n\
+             Run with sudo from a non-root user account so SUDO_USER is set,\n\
+             or set the USER environment variable to the desired service user."
+        );
+    }
+    if username.is_empty()
+        || username == "."
+        || username == ".."
+        || username.starts_with('-')
+        || !username
+            .bytes()
+            .all(|b| b > 0x20 && b < 0x7f && b != b':' && b != b'/' && b != b'\\')
+    {
+        anyhow::bail!(
+            "Invalid service username {username:?}. Must be a non-empty Unix account name \
+             without leading '-', ':', '/', whitespace, or control characters."
+        );
+    }
+    Ok(())
 }
 
-/// Look up a user's home directory from /etc/passwd via `getent passwd`.
-/// Falls back to `/home/{username}` if getent is unavailable.
+/// Parse `(uid, gid, home_dir)` from a single colon-delimited `/etc/passwd`
+/// line (`username:x:uid:gid:gecos:home:shell`), requiring field 0 to match
+/// `expected_username` exactly so multi-line output or numeric UIDs cannot
+/// alias another account (such as `root`).
 #[cfg(target_os = "linux")]
-pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
-    // Try getent passwd which works with NSS (LDAP, NIS, etc.)
+fn parse_passwd_entry(
+    line: &str,
+    expected_username: &str,
+) -> Option<(u32, u32, std::path::PathBuf)> {
+    let mut fields = line.trim_end_matches(['\r', '\n']).split(':');
+    let user = fields.next()?;
+    if user != expected_username {
+        return None;
+    }
+    let _passwd = fields.next()?;
+    let uid = fields.next()?.parse::<u32>().ok()?;
+    let gid = fields.next()?.parse::<u32>().ok()?;
+    let _gecos = fields.next()?;
+    let home = fields.next()?.trim();
+    if home.is_empty() {
+        return None;
+    }
+    Some((uid, gid, std::path::PathBuf::from(home)))
+}
+
+/// Look up `(uid, gid, home_dir)` for `username` via `getent passwd --`,
+/// falling back to scanning `/etc/passwd` line-by-line if `getent` is
+/// unavailable.
+#[cfg(target_os = "linux")]
+fn lookup_passwd_entry(username: &str) -> Option<(u32, u32, std::path::PathBuf)> {
+    if validate_service_username(username).is_err() {
+        return None;
+    }
     if let Ok(output) = std::process::Command::new("getent")
-        .args(["passwd", username])
+        .args(["passwd", "--", username])
         .output()
     {
         if output.status.success() {
-            let line = String::from_utf8_lossy(&output.stdout);
-            // Format: username:x:uid:gid:gecos:home:shell
-            if let Some(home) = line.split(':').nth(5) {
-                let home = home.trim();
-                if !home.is_empty() {
-                    return std::path::PathBuf::from(home);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(first_line) = stdout.lines().next() {
+                if let Some(entry) = parse_passwd_entry(first_line, username) {
+                    return Some(entry);
                 }
             }
         }
+    }
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            if let Some(entry) = parse_passwd_entry(line, username) {
+                return Some(entry);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn osstr_to_cstring(s: &std::ffi::OsStr) -> Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(s.as_bytes())
+        .with_context(|| format!("Path contains interior NUL byte: {:?}", s))
+}
+
+#[cfg(target_os = "linux")]
+fn open_dir_at_raw(
+    parent_fd: libc::c_int,
+    name: &std::ffi::CStr,
+    nofollow: bool,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    // SAFETY: `name` is a valid NUL-terminated C string; `openat` returns either
+    // a new file descriptor owned by this caller or -1 with errno set.
+    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` is a freshly opened descriptor owned exclusively here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn mkdirat_dir(
+    parent_fd: &std::os::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    mode: u32,
+) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `parent_fd` is an open directory fd and `name` is NUL-terminated.
+    let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
+    if rc == 0 {
+        Ok(true)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fstat_fd(fd: &std::os::fd::OwnedFd) -> std::io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `libc::stat` is a plain C POD struct where all-zeroes is valid.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open descriptor and `st` is a valid writable pointer.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut st) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+#[cfg(target_os = "linux")]
+fn fstatat_nofollow(parent_fd: libc::c_int, name: &std::ffi::CStr) -> std::io::Result<libc::stat> {
+    // SAFETY: `libc::stat` is a plain C POD struct where all-zeroes is valid.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `parent_fd` is an open directory fd, `name` is NUL-terminated,
+    // and `st` is a valid writable pointer.
+    let rc = unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+#[cfg(target_os = "linux")]
+fn fchmod_fd(fd: &std::os::fd::OwnedFd, mode: u32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `fd` is an open file/directory descriptor.
+    let rc = unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn fchown_fd(fd: &std::os::fd::OwnedFd, uid: u32, gid: u32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `fd` is an open file/directory descriptor.
+    let rc = unsafe { libc::fchown(fd.as_raw_fd(), uid as libc::uid_t, gid as libc::gid_t) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn dup_fd(fd: &std::os::fd::OwnedFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // SAFETY: `fd` is an open descriptor; `fcntl(F_DUPFD_CLOEXEC)` returns a
+    // freshly duplicated descriptor with FD_CLOEXEC set or -1 on error.
+    let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup >= 0` is a new descriptor owned exclusively by this caller.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) })
+}
+
+#[cfg(target_os = "linux")]
+struct DirGuard(*mut libc::DIR);
+
+#[cfg(target_os = "linux")]
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `fdopendir` and is closed once here.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_reg_at_nofollow(
+    parent_fd: libc::c_int,
+    name: &std::ffi::CStr,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is an open directory fd and `name` is NUL-terminated.
+    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` is a freshly opened descriptor owned exclusively here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// FD-relative ownership repair for a directory (and optionally its
+/// descendants). Uses `openat(O_DIRECTORY | O_NOFOLLOW)`, `open_reg_at_nofollow`,
+/// `fstat`, and `fchown` on open descriptors so concurrent symlink swaps inside
+/// a user-owned home directory cannot redirect root `chown` outside `dir_fd`.
+///
+/// Only entries currently owned by `repair_uid` (0 in production) whose
+/// `(uid, gid)` differs from `(uid, gid)` are chowned, avoiding `EPERM` on
+/// already-owned files under NFS `root_squash` or bind-mounts. Symlinks,
+/// hardlinked regular files (`st_nlink > 1`), non-regular/non-directory nodes,
+/// and entries that vanish during concurrent log rotation (`ENOENT`) are
+/// skipped safely.
+#[cfg(target_os = "linux")]
+fn fchown_dir_tree(
+    dir_fd: &std::os::fd::OwnedFd,
+    uid: u32,
+    gid: u32,
+    repair_uid: u32,
+    recursive: bool,
+) -> Result<()> {
+    fchown_dir_tree_with(
+        dir_fd,
+        uid,
+        gid,
+        repair_uid,
+        recursive,
+        |fd, label, u, g| {
+            fchown_fd(fd, u, g)
+                .with_context(|| format!("Failed to set ownership of {label} to {u}:{g}"))
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn fchown_dir_tree_with<F>(
+    dir_fd: &std::os::fd::OwnedFd,
+    uid: u32,
+    gid: u32,
+    repair_uid: u32,
+    recursive: bool,
+    mut chown_one: F,
+) -> Result<()>
+where
+    F: FnMut(&std::os::fd::OwnedFd, &str, u32, u32) -> Result<()>,
+{
+    use std::ffi::CStr;
+    use std::os::fd::IntoRawFd;
+
+    let root_st = fstat_fd(dir_fd).context("Failed to stat directory for ownership update")?;
+    if root_st.st_uid == repair_uid && (root_st.st_uid != uid || root_st.st_gid != gid) {
+        chown_one(dir_fd, "<root>", uid, gid)?;
+    }
+
+    if !recursive {
+        return Ok(());
+    }
+
+    let mut stack = vec![dup_fd(dir_fd).context("Failed to dup directory fd for traversal")?];
+    while let Some(cur_fd) = stack.pop() {
+        let raw_fd = cur_fd.into_raw_fd();
+        // SAFETY: `raw_fd` is a valid open directory fd transferred exclusively
+        // to `fdopendir`; if `fdopendir` fails we close `raw_fd` immediately.
+        let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+        if dir_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so ownership of `raw_fd` stays with us.
+            unsafe {
+                libc::close(raw_fd);
+            }
+            return Err(err).context("Failed to open directory stream for ownership repair");
+        }
+        let guard = DirGuard(dir_ptr);
+        // SAFETY: `guard.0` is a valid non-null `DIR*` for the loop lifetime.
+        let cur_dirfd = unsafe { libc::dirfd(guard.0) };
+
+        loop {
+            // SAFETY: `__errno_location` returns the thread-local errno pointer
+            // on Linux; resetting it before `readdir` distinguishes EOF from error.
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            // SAFETY: `guard.0` is a valid `DIR*` owned exclusively by this loop.
+            let entry = unsafe { libc::readdir(guard.0) };
+            if entry.is_null() {
+                // SAFETY: reading thread-local errno after `readdir` returned NULL.
+                let errno = unsafe { *libc::__errno_location() };
+                if errno != 0 {
+                    return Err(std::io::Error::from_raw_os_error(errno))
+                        .context("Failed reading directory entries during ownership repair");
+                }
+                break;
+            }
+            // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                continue;
+            }
+
+            let st = match fstatat_nofollow(cur_dirfd, name) {
+                Ok(st) => st,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Failed to inspect entry {:?} during ownership repair",
+                            name.to_string_lossy()
+                        )
+                    });
+                }
+            };
+
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFDIR {
+                match open_dir_at_raw(cur_dirfd, name, true) {
+                    Ok(sub_fd) => {
+                        let sub_st = fstat_fd(&sub_fd)
+                            .context("Failed to stat subdirectory during ownership repair")?;
+                        if sub_st.st_uid == repair_uid
+                            && (sub_st.st_uid != uid || sub_st.st_gid != gid)
+                        {
+                            chown_one(&sub_fd, &name.to_string_lossy(), uid, gid)?;
+                        }
+                        stack.push(sub_fd);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR)
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Failed to open subdirectory {:?} during ownership repair",
+                                name.to_string_lossy()
+                            )
+                        });
+                    }
+                }
+            } else if ftype == libc::S_IFREG {
+                // Fast-path skip before opening; re-verified on the open fd
+                // below via `fstat` to eliminate `fstatat` -> `fchown` TOCTOU.
+                if st.st_nlink > 1
+                    || st.st_uid != repair_uid
+                    || (st.st_uid == uid && st.st_gid == gid)
+                {
+                    continue;
+                }
+                let file_fd = match open_reg_at_nofollow(cur_dirfd, name) {
+                    Ok(fd) => fd,
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOENT | libc::ELOOP | libc::ENXIO | libc::EISDIR)
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Failed to open file {:?} during ownership repair",
+                                name.to_string_lossy()
+                            )
+                        });
+                    }
+                };
+                let fd_st = fstat_fd(&file_fd).with_context(|| {
+                    format!(
+                        "Failed to stat open file {:?} during ownership repair",
+                        name.to_string_lossy()
+                    )
+                })?;
+                if (fd_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || fd_st.st_nlink != 1
+                    || fd_st.st_uid != repair_uid
+                    || (fd_st.st_uid == uid && fd_st.st_gid == gid)
+                {
+                    continue;
+                }
+                chown_one(&file_fd, &name.to_string_lossy(), uid, gid)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Strip trailing `/` bytes from `home_dir` while preserving `"/"`, so
+/// `openat(..., O_NOFOLLOW)` and `symlink_metadata` inspect the final path
+/// component itself rather than following a symlink via trailing slash.
+#[cfg(target_os = "linux")]
+fn strip_trailing_slashes(path: &Path) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let trimmed = match bytes.iter().rposition(|&b| b != b'/') {
+        Some(idx) => &bytes[..=idx],
+        None => b"/",
+    };
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(trimmed))
+}
+
+/// Open `home_dir` as a directory fd, creating missing ancestor directories
+/// (`0o755`, root-owned) and a missing `home_dir` (`0o755`, chowned to the
+/// service user) step-by-step using `mkdirat`/`openat`/`fchmod`, and repairing
+/// a pre-existing non-symlink `home_dir` left root-owned `0o700` by a prior
+/// install.
+#[cfg(target_os = "linux")]
+fn open_or_create_home_dir_fd<F>(
+    home_dir: &Path,
+    repair_uid: u32,
+    expected_creator_uid: u32,
+    chown_fn: &mut F,
+) -> Result<std::os::fd::OwnedFd>
+where
+    F: FnMut(&std::os::fd::OwnedFd, &Path, bool) -> Result<()>,
+{
+    use std::io::ErrorKind;
+    use std::path::{Component, PathBuf};
+
+    if !home_dir.is_absolute() {
+        anyhow::bail!(
+            "User home directory must be an absolute path: {}",
+            home_dir.display()
+        );
+    }
+
+    let normalized_home = strip_trailing_slashes(home_dir);
+    if normalized_home == Path::new("/") {
+        anyhow::bail!("Refusing to use '/' as service user home directory");
+    }
+    let home_cstr = osstr_to_cstring(normalized_home.as_os_str())?;
+
+    // Try opening with `O_NOFOLLOW` first: if that succeeds, `home_fd` is
+    // atomically guaranteed to be a real directory (never a symlink), making
+    // root-owned `0o700` repair completely TOCTOU-free.
+    match open_dir_at_raw(libc::AT_FDCWD, &home_cstr, true) {
+        Ok(home_fd) => {
+            let st = fstat_fd(&home_fd).with_context(|| {
+                format!(
+                    "Failed to stat user home directory {}",
+                    normalized_home.display()
+                )
+            })?;
+            if st.st_uid == repair_uid && (st.st_mode & 0o011) == 0 {
+                fchmod_fd(&home_fd, XDG_PARENT_DIR_MODE).with_context(|| {
+                    format!(
+                        "Failed to set permissions on user home directory {}",
+                        normalized_home.display()
+                    )
+                })?;
+                chown_fn(&home_fd, &normalized_home, false)?;
+            }
+            return Ok(home_fd);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            let is_symlink = std::fs::symlink_metadata(&normalized_home)
+                .is_ok_and(|m| m.file_type().is_symlink());
+            if is_symlink {
+                // Valid symlinked home directories (e.g. `/home/user ->
+                // /var/home/user` on OSTree) are opened without repairing the
+                // target directory's permissions or ownership.
+                return match open_dir_at_raw(libc::AT_FDCWD, &home_cstr, false) {
+                    Ok(home_fd) => Ok(home_fd),
+                    Err(err)
+                        if err.kind() == ErrorKind::NotFound
+                            || err.raw_os_error() == Some(libc::ELOOP) =>
+                    {
+                        anyhow::bail!(
+                            "User home directory {} is a dangling symlink",
+                            normalized_home.display()
+                        );
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+                        anyhow::bail!(
+                            "Expected user home directory to be a directory: {}",
+                            normalized_home.display()
+                        );
+                    }
+                    Err(err) => Err(err).with_context(|| {
+                        format!(
+                            "Failed to open user home directory {}",
+                            normalized_home.display()
+                        )
+                    }),
+                };
+            }
+            anyhow::bail!(
+                "Expected user home directory to be a directory: {}",
+                normalized_home.display()
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed to open user home directory {}",
+                    normalized_home.display()
+                )
+            });
+        }
+    }
+
+    // Create missing ancestors and `home_dir` component-by-component so no
+    // intermediate ancestor is left at 0o700 under umask(0o077).
+    let mut components = Vec::new();
+    for comp in home_dir.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => components.push(name),
+            Component::ParentDir | Component::Prefix(_) => {
+                anyhow::bail!(
+                    "Refusing to create home directory with non-canonical path: {}",
+                    home_dir.display()
+                );
+            }
+        }
+    }
+    if components.is_empty() {
+        anyhow::bail!("Refusing to use '/' as service user home directory");
+    }
+
+    let root_cstr = std::ffi::CString::new("/").expect("static '/' has no NUL");
+    let mut parent_fd =
+        open_dir_at_raw(libc::AT_FDCWD, &root_cstr, false).context("Failed to open '/'")?;
+    let mut current_path = PathBuf::from("/");
+
+    for (idx, comp) in components.iter().enumerate() {
+        let is_home = idx + 1 == components.len();
+        current_path.push(comp);
+        let comp_cstr = osstr_to_cstring(comp)?;
+
+        let created = mkdirat_dir(&parent_fd, &comp_cstr, XDG_PARENT_DIR_MODE)
+            .with_context(|| format!("Failed to create directory {}", current_path.display()))?;
+        // For newly created directories, require O_NOFOLLOW so a concurrent
+        // symlink swap cannot redirect fchmod/fchown. Existing system ancestors
+        // (e.g. `/home -> /var/home` on OSTree) may legitimately be symlinks.
+        let child_fd = {
+            use std::os::fd::AsRawFd;
+            open_dir_at_raw(parent_fd.as_raw_fd(), &comp_cstr, created)
+        }
+        .map_err(|e| {
+            use std::os::fd::AsRawFd;
+            match e.raw_os_error() {
+                Some(libc::ELOOP) => anyhow::anyhow!(
+                    "Refusing to follow symlink at newly created directory {}",
+                    current_path.display()
+                ),
+                Some(libc::ENOTDIR)
+                    if created
+                        && fstatat_nofollow(parent_fd.as_raw_fd(), &comp_cstr)
+                            .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK) =>
+                {
+                    anyhow::anyhow!(
+                        "Refusing to follow symlink at newly created directory {}",
+                        current_path.display()
+                    )
+                }
+                Some(_) | None => anyhow::Error::new(e).context(format!(
+                    "Failed to open directory {}",
+                    current_path.display()
+                )),
+            }
+        })?;
+
+        if created {
+            let st = fstat_fd(&child_fd)
+                .with_context(|| format!("Failed to stat {}", current_path.display()))?;
+            if st.st_uid != expected_creator_uid {
+                anyhow::bail!(
+                    "Directory {} changed ownership concurrently during creation (expected uid {}, got {})",
+                    current_path.display(),
+                    expected_creator_uid,
+                    st.st_uid
+                );
+            }
+            fchmod_fd(&child_fd, XDG_PARENT_DIR_MODE).with_context(|| {
+                format!("Failed to set permissions on {}", current_path.display())
+            })?;
+            if is_home {
+                chown_fn(&child_fd, &current_path, false)?;
+            }
+        }
+        parent_fd = child_fd;
+    }
+
+    Ok(parent_fd)
+}
+
+/// Ensure `<home_dir>/.local/state/freenet` exists with correct permissions and
+/// ownership for the service user using FD-relative `mkdirat`/`openat`/`fstat`/
+/// `fchmod` calls (eliminating symlink TOCTOU races). Parameterized on
+/// `repair_uid`, `expected_creator_uid`, and `chown_fn` so creation, repair,
+/// and symlink rejection can be unit-tested without root privileges.
+#[cfg(target_os = "linux")]
+fn ensure_system_log_dir_with<F>(
+    home_dir: &Path,
+    repair_uid: u32,
+    expected_creator_uid: u32,
+    mut chown_fn: F,
+) -> Result<std::path::PathBuf>
+where
+    F: FnMut(&std::os::fd::OwnedFd, &Path, bool) -> Result<()>,
+{
+    use std::os::fd::AsRawFd;
+
+    let mut parent_fd =
+        open_or_create_home_dir_fd(home_dir, repair_uid, expected_creator_uid, &mut chown_fn)?;
+
+    let mut current = home_dir.to_path_buf();
+    for (component, mode, is_leaf) in [
+        (".local", XDG_PARENT_DIR_MODE, false),
+        ("state", XDG_PARENT_DIR_MODE, false),
+        ("freenet", LOG_DIR_MODE, true),
+    ] {
+        current.push(component);
+        let comp_cstr = std::ffi::CString::new(component).expect("static component has no NUL");
+
+        let created = mkdirat_dir(&parent_fd, &comp_cstr, mode)
+            .with_context(|| format!("Failed to create directory {}", current.display()))?;
+
+        let child_fd = open_dir_at_raw(parent_fd.as_raw_fd(), &comp_cstr, true).map_err(|e| {
+            match e.raw_os_error() {
+                Some(libc::ELOOP) => anyhow::anyhow!(
+                    "Refusing to modify symlink while preparing log directory: {}",
+                    current.display()
+                ),
+                // On Linux, `openat(..., O_DIRECTORY | O_NOFOLLOW)` returns
+                // ENOTDIR (rather than ELOOP) when the entry is a symlink;
+                // check `fstatat(..., AT_SYMLINK_NOFOLLOW)` to report a
+                // clear cause.
+                Some(libc::ENOTDIR) => {
+                    let is_symlink = fstatat_nofollow(parent_fd.as_raw_fd(), &comp_cstr)
+                        .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK);
+                    if is_symlink {
+                        anyhow::anyhow!(
+                            "Refusing to modify symlink while preparing log directory: {}",
+                            current.display()
+                        )
+                    } else {
+                        anyhow::anyhow!(
+                            "Expected directory while preparing log directory: {}",
+                            current.display()
+                        )
+                    }
+                }
+                Some(_) | None => anyhow::Error::new(e)
+                    .context(format!("Failed to open directory {}", current.display())),
+            }
+        })?;
+
+        let st = fstat_fd(&child_fd)
+            .with_context(|| format!("Failed to stat directory {}", current.display()))?;
+
+        if created {
+            if st.st_uid != expected_creator_uid {
+                anyhow::bail!(
+                    "Directory {} changed ownership concurrently during creation (expected uid {}, got {})",
+                    current.display(),
+                    expected_creator_uid,
+                    st.st_uid
+                );
+            }
+            fchmod_fd(&child_fd, mode)
+                .with_context(|| format!("Failed to set permissions on {}", current.display()))?;
+            chown_fn(&child_fd, &current, is_leaf)?;
+        } else if is_leaf {
+            if st.st_uid == repair_uid {
+                fchmod_fd(&child_fd, mode).with_context(|| {
+                    format!("Failed to set permissions on {}", current.display())
+                })?;
+            }
+            chown_fn(&child_fd, &current, true)?;
+        } else if st.st_uid == repair_uid {
+            // Repair root-owned intermediate XDG directories left behind by an
+            // earlier `sudo freenet service install --system` run under
+            // umask(0o077). Non-recursive so unrelated subdirs under `~/.local`
+            // are untouched.
+            fchmod_fd(&child_fd, mode)
+                .with_context(|| format!("Failed to set permissions on {}", current.display()))?;
+            chown_fn(&child_fd, &current, false)?;
+        }
+
+        parent_fd = child_fd;
+    }
+
+    Ok(current)
+}
+
+/// Write `content` to a regular file at `path` without following symlinks
+/// (`O_NOFOLLOW | O_CLOEXEC`). Verifies the opened fd is a regular file before
+/// truncating or writing, and optionally sets its permissions via `fchmod` on
+/// the open file descriptor.
+///
+/// Prevents a masked systemd unit (`/etc/systemd/system/freenet.service ->
+/// /dev/null`) or planted symlink from being written or `chmod`ded.
+#[cfg(target_os = "linux")]
+pub(crate) fn write_regular_file_nofollow(
+    path: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+) -> Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                anyhow::anyhow!(
+                    "Refusing to write through symlink at {} (if the systemd unit is masked, unmask it first)",
+                    path.display()
+                )
+            } else {
+                anyhow::Error::new(e).context(format!("Failed to open {}", path.display()))
+            }
+        })?;
+
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("Refusing to write non-regular file at {}", path.display());
+    }
+
+    if let Some(m) = mode {
+        // When tightening to an owner-only mode (e.g. 0o600 backups), fchmod
+        // BEFORE writing so an existing world-readable destination never
+        // exposes newly written private contents even transiently.
+        if m & 0o077 == 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(m))
+                .with_context(|| format!("Failed to set permissions on {}", path.display()))?;
+        }
+    }
+
+    file.set_len(0)
+        .with_context(|| format!("Failed to truncate {}", path.display()))?;
+    file.write_all(content)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+
+    if let Some(m) = mode {
+        if m & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(m))
+                .with_context(|| format!("Failed to set permissions on {}", path.display()))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Copy a regular file `src` to `dst` without following symlinks at either end
+/// (`O_NOFOLLOW | O_CLOEXEC`), tightening `dst` to `0o600` before writing so an
+/// existing world-readable backup cannot expose private unit contents.
+#[cfg(target_os = "linux")]
+pub(crate) fn copy_regular_file_nofollow(src: &Path, dst: &Path) -> Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut src_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)
+        .with_context(|| format!("Failed to open {} for backup", src.display()))?;
+    if !src_file
+        .metadata()
+        .with_context(|| format!("Failed to inspect {}", src.display()))?
+        .file_type()
+        .is_file()
+    {
+        anyhow::bail!("Refusing to back up non-regular file {}", src.display());
+    }
+    let mut bytes = Vec::new();
+    src_file
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read {} for backup", src.display()))?;
+
+    write_regular_file_nofollow(dst, &bytes, Some(0o600))
+}
+
+/// Best-effort repair of overly restrictive (`0o600`/`0o640`) permissions on a
+/// regular file (unit or sidecar) when `euid == 0`. Uses `O_NOFOLLOW` +
+/// `is_file()` + fd-based `fchmod` so masked/symlinked units (e.g. `-> /dev/null`)
+/// are never touched. Returns `Ok(true)` if permissions were updated.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_regular_file_readable_for_euid(
+    path: &Path,
+    euid: u32,
+) -> std::io::Result<bool> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if euid != 0 {
+        return Ok(false);
+    }
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    if meta.permissions().mode() & 0o044 != 0o044 {
+        file.set_permissions(std::fs::Permissions::from_mode(SYSTEM_UNIT_FILE_MODE))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Write the system systemd unit file and its SHA-256 sidecar with readable
+/// permissions (`SYSTEM_UNIT_FILE_MODE` = `0o644`) via `O_NOFOLLOW` + `fchmod`,
+/// defeating `umask(0o077)` while refusing symlinks such as a masked unit.
+#[cfg(target_os = "linux")]
+fn write_system_service_files(
+    service_path: &Path,
+    service_content: &str,
+    hash_path: &Path,
+    unit_hash: &str,
+) -> Result<()> {
+    write_regular_file_nofollow(
+        service_path,
+        service_content.as_bytes(),
+        Some(SYSTEM_UNIT_FILE_MODE),
+    )
+    .with_context(|| {
+        format!(
+            "Failed to write service file to {}. \
+             Are you running as root? Try: sudo freenet service install --system",
+            service_path.display()
+        )
+    })?;
+
+    let sidecar_bytes = format!("{unit_hash}\n");
+    if let Err(e) = write_regular_file_nofollow(
+        hash_path,
+        sidecar_bytes.as_bytes(),
+        Some(SYSTEM_UNIT_FILE_MODE),
+    ) {
+        eprintln!(
+            "Warning: failed to write service hash sidecar at {}: {}.",
+            hash_path.display(),
+            e
+        );
+    }
+
+    Ok(())
+}
+
+/// Look up a user's home directory from /etc/passwd via `getent passwd --`.
+/// Falls back to `/home/{username}` if lookup is unavailable.
+#[cfg(target_os = "linux")]
+pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
+    if let Some((_, _, home)) = lookup_passwd_entry(username) {
+        return home;
     }
     std::path::PathBuf::from(format!("/home/{username}"))
 }
@@ -373,8 +1265,6 @@ fn install_user_service(no_linger: bool) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn install_system_service() -> Result<()> {
-    use std::fs;
-
     let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
 
     // Get the user to run the service as.
@@ -387,49 +1277,51 @@ fn install_system_service() -> Result<()> {
              or run with sudo (which sets SUDO_USER).",
         )?;
 
-    if username == "root" {
+    validate_service_username(&username)?;
+
+    // Resolve the service account's (uid, gid, home_dir) up front and fail
+    // closed if the account does not exist or resolves to UID 0.
+    // When running with sudo, dirs::home_dir() returns /root which is wrong.
+    let (uid, gid, home_dir) = lookup_passwd_entry(&username).with_context(|| {
+        format!(
+            "Could not look up service user '{username}' in passwd database. \
+             Create the user first or set USER / SUDO_USER to an existing non-root account."
+        )
+    })?;
+    if uid == 0 {
         anyhow::bail!(
-            "Refusing to install system service running as root.\n\
-             Run with sudo from a non-root user account so SUDO_USER is set,\n\
-             or set the USER environment variable to the desired service user."
+            "Refusing to install system service for UID 0 account '{username}'. \
+             Use a non-root service account."
         );
     }
 
-    // Look up the user's home directory from /etc/passwd.
-    // When running with sudo, dirs::home_dir() returns /root which is wrong.
-    let home_dir = home_dir_for_user(&username);
+    // SAFETY: `geteuid(2)` is always safe and touches no memory.
+    let current_euid = unsafe { libc::geteuid() };
 
-    // Create log directory and fix ownership (we're running as root via sudo,
-    // but the service will run as the target user).
-    let log_dir = home_dir.join(".local/state/freenet");
-    fs::create_dir_all(&log_dir).context("Failed to create log directory")?;
-    chown_to_user(&log_dir, &username);
+    // Create log directory and fix ownership via fd-relative syscalls (we're
+    // running as root via sudo, but the service will run as the target user).
+    let log_dir =
+        ensure_system_log_dir_with(&home_dir, 0, current_euid, |dir_fd, _path, recursive| {
+            fchown_dir_tree(dir_fd, uid, gid, 0, recursive)
+        })?;
 
     let service_content = generate_system_service_file(&exe_path, &log_dir, &username, &home_dir);
-
-    fs::write(SYSTEM_SERVICE_PATH, &service_content).with_context(|| {
-        format!(
-            "Failed to write service file to {SYSTEM_SERVICE_PATH}. \
-             Are you running as root? Try: sudo freenet service install --system"
-        )
-    })?;
 
     // Sidecar records the unit's SHA-256 so a later `freenet update` can
     // distinguish "Freenet's unit" from a hand-edited one before
     // overwriting (#4287). Lives next to the root-owned unit and is
-    // written by the same root process, so root owns it too. A failed
-    // sidecar write only weakens future user-modification protection —
-    // warn and continue.
-    let system_hash_path = Path::new(SYSTEM_SERVICE_PATH).with_extension("service.hash");
+    // written by the same root process, so root owns it too. Both files must
+    // be 0o644 so systemd and non-root `freenet update` can read them despite
+    // the process umask(0o077).
+    let system_service_path = Path::new(SYSTEM_SERVICE_PATH);
+    let system_hash_path = system_service_path.with_extension("service.hash");
     let unit_hash = super::super::update::wrapper_content_hash(&service_content);
-    if let Err(e) = super::super::update::write_wrapper_hash_sidecar(&system_hash_path, &unit_hash)
-    {
-        eprintln!(
-            "Warning: failed to write service hash sidecar at {}: {}.",
-            system_hash_path.display(),
-            e
-        );
-    }
+    write_system_service_files(
+        system_service_path,
+        &service_content,
+        &system_hash_path,
+        &unit_hash,
+    )?;
 
     // Reload systemd daemon (system-level, no --user)
     let status = systemctl(true, &["daemon-reload"])?;
@@ -1672,5 +2564,468 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn validate_service_username_rejects_unsafe_names_and_accepts_valid_accounts() {
+        for valid in ["freenet", "svc_node", "alice.smith", "svc-1", "svc$"] {
+            assert!(
+                super::validate_service_username(valid).is_ok(),
+                "{valid:?} should be accepted"
+            );
+        }
+        for invalid in [
+            "",
+            "root",
+            ".",
+            "..",
+            "--",
+            "-s",
+            "alice:root",
+            "a/b",
+            "a\\b",
+            "alice\nExecStart=/bin/sh",
+            "alice bob",
+        ] {
+            assert!(
+                super::validate_service_username(invalid).is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_passwd_entry_requires_exact_username_match() {
+        let freenet_line = "freenet:x:1001:1002:Freenet:/home/freenet:/bin/sh\n";
+        assert_eq!(
+            super::parse_passwd_entry(freenet_line, "freenet"),
+            Some((1001, 1002, std::path::PathBuf::from("/home/freenet")))
+        );
+        // Must reject numeric UID alias or option-injection mismatches against root.
+        let root_line = "root:x:0:0:root:/root:/bin/bash\n";
+        assert_eq!(super::parse_passwd_entry(root_line, "--"), None);
+        assert_eq!(super::parse_passwd_entry(root_line, "0"), None);
+        assert_eq!(
+            super::parse_passwd_entry("malformed:line", "malformed"),
+            None
+        );
+        assert_eq!(
+            super::parse_passwd_entry("freenet:x:notnum:1002::/home/freenet:/bin/sh", "freenet"),
+            None
+        );
+    }
+
+    #[test]
+    fn ensure_system_log_dir_creates_and_chowns_parent_dirs_under_tight_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _umask = crate::tests::ScopedUmask::new(0o077);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+
+        let mut chowned: Vec<(std::path::PathBuf, bool)> = Vec::new();
+        let log_dir = super::ensure_system_log_dir_with(
+            home,
+            euid.wrapping_add(1),
+            euid,
+            |_fd, path, recursive| {
+                chowned.push((path.to_path_buf(), recursive));
+                Ok(())
+            },
+        )
+        .expect("ensure_system_log_dir_with should succeed");
+
+        // Reject '/' as a service user home directory up front.
+        assert!(
+            super::ensure_system_log_dir_with(
+                Path::new("/"),
+                euid.wrapping_add(1),
+                euid,
+                |_, _, _| Ok(()),
+            )
+            .is_err(),
+            "root filesystem '/' must be rejected as a service user home directory"
+        );
+
+        let local_dir = home.join(".local");
+        let state_dir = local_dir.join("state");
+        assert_eq!(log_dir, state_dir.join("freenet"));
+
+        assert_eq!(
+            chowned,
+            vec![
+                (local_dir.clone(), false),
+                (state_dir.clone(), false),
+                (log_dir.clone(), true),
+            ]
+        );
+
+        let local_mode = std::fs::metadata(&local_dir).unwrap().permissions().mode() & 0o777;
+        let state_mode = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+        let log_mode = std::fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(local_mode, super::XDG_PARENT_DIR_MODE);
+        assert_eq!(state_mode, super::XDG_PARENT_DIR_MODE);
+        assert_eq!(log_mode, super::LOG_DIR_MODE);
+    }
+
+    #[test]
+    fn ensure_system_log_dir_creates_missing_home_and_ancestors_under_tight_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _umask = crate::tests::ScopedUmask::new(0o077);
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_ancestor = tmp.path().join("srv");
+        let home = missing_ancestor.join("freenet-home");
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+
+        let mut chowned: Vec<(std::path::PathBuf, bool)> = Vec::new();
+        let log_dir = super::ensure_system_log_dir_with(&home, 0, euid, |_fd, path, recursive| {
+            chowned.push((path.to_path_buf(), recursive));
+            Ok(())
+        })
+        .expect("missing home and ancestor should be created cleanly");
+
+        // Missing ancestor must be 0o755 (traversable) and NOT chowned to the user;
+        // home_dir itself must be 0o755 and chowned non-recursively.
+        assert_eq!(
+            std::fs::metadata(&missing_ancestor)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            super::XDG_PARENT_DIR_MODE
+        );
+        assert_eq!(
+            std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            super::XDG_PARENT_DIR_MODE
+        );
+        assert_eq!(
+            chowned,
+            vec![
+                (home.clone(), false),
+                (home.join(".local"), false),
+                (home.join(".local/state"), false),
+                (log_dir, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn ensure_system_log_dir_repairs_root_owned_dirs_and_leaves_user_owned_alone() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home-user");
+        let local_dir = home.join(".local");
+        let state_dir = local_dir.join("state");
+        let log_dir = state_dir.join("freenet");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&local_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let current_uid = std::fs::metadata(&local_dir).unwrap().uid();
+
+        // Case 1: existing dirs owned by the service user (uid != repair_uid)
+        // must keep their modes and must NOT chown home, .local, or state.
+        let mut user_owned_chowned = Vec::new();
+        super::ensure_system_log_dir_with(
+            &home,
+            current_uid.wrapping_add(1),
+            current_uid,
+            |_fd, path, recursive| {
+                user_owned_chowned.push((path.to_path_buf(), recursive));
+                Ok(())
+            },
+        )
+        .expect("user-owned dirs should succeed");
+        assert_eq!(
+            user_owned_chowned,
+            vec![(log_dir.clone(), true)],
+            "must not chown already user-owned home/parent directories"
+        );
+        assert_eq!(
+            std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&local_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "must preserve custom mode on already user-owned log_dir"
+        );
+
+        // Case 2: existing dirs owned by root (simulated via repair_uid == current_uid)
+        // from a prior buggy install must be repaired to 0o755 (home/.local/state)
+        // and 0o700 (freenet).
+        let mut repaired_chowned = Vec::new();
+        super::ensure_system_log_dir_with(
+            &home,
+            current_uid,
+            current_uid,
+            |_fd, path, recursive| {
+                repaired_chowned.push((path.to_path_buf(), recursive));
+                Ok(())
+            },
+        )
+        .expect("root-owned dirs should be repaired");
+        assert_eq!(
+            repaired_chowned,
+            vec![
+                (home.clone(), false),
+                (local_dir.clone(), false),
+                (state_dir.clone(), false),
+                (log_dir.clone(), true),
+            ]
+        );
+        assert_eq!(
+            std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            super::XDG_PARENT_DIR_MODE
+        );
+        assert_eq!(
+            std::fs::metadata(&local_dir).unwrap().permissions().mode() & 0o777,
+            super::XDG_PARENT_DIR_MODE
+        );
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            super::XDG_PARENT_DIR_MODE
+        );
+        assert_eq!(
+            std::fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777,
+            super::LOG_DIR_MODE,
+            "root-owned leaf log_dir must be tightened to 0o700 on repair"
+        );
+    }
+
+    #[test]
+    fn ensure_system_log_dir_rejects_symlinks_and_non_dirs_at_every_component() {
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+
+        // 1. Symlink at `.local`, `.local/state`, and `.local/state/freenet`.
+        for symlink_rel in [".local", ".local/state", ".local/state/freenet"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let target_path = home.join(symlink_rel);
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(&outside, &target_path).unwrap();
+
+            let mut called = Vec::new();
+            let err = super::ensure_system_log_dir_with(
+                &home,
+                euid.wrapping_add(1),
+                euid,
+                |_fd, path, recursive| {
+                    called.push((path.to_path_buf(), recursive));
+                    Ok(())
+                },
+            )
+            .expect_err("symlink component must be rejected");
+            assert!(
+                err.to_string().contains("symlink"),
+                "unexpected error for {symlink_rel}: {err:#}"
+            );
+            assert!(
+                called.is_empty(),
+                "chown must not run when {symlink_rel} is a symlink, got {called:?}"
+            );
+        }
+
+        // 2. Regular file at `.local` and at `home_dir`.
+        let tmp = tempfile::tempdir().unwrap();
+        let file_home = tmp.path().join("not-a-dir");
+        std::fs::write(&file_home, b"x").unwrap();
+        assert!(
+            super::ensure_system_log_dir_with(&file_home, 0, euid, |_, _, _| Ok(())).is_err(),
+            "regular file home_dir must be rejected"
+        );
+
+        let home2 = tmp.path().join("home2");
+        std::fs::create_dir_all(&home2).unwrap();
+        std::fs::write(home2.join(".local"), b"x").unwrap();
+        assert!(
+            super::ensure_system_log_dir_with(&home2, 0, euid, |_, _, _| Ok(())).is_err(),
+            "regular file .local must be rejected"
+        );
+
+        // 3. Dangling symlink at `home_dir` produces a clear error; valid symlinked
+        // `home_dir` (e.g. Silverblue `/home/user -> /var/home/user`) succeeds.
+        let dangling_home = tmp.path().join("dangling-home");
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist"), &dangling_home).unwrap();
+        let err = super::ensure_system_log_dir_with(&dangling_home, 0, euid, |_, _, _| Ok(()))
+            .expect_err("dangling symlink home_dir must fail");
+        assert!(
+            err.to_string().contains("dangling symlink"),
+            "unexpected error: {err:#}"
+        );
+
+        let real_home = tmp.path().join("var-home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        let linked_home = tmp.path().join("linked-home");
+        std::os::unix::fs::symlink(&real_home, &linked_home).unwrap();
+        let log_dir = super::ensure_system_log_dir_with(&linked_home, 0, euid, |_, _, _| Ok(()))
+            .expect("valid symlinked home_dir must succeed");
+        assert!(log_dir.is_dir());
+        // Trailing-slash symlink home_dir pointing at a 0o700 "root-owned"
+        // target must NOT repair or chown the symlink target.
+        use std::os::unix::fs::PermissionsExt;
+        let secret_target = tmp.path().join("secret-root-dir");
+        std::fs::create_dir_all(&secret_target).unwrap();
+        std::fs::set_permissions(&secret_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slash_link = tmp.path().join("slash-home");
+        std::os::unix::fs::symlink(&secret_target, &slash_link).unwrap();
+        let mut slash_with_trailing = slash_link.into_os_string();
+        slash_with_trailing.push("/");
+        let slash_path = std::path::PathBuf::from(slash_with_trailing);
+        let mut slash_chowned = Vec::new();
+        super::ensure_system_log_dir_with(&slash_path, euid, euid, |_fd, path, recursive| {
+            slash_chowned.push((path.to_path_buf(), recursive));
+            Ok(())
+        })
+        .expect("valid symlinked home_dir with trailing slash should open");
+        assert_eq!(
+            std::fs::metadata(&secret_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "symlinked home_dir target must never be chmodded even with a trailing slash"
+        );
+        assert!(
+            !slash_chowned
+                .iter()
+                .any(|(p, _)| p == &secret_target || p == &slash_path),
+            "symlinked home_dir must never be chowned: {slash_chowned:?}"
+        );
+    }
+
+    #[test]
+    fn fchown_dir_tree_skips_symlinks_and_hardlinks_without_looping_or_escalating() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("log-dir");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let regular = sub.join("freenet.log");
+        std::fs::write(&regular, b"log").unwrap();
+        let hard_src = tmp.path().join("outside-file");
+        std::fs::write(&hard_src, b"shared").unwrap();
+        std::fs::hard_link(&hard_src, root.join("hardlinked.log")).unwrap();
+        // Symlink to a root-owned file and a symlink back to parent directory:
+        // following either would attempt to chown outside `root` or loop.
+        std::os::unix::fs::symlink("/etc/passwd", root.join("passwd-link")).unwrap();
+        std::os::unix::fs::symlink("..", sub.join("loop-link")).unwrap();
+
+        let meta = std::fs::metadata(&root).unwrap();
+        let root_cstr = super::osstr_to_cstring(root.as_os_str()).unwrap();
+        let root_fd = super::open_dir_at_raw(libc::AT_FDCWD, &root_cstr, true).unwrap();
+
+        // Use a distinct target uid so the repair predicate actually fires on
+        // eligible entries, proving regular files and subdirs ARE chowned while
+        // symlinks and hardlinks (`st_nlink > 1`) are skipped.
+        let target_uid = meta.uid().wrapping_add(1);
+        let target_gid = meta.gid().wrapping_add(1);
+        let mut chowned: Vec<String> = Vec::new();
+        super::fchown_dir_tree_with(
+            &root_fd,
+            target_uid,
+            target_gid,
+            meta.uid(),
+            true,
+            |_fd, label, u, g| {
+                assert_eq!((u, g), (target_uid, target_gid));
+                chowned.push(label.to_string());
+                Ok(())
+            },
+        )
+        .expect("fd-relative recursive walk must skip symlinks and hardlinks cleanly");
+        chowned.sort();
+        assert_eq!(
+            chowned,
+            vec!["<root>", "freenet.log", "sub"],
+            "must chown only root, subdirs, and single-link regular files (never symlinks or hardlinks)"
+        );
+    }
+
+    #[test]
+    fn write_system_service_files_sets_world_readable_mode_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _umask = crate::tests::ScopedUmask::new(0o077);
+        let tmp = tempfile::tempdir().unwrap();
+        let service_path = tmp.path().join("freenet.service");
+        let hash_path = service_path.with_extension("service.hash");
+        let content = "[Unit]\nDescription=Freenet\n";
+        let hash = super::super::super::update::wrapper_content_hash(content);
+
+        // Fresh write under umask(0o077) must land at 0o644, not 0o600.
+        super::write_system_service_files(&service_path, content, &hash_path, &hash)
+            .expect("write_system_service_files should succeed");
+        let service_mode = std::fs::metadata(&service_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let hash_mode = std::fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(service_mode, super::SYSTEM_UNIT_FILE_MODE);
+        assert_eq!(hash_mode, super::SYSTEM_UNIT_FILE_MODE);
+
+        // Overwriting pre-existing 0o600 files (from an older buggy install)
+        // must also upgrade both files to 0o644.
+        std::fs::set_permissions(&service_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&hash_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::write_system_service_files(&service_path, content, &hash_path, &hash)
+            .expect("re-writing system service files should succeed");
+        assert_eq!(
+            std::fs::metadata(&service_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            super::SYSTEM_UNIT_FILE_MODE
+        );
+        assert_eq!(
+            std::fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::SYSTEM_UNIT_FILE_MODE
+        );
+
+        // Masked unit symlink (e.g. `/etc/systemd/system/freenet.service -> /dev/null`)
+        // must be refused without touching the target's content or permissions.
+        let target = tmp.path().join("fake-dev-null");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let masked_service = tmp.path().join("masked.service");
+        let masked_hash = masked_service.with_extension("service.hash");
+        std::os::unix::fs::symlink(&target, &masked_service).unwrap();
+        let err = super::write_system_service_files(&masked_service, content, &masked_hash, &hash)
+            .expect_err("masked symlink unit must be refused");
+        assert!(
+            format!("{err:#}").contains("symlink"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o666,
+            "masked symlink target mode must not be altered"
+        );
     }
 }
