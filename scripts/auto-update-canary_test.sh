@@ -2182,10 +2182,12 @@ fi
 # OUTPUT rather than scraping source. The degradation is LOUD in the meantime:
 # the `unknown` arm it leads to emits a `::warning::` naming both unparseable
 # values, which is exactly the backstop that arm was added for.
-if [[ "$(sed 's/\\$//' "$SRC" | tr -d '[:space:]')" == *'println!("Freenetversion:{}({}{})",'* ]]; then
+SQUEEZED_SRC="$(sed 's/\\$//' "$SRC" | tr -d '[:space:]')"
+if [[ "$SQUEEZED_SRC" == *'format!("Freenetversion:{version}({git_commit}{git_dirty})\nBuildtimestamp:{build_timestamp}\n")'* ]] \
+   && [[ "$SQUEEZED_SRC" == *'print!("{}",format_version_output('* ]]; then
     echo "ok   - source pin: --version still prints 'Freenet version: X (sha)' (field 3 is the version)"
 else
-    echo "FAIL - source pin: freenet.rs no longer prints 'Freenet version: {} ({}{})'." >&2
+    echo "FAIL - source pin: freenet.rs no longer prints 'Freenet version: {version} ({git_commit}{git_dirty})' via format_version_output." >&2
     echo "       cmd_preflight takes the shipping version from field 3 of that line and uses it" >&2
     echo "       to pick which decision to assert. A different shape makes the direction" >&2
     echo "       'unknown', which skips the decision check AND the exit-42 check -- Gate A" >&2
