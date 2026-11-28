@@ -646,6 +646,7 @@ fn event_type_index(event_type: &str) -> usize {
 /// `ignored` at ~29% of raw volume and `filter/drop_transfer_started` drops
 /// `transfer_started` at ~9.5%). Dropping them on the peer avoids serializing,
 /// rate-limiting, buffering, and uploading bytes the collector throws away.
+/// Keep this list in sync with the collector's `filter/*` rules when they change.
 fn is_collector_discarded_event_type(event_type: &str) -> bool {
     matches!(event_type, "ignored" | "transfer_started")
 }
@@ -1669,7 +1670,16 @@ impl TelemetryWorker {
             .batch_send_attempts_total
             .fetch_add(1, Ordering::Relaxed);
 
-        match self.send_batch(&events).await {
+        let result = self.send_batch(&events).await;
+        self.handle_flush_outcome(events, result);
+    }
+
+    fn handle_flush_outcome(
+        &mut self,
+        events: Vec<TelemetryEvent>,
+        result: Result<(), BatchSendError>,
+    ) {
+        match result {
             Ok(()) => {
                 self.metrics
                     .batch_send_successes_total
@@ -9405,5 +9415,157 @@ mod tests {
             MAX_EVENTS_PER_SECOND,
             "operational event past MAX_EVENTS_PER_SECOND must be rate-limited"
         );
+    }
+
+    #[test]
+    fn test_flush_drops_batch_without_backoff_on_encode_error() {
+        let mut worker = rate_limit_test_worker();
+        let events = vec![
+            test_telemetry_event("transfer_completed", EventPriority::Operational),
+            test_telemetry_event("update_broadcast_applied", EventPriority::Operational),
+        ];
+
+        worker.handle_flush_outcome(
+            events,
+            Err(BatchSendError::Encode(std::io::Error::other(
+                "simulated gzip encode failure",
+            ))),
+        );
+
+        assert!(
+            worker.buffer.is_empty(),
+            "encode error must drop the batch instead of requeuing and wedging the buffer"
+        );
+        assert_eq!(
+            worker.backoff_ms, 0,
+            "local encode error must not arm HTTP retry backoff"
+        );
+        let snap = worker.metrics.snapshot();
+        assert_eq!(snap.batch_send_failures_total, 1);
+        assert_eq!(snap.batch_send_successes_total, 0);
+        assert_eq!(snap.batch_events_sent_total, 0);
+    }
+
+    #[tokio::test]
+    async fn test_send_batch_response_drain_is_capped_and_tolerates_truncation() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let build_worker = |addr: std::net::SocketAddr| {
+            let mut worker = rate_limit_test_worker();
+            worker.http_client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("build loopback reqwest client");
+            worker.endpoint = format!("http://{addr}");
+            worker
+        };
+        let events = [test_telemetry_event(
+            "transfer_completed",
+            EventPriority::Operational,
+        )];
+
+        // 1. Oversized body (> 64 KiB): server advertises 256 KiB, writes
+        //    exactly 64 KiB, and then stalls on a notification until the
+        //    client returns. Because the client must read all 64 KiB before
+        //    exiting the loop, the server's write_all completes cleanly with
+        //    no reset race; if the cap were removed, raised by even 1 byte, or
+        //    changed to <=, send_batch would block waiting for byte 65537 and
+        //    fail the outer 1.5s timeout well before reqwest's 10s timeout.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind oversized-body listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let release_server = Arc::new(tokio::sync::Notify::new());
+            let release_clone = Arc::clone(&release_server);
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let _ = read_full_http_request(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 262144\r\n\r\n",
+                    )
+                    .await
+                    .expect("write oversized headers");
+                let first_chunk = vec![b' '; 64 * 1024];
+                stream
+                    .write_all(&first_chunk)
+                    .await
+                    .expect("write initial 64 KiB");
+                stream.flush().await.expect("flush initial bytes");
+                // Hold the rest of the 256 KiB body back until send_batch
+                // finishes draining at the cap.
+                release_clone.notified().await;
+            });
+
+            let worker = build_worker(addr);
+            let res = tokio::time::timeout(Duration::from_millis(1500), worker.send_batch(&events))
+                .await
+                .expect("send_batch must stop draining at the 64 KiB cap instead of waiting for 256 KiB");
+            res.expect("capped drain on 200 OK must still return Ok");
+            release_server.notify_one();
+            server.await.expect("server join");
+        }
+
+        // 2. Exact boundary body (64 KiB): drains completely and returns Ok.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind exact-cap listener");
+            let addr = listener.local_addr().expect("listener addr");
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let _ = read_full_http_request(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .expect("write exact-cap headers");
+                let body = vec![b' '; 64 * 1024];
+                stream.write_all(&body).await.expect("write 64 KiB body");
+                drop(stream.shutdown().await);
+            });
+
+            let worker = build_worker(addr);
+            worker
+                .send_batch(&events)
+                .await
+                .expect("exact 64 KiB 200 OK body must succeed");
+            server.await.expect("server join");
+        }
+
+        // 3. Truncated body after 200 OK (Content-Length: 4096, server writes
+        //    16 bytes and closes): chunk() returns Err, and send_batch still
+        //    returns Ok because the collector already acknowledged 200 OK.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind truncated-body listener");
+            let addr = listener.local_addr().expect("listener addr");
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let _ = read_full_http_request(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"partial\":true}",
+                    )
+                    .await
+                    .expect("write truncated 200 OK");
+                drop(stream.shutdown().await);
+            });
+
+            let worker = build_worker(addr);
+            worker
+                .send_batch(&events)
+                .await
+                .expect("truncated 200 OK body must not fail an already-acknowledged batch");
+            server.await.expect("server join");
+        }
     }
 }
