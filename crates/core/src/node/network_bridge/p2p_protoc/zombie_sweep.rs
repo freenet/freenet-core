@@ -774,16 +774,16 @@ impl ZombieSweepState {
         }
     }
 
-    /// Whether a cap eviction at `now` may log its own info line: at most
-    /// [`EVICTION_LOG_LINES_PER_WINDOW`] per [`EVICTION_LOG_WINDOW`]. A
-    /// backlog slice can evict 64 transports a second, so the rest are counted
-    /// (`eviction_lines_suppressed_since_last_report` in the stats report)
-    /// instead of logged.
     #[cfg(test)]
     pub(super) fn eviction_lines_logged_total(&self) -> u64 {
         self.eviction_lines_logged_total
     }
 
+    /// Whether a cap eviction at `now` may log its own info line: at most
+    /// [`EVICTION_LOG_LINES_PER_WINDOW`] per [`EVICTION_LOG_WINDOW`]. A
+    /// backlog slice can evict 64 transports a second, so the rest are counted
+    /// (`eviction_lines_suppressed_since_last_report` in the stats report)
+    /// instead of logged.
     pub(super) fn should_log_eviction(&mut self, now: Instant) -> bool {
         match self.eviction_log_window_start {
             Some(start) if now.saturating_duration_since(start) < EVICTION_LOG_WINDOW => {}
