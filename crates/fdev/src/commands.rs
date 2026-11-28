@@ -172,6 +172,28 @@ fn load_contract_for_publish(
     Ok(container)
 }
 
+/// Inspect a pre-compressed `.tar.xz` webapp archive for an `index.html` entry
+/// using the same bounded liblzma decoder memory limit as the node runtime.
+fn archive_contains_index_html(archive: &[u8]) -> anyhow::Result<bool> {
+    use std::io::Cursor;
+    use tar::Archive;
+
+    let stream =
+        xz2::stream::Stream::new_stream_decoder(freenet::server::MAX_XZ_DECODER_MEM_BYTES, 0)?;
+    let decoder = XzDecoder::new_stream(Cursor::new(archive), stream);
+    let mut tar = Archive::new(decoder);
+    for entry in tar.entries()? {
+        let entry = entry?;
+        let path = entry.path()?;
+        tracing::debug!("Found file in archive: {}", path.display());
+        if path.file_name().map(|f| f.to_string_lossy()) == Some("index.html".into()) {
+            tracing::debug!("Found index.html at path: {}", path.display());
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn put_contract(
     config: &PutConfig,
     contract_config: &PutContract,
@@ -194,23 +216,7 @@ async fn put_contract(
         };
 
         // Validate archive has index.html (warning only)
-        use std::io::Cursor;
-        use tar::Archive;
-        let mut found_index = false;
-        let decoder = XzDecoder::new(Cursor::new(&archive));
-        let mut tar = Archive::new(decoder);
-        let entries = tar.entries()?;
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path()?;
-            tracing::debug!("Found file in archive: {}", path.display());
-            if path.file_name().map(|f| f.to_string_lossy()) == Some("index.html".into()) {
-                tracing::debug!("Found index.html at path: {}", path.display());
-                found_index = true;
-                break;
-            }
-        }
-        if !found_index {
+        if !archive_contains_index_html(&archive)? {
             tracing::warn!("Warning: No index.html found at root of webapp archive");
         }
 
@@ -961,5 +967,84 @@ mod tests {
         // A different error type must NOT downcast to ResponseTimeout.
         let other: anyhow::Error = anyhow::anyhow!("some other failure");
         assert!(other.downcast_ref::<ResponseTimeout>().is_none());
+    }
+
+    fn forged_xz_stream_with_dict_prop(dict_prop: u8) -> Vec<u8> {
+        // Minimal valid `.xz` stream header + single LZMA2 block header requesting
+        // the dictionary size encoded by `dict_prop` (CRC32 over header fields).
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]);
+        let stream_flags = [0x00u8, 0x00u8];
+        out.extend_from_slice(&stream_flags);
+        out.extend_from_slice(&crc32(&stream_flags).to_le_bytes());
+
+        // Block header: size byte = 2 => (2 + 1) * 4 = 12 bytes total.
+        let block_hdr_body = [
+            0x02u8,    // encoded header size
+            0x00,      // block flags: 1 filter, no packed/unpacked size
+            0x21,      // filter id: LZMA2
+            0x01,      // property size: 1 byte
+            dict_prop, // LZMA2 dictionary size code
+            0x00, 0x00, 0x00, // padding to 4-byte boundary
+        ];
+        out.extend_from_slice(&block_hdr_body);
+        out.extend_from_slice(&crc32(&block_hdr_body).to_le_bytes());
+        out.push(0x00); // end-of-payload marker
+        out
+    }
+
+    #[test]
+    fn archive_contains_index_html_bounds_xz_memory_and_detects_index() {
+        // Oversize LZMA2 dictionaries (96 MiB dict + overhead, 128 MiB, 2 GiB)
+        // must fail with liblzma's memory limit error before allocating.
+        for dict_prop in [0x1Du8, 0x1E, 0x26] {
+            let stream = forged_xz_stream_with_dict_prop(dict_prop);
+            let err = archive_contains_index_html(&stream)
+                .expect_err("oversize xz dictionary must be rejected");
+            assert!(
+                err.to_string().contains("memory limit reached"),
+                "expected memory limit error for dict_prop {dict_prop:#x}, got: {err:#}"
+            );
+        }
+
+        // Valid xz-compressed tar archives with and without index.html.
+        let build_archive = |file_name: &str| -> Vec<u8> {
+            let enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+            let mut tar = tar::Builder::new(enc);
+            let data = b"<html>ok</html>";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, file_name, &data[..])
+                .expect("append tar entry");
+            tar.into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish xz")
+        };
+
+        assert!(
+            archive_contains_index_html(&build_archive("index.html"))
+                .expect("valid archive with index.html"),
+            "archive containing index.html must return true"
+        );
+        assert!(
+            !archive_contains_index_html(&build_archive("app.js"))
+                .expect("valid archive without index.html"),
+            "archive without index.html must return false"
+        );
     }
 }

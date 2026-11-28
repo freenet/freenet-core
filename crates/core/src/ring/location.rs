@@ -162,6 +162,15 @@ impl Display for Location {
     }
 }
 
+/// Approximate equality using `f64::EPSILON` tolerance for legacy callers and
+/// arithmetic comparisons.
+///
+/// Note on `Eq`/`Ord`/`Hash` consistency: `Ord` and `Hash` use canonical exact
+/// IEEE-754 bits (with `-0.0` normalized to `+0.0`), so `BTreeMap`/`BTreeSet`
+/// (`Ord`) is completely self-consistent and `a.cmp(&b) == Ordering::Equal`
+/// implies both `a == b` and equal hashes. However, values differing by less
+/// than `f64::EPSILON` compare equal under `PartialEq` while hashing
+/// differently, so `HashMap`/`HashSet` lookups require bit-identical keys.
 impl PartialEq for Location {
     fn eq(&self, other: &Self) -> bool {
         (self.0 - other.0).abs() < f64::EPSILON
@@ -1095,5 +1104,123 @@ mod test {
             }
         }
         assert_eq!(Distance(-0.0).cmp(&Distance(0.0)), Ordering::Equal);
+    }
+
+    #[test]
+    fn location_property_roundtrip_for_arithmetic_and_derived_locations() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        let assert_roundtrip = |loc: Location, label: &str| {
+            let v = loc.as_f64();
+            let validated = Location::try_from(v)
+                .unwrap_or_else(|e| panic!("{label}: Location::try_from({v}) failed: {e}"));
+            let encoded = bincode::serialize(&loc).expect("bincode serialize");
+            let decoded: Location = bincode::deserialize(&encoded)
+                .unwrap_or_else(|e| panic!("{label}: bincode deserialize({v}) failed: {e}"));
+            assert_eq!(
+                decoded.as_f64().to_bits(),
+                validated.as_f64().to_bits(),
+                "{label}: bincode round-trip mismatch for {v}"
+            );
+
+            let json = serde_json::to_string(&loc).expect("json serialize");
+            let json_decoded: Location = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("{label}: json deserialize({json}) failed: {e}"));
+            assert!(
+                json_decoded.as_f64().is_finite() && (0.0..=1.0).contains(&json_decoded.as_f64()),
+                "{label}: json round-trip out of range for {v}"
+            );
+        };
+
+        // 1. IPv4, loopback, IPv6, and IPv4-mapped IPv6 derived locations.
+        for i in 0u32..2_000 {
+            let a = ((i.wrapping_mul(2654435761)) >> 24) as u8;
+            let b = ((i.wrapping_mul(2246822519)) >> 16) as u8;
+            let c = ((i.wrapping_mul(3266489917)) >> 8) as u8;
+            let port = (i as u16).wrapping_mul(37).saturating_add(1024);
+
+            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, 1)), port);
+            assert_roundtrip(Location::from_address(&v4), "ipv4");
+
+            let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
+            assert_roundtrip(Location::from_address(&loopback), "loopback-v4");
+
+            let mapped =
+                SocketAddr::new(IpAddr::V6(Ipv4Addr::new(a, b, c, 1).to_ipv6_mapped()), port);
+            assert_roundtrip(Location::from_address(&mapped), "ipv4-mapped-v6");
+
+            let v6 = SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(
+                    u16::from_be_bytes([a, b]),
+                    u16::from_be_bytes([b, c]),
+                    u16::from_be_bytes([c, a]),
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                )),
+                port,
+            );
+            assert_roundtrip(Location::from_address(&v6), "ipv6");
+        }
+
+        // 2. Contract-key derived locations.
+        for i in 0u32..1_000 {
+            let mut key_bytes = [0u8; 32];
+            for (j, slot) in key_bytes.iter_mut().enumerate() {
+                *slot = (i.wrapping_mul(31).wrapping_add(j as u32 * 17)) as u8;
+            }
+            assert_roundtrip(Location::from_contract_key(&key_bytes), "contract-key");
+        }
+
+        // 3. Arithmetic-derived locations (`new_rounded` and rational fractions).
+        for n in -200i32..=200 {
+            let raw = (n as f64) * 0.137;
+            assert_roundtrip(Location::new_rounded(raw), "new_rounded");
+        }
+        for n in 0u64..=1_000 {
+            assert_roundtrip(Location::new(n as f64 / 1_000.0), "rational");
+        }
+    }
+
+    #[test]
+    fn location_eq_ord_hash_consistency_and_documented_epsilon_gap() {
+        use std::cmp::Ordering;
+        use std::collections::hash_map::DefaultHasher;
+
+        let hash_of = |loc: Location| -> u64 {
+            let mut h = DefaultHasher::new();
+            loc.hash(&mut h);
+            h.finish()
+        };
+
+        // For any pair with `a.cmp(&b) == Equal`, both `Hash` and `PartialEq` agree.
+        let sample = [
+            Location(-0.0),
+            Location(0.0),
+            Location(f64::MIN_POSITIVE),
+            Location(0.25),
+            Location(0.5),
+            Location(0.75),
+            Location(1.0),
+        ];
+        for a in sample {
+            for b in sample {
+                if a.cmp(&b) == Ordering::Equal {
+                    assert_eq!(hash_of(a), hash_of(b), "Ord==Equal must imply same Hash");
+                    assert_eq!(a, b, "Ord==Equal must imply PartialEq==true");
+                }
+            }
+        }
+
+        // Documented pre-existing epsilon tolerance in PartialEq vs exact Ord/Hash:
+        // values within `f64::EPSILON` compare equal via `==` while remaining
+        // ordered and hashed by exact IEEE-754 bits.
+        let base = Location(0.5);
+        let nudged = Location(0.5 + f64::EPSILON / 2.0);
+        assert_eq!(base, nudged);
+        assert_eq!(base.cmp(&nudged), Ordering::Less);
+        assert_ne!(hash_of(base), hash_of(nudged));
     }
 }

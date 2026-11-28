@@ -6011,6 +6011,33 @@ done
             "expected symlink rejection, got: {sym_err}"
         );
 
+        // An archive containing a hardlink entry must also be rejected before extraction.
+        let hardlink_archive = dir.path().join("freenet-hardlink.tar.gz");
+        {
+            let file = File::create(&hardlink_archive).expect("create hardlink archive");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_link(&mut header, "freenet", "/etc/passwd")
+                .expect("append hardlink");
+            tar.into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gzip");
+        }
+        let dest_hard = dir.path().join("extract-hardlink");
+        fs::create_dir_all(&dest_hard).expect("mkdir");
+        let hard_err = extract_binary(&hardlink_archive, &dest_hard, "freenet", Some(&expected))
+            .expect_err("hardlink entry in release archive must be rejected");
+        assert!(
+            hard_err.to_string().contains("hardlink"),
+            "expected hardlink rejection, got: {hard_err}"
+        );
+
         // Non-zero exit from --version is rejected, but stays a transient error
         // (not ReleaseVerificationError) so a transient failure does not gate.
         let failing_stub = dir.path().join("freenet-fail");
@@ -6147,5 +6174,223 @@ done
             regular_pos < verify_pos && verify_pos < spawn_pos,
             "macOS bundle binary path + version verification must run before spawning the detached updater"
         );
+    }
+
+    #[test]
+    fn parse_reported_freenet_version_matches_real_freenet_version_output() {
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        let expected = Version::parse(pkg_ver).expect("CARGO_PKG_VERSION must be valid semver");
+        let real_stdout = crate::format_version_output(
+            pkg_ver,
+            crate::build_info::GIT_COMMIT,
+            crate::build_info::GIT_DIRTY,
+            crate::build_info::BUILD_TIMESTAMP,
+        );
+        verify_version_output(&real_stdout, Some(&expected))
+            .expect("verify_version_output must accept real freenet --version output");
+
+        let wrong = Version::new(expected.major, expected.minor, expected.patch + 1);
+        let err = verify_version_output(&real_stdout, Some(&wrong))
+            .expect_err("real freenet --version output must fail against a different target");
+        assert!(is_release_verification_failure(&err));
+    }
+
+    #[test]
+    fn ensure_regular_binary_in_root_handles_windows_and_non_file_layouts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe_path = dir.path().join("freenet.exe");
+        fs::write(&exe_path, b"MZ").expect("write stub exe");
+        let resolved = ensure_regular_binary_in_root(dir.path(), &["freenet.exe"])
+            .expect("regular freenet.exe must pass");
+        assert_eq!(resolved, exe_path);
+
+        // A directory disguised as the target binary must be rejected as ReleaseVerificationError.
+        let dir_as_bin = dir.path().join("fake-root");
+        fs::create_dir_all(dir_as_bin.join("freenet.exe")).expect("mkdir fake exe");
+        let err = ensure_regular_binary_in_root(&dir_as_bin, &["freenet.exe"])
+            .expect_err("directory in place of binary must fail");
+        assert!(is_release_verification_failure(&err));
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let zip_path = dir.path().join("freenet.zip");
+            fs::write(&zip_path, b"PK\x03\x04").expect("write dummy zip");
+            let dest = dir.path().join("zip-out");
+            fs::create_dir_all(&dest).expect("mkdir");
+            let zip_err = extract_binary(&zip_path, &dest, "freenet", None)
+                .expect_err("zip extraction on non-Windows must return an error");
+            assert!(
+                zip_err
+                    .to_string()
+                    .contains("Zip extraction is only supported on Windows"),
+                "unexpected zip error: {zip_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_and_install_binds_target_version_from_release_tag() {
+        let meter = staged::ByteMeter::new(1024 * 1024);
+        let cmd = UpdateCommand {
+            check: false,
+            force: false,
+            quiet: true,
+        };
+
+        // Equal and lower release tags must fail closed at the non-upgrade guard
+        // before any asset lookup.
+        for tag in ["v0.2.167", "v0.2.100"] {
+            let release = Release {
+                tag_name: tag.to_string(),
+                assets: Vec::new(),
+            };
+            let err = cmd
+                .download_and_install(&release, "0.2.167", &meter)
+                .await
+                .expect_err("equal or lower tag must be refused");
+            assert!(
+                err.to_string().contains("Refusing non-upgrade install"),
+                "expected non-upgrade refusal for {tag}, got: {err:#}"
+            );
+            assert!(is_release_verification_failure(&err));
+        }
+
+        // A higher release tag must pass the non-upgrade guard and proceed to
+        // asset lookup. If `expected_version` were mistakenly parsed from
+        // `current_version` instead of `release.tag_name`, this would trip the
+        // non-upgrade guard instead of reaching asset lookup.
+        let higher_release = Release {
+            tag_name: "v0.2.168".to_string(),
+            assets: Vec::new(),
+        };
+        let higher_err = cmd
+            .download_and_install(&higher_release, "0.2.167", &meter)
+            .await
+            .expect_err("empty asset list must fail after non-upgrade guard");
+        assert!(
+            !higher_err
+                .to_string()
+                .contains("Refusing non-upgrade install"),
+            "higher target tag must pass non-upgrade guard, got: {higher_err:#}"
+        );
+        assert!(
+            higher_err.to_string().contains("No binary available"),
+            "expected asset lookup error after guard, got: {higher_err:#}"
+        );
+
+        // With --force, even a lower target tag bypasses the non-upgrade guard.
+        let forced = UpdateCommand {
+            check: false,
+            force: true,
+            quiet: true,
+        };
+        let lower_release = Release {
+            tag_name: "v0.2.100".to_string(),
+            assets: Vec::new(),
+        };
+        let forced_err = forced
+            .download_and_install(&lower_release, "0.2.167", &meter)
+            .await
+            .expect_err("empty asset list must fail after --force bypass");
+        assert!(
+            forced_err.to_string().contains("No binary available"),
+            "expected asset lookup error under --force, got: {forced_err:#}"
+        );
+
+        // End-to-end mock-release test (when unsigned transition manifests are
+        // permitted on Unix): serve a valid SHA256SUMS.txt and a real tarball
+        // whose binary reports `0.2.167` under release tag `v99.99.99`.
+        // Confirms `download_and_install` passes `Some(&expected_version)` from
+        // `release.tag_name` all the way into `extract_binary`/`verify_binary`.
+        #[cfg(unix)]
+        if !REQUIRE_RELEASE_SIGNATURE {
+            use sha2::Digest;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let archive_path = dir.path().join("freenet.tar.gz");
+            {
+                let file = File::create(&archive_path).expect("create tarball");
+                let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+                let mut tar = tar::Builder::new(enc);
+                let script = b"#!/bin/sh\necho 'Freenet version: 0.2.167 (oldhash)'\necho 'Build timestamp: 2026-01-01T00:00:00Z'\n";
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(script.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, "freenet", &script[..])
+                    .expect("append stub");
+                tar.into_inner()
+                    .expect("finish tar")
+                    .finish()
+                    .expect("finish gzip");
+            }
+            let archive_bytes = fs::read(&archive_path).expect("read tarball");
+            let digest = hex::encode(sha2::Sha256::digest(&archive_bytes));
+            let asset_name = staged::freenet_asset_name();
+            let sums_body = format!("{digest}  {asset_name}\n");
+
+            let server = httptest::Server::run();
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET",
+                    "/SHA256SUMS.txt",
+                ))
+                .times(1..)
+                .respond_with(httptest::responders::status_code(200).body(sums_body)),
+            );
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET",
+                    "/freenet.tar.gz",
+                ))
+                .times(1..)
+                .respond_with(httptest::responders::status_code(200).body(archive_bytes)),
+            );
+
+            let mock_release = Release {
+                tag_name: "v99.99.99".to_string(),
+                assets: vec![
+                    Asset {
+                        name: "SHA256SUMS.txt".to_string(),
+                        browser_download_url: server.url_str("/SHA256SUMS.txt"),
+                    },
+                    Asset {
+                        name: asset_name,
+                        browser_download_url: server.url_str("/freenet.tar.gz"),
+                    },
+                ],
+            };
+
+            let mut tries = 0;
+            let err = loop {
+                let res = cmd
+                    .download_and_install(&mock_release, "0.2.167", &meter)
+                    .await;
+                match res {
+                    Err(e)
+                        if tries < 50
+                            && e.chain().any(|cause| {
+                                cause
+                                    .downcast_ref::<io::Error>()
+                                    .and_then(|io_err| io_err.raw_os_error())
+                                    == Some(libc::ETXTBSY)
+                            }) =>
+                    {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Err(e) => break e,
+                    Ok(outcome) => panic!(
+                        "binary reporting 0.2.167 under tag v99.99.99 must be rejected, got {outcome:?}"
+                    ),
+                }
+            };
+            assert!(
+                err.to_string()
+                    .contains("Downloaded binary version mismatch: expected 99.99.99, got 0.2.167"),
+                "expected tag-bound version mismatch error, got: {err:#}"
+            );
+            assert!(is_release_verification_failure(&err));
+        }
     }
 }

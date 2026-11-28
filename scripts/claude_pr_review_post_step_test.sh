@@ -554,12 +554,83 @@ check "fetch step verifies HEAD_SHA commit object" "$(printf '%s\n' "$FETCH_RUN"
 check "fetch step verifies BASE_SHA commit object" "$(printf '%s\n' "$FETCH_RUN" | grep -Ec 'git cat-file -e "\$\{BASE_SHA\}\^\{commit\}"' || true)" "2"
 check "fetch step never checks out or modifies working tree" "$(printf '%s\n' "$FETCH_RUN" | grep -Ec 'git[[:space:]]+(checkout|switch|reset|worktree)' || true)" "0"
 
+# Workflow-wide guard: NO run: block in ANY step (multiline `run: |`/`run: >`
+# or single-line `run: <cmd>`) may execute git checkout, switch, merge, reset,
+# restore, worktree, or `gh pr checkout` (so adding a new step that materializes
+# untrusted PR files fails this test immediately).
+ALL_RUN_BODIES=$(awk '
+    /^[[:space:]]+run:[[:space:]]*[|>][+-]?[[:space:]]*$/ {
+        in_run = 1
+        match($0, /^[[:space:]]+/)
+        run_indent = RLENGTH
+        next
+    }
+    /^[[:space:]]+run:[[:space:]]*[^[:space:]|>]/ {
+        line = $0
+        sub(/^[[:space:]]+run:[[:space:]]*/, "", line)
+        print line
+        next
+    }
+    in_run {
+        if ($0 ~ /^[[:space:]]*$/) { print ""; next }
+        match($0, /^[[:space:]]+/)
+        if (RLENGTH > run_indent) {
+            print substr($0, run_indent + 1)
+            next
+        }
+        in_run = 0
+    }
+' "$WORKFLOW")
+ALL_RUN_NON_EMPTY=$(printf '%s\n' "$ALL_RUN_BODIES" | grep -Ec '[^[:space:]]' || true)
+check "workflow-wide run extractor captures non-empty run bodies" "$([[ "$ALL_RUN_NON_EMPTY" -gt 0 ]] && echo present || echo empty)" "present"
+check "no step in workflow runs git checkout/switch/merge/reset/restore/worktree" \
+    "$(printf '%s\n' "$ALL_RUN_BODIES" | strip_yaml_comments | grep -Ec 'git[[:space:]]+([^[:space:]]+[[:space:]]+)*(checkout|switch|merge|reset|restore|worktree)([^[:alnum:]_-]|$)' || true)" "0"
+check "no step in workflow runs gh pr checkout" \
+    "$(printf '%s\n' "$ALL_RUN_BODIES" | strip_yaml_comments | grep -Ec 'gh[[:space:]]+pr[[:space:]]+checkout([^[:alnum:]_-]|$)' || true)" "0"
+
 REVIEW_STEP=$(extract_step "Claude rule review" "$WORKFLOW" | strip_yaml_comments)
 CLAUDE_ARGS_LINE=$(printf '%s\n' "$REVIEW_STEP" | grep -E '^[[:space:]]*claude_args:' || true)
 check "claude_args sets --setting-sources user only (no project/local)" "$(printf '%s\n' "$CLAUDE_ARGS_LINE" | grep -Ec -- "--setting-sources[[:space:]]+user([[:space:]'\"]|$)" || true)" "1"
 check "claude_args has only one --setting-sources flag" "$(printf '%s\n' "$CLAUDE_ARGS_LINE" | grep -Eo -- '--setting-sources' | wc -l | tr -d ' ')" "1"
 check "claude_args restricts built-in tools to Read,Glob,Grep" "$(printf '%s\n' "$CLAUDE_ARGS_LINE" | grep -Ec -- '--tools[[:space:]]+"Read,Glob,Grep"' || true)" "1"
 check "claude_args sets --strict-mcp-config" "$(printf '%s\n' "$CLAUDE_ARGS_LINE" | grep -Ec -- '--strict-mcp-config([[:space:]'\''"]|$)' || true)" "1"
+
+# Parse the live `settings: |` JSON block and pin both the read-only allowlist
+# and every critical tool/path entry in `permissions.deny`.
+SETTINGS_JSON=$(extract_step "Claude rule review" "$WORKFLOW" | awk '
+    /^          settings: \|/ { in_s = 1; next }
+    in_s {
+        if ($0 ~ /^            / || $0 ~ /^[[:space:]]*$/) { sub(/^            /, ""); print; next }
+        exit
+    }
+')
+SETTINGS_CHECK=$(SETTINGS_JSON="$SETTINGS_JSON" node -e '
+const s = JSON.parse(process.env.SETTINGS_JSON);
+const allow = (s.permissions && s.permissions.allow) || [];
+const deny = new Set((s.permissions && s.permissions.deny) || []);
+const expectedAllow = ["Read", "Glob", "Grep"];
+if (JSON.stringify(allow) !== JSON.stringify(expectedAllow)) {
+  console.error("bad allow:", JSON.stringify(allow));
+  process.exit(1);
+}
+const requiredDeny = [
+  "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead",
+  "WebFetch", "WebSearch", "Task", "Agent", "Skill",
+  "Read(//proc/**)", "Read(//sys/**)", "Read(//dev/**)", "Read(//etc/**)",
+  "Read(//root/**)", "Read(//tmp/**)", "Read(//var/**)", "Read(//run/**)",
+  "Read(~/.claude/**)", "Read(~/.claude.json)", "Read(~/.config/**)",
+  "Read(~/.netrc)", "Read(~/.ssh/**)", "Read(~/.git-credentials)",
+  "Read(~/runners/**)", "Read(~/work/_temp/**)", "Read(~/work/_pipeline/**)",
+  "Read(~/work/_actions/**)"
+];
+const missing = requiredDeny.filter(x => !deny.has(x));
+if (missing.length > 0) {
+  console.error("missing deny entries:", missing.join(", "));
+  process.exit(1);
+}
+console.log("ok");
+' 2>&1 || true)
+check "settings JSON pins Read/Glob/Grep allowlist and full deny list" "$SETTINGS_CHECK" "ok"
 
 # Inspect raw prompt body (do NOT strip `#` lines, which are Markdown headings
 # inside prompt: | and still evaluated for ${{ }} by GitHub Actions).
