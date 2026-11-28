@@ -155,6 +155,16 @@ async fn run_client_put(
     deliver_outcome(&op_manager, client_tx, outcome);
 }
 
+/// Add `hop` to the first-pick exclusion list (deduplicated, so each attempt
+/// adds at most one entry). A hop without a socket address cannot be excluded.
+fn exclude_first_hop(excluded: &mut Vec<std::net::SocketAddr>, hop: Option<&PeerKeyLocation>) {
+    if let Some(addr) = hop.and_then(|h| h.socket_addr())
+        && !excluded.contains(&addr)
+    {
+        excluded.push(addr);
+    }
+}
+
 /// Decide whether an `Exhausted` retry-loop outcome should be reported to
 /// the client as success rather than a failure (#5458).
 ///
@@ -426,13 +436,16 @@ async fn drive_client_put_inner(
         /// driver-side bookkeeping (see the note at its initialisation), so the
         /// success route event prefers this when present.
         terminal_hop: Option<PeerKeyLocation>,
-        /// First hops that answered an attempt with the overload cause
-        /// (ANT-2026-K0YQ8CG4). Handed to the originator-loopback relay, which
-        /// picks each attempt's first hop itself, as first-pick exclusions
+        /// First hops not to pick again as an attempt's first hop: those that
+        /// answered with the overload cause (ANT-2026-K0YQ8CG4), whose
+        /// connection dropped, or whose attempt timed out while the router
+        /// blamed them. Handed to the originator-loopback relay, which picks
+        /// each attempt's first hop itself, as first-pick exclusions
         /// (`first_hop_exclusions`): local to that one pick, ignored when they
-        /// would exclude every candidate, and never on the wire. At most one
-        /// entry per attempt, so bounded by `1 + max_advancements`.
-        overloaded_hops: Vec<std::net::SocketAddr>,
+        /// would exclude every candidate, and never on the wire. Each attempt
+        /// adds at most one entry (deduplicated), so bounded by
+        /// `1 + max_advancements`.
+        excluded_first_hops: Vec<std::net::SocketAddr>,
         /// The last classified reply was the overload cause; consumed by
         /// `on_not_found_hop`, which `drive_retry_loop` calls with that
         /// attempt's recorded hop on every `Retry`.
@@ -609,15 +622,20 @@ async fn drive_client_put_inner(
             self.undelivered_attempts += 1;
             self.last_failure_undelivered = true;
             crate::config::GlobalTestMetrics::record_put_undelivered_attempt();
-            if let Some(addr) = hop.socket_addr()
-                && !self.overloaded_hops.contains(&addr)
-            {
-                self.overloaded_hops.push(addr);
-            }
+            exclude_first_hop(&mut self.excluded_first_hops, Some(hop));
+        }
+
+        fn on_attempt_timed_out(&mut self, hop: Option<&PeerKeyLocation>) {
+            // Exclusion only. A stall stays ambiguous (the hop may have stored
+            // the PUT and lost the reply), so this must not touch
+            // `undelivered_attempts`, `last_failure_undelivered` or the
+            // advancement cap (#5458): the retry goes elsewhere, and
+            // exhaustion still reports local success.
+            exclude_first_hop(&mut self.excluded_first_hops, hop);
         }
 
         fn first_hop_exclusions(&self) -> Vec<std::net::SocketAddr> {
-            self.overloaded_hops.clone()
+            self.excluded_first_hops.clone()
         }
 
         // Called on every `Retry`, with the hop the loopback relay forwarded
@@ -627,11 +645,7 @@ async fn drive_client_put_inner(
             if !std::mem::take(&mut self.last_reply_overloaded) {
                 return;
             }
-            if let Some(addr) = hop.and_then(|h| h.socket_addr())
-                && !self.overloaded_hops.contains(&addr)
-            {
-                self.overloaded_hops.push(addr);
-            }
+            exclude_first_hop(&mut self.excluded_first_hops, hop);
         }
     }
 
@@ -702,7 +716,7 @@ async fn drive_client_put_inner(
             crate::operations::route_attempt::AttemptOrigin::Originator,
         ),
         terminal_hop: None,
-        overloaded_hops: Vec::new(),
+        excluded_first_hops: Vec::new(),
         last_reply_overloaded: false,
         undelivered_attempts: 0,
         last_failure_undelivered: false,
@@ -7545,6 +7559,64 @@ mod tests {
             matches!(outcome, DriverOutcome::Publish(Err(_))),
             "Exhaustion must produce a client error, not be swallowed"
         );
+    }
+
+    fn addr_peer(port: u16) -> PeerKeyLocation {
+        PeerKeyLocation::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            SocketAddr::from(([10, 1, 2, 3], port)),
+        )
+    }
+
+    /// A timed-out first hop is added to the first-pick exclusions (once, even
+    /// if blamed repeatedly); no blamed hop adds nothing.
+    #[test]
+    fn timed_out_hop_is_excluded_from_next_first_pick() {
+        let mut excluded = Vec::new();
+        exclude_first_hop(&mut excluded, None);
+        assert!(excluded.is_empty(), "no blamed hop, nothing excluded");
+        let hop = addr_peer(2000);
+        exclude_first_hop(&mut excluded, Some(&hop));
+        exclude_first_hop(&mut excluded, Some(&hop));
+        assert_eq!(excluded, vec![hop.socket_addr().unwrap()]);
+    }
+
+    /// The timeout hook only excludes: it must not mark the attempt
+    /// undelivered or raise the advancement cap, so a stall stays ambiguous
+    /// and exhaustion still reports local success (#5458).
+    ///
+    /// FALSIFY: add `self.undelivered_attempts += 1;` or
+    /// `self.last_failure_undelivered = true;` to `on_attempt_timed_out`.
+    #[test]
+    fn timeout_hook_only_excludes_and_stays_ambiguous() {
+        let src = include_str!("op_ctx_task.rs");
+        let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let body = production
+            .split("fn on_attempt_timed_out(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn first_hop_exclusions").next())
+            .expect("PutRetryDriver::on_attempt_timed_out");
+        let code: String = body
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.lines().any(|l| l
+                .trim_start()
+                .starts_with("exclude_first_hop(&mut self.excluded_first_hops, hop);")),
+            "the hook must record the blamed hop as a first-pick exclusion"
+        );
+        for forbidden in [
+            "undelivered",
+            "max_advancements",
+            "record_put_undelivered_attempt",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "a timeout is ambiguous; the hook must not touch `{forbidden}` (#5458)"
+            );
+        }
     }
 
     /// P4: the loopback relay's undelivered-forward cause classifies as a

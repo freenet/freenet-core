@@ -26605,19 +26605,18 @@ fn test_put_dead_first_hop_is_retried_to_another_peer() {
 }
 
 /// Same, for a payload under the streaming threshold (a plain `Request`
-/// forward). Unlike the streaming case, a dead hop here is not seen as a
-/// disconnect first: the attempt times out (ambiguous) and the retry re-picks
-/// the same dead hop, so the PUT is not delivered to the other peer (the second
-/// attempt then ends undelivered and the PUT fails). What P4 guarantees, and
-/// this pins, is that the client is never told success for a contract that
-/// reached no peer. Seeds are fixed so that the dead peer is the first hop in
+/// forward). A dead hop here is not seen as a disconnect first: the attempt
+/// times out (ambiguous), and the timed-out hop is excluded from the next
+/// attempt's first pick (`RetryDriver::on_attempt_timed_out`), so the retry
+/// reaches the surviving peer and the contract is held there (before, the
+/// retry re-picked the dead hop and the contract reached no peer). Seeds are fixed so that the dead peer is the first hop in
 /// both runs (a different seed moves the ring locations and can leave the dead
 /// peer off the path, which would make the test vacuous); `advances` proves it.
 #[test_log::test]
-fn test_put_dead_first_hop_non_streaming_never_false_success() {
+fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
     let network = "put-dead-first-hop-retry-ns";
     let seed = 0x5E4_0000_0101;
-    for (idx, crashed) in [2usize, 1].into_iter().enumerate() {
+    for (idx, (crashed, survivor)) in [(2usize, 1usize), (1, 2)].into_iter().enumerate() {
         let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false);
         assert!(
             run.crash_packets_dropped > 0,
@@ -26629,17 +26628,21 @@ fn test_put_dead_first_hop_non_streaming_never_false_success() {
              attempt on it and advanced (seed {})",
             seed + idx as u64
         );
+        let survivor_label = freenet::dev_tool::NodeLabel::node(network, survivor);
         assert!(
-            run.undelivered_attempts > 0,
-            "premise: the retry onto the dead hop ended known-undelivered (crashed node {crashed})"
-        );
-        assert!(
-            !(run.successes > 0 && run.remote_hosts.is_empty()),
-            "client told success although the contract reached no peer (crashed node {crashed}): \
-             {} success, {} failure",
+            run.remote_hosts.contains(&survivor_label),
+            "node {crashed} is dead, so the PUT must be retried to node {survivor} and \
+             the contract must reach it; remote hosts: {:?} (client saw {} success, {} failure)",
+            run.remote_hosts,
             run.successes,
             run.failures
         );
+        // The client outcome is deliberately not asserted. The dead peer is
+        // the first hop because it is closest to the key, so the survivor
+        // (which now holds the contract) forwards onward to that same dead
+        // peer, and its relay reports the lost forward upstream as an error
+        // although it already stored the state. Reporting success there is a
+        // separate relay change.
     }
 }
 

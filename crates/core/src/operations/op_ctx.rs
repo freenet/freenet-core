@@ -535,6 +535,13 @@ pub(crate) trait RetryDriver {
     /// not to have completed. Default: ignore.
     fn on_attempt_peer_disconnected(&mut self, _hop: &crate::ring::PeerKeyLocation) {}
 
+    /// Called on a timed-out attempt with the hop the router blames, i.e. only
+    /// when that hop had its share of the attempt budget, before `advance()`.
+    /// A timeout stays ambiguous for delivery (the hop may have applied the
+    /// request and only the reply was lost), so implementations must not treat
+    /// it as undelivered. Default: ignore.
+    fn on_attempt_timed_out(&mut self, _hop: Option<&crate::ring::PeerKeyLocation>) {}
+
     /// Peers the originator-loopback relay should not pick as this attempt's
     /// first hop, handed to it through
     /// [`crate::operations::route_attempt::AttemptHopRegistry`] and applied to
@@ -965,9 +972,10 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     .map(|(hop, _)| hop);
                 record_attempt_failure(
                     driver,
-                    blamed,
+                    blamed.clone(),
                     crate::operations::route_attempt::AttemptFailure::Timeout,
                 );
+                driver.on_attempt_timed_out(blamed.as_ref());
                 match driver.advance() {
                     AdvanceOutcome::Next => continue,
                     AdvanceOutcome::Exhausted => {
@@ -1074,6 +1082,37 @@ mod tests {
             !body[release..].contains("hop_slot.hop"),
             "no hop read may follow the release await"
         );
+    }
+
+    /// The timeout arm tells the driver which hop the router blamed, at
+    /// statement position and BEFORE `advance()` picks the next attempt (PUT
+    /// uses it to stop re-picking a dead first hop). A commented-out or
+    /// reordered call must fail this pin.
+    ///
+    /// FALSIFY: delete the `driver.on_attempt_timed_out(` line; or move it
+    /// after `driver.advance()`.
+    #[test]
+    fn timeout_arm_reports_blamed_hop_before_advance() {
+        use crate::operations::route_attempt::driver_test_support::production_fn_body;
+        let body = production_fn_body(
+            include_str!("op_ctx.rs"),
+            "pub(crate) async fn drive_retry_loop<D: RetryDriver>(",
+        );
+        let arm = body
+            .split("outcome = \"timeout\"")
+            .nth(1)
+            .and_then(|rest| rest.split("AdvanceOutcome::Exhausted").next())
+            .expect("timeout arm of drive_retry_loop");
+        let code: Vec<&str> = arm
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(l).trim())
+            .collect();
+        let line_of = |needle: &str| code.iter().position(|l| l.starts_with(needle));
+        let hook = line_of("driver.on_attempt_timed_out(blamed.as_ref());")
+            .expect("the timeout arm must call driver.on_attempt_timed_out at statement position");
+        let advance =
+            line_of("match driver.advance()").expect("the timeout arm must call driver.advance()");
+        assert!(hook < advance, "the hook must run before driver.advance()");
     }
 
     /// Behavioural pin on `drive_retry_loop`'s `AttemptOutcome::Terminal`
