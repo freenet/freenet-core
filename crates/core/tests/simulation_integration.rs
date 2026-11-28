@@ -26609,8 +26609,8 @@ fn test_put_dead_first_hop_is_retried_to_another_peer() {
 /// times out (ambiguous), and the timed-out hop is excluded from the next
 /// attempt's first pick (`RetryDriver::on_attempt_timed_out`), so the retry
 /// reaches the surviving peer and the contract is held there (before, the
-/// retry re-picked the dead hop and the contract reached no peer). Seeds are fixed so that the dead peer is the first hop in
-/// both runs (a different seed moves the ring locations and can leave the dead
+/// retry re-picked the dead hop and the contract reached no peer). Seeds are
+/// fixed so that the dead peer is the first hop in both runs (a different seed moves the ring locations and can leave the dead
 /// peer off the path, which would make the test vacuous); `advances` proves it.
 #[test_log::test]
 fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
