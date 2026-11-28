@@ -5660,7 +5660,14 @@ pub fn init_transfer_event_channel() -> mpsc::Receiver<TransferEvent> {
 }
 
 /// Emit a transfer started event.
-/// Returns immediately if telemetry is not enabled (sender not initialized).
+///
+/// The central OTLP collector drops `transfer_started` unconditionally
+/// (`filter/drop_transfer_started`, ~9.5% of raw telemetry volume) because
+/// `transfer_completed` and `transfer_failed` already carry the outcome, byte
+/// count, and duration. In production builds this is a no-op so `Started`
+/// events do not serialize timestamps or contend for `TRANSFER_EVENT_SENDER`
+/// against `Completed`/`Failed` during collector flushes. In `#[cfg(test)]`
+/// builds the per-thread test log still records the event for transport tests.
 pub fn emit_transfer_started(
     stream_id: u64,
     peer_addr: SocketAddr,
@@ -5670,21 +5677,7 @@ pub fn emit_transfer_started(
 ) {
     #[cfg(test)]
     note_transfer_event(stream_id, "transfer_started", transport);
-    let sender_guard = TRANSFER_EVENT_SENDER.read();
-    if let Some(sender) = sender_guard.as_ref() {
-        let event = TransferEvent::Started {
-            stream_id,
-            peer_addr,
-            expected_bytes,
-            direction,
-            tx_id: None, // Transaction ID not available at transport layer
-            transport,
-            timestamp: crate::tracing::telemetry::current_timestamp_ms(),
-        };
-        // Fire-and-forget: try_send avoids blocking the transport layer; channel full means telemetry drops
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = sender.try_send(event);
-    }
+    let _ = (stream_id, peer_addr, expected_bytes, direction, transport);
 }
 
 // Test-only: the transfer events emitted on this thread, as (stream id, event,
