@@ -3425,10 +3425,12 @@ QUIC send route (#5940 e5b-6, quic/upgrade/data_route.rs,
   on UDP; the receiver closes the path. send_data has three states so a send racing the refusal does not trip
   debug_assert_carries_data. A small send acked before the stop is lost, and that
   count is the only sign of it.
-  Telemetry: a transfer on a path emits transfer_started, _completed and _failed
-  and reports through the same arm. What comes from the UDP congestion controller
-  and sent tracker does not exist there: those fields are None or 0. A send that
-  falls back reports two starts under one id. The counts are per path
+  Telemetry: a transfer on a path emits transfer_completed and transfer_failed
+  through the same arm (`transfer_started` is recorded only in `#[cfg(test)]`
+  builds because the collector drops it unconditionally in production). What
+  comes from the UDP congestion controller and sent tracker does not exist
+  there: those fields are None or 0. In `#[cfg(test)]` builds, a send that
+  falls back records two starts under one id. The counts are per path
   (QuicPathStats::send_count, send_event_count, stop_count).
   Clocks: a send's deadlines are on the path's clock (DataRoute::clock), a transfer's
   duration on the connection's. They differ in simulation.

@@ -1572,10 +1572,11 @@ impl TelemetryWorker {
     }
 
     async fn handle_event(&mut self, event: TelemetryEvent) {
-        // Defense-in-depth guard: producer paths (`register_events` and
-        // `emit_transfer_started`) already skip collector-discarded types,
-        // and any standalone caller hitting `handle_event` directly is also
-        // filtered before consuming operational rate-limit tokens.
+        // Defense-in-depth guard: producer paths (`register_events`,
+        // `emit_transfer_started`, and `send_standalone_event_inner`) already
+        // skip collector-discarded types before enqueue, and any direct caller
+        // hitting `handle_event` is also filtered before consuming operational
+        // rate-limit tokens.
         if is_collector_discarded_event_type(&event.event_type) {
             return;
         }
@@ -1757,7 +1758,7 @@ impl TelemetryWorker {
         let compressed = encode_otlp_gzip_payload(events)?;
         let url = format!("{}/v1/logs", self.endpoint);
 
-        let response = self
+        let mut response = self
             .http_client
             .post(&url)
             .header("Content-Type", "application/json")
@@ -1766,11 +1767,24 @@ impl TelemetryWorker {
             .send()
             .await?
             .error_for_status()?;
-        // Drain the tiny OTLP response body (`{}` / `{"partialSuccess":{}}`) so
+        // Drain tiny OTLP 200 OK bodies (`{}` / `{"partialSuccess":{}}`) so
         // hyper can pool and reuse the HTTP/1.1 keep-alive connection across
-        // periodic batches.
-        if let Err(err) = response.bytes().await {
-            tracing::debug!(error = %err, "Failed to drain OTLP 200 OK response body");
+        // periodic batches, while strictly capping drained bytes so an on-path
+        // MITM or captive portal over plaintext HTTP cannot trigger unbounded
+        // heap allocation.
+        const MAX_RESPONSE_DRAIN_BYTES: usize = 64 * 1024;
+        let mut drained = 0usize;
+        while drained < MAX_RESPONSE_DRAIN_BYTES {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    drained = drained.saturating_add(chunk.len());
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::debug!(error = %err, "Failed to drain OTLP 200 OK response body");
+                    break;
+                }
+            }
         }
 
         Ok(())
