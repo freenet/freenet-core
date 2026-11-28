@@ -2452,22 +2452,62 @@ fn verify_binary(binary_path: &Path, expected_version: Option<&Version>) -> Resu
 /// `update_service_file` (equality-based since #4287).
 #[cfg(target_os = "linux")]
 fn ensure_service_file_updated(binary_path: &Path, quiet: bool) -> Result<()> {
-    // Try user service first
+    // SAFETY: `geteuid(2)` is always safe and touches no memory.
+    let euid = unsafe { libc::geteuid() };
+
     let home_dir = dirs::home_dir();
     let user_service_path = home_dir
         .as_ref()
         .map(|h| h.join(".config/systemd/user/freenet.service"));
+    let system_service_path = Path::new("/etc/systemd/system/freenet.service");
 
-    if let Some(ref service_path) = user_service_path {
-        if service_path.exists() {
-            return update_service_file(binary_path, service_path, false, quiet);
+    ensure_service_file_updated_at(
+        binary_path,
+        user_service_path.as_deref(),
+        system_service_path,
+        quiet,
+        euid,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_service_file_updated_at(
+    binary_path: &Path,
+    user_service_path: Option<&Path>,
+    system_service_path: &Path,
+    quiet: bool,
+    euid: u32,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Try user service first, unless running as root with a preserved non-root
+    // HOME (e.g. `sudo -E freenet update`) where we must not modify another
+    // user's unit file as root.
+    if let Some(service_path) = user_service_path {
+        if let Ok(meta) = fs::symlink_metadata(service_path) {
+            if meta.file_type().is_file() && (euid != 0 || meta.uid() == 0) {
+                return update_service_file_with_euid(
+                    binary_path,
+                    service_path,
+                    false,
+                    quiet,
+                    euid,
+                );
+            }
         }
     }
 
     // Try system service
-    let system_service_path = Path::new("/etc/systemd/system/freenet.service");
-    if system_service_path.exists() {
-        return update_service_file(binary_path, system_service_path, true, quiet);
+    if let Ok(meta) = fs::symlink_metadata(system_service_path) {
+        if meta.file_type().is_file() {
+            return update_service_file_with_euid(
+                binary_path,
+                system_service_path,
+                true,
+                quiet,
+                euid,
+            );
+        }
     }
 
     Ok(())
@@ -2513,6 +2553,63 @@ fn render_current_systemd_unit(
     }
 }
 
+/// Backup, rewrite, and record the hash sidecar for a systemd unit file using
+/// `O_NOFOLLOW` + fd-based `fchmod` so masked units (`-> /dev/null`) or
+/// planted symlinks are never written or chmodded.
+#[cfg(target_os = "linux")]
+fn write_updated_service_files(
+    service_path: &Path,
+    new_content: &str,
+    hash_path: &Path,
+    new_hash: &str,
+    system_mode: bool,
+    quiet: bool,
+) -> Result<()> {
+    let target_mode = system_mode.then_some(super::service::SYSTEM_UNIT_FILE_MODE);
+
+    // Create backup of existing service file in case user had customizations.
+    // Never widen permissions on the backup file (stays private under umask 077).
+    let backup_path = service_path.with_extension("service.bak");
+    if let Err(e) = super::service::copy_regular_file_nofollow(service_path, &backup_path) {
+        if !quiet {
+            stderr_line!(
+                "Warning: Failed to backup service file: {}. Continuing anyway.",
+                e
+            );
+        }
+    } else if !quiet {
+        println!("Backed up existing service file to {:?}", backup_path);
+    }
+
+    // Write the updated service file. In system mode, explicitly fchmod to
+    // 0o644 so `umask(0o077)` (#4196) does not lock out systemd or non-root
+    // `freenet update` readers.
+    super::service::write_regular_file_nofollow(service_path, new_content.as_bytes(), target_mode)
+        .context("Failed to write updated service file")?;
+
+    // Record the hash of what we just wrote. A failed sidecar write only
+    // weakens future user-modification detection (it falls back to
+    // treating the unit as ours), so warn but continue.
+    let sidecar_bytes = format!("{new_hash}\n");
+    if let Err(e) = super::service::write_regular_file_nofollow(
+        hash_path,
+        sidecar_bytes.as_bytes(),
+        target_mode,
+    ) {
+        if !quiet {
+            stderr_line!(
+                "Warning: failed to write service hash sidecar at {}: {}. \
+                 User-modification detection on the next `freenet update` \
+                 will fall back to treating the unit as ours.",
+                hash_path.display(),
+                e
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// Update a specific service file if its on-disk content has drifted
 /// from the current template.
 ///
@@ -2537,24 +2634,65 @@ fn render_current_systemd_unit(
 /// whether the artifact is a macOS wrapper or a systemd unit — so the
 /// Linux path reuses it rather than duplicating the logic.
 #[cfg(target_os = "linux")]
-fn update_service_file(
+fn update_service_file_with_euid(
     binary_path: &Path,
     service_path: &Path,
     system_mode: bool,
     quiet: bool,
+    euid: u32,
 ) -> Result<()> {
-    let content = fs::read_to_string(service_path).context("Failed to read service file")?;
-    let hash_path = service_path.with_extension("service.hash");
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
 
+    // Skip masked (`-> /dev/null`) or operator-symlinked units cleanly instead
+    // of following the symlink or chmodding its target.
+    let sym_meta = fs::symlink_metadata(service_path).context("Failed to inspect service file")?;
+    if !sym_meta.file_type().is_file() {
+        return Ok(());
+    }
+
+    let mut unit_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(service_path)
+        .context("Failed to open service file")?;
+    if !unit_file
+        .metadata()
+        .context("Failed to inspect service file")?
+        .file_type()
+        .is_file()
+    {
+        return Ok(());
+    }
+    let mut content = String::new();
+    unit_file
+        .read_to_string(&mut content)
+        .context("Failed to read service file")?;
+
+    let hash_path = service_path.with_extension("service.hash");
     let new_content = render_current_systemd_unit(binary_path, &content, system_mode)?;
 
     // Read the sidecar non-fatally: a missing/unreadable sidecar means
     // "no recorded hash" (migration shape for every pre-#4287 install).
     let sidecar_raw = fs::read_to_string(&hash_path).ok();
     let action = decide_wrapper_action(&new_content, Some(&content), sidecar_raw.as_deref());
+    let target_mode = system_mode.then_some(super::service::SYSTEM_UNIT_FILE_MODE);
 
     match &action {
         WrapperAction::UserModified { on_disk_hash } => {
+            if system_mode {
+                if let Err(e) =
+                    super::service::ensure_regular_file_readable_for_euid(&hash_path, euid)
+                {
+                    if !quiet {
+                        stderr_line!(
+                            "Warning: failed to update permissions on service hash sidecar at {}: {}.",
+                            hash_path.display(),
+                            e
+                        );
+                    }
+                }
+            }
             if !quiet {
                 stderr_line!(
                     "Warning: systemd unit at {} differs from the current Freenet \
@@ -2576,7 +2714,12 @@ fn update_service_file(
             // missing/malformed — backfill it so a future hand-edit is
             // detected instead of silently clobbered. No daemon-reload:
             // the unit text didn't change.
-            if let Err(e) = write_wrapper_hash_sidecar(&hash_path, h) {
+            let sidecar_bytes = format!("{h}\n");
+            if let Err(e) = super::service::write_regular_file_nofollow(
+                &hash_path,
+                sidecar_bytes.as_bytes(),
+                target_mode,
+            ) {
                 if !quiet {
                     stderr_line!(
                         "Warning: failed to backfill service hash sidecar at {}: {}. \
@@ -2587,11 +2730,39 @@ fn update_service_file(
                     );
                 }
             }
+            if system_mode {
+                if let Err(e) =
+                    super::service::ensure_regular_file_readable_for_euid(service_path, euid)
+                {
+                    if !quiet {
+                        stderr_line!(
+                            "Warning: failed to update permissions on service file at {}: {}.",
+                            service_path.display(),
+                            e
+                        );
+                    }
+                }
+            }
             return Ok(());
         }
         WrapperAction::UpToDate {
             backfill_sidecar: None,
         } => {
+            if system_mode {
+                for path in [service_path, hash_path.as_path()] {
+                    if let Err(e) =
+                        super::service::ensure_regular_file_readable_for_euid(path, euid)
+                    {
+                        if !quiet {
+                            stderr_line!(
+                                "Warning: failed to update permissions on {}: {}.",
+                                path.display(),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
             return Ok(()); // Already up to date, sidecar already correct.
         }
         WrapperAction::WriteOurs { .. } => {
@@ -2607,36 +2778,14 @@ fn update_service_file(
         println!("Updating service file to add auto-update support...");
     }
 
-    // Create backup of existing service file in case user had customizations
-    let backup_path = service_path.with_extension("service.bak");
-    if let Err(e) = fs::copy(service_path, &backup_path) {
-        if !quiet {
-            stderr_line!(
-                "Warning: Failed to backup service file: {}. Continuing anyway.",
-                e
-            );
-        }
-    } else if !quiet {
-        println!("Backed up existing service file to {:?}", backup_path);
-    }
-
-    // Write the updated service file
-    fs::write(service_path, &new_content).context("Failed to write updated service file")?;
-
-    // Record the hash of what we just wrote. A failed sidecar write only
-    // weakens future user-modification detection (it falls back to
-    // treating the unit as ours), so warn but continue.
-    if let Err(e) = write_wrapper_hash_sidecar(&hash_path, new_hash) {
-        if !quiet {
-            stderr_line!(
-                "Warning: failed to write service hash sidecar at {}: {}. \
-                 User-modification detection on the next `freenet update` \
-                 will fall back to treating the unit as ours.",
-                hash_path.display(),
-                e
-            );
-        }
-    }
+    write_updated_service_files(
+        service_path,
+        &new_content,
+        &hash_path,
+        new_hash,
+        system_mode,
+        quiet,
+    )?;
 
     // Reload systemd daemon
     let mut cmd = Command::new("systemctl");
@@ -4308,6 +4457,269 @@ done
         assert_eq!(
             still_on_disk, user_edited,
             "user-modified wrapper must be preserved (sidecar hash mismatch)"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ensure_regular_file_readable_for_euid_respects_euid_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("unit.service");
+        fs::write(&file, b"[Unit]\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Non-root caller must be a no-op.
+        assert!(
+            !super::super::service::ensure_regular_file_readable_for_euid(&file, 1000).unwrap()
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Root caller upgrades 0o600 -> 0o644 and returns true, then is a no-op on 0o644.
+        assert!(super::super::service::ensure_regular_file_readable_for_euid(&file, 0).unwrap());
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
+        );
+        assert!(!super::super::service::ensure_regular_file_readable_for_euid(&file, 0).unwrap());
+
+        // Root caller also repairs 0o640 -> 0o644 (missing other-read bit).
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(super::super::service::ensure_regular_file_readable_for_euid(&file, 0).unwrap());
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
+        );
+
+        // Symlink must never be followed or chmodded.
+        let target = tmp.path().join("target.service");
+        fs::write(&target, b"secret").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join("link.service");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!super::super::service::ensure_regular_file_readable_for_euid(&link, 0).unwrap());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "symlink target permissions must never be changed"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn update_service_file_system_mode_keeps_unit_and_sidecar_world_readable_under_tight_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _umask = crate::tests::ScopedUmask::new(0o077);
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("freenet");
+        let home = tmp.path().join("home-freenet");
+        let log_dir = home.join(".local/state/freenet");
+        let service_path = tmp.path().join("freenet.service");
+        let hash_path = service_path.with_extension("service.hash");
+        let backup_path = service_path.with_extension("service.bak");
+
+        // 1. Up-to-date system unit missing sidecar (euid == 0):
+        // backfill creates sidecar at 0o644 AND repairs 0o600 unit to 0o644.
+        let current_unit = generate_system_service_file(&bin, &log_dir, "freenet", &home);
+        fs::write(&service_path, &current_unit).unwrap();
+        fs::set_permissions(&service_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        update_service_file_with_euid(&bin, &service_path, true, /* quiet */ true, 0)
+            .expect("backfill path should succeed");
+        assert_eq!(
+            fs::metadata(&service_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "up-to-date system unit at 0o600 must be repaired to 0o644 when euid == 0"
+        );
+        assert_eq!(
+            fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "backfilled system service hash sidecar must be 0o644 under umask(0o077)"
+        );
+
+        // 2. Up-to-date system unit WITH sidecar both at 0o600 (euid == 0):
+        // UpToDate { backfill_sidecar: None } repairs both to 0o644.
+        fs::set_permissions(&service_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&hash_path, fs::Permissions::from_mode(0o600)).unwrap();
+        update_service_file_with_euid(&bin, &service_path, true, /* quiet */ true, 0)
+            .expect("up-to-date repair path should succeed");
+        assert_eq!(
+            fs::metadata(&service_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
+        );
+        assert_eq!(
+            fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
+        );
+
+        // 3. UserModified system unit at 0o600 with 0o600 sidecar (euid == 0):
+        // leaves operator's hand-edited unit untouched at 0o600, repairs sidecar to 0o644.
+        let custom_unit = format!("{current_unit}\n# operator customization\n");
+        fs::write(&service_path, &custom_unit).unwrap();
+        fs::set_permissions(&service_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&hash_path, fs::Permissions::from_mode(0o600)).unwrap();
+        update_service_file_with_euid(&bin, &service_path, true, /* quiet */ true, 0)
+            .expect("user-modified path should succeed");
+        assert_eq!(
+            fs::metadata(&service_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "operator-modified unit permissions must not be altered"
+        );
+        assert_eq!(
+            fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "sidecar must still be repaired to 0o644 so non-root updates detect hand-edits"
+        );
+
+        // 4. Masked unit symlink (e.g. `-> /dev/null`) is skipped cleanly without
+        // modifying the target's content or permissions.
+        let fake_dev_null = tmp.path().join("fake-dev-null");
+        fs::write(&fake_dev_null, b"untouched").unwrap();
+        fs::set_permissions(&fake_dev_null, fs::Permissions::from_mode(0o666)).unwrap();
+        let masked_unit = tmp.path().join("masked.service");
+        std::os::unix::fs::symlink(&fake_dev_null, &masked_unit).unwrap();
+        update_service_file_with_euid(&bin, &masked_unit, true, /* quiet */ true, 0)
+            .expect("masked symlink unit should be skipped cleanly");
+        assert_eq!(fs::read(&fake_dev_null).unwrap(), b"untouched");
+        assert_eq!(
+            fs::metadata(&fake_dev_null).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+
+        // 5. Stale unit at 0o600 rewritten via write_updated_service_files:
+        // unit and sidecar become 0o644, while a pre-existing 0o644 `.service.bak`
+        // is tightened to 0o600 so private unit contents are never exposed.
+        let stale_unit =
+            "[Unit]\nDescription=Old\n[Service]\nUser=freenet\nEnvironment=HOME=/home/freenet\n";
+        fs::write(&service_path, stale_unit).unwrap();
+        fs::set_permissions(&service_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&hash_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&backup_path, b"old-world-readable-backup").unwrap();
+        fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let new_hash = wrapper_content_hash(&current_unit);
+        write_updated_service_files(
+            &service_path,
+            &current_unit,
+            &hash_path,
+            &new_hash,
+            true,
+            /* quiet */ true,
+        )
+        .expect("write_updated_service_files should succeed");
+        assert_eq!(
+            fs::metadata(&service_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "rewritten system service unit must be 0o644"
+        );
+        assert_eq!(
+            fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "rewritten system service hash sidecar must be 0o644"
+        );
+        assert_eq!(
+            fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "service backup must not have permissions widened to 0o644"
+        );
+
+        // 6. User mode (both backfill and rewrite) must keep private 0o600
+        // permissions under umask(0o077).
+        let real_home = dirs::home_dir().expect("home dir");
+        let current_user_unit =
+            generate_user_service_file(&bin, &real_home.join(".local/state/freenet"));
+        let user_backfill_unit = tmp.path().join("user-backfill.service");
+        let user_backfill_hash = user_backfill_unit.with_extension("service.hash");
+        fs::write(&user_backfill_unit, &current_user_unit).unwrap();
+        update_service_file_with_euid(&bin, &user_backfill_unit, false, /* quiet */ true, 0)
+            .expect("user backfill path should succeed");
+        assert_eq!(
+            fs::metadata(&user_backfill_hash)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "backfilled user service sidecar must remain private (0o600)"
+        );
+
+        let user_service_path = tmp.path().join("user-freenet.service");
+        let user_hash_path = user_service_path.with_extension("service.hash");
+        let user_backup_path = user_service_path.with_extension("service.bak");
+        fs::write(&user_service_path, stale_unit).unwrap();
+        write_updated_service_files(
+            &user_service_path,
+            &current_unit,
+            &user_hash_path,
+            &new_hash,
+            false,
+            /* quiet */ true,
+        )
+        .expect("user-mode write_updated_service_files should succeed");
+        assert_eq!(
+            fs::metadata(&user_service_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "user service unit must remain private (0o600) under umask(0o077)"
+        );
+        assert_eq!(
+            fs::metadata(&user_hash_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "user service hash sidecar must remain private (0o600) under umask(0o077)"
+        );
+        assert_eq!(
+            fs::metadata(&user_backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "user service backup must remain private (0o600) under umask(0o077)"
+        );
+
+        // 7. `sudo -E freenet update` guard: when euid == 0 and a non-root user
+        // unit exists in preserved HOME, skip the user unit and fall through to
+        // the system unit instead.
+        use std::os::unix::fs::MetadataExt;
+        let sudo_user_unit = tmp.path().join("preserved-home-user.service");
+        let sudo_user_hash = sudo_user_unit.with_extension("service.hash");
+        let sudo_sys_unit = tmp.path().join("fallthrough-system.service");
+        let sudo_sys_hash = sudo_sys_unit.with_extension("service.hash");
+        fs::write(&sudo_user_unit, &current_user_unit).unwrap();
+        if fs::metadata(&sudo_user_unit).unwrap().uid() == 0 {
+            // When tests run as root (e.g. Docker), give the simulated user unit
+            // a non-zero owner so the `meta.uid() == 0` guard is still exercised.
+            std::os::unix::fs::lchown(&sudo_user_unit, Some(65534), None).unwrap();
+        }
+        fs::write(&sudo_sys_unit, &current_unit).unwrap();
+        fs::set_permissions(&sudo_sys_unit, fs::Permissions::from_mode(0o600)).unwrap();
+
+        ensure_service_file_updated_at(
+            &bin,
+            Some(&sudo_user_unit),
+            &sudo_sys_unit,
+            /* quiet */ true,
+            0,
+        )
+        .expect("euid=0 with non-root user unit should fall through to system unit");
+        assert!(
+            !sudo_user_hash.exists(),
+            "root must not backfill or write inside a non-root user's unit directory"
+        );
+        assert!(
+            sudo_sys_hash.exists(),
+            "root must fall through to the system unit when skipping a non-root user unit"
+        );
+        assert_eq!(
+            fs::metadata(&sudo_sys_unit).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
         );
     }
 
@@ -6011,6 +6423,33 @@ done
             "expected symlink rejection, got: {sym_err}"
         );
 
+        // An archive containing a hardlink entry must also be rejected before extraction.
+        let hardlink_archive = dir.path().join("freenet-hardlink.tar.gz");
+        {
+            let file = File::create(&hardlink_archive).expect("create hardlink archive");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_link(&mut header, "freenet", "/etc/passwd")
+                .expect("append hardlink");
+            tar.into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gzip");
+        }
+        let dest_hard = dir.path().join("extract-hardlink");
+        fs::create_dir_all(&dest_hard).expect("mkdir");
+        let hard_err = extract_binary(&hardlink_archive, &dest_hard, "freenet", Some(&expected))
+            .expect_err("hardlink entry in release archive must be rejected");
+        assert!(
+            hard_err.to_string().contains("hardlink"),
+            "expected hardlink rejection, got: {hard_err}"
+        );
+
         // Non-zero exit from --version is rejected, but stays a transient error
         // (not ReleaseVerificationError) so a transient failure does not gate.
         let failing_stub = dir.path().join("freenet-fail");
@@ -6147,5 +6586,223 @@ done
             regular_pos < verify_pos && verify_pos < spawn_pos,
             "macOS bundle binary path + version verification must run before spawning the detached updater"
         );
+    }
+
+    #[test]
+    fn parse_reported_freenet_version_matches_real_freenet_version_output() {
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        let expected = Version::parse(pkg_ver).expect("CARGO_PKG_VERSION must be valid semver");
+        let real_stdout = crate::format_version_output(
+            pkg_ver,
+            crate::build_info::GIT_COMMIT,
+            crate::build_info::GIT_DIRTY,
+            crate::build_info::BUILD_TIMESTAMP,
+        );
+        verify_version_output(&real_stdout, Some(&expected))
+            .expect("verify_version_output must accept real freenet --version output");
+
+        let wrong = Version::new(expected.major, expected.minor, expected.patch + 1);
+        let err = verify_version_output(&real_stdout, Some(&wrong))
+            .expect_err("real freenet --version output must fail against a different target");
+        assert!(is_release_verification_failure(&err));
+    }
+
+    #[test]
+    fn ensure_regular_binary_in_root_handles_windows_and_non_file_layouts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe_path = dir.path().join("freenet.exe");
+        fs::write(&exe_path, b"MZ").expect("write stub exe");
+        let resolved = ensure_regular_binary_in_root(dir.path(), &["freenet.exe"])
+            .expect("regular freenet.exe must pass");
+        assert_eq!(resolved, exe_path);
+
+        // A directory disguised as the target binary must be rejected as ReleaseVerificationError.
+        let dir_as_bin = dir.path().join("fake-root");
+        fs::create_dir_all(dir_as_bin.join("freenet.exe")).expect("mkdir fake exe");
+        let err = ensure_regular_binary_in_root(&dir_as_bin, &["freenet.exe"])
+            .expect_err("directory in place of binary must fail");
+        assert!(is_release_verification_failure(&err));
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let zip_path = dir.path().join("freenet.zip");
+            fs::write(&zip_path, b"PK\x03\x04").expect("write dummy zip");
+            let dest = dir.path().join("zip-out");
+            fs::create_dir_all(&dest).expect("mkdir");
+            let zip_err = extract_binary(&zip_path, &dest, "freenet", None)
+                .expect_err("zip extraction on non-Windows must return an error");
+            assert!(
+                zip_err
+                    .to_string()
+                    .contains("Zip extraction is only supported on Windows"),
+                "unexpected zip error: {zip_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_and_install_binds_target_version_from_release_tag() {
+        let meter = staged::ByteMeter::new(1024 * 1024);
+        let cmd = UpdateCommand {
+            check: false,
+            force: false,
+            quiet: true,
+        };
+
+        // Equal and lower release tags must fail closed at the non-upgrade guard
+        // before any asset lookup.
+        for tag in ["v0.2.167", "v0.2.100"] {
+            let release = Release {
+                tag_name: tag.to_string(),
+                assets: Vec::new(),
+            };
+            let err = cmd
+                .download_and_install(&release, "0.2.167", &meter)
+                .await
+                .expect_err("equal or lower tag must be refused");
+            assert!(
+                err.to_string().contains("Refusing non-upgrade install"),
+                "expected non-upgrade refusal for {tag}, got: {err:#}"
+            );
+            assert!(is_release_verification_failure(&err));
+        }
+
+        // A higher release tag must pass the non-upgrade guard and proceed to
+        // asset lookup. If `expected_version` were mistakenly parsed from
+        // `current_version` instead of `release.tag_name`, this would trip the
+        // non-upgrade guard instead of reaching asset lookup.
+        let higher_release = Release {
+            tag_name: "v0.2.168".to_string(),
+            assets: Vec::new(),
+        };
+        let higher_err = cmd
+            .download_and_install(&higher_release, "0.2.167", &meter)
+            .await
+            .expect_err("empty asset list must fail after non-upgrade guard");
+        assert!(
+            !higher_err
+                .to_string()
+                .contains("Refusing non-upgrade install"),
+            "higher target tag must pass non-upgrade guard, got: {higher_err:#}"
+        );
+        assert!(
+            higher_err.to_string().contains("No binary available"),
+            "expected asset lookup error after guard, got: {higher_err:#}"
+        );
+
+        // With --force, even a lower target tag bypasses the non-upgrade guard.
+        let forced = UpdateCommand {
+            check: false,
+            force: true,
+            quiet: true,
+        };
+        let lower_release = Release {
+            tag_name: "v0.2.100".to_string(),
+            assets: Vec::new(),
+        };
+        let forced_err = forced
+            .download_and_install(&lower_release, "0.2.167", &meter)
+            .await
+            .expect_err("empty asset list must fail after --force bypass");
+        assert!(
+            forced_err.to_string().contains("No binary available"),
+            "expected asset lookup error under --force, got: {forced_err:#}"
+        );
+
+        // End-to-end mock-release test (when unsigned transition manifests are
+        // permitted on Unix): serve a valid SHA256SUMS.txt and a real tarball
+        // whose binary reports `0.2.167` under release tag `v99.99.99`.
+        // Confirms `download_and_install` passes `Some(&expected_version)` from
+        // `release.tag_name` all the way into `extract_binary`/`verify_binary`.
+        #[cfg(unix)]
+        if !REQUIRE_RELEASE_SIGNATURE {
+            use sha2::Digest;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let archive_path = dir.path().join("freenet.tar.gz");
+            {
+                let file = File::create(&archive_path).expect("create tarball");
+                let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+                let mut tar = tar::Builder::new(enc);
+                let script = b"#!/bin/sh\necho 'Freenet version: 0.2.167 (oldhash)'\necho 'Build timestamp: 2026-01-01T00:00:00Z'\n";
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(script.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, "freenet", &script[..])
+                    .expect("append stub");
+                tar.into_inner()
+                    .expect("finish tar")
+                    .finish()
+                    .expect("finish gzip");
+            }
+            let archive_bytes = fs::read(&archive_path).expect("read tarball");
+            let digest = hex::encode(sha2::Sha256::digest(&archive_bytes));
+            let asset_name = staged::freenet_asset_name();
+            let sums_body = format!("{digest}  {asset_name}\n");
+
+            let server = httptest::Server::run();
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET",
+                    "/SHA256SUMS.txt",
+                ))
+                .times(1..)
+                .respond_with(httptest::responders::status_code(200).body(sums_body)),
+            );
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET",
+                    "/freenet.tar.gz",
+                ))
+                .times(1..)
+                .respond_with(httptest::responders::status_code(200).body(archive_bytes)),
+            );
+
+            let mock_release = Release {
+                tag_name: "v99.99.99".to_string(),
+                assets: vec![
+                    Asset {
+                        name: "SHA256SUMS.txt".to_string(),
+                        browser_download_url: server.url_str("/SHA256SUMS.txt"),
+                    },
+                    Asset {
+                        name: asset_name,
+                        browser_download_url: server.url_str("/freenet.tar.gz"),
+                    },
+                ],
+            };
+
+            let mut tries = 0;
+            let err = loop {
+                let res = cmd
+                    .download_and_install(&mock_release, "0.2.167", &meter)
+                    .await;
+                match res {
+                    Err(e)
+                        if tries < 50
+                            && e.chain().any(|cause| {
+                                cause
+                                    .downcast_ref::<io::Error>()
+                                    .and_then(|io_err| io_err.raw_os_error())
+                                    == Some(libc::ETXTBSY)
+                            }) =>
+                    {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Err(e) => break e,
+                    Ok(outcome) => panic!(
+                        "binary reporting 0.2.167 under tag v99.99.99 must be rejected, got {outcome:?}"
+                    ),
+                }
+            };
+            assert!(
+                err.to_string()
+                    .contains("Downloaded binary version mismatch: expected 99.99.99, got 0.2.167"),
+                "expected tag-bound version mismatch error, got: {err:#}"
+            );
+            assert!(is_release_verification_failure(&err));
+        }
     }
 }

@@ -359,6 +359,29 @@ Current wire-gated floors:
   a companion: it catches the floor being *lowered*, which the marker test does
   not.
 
+- `ANTI_ENTROPY_DIGEST_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (digest-first
+  `NeighborHosting` and `InterestSync` heartbeats, #5157).
+
+  Set to **`(0, 2, 168)`**, the release intended to first ship
+  `NeighborHostingMessage::HostingStateDigestRequest` / `HostingStateUnchanged`
+  and `InterestMessage::InterestsDigest` / `InterestsRequest`.
+
+  Guarded by the marker `ANTI_ENTROPY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (currently `None`), checked by
+  `connection_manager.rs::anti_entropy_digest_floor_tracks_the_shipping_release`.
+  When a release bump raises `Cargo.toml` to `(0, 2, 168)`, that test fails
+  until the releaser explicitly chooses:
+
+  - **this release carries #5157** -> set
+    `ANTI_ENTROPY_DIGEST_SHIPPED_IN = Some(ANTI_ENTROPY_DIGEST_MIN_VERSION)`
+    and freeze both; or
+  - **it does not** -> raise `ANTI_ENTROPY_DIGEST_MIN_VERSION` to the release
+    that will.
+
+  `anti_entropy_digest_floor_stays_above_every_release_without_the_variants` is
+  the companion catching the floor being lowered onto a pre-variant release.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
   file and a different layer from the three above** (version-carrying connection

@@ -144,7 +144,7 @@ const MAX_DECOMPRESSED_STREAM_BYTES: u64 =
 /// dictionary (~65 MiB total decoder memory); 96 MiB admits every standard
 /// preset with headroom while rejecting streams that request gigabytes of
 /// dictionary memory from a few dozen bytes of input.
-const MAX_XZ_DECODER_MEM_BYTES: u64 = 96 * 1024 * 1024;
+pub const MAX_XZ_DECODER_MEM_BYTES: u64 = 96 * 1024 * 1024;
 
 /// A reader that fails (rather than reporting a clean EOF) once more than
 /// `remaining` bytes have been read.

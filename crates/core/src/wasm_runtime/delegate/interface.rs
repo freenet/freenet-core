@@ -143,21 +143,11 @@ impl DelegateRuntimeInterface for Runtime {
                         processed,
                         ..
                     }) => {
-                        if context.len() >= DelegateContext::MAX_SIZE {
-                            tracing::warn!(
-                                delegate_key = %delegate_key,
-                                bytes = context.len(),
-                                max = DelegateContext::MAX_SIZE,
-                                "Delegate context met or exceeded DelegateContext::MAX_SIZE \
-                                 between batch messages; clearing context"
-                            );
-                            context.clear();
-                        }
-                        // clone kept: delegates read message-level context
+                        let msg_ctx = bounded_context_for_message(delegate_key, &mut context);
                         let app_msg = InboundDelegateMsg::ApplicationMessage(
                             ApplicationMessage::new(payload)
                                 .processed(processed)
-                                .with_context(DelegateContext::new(context.clone())),
+                                .with_context(msg_ctx),
                         );
 
                         let (outbound, updated_context) = self.exec_inbound_with_env(
@@ -389,5 +379,56 @@ impl DelegateRuntimeInterface for Runtime {
             self.delegate_modules.lock().unwrap().remove(&code_hash);
         }
         Ok(())
+    }
+}
+
+/// Build a bounded `DelegateContext` for an inbound batch message.
+///
+/// Clears `context` if it met or exceeded `DelegateContext::MAX_SIZE` so
+/// `DelegateContext::new` cannot panic between batch messages.
+fn bounded_context_for_message(
+    delegate_key: &DelegateKey,
+    context: &mut Vec<u8>,
+) -> DelegateContext {
+    if context.len() >= DelegateContext::MAX_SIZE {
+        tracing::warn!(
+            delegate_key = %delegate_key,
+            bytes = context.len(),
+            max = DelegateContext::MAX_SIZE,
+            "Delegate context met or exceeded DelegateContext::MAX_SIZE \
+             between batch messages; clearing context"
+        );
+        context.clear();
+    }
+    // clone kept: delegates read message-level context
+    DelegateContext::new(context.clone())
+}
+
+#[cfg(test)]
+mod batch_context_guard_tests {
+    use super::*;
+    use freenet_stdlib::prelude::CodeHash;
+
+    #[test]
+    fn bounded_context_for_message_clears_at_and_above_max_size_without_panicking() {
+        let key = DelegateKey::new([0x44; 32], CodeHash::from_code(b"batch-guard-test"));
+
+        let mut ok_buf = vec![0x11; DelegateContext::MAX_SIZE - 1];
+        let ok_ctx = bounded_context_for_message(&key, &mut ok_buf);
+        assert_eq!(ok_ctx.as_ref().len(), DelegateContext::MAX_SIZE - 1);
+        assert_eq!(ok_buf.len(), DelegateContext::MAX_SIZE - 1);
+
+        for bad_len in [DelegateContext::MAX_SIZE, DelegateContext::MAX_SIZE + 1] {
+            let mut bad_buf = vec![0x22; bad_len];
+            let ctx = bounded_context_for_message(&key, &mut bad_buf);
+            assert!(
+                ctx.as_ref().is_empty(),
+                "oversize context ({bad_len}) must yield empty DelegateContext"
+            );
+            assert!(
+                bad_buf.is_empty(),
+                "oversize context ({bad_len}) must be cleared in place"
+            );
+        }
     }
 }

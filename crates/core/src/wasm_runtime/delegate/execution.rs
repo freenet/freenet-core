@@ -918,6 +918,132 @@ mod bound_tests {
         }
     }
 
+    fn forge_delegate_context(len: usize) -> DelegateContext {
+        let raw = bincode::serialize(&vec![0x5Au8; len]).expect("serialize raw vec");
+        bincode::deserialize(&raw).expect("deserialize forged DelegateContext")
+    }
+
+    #[test]
+    fn decode_delegate_result_checks_every_outbound_variant_at_max_size() {
+        use freenet_stdlib::prelude::{
+            ApplicationMessage, ClientResponse, CodeHash, ContractCode, ContractContainer,
+            ContractInstanceId, ContractWasmAPIVersion, DelegateMessage, GetContractRequest,
+            Parameters, PutContractRequest, RelatedContracts, SubscribeContractRequest,
+            UnsubscribeContractRequest, UpdateContractRequest, UpdateData, UserInputRequest,
+            WrappedContract, WrappedState,
+        };
+
+        let contract_id = ContractInstanceId::new([0x11; 32]);
+        let contract = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(ContractCode::from(b"wasm".to_vec())),
+            Parameters::from(Vec::new()),
+        )));
+        let sender = DelegateKey::new([1u8; 32], CodeHash::from_code(b"sender"));
+        let target = DelegateKey::new([2u8; 32], CodeHash::from_code(b"target"));
+
+        let build_variants = |len: usize| -> Vec<(&'static str, OutboundDelegateMsg)> {
+            let ctx = || forge_delegate_context(len);
+            let mut app_msg = ApplicationMessage::new(b"hi".to_vec());
+            app_msg.context = ctx();
+            let mut dm = DelegateMessage::new(target.clone(), sender.clone(), b"body".to_vec());
+            dm.context = ctx();
+            vec![
+                (
+                    "ApplicationMessage",
+                    OutboundDelegateMsg::ApplicationMessage(app_msg),
+                ),
+                ("ContextUpdated", OutboundDelegateMsg::ContextUpdated(ctx())),
+                (
+                    "GetContractRequest",
+                    OutboundDelegateMsg::GetContractRequest(GetContractRequest {
+                        contract_id,
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "PutContractRequest",
+                    OutboundDelegateMsg::PutContractRequest(PutContractRequest {
+                        contract: contract.clone(),
+                        state: WrappedState::new(b"s".to_vec()),
+                        related_contracts: RelatedContracts::default(),
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "UpdateContractRequest",
+                    OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest {
+                        contract_id,
+                        update: UpdateData::State(freenet_stdlib::prelude::State::from(
+                            b"u".to_vec(),
+                        )),
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "SubscribeContractRequest",
+                    OutboundDelegateMsg::SubscribeContractRequest(SubscribeContractRequest {
+                        contract_id,
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "UnsubscribeContractRequest",
+                    OutboundDelegateMsg::UnsubscribeContractRequest(UnsubscribeContractRequest {
+                        contract_id,
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "SendDelegateMessage",
+                    OutboundDelegateMsg::SendDelegateMessage(dm),
+                ),
+            ]
+        };
+
+        for (name, msg) in build_variants(DelegateContext::MAX_SIZE - 1) {
+            let encoded = bincode::serialize(&Ok::<_, DelegateError>(vec![msg]))
+                .expect("serialize ok variant");
+            let decoded = decode_delegate_result(&encoded)
+                .unwrap_or_else(|e| panic!("{name} at MAX_SIZE - 1 must decode, got: {e}"));
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(
+                outbound_context_len(&decoded[0]),
+                DelegateContext::MAX_SIZE - 1
+            );
+        }
+
+        for (name, msg) in build_variants(DelegateContext::MAX_SIZE) {
+            let encoded = bincode::serialize(&Ok::<_, DelegateError>(vec![msg]))
+                .expect("serialize oversize variant");
+            let Err(err) = decode_delegate_result(&encoded) else {
+                panic!("{name} at MAX_SIZE must be rejected");
+            };
+            assert!(
+                err.to_string().contains("meets or exceeds"),
+                "unexpected error for {name}: {err}"
+            );
+        }
+
+        // RequestUserInput has no context field and must decode cleanly.
+        let ui_msg = OutboundDelegateMsg::RequestUserInput(UserInputRequest {
+            request_id: 1,
+            message: freenet_stdlib::prelude::NotificationMessage::try_from(&serde_json::json!({
+                "message": "allow?"
+            }))
+            .expect("notification message"),
+            responses: vec![ClientResponse::new(b"ok".to_vec())],
+        });
+        let encoded_ui = bincode::serialize(&Ok::<_, DelegateError>(vec![ui_msg]))
+            .expect("serialize RequestUserInput");
+        let decoded_ui = decode_delegate_result(&encoded_ui).expect("RequestUserInput must decode");
+        assert_eq!(outbound_context_len(&decoded_ui[0]), 0);
+    }
+
     #[test]
     fn drain_remaining_strips_application_message_context() {
         let key = DelegateKey::new(

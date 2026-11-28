@@ -290,6 +290,9 @@ pub mod dev_tool {
     // Silent loss of a node's inline UPDATE legs for one contract (#6143).
     #[cfg(any(test, feature = "testing"))]
     pub use crate::operations::update::inline_leg_fault_injection::seam as inline_leg_fault_injection;
+    // A neighbour that answers with a different contract key than requested.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::operations::reply_key_fault_injection::seam as reply_key_fault_injection;
     // Per-contract record of the summary-mismatch heal path (#6143).
     #[cfg(any(test, feature = "testing"))]
     pub use crate::node::stale_peer_heal_observations;

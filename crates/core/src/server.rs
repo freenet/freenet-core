@@ -35,7 +35,7 @@ use crate::{
     wasm_runtime::UserSecretContext,
 };
 
-pub use app_packaging::WebApp;
+pub use app_packaging::{MAX_XZ_DECODER_MEM_BYTES, WebApp};
 
 // Export types needed for integration testing
 pub use client_api::{OriginContract, OriginContractMap};

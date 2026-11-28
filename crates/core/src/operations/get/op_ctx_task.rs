@@ -49,6 +49,7 @@ use crate::node::OpManager;
 #[rustfmt::skip]
 use crate::operations::op_ctx::{
     AdvanceOutcome, AttemptOutcome, RetryDriver, RetryLoopOutcome, drive_retry_loop,
+    reply_key_matches_request,
 };
 use crate::operations::OpError;
 use crate::operations::VisitedPeers;
@@ -462,6 +463,7 @@ async fn drive_client_get_inner(
         ),
         terminal_hop: None,
         not_found_hops: Vec::new(),
+        last_reply_wrong_key: false,
         asked_hops: Vec::new(),
         guesses_exhausted: false,
         first_hop_pin: None,
@@ -946,6 +948,10 @@ struct GetRetryDriver<'a> {
     /// exclusions (see `first_hop_exclusions`), so a retry starts from a
     /// different peer.
     not_found_hops: Vec<SocketAddr>,
+    /// The last classified reply named a different contract than the one
+    /// asked for; `retry_failure_label` consumes it. That hop is already in
+    /// `not_found_hops` through `on_not_found_hop`, so retries skip it.
+    last_reply_wrong_key: bool,
     /// Every peer an attempt of this GET was actually forwarded to, whatever
     /// the outcome, with the number of attempts forwarded to it. `advance`
     /// falls back on these when its own `tried` guesses run out. An attempt
@@ -1019,7 +1025,37 @@ enum Terminal {
 
 /// Classify a reply into a driver outcome. Extracted from the
 /// `RetryDriver::classify` impl so it's reachable from unit tests.
-fn classify(reply: NetMessage) -> AttemptOutcome<Terminal> {
+///
+/// `requested` is the contract the request was for. A `Found` or streaming
+/// reply carrying any other key is a failed attempt (`Retry`), so the caller
+/// advances to the next candidate and nothing is cached, forwarded or
+/// credited under the reply's key. The second element is true when the
+/// `Retry` is because of that key mismatch, so the client driver, sub-op
+/// driver and relay label the attempt without comparing the key again.
+fn classify_checked(
+    requested: &ContractInstanceId,
+    reply: NetMessage,
+) -> (AttemptOutcome<Terminal>, bool) {
+    match reply {
+        NetMessage::V1(NetMessageV1::Get(
+            GetMsg::Response {
+                result: GetMsgResult::Found { key, .. },
+                ..
+            }
+            | GetMsg::ResponseStreaming { key, .. },
+        )) if !reply_key_matches_request(requested, &key) => {
+            tracing::warn!(
+                requested = %requested,
+                reply_key = %key,
+                "get: reply key differs from the requested key; treating as a failed attempt"
+            );
+            (AttemptOutcome::Retry, true)
+        }
+        other => (classify_matching_key(other), false),
+    }
+}
+
+fn classify_matching_key(reply: NetMessage) -> AttemptOutcome<Terminal> {
     match reply {
         NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
             result:
@@ -1160,15 +1196,17 @@ impl RetryDriver for GetRetryDriver<'_> {
     }
 
     fn classify(&mut self, reply: NetMessage) -> AttemptOutcome<Terminal> {
-        let outcome = classify(reply);
+        let (outcome, wrong_key) = classify_checked(&self.instance_id, reply);
+        self.last_reply_wrong_key = wrong_key;
         if matches!(outcome, AttemptOutcome::Terminal(_)) {
             // Only capture on Terminal so non-terminal Retry/Unexpected
             // outcomes leave the field as None until a terminal arrives.
             self.response_received_at = Some(tokio::time::Instant::now());
         }
-        // GET's ONLY source of `AttemptOutcome::Retry` is a
-        // `GetMsg::Response{NotFound}` (see the free `classify` fn — the
-        // NotFound arm is the sole `Retry` producer). Record it so the
+        // GET's sources of `AttemptOutcome::Retry` are a
+        // `GetMsg::Response{NotFound}` and a reply for a different key (see
+        // the free `classify` fn; a mismatched key is treated like a peer
+        // that could not serve the request). Record it so the
         // terminal-telemetry event can report `not_found` vs
         // `timeout_exhausted` on exhaustion. If a future non-NotFound Retry
         // source is added to `classify`, this must be narrowed accordingly.
@@ -1246,6 +1284,14 @@ impl RetryDriver for GetRetryDriver<'_> {
             if !self.not_found_hops.contains(&addr) {
                 self.not_found_hops.push(addr);
             }
+        }
+    }
+
+    fn retry_failure_label(&mut self) -> AttemptFailure {
+        if std::mem::take(&mut self.last_reply_wrong_key) {
+            AttemptFailure::WrongReply
+        } else {
+            AttemptFailure::NotFound
         }
     }
 
@@ -3091,6 +3137,7 @@ fn sub_op_driver<'a>(
         ),
         terminal_hop: None,
         not_found_hops: Vec::new(),
+        last_reply_wrong_key: false,
         asked_hops: Vec::new(),
         guesses_exhausted: false,
         first_hop_pin,
@@ -5057,7 +5104,7 @@ where
         };
 
         // Classify the reply.
-        let attempt_outcome = classify(reply);
+        let (attempt_outcome, reply_for_another_key) = classify_checked(&instance_id, reply);
         // Terminal-consult telemetry is NOT recorded here: attributing a Found
         // reply from a consulted host at classify time would be premature,
         // because delivery of that Found can still fail by a fallible
@@ -5403,23 +5450,34 @@ where
                     crate::operations::record_terminal_consult_outcome(true);
                 }
 
-                // ── Step 4: Record the relay route event for the downstream
-                //    peer that served the stream (it behaved correctly).
-                crate::operations::record_relay_route_event(
-                    op_manager,
-                    peer.clone(),
-                    crate::ring::Location::from(&instance_id),
-                    crate::router::RouteOutcome::SuccessUntimed,
-                    crate::node::network_status::OpType::Get,
-                );
+                // ── Step 4 (after Step 6): the route outcome for the downstream
+                //    peer is recorded once the payload has been read, because
+                //    the key inside the stream body can only be compared with
+                //    the requested key after assembly. The header already went
+                //    upstream and the body is piped as it arrives; holding the
+                //    pipe back until assembly would stall the upstream's stream
+                //    claim. The originator rejects a payload whose key differs
+                //    from the one it asked for, and nothing is cached under it.
 
                 // ── Step 6: Best-effort local cache (legacy parity — relays
                 //    cache forwarded payloads). `fork()` SHARES the buffer,
                 //    so the held `handle` can still assemble. On error, log
                 //    and continue — the pipe already succeeded. The returned
                 //    bool (state-present-after) gates Step 7's registration.
+                let mut payload_for_another_key = false;
                 let state_present = match handle.assemble().await {
                     Ok(bytes) => match bincode::deserialize::<GetStreamingPayload>(&bytes) {
+                        Ok(payload) if !reply_key_matches_request(&instance_id, &payload.key) => {
+                            tracing::warn!(
+                                tx = %incoming_tx,
+                                requested = %instance_id,
+                                payload_key = %payload.key,
+                                "GET relay: streamed payload key differs from the requested \
+                                 key; not caching it and not crediting the peer"
+                            );
+                            payload_for_another_key = true;
+                            false
+                        }
                         Ok(payload) => {
                             if let Some(state) = payload.value.state {
                                 let contract = if includes_contract {
@@ -5479,6 +5537,21 @@ where
                     }
                 };
 
+                // ── Step 4: Record the relay route event for the downstream
+                //    peer that served the stream: a failure if the body named
+                //    another contract, otherwise it behaved correctly.
+                if payload_for_another_key {
+                    recorder.record_attempt(Some(&peer), AttemptFailure::WrongReply, true);
+                } else {
+                    crate::operations::record_relay_route_event(
+                        op_manager,
+                        peer.clone(),
+                        crate::ring::Location::from(&instance_id),
+                        crate::router::RouteOutcome::SuccessUntimed,
+                        crate::node::network_status::OpType::Get,
+                    );
+                }
+
                 // ── Step 7: Subscriber-forwarding parity (subscribe only).
                 //    register-after-state (step 10 §1a): moved AFTER the Step 6
                 //    cache and gated on `state_present`. Registering the
@@ -5529,7 +5602,15 @@ where
                     target = %peer,
                     "GET relay: downstream returned NotFound; advancing to next peer"
                 );
-                recorder.record_attempt(Some(&peer), AttemptFailure::NotFound, true);
+                recorder.record_attempt(
+                    Some(&peer),
+                    if reply_for_another_key {
+                        AttemptFailure::WrongReply
+                    } else {
+                        AttemptFailure::NotFound
+                    },
+                    true,
+                );
                 // Mark the failed peer so future iterations don't re-select it.
                 new_visited.mark_visited(peer_addr);
                 // Loop iterates to next peer.
@@ -5794,7 +5875,7 @@ mod tests {
             hop_count: 0,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::InlineFound { .. })
         ));
     }
@@ -5824,7 +5905,7 @@ mod tests {
                 },
                 hop_count: hc,
             }));
-            match classify(msg) {
+            match classify(dummy_key().id(), msg) {
                 AttemptOutcome::Terminal(Terminal::InlineFound { hop_count, .. }) => {
                     assert_eq!(
                         hop_count, hc,
@@ -5840,6 +5921,134 @@ mod tests {
         }
     }
 
+    /// [`classify_checked`] without the mismatch flag.
+    fn classify(requested: &ContractInstanceId, reply: NetMessage) -> AttemptOutcome<Terminal> {
+        classify_checked(requested, reply).0
+    }
+
+    fn other_key() -> ContractKey {
+        ContractKey::from_id_and_code(ContractInstanceId::new([9u8; 32]), CodeHash::new([2u8; 32]))
+    }
+
+    /// A reply for a different contract is a failed attempt, never a terminal
+    /// success, whether it is inline or the header of a stream.
+    #[test]
+    fn classify_found_for_another_key_is_retry() {
+        let requested = dummy_key();
+        for state in [Some(WrappedState::new(vec![1u8])), None] {
+            let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                id: dummy_tx(),
+                instance_id: *requested.id(),
+                result: GetMsgResult::Found {
+                    key: other_key(),
+                    value: StoreResponse {
+                        state,
+                        contract: None,
+                    },
+                },
+                hop_count: 0,
+            }));
+            assert!(
+                matches!(classify(requested.id(), msg), AttemptOutcome::Retry),
+                "a Found for another key must advance to the next candidate"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_streaming_for_another_key_is_retry() {
+        let requested = dummy_key();
+        let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreaming {
+            id: dummy_tx(),
+            instance_id: *requested.id(),
+            stream_id: crate::transport::StreamId::next(),
+            key: other_key(),
+            total_size: 1024,
+            includes_contract: true,
+        }));
+        assert!(matches!(
+            classify(requested.id(), msg),
+            AttemptOutcome::Retry
+        ));
+    }
+
+    /// The same key with a different code hash is the same instance: the
+    /// comparison is on the instance id, which is what the request names.
+    #[test]
+    fn classify_found_with_other_code_hash_for_same_instance_is_accepted() {
+        let requested = dummy_key();
+        let same_instance =
+            ContractKey::from_id_and_code(*requested.id(), CodeHash::new([7u8; 32]));
+        let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+            id: dummy_tx(),
+            instance_id: *requested.id(),
+            result: GetMsgResult::Found {
+                key: same_instance,
+                value: StoreResponse {
+                    state: Some(WrappedState::new(vec![1u8])),
+                    contract: None,
+                },
+            },
+            hop_count: 0,
+        }));
+        assert!(matches!(
+            classify(requested.id(), msg),
+            AttemptOutcome::Terminal(Terminal::InlineFound { .. })
+        ));
+    }
+
+    /// Source pins, read with comments stripped: every GET reply
+    /// classification goes through `classify_checked`, which consults the
+    /// shared comparison, and the driver and relay hand it the REQUESTED id.
+    #[test]
+    fn reply_key_comparison_is_applied_by_every_get_classify_caller() {
+        use crate::contract::source_pin_util::strip_comments;
+        let src = production_source();
+        let free = strip_comments(extract_fn_body(src, "fn classify_checked("));
+        assert!(
+            free.contains("reply_key_matches_request(requested, &key)")
+                && free.contains("(AttemptOutcome::Retry, true)"),
+            "GET classify_checked must compare the reply key with the requested key \
+             and report the mismatch"
+        );
+        let driver = strip_comments(extract_fn_body(
+            src,
+            "fn classify(&mut self, reply: NetMessage)",
+        ));
+        assert!(
+            driver.contains("classify_checked(&self.instance_id, reply)")
+                && driver.contains("self.last_reply_wrong_key = wrong_key;"),
+            "the client and sub-op driver must classify against the requested id \
+             and keep the mismatch for the label"
+        );
+        let relay = strip_comments(extract_fn_body(src, "async fn drive_relay_get_inner<CB>("));
+        assert!(
+            relay.contains("classify_checked(&instance_id, reply)"),
+            "the relay must classify against the requested id before forwarding or crediting"
+        );
+        // The relay credits a route success only inside the Found arm, which
+        // classify gates.
+        let classify_at = relay.find("classify_checked(&instance_id, reply)").unwrap();
+        let credit_at = relay
+            .find("RouteOutcome::SuccessUntimed")
+            .expect("relay Found arm credits the route");
+        assert!(classify_at < credit_at);
+        // The streamed payload's own key is compared before the stream's
+        // sender is credited, and a mismatch is labelled instead.
+        let payload_cmp = relay
+            .find("reply_key_matches_request(&instance_id, &payload.key)")
+            .expect("the relay compares the streamed payload's key");
+        let stream_credit = relay[payload_cmp..]
+            .find("if payload_for_another_key {")
+            .map(|i| payload_cmp + i)
+            .expect("the streaming credit is decided by the payload comparison");
+        assert!(
+            relay[stream_credit..].contains("AttemptFailure::WrongReply")
+                && relay[stream_credit..].contains("RouteOutcome::SuccessUntimed"),
+            "a mismatching payload is labelled WrongReply, a matching one credited"
+        );
+    }
+
     #[test]
     fn classify_response_notfound_is_retry() {
         let tx = dummy_tx();
@@ -5850,7 +6059,10 @@ mod tests {
             result: GetMsgResult::NotFound,
             hop_count: 0,
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Retry));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Retry
+        ));
     }
 
     #[test]
@@ -5866,7 +6078,7 @@ mod tests {
             includes_contract: true,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::Streaming { .. })
         ));
     }
@@ -5880,7 +6092,7 @@ mod tests {
             instance_id: *key.id(),
         }));
         assert!(
-            matches!(classify(msg), AttemptOutcome::Unexpected),
+            matches!(classify(dummy_key().id(), msg), AttemptOutcome::Unexpected),
             "ForwardingAck must NOT be classified as terminal"
         );
     }
@@ -5892,7 +6104,10 @@ mod tests {
             id: tx,
             stream_id: crate::transport::StreamId::next(),
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
@@ -5911,7 +6126,7 @@ mod tests {
             subscribe: false,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::LocalCompletion)
         ));
     }
@@ -5935,14 +6150,20 @@ mod tests {
             },
             hop_count: 0,
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
     fn classify_unexpected_for_non_get_message() {
         let tx = dummy_tx();
         let msg = NetMessage::V1(NetMessageV1::Aborted(tx));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
@@ -6399,6 +6620,7 @@ mod tests {
             ),
             terminal_hop: None,
             not_found_hops: Vec::new(),
+            last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
             first_hop_pin: None,
@@ -8139,8 +8361,8 @@ mod tests {
         let src = production_source();
         let body = extract_fn_body(src, "async fn drive_relay_get_inner<CB>(");
         assert!(
-            body.contains("classify(reply)"),
-            "drive_relay_get_inner must call `classify(reply)` to classify \
+            body.contains("classify_checked(&instance_id, reply)"),
+            "drive_relay_get_inner must call `classify_checked(&instance_id, reply)` to classify \
              downstream replies — reusing the client driver's classify avoids \
              duplicate terminal-variant handling"
         );
@@ -8839,9 +9061,9 @@ mod tests {
             .expect("round_trip match must exist");
         let tail = &body[round_trip..];
         // Clip at the end of the match (the `classify(reply)` call that
-        // follows it — now bound to `let attempt_outcome = classify(reply);`).
+        // follows it — now bound to `let attempt_outcome = classify_checked(&instance_id, reply);`).
         let clip = tail
-            .find("classify(reply)")
+            .find("classify_checked(&instance_id, reply)")
             .expect("classify call must follow round_trip match");
         let match_body = &tail[..clip];
         // Channel-error arm: `Ok(Err(err)) => { ... continue; }`.
@@ -9575,7 +9797,11 @@ mod tests {
             // SuccessUntimed.
             (
                 "downstream returned NotFound; advancing",
-                &["recorder.record_attempt(Some(&peer), AttemptFailure::NotFound, true);"][..],
+                &[
+                    "recorder.record_attempt(",
+                    "AttemptFailure::WrongReply",
+                    "AttemptFailure::NotFound",
+                ][..],
             ),
         ] {
             let pos = body.unwrap_or_default_pos(log_phrase);
@@ -9853,6 +10079,31 @@ mod route_attempt_driver_tests {
         })
     }
 
+    /// [`found_with_code`] for `instance_id`, in an envelope naming
+    /// `envelope_id`. The key matches the request, so the reply is accepted,
+    /// but the envelope does not match, so it is not existence proof.
+    fn found_with_code_in_envelope(
+        msg: &NetMessage,
+        instance_id: ContractInstanceId,
+        envelope_id: ContractInstanceId,
+    ) -> NetMessage {
+        let NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+            id,
+            result,
+            hop_count,
+            ..
+        })) = found_with_code(msg, instance_id)
+        else {
+            unreachable!("found_with_code builds a GET Response")
+        };
+        NetMessage::from(GetMsg::Response {
+            id,
+            instance_id: envelope_id,
+            result,
+            hop_count,
+        })
+    }
+
     /// [`streaming_header`] announcing that the stream carries the contract
     /// code.
     fn streaming_header_with_code(
@@ -9879,8 +10130,21 @@ mod route_attempt_driver_tests {
         stream_id: StreamId,
         instance_id: ContractInstanceId,
     ) {
+        register_stream_keyed(op_manager, from, stream_id, instance_id, instance_id);
+    }
+
+    /// [`register_stream`] for a payload whose own key names
+    /// `payload_instance_id`, which a header for `instance_id` may disagree
+    /// with.
+    fn register_stream_keyed(
+        op_manager: &OpManager,
+        from: SocketAddr,
+        stream_id: StreamId,
+        _instance_id: ContractInstanceId,
+        payload_instance_id: ContractInstanceId,
+    ) {
         let payload = GetStreamingPayload {
-            key: key_for(instance_id),
+            key: key_for(payload_instance_id),
             value: StoreResponse {
                 state: Some(WrappedState::new(vec![1, 2, 3])),
                 contract: Some(crate::operations::test_utils::make_test_contract(&[9u8; 8])),
@@ -9949,6 +10213,7 @@ mod route_attempt_driver_tests {
             ),
             terminal_hop: None,
             not_found_hops: Vec::new(),
+            last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
             first_hop_pin: None,
@@ -10827,7 +11092,6 @@ mod route_attempt_driver_tests {
         for (label, proof) in [("get-proof", true), ("get-no-proof", false)] {
             let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
             let instance_id = coded_id();
-            let non_proof = ContractInstanceId::new([64u8; 32]);
             let (nf_hop, found_hop) = (peers[2].clone(), peers[1].clone());
             serve_attempts(
                 op_manager.clone(),
@@ -10840,10 +11104,14 @@ mod route_attempt_driver_tests {
                     },
                     _ => Step {
                         hop: Some(found_hop.clone()),
-                        answer: Answer::Reply(found_with_code(
-                            msg,
-                            if proof { instance_id } else { non_proof },
-                        )),
+                        answer: Answer::Reply(if proof {
+                            found_with_code(msg, instance_id)
+                        } else {
+                            // Accepted (it names the requested contract) but
+                            // not proof: it carries no contract code, so this
+                            // node cannot store it.
+                            found(msg, instance_id)
+                        }),
                     },
                 },
             );
@@ -10881,10 +11149,11 @@ mod route_attempt_driver_tests {
                     } else if target == Some(greedy_addr) {
                         Answer::Reply(not_found(msg, instance_id))
                     } else if target == Some(host_addr) {
-                        Answer::Reply(found_with_code(
-                            msg,
-                            if proof { instance_id } else { non_proof },
-                        ))
+                        Answer::Reply(if proof {
+                            found_with_code(msg, instance_id)
+                        } else {
+                            found_with_code_in_envelope(msg, instance_id, non_proof)
+                        })
                     } else {
                         Answer::Never
                     };
@@ -10895,6 +11164,73 @@ mod route_attempt_driver_tests {
             let expected = if proof { vec![greedy_addr] } else { vec![] };
             assert_eq!(failed_addrs(&op_manager), expected, "{label}");
         }
+    }
+
+    /// A reply naming another contract is a failure for the peer that sent it
+    /// (`WrongReply`), and it does not settle an earlier NotFound: that hop
+    /// stays untrained because the wrong-key reply is not existence proof.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wrong_key_reply_labels_its_sender_and_is_not_existence_proof() {
+        let (op_manager, rx, peers, _guards) = op_manager_with_peers("get-wrong-key", 3).await;
+        let instance_id = coded_id();
+        let other = ContractInstanceId::new([64u8; 32]);
+        let (nf_hop, wrong_hop) = (peers[2].clone(), peers[1].clone());
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| match i {
+                0 => Step {
+                    hop: Some(nf_hop.clone()),
+                    answer: Answer::Reply(not_found(msg, instance_id)),
+                },
+                _ => Step {
+                    hop: Some(wrong_hop.clone()),
+                    // The envelope names the requested contract; the key does not.
+                    answer: Answer::Reply(found_with_code_in_envelope(msg, other, instance_id)),
+                },
+            },
+        );
+        let _outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            false,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(failed_addrs(&op_manager), vec![addr(&peers[1])]);
+    }
+
+    /// Relay side of the same: the host that answered for another contract is
+    /// a failure, the greedy hop's NotFound stays untrained.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_wrong_key_reply_labels_its_sender_and_is_not_existence_proof() {
+        let (op_manager, rx, _store, upstream, greedy, host, _guards) =
+            relay_fixture("get-relay-wrong-key", true).await;
+        let instance_id = coded_id();
+        let other = ContractInstanceId::new([54u8; 32]);
+        let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, target| {
+                let answer = if !is_request(msg) {
+                    Answer::DropWaiter
+                } else if target == Some(greedy_addr) {
+                    Answer::Reply(not_found(msg, instance_id))
+                } else if target == Some(host_addr) {
+                    Answer::Reply(found_with_code_in_envelope(msg, other, instance_id))
+                } else {
+                    Answer::Never
+                };
+                Step { hop: None, answer }
+            },
+        );
+        run_relay(&op_manager, &upstream).await;
+        assert_eq!(failed_addrs(&op_manager), vec![host_addr]);
     }
 
     /// Existence proof requires state this node stored (#5657): a NotFound
@@ -11357,6 +11693,55 @@ mod route_attempt_driver_tests {
                 "{label}"
             );
         }
+    }
+
+    /// A streamed reply whose header names the requested contract but whose
+    /// payload names another one: the relay labels the sender `WrongReply`
+    /// (never credits it), caches nothing, and the greedy hop's NotFound stays
+    /// untrained.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_streamed_payload_for_another_key_is_not_credited() {
+        let label = "get-relay-stream-wrong-payload";
+        let (op_manager, rx, store, upstream, greedy, host, _guards) =
+            relay_fixture(label, true).await;
+        let instance_id = coded_id();
+        let other = ContractInstanceId::new([55u8; 32]);
+        let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
+        let stream_id = StreamId::next();
+        register_stream_keyed(&op_manager, host_addr, stream_id, instance_id, other);
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, target| {
+                let answer = if !is_request(msg) {
+                    Answer::DropWaiter
+                } else if target == Some(greedy_addr) {
+                    Answer::Reply(not_found(msg, instance_id))
+                } else if target == Some(host_addr) {
+                    Answer::Reply(streaming_header_with_code(msg, instance_id, stream_id))
+                } else {
+                    Answer::Never
+                };
+                Step { hop: None, answer }
+            },
+        );
+        run_relay(&op_manager, &upstream).await;
+        assert_eq!(
+            by_peer(failure_window(&op_manager)),
+            by_peer(vec![(Some(host_addr), 1.0)]),
+            "the host is a failure and the greedy NotFound stays untrained"
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get),
+            1
+        );
+        assert!(
+            store.lock().is_none(),
+            "nothing is cached under the payload's key"
+        );
     }
 
     /// A remote reply whose state equals the copy this node already holds is

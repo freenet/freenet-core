@@ -115,6 +115,10 @@ pub(crate) enum AttemptFailure {
     /// peer was dropped while awaiting the reply, or the peer announced a
     /// streamed reply that never arrived.
     SendFailure,
+    /// The peer answered with a reply for a different contract than the one
+    /// asked for. Unlike `NotFound`, which is ambiguous, this is a definite
+    /// failure for routing.
+    WrongReply,
 }
 
 /// Which side of the operation the recorder labels for. Relay events also
@@ -243,6 +247,10 @@ impl RouteFailureSink for crate::ring::Ring {
 /// The reply-side condition for existence proof for this operation's routing
 /// labels; callers also require that this node stored the reply's state (see
 /// the module docs).
+///
+/// The key comparison is defence in depth: the GET drivers reject a reply for
+/// another contract before this point, so only the envelope comparison can
+/// fail for a reply that was accepted.
 pub(crate) fn is_existence_proof(
     requested: &ContractInstanceId,
     key: &freenet_stdlib::prelude::ContractKey,
@@ -386,7 +394,7 @@ impl RouteAttemptRecorder {
             return;
         }
         match outcome {
-            AttemptFailure::Timeout | AttemptFailure::SendFailure => {
+            AttemptFailure::Timeout | AttemptFailure::SendFailure | AttemptFailure::WrongReply => {
                 self.emit_failure(peer.clone(), outcome);
             }
             AttemptFailure::NotFound if self.contract_known_to_exist => {
@@ -410,7 +418,7 @@ impl RouteAttemptRecorder {
         match outcome {
             // Every failure, like `record_relay_route_event` did before #5657:
             // no per-peer deduplication in legacy mode.
-            AttemptFailure::Timeout | AttemptFailure::SendFailure => {
+            AttemptFailure::Timeout | AttemptFailure::SendFailure | AttemptFailure::WrongReply => {
                 self.send_failure(peer.clone(), outcome);
             }
             AttemptFailure::NotFound => {
@@ -1392,6 +1400,21 @@ mod tests {
             sink.causes(),
             vec![AttemptFailure::Timeout, AttemptFailure::SendFailure]
         );
+    }
+
+    /// A reply for another contract is a definite failure for the peer that
+    /// sent it, labelled at once even though no existence proof was seen (a
+    /// `NotFound` in the same position is ambiguous and stays untrained).
+    #[test]
+    fn wrong_reply_is_a_definite_failure_unlike_not_found() {
+        let sink = Arc::new(VecSink::default());
+        let (a, b) = (peer(1), peer(2));
+        let mut rec = recorder(&sink, AmbiguousNotFoundPolicy::Untrained);
+        rec.record_attempt(Some(&a), AttemptFailure::NotFound, true);
+        assert!(sink.failed_peers().is_empty(), "NotFound is ambiguous");
+        rec.record_attempt(Some(&b), AttemptFailure::WrongReply, true);
+        assert_eq!(sink.failed_peers(), vec![addr(&b)]);
+        assert_eq!(sink.causes(), vec![AttemptFailure::WrongReply]);
     }
 
     /// Every failure carries the recorder's origin to the sink, which is what

@@ -1207,6 +1207,38 @@ pub(crate) fn version_supports_broadcast_target_list(
     remote.is_some_and(|v| v >= floor)
 }
 
+/// Has digest-first anti-entropy (`HostingStateDigestRequest` /
+/// `HostingStateUnchanged` and `InterestsDigest` / `InterestsRequest`, #5157)
+/// actually shipped, and in which release?
+///
+/// Same contract as [`HASH_FIRST_SHIPPED_IN`], guarded by
+/// `anti_entropy_digest_floor_tracks_the_shipping_release`: `None` means
+/// [`ANTI_ENTROPY_DIGEST_MIN_VERSION`] is a prediction that must stay strictly
+/// above the current crate version; `Some(v)` means it shipped in `v`, which
+/// must equal the floor. Write the literal release tuple when shipping.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ANTI_ENTROPY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+
+/// Version floor for digest-first `NeighborHosting` and `Interests` heartbeat
+/// variants (#5157).
+///
+/// Below this floor, a peer has no variant indices for
+/// `NeighborHostingMessage::HostingStateDigestRequest` /
+/// `HostingStateUnchanged` or `InterestMessage::InterestsDigest` /
+/// `InterestsRequest` and would drop the connection on bincode decode failure.
+/// The gate must fail closed on unknown or pre-floor versions and fall back to
+/// legacy `HostingStateRequest` / `Interests`.
+pub(crate) const ANTI_ENTROPY_DIGEST_MIN_VERSION: (u8, u8, u16) = (0, 2, 168);
+
+/// Pure version gate for digest-first anti-entropy (#5157): `true` iff
+/// `remote` is known (`Some`) and at least `floor`. Fail-closed on `None`.
+pub(crate) fn version_supports_anti_entropy_digests(
+    remote: Option<(u8, u8, u16)>,
+    floor: (u8, u8, u16),
+) -> bool {
+    remote.is_some_and(|v| v >= floor)
+}
+
 use crate::operations::connect::native::NativeWire;
 
 /// Version floor for the QUIC-native fields of `ConnectMsg` (#5940): the
@@ -2030,6 +2062,14 @@ impl P2pConnManager {
                                 .await?;
                         }
                         ConnEvent::OutboundMessageWithTarget { target_addr, msg } => {
+                            // Test seam: every outbound message (bridge sends and
+                            // op-driver sends alike) passes here. Identity in
+                            // release builds.
+                            let msg = crate::operations::reply_key_fault_injection::outbound(
+                                &ctx.bridge.op_manager,
+                                target_addr,
+                                msg,
+                            );
                             // This variant uses an explicit target address from P2pBridge::send(),
                             // which is critical for NAT scenarios where the address in the message
                             // differs from the actual transport address we should send to.

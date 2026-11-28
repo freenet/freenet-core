@@ -140,6 +140,13 @@ pub fn generate_wrapper_script(binary_path: &std::path::Path) -> String {
 # wrapper, so it logs an informational message rather than a loud "no supervisor,
 # update will not be applied" error on exit.
 export {supervised_env}=1
+# Advertise that this wrapper handles the fast-crash exit code 45 (#4551).
+# Sub-60s fatal listener, QUIC bind, and redb-poison aborts then emit exit 45
+# instead of 42 so they route through the post-crash branch below (running
+# `freenet update` with exit 45 for self-heal and #4073 probation rollback,
+# then applying exponential backoff and counting toward MAX_CONSECUTIVE_FAILURES)
+# rather than spinning on exit 42 + already-up-to-date.
+export {fast_crash_marker}=1
 
 BACKOFF=10       # Initial backoff in seconds
 MAX_BACKOFF=300  # Maximum backoff (5 minutes)
@@ -155,6 +162,12 @@ CONSECUTIVE_FAILURES=0
 # exit-0/exit-43 paths below). A non-zero exit here would just relaunch a fresh
 # wrapper with CONSECUTIVE_FAILURES reset to 0, defeating the cap entirely.
 MAX_CONSECUTIVE_FAILURES=50
+# Minimum child runtime (seconds) for an exit-42 + already-up-to-date cycle to
+# be treated as a benign no-op. Sub-60s exit-42 loops (for example under an
+# older binary that does not emit exit 45, or a repeated startup check against a
+# rate-limited/pinned release) still count toward backoff and the give-up cap.
+# Matches p2p_impl::MIN_HEALTHY_UPTIME_FOR_UPDATE_EXIT (60s).
+MIN_FAST_CRASH_RUNTIME=60
 # A child that ran healthily for at least this long before exiting is treated as
 # "made progress": its failure does NOT count toward the consecutive cap. This
 # keeps the cap aimed at a tight CRASH LOOP (repeated fast failures) rather than
@@ -348,11 +361,13 @@ while true; do
         EXIT_CODE=$?
     done
     # How long the child ran this cycle. A long healthy run before a later
-    # non-zero exit clears the consecutive-failure streak (see give_up_if_failing
-    # / MIN_HEALTHY_RUNTIME) so only a tight crash loop trips the cap.
+    # non-zero exit clears the consecutive-failure streak and backoff (see
+    # give_up_if_failing / MIN_HEALTHY_RUNTIME) so only a tight crash loop
+    # trips the cap.
     CHILD_RUNTIME=$(( $(date +%s) - CHILD_START ))
     if [ "$CHILD_RUNTIME" -ge "$MIN_HEALTHY_RUNTIME" ]; then
         CONSECUTIVE_FAILURES=0
+        BACKOFF=10
     fi
 
     if [ $EXIT_CODE -eq 42 ]; then
@@ -369,20 +384,25 @@ while true; do
         else
             UPDATE_RC=$?
             if [ "$UPDATE_RC" -eq {already_up_to_date} ]; then
-                # Benign no-op: `freenet update` exited "already up to date" — no
-                # update was performed because we are already current, the target
-                # is rate-limited, pinned known-bad, or install-gated (#4073).
-                # This is NOT a failure, so it must NOT count toward the give-up
-                # cap; just restart the same binary after a short pause.
-                log_event "Update reported nothing to do (exit $UPDATE_RC); restarting without counting a failure."
-                PORT_CONFLICT_KILLS=0
-                BACKOFF=10
-                sleep 2
-                continue
+                if [ "$CHILD_RUNTIME" -ge "$MIN_FAST_CRASH_RUNTIME" ]; then
+                    # Benign no-op after a healthy run: `freenet update` exited
+                    # "already up to date" (already current, rate-limited,
+                    # pinned known-bad, or install-gated, #4073). Not a failure,
+                    # so do not count toward the give-up cap; restart promptly.
+                    log_event "Update reported nothing to do (exit $UPDATE_RC); restarting without counting a failure."
+                    PORT_CONFLICT_KILLS=0
+                    BACKOFF=10
+                    sleep 2
+                    continue
+                fi
+                CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+                give_up_if_failing
+                log_event "Rapid exit 42 (${{CHILD_RUNTIME}}s < ${{MIN_FAST_CRASH_RUNTIME}}s) with nothing to update (exit $UPDATE_RC, attempt $CONSECUTIVE_FAILURES); backing off $BACKOFF seconds..."
+            else
+                CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+                give_up_if_failing
+                log_event "Update failed (attempt $CONSECUTIVE_FAILURES), backing off $BACKOFF seconds..."
             fi
-            CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
-            give_up_if_failing
-            log_event "Update failed (attempt $CONSECUTIVE_FAILURES), backing off $BACKOFF seconds..."
             sleep $BACKOFF
             BACKOFF=$((BACKOFF * 2))
             [ $BACKOFF -gt $MAX_BACKOFF ] && BACKOFF=$MAX_BACKOFF
@@ -448,6 +468,7 @@ done
 "#,
         binary = binary_path.display(),
         supervised_env = super::super::auto_update::SUPERVISED_ENV_VAR,
+        fast_crash_marker = super::super::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR,
         post_stop_env = super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR,
         already_up_to_date = super::super::update::EXIT_CODE_ALREADY_UP_TO_DATE,
     )
@@ -997,6 +1018,367 @@ mod tests {
             reconcile_launchctl_failure(false, true),
             LaunchctlOutcome::Failed("service is still loaded".to_string()),
             "still loaded after bootout: {stderr} is a real failure"
+        );
+    }
+
+    /// Helper for executing the real generated `freenet-service-wrapper.sh`
+    /// under `bash` with deterministic stubs for `pkill`, `pgrep`, `logger`,
+    /// `sleep`, and `date` on `PATH` so tests never touch host processes,
+    /// wall-clock time, or real sleeps.
+    #[cfg(unix)]
+    struct WrapperHarness {
+        _tmp: tempfile::TempDir,
+        home: std::path::PathBuf,
+        bin_dir: std::path::PathBuf,
+        wrapper_path: std::path::PathBuf,
+        clock_file: std::path::PathBuf,
+        sleeps_log: std::path::PathBuf,
+        events_log: std::path::PathBuf,
+        runs_log: std::path::PathBuf,
+        updates_log: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl WrapperHarness {
+        fn new(fake_freenet_body: &str, child_runtime_secs: u64) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let bin_dir = tmp.path().join("stub-bin");
+            std::fs::create_dir_all(home.join("Library/Logs/freenet")).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+
+            let clock_file = tmp.path().join("fake-clock");
+            let sleeps_log = tmp.path().join("sleeps.log");
+            let events_log = tmp.path().join("events.log");
+            let runs_log = tmp.path().join("runs.log");
+            let updates_log = tmp.path().join("updates.log");
+
+            let write_exe = |path: &std::path::Path, body: &str| {
+                std::fs::write(path, body).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+
+            // Stub `pkill` and `pgrep` so startup cleanup and exit-43 helpers
+            // never touch real host processes.
+            write_exe(&bin_dir.join("pkill"), "#!/bin/sh\nexit 1\n");
+            write_exe(&bin_dir.join("pgrep"), "#!/bin/sh\nexit 1\n");
+            // Stub `sleep` to record requested durations without waiting.
+            write_exe(
+                &bin_dir.join("sleep"),
+                "#!/bin/sh\necho \"$1\" >> \"$TEST_SLEEPS_LOG\"\n",
+            );
+            // Stub `logger` to capture lifecycle events (supports `-t tag msg`
+            // and `-t tag -f file`).
+            write_exe(
+                &bin_dir.join("logger"),
+                "#!/bin/sh\nshift 2\nif [ \"$1\" = -f ]; then cat \"$2\" >> \"$TEST_EVENTS_LOG\"; else echo \"$*\" >> \"$TEST_EVENTS_LOG\"; fi\n",
+            );
+            // Deterministic `date +%s` stub: advances by `child_runtime_secs`
+            // on each `+%s` invocation so every child cycle observes exact
+            // elapsed seconds independent of wall-clock/NTP jumps.
+            write_exe(
+                &bin_dir.join("date"),
+                &format!(
+                    "#!/bin/sh\n\
+                     if [ \"$1\" != \"+%s\" ]; then echo 1000; exit 0; fi\n\
+                     now=$(cat \"$TEST_CLOCK_FILE\" 2>/dev/null || echo 1000)\n\
+                     echo \"$now\"\n\
+                     echo $((now + {child_runtime_secs})) > \"$TEST_CLOCK_FILE\"\n"
+                ),
+            );
+
+            let fake_freenet = tmp.path().join("freenet");
+            write_exe(&fake_freenet, fake_freenet_body);
+
+            let script = super::generate_wrapper_script(&fake_freenet);
+            let wrapper_path = tmp.path().join("freenet-service-wrapper.sh");
+            write_exe(&wrapper_path, &script);
+
+            Self {
+                _tmp: tmp,
+                home,
+                bin_dir,
+                wrapper_path,
+                clock_file,
+                sleeps_log,
+                events_log,
+                runs_log,
+                updates_log,
+            }
+        }
+
+        fn run(&self) -> std::process::ExitStatus {
+            let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+            let test_path = format!("{}:{sys_path}", self.bin_dir.display());
+            // Verify syntax first with `bash -n`.
+            let syntax = std::process::Command::new("bash")
+                .arg("-n")
+                .arg(&self.wrapper_path)
+                .status()
+                .expect("bash -n");
+            assert!(syntax.success(), "generated wrapper script failed bash -n");
+
+            // Fail closed before running the wrapper if `TMPDIR` is `noexec`
+            // so `bash` can never skip our stub `pkill` and invoke host `pkill`.
+            let pkill_check = std::process::Command::new("bash")
+                .args(["-c", "command -v pkill"])
+                .env("PATH", &test_path)
+                .env_remove("BASH_ENV")
+                .output()
+                .expect("check stub pkill resolution");
+            let resolved_pkill = String::from_utf8_lossy(&pkill_check.stdout)
+                .trim()
+                .to_string();
+            assert_eq!(
+                resolved_pkill,
+                self.bin_dir.join("pkill").to_string_lossy(),
+                "stub pkill must shadow host pkill (is TMPDIR mounted noexec?)"
+            );
+            let pkill_exec = std::process::Command::new(self.bin_dir.join("pkill"))
+                .status()
+                .expect("execute stub pkill");
+            assert_eq!(
+                pkill_exec.code(),
+                Some(1),
+                "stub pkill must be executable and exit 1"
+            );
+
+            std::process::Command::new("bash")
+                .arg(&self.wrapper_path)
+                .env("HOME", &self.home)
+                .env("PATH", test_path)
+                .env("TMPDIR", self._tmp.path())
+                .env("TEST_CLOCK_FILE", &self.clock_file)
+                .env("TEST_SLEEPS_LOG", &self.sleeps_log)
+                .env("TEST_EVENTS_LOG", &self.events_log)
+                .env("TEST_RUNS_LOG", &self.runs_log)
+                .env("TEST_UPDATES_LOG", &self.updates_log)
+                .env_remove("BASH_ENV")
+                .env_remove(super::super::super::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR)
+                .status()
+                .expect("run wrapper script")
+        }
+
+        fn sleeps(&self) -> Vec<u64> {
+            std::fs::read_to_string(&self.sleeps_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse::<u64>().ok())
+                .collect()
+        }
+
+        fn run_lines(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.runs_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn update_lines(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.updates_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn events(&self) -> String {
+            std::fs::read_to_string(&self.events_log).unwrap_or_default()
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_bounds_fast_fatal_exit_with_fast_crash_code_backoff_and_give_up() {
+        let fast_var = super::super::super::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR;
+        let post_var = super::super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR;
+        let already = super::super::super::update::EXIT_CODE_ALREADY_UP_TO_DATE;
+
+        // Models a node hitting a fast fatal error (<60s uptime): emits 45 when
+        // the supervisor exports FREENET_SYSTEMD_FAST_CRASH, otherwise 42.
+        // Safety cap at 55 runs prevents an infinite loop if the fix regresses.
+        let fake = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 count=$(wc -l < \"$TEST_RUNS_LOG\" 2>/dev/null || echo 0)\n\
+                 if [ \"$count\" -ge 55 ]; then exit 0; fi\n\
+                 echo \"fast=${{{fast_var}:-unset}}\" >> \"$TEST_RUNS_LOG\"\n\
+                 if [ -n \"${{{fast_var}:-}}\" ]; then exit 45; else exit 42; fi\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo \"post_stop=${{{post_var}:-unset}}\" >> \"$TEST_UPDATES_LOG\"\n\
+                 exit {already}\n\
+             fi\n\
+             exit 0\n"
+        );
+        let h = WrapperHarness::new(&fake, 5);
+        let status = h.run();
+        assert!(
+            status.success(),
+            "wrapper must exit 0 on give-up so launchd does not respawn"
+        );
+
+        let runs = h.run_lines();
+        assert_eq!(
+            runs.len(),
+            50,
+            "wrapper must give up at MAX_CONSECUTIVE_FAILURES=50, not loop past cap"
+        );
+        assert!(
+            runs.iter().all(|r| r == "fast=1"),
+            "wrapper must export {fast_var}=1 to node child; saw {:?}",
+            runs.first()
+        );
+
+        let updates = h.update_lines();
+        assert_eq!(updates.len(), 50);
+        assert!(
+            updates.iter().all(|u| u == "post_stop=45"),
+            "post-stop update must receive exit 45 for probation rollback; saw {:?}",
+            updates.first()
+        );
+
+        let sleeps = h.sleeps();
+        assert_eq!(
+            sleeps.len(),
+            49,
+            "50th failure gives up before sleeping, yielding 49 backoff sleeps: {sleeps:?}"
+        );
+        assert_eq!(
+            &sleeps[..6],
+            &[10, 20, 40, 80, 160, 300],
+            "fast fatal loop must apply exponential backoff up to 300s, not sleep 2s forever: {sleeps:?}"
+        );
+        assert!(
+            h.events()
+                .contains("Giving up after 50 consecutive failures"),
+            "wrapper must log give-up event: {}",
+            h.events()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_bounds_rapid_exit_42_already_up_to_date_loop() {
+        let already = super::super::super::update::EXIT_CODE_ALREADY_UP_TO_DATE;
+
+        // Models a rapid exit-42 loop at the exact 59s boundary (< 60s) even if
+        // the binary does not emit 45 (e.g. an older binary or a repeated
+        // startup-check exit 42 while `freenet update` returns already_up_to_date).
+        let fake = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 count=$(wc -l < \"$TEST_RUNS_LOG\" 2>/dev/null || echo 0)\n\
+                 if [ \"$count\" -ge 55 ]; then exit 0; fi\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 exit 42\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo update >> \"$TEST_UPDATES_LOG\"\n\
+                 exit {already}\n\
+             fi\n\
+             exit 0\n"
+        );
+        let h = WrapperHarness::new(&fake, 59);
+        let status = h.run();
+        assert!(status.success());
+
+        assert_eq!(
+            h.run_lines().len(),
+            50,
+            "rapid exit-42 + already_up_to_date loop (59s < 60s) must stop at 50 failures"
+        );
+        let sleeps = h.sleeps();
+        assert_eq!(sleeps.len(), 49);
+        assert_eq!(
+            &sleeps[..6],
+            &[10, 20, 40, 80, 160, 300],
+            "rapid exit-42 + already_up_to_date loop must back off exponentially: {sleeps:?}"
+        );
+        let events = h.events();
+        assert!(
+            events.contains("Rapid exit 42 (59s < 60s) with nothing to update"),
+            "expected rapid exit-42 log line: {events}"
+        );
+        assert!(
+            !events.contains("Update failed"),
+            "rapid exit-42 + already_up_to_date must not emit misleading 'Update failed': {events}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_keeps_healthy_exit_42_already_up_to_date_as_benign_noop() {
+        let already = super::super::super::update::EXIT_CODE_ALREADY_UP_TO_DATE;
+
+        // Run at the exact 60s boundary (== MIN_FAST_CRASH_RUNTIME, < 300s
+        // MIN_HEALTHY_RUNTIME) for 52 cycles (> MAX_CONSECUTIVE_FAILURES=50)
+        // to pin `-ge 60` and prove benign no-ops never trip the 50-failure cap.
+        let fake = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 count=$(wc -l < \"$TEST_RUNS_LOG\" 2>/dev/null || echo 0)\n\
+                 if [ \"$count\" -ge 52 ]; then exit 0; fi\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 exit 42\n\
+             elif [ \"$1\" = update ]; then\n\
+                 exit {already}\n\
+             fi\n\
+             exit 0\n"
+        );
+        let h = WrapperHarness::new(&fake, 60);
+        let status = h.run();
+        assert!(status.success());
+        assert_eq!(
+            h.run_lines().len(),
+            52,
+            "52 benign exit-42 + already_up_to_date cycles at 60s must not trip the 50-failure cap"
+        );
+        assert_eq!(
+            h.sleeps(),
+            vec![2; 52],
+            "exit 42 at >=60s runtime with already_up_to_date must stay a 2s benign restart"
+        );
+        let events = h.events();
+        assert!(
+            events.contains("restarting without counting a failure"),
+            "expected benign no-op log event: {events}"
+        );
+        assert!(
+            !events.contains("Giving up"),
+            "benign no-op cycles must never give up: {events}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn macos_wrapper_exit_45_still_self_heals_when_update_or_rollback_succeeds() {
+        let post_var = super::super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR;
+
+        // Run 1 exits 45, update succeeds (exit 0: updated or rolled back),
+        // Run 2 exits 0 cleanly.
+        let fake = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = network ]; then\n\
+                 count=$(wc -l < \"$TEST_RUNS_LOG\" 2>/dev/null || echo 0)\n\
+                 echo run >> \"$TEST_RUNS_LOG\"\n\
+                 if [ \"$count\" -eq 0 ]; then exit 45; else exit 0; fi\n\
+             elif [ \"$1\" = update ]; then\n\
+                 echo \"post_stop=${{{post_var}:-unset}}\" >> \"$TEST_UPDATES_LOG\"\n\
+                 exit 0\n\
+             fi\n\
+             exit 0\n"
+        );
+        let h = WrapperHarness::new(&fake, 5);
+        let status = h.run();
+        assert!(status.success());
+        assert_eq!(h.run_lines().len(), 2);
+        assert_eq!(h.update_lines(), vec!["post_stop=45"]);
+        assert_eq!(
+            h.sleeps(),
+            vec![2],
+            "successful update/rollback on exit 45 must restart promptly after 2s"
         );
     }
 }

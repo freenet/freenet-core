@@ -45,6 +45,8 @@ use crate::node::OpManager;
 use crate::operations::{OpError, VisitedPeers};
 use crate::ring::{PeerKeyLocation, RingError};
 
+use crate::operations::op_ctx::reply_key_matches_request;
+
 use super::{
     InitialRequest, MAX_BREADTH, MAX_RETRIES, RETRY_BASE_DELAY, SubscribeMsg, SubscribeMsgResult,
     complete_local_subscription, prepare_initial_request,
@@ -1095,7 +1097,8 @@ async fn drive_client_subscribe_inner(
         };
 
         // Classify the terminal reply.
-        match classify_reply(&reply) {
+        let reply_class = classify_reply(&instance_id, &reply);
+        match reply_class {
             ReplyClass::Subscribed { key } => {
                 let time_to_response_start = request_sent_at.elapsed();
                 tracing::info!(
@@ -1169,8 +1172,10 @@ async fn drive_client_subscribe_inner(
                     },
                 ))));
             }
-            ReplyClass::NotFound => {
-                // Wire-level NotFound from a legitimate peer response.
+            ReplyClass::NotFound | ReplyClass::WrongKey => {
+                // Wire-level NotFound from a legitimate peer response, or a
+                // reply for another contract (labelled as the peer's
+                // misbehaviour below, otherwise handled the same).
                 // Distinct from `wire_error` (executor/send failure)
                 // and `timeout` (no terminal reply at all), so log
                 // analytics can count "contract not found at this
@@ -1191,10 +1196,17 @@ async fn drive_client_subscribe_inner(
                 // is itself the best (or only) host near the key a NotFound is
                 // the structural result of the requester being excluded, not a
                 // routing failure of this peer.
+                // A wrong-key reply is the peer's own misbehaviour whether or
+                // not we are renewing, so it stays attributable.
+                let wrong_key = matches!(reply_class, ReplyClass::WrongKey);
                 recorder.record_attempt(
                     Some(&current_target),
-                    crate::operations::route_attempt::AttemptFailure::NotFound,
-                    !is_renewal,
+                    if wrong_key {
+                        crate::operations::route_attempt::AttemptFailure::WrongReply
+                    } else {
+                        crate::operations::route_attempt::AttemptFailure::NotFound
+                    },
+                    wrong_key || !is_renewal,
                 );
                 match advance_to_next_peer(
                     op_manager,
@@ -1251,16 +1263,33 @@ enum ReplyClass {
         key: freenet_stdlib::prelude::ContractKey,
     },
     NotFound,
+    /// A `Subscribed` that names a contract other than the one requested.
+    /// Handled like `NotFound` (try the next peer), labelled as a failure.
+    WrongKey,
     /// Any reply that shouldn't be a terminal for the originator
     /// (e.g., a `Request`, `Unsubscribe`, or `ForwardingAck`). These
     /// indicate a classification bug upstream and are surfaced as errors.
     Unexpected,
 }
 
-fn classify_reply(msg: &NetMessage) -> ReplyClass {
+/// `requested` is the contract the request was for. A `Subscribed` for any
+/// other key is a failed attempt (classified like a peer that could not serve
+/// the request), so the caller advances to the next candidate and nothing is
+/// installed under the reply's key.
+fn classify_reply(requested: &ContractInstanceId, msg: &NetMessage) -> ReplyClass {
     match msg {
         NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response { result, .. })) => {
             match result {
+                SubscribeMsgResult::Subscribed { key }
+                    if !reply_key_matches_request(requested, key) =>
+                {
+                    tracing::warn!(
+                        requested = %requested,
+                        reply_key = %key,
+                        "subscribe: reply key differs from the requested key; treating as a failed attempt"
+                    );
+                    ReplyClass::WrongKey
+                }
                 SubscribeMsgResult::Subscribed { key } => ReplyClass::Subscribed { key: *key },
                 SubscribeMsgResult::NotFound => ReplyClass::NotFound,
             }
@@ -2342,6 +2371,30 @@ async fn relay_subscribe_forward_once(
     };
 
     match reply {
+        // A `Subscribed` for another contract is a failed attempt, not a
+        // success to bubble upstream or to form a host from.
+        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+            result: SubscribeMsgResult::Subscribed { key },
+            ..
+        })) if !reply_key_matches_request(&instance_id, &key) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                %instance_id,
+                reply_key = %key,
+                target = %next_addr,
+                phase = "relay_subscribe_reply_key_mismatch",
+                "SUBSCRIBE relay: downstream replied for a different key; treating as NotFound"
+            );
+            recorder.record_attempt(
+                Some(&next_hop),
+                crate::operations::route_attempt::AttemptFailure::WrongReply,
+                // Attributable even for a renewal: only NotFound is exempt.
+                true,
+            );
+            SubscribeForwardOutcome::NotFound {
+                hop_count: our_depth,
+            }
+        }
         NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
             result: SubscribeMsgResult::Subscribed { key },
             hop_count: downstream_hop_count,
@@ -2792,6 +2845,74 @@ mod tests {
         );
     }
 
+    /// The instance id the request was for, read from the reply envelope
+    /// (a normal reply carries the requested id there).
+    fn envelope_instance(msg: &NetMessage) -> ContractInstanceId {
+        match msg {
+            NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                instance_id, ..
+            })) => *instance_id,
+            _ => ContractInstanceId::new([0u8; 32]),
+        }
+    }
+
+    /// A `Subscribed` carrying another key is a failed attempt, never a
+    /// success: the driver advances and installs nothing under that key.
+    #[test]
+    fn classify_reply_subscribed_for_another_key_is_wrong_key() {
+        use freenet_stdlib::prelude::{CodeHash, ContractKey};
+        let requested = ContractInstanceId::new([3u8; 32]);
+        let other = ContractKey::from_id_and_code(
+            ContractInstanceId::new([8u8; 32]),
+            CodeHash::new([4u8; 32]),
+        );
+        let msg = NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+            id: fresh_tx(),
+            instance_id: requested,
+            result: SubscribeMsgResult::Subscribed { key: other },
+            hop_count: 0,
+        }));
+        assert!(matches!(
+            classify_reply(&requested, &msg),
+            ReplyClass::WrongKey
+        ));
+    }
+
+    /// Source pins: the originator classifies against the requested id, and
+    /// the relay checks the key before it bubbles a `Subscribed` upstream or
+    /// credits the hop.
+    #[test]
+    fn reply_key_comparison_is_applied_by_every_subscribe_consumer() {
+        let src = include_str!("op_ctx_task.rs");
+        let src = src.split("#[cfg(test)]").next().expect("production source");
+        // Comments stripped, so commented-out code does not satisfy a pin.
+        let src = crate::contract::source_pin_util::strip_comments(src);
+        let src = src.as_str();
+        assert!(
+            src.contains("classify_reply(&instance_id, &reply)"),
+            "the originator must classify against the requested instance id"
+        );
+        let classify = &src[src
+            .find("fn classify_reply(requested: &ContractInstanceId")
+            .expect("classify_reply")..];
+        assert!(
+            classify[..classify.find("\n}\n").unwrap()]
+                .contains("reply_key_matches_request(requested, key)"),
+            "classify_reply must compare the reply key with the requested key"
+        );
+        let relay = &src[src
+            .find("async fn relay_subscribe_forward_once(")
+            .expect("relay forward")..];
+        let relay = &relay[..relay.find("\n}\n").unwrap()];
+        let guard = relay
+            .find("reply_key_matches_request(&instance_id, &key)")
+            .expect("the relay must compare the reply key");
+        let credit = relay
+            .find("RouteOutcome::SuccessUntimed")
+            .expect("the relay credits a successful hop");
+        assert!(guard < credit, "the comparison must come before the credit");
+    }
+
     #[test]
     fn classify_reply_subscribed() {
         use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
@@ -2806,9 +2927,9 @@ mod tests {
             result: SubscribeMsgResult::Subscribed { key },
             hop_count: 0,
         }));
-        match classify_reply(&msg) {
+        match classify_reply(&envelope_instance(&msg), &msg) {
             ReplyClass::Subscribed { key: got } => assert_eq!(got, key),
-            other @ (ReplyClass::NotFound | ReplyClass::Unexpected) => {
+            other @ (ReplyClass::NotFound | ReplyClass::WrongKey | ReplyClass::Unexpected) => {
                 panic!("expected Subscribed, got {other:?}")
             }
         }
@@ -2824,7 +2945,10 @@ mod tests {
             result: SubscribeMsgResult::NotFound,
             hop_count: 0,
         }));
-        assert!(matches!(classify_reply(&msg), ReplyClass::NotFound));
+        assert!(matches!(
+            classify_reply(&envelope_instance(&msg), &msg),
+            ReplyClass::NotFound
+        ));
     }
 
     /// Regression pin: the SUBSCRIBE bubble-up path MUST preserve the
@@ -2851,7 +2975,10 @@ mod tests {
                 hop_count: hc,
             }));
             assert!(
-                matches!(classify_reply(&msg), ReplyClass::Subscribed { .. }),
+                matches!(
+                    classify_reply(&envelope_instance(&msg), &msg),
+                    ReplyClass::Subscribed { .. }
+                ),
                 "Subscribed with hop_count={hc} must still classify"
             );
             // Destructure the message to assert the field was preserved.
@@ -2877,7 +3004,10 @@ mod tests {
                 hop_count: hc,
             }));
             assert!(
-                matches!(classify_reply(&msg), ReplyClass::NotFound),
+                matches!(
+                    classify_reply(&envelope_instance(&msg), &msg),
+                    ReplyClass::NotFound
+                ),
                 "NotFound with hop_count={hc} must still classify"
             );
             match msg {
@@ -2905,7 +3035,10 @@ mod tests {
             visited: super::VisitedPeers::new(&tx),
             is_renewal: false,
         }));
-        assert!(matches!(classify_reply(&msg), ReplyClass::Unexpected));
+        assert!(matches!(
+            classify_reply(&envelope_instance(&msg), &msg),
+            ReplyClass::Unexpected
+        ));
     }
 
     #[test]
@@ -2914,7 +3047,10 @@ mod tests {
         // a routing bug upstream; classifier must surface it.
         let tx = Transaction::new::<ConnectMsg>();
         let msg = NetMessage::V1(NetMessageV1::Aborted(tx));
-        assert!(matches!(classify_reply(&msg), ReplyClass::Unexpected));
+        assert!(matches!(
+            classify_reply(&envelope_instance(&msg), &msg),
+            ReplyClass::Unexpected
+        ));
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -4917,6 +5053,149 @@ mod route_attempt_driver_tests {
         }
     }
 
+    fn wrong_key(msg: &NetMessage, instance_id: ContractInstanceId) -> NetMessage {
+        let other = ContractInstanceId::new([0xEEu8; 32]);
+        assert_ne!(other, instance_id);
+        NetMessage::from(SubscribeMsg::Response {
+            id: *msg.id(),
+            instance_id,
+            result: SubscribeMsgResult::Subscribed {
+                key: freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                    other,
+                    freenet_stdlib::prelude::CodeHash::new([9u8; 32]),
+                ),
+            },
+            hop_count: 1,
+        })
+    }
+
+    /// A `Subscribed` naming another contract is the peer's own fault, so it is
+    /// labelled `WrongReply` on the originator path even for a renewal, where
+    /// a NotFound stays exempt.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_wrong_key_reply_is_labelled_even_on_renewal() {
+        for (label, is_renewal) in [("sub-wk-renewal", true), ("sub-wk-plain", false)] {
+            let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
+            let instance_id = ContractInstanceId::new([52u8; 32]);
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Subscribe,
+                move |i, msg, _| Step {
+                    hop: None,
+                    answer: Answer::Reply(if i == 0 {
+                        wrong_key(msg, instance_id)
+                    } else {
+                        subscribed(msg, instance_id)
+                    }),
+                },
+            );
+            let _ = run_subscribe(&op_manager, instance_id, is_renewal, peers[0].clone())
+                .await
+                .expect("driver returns an outcome");
+            let failures = failed_addrs(&op_manager);
+            assert_eq!(
+                failures.len(),
+                1,
+                "{label}: wrong-key reply labelled: {failures:?}"
+            );
+            assert_eq!(
+                op_manager.ring.wrong_reply_route_failure_count(
+                    crate::node::network_status::OpType::Subscribe
+                ),
+                1,
+                "{label}: labelled as WrongReply"
+            );
+        }
+    }
+
+    /// Relay side of the same rule: a renewal's wrong-key reply is labelled,
+    /// a renewal's NotFound is not.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_wrong_key_reply_is_labelled_on_renewal_but_not_found_is_not() {
+        for (label, wrong, is_renewal) in [
+            ("sub-relay-wk-renewal", true, true),
+            ("sub-relay-wk-plain", true, false),
+            ("sub-relay-nf-renewal", false, true),
+        ] {
+            let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
+            let instance_id = ContractInstanceId::new([53u8; 32]);
+            let upstream = peers[0].socket_addr().unwrap();
+            let sent_upstream: std::sync::Arc<std::sync::Mutex<Vec<NetMessage>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sent_upstream_in = sent_upstream.clone();
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Subscribe,
+                move |_, msg, target| {
+                    if target == Some(upstream) {
+                        sent_upstream_in.lock().unwrap().push(msg.clone());
+                    }
+                    if !is_request(msg) || target == Some(upstream) {
+                        return Step {
+                            hop: None,
+                            answer: Answer::DropWaiter,
+                        };
+                    }
+                    Step {
+                        hop: None,
+                        answer: Answer::Reply(if wrong {
+                            wrong_key(msg, instance_id)
+                        } else {
+                            not_found(msg, instance_id)
+                        }),
+                    }
+                },
+            );
+            let _relay_result = drive_relay_subscribe(
+                &op_manager,
+                Transaction::new::<SubscribeMsg>(),
+                instance_id,
+                3,
+                VisitedPeers::new(&Transaction::new::<SubscribeMsg>()),
+                is_renewal,
+                upstream,
+            )
+            .await;
+            // Let the stubbed event loop record the relay's last send.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let failures = failed_addrs(&op_manager);
+            if wrong {
+                assert!(!failures.is_empty(), "{label}: wrong-key reply labelled");
+                assert!(
+                    op_manager.ring.wrong_reply_route_failure_count(
+                        crate::node::network_status::OpType::Subscribe
+                    ) >= 1,
+                    "{label}: labelled as WrongReply"
+                );
+                assert!(!failures.contains(&upstream), "{label}: {failures:?}");
+                // The relay answers upstream with NotFound, never the
+                // downstream's `Subscribed` for another contract.
+                let sent = sent_upstream.lock().unwrap();
+                let results: Vec<_> = sent
+                    .iter()
+                    .filter_map(|m| match m {
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                            result,
+                            ..
+                        })) => Some(result.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    !results.is_empty()
+                        && results
+                            .iter()
+                            .all(|r| matches!(r, SubscribeMsgResult::NotFound)),
+                    "{label}: upstream must get NotFound, got {results:?}"
+                );
+            } else {
+                assert!(failures.is_empty(), "{label}: {failures:?}");
+            }
+        }
+    }
+
     /// #5657 item 4, relay side: `relay_subscribe_forward_once`'s send-failure
     /// arm blames only a disconnect of its own hop. A local callback drop and a
     /// disconnect of some other peer label nothing.
@@ -5075,6 +5354,28 @@ mod route_attempt_driver_tests {
         );
     }
 
+    /// Source pin: a wrong-key reply stays attributable on both paths, so the
+    /// renewal exemption (`!is_renewal`) applies only to NotFound.
+    #[test]
+    fn wrong_key_label_is_not_gated_on_renewal() {
+        use crate::operations::route_attempt::driver_test_support::production_fn_body;
+        let src = include_str!("op_ctx_task.rs");
+        let fwd = production_fn_body(src, "async fn relay_subscribe_forward_once(");
+        let at = fwd
+            .find("AttemptFailure::WrongReply,")
+            .expect("relay WrongReply");
+        let call = &fwd[at..at + 200.min(fwd.len() - at)];
+        assert!(
+            !call.contains("is_renewal"),
+            "relay WrongReply gated on renewal"
+        );
+        let body = production_fn_body(src, "async fn drive_client_subscribe_inner(");
+        assert!(
+            body.contains("wrong_key || !is_renewal,"),
+            "originator WrongReply must stay attributable on renewals"
+        );
+    }
+
     /// Source pin: the subscribe driver labels every non-success arm through
     /// its recorder, gates the wire-error label on `PeerDisconnected`, and
     /// never treats a `Subscribed` reply as existence proof.
@@ -5098,7 +5399,9 @@ mod route_attempt_driver_tests {
                 "full_length_deadline,",
                 "let full_length_deadline = attempt_timeout >= OPERATION_TTL;",
             ),
-            ("AttemptFailure::NotFound,", "!is_renewal,", "!is_renewal,"),
+            // The label is `NotFound`, or `WrongReply` for a reply naming another
+            // contract; both go through this one call.
+            ("AttemptFailure::NotFound", "!is_renewal,", "!is_renewal,"),
         ] {
             assert_eq!(
                 body.matches(failure).count(),
