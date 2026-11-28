@@ -2133,18 +2133,21 @@ fn freenet_main() -> anyhow::Result<()> {
         // ConfigPaths, which creates them (and has no default in debug builds).
         Some(Command::Service(ServiceCommand::UrlHandler(cmd))) => cmd.run(),
         Some(Command::Service(cmd)) => {
-            // Build only ConfigPaths (directory layout), not the full Config
-            // which triggers a remote gateway fetch that fails on fresh
-            // installs or before the network is ready (see #3717).
-            let config_paths =
-                std::sync::Arc::new(cli.config.config_paths.build(cli.config.id.as_deref())?);
-
+            // Build ConfigPaths lazily only for service subcommands that read
+            // node config/data directories (Status, Disable, Enable, Report).
+            // Commands like `sudo freenet service install --system` must not
+            // eagerly create root-owned 0o700 data directories inside $HOME
+            // before their own handler runs (see #3717).
             cmd.run(
                 build_info::VERSION,
                 build_info::GIT_COMMIT,
                 build_info::GIT_DIRTY,
                 build_info::BUILD_TIMESTAMP,
-                config_paths,
+                || {
+                    Ok(std::sync::Arc::new(
+                        cli.config.config_paths.build(cli.config.id.as_deref())?,
+                    ))
+                },
             )
         }
         Some(Command::Update(cmd)) => {
@@ -3543,6 +3546,43 @@ mod tests {
         }
     }
 
+    /// Guard for tests that temporarily change `umask(2)`. Serializes all
+    /// `ScopedUmask` callers in this test binary via a process-wide mutex and
+    /// restores the previous mask on drop (including on panic).
+    ///
+    /// Note: `umask(2)` is process-global on Linux (and POSIX), so this only
+    /// serializes tests that opt in via `ScopedUmask`, and nested calls on the
+    /// same thread would deadlock.
+    #[cfg(unix)]
+    pub(crate) struct ScopedUmask {
+        prior: libc::mode_t,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl ScopedUmask {
+        pub(crate) fn new(mask: libc::mode_t) -> Self {
+            static UMASK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = UMASK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SAFETY: `umask(2)` is a thread-safe POSIX syscall and `UMASK_TEST_LOCK`
+            // serializes all umask-mutating tests in this binary.
+            let prior = unsafe { libc::umask(mask) };
+            Self { prior, _lock: lock }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ScopedUmask {
+        fn drop(&mut self) {
+            // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
+            unsafe {
+                libc::umask(self.prior);
+            }
+        }
+    }
+
     /// Regression test for issue #4196: a plain `File::create` from
     /// inside a `tokio::spawn`'d task on a tokio worker thread must
     /// land at mode `0o600` after `set_secure_umask` runs, even though
@@ -3557,12 +3597,9 @@ mod tests {
 
         // Force a permissive baseline umask so we are actually testing
         // that `set_secure_umask` tightens it (not that the test
-        // harness already happened to start at 0o077). Capture the
-        // prior value so we can restore it before returning — leaking
-        // a tight umask into the rest of the test binary would mask
-        // bugs in other tests' file-permission assertions.
-        // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
-        let prior = unsafe { libc::umask(0o022) };
+        // harness already happened to start at 0o077). `ScopedUmask`
+        // serializes umask-mutating tests and restores the prior mask on drop.
+        let _umask_guard = ScopedUmask::new(0o022);
 
         // Sanity-check the baseline by creating a file BEFORE
         // tightening: under `umask(0o022)` it should land at `0o644`.
@@ -3621,16 +3658,13 @@ mod tests {
             .mode()
             & 0o777;
 
-        // Restore the prior umask on the test-runner thread BEFORE
-        // asserting so a failure does not leak a tightened mask into
-        // subsequent tests. We deliberately do NOT restore on the
-        // tokio worker threads: macOS umask is per-thread, but the
-        // runtime is dropped at the end of this block, so the worker
-        // threads exit before any other test can observe their state.
-        // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
-        unsafe {
-            libc::umask(prior);
-        }
+        // Restore the prior umask BEFORE asserting (via ScopedUmask::drop) so
+        // a failure does not leak a tightened mask into subsequent tests. We
+        // deliberately do NOT restore on the tokio worker threads: macOS umask
+        // is per-thread, but the runtime is dropped at the end of this block,
+        // so the worker threads exit before any other test can observe their
+        // state.
+        drop(_umask_guard);
 
         assert_eq!(
             worker_file_mode, 0o600,
