@@ -26695,10 +26695,20 @@ fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool) {
         run.crash_packets_dropped > 0,
         "premise: the crashes blocked traffic"
     );
-    assert!(
-        run.undelivered_attempts > 0,
-        "premise: an attempt was seen to end undelivered, not just packets dropped"
-    );
+    if streaming {
+        assert!(
+            run.undelivered_attempts > 0,
+            "premise: an attempt was seen to end undelivered, not just packets dropped"
+        );
+    } else {
+        // A non-streaming attempt on a dead peer times out (ambiguous) and the
+        // retry goes to the other dead peer, which times out too, so no attempt
+        // is seen as undelivered; the PUT must still fail.
+        assert!(
+            run.retry_advances > 0,
+            "premise: the first attempt failed and the PUT advanced to the other peer"
+        );
+    }
     assert!(
         run.remote_hosts.is_empty(),
         "premise: every peer is dead, so none can hold the contract: {:?}",
