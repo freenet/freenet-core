@@ -567,6 +567,7 @@ async fn drive_client_put_inner(
                     .min(MAX_PEER_ADVANCEMENTS_NON_STREAMING),
             ) {
                 Some((next_target, _next_addr)) => {
+                    crate::config::GlobalTestMetrics::record_put_retry_advance();
                     self.current_target = next_target;
                     AdvanceOutcome::Next
                 }

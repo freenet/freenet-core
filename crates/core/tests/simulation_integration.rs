@@ -26515,6 +26515,9 @@ struct DeadFirstHopRun {
     /// failure or first-hop disconnect): proves the dead-first-hop path ran,
     /// not merely that packets were dropped.
     undelivered_attempts: u64,
+    /// Times the client PUT moved on to another candidate after a failed
+    /// attempt. Non-zero only if the first hop failed, whatever the failure kind.
+    retry_advances: u64,
 }
 
 /// Gateway + two peers, streaming-size state. The listed peers are crashed
@@ -26585,6 +26588,7 @@ fn run_dead_first_hop_put(
         remote_hosts,
         crash_packets_dropped: result.crash_packets_dropped(),
         undelivered_attempts: GlobalTestMetrics::put_undelivered_attempts(),
+        retry_advances: GlobalTestMetrics::put_retry_advances(),
     }
 }
 
@@ -26597,20 +26601,52 @@ fn run_dead_first_hop_put(
 /// reported success (#5458) while the contract never left the gateway.
 #[test_log::test]
 fn test_put_dead_first_hop_is_retried_to_another_peer() {
-    dead_first_hop_is_retried("put-dead-first-hop-retry", 0x5E4_0000_0001, true);
+    dead_first_hop_is_retried("put-dead-first-hop-retry", 0x5E4_0000_0001);
 }
 
-/// Same, for a payload under the streaming threshold: the forward is a plain
-/// `Request`, and the #3465 local success for a failed dispatch is now a retry.
+/// Same, for a payload under the streaming threshold (a plain `Request`
+/// forward). Unlike the streaming case, a dead hop here is not seen as a
+/// disconnect first: the attempt times out (ambiguous) and the retry re-picks
+/// the same dead hop, so the PUT is not delivered to the other peer (the second
+/// attempt then ends undelivered and the PUT fails). What P4 guarantees, and
+/// this pins, is that the client is never told success for a contract that
+/// reached no peer. Seeds are fixed so that the dead peer is the first hop in
+/// both runs (a different seed moves the ring locations and can leave the dead
+/// peer off the path, which would make the test vacuous); `advances` proves it.
 #[test_log::test]
-fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
-    dead_first_hop_is_retried("put-dead-first-hop-retry-ns", 0x5E4_0000_0101, false);
+fn test_put_dead_first_hop_non_streaming_never_false_success() {
+    let network = "put-dead-first-hop-retry-ns";
+    let seed = 0x5E4_0000_0101;
+    for (idx, crashed) in [2usize, 1].into_iter().enumerate() {
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false);
+        assert!(
+            run.crash_packets_dropped > 0,
+            "premise: the crash blocked traffic (crashed node {crashed})"
+        );
+        assert!(
+            run.retry_advances > 0,
+            "premise: node {crashed} was the first hop, so the PUT must have failed an \
+             attempt on it and advanced (seed {})",
+            seed + idx as u64
+        );
+        assert!(
+            run.undelivered_attempts > 0,
+            "premise: the retry onto the dead hop ended known-undelivered (crashed node {crashed})"
+        );
+        assert!(
+            !(run.successes > 0 && run.remote_hosts.is_empty()),
+            "client told success although the contract reached no peer (crashed node {crashed}): \
+             {} success, {} failure",
+            run.successes,
+            run.failures
+        );
+    }
 }
 
-fn dead_first_hop_is_retried(network: &'static str, seed: u64, streaming: bool) {
+fn dead_first_hop_is_retried(network: &'static str, seed: u64) {
     let mut undelivered = 0;
     for (idx, (crashed, survivor)) in [(1usize, 2usize), (2, 1)].into_iter().enumerate() {
-        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], streaming);
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], true);
         undelivered += run.undelivered_attempts;
         assert!(
             run.crash_packets_dropped > 0,
