@@ -26499,7 +26499,7 @@ fn test_every_origins_second_large_put_starts() {
 }
 
 // =============================================================================
-// Client PUT whose first hop is dead after the local store (P4)
+// Client PUT whose first hop is dead after the local store
 // =============================================================================
 
 /// What a dead-first-hop PUT scenario ended with.
@@ -26592,8 +26592,10 @@ fn run_dead_first_hop_put(
     }
 }
 
-/// P4 test 1: the first hop is dead, so the forward never leaves the node. The
+/// The first hop is dead, so the forward never leaves the node. The
 /// PUT must be retried to the other peer and the contract must reach it.
+/// Red before the fix: this streaming test (disconnect hook, raised advancement
+/// cap).
 ///
 /// Run twice, crashing each peer in turn: whichever one the PUT picks first is
 /// dead in exactly one of the runs, so the dead-first-hop case is exercised
@@ -26605,7 +26607,8 @@ fn test_put_dead_first_hop_is_retried_to_another_peer() {
 }
 
 /// Same, for a payload under the streaming threshold (a plain `Request`
-/// forward). A dead hop here is not seen as a disconnect first: the attempt
+/// forward). Red before the fix: reverting the first-pick exclusion of a
+/// timed-out hop (`RetryDriver::on_attempt_timed_out`) re-picks the dead hop. A dead hop here is not seen as a disconnect first: the attempt
 /// times out (ambiguous), and the timed-out hop is excluded from the next
 /// attempt's first pick (`RetryDriver::on_attempt_timed_out`), so the retry
 /// reaches the surviving peer and the contract is held there (before, the
@@ -26677,13 +26680,17 @@ fn dead_first_hop_is_retried(network: &'static str, seed: u64) {
     );
 }
 
-/// P4 test 2: no peer can be reached. The contract is stored locally and goes
-/// nowhere, so the client must be told the PUT failed, not that it succeeded.
+/// No peer can be reached. The contract is stored locally and goes nowhere, so
+/// the client must be told the PUT failed, not that it succeeded. Red before
+/// the fix: the streaming test (it reported the #5458 local success).
 #[test_log::test]
 fn test_put_no_reachable_peer_reports_failure_not_success() {
     no_reachable_peer_fails("put-no-reachable-peer", 0x5E4_0000_0010, true);
 }
 
+/// Non-regression guard, NOT a red-before test: a non-streaming PUT that
+/// exhausts every peer was already an error on main (the #5458 local success is
+/// streaming-only). It keeps that from widening.
 #[test_log::test]
 fn test_put_no_reachable_peer_reports_failure_not_success_non_streaming() {
     no_reachable_peer_fails("put-no-reachable-peer-ns", 0x5E4_0000_0110, false);
