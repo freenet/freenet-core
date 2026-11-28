@@ -7848,8 +7848,8 @@ mod tests {
         assert!(undelivered.contains("stored locally"));
     }
 
-    /// The pure decision at its boundaries: the ceiling is what is left of the
-    /// shared budget, and no attempt starts with less than one inactivity window.
+    /// A same-peer infra retry re-plans the ceiling from the clock, and ends
+    /// the PUT once the shared budget is spent.
     #[test]
     fn replan_streaming_ceiling_shrinks_and_exhausts() {
         let sec = std::time::Duration::from_secs;
@@ -7867,6 +7867,8 @@ mod tests {
         assert_eq!(c, before);
     }
 
+    /// The pure decision at its boundaries: the ceiling is what is left of the
+    /// shared budget, and no attempt starts with less than one inactivity window.
     #[test]
     fn streaming_attempt_plan_boundaries() {
         use crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP as CAP;
