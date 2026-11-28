@@ -1802,53 +1802,69 @@ impl Ring {
                 continue;
             };
 
-            // Get our current interest hashes. NOTE: unlike the pre-Fix-1 loop,
-            // an empty `hashes` does NOT skip the cycle. The InterestSync interest
-            // send is gated on `hashes` per-peer below, but the piggybacked
-            // advertisement-layer re-request (Fix 1) must run for ANY connected
-            // node: every node consults its `neighbor_contracts` view for terminal
-            // GET/SUBSCRIBE advertisement lookups (invariant 5) and Source-1 UPDATE
-            // fan-out, even a pure relay that hosts nothing and has no interests,
-            // so that view must be reconciled on the anti-entropy cadence — else a
-            // dropped retraction leaves a phantom advertised host unhealed
-            // indefinitely. The only gate is having connected peers (below).
-            let hashes = op_manager.interest_manager.get_all_interest_hashes();
-
-            // Get all connected peer addresses (deduplicated)
+            // Get all connected peer addresses and public keys (deduplicated by addr).
+            // NOTE: unlike the pre-Fix-1 loop, an empty interest set does NOT
+            // skip the cycle. The InterestSync send is gated per-peer below,
+            // while the piggybacked advertisement-layer re-request (Fix 1) must
+            // run for ANY connected node: every node consults its
+            // `neighbor_contracts` view for terminal GET/SUBSCRIBE lookups
+            // (invariant 5) and Source-1 UPDATE fan-out, even a pure relay that
+            // hosts nothing and has no interests.
             let connections = ring.connection_manager.get_connections_by_location();
-            let peer_addrs: Vec<std::net::SocketAddr> = {
+            let peers: Vec<(std::net::SocketAddr, crate::transport::TransportPublicKey)> = {
                 let mut seen = HashSet::new();
                 connections
                     .values()
                     .flat_map(|conns| conns.iter())
-                    .filter_map(|conn| conn.location.socket_addr())
-                    .filter(|addr| seen.insert(*addr))
+                    .filter_map(|conn| {
+                        conn.location
+                            .socket_addr()
+                            .map(|addr| (addr, conn.location.pub_key().clone()))
+                    })
+                    .filter(|(addr, _)| seen.insert(*addr))
                     .collect()
             };
 
-            if peer_addrs.is_empty() {
+            if peers.is_empty() {
                 continue;
             }
 
-            let num_peers = peer_addrs.len();
+            let num_peers = peers.len();
             // num_peers >= 1 guaranteed by the is_empty() check above
             let spread_delay = INTEREST_HEARTBEAT_INTERVAL / num_peers as u32;
 
             tracing::debug!(
                 num_peers,
-                num_hashes = hashes.len(),
-                "Interest heartbeat: sending Interests to peers"
+                "Interest heartbeat: starting anti-entropy cycle across peers"
             );
 
             let sender = op_manager.to_event_listener.notifications_sender();
             let mut peers_sent = 0usize;
-            for (i, peer_addr) in peer_addrs.into_iter().enumerate() {
+            for (i, (peer_addr, peer_pub_key)) in peers.into_iter().enumerate() {
+                let use_digests = ring
+                    .connection_manager
+                    .supports_anti_entropy_digests(peer_addr);
+                // Read live `(digest, count)` per peer right before sending
+                // (#5157): `interest_heartbeat` spreads sends across ~5 min,
+                // so a cycle-start snapshot would go stale on any interest
+                // change and cause guaranteed digest misses for every remaining
+                // peer in the cycle. Legacy peers only fetch the full hash list
+                // on demand.
+                let live_interests_digest =
+                    op_manager.interest_manager.current_interest_hashes_digest();
+                let cached_neighbor_digest = op_manager
+                    .neighbor_hosting
+                    .cached_neighbor_digest(&peer_pub_key);
+                let (interest_msg, hosting_msg) = select_heartbeat_messages(
+                    use_digests,
+                    live_interests_digest,
+                    || op_manager.interest_manager.get_all_interest_hashes(),
+                    cached_neighbor_digest,
+                );
+
                 // InterestSync STATE heartbeat: only when we actually have
                 // interest hashes to advertise.
-                if !hashes.is_empty() {
-                    let message = crate::message::InterestMessage::Interests {
-                        hashes: hashes.clone(),
-                    };
+                if let Some(message) = interest_msg {
                     if let Err(e) = sender
                         .send(either::Either::Right(
                             crate::message::NodeEvent::SendInterestMessage {
@@ -1869,41 +1885,18 @@ impl Ring {
                     }
                 }
 
-                // Advertisement-layer anti-entropy (#4642 spec step 1, "Fix 1"),
-                // PIGGYBACKED on the InterestSync heartbeat's cycle / peer / cadence.
-                // Re-request this neighbor's full hosted-contract set; the
-                // `HostingStateResponse` handler REPLACES our view of it, so a
-                // dropped on-connect exchange or a dropped per-eviction retraction
-                // self-heals within one heartbeat interval (both directions, since
-                // every node runs this). ALWAYS sent when the cycle runs —
-                // decoupled from the interest send above, so an advertising-but-not-
-                // interested node (e.g. just-restarted with disk-loaded hosts) still
-                // reconciles. Carried in THIS loop rather than a separate background
-                // task on purpose: an independent task's random initial-delay draw
-                // from the shared `GlobalRng` shifts every seeded simulation's RNG
-                // stream (perturbing routing/topology) and a second per-node timer
-                // adds cross-run determinism surface — reusing this loop keeps the
-                // sim RNG stream byte-identical. It is WASM-free / state-free (only
-                // contract IDs move), so it cannot re-arm the #4440/#4473 summarize
-                // storm.
-                // Best-effort and NON-BLOCKING: `try_send`, never `send().await`.
-                // This is the anti-entropy backstop that heals next cycle, so a
-                // request dropped under backpressure is the DESIGNED behavior — and
-                // it rides the cap-2048 event-loop notification channel (the
-                // #4145/#4231/#4442 wedge channel), which a blocking send inside a
-                // background loop must never stall on (channel-safety rule). Mirrors
-                // the sibling retraction path (`announce_contract_unhosted` uses
-                // `try_notify_node_event`). No `break` on error: shutdown is caught
-                // by the `sleep_or_shutdown` on the spread delay below (and by the
-                // interest `send().await` above), so a dropped/closed send here just
-                // moves on.
+                // Advertisement-layer anti-entropy (#4642 spec step 1, "Fix 1",
+                // upgraded to digest-first in #5157), PIGGYBACKED on the
+                // InterestSync heartbeat's cycle / peer / cadence.
+                // Carried in THIS loop rather than a separate background task on
+                // purpose: reusing this loop keeps the sim RNG stream
+                // byte-identical. Best-effort and NON-BLOCKING: `try_send`.
                 if let Err(e) = sender.try_send(either::Either::Right(
                     crate::message::NodeEvent::SendNetMessage {
                         target: peer_addr,
                         msg: Box::new(crate::message::NetMessage::V1(
                             crate::message::NetMessageV1::NeighborHosting {
-                                message:
-                                    crate::message::NeighborHostingMessage::HostingStateRequest,
+                                message: hosting_msg,
                             },
                         )),
                     },
@@ -1943,7 +1936,7 @@ impl Ring {
                     .to_string(),
                 serde_json::json!({
                     "peers_sent": peers_sent,
-                    "interest_hashes": hashes.len(),
+                    "interest_hashes": op_manager.interest_manager.current_interest_hashes_digest().1,
                 }),
             );
         }
@@ -11057,18 +11050,70 @@ mod futile_repair_wiring_pin {
 /// harness. These source-scrape pins lock that: the re-request rides
 /// `interest_heartbeat`, and it carries only contract IDs (no state), so it can't
 /// re-arm the #4440/#4473 summarize storm.
+/// Pure per-peer message selection for `interest_heartbeat` (#5157).
+///
+/// Decides whether to send digest-first (`InterestsDigest` /
+/// `HostingStateDigestRequest`) or legacy full-set (`Interests` /
+/// `HostingStateRequest`) messages based on the peer's version capability and
+/// whether we hold a cached neighbor hosting digest.
+fn select_heartbeat_messages(
+    use_digests: bool,
+    live_interests_digest: (u64, u32),
+    legacy_hashes: impl FnOnce() -> Vec<u32>,
+    cached_neighbor_digest: Option<(u64, u32)>,
+) -> (
+    Option<crate::message::InterestMessage>,
+    crate::message::NeighborHostingMessage,
+) {
+    let interest_msg = if use_digests {
+        let (digest, count) = live_interests_digest;
+        if count > 0 {
+            Some(crate::message::InterestMessage::InterestsDigest { digest, count })
+        } else {
+            None
+        }
+    } else {
+        let hashes = legacy_hashes();
+        if hashes.is_empty() {
+            None
+        } else {
+            Some(crate::message::InterestMessage::Interests { hashes })
+        }
+    };
+
+    let hosting_msg = if use_digests {
+        if let Some((digest, count)) = cached_neighbor_digest {
+            crate::message::NeighborHostingMessage::HostingStateDigestRequest { digest, count }
+        } else {
+            crate::message::NeighborHostingMessage::HostingStateRequest
+        }
+    } else {
+        crate::message::NeighborHostingMessage::HostingStateRequest
+    };
+
+    (interest_msg, hosting_msg)
+}
+
 #[cfg(test)]
 mod hosting_heartbeat_pin_test {
-    fn extract_interest_heartbeat_body() -> &'static str {
+    use super::select_heartbeat_messages;
+    use crate::message::{InterestMessage, NeighborHostingMessage};
+
+    fn extract_fn_body(fn_head: &str) -> &'static str {
         let src = include_str!("ring.rs");
-        let head = ["async fn ", "interest_heartbeat("].concat();
-        let start = src
-            .find(&head)
-            .expect("`async fn interest_heartbeat(` must exist in ring.rs");
-        let body_open = src[start..].find('{').map(|off| start + off).unwrap();
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod hosting_heartbeat_pin_test {")
+            .expect("hosting_heartbeat_pin_test module must exist");
+        let start = production
+            .find(fn_head)
+            .unwrap_or_else(|| panic!("`{fn_head}` must exist in ring.rs production code"));
+        let body_open = production[start..]
+            .find('{')
+            .map(|off| start + off)
+            .unwrap();
         let mut depth: i32 = 0;
         let mut end = body_open;
-        for (i, ch) in src[body_open..].char_indices() {
+        for (i, ch) in production[body_open..].char_indices() {
             match ch {
                 '{' => depth += 1,
                 '}' => {
@@ -11081,20 +11126,87 @@ mod hosting_heartbeat_pin_test {
                 _ => {}
             }
         }
-        &src[start..end]
+        &production[start..end]
+    }
+
+    fn extract_interest_heartbeat_body() -> &'static str {
+        extract_fn_body(&["async fn ", "interest_heartbeat("].concat())
     }
 
     #[test]
     fn hosting_re_request_is_piggybacked_on_interest_heartbeat() {
         let body = extract_interest_heartbeat_body();
+        let selector = extract_fn_body(&["fn ", "select_heartbeat_messages("].concat());
         assert!(
-            body.contains("HostingStateRequest"),
-            "the advertisement-layer re-request (Fix 1) must be PIGGYBACKED on \
-             `interest_heartbeat` — it must send a `HostingStateRequest` in that \
-             loop. Do NOT move it to a separate task: a task with its own \
-             `GlobalRng` initial-delay draw perturbs the shared seeded RNG stream \
-             the deterministic sim harness depends on."
+            body.contains("select_heartbeat_messages(")
+                && body.contains("supports_anti_entropy_digests(")
+                && body.contains("current_interest_hashes_digest("),
+            "interest_heartbeat must gate digest-first anti-entropy through \
+             supports_anti_entropy_digests, read live current_interest_hashes_digest \
+             inside the peer loop, and route through select_heartbeat_messages (#5157)"
         );
+        assert!(
+            selector.contains("HostingStateRequest")
+                && selector.contains("HostingStateDigestRequest"),
+            "the advertisement-layer re-request (Fix 1 / #5157) must emit \
+             HostingStateRequest (legacy/cold) and HostingStateDigestRequest (warm capable) \
+             piggybacked on `interest_heartbeat`. Do NOT move it to a separate task: \
+             a task with its own `GlobalRng` initial-delay draw perturbs the shared \
+             seeded RNG stream the deterministic sim harness depends on."
+        );
+    }
+
+    #[test]
+    fn select_heartbeat_messages_covers_all_version_and_cache_branches() {
+        // 1. Pre-floor peer with non-empty interests and warm neighbor cache:
+        //    must still send legacy Interests + HostingStateRequest.
+        let (interest, hosting) =
+            select_heartbeat_messages(false, (0x1234, 2), || vec![10, 20], Some((0xabcd, 5)));
+        assert!(matches!(
+            interest,
+            Some(InterestMessage::Interests { ref hashes }) if hashes == &[10, 20]
+        ));
+        assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
+
+        // 2. Pre-floor peer with empty interests: None + HostingStateRequest.
+        let (interest, hosting) =
+            select_heartbeat_messages(false, (0, 0), Vec::new, Some((0xabcd, 5)));
+        assert!(interest.is_none());
+        assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
+
+        // 3. Capable peer with warm neighbor cache and non-empty interests:
+        //    InterestsDigest + HostingStateDigestRequest without touching legacy_hashes.
+        let (interest, hosting) = select_heartbeat_messages(
+            true,
+            (0x1234, 2),
+            || panic!("legacy_hashes must not be called on digest path"),
+            Some((0xabcd, 5)),
+        );
+        assert!(matches!(
+            interest,
+            Some(InterestMessage::InterestsDigest {
+                digest: 0x1234,
+                count: 2
+            })
+        ));
+        assert_eq!(
+            hosting,
+            NeighborHostingMessage::HostingStateDigestRequest {
+                digest: 0xabcd,
+                count: 5
+            }
+        );
+
+        // 4. Capable peer with cold neighbor cache and empty interests:
+        //    None + HostingStateRequest fallback.
+        let (interest, hosting) = select_heartbeat_messages(
+            true,
+            (0, 0),
+            || panic!("legacy_hashes must not be called on digest path"),
+            None,
+        );
+        assert!(interest.is_none());
+        assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
     }
 
     #[test]

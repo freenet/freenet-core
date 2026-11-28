@@ -62,8 +62,9 @@ pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIEN
 // re-export rather than a path through `network_bridge` directly. Mirrors
 // `BROADCAST_STREAM_METRICS` above.
 pub(crate) use network_bridge::p2p_protoc::{
-    BROADCAST_TARGET_LIST_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION, QUIC_NATIVE_MIN_VERSION,
-    SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_broadcast_target_list,
+    ANTI_ENTROPY_DIGEST_MIN_VERSION, BROADCAST_TARGET_LIST_MIN_VERSION,
+    HASH_FIRST_SUMMARIES_MIN_VERSION, QUIC_NATIVE_MIN_VERSION, SUMMARY_FIRST_PUT_MIN_VERSION,
+    version_supports_anti_entropy_digests, version_supports_broadcast_target_list,
     version_supports_hash_first_summaries, version_supports_summary_first_put,
 };
 // The visited-peers bloom gates its index check on the handshake floor (#5994).
@@ -73,6 +74,9 @@ pub(crate) use network_bridge::p2p_protoc::parse_crate_version;
 // non-test build.
 #[cfg(test)]
 pub(crate) use network_bridge::event_loop_notification_channel_with_capacity;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::ANTI_ENTROPY_DIGEST_SHIPPED_IN;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use network_bridge::p2p_protoc::BROADCAST_TARGET_LIST_SHIPPED_IN;
@@ -524,6 +528,10 @@ pub struct NodeConfig {
     /// serialized.
     #[serde(skip)]
     pub(crate) broadcast_target_list_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the digest-first anti-entropy version floor
+    /// ([`ANTI_ENTROPY_DIGEST_MIN_VERSION`], #5157). `None` in production.
+    #[serde(skip)]
+    pub(crate) anti_entropy_digest_floor_override: Option<(u8, u8, u16)>,
     /// Simulation-only: the protocol version this node advertises in its
     /// transport handshakes instead of the real one, so a simulation can
     /// emulate an older peer (`SimNetwork::with_node_advertised_version`).
@@ -962,6 +970,7 @@ impl NodeConfig {
             hash_first_summaries_floor_override: None,
             ack_version_floor_override: None,
             broadcast_target_list_floor_override: None,
+            anti_entropy_digest_floor_override: None,
             advertised_version_override: None,
             quic_native_floor_override: None,
             native_connect_override: None,
@@ -2622,13 +2631,18 @@ where
             // behind that nothing ever removes.
             let Some(result) = op_manager
                 .neighbor_hosting
-                .handle_message_unless_disconnected(&source_pub_key, message.clone(), || {
-                    op_manager
-                        .ring
-                        .connection_manager
-                        .get_peer_by_pub_key(&source_pub_key)
-                        .is_some()
-                })
+                .handle_message_unless_disconnected(
+                    &source_pub_key,
+                    message.clone(),
+                    op_manager.interest_manager.now().into_std(),
+                    || {
+                        op_manager
+                            .ring
+                            .connection_manager
+                            .get_peer_by_pub_key(&source_pub_key)
+                            .is_some()
+                    },
+                )
             else {
                 tracing::debug!(
                     %source,
@@ -4538,280 +4552,31 @@ async fn handle_interest_sync_message(
             );
 
             let peer_key = get_peer_key_from_addr(op_manager, source);
-
-            // Full-replace semantics: the incoming hashes represent the peer's
-            // complete interest set. Remove entries for contracts whose hash is
-            // NOT in the incoming set, then register/refresh the rest.
             if let Some(ref pk) = peer_key {
-                let incoming_hashes: std::collections::HashSet<u32> =
-                    hashes.iter().copied().collect();
-                let current_contracts = op_manager.interest_manager.get_contracts_for_peer(pk);
-
-                // Hash collisions (FNV-1a u32) can cause a stale entry to
-                // survive if its hash collides with a live one. This is the
-                // safe direction — false negatives on removal, not false
-                // positives — and extremely rare in practice.
-                let mut removed = 0usize;
-                for contract in &current_contracts {
-                    let h = contract_hash(contract);
-                    if !incoming_hashes.contains(&h) {
-                        op_manager.interest_manager.remove_peer_interest_for(
-                            contract,
-                            pk,
-                            crate::ring::interest::InterestRemovalCause::InterestsReplace,
-                        );
-                        removed += 1;
-                    }
-                }
-                if removed > 0 {
-                    tracing::debug!(
-                        from = %source,
-                        removed,
-                        "Full-replace: removed stale interest entries"
-                    );
-                }
-            }
-
-            // Find contracts we share interest in
-            let matching = op_manager.interest_manager.get_matching_contracts(&hashes);
-
-            // #5155: resolve the wire form BEFORE building anything, and take
-            // exactly one reading of the version gate (see
-            // `summary_reply_form`). The form still decides the ENCODING and
-            // whether a byte budget applies; since #5238 it no longer decides
-            // WHETHER the reply is bounded — both forms are.
-            let form = summary_reply_form(op_manager, source);
-
-            // Positions in `matching` whose summaries this reply carries, in
-            // the order they are charged against the caps.
-            //
-            // A bounded window that rotates from where the last reply to this
-            // peer stopped, so successive rounds cover the whole set instead of
-            // re-sending the same prefix forever. The resume point is derived
-            // from the last contract id SENT rather than a stored index, which
-            // is what makes it survive contracts being added and removed
-            // between rounds — see `first_index_after`.
-            //
-            // #5238: the digest path is windowed too. #5155 left it whole
-            // because it was bounding BYTES and a digest is 21 of them, but
-            // every entry of either form costs one `summary_if_hosted_or_in_use`
-            // call to produce, and that call is what stormed. Only the LIMIT
-            // differs by form, and only the full-bytes path additionally
-            // charges a byte budget on top (see the loop below).
-            //
-            // #5338: the cap counts entries that COST a summarize call, and the
-            // window is walked up to `MAX_SUMMARY_ENTRIES_PER_MESSAGE`
-            // candidate positions to fill it. `matching` comes from
-            // `contract_hash_index`, which peer interest registrations populate
-            // as well as our own hosting, so it contains contracts we track but
-            // do NOT host; those return `None` through the in-memory gate
-            // without any contract-handler round trip. Charging them a slot
-            // spent a CPU budget on entries that cost no CPU, so convergence
-            // latency for the contracts we can actually advertise scaled with
-            // `|matching|` while the cost being bounded scaled only with the
-            // hosted subset.
-            let summarize_cap = match form {
-                SummaryReplyForm::Digests => MAX_DIGEST_SUMMARIES_PER_REPLY,
-                SummaryReplyForm::FullBytes => MAX_FALLBACK_SUMMARIES_PER_REPLY,
-            };
-            // #5338: keyed by the peer's stable transport key, not by the
-            // address it happens to be reaching us from. Without a resolvable
-            // key there is no identity to rotate against, so the reply takes a
-            // fresh random offset and records nothing — the same degraded mode
-            // an evicted cursor gets, and it only arises for a source we have
-            // no connection entry for, which is also a source whose interest we
-            // do not register above.
-            let window = {
-                let start = peer_key.as_ref().map_or_else(
-                    || {
-                        if matching.is_empty() {
-                            0
-                        } else {
-                            crate::config::GlobalRng::random_range(0..matching.len())
-                        }
-                    },
-                    |pk| {
-                        op_manager
-                            .interest_manager
-                            .begin_summary_window(pk, &matching)
-                    },
-                );
-                crate::ring::interest::rotation_window_indices(
-                    matching.len(),
-                    start,
-                    MAX_SUMMARY_ENTRIES_PER_MESSAGE,
-                )
-            };
-
-            // Register/refresh peer interest for EVERY shared contract, not just
-            // the ones this round summarises. The rotation bounds what we
-            // ADVERTISE; interest bookkeeping decides who is a viable broadcast
-            // target, and rotating it would drop this peer out of the broadcast
-            // set for whatever fell outside the window — turning a bandwidth
-            // bound into missed updates.
-            if let Some(ref pk) = peer_key {
-                for contract in &matching {
-                    // Refresh TTL for existing entries (preserves cached summary).
-                    // Only register new interest if this is a genuinely new entry;
-                    // otherwise register_peer_interest would overwrite the cached
-                    // summary with None, defeating delta optimization.
-                    // One acquisition via the refresh's own bool — see
-                    // `InterestManager::refresh_peer_interest` for why the
-                    // `get_peer_interest(..).is_some()` form it replaces was both
-                    // expensive (it clones the cached summary) and racy. This runs
-                    // per shared contract per heartbeat, so the clone was not free.
-                    if !op_manager
-                        .interest_manager
-                        .refresh_peer_interest(contract, pk)
-                    {
-                        let is_new = op_manager.interest_manager.register_peer_interest_from(
-                            contract,
-                            pk.clone(),
-                            None, // New entry; summary arrives in their Summaries response
-                            false,
-                            crate::ring::interest::InterestRegistrationSource::Interests,
-                        );
-                        if is_new {
-                            // #4359 (MUST-FIX 1): an Interests-sync registration
-                            // makes this peer a viable broadcast target. Flush
-                            // any deferred fresh-contract broadcast so a cold-id
-                            // PUT that gave up with no targets reaches it.
-                            op_manager
-                                .flush_pending_broadcast_on_interest(contract)
-                                .await;
-                        }
-                    }
-                }
-            }
-
-            // Build the summaries this reply carries, in rotation order.
-            // Sized to the WINDOW, not the summarize budget: the vec holds the
-            // free entries too, so `summarize_cap` would under-reserve by up to
-            // the ceiling and reallocate mid-reply (#5338 review D).
-            let mut entries = Vec::with_capacity(window.len());
-            let mut summary_bytes_used = 0usize;
-            let mut last_included: Option<ContractInstanceId> = None;
-            // Entries that cost a `summary_if_hosted_or_in_use` round trip.
-            // This — not `entries.len()` — is what the cap bounds (#5338).
-            let mut summarized = 0usize;
-            for &index in &window {
-                // Checked BEFORE the entry rather than after, so the loop stops
-                // on the round trip that would breach the budget instead of
-                // making it first. A free entry never trips it, which is the
-                // whole point; free entries trailing the last charged one are
-                // simply not reached, keeping the message no larger than the
-                // budget needs it to be.
-                if summarized >= summarize_cap {
-                    break;
-                }
-                let contract = matching[index];
-                // #5155 byte budget. The check is RETROSPECTIVE — it asks
-                // whether the budget is already spent, not whether this entry
-                // would breach it — which is what guarantees the first entry
-                // always goes out and a summary larger than the whole budget
-                // cannot stall the rotation behind it. `entries.is_empty()` is
-                // belt-and-braces: the accumulator only grows once an entry is
-                // pushed, so it is implied today, and it is here so that a
-                // future edit charging bytes for skipped entries cannot turn
-                // this into a reply that carries nothing. See
-                // `MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY`.
-                if form == SummaryReplyForm::FullBytes
-                    && !entries.is_empty()
-                    && summary_bytes_used >= MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY
+                op_manager
+                    .interest_manager
+                    .record_peer_interest_hashes(pk, &hashes);
+                // Post-write ring-membership check (ANT-2026-VLEFNWN1 pattern):
+                // if the peer left the ring while we wrote its cache entry,
+                // evict immediately so a departed peer cannot linger in the LRU.
+                if op_manager
+                    .ring
+                    .connection_manager
+                    .get_peer_by_pub_key(&pk.0)
+                    .is_none()
                 {
-                    break;
+                    op_manager
+                        .interest_manager
+                        .evict_peer_interest_hash_cache(pk);
                 }
-                let hash = contract_hash(&contract);
-                // Only summarize contracts we host or actively serve; phantom
-                // peer-interest contracts (no state, no live subscriber) have
-                // nothing to advertise and their pointless GetSummaryQuery
-                // round-trips were the dominant #4473 storm. See
-                // `summary_if_hosted_or_in_use`.
-                let probe = summary_if_hosted_or_in_use(op_manager, &contract).await;
-                // Charged from the PROBE's own report of what it did, never
-                // re-derived from whether a summary came back: a round trip
-                // that ran and returned nothing cost exactly as much as one
-                // that returned bytes, and must be charged.
-                if probe.summarized {
-                    summarized += 1;
-                }
-                summary_bytes_used += probe.summary.as_ref().map_or(0, |s| s.as_ref().len());
-                entries.push(SummaryEntry::from_summary(hash, probe.summary.as_ref()));
-                last_included = Some(*contract.id());
             }
-
-            // Advance the rotation to what was actually SENT. A budget cut
-            // short of the selected window must not advance past the entries it
-            // dropped, or they wait a full cycle instead of coming next.
-            //
-            // The entry COUNT goes with it (#5181): it is what tells the next
-            // round whether the cycle finished (re-randomise) or merely wrapped
-            // past the last id (resume at 0). Deriving that from the resume
-            // index alone was the bug.
-            //
-            // Known imprecisions, all accepted, none able to skip a contract
-            // permanently — because the window WRAPS and cycles complete, which
-            // is the property doing that work. The random origin defends a
-            // different failure (peer steering) and does not contribute to
-            // non-permanence; the two used to be offered jointly here, which is
-            // how the claim ended up wrong. Several of these end the cycle
-            // EARLY rather than late, so an arc can go unadvertised for an
-            // extra cycle — `SummaryCursor` is explicit that this is not a
-            // safe-direction-only approximation:
-            //
-            // - This advances on send ATTEMPT. The reply is handed to the
-            //   connection afterwards and a send failure is only logged, so a
-            //   dropped reply costs those contracts a cycle. Making it
-            //   delivery-driven would need an ack this exchange does not have.
-            // - Two `Interests` from the same peer handled concurrently both
-            //   read the same start and build the same window, losing one
-            //   round of progress. Reserving the window at read time instead
-            //   would trade that for a worse failure: a budget-cut round would
-            //   then skip everything it did not reach. The duplicate is not
-            //   double-CHARGED — it covers no new distance, so the advance
-            //   check discards it — but the round is still spent.
-            // - Two concurrent replies cut at DIFFERENT lengths by the byte
-            //   budget carry different last ids, so the shorter is not
-            //   recognised as ground the longer already covered.
-            // - Contract CHURN: ids removed from ground already swept while
-            //   others are inserted below the cursor let the count reach the
-            //   set size with current members never advertised this cycle.
-            // - The peer chooses `sorted`, so it chooses the length the count
-            //   is compared against. See `begin_summary_window`'s rustdoc for
-            //   the anti-steering limit this leaves open (#5313).
-            //
-            // #5238: recorded for BOTH forms now. Under #5155 only the
-            // full-bytes path rotated, so only it had a cursor to advance.
-            //
-            // #5338: recorded against the peer's KEY. Keying this by address
-            // discarded the cursor whenever a NATed peer resumed on a new
-            // source port, which sent that peer's rotation back to a random
-            // offset every reconnect.
-            if let (Some(pk), Some(last)) = (peer_key.as_ref(), last_included) {
-                op_manager.interest_manager.record_summary_cursor(
-                    pk,
-                    last,
-                    entries.len(),
-                    &matching,
-                );
-            }
-
-            if entries.is_empty() {
-                None
-            } else {
-                // #5052: the heartbeat reply — MULTI-entry, one per shared
-                // advertised contract, on every `Interests` received. #4965
-                // is the change #5052 anticipated here: this emitter now sends
-                // DIGESTS to a capable peer, and the tag rides the full-bytes
-                // fallback so the per-emitter rollup keeps attributing it.
-                // #5155 bounds the full-bytes side; `form` is the single gate
-                // reading both that bound and this encoding are taken from.
-                Some(summaries_reply_in_form(
-                    form,
-                    entries,
-                    SummariesEmitter::InterestsReply,
-                ))
-            }
+            handle_peer_interests_hashes(
+                op_manager,
+                source,
+                peer_key,
+                PeerHashesInput::Raw(&hashes),
+            )
+            .await
         }
 
         InterestMessage::Summaries { entries, .. } => {
@@ -5900,6 +5665,22 @@ async fn handle_interest_sync_message(
 
             let peer_key = get_peer_key_from_addr(op_manager, source);
 
+            if let Some(ref pk) = peer_key {
+                op_manager
+                    .interest_manager
+                    .apply_peer_interest_changes(pk, &added, &removed);
+                if op_manager
+                    .ring
+                    .connection_manager
+                    .get_peer_by_pub_key(&pk.0)
+                    .is_none()
+                {
+                    op_manager
+                        .interest_manager
+                        .evict_peer_interest_hash_cache(pk);
+                }
+            }
+
             // Handle removals
             if let Some(ref pk) = peer_key {
                 for hash in removed {
@@ -6424,6 +6205,303 @@ async fn handle_interest_sync_message(
             // No response needed
             None
         }
+
+        InterestMessage::InterestsDigest { digest, count } => {
+            tracing::debug!(
+                from = %source,
+                count,
+                digest = format_args!("{digest:#018x}"),
+                "Received InterestsDigest message"
+            );
+            let peer_key = get_peer_key_from_addr(op_manager, source);
+            let Some(ref pk) = peer_key else {
+                tracing::debug!(
+                    from = %source,
+                    "InterestsDigest from unknown peer; ignoring"
+                );
+                return None;
+            };
+            if !op_manager
+                .interest_manager
+                .try_allow_interests_digest_reply(pk)
+            {
+                tracing::debug!(
+                    from = %source,
+                    "InterestsDigest throttled by per-peer rate limit"
+                );
+                return None;
+            }
+            if let Some(cached_view) = op_manager
+                .interest_manager
+                .matching_peer_interest_hashes(pk, digest, count)
+            {
+                return handle_peer_interests_hashes(
+                    op_manager,
+                    source,
+                    peer_key,
+                    PeerHashesInput::Cached(&cached_view),
+                )
+                .await;
+            }
+            tracing::debug!(
+                from = %source,
+                count,
+                "InterestsDigest missed or mismatched cached view; requesting full Interests"
+            );
+            Some(InterestMessage::InterestsRequest)
+        }
+
+        InterestMessage::InterestsRequest => {
+            let peer_key = get_peer_key_from_addr(op_manager, source);
+            let Some(ref pk) = peer_key else {
+                tracing::debug!(
+                    from = %source,
+                    "InterestsRequest from unknown peer; ignoring"
+                );
+                return None;
+            };
+            if !op_manager
+                .interest_manager
+                .try_allow_interests_request_reply(pk)
+            {
+                tracing::debug!(
+                    from = %source,
+                    "InterestsRequest throttled by per-peer rate limit"
+                );
+                return None;
+            }
+            let hashes = op_manager.interest_manager.get_all_interest_hashes();
+            tracing::debug!(
+                from = %source,
+                hash_count = hashes.len(),
+                "Responding to InterestsRequest with full Interests"
+            );
+            Some(InterestMessage::Interests { hashes })
+        }
+    }
+}
+
+/// Borrowed peer interest-hash set passed into [`handle_peer_interests_hashes`].
+/// `Cached` avoids allocating a temporary `HashSet<u32>` on the `InterestsDigest`
+/// hit path by using binary search over the sorted cached slice (#5157).
+enum PeerHashesInput<'a> {
+    Raw(&'a [u32]),
+    Cached(&'a crate::ring::interest::PeerInterestHashView),
+}
+
+/// Shared handler body for `InterestMessage::Interests` and a matched
+/// `InterestMessage::InterestsDigest` (#5157): performs full-replace stale
+/// removal, refreshes TTLs for every shared contract, and builds the bounded
+/// rotating summary reply.
+async fn handle_peer_interests_hashes(
+    op_manager: &Arc<OpManager>,
+    source: SocketAddr,
+    peer_key: Option<crate::ring::interest::PeerKey>,
+    hashes: PeerHashesInput<'_>,
+) -> Option<crate::message::InterestMessage> {
+    use crate::message::{SummariesEmitter, SummaryEntry};
+    use crate::ring::interest::contract_hash;
+
+    // Full-replace semantics: the incoming hashes represent the peer's
+    // complete interest set. Remove entries for contracts whose hash is
+    // NOT in the incoming set, then register/refresh the rest.
+    if let Some(ref pk) = peer_key {
+        let current_contracts = op_manager.interest_manager.get_contracts_for_peer(pk);
+
+        // Hash collisions (FNV-1a u32) can cause a stale entry to survive if
+        // its hash collides with a live one. This is the safe direction (false
+        // negatives on removal, not false positives) and rare in practice.
+        let mut removed = 0usize;
+        match hashes {
+            PeerHashesInput::Cached(view) => {
+                for contract in &current_contracts {
+                    let h = contract_hash(contract);
+                    if !view.contains(h) {
+                        op_manager.interest_manager.remove_peer_interest_for(
+                            contract,
+                            pk,
+                            crate::ring::interest::InterestRemovalCause::InterestsReplace,
+                        );
+                        removed += 1;
+                    }
+                }
+            }
+            PeerHashesInput::Raw(raw) => {
+                let incoming_hashes: std::collections::HashSet<u32> = raw.iter().copied().collect();
+                for contract in &current_contracts {
+                    let h = contract_hash(contract);
+                    if !incoming_hashes.contains(&h) {
+                        op_manager.interest_manager.remove_peer_interest_for(
+                            contract,
+                            pk,
+                            crate::ring::interest::InterestRemovalCause::InterestsReplace,
+                        );
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::debug!(
+                from = %source,
+                removed,
+                "Full-replace: removed stale interest entries"
+            );
+        }
+    }
+
+    // Find contracts we share interest in
+    let matching = match hashes {
+        PeerHashesInput::Cached(view) => op_manager
+            .interest_manager
+            .get_matching_contracts_sorted(view.hashes()),
+        PeerHashesInput::Raw(raw) => op_manager.interest_manager.get_matching_contracts(raw),
+    };
+
+    // #5155: resolve the wire form BEFORE building anything, and take exactly
+    // one reading of the version gate (see `summary_reply_form`). The form
+    // decides the encoding and whether a byte budget applies; since #5238 both
+    // forms are windowed.
+    let form = summary_reply_form(op_manager, source);
+
+    // Positions in `matching` whose summaries this reply carries, in the order
+    // they are charged against the caps.
+    //
+    // A bounded window that rotates from where the last reply to this peer
+    // stopped, so successive rounds cover the whole set instead of re-sending
+    // the same prefix forever. The resume point is derived from the last
+    // contract id SENT rather than a stored index, which survives contract
+    // churn between rounds (see `first_index_after`).
+    //
+    // #5238: the digest path is windowed too because every entry of either
+    // form costs one `summary_if_hosted_or_in_use` call to produce.
+    //
+    // #5338: the cap counts entries that COST a summarize call, and the window
+    // is walked up to `MAX_SUMMARY_ENTRIES_PER_MESSAGE` candidate positions to
+    // fill it (unhosted tracked contracts return `None` through the in-memory
+    // gate at zero CPU cost).
+    let summarize_cap = match form {
+        SummaryReplyForm::Digests => MAX_DIGEST_SUMMARIES_PER_REPLY,
+        SummaryReplyForm::FullBytes => MAX_FALLBACK_SUMMARIES_PER_REPLY,
+    };
+    // #5338: keyed by the peer's stable transport key, not by its ephemeral
+    // address. Without a resolvable key, fall back to a fresh random offset.
+    let window = {
+        let start = peer_key.as_ref().map_or_else(
+            || {
+                if matching.is_empty() {
+                    0
+                } else {
+                    crate::config::GlobalRng::random_range(0..matching.len())
+                }
+            },
+            |pk| {
+                op_manager
+                    .interest_manager
+                    .begin_summary_window(pk, &matching)
+            },
+        );
+        crate::ring::interest::rotation_window_indices(
+            matching.len(),
+            start,
+            MAX_SUMMARY_ENTRIES_PER_MESSAGE,
+        )
+    };
+
+    // Register/refresh peer interest for EVERY shared contract, not just the
+    // ones this round summarizes. The rotation bounds what we advertise;
+    // interest bookkeeping decides who is a viable broadcast target, and
+    // rotating it would drop this peer out of the broadcast set for whatever
+    // fell outside the window.
+    if let Some(ref pk) = peer_key {
+        for contract in &matching {
+            // Refresh TTL for existing entries (preserves cached summary).
+            // Only register new interest if this is a genuinely new entry;
+            // otherwise register_peer_interest would overwrite the cached
+            // summary with None, defeating delta optimization. Uses a single
+            // acquisition via `refresh_peer_interest` to avoid cloning the
+            // cached summary per heartbeat.
+            if !op_manager
+                .interest_manager
+                .refresh_peer_interest(contract, pk)
+            {
+                let is_new = op_manager.interest_manager.register_peer_interest_from(
+                    contract,
+                    pk.clone(),
+                    None, // New entry; summary arrives in their Summaries response
+                    false,
+                    crate::ring::interest::InterestRegistrationSource::Interests,
+                );
+                if is_new {
+                    // #4359 (MUST-FIX 1): an Interests-sync registration makes
+                    // this peer a viable broadcast target. Flush any deferred
+                    // fresh-contract broadcast so a cold-id PUT reaches it.
+                    op_manager
+                        .flush_pending_broadcast_on_interest(contract)
+                        .await;
+                }
+            }
+        }
+    }
+
+    // Build the summaries this reply carries, in rotation order. Sized to the
+    // window, not `summarize_cap`, because free entries also go into `entries`
+    // (#5338 review D).
+    let mut entries = Vec::with_capacity(window.len());
+    let mut summary_bytes_used = 0usize;
+    let mut last_included: Option<ContractInstanceId> = None;
+    // Entries that cost a `summary_if_hosted_or_in_use` round trip (#5338).
+    let mut summarized = 0usize;
+    for &index in &window {
+        // Checked BEFORE the entry so we stop on the round trip that would
+        // breach the budget instead of making it first.
+        if summarized >= summarize_cap {
+            break;
+        }
+        let contract = matching[index];
+        // #5155 byte budget: retrospective check so the first entry always goes
+        // out and a single large summary cannot stall the rotation behind it.
+        // `entries.is_empty()` is load-bearing belt-and-braces so a future edit
+        // charging skipped entries cannot produce an empty reply.
+        if form == SummaryReplyForm::FullBytes
+            && !entries.is_empty()
+            && summary_bytes_used >= MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY
+        {
+            break;
+        }
+        let hash = contract_hash(&contract);
+        // Only summarize contracts we host or actively serve (#4473).
+        let probe = summary_if_hosted_or_in_use(op_manager, &contract).await;
+        // Charged from the probe's own report of what it did, never re-derived
+        // from whether a summary came back.
+        if probe.summarized {
+            summarized += 1;
+        }
+        summary_bytes_used += probe.summary.as_ref().map_or(0, |s| s.as_ref().len());
+        entries.push(SummaryEntry::from_summary(hash, probe.summary.as_ref()));
+        last_included = Some(*contract.id());
+    }
+
+    // Advance the rotation to what was actually SENT, recording the entry count
+    // alongside the last id (#5181, #5238, #5313, #5338) keyed by peer pubkey
+    // so NAT port changes preserve rotation progress. Accepted imprecisions
+    // (send-attempt advance, concurrent duplicate rounds, byte-budget cut
+    // differences, churn, peer-chosen set size) can end a cycle early but never
+    // permanently skip a contract because the window wraps.
+    if let (Some(pk), Some(last)) = (peer_key.as_ref(), last_included) {
+        op_manager
+            .interest_manager
+            .record_summary_cursor(pk, last, entries.len(), &matching);
+    }
+
+    if entries.is_empty() {
+        None
+    } else {
+        Some(summaries_reply_in_form(
+            form,
+            entries,
+            SummariesEmitter::InterestsReply,
+        ))
     }
 }
 
@@ -7185,27 +7263,70 @@ mod tests {
              would re-admit phantom stateless contracts"
         );
 
-        // Slice the periodic arms = handler start .. the ResyncRequest arm.
-        let handler_start = src
+        // Restrict every scrape to production source so no needle can ever
+        // self-match this test's own literals (`bug-prevention-patterns.md`).
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("test module must be locatable");
+
+        let handler_start = production
             .find("async fn handle_interest_sync_message(")
-            .expect("handle_interest_sync_message not found");
-        let resync_off = src[handler_start..]
+            .expect("handle_interest_sync_message not found in production code");
+        let handler_end = handler_start
+            + production[handler_start..]
+                .find("\n}\n")
+                .expect("handle_interest_sync_message body end not found");
+        let handler_body = &production[handler_start..handler_end];
+
+        let resync_off = handler_body
             .find("InterestMessage::ResyncRequest")
             .expect("ResyncRequest arm not found");
-        let periodic_arms = &src[handler_start..handler_start + resync_off];
+        let digest_off = handler_body
+            .find("InterestMessage::InterestsDigest")
+            .expect("InterestsDigest arm not found");
+        // Periodic arms = everything before ResyncRequest PLUS the appended
+        // InterestsDigest / InterestsRequest arms after ResyncResponse.
+        let periodic_pre_resync = &handler_body[..resync_off];
+        let periodic_post_resync = &handler_body[digest_off..];
+
+        let interests_helper_start = production
+            .find("async fn handle_peer_interests_hashes(")
+            .expect("handle_peer_interests_hashes helper not found in production code");
+        let interests_helper_end = interests_helper_start
+            + production[interests_helper_start..]
+                .find("\n}\n")
+                .expect("handle_peer_interests_hashes body end not found");
+        let interests_helper = &production[interests_helper_start..interests_helper_end];
 
         assert!(
-            !periodic_arms.contains("get_contract_summary("),
-            "the periodic interest-sync arms (Interests/Summaries/ChangeInterests) \
+            !periodic_pre_resync.contains("get_contract_summary(")
+                && !periodic_post_resync.contains("get_contract_summary(")
+                && !interests_helper.contains("get_contract_summary("),
+            "the periodic interest-sync arms (Interests/InterestsDigest/InterestsRequest/Summaries/ChangeInterests) \
              must call summary_if_hosted_or_in_use, not get_contract_summary \
-             directly (#4473) — a bare call here reintroduces the summarize storm"
+             directly (#4473) - a bare call here reintroduces the summarize storm"
         );
-        let gated_calls = periodic_arms
+        // Pin that BOTH `Interests` (pre-Resync) and `InterestsDigest`
+        // (post-Resync) actually delegate to `handle_peer_interests_hashes(`.
+        assert!(
+            periodic_pre_resync.contains("handle_peer_interests_hashes(")
+                && periodic_post_resync.contains("handle_peer_interests_hashes("),
+            "both Interests and InterestsDigest arms must delegate to handle_peer_interests_hashes("
+        );
+        let helper_gated_calls = interests_helper
             .matches("summary_if_hosted_or_in_use(")
             .count();
         assert!(
+            helper_gated_calls >= 1,
+            "handle_peer_interests_hashes must call summary_if_hosted_or_in_use, found {helper_gated_calls}"
+        );
+        let gated_calls = periodic_pre_resync
+            .matches("summary_if_hosted_or_in_use(")
+            .count()
+            + helper_gated_calls;
+        assert!(
             gated_calls >= 5,
-            "expected the 5 periodic interest-sync arms (Interests, Summaries, \
+            "expected the 5 periodic interest-sync arms (Interests/InterestsDigest, Summaries, \
              SummaryDigests, SummaryRequest, ChangeInterests) to call \
              summary_if_hosted_or_in_use, found {gated_calls}. The hash-first \
              arms (#4965) summarize on the same schedule as the ones they \
@@ -13407,6 +13528,211 @@ mod tests {
                     .map(|s| s.to_vec()),
                 Some(their_summary),
                 "their real summary must be cached once received"
+            );
+        }
+
+        /// End-to-end #5157 digest-first `Interests` exchange:
+        /// 1. Cold `InterestsDigest` triggers `InterestsRequest`, and immediate repeats are
+        ///    per-peer rate-limited (`None`).
+        /// 2. Full `Interests` seeds the receiver's cached hash view and replies normally.
+        /// 3. Subsequent matching `InterestsDigest` produces the same summary reply without
+        ///    resending the full hash list.
+        /// 4. `ChangeInterests` (add, remove, and overlapping add+remove) updates the cached
+        ///    digest so the old digest misses and the updated digest matches.
+        /// 5. Mismatched `InterestsDigest` (digest or count) falls back to `InterestsRequest`.
+        /// 6. `InterestsRequest` replies with full `Interests`, rate-limits immediate repeats,
+        ///    and both `InterestsDigest` and `InterestsRequest` ignore unknown peers.
+        #[tokio::test]
+        async fn interests_digest_exchange_and_request_rate_limit_end_to_end() {
+            let h = build_harness("hf-interests-digest", 17025, vec![9u8; 64]).await;
+            let hash = contract_hash(&h.key);
+            let pk = h.peer_key_of(h.new_peer);
+            let (digest, count) = crate::ring::interest::interest_hashes_digest(&[hash]);
+
+            // 1. Cold cache: InterestsDigest requests full Interests, and immediate
+            //    repeat is throttled by the per-peer InterestsDigest rate limit.
+            let cold_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsDigest { digest, count },
+            )
+            .await;
+            assert!(
+                matches!(cold_reply, Some(InterestMessage::InterestsRequest)),
+                "cold InterestsDigest must request full Interests, got {cold_reply:?}"
+            );
+            let digest_throttled = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsDigest { digest, count },
+            )
+            .await;
+            assert!(
+                digest_throttled.is_none(),
+                "immediate repeat InterestsDigest must be rate-limited, got {digest_throttled:?}"
+            );
+
+            // Reset digest throttle via evict helper (simulating next heartbeat window).
+            h.op_manager
+                .interest_manager
+                .evict_peer_interest_hash_cache(&pk);
+
+            // 2. Full Interests seeds the cache and returns SummaryDigests.
+            let seeded = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::Interests { hashes: vec![hash] },
+            )
+            .await;
+            assert!(
+                matches!(seeded, Some(InterestMessage::SummaryDigests { ref entries, .. }) if entries.len() == 1 && entries[0].hash == hash),
+                "full Interests must return SummaryDigests for capable peer, got {seeded:?}"
+            );
+
+            // 3. Matching InterestsDigest produces the same SummaryDigests reply.
+            let matched = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsDigest { digest, count },
+            )
+            .await;
+            match matched {
+                Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].hash, hash);
+                    assert_eq!(
+                        entries[0].summary_digest,
+                        Some(summary_digest(&h.our_summary))
+                    );
+                }
+                other => {
+                    panic!("matching InterestsDigest must return SummaryDigests, got {other:?}")
+                }
+            }
+
+            // 4. ChangeInterests (adding a second contract + keeping `hash` via
+            //    overlapping added/removed) updates the cached digest in sync.
+            let extra_keys = host_many(&h, 1);
+            let hash2 = contract_hash(&extra_keys[0]);
+            let _ = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::ChangeInterests {
+                    added: vec![hash, hash2],
+                    removed: vec![hash],
+                },
+            )
+            .await;
+            let (new_digest, new_count) =
+                crate::ring::interest::interest_hashes_digest(&[hash, hash2]);
+            assert!(
+                h.op_manager
+                    .interest_manager
+                    .matching_peer_interest_hashes(&pk, digest, count)
+                    .is_none(),
+                "old digest must no longer match after ChangeInterests"
+            );
+            assert!(
+                h.op_manager
+                    .interest_manager
+                    .matching_peer_interest_hashes(&pk, new_digest, new_count)
+                    .is_some(),
+                "updated digest must match after ChangeInterests (added-wins)"
+            );
+
+            // Exercise mismatching digest and mismatching count through the handler.
+            let old_pk = h.peer_key_of(h.old_peer);
+            let _ = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::Interests { hashes: vec![hash] },
+            )
+            .await;
+            let bad_digest = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::InterestsDigest {
+                    digest: digest ^ 1,
+                    count,
+                },
+            )
+            .await;
+            assert!(
+                matches!(bad_digest, Some(InterestMessage::InterestsRequest)),
+                "mismatched digest must request full Interests, got {bad_digest:?}"
+            );
+            h.op_manager
+                .interest_manager
+                .evict_peer_interest_hash_cache(&old_pk);
+            let _ = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::Interests { hashes: vec![hash] },
+            )
+            .await;
+            let bad_count = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::InterestsDigest {
+                    digest,
+                    count: count + 1,
+                },
+            )
+            .await;
+            assert!(
+                matches!(bad_count, Some(InterestMessage::InterestsRequest)),
+                "mismatched count must request full Interests, got {bad_count:?}"
+            );
+
+            // 5. InterestsRequest returns full Interests once, then rate-limits repeats.
+            let req_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsRequest,
+            )
+            .await;
+            match req_reply {
+                Some(InterestMessage::Interests { hashes }) => {
+                    assert!(
+                        hashes.contains(&hash),
+                        "InterestsRequest reply must include locally hosted contract hash"
+                    );
+                }
+                other => panic!("InterestsRequest must reply with full Interests, got {other:?}"),
+            }
+            let throttled = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsRequest,
+            )
+            .await;
+            assert!(
+                throttled.is_none(),
+                "immediate repeat InterestsRequest must be rate-limited, got {throttled:?}"
+            );
+
+            // 6. Unknown peer address must be ignored by BOTH InterestsDigest
+            //    and InterestsRequest.
+            let unknown_addr: SocketAddr = "127.0.0.1:19999".parse().unwrap();
+            let unknown_digest_reply = handle_interest_sync_message(
+                &h.op_manager,
+                unknown_addr,
+                InterestMessage::InterestsDigest { digest, count },
+            )
+            .await;
+            assert!(
+                unknown_digest_reply.is_none(),
+                "InterestsDigest from unknown peer must be ignored, got {unknown_digest_reply:?}"
+            );
+            let unknown_reply = handle_interest_sync_message(
+                &h.op_manager,
+                unknown_addr,
+                InterestMessage::InterestsRequest,
+            )
+            .await;
+            assert!(
+                unknown_reply.is_none(),
+                "InterestsRequest from unknown peer must be ignored, got {unknown_reply:?}"
             );
         }
 

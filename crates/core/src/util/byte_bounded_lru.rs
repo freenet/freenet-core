@@ -228,6 +228,20 @@ impl<K: std::hash::Hash + Eq, V> ByteBoundedLruCache<K, V> {
         self.inner.get(key)
     }
 
+    /// Remove and return the value for `key`, updating accounted byte totals
+    /// and gauges if an entry was present.
+    pub(crate) fn pop(&mut self, key: &K) -> Option<V> {
+        let len_before = self.inner.len();
+        let bytes_before = self.total_bytes;
+        let removed = self.inner.pop(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(self.entry_weight(&removed));
+        if let Some(g) = &self.gauges {
+            ByteLruGauges::adjust(&g.entries, len_before, self.inner.len());
+            ByteLruGauges::adjust(&g.bytes, bytes_before, self.total_bytes);
+        }
+        Some(removed)
+    }
+
     /// Insert (or replace) a value, then evict LRU entries until within the byte
     /// budget. A value whose accounted weight alone exceeds the budget is NOT
     /// cached (early return): the values are contract-controlled, so caching one
