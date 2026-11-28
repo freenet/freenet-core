@@ -1075,17 +1075,23 @@ async fn try_summary_first_put(
                 "PUT summary-first: probe reply names another contract; falling through to full-state driver"
             );
             // A failed attempt for the probed peer: label it, and keep it out
-            // of the full-state pick that follows.
-            op_manager.ring.record_route_failure(
-                crate::router::RouteEvent {
-                    peer: target.clone(),
-                    contract_location: crate::ring::Location::from(&key),
-                    outcome: crate::router::RouteOutcome::Failure,
-                    op_type: Some(crate::node::network_status::OpType::Put),
-                },
-                crate::operations::route_attempt::AttemptFailure::WrongReply,
-                crate::router::dataset::RouteSource::Originator,
-            );
+            // of the full-state pick that follows. Under the legacy label mode
+            // (`FREENET_ROUTING_LEGACY_LABELS=1`) originators label no attempt,
+            // so only the exclusion applies there.
+            if crate::operations::route_attempt::label_mode()
+                == crate::operations::route_attempt::LabelMode::Current
+            {
+                op_manager.ring.record_route_failure(
+                    crate::router::RouteEvent {
+                        peer: target.clone(),
+                        contract_location: crate::ring::Location::from(&key),
+                        outcome: crate::router::RouteOutcome::Failure,
+                        op_type: Some(crate::node::network_status::OpType::Put),
+                    },
+                    crate::operations::route_attempt::AttemptFailure::WrongReply,
+                    crate::router::dataset::RouteSource::Originator,
+                );
+            }
             return SummaryFirstOutcome::FallThroughExcluding(target_addr);
         }
         NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
@@ -7033,8 +7039,14 @@ mod tests {
         }
         assert!(
             squashed.contains("if!reply_full_key_matches_request(&key,&reply_key)=>{tracing::debug!(tx=%client_tx,")
-                && squashed.contains("AttemptFailure::WrongReply,crate::router::dataset::RouteSource::Originator,);returnSummaryFirstOutcome::FallThroughExcluding(target_addr);"),
+                && squashed.contains("AttemptFailure::WrongReply,crate::router::dataset::RouteSource::Originator,);}returnSummaryFirstOutcome::FallThroughExcluding(target_addr);"),
             "the originator probe must label the peer and exclude it from the full-state pick"
+        );
+        // The label honours the legacy label mode; the exclusion does not
+        // depend on it.
+        assert!(
+            squashed.contains("ifcrate::operations::route_attempt::label_mode()==crate::operations::route_attempt::LabelMode::Current{op_manager.ring.record_route_failure("),
+            "the originator probe label must be gated on LabelMode::Current"
         );
     }
 
