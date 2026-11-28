@@ -168,10 +168,11 @@ fn exclude_first_hop(excluded: &mut Vec<std::net::SocketAddr>, hop: Option<&Peer
 /// Decide whether an `Exhausted` retry-loop outcome should be reported to
 /// the client as success rather than a failure (#5458).
 ///
-/// A streaming PUT gets exactly one attempt
-/// (`MAX_PEER_ADVANCEMENTS_STREAMING == 0`): its watchdog abandoning the
-/// wait for a downstream reply is the ONLY way it reaches `Exhausted`, and
-/// by construction (`drive_relay_put`'s Step 1) the contract is already
+/// A streaming PUT gets one attempt
+/// (`MAX_PEER_ADVANCEMENTS_STREAMING == 0`), plus one more for each attempt
+/// known not to have left this node (see "Known-undelivered attempts" below).
+/// Its watchdog abandoning the wait for a downstream reply is the way it
+/// reaches `Exhausted` with the last attempt ambiguous, and by construction (`drive_relay_put`'s Step 1) the contract is already
 /// durably stored on this node before any downstream dispatch is even
 /// attempted. So "exhausted" there means "we gave up waiting to hear back",
 /// not "the PUT failed" — PROVIDED the local store had actually finished
@@ -192,10 +193,10 @@ fn exclude_first_hop(excluded: &mut Vec<std::net::SocketAddr>, hop: Option<&Peer
 /// legitimate host per `.claude/rules/hosting-invariants.md` invariant 2),
 /// NOT "confirmed replicated to or discoverable from the target peer".
 /// That is a real, deliberate widening of the existing `ReplyClass::
-/// LocalCompletion` / #3465 precedent this mirrors: those cover a KNOWN
-/// non-delivery (no next hop, or the forward's own dispatch call returned
-/// an error), where "local success" is the only honest answer. Here the
-/// forward's outcome is genuinely UNKNOWN. The tradeoff is accepted
+/// LocalCompletion` / #3465 precedent this mirrors: that covers a KNOWN
+/// non-delivery with no next hop to try (the PUT never left this node and
+/// nothing is left to retry). Here the forward's outcome is genuinely
+/// UNKNOWN. The tradeoff is accepted
 /// because the alternative — reporting failure — was already just as
 /// unreliable a signal (fdev's own error text says "may have succeeded,
 /// verify out-of-band"), and #5458's evidence is that the unknown case
@@ -211,13 +212,15 @@ fn exclude_first_hop(excluded: &mut Vec<std::net::SocketAddr>, hop: Option<&Peer
 /// class of caller is more plausibly relying on has happened — they are
 /// deliberately excluded here and keep reporting the real failure.
 ///
-/// # Known-undelivered attempts (P4)
+/// # Known-undelivered attempts
 ///
 /// The forward's outcome is only UNKNOWN when the attempt stalled. When the
 /// last attempt is known not to have left this node (the forward could not be
-/// dispatched, or the first hop's connection dropped before any reply),
-/// "the reply was lost" is not a possible explanation, so `forward_undelivered`
-/// rules the local success out and the client gets the failure. Those
+/// dispatched), or is treated as such (the first hop's connection dropped
+/// before any reply; the hop may in fact have stored the PUT, but the
+/// originator cannot tell), "the reply was lost" is not an explanation it will
+/// accept, so `forward_undelivered` rules the local success out and the client
+/// gets the failure. Those
 /// attempts are retried on the next candidate first (`PutRetryDriver`).
 fn exhausted_attempt_is_local_success(
     is_streaming: bool,
@@ -418,7 +421,7 @@ async fn drive_client_put_inner(
         /// gateway's worst-case wall-clock budget for one client PUT
         /// stays at `STREAMING_ATTEMPT_TIMEOUT_CAP` (≤ 600s) instead
         /// of `4 × cap` (≤ 40 min); known-undelivered attempts raise it, within
-        /// one shared budget (`streaming_retry_budget_left`, P4). See `MAX_PEER_ADVANCEMENTS_*`
+        /// one shared budget (`streaming_retry_budget_left`). See `MAX_PEER_ADVANCEMENTS_*`
         /// rustdoc and freenet-git#53 for the failure mode this
         /// addresses.
         max_advancements: usize,
@@ -463,9 +466,6 @@ async fn drive_client_put_inner(
         /// An attempt after an undelivered one finished locally because no
         /// peer was left to forward to: the PUT never left this node.
         isolated_after_undelivered: bool,
-        /// The last `Retry` was an undelivered forward, labelled `SendFailure`
-        /// rather than the `NotFound` a bare `Retry` records.
-        last_retry_is_send_failure: bool,
         /// When the driver started: streaming retries share one wall-clock
         /// budget (`streaming_retry_budget_left`).
         started: tokio::time::Instant,
@@ -544,10 +544,9 @@ async fn drive_client_put_inner(
                     crate::config::GlobalTestMetrics::record_put_undelivered_attempt();
                     self.undelivered_attempts += 1;
                     self.last_failure_undelivered = true;
-                    // Reuse the overload bookkeeping: avoid that hop as the
-                    // next attempt's first pick.
-                    self.last_reply_overloaded = true;
-                    self.last_retry_is_send_failure = true;
+                    // No hop exclusion or router label: the relay cleared the
+                    // attempt's hop, because a local dispatch failure means the
+                    // hop never saw the request.
                     AttemptOutcome::Retry
                 }
                 ReplyClass::TerminalError { cause } => AttemptOutcome::Terminal((Err(cause), None)),
@@ -576,8 +575,7 @@ async fn drive_client_put_inner(
                 &self.key,
                 &mut self.tried,
                 &mut self.retries,
-                (self.max_advancements + self.undelivered_attempts)
-                    .min(MAX_PEER_ADVANCEMENTS_NON_STREAMING),
+                advancement_cap(self.max_advancements, self.undelivered_attempts),
             ) {
                 Some((next_target, _next_addr)) => {
                     crate::config::GlobalTestMetrics::record_put_retry_advance();
@@ -592,6 +590,10 @@ async fn drive_client_put_inner(
             self.attempt_timeout
         }
 
+        fn streaming_attempt_ceiling(&self) -> std::time::Duration {
+            streaming_attempt_ceiling_left(self.started.elapsed())
+        }
+
         fn stream_progress(&self) -> Option<crate::operations::stream_progress::StreamProgress> {
             self.stream_progress.clone()
         }
@@ -604,14 +606,6 @@ async fn drive_client_put_inner(
 
         fn on_terminal_hop(&mut self, hop: Option<PeerKeyLocation>) {
             self.terminal_hop = hop;
-        }
-
-        fn retry_attempt_failure(&mut self) -> crate::operations::route_attempt::AttemptFailure {
-            if std::mem::take(&mut self.last_retry_is_send_failure) {
-                crate::operations::route_attempt::AttemptFailure::SendFailure
-            } else {
-                crate::operations::route_attempt::AttemptFailure::NotFound
-            }
         }
 
         fn on_attempt_peer_disconnected(&mut self, hop: &PeerKeyLocation) {
@@ -721,7 +715,6 @@ async fn drive_client_put_inner(
         undelivered_attempts: 0,
         last_failure_undelivered: false,
         isolated_after_undelivered: false,
-        last_retry_is_send_failure: false,
         started: tokio::time::Instant::now(),
     };
 
@@ -826,7 +819,7 @@ async fn drive_client_put_inner(
             // succeeded, so an error that arrives with the latch set is a
             // failure AFTER the contract was stored here: in practice a
             // downstream hop's. (A loopback dispatch failure no longer ends
-            // here: it is the retryable undelivered cause, P4.) Propagation
+            // here: it is the retryable undelivered cause.) Propagation
             // failing after the local store is not the PUT failing, so publish
             // the same local success #5458 gives a silent relay one attempt
             // timeout later, without the wait. The cause is logged, not
@@ -904,14 +897,7 @@ async fn drive_client_put_inner(
             // An undelivered attempt means the PUT is stored here and went no
             // further: say so, so a client that re-PUTs the same version is
             // not surprised by "version must be higher" (#3465).
-            let cause = if driver.undelivered_attempts > 0 {
-                format!(
-                    "{cause}; the state was stored locally on this node but not \
-                     propagated to any other peer"
-                )
-            } else {
-                cause
-            };
+            let cause = exhausted_cause_text(cause, driver.last_failure_undelivered);
             Ok(DriverOutcome::Publish(Err(ErrorKind::OperationError {
                 cause: cause.into(),
             }
@@ -1535,6 +1521,12 @@ fn classify_reply(msg: &NetMessage) -> ReplyClass {
         {
             ReplyClass::Overloaded
         }
+        // The loopback relay produces this cause locally, but the match is on
+        // the string, so a remote peer can send it too (relays also bubble a
+        // downstream `PutMsg::Error` upstream verbatim). That is acceptable:
+        // any peer can already end the PUT with an arbitrary error, and this
+        // cause only buys the originator a retry on another first hop (and
+        // rules out the #5458 local success), bounded by the advancement cap.
         NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. }))
             if cause == PUT_FORWARD_UNDELIVERED_CAUSE =>
         {
@@ -1640,15 +1632,57 @@ pub(crate) const MAX_PEER_ADVANCEMENTS_NON_STREAMING: usize = 3;
 /// Non-streaming PUTs keep the legacy `3 advancements = 4 attempts`
 /// budget via [`MAX_PEER_ADVANCEMENTS_NON_STREAMING`].
 ///
-/// **Exception (P4):** an attempt KNOWN not to have left this node (the
+/// **Exception (dead first hop):** an attempt KNOWN not to have left this node (the
 /// forward could not be dispatched, or the first hop's connection dropped
 /// before a reply) raises the cap by one, up to
 /// [`MAX_PEER_ADVANCEMENTS_NON_STREAMING`], so a dead first hop does not end
 /// the PUT in a false local success. Ambiguous stalls never raise it, and
 /// the retries of one streaming PUT share a single wall-clock budget
-/// ([`streaming_retry_budget_left`]), so the bound above still holds to
-/// within one attempt.
+/// ([`streaming_retry_budget_left`], [`streaming_attempt_ceiling_left`]), so
+/// the bound above still holds.
 pub(crate) const MAX_PEER_ADVANCEMENTS_STREAMING: usize = 0;
+
+/// Whether a streaming PUT may still start another attempt `elapsed` after it
+/// began. Streaming retries (only ever raised by a known-undelivered attempt)
+/// share the one `STREAMING_ATTEMPT_TIMEOUT_CAP` budget a single attempt may
+/// use, so a streaming PUT's total wall-clock stays within that cap (each later
+/// attempt's ceiling is what is left of it, `streaming_attempt_ceiling_left`),
+/// not `4 x cap` (freenet-git#53).
+fn streaming_retry_budget_left(elapsed: std::time::Duration) -> bool {
+    elapsed < crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP
+}
+
+/// Hard ceiling for a streaming attempt that starts `elapsed` after the PUT
+/// began: what is left of the shared `STREAMING_ATTEMPT_TIMEOUT_CAP` budget.
+/// Without it a retry would run a full cap after the first attempt and the
+/// PUT's wall-clock could reach twice the cap. There is no floor: the budget
+/// check in `advance()` already refused an attempt with nothing left, and an
+/// attempt that begins with a sliver left ends in a ceiling timeout and then
+/// exhausts, which is the intended bound.
+fn streaming_attempt_ceiling_left(elapsed: std::time::Duration) -> std::time::Duration {
+    crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP.saturating_sub(elapsed)
+}
+
+/// Peer advancements allowed for a PUT: the base cap plus one per attempt known
+/// not to have left this node, never above the non-streaming cap.
+fn advancement_cap(max_advancements: usize, undelivered_attempts: usize) -> usize {
+    (max_advancements + undelivered_attempts).min(MAX_PEER_ADVANCEMENTS_NON_STREAMING)
+}
+
+/// Error text for an exhausted PUT. It only claims the state was stored locally
+/// and went no further when the LAST attempt is known not to have left this
+/// node: after an earlier undelivered attempt, a later stall may have reached a
+/// peer that holds the contract.
+fn exhausted_cause_text(cause: String, last_attempt_undelivered: bool) -> String {
+    if last_attempt_undelivered {
+        format!(
+            "{cause}; the state was stored locally on this node but not \
+             propagated to any other peer"
+        )
+    } else {
+        cause
+    }
+}
 
 /// Ask the ring for a new closest peer, excluding all previously tried
 /// addresses. Returns `None` once `retries >= max_advancements` (the
@@ -1659,15 +1693,6 @@ pub(crate) const MAX_PEER_ADVANCEMENTS_STREAMING: usize = 0;
 /// The cap gates *advancements only* — `drive_retry_loop` runs the
 /// initial attempt before ever calling this. Total attempts is
 /// therefore `1 + max_advancements`.
-/// Whether a streaming PUT may still start another attempt `elapsed` after it
-/// began. Streaming retries (only ever raised by a known-undelivered attempt)
-/// share the one `STREAMING_ATTEMPT_TIMEOUT_CAP` budget a single attempt may
-/// use, so a streaming PUT's total wall-clock stays near that cap plus the
-/// last attempt, not `4 x cap` (freenet-git#53).
-fn streaming_retry_budget_left(elapsed: std::time::Duration) -> bool {
-    elapsed < crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP
-}
-
 fn advance_to_next_peer(
     op_manager: &OpManager,
     key: &ContractKey,
@@ -2871,9 +2896,10 @@ where
         // directly to the originator via the bypass.
         // Tell the client driver's retry loop which peer this attempt really
         // went to, so its outcome is attributed to that peer (#5657). Recorded
-        // before the dispatch so a reply can never beat it. A local dispatch
-        // failure below keeps it, so the client driver blames and avoids that
-        // hop on its next attempt (P4).
+        // before the dispatch so a reply can never beat it; cleared on every
+        // local dispatch failure below. Those failures mean this node's own
+        // op_execution channel is closed, so the hop never saw the request and
+        // must not be blamed (no router label, no first-hop exclusion).
         op_manager
             .attempt_hop_registry()
             .record_hop(&incoming_tx, &next_peer);
@@ -2897,8 +2923,9 @@ where
                     phase = "relay_put_loopback_forward_failed",
                     "PUT relay (loopback): streaming-upgrade forward could not \
                      be dispatched; reporting the forward as undelivered so the client \
-                     driver tries its next candidate (P4, #3465)"
+                     driver tries its next candidate (#3465)"
                 );
+                op_manager.attempt_hop_registry().clear_hop(&incoming_tx);
                 return relay_put_send_error(
                     op_manager,
                     incoming_tx,
@@ -2936,8 +2963,9 @@ where
                     phase = "relay_put_loopback_forward_failed",
                     "PUT relay (loopback): send_stream failed; reporting the \
                      forward as undelivered so the client driver tries its \
-                     next candidate (P4, #3465)"
+                     next candidate (#3465)"
                 );
+                op_manager.attempt_hop_registry().clear_hop(&incoming_tx);
                 return relay_put_send_error(
                     op_manager,
                     incoming_tx,
@@ -2964,8 +2992,9 @@ where
                     phase = "relay_put_loopback_forward_failed",
                     "PUT relay (loopback): forward could not be dispatched; \
                      reporting the forward as undelivered so the client \
-                     driver tries its next candidate (P4, #3465)"
+                     driver tries its next candidate (#3465)"
                 );
+                op_manager.attempt_hop_registry().clear_hop(&incoming_tx);
                 return relay_put_send_error(
                     op_manager,
                     incoming_tx,
@@ -7619,7 +7648,7 @@ mod tests {
         }
     }
 
-    /// P4: the loopback relay's undelivered-forward cause classifies as a
+    /// The loopback relay's undelivered-forward cause classifies as a
     /// retryable `ForwardUndelivered`, never a terminal error.
     #[test]
     fn classify_reply_undelivered_forward_cause_is_retryable() {
@@ -7636,10 +7665,16 @@ mod tests {
     /// #5458 must keep reporting success for a stalled attempt (the hop may
     /// have applied the PUT and only the reply was lost): the undelivered
     /// flag is raised ONLY by the disconnect hook and the undelivered-forward
-    /// reply, never by the stall/timeout path, and every local-success
-    /// decision reads it.
+    /// reply, never by the stall/timeout path, it is reset for every new
+    /// attempt, and the `Exhausted` local-success decision reads exactly that
+    /// flag. Every check is bounded to the function or arm it names.
+    ///
+    /// FALSIFY: pass `false` (or `driver.isolated_after_undelivered`) as the
+    /// third argument at the `Exhausted` call site; move a `= true;` setter
+    /// into `on_attempt_timed_out`; drop the reset in `new_attempt_tx`.
     #[test]
     fn stall_stays_ambiguous_only_undelivered_paths_rule_out_local_success() {
+        use crate::contract::source_pin_util::strip_comments;
         let op_ctx = include_str!("../op_ctx.rs");
         assert_eq!(
             op_ctx
@@ -7657,21 +7692,128 @@ mod tests {
             !timeout_arm.contains("on_attempt_peer_disconnected"),
             "a stall must not be treated as undelivered (#5458)"
         );
-        let src = include_str!("op_ctx_task.rs");
-        let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = production_source();
+        let inner = strip_comments(extract_fn_body(prod, "async fn drive_client_put_inner("));
         assert_eq!(
-            production
-                .matches("last_failure_undelivered = true;")
+            inner
+                .matches("self.last_failure_undelivered = true;")
                 .count(),
             2,
             "only the disconnect hook and the undelivered-forward reply set the flag"
         );
+        let hook = extract_fn_body(&inner, "fn on_attempt_peer_disconnected(");
+        assert!(hook.contains("self.last_failure_undelivered = true;"));
+        let classify = extract_fn_body(&inner, "fn classify(");
+        assert!(
+            classify.contains("self.last_failure_undelivered = true;"),
+            "the undelivered-forward reply sets the flag"
+        );
+        let new_tx = extract_fn_body(&inner, "fn new_attempt_tx(");
+        assert!(
+            new_tx.contains("self.last_failure_undelivered = false;"),
+            "the flag is per attempt: a later stall must not inherit it"
+        );
+        let timed_out = extract_fn_body(&inner, "fn on_attempt_timed_out(");
+        assert!(
+            !timed_out.contains("last_failure_undelivered"),
+            "a stall must not set the flag"
+        );
+        // The decision at each call site reads the flag it is supposed to.
+        let exhausted = inner
+            .split("RetryLoopOutcome::Exhausted(cause) =>")
+            .nth(1)
+            .and_then(|r| r.split("RetryLoopOutcome::Unexpected").next())
+            .expect("the Exhausted arm");
+        let squashed: String = exhausted.split_whitespace().collect();
+        assert!(
+            squashed.contains("exhausted_attempt_is_local_success(")
+                && squashed.contains("driver.last_failure_undelivered,);"),
+            "the Exhausted decision must read `last_failure_undelivered`: {exhausted}"
+        );
+        assert!(
+            squashed.contains("exhausted_cause_text(cause,driver.last_failure_undelivered)"),
+            "the error text must key on the LAST attempt being undelivered"
+        );
+        let done_err = inner
+            .split("RetryLoopOutcome::Done((Err(cause), _hop_count)) =>")
+            .nth(1)
+            .and_then(|r| r.split("RetryLoopOutcome::Exhausted(cause) =>").next())
+            .expect("the Done(Err) arm");
+        let squashed: String = done_err.split_whitespace().collect();
+        assert!(
+            squashed.contains("driver.isolated_after_undelivered,);"),
+            "the Done(Err) decision must read `isolated_after_undelivered`"
+        );
+    }
+
+    /// Behavioural #5458 sequence at the decision table: a streaming PUT whose
+    /// last attempt stalled with the connection up (flag false, as
+    /// `new_attempt_tx` resets it) after an earlier undelivered attempt is
+    /// still a local success; the same state with the LAST attempt undelivered
+    /// is not.
+    #[test]
+    fn stall_with_connection_up_at_exhaustion_is_local_success_for_streaming() {
+        // attempt 1 undelivered, attempt 2 stalls: the flag is per attempt.
+        let last_failure_undelivered_after_stall = false;
+        assert!(exhausted_attempt_is_local_success(
+            true,
+            true,
+            last_failure_undelivered_after_stall
+        ));
+        assert!(!exhausted_attempt_is_local_success(true, true, true));
+    }
+
+    /// The advancement cap: a streaming PUT starts at 0 and gains one per
+    /// undelivered attempt; every PUT is clamped to the non-streaming cap.
+    #[test]
+    fn advancement_cap_grows_with_undelivered_attempts_and_clamps() {
+        assert_eq!(advancement_cap(MAX_PEER_ADVANCEMENTS_STREAMING, 0), 0);
+        assert_eq!(advancement_cap(MAX_PEER_ADVANCEMENTS_STREAMING, 1), 1);
+        assert_eq!(advancement_cap(MAX_PEER_ADVANCEMENTS_STREAMING, 2), 2);
         assert_eq!(
-            production
-                .matches("exhausted_attempt_is_local_success(")
-                .count(),
-            3, // the definition and the two call sites
-            "both local-success call sites pass through the decision function"
+            advancement_cap(MAX_PEER_ADVANCEMENTS_STREAMING, 10),
+            MAX_PEER_ADVANCEMENTS_NON_STREAMING
+        );
+        assert_eq!(
+            advancement_cap(MAX_PEER_ADVANCEMENTS_NON_STREAMING, 0),
+            MAX_PEER_ADVANCEMENTS_NON_STREAMING
+        );
+        assert_eq!(
+            advancement_cap(MAX_PEER_ADVANCEMENTS_NON_STREAMING, 2),
+            MAX_PEER_ADVANCEMENTS_NON_STREAMING,
+            "non-streaming is already at the cap"
+        );
+    }
+
+    /// The error text claims "stored locally, not propagated" only when the
+    /// LAST attempt is known undelivered.
+    #[test]
+    fn exhausted_cause_text_keys_on_the_last_attempt() {
+        let plain = exhausted_cause_text("timed out".to_string(), false);
+        assert_eq!(plain, "timed out");
+        let undelivered = exhausted_cause_text("timed out".to_string(), true);
+        assert!(undelivered.starts_with("timed out; "));
+        assert!(undelivered.contains("stored locally"));
+    }
+
+    /// A later streaming attempt's ceiling is what is left of the shared
+    /// budget, so the whole PUT cannot reach twice the cap.
+    #[test]
+    fn streaming_attempt_ceiling_is_the_remaining_budget() {
+        use crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP as CAP;
+        let sec = std::time::Duration::from_secs;
+        assert_eq!(
+            streaming_attempt_ceiling_left(std::time::Duration::ZERO),
+            CAP
+        );
+        assert_eq!(streaming_attempt_ceiling_left(sec(599)), CAP - sec(599));
+        assert_eq!(
+            streaming_attempt_ceiling_left(CAP),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            streaming_attempt_ceiling_left(CAP + sec(5)),
+            std::time::Duration::ZERO
         );
     }
 
@@ -7701,7 +7843,7 @@ mod tests {
         );
         assert!(
             !exhausted_attempt_is_local_success(true, true, true),
-            "P4: the last attempt is known not to have left this node, so \
+            "the last attempt is known not to have left this node, so \
              \"the reply was lost\" is not possible and success would be false"
         );
     }
@@ -9239,7 +9381,7 @@ mod tests {
         );
     }
 
-    /// Regression pin for issue #3465 and P4: in `drive_relay_put`'s
+    /// Regression pin for issue #3465: in `drive_relay_put`'s
     /// originator-loopback arm, a *forward-dispatch* failure MUST be reported
     /// to the client driver as the local `PUT_FORWARD_UNDELIVERED_CAUSE`
     /// `PutMsg::Error`, NOT propagated as `return Err(..)` and NOT finalized
@@ -9292,7 +9434,7 @@ mod tests {
         );
         assert!(
             !loopback_block.contains("relay_put_finalize_local("),
-            "P4: a forward that could not be dispatched MUST NOT be finalized \
+            "a forward that could not be dispatched MUST NOT be finalized \
              as a local success; the client driver retries the next candidate"
         );
         assert!(
@@ -10145,9 +10287,9 @@ mod route_attempt_driver_tests {
     }
 
     /// Source pin: the originator-loopback PUT relay reports its hop before
-    /// dispatching and keeps it on each local dispatch failure (P4).
+    /// dispatching and clears it on each local dispatch failure.
     #[test]
-    fn loopback_put_relay_records_and_keeps_its_hop() {
+    fn loopback_put_relay_records_and_clears_its_hop_on_dispatch_failure() {
         use crate::operations::route_attempt::driver_test_support::production_fn_body;
         let body = production_fn_body(
             include_str!("op_ctx_task.rs"),
@@ -10176,11 +10318,11 @@ mod route_attempt_driver_tests {
             .find("return Ok(());")
             .expect("loopback exit")
             + loopback;
-        // P4: a local dispatch failure is reported as an undelivered forward and
-        // retried, so the hop stays recorded: the client driver avoids it as the
-        // next first hop and labels the failed attempt against it. (Before P4 the
-        // PUT finalized locally as a success and the hop was cleared so that a
-        // success was not blamed on a peer that never received it.)
+        // A local dispatch failure is reported as an undelivered forward and
+        // retried, and the hop is cleared first: `send_fire_and_forget` fails
+        // only when this node's own op_execution channel is closed, so the hop
+        // never saw the request and must get no router label and no first-hop
+        // exclusion. Every failure arm must clear.
         let failures = body[loopback..loopback_end]
             .matches("PUT_FORWARD_UNDELIVERED_CAUSE.to_string()")
             .count();
@@ -10192,8 +10334,22 @@ mod route_attempt_driver_tests {
             "the loopback branch has local dispatch failures"
         );
         assert_eq!(
-            clears, 0,
-            "a local dispatch failure must keep the hop recorded (P4)"
+            clears, failures,
+            "every local dispatch failure must clear the hop before reporting"
+        );
+        let squashed: String =
+            crate::contract::source_pin_util::strip_comments(&body[loopback..loopback_end])
+                .split_whitespace()
+                .collect();
+        assert_eq!(
+            squashed
+                .matches(
+                    "op_manager.attempt_hop_registry().clear_hop(&incoming_tx);\
+                     returnrelay_put_send_error("
+                )
+                .count(),
+            failures,
+            "each clear must sit directly before its failure report"
         );
         // Each loopback dispatch is followed, in its own branch and after its
         // failure arm, by exactly one stamp of its local dispatch (#5657).
@@ -12253,10 +12409,16 @@ mod overloaded_first_hop_failover_tests {
                                 key: contract.key(),
                                 hop_count: 1,
                             }),
-                            Answer::Undelivered => NetMessage::from(PutMsg::Error {
-                                id: *id,
-                                cause: PUT_FORWARD_UNDELIVERED_CAUSE.to_string(),
-                            }),
+                            Answer::Undelivered => {
+                                // What the relay's dispatch-failure arms do
+                                // before reporting: the hop never saw the
+                                // request, so it is not recorded.
+                                op_manager.attempt_hop_registry().clear_hop(id);
+                                NetMessage::from(PutMsg::Error {
+                                    id: *id,
+                                    cause: PUT_FORWARD_UNDELIVERED_CAUSE.to_string(),
+                                })
+                            }
                             Answer::StoredAtOriginator => NetMessage::from(PutMsg::Response {
                                 id: *id,
                                 key: contract.key(),
@@ -12389,14 +12551,16 @@ mod overloaded_first_hop_failover_tests {
         );
     }
 
-    /// P4: an undelivered forward is retried on a DIFFERENT first hop, and the
-    /// failed attempt is labelled `SendFailure` (a Failure the router trains
-    /// on), not the untrained `NotFound` a bare retry records.
+    /// A dispatch failure is retried, and labels no peer: the relay cleared
+    /// the hop (the hop never saw the request), so the router gets no
+    /// `SendFailure` or any other failure label for it and no first-hop
+    /// exclusion is charged to it.
     ///
-    /// FALSIFY: drop `PutRetryDriver::retry_attempt_failure` (the label
-    /// becomes `NotFound`, `failed_addrs` is empty).
+    /// Red before the fix: with the hop left recorded (main cleared it; the
+    /// first draft of this PR kept it) `failed_addrs` holds the hop. Also red
+    /// if `ForwardUndelivered` stops being retryable (one forward, an error).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn an_undelivered_forward_is_retried_and_labelled_send_failure() {
+    async fn a_dispatch_failure_is_retried_and_labels_no_peer() {
         let label = "put-undelivered-retry";
         let (op_manager, rx, _peers, _guards, _store) =
             op_manager_with_peers_and_store(label, 4).await;
@@ -12414,15 +12578,14 @@ mod overloaded_first_hop_failover_tests {
             "the retry's success is the outcome; first hops {hops:?}"
         );
         assert_eq!(hops.len(), 2, "one retry: {hops:?}");
-        assert_ne!(hops[0], hops[1], "the retry avoids the undelivered hop");
-        assert_eq!(
-            crate::operations::route_attempt::driver_test_support::failed_addrs(&op_manager),
-            vec![hops[0]],
-            "the undelivered hop is labelled a Failure (SendFailure)"
+        assert!(
+            crate::operations::route_attempt::driver_test_support::failed_addrs(&op_manager)
+                .is_empty(),
+            "a local dispatch failure must label no peer"
         );
     }
 
-    /// P4 (codex): the retry finds no peer left, so the relay finalizes locally
+    /// The retry finds no peer left, so the relay finalizes locally
     /// with `Response { hop_count: 0 }`. That is classified `Stored`, but it is
     /// the same isolation as a `LocalCompletion` echo: the PUT never left this
     /// node, so the client gets the failure, and the failure says the state is
@@ -12465,7 +12628,7 @@ mod overloaded_first_hop_failover_tests {
         ));
     }
 
-    /// P4: every candidate undelivered: the client gets an error, and it says
+    /// Every candidate undelivered: the client gets an error, and it says
     /// the state is stored locally but not propagated.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn every_forward_undelivered_fails_and_says_stored_locally() {
@@ -12488,7 +12651,7 @@ mod overloaded_first_hop_failover_tests {
         );
     }
 
-    /// P4: streaming retries share one wall-clock budget: no further attempt
+    /// Streaming retries share one wall-clock budget: no further attempt
     /// once a single attempt's cap has elapsed.
     #[test]
     fn streaming_retries_share_one_wall_clock_budget() {

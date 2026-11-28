@@ -274,13 +274,24 @@ permit or local store is refused for overload is NOT forwarded: the relay
 answers `PUT_RELAY_OVERLOADED_CAUSE`. A first hop's answer reaches the
 originator's client driver directly (the loopback relay forwards without
 waiting), which classifies it `Overloaded` and retries; `PutRetryDriver`
-hands every first hop that answered it to the loopback relay as first-pick
-exclusions (`first_hop_exclusions`, via `AttemptHopRegistry`, as GET does):
-local to that one pick, never in the forwarded `skip_list`, and ignored when
-they would exclude every candidate, so the loopback picks a different first
-hop when one exists and never ends up with an empty pick. When the attempts run out, a
-non-streaming PUT gets an error; a streaming PUT (no further attempts)
-ends as `exhausted_attempt_is_local_success` decides. A relay further along
+hands every first hop that answered it, whose connection dropped before a
+reply, or whose attempt timed out while the router blamed it, to the loopback
+relay as first-pick exclusions (`first_hop_exclusions`, via
+`AttemptHopRegistry`, as GET does): local to that one pick, never in the
+forwarded `skip_list`, and ignored when they would exclude every candidate, so
+the loopback picks a different first hop when one exists and never ends up with
+an empty pick. A dropped connection counts as an undelivered attempt (the hop
+may have stored the PUT, but the originator cannot tell), as does a loopback
+dispatch failure (`PUT_FORWARD_UNDELIVERED_CAUSE`, reported instead of the old
+local success of #3465; the hop is cleared, so no peer is blamed or excluded
+for it). Each undelivered attempt raises the advancement cap by one, up to
+`MAX_PEER_ADVANCEMENTS_NON_STREAMING`, and a streaming PUT's retries share one
+`STREAMING_ATTEMPT_TIMEOUT_CAP` wall-clock budget. A timeout alone stays
+ambiguous and never raises the cap (#5458). A `Stored { hop_count: 0 }` or
+`LocalCompletion` after an undelivered attempt means no peer was left, and
+fails the PUT. When the attempts run out, a non-streaming PUT gets an error; a
+streaming PUT ends as `exhausted_attempt_is_local_success` decides, which is
+never a success when the last attempt was undelivered. A relay further along
 that stored and then hears the cause from its next hop reports success
 upstream (it holds a copy), and an overload reply labels no route failure.
 The node's own PUT whose client-lane store is refused fails at once with

@@ -6742,7 +6742,7 @@ impl GlobalTestMetrics {
         }
     }
 
-    /// Record a client PUT attempt known not to have left this node (P4).
+    /// Record a client PUT attempt known not to have left this node.
     pub fn record_put_undelivered_attempt() {
         GLOBAL_PUT_UNDELIVERED_ATTEMPTS.with(|c| c.set(c.get() + 1));
     }
