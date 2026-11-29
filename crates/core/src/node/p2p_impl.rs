@@ -1003,7 +1003,12 @@ impl NodeP2P {
         let iface_tx_enabled = config.config.telemetry.enabled
             && !config.config.telemetry.is_test_environment
             && config.config.telemetry.iface_tx_enabled;
-        let local_peer_id = config.local_peer_id_string();
+        // A handle, not a string: a non-gateway node learns its external
+        // address only after joining, and the long-running emitters below read
+        // the current id on every emission. The one-shot startup events
+        // (`auto_update_state`, `quic_breaker_start`) take a snapshot, which is
+        // the id the node had when they fired.
+        let local_peer_id = config.local_peer_id();
         // Cloned up front: `local_peer_id` is moved into the iface-tx spawn
         // below, but the payload-mix aggregator is spawned later (it needs
         // `op_manager`, which does not exist yet).
@@ -1084,7 +1089,7 @@ impl NodeP2P {
         if let Some(state) = super::network_status::auto_update_state() {
             crate::tracing::telemetry::send_standalone_event_with_peer_id(
                 "auto_update_state",
-                &config.local_peer_id_string(),
+                &config.local_peer_id().get(),
                 state,
             );
         }
@@ -1093,7 +1098,7 @@ impl NodeP2P {
         // neighbours. Only with telemetry on, since it exists to be uploaded.
         crate::transport::join_versions::spawn_join_versions_reporter_if_enabled(
             &config.config.telemetry,
-            config.local_peer_id_string(),
+            config.local_peer_id(),
             op_manager.ring.connection_manager.clone(),
             &background_task_monitor,
         );
@@ -1117,7 +1122,7 @@ impl NodeP2P {
         if let Some(report) = crate::transport::quic::breaker::take_start_report() {
             crate::tracing::telemetry::send_standalone_event_with_peer_id(
                 "quic_breaker_start",
-                &config.local_peer_id_string(),
+                &config.local_peer_id().get(),
                 report.to_json(),
             );
         }
@@ -1256,7 +1261,7 @@ mod tests {
         );
         assert!(
             squeezed.contains(
-                "send_standalone_event_with_peer_id(\"auto_update_state\",&config.local_peer_id_string(),state,)"
+                "send_standalone_event_with_peer_id(\"auto_update_state\",&config.local_peer_id().get(),state,)"
             ),
             "build must send it as the `auto_update_state` event with that state"
         );
@@ -1295,7 +1300,7 @@ mod tests {
                 .as_str(),
         );
         let sent = at(
-            "send_standalone_event_with_peer_id(\"quic_breaker_start\",&config.local_peer_id_string(),report.to_json(),)",
+            "send_standalone_event_with_peer_id(\"quic_breaker_start\",&config.local_peer_id().get(),report.to_json(),)",
         );
         assert!(breaker_ran < taken && taken < sent);
     }

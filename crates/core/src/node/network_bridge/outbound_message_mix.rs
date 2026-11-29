@@ -1523,7 +1523,7 @@ fn emit_outbound_mix_rollup(mix: &OutboundMix, local_peer_id: &str, window_secs:
 /// Observation only — nothing reads these counters to make a decision.
 pub(crate) fn spawn_outbound_mix_aggregator(
     mix: std::sync::Arc<OutboundMix>,
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &BackgroundTaskMonitor,
 ) {
     let handle = tokio::spawn(async move {
@@ -1536,7 +1536,7 @@ pub(crate) fn spawn_outbound_mix_aggregator(
             let now = tokio::time::Instant::now();
             let elapsed = now.saturating_duration_since(last_rollup);
             last_rollup = now;
-            emit_outbound_mix_rollup(&mix, &local_peer_id, rollup_window_secs(elapsed));
+            emit_outbound_mix_rollup(&mix, &local_peer_id.get(), rollup_window_secs(elapsed));
         }
     });
     monitor.register("outbound_message_mix_aggregator", handle);

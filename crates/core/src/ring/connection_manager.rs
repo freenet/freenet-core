@@ -518,6 +518,10 @@ pub(crate) struct ConnectionManager {
     own_location: Arc<AtomicU64>,
     /// Our own socket address, set once we know it (e.g., from gateway observation).
     own_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Mirror of `own_addr` that telemetry emitters read at emit time (see
+    /// `TelemetryPeerId`). Written under the `own_addr` lock at every write of
+    /// `own_addr`. Per node, shared with that node's `NodeConfig`.
+    telemetry_learned_addr: crate::tracing::telemetry::TelemetryAddrCell,
     /// Whether `own_location` was set from an observed address, as opposed to
     /// configuration (#6378).
     location_from_observation: Arc<std::sync::atomic::AtomicBool>,
@@ -794,6 +798,8 @@ impl ConnectionManager {
         // Set after init (rather than threading through init's many call sites):
         // None for all the test-helper constructions, Some(floor) only when a
         // sim opted into the migration cascade.
+        cm.telemetry_learned_addr = config.telemetry_learned_addr.clone();
+        *cm.telemetry_learned_addr.write() = config.own_addr;
         cm.subscribe_hint_floor_override = config.subscribe_hint_floor_override;
         cm.summary_first_put_floor_override = config.summary_first_put_floor_override;
         cm.hash_first_summaries_floor_override = config.hash_first_summaries_floor_override;
@@ -858,6 +864,7 @@ impl ConnectionManager {
             topology_manager,
             own_location: own_location.into(),
             own_addr: Arc::new(Mutex::new(own_addr)),
+            telemetry_learned_addr: Arc::new(parking_lot::RwLock::new(own_addr)),
             location_from_observation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_gateway,
             // Default off; `new(config)` overrides from config after init.
@@ -2473,6 +2480,7 @@ impl ConnectionManager {
         let mut own_addr = self.own_addr.lock();
         if own_addr.is_none() {
             *own_addr = Some(addr);
+            *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             tracing::info!(
                 addr = %addr,
@@ -2515,6 +2523,7 @@ impl ConnectionManager {
             let mut own_addr = self.own_addr.lock();
             let old = *own_addr;
             *own_addr = Some(addr);
+            *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             old
         };
@@ -2606,6 +2615,7 @@ impl ConnectionManager {
         // Same atomicity discipline as `set_own_addr`: hold the lock across
         // the mirror write.
         *own_addr = Some(addr);
+        *self.telemetry_learned_addr.write() = Some(addr);
         crate::node::network_status::set_external_address(addr);
         let before = self.get_stored_location();
         let new_location = Location::from_address(&addr);
@@ -2658,12 +2668,14 @@ impl ConnectionManager {
     #[cfg(test)]
     pub(crate) fn set_own_addr_local_for_test(&self, addr: SocketAddr) {
         *self.own_addr.lock() = Some(addr);
+        *self.telemetry_learned_addr.write() = Some(addr);
     }
 
     /// Forgets this node's address, as for a fresh joiner (test-only).
     #[cfg(test)]
     pub(crate) fn clear_own_addr_for_test(&self) {
         *self.own_addr.lock() = None;
+        *self.telemetry_learned_addr.write() = None;
     }
 
     pub fn prune_alive_connection(&self, addr: SocketAddr) -> Option<Location> {
