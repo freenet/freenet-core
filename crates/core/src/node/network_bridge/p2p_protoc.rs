@@ -1399,12 +1399,12 @@ impl P2pConnManager {
                 .native_connect()
                 .gateway_link_closed(addr, entry.native, entry.frame_seen);
         }
-        // Wake any outbound hash-before-stream offers awaiting this peer so
-        // they fall back immediately instead of waiting out the 2s offer timeout.
-        self.bridge.op_manager.stream_offers.cancel_peer(addr);
         // A native connection held beside the entry belongs to its session:
         // it must never be promoted onto a later entry at this address.
         self.held_native.remove(&addr);
+        // Wake any outbound hash-before-stream offers awaiting this peer so
+        // they fall back immediately instead of waiting out the 2s offer timeout.
+        self.bridge.op_manager.stream_offers.cancel_peer(addr);
         #[cfg(any(test, feature = "testing"))]
         if removed.is_some() {
             self.trace_transport(addr, None);
