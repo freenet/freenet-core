@@ -966,14 +966,12 @@ impl NodeP2P {
         // match the *format* used by other OTLP events (set elsewhere
         // from `KnownPeerKeyLocation::Display`).
         //
-        // Caveat: for non-gateway nodes the external `own_addr` is
-        // not known at build time, so we fall back to the listener
-        // address (typically `0.0.0.0:<port>`). Other OTLP events
-        // emitted later read the up-to-date `Ring::own_location()`,
-        // so cross-correlation with the rest of the event stream by
-        // peer_id alone works for gateways but is best-effort for
-        // leaf nodes until they learn their external address. Phase
-        // 1.5 accepts this; a refresh path is tracked in #4294.
+        // A non-gateway node does not know its external `own_addr` at
+        // build time, so the id starts with the listener address
+        // (typically `0.0.0.0:<port>`). The emitters hold a
+        // `TelemetryPeerId` handle and read it per emission, so once
+        // `ConnectionManager` learns the external address the id
+        // follows it.
         //
         // Gate on telemetry being enabled AND reference-ping being
         // explicitly opted in: when telemetry is off

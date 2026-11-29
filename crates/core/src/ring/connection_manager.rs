@@ -6767,6 +6767,37 @@ mod tests {
         }
     }
 
+    /// Every production write of `own_addr` must also update the telemetry
+    /// address cell, or telemetry from that node keeps the old (listener)
+    /// address in its peer id. Covers all three writers: `try_set_own_addr`
+    /// (first learn), `set_own_addr` (explicit change) and
+    /// `apply_observed_address` (the path a peer normally learns its address
+    /// on). Dropping the cell write from any one of them fails this test.
+    #[test]
+    fn every_own_addr_write_updates_the_telemetry_cell() {
+        let first: SocketAddr = "203.0.113.7:41000".parse().unwrap();
+        let changed: SocketAddr = "198.51.100.9:42000".parse().unwrap();
+        let observed: SocketAddr = "192.0.2.33:43000".parse().unwrap();
+
+        let cm = make_connection_manager(None, 1, 10, false);
+        assert_eq!(*cm.telemetry_learned_addr.read(), None);
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(first);
+            assert_eq!(*cm.telemetry_learned_addr.read(), Some(first));
+            // GLOBAL-ADDR-WRITE-OK: holds TEST_GLOBAL_STATE_LOCK (#4918).
+            cm.set_own_addr(changed);
+            assert_eq!(*cm.telemetry_learned_addr.read(), Some(changed));
+        }
+        assert!(matches!(
+            observe(&cm, observed),
+            ObservedAddrOutcome::Applied { .. }
+        ));
+        assert_eq!(*cm.telemetry_learned_addr.read(), Some(observed));
+    }
+
     /// Guard for #4918: tests that only need routing to know their address
     /// must NOT call the mirroring [`ConnectionManager::set_own_addr`], which
     /// writes the process-global `network_status::external_address` and races
