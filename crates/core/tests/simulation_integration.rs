@@ -26498,6 +26498,236 @@ fn test_every_origins_second_large_put_starts() {
     );
 }
 
+// =============================================================================
+// Client PUT whose first hop is dead after the local store
+// =============================================================================
+
+/// What a dead-first-hop PUT scenario ended with.
+struct DeadFirstHopRun {
+    /// Client PUTs reported to the client as success / failure.
+    successes: u64,
+    failures: u64,
+    /// Labels of the peers (not the originating gateway) holding the contract.
+    remote_hosts: Vec<freenet::dev_tool::NodeLabel>,
+    /// The scripted crash actually blocked traffic.
+    crash_packets_dropped: u64,
+    /// Attempts the client PUT driver saw end known-undelivered (dispatch
+    /// failure or first-hop disconnect): proves the dead-first-hop path ran,
+    /// not merely that packets were dropped.
+    undelivered_attempts: u64,
+    /// Times the client PUT moved on to another candidate after a failed
+    /// attempt. Non-zero only if the first hop failed, whatever the failure kind.
+    retry_advances: u64,
+}
+
+/// Gateway + two peers, streaming-size state. The listed peers are crashed
+/// (silently, as `CrashNode` does) before the gateway's client PUT, so
+/// whichever peer the PUT picks as its first hop is dead. The gateway stores
+/// locally first, then forwards; the dead hop's connection is later pruned
+/// (`PeerDisconnected`, which beats the 240 s stream-stall watchdog).
+fn run_dead_first_hop_put(
+    network: &'static str,
+    seed: u64,
+    crash_node_numbers: &[usize],
+    streaming: bool,
+) -> DeadFirstHopRun {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let gateway = NodeLabel::gateway(network, 0);
+    let contract = SimOperation::create_test_contract(0x44);
+    let contract_key = contract.key();
+    // Above the 64 KiB production streaming threshold: the shape of a River
+    // room (contract code + state), which is the live-network case.
+    let state = if streaming {
+        SimOperation::create_large_state(96 * 1024, 0x44)
+    } else {
+        SimOperation::create_large_state(2 * 1024, 0x44)
+    };
+
+    let mut sim = rt.block_on(async { SimNetwork::new(network, 1, 2, 7, 3, 10, 2, seed).await });
+    if streaming {
+        sim.with_streaming_threshold(64 * 1024);
+    }
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+    let mut operations: Vec<ScheduledOperation> = crash_node_numbers
+        .iter()
+        .map(|n| ScheduledOperation::new(NodeLabel::node(network, *n), SimOperation::CrashNode))
+        .collect();
+    operations.push(ScheduledOperation::new(
+        gateway.clone(),
+        SimOperation::Put {
+            contract,
+            state,
+            subscribe: false,
+        },
+    ));
+
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(1500),
+        Duration::from_secs(600),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "dead-first-hop sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let remote_hosts = result
+        .captured_node_labels()
+        .into_iter()
+        .filter(|l| *l != gateway && result.is_node_hosting(l, &contract_key))
+        .collect();
+    DeadFirstHopRun {
+        successes: GlobalTestMetrics::client_put_successes(),
+        failures: GlobalTestMetrics::client_put_failures(),
+        remote_hosts,
+        crash_packets_dropped: result.crash_packets_dropped(),
+        undelivered_attempts: GlobalTestMetrics::put_undelivered_attempts(),
+        retry_advances: GlobalTestMetrics::put_retry_advances(),
+    }
+}
+
+/// The first hop is dead, so the forward never leaves the node. The
+/// PUT must be retried to the other peer and the contract must reach it.
+/// Red before the fix: this streaming test (disconnect hook, raised advancement
+/// cap).
+///
+/// Run twice, crashing each peer in turn: whichever one the PUT picks first is
+/// dead in exactly one of the runs, so the dead-first-hop case is exercised
+/// without depending on ring geometry. Before the fix the dead-first-hop run
+/// reported success (#5458) while the contract never left the gateway.
+#[test_log::test]
+fn test_put_dead_first_hop_is_retried_to_another_peer() {
+    dead_first_hop_is_retried("put-dead-first-hop-retry", 0x5E4_0000_0001);
+}
+
+/// Same, for a payload under the streaming threshold (a plain `Request`
+/// forward). Red before the fix: reverting the first-pick exclusion of a
+/// timed-out hop (`RetryDriver::on_attempt_timed_out`) re-picks the dead hop. A dead hop here is not seen as a disconnect first: the attempt
+/// times out (ambiguous), and the timed-out hop is excluded from the next
+/// attempt's first pick (`RetryDriver::on_attempt_timed_out`), so the retry
+/// reaches the surviving peer and the contract is held there (before, the
+/// retry re-picked the dead hop and the contract reached no peer). Seeds are
+/// fixed so that the dead peer is the first hop in both runs (a different seed moves the ring locations and can leave the dead
+/// peer off the path, which would make the test vacuous); `advances` proves it.
+#[test_log::test]
+fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
+    let network = "put-dead-first-hop-retry-ns";
+    let seed = 0x5E4_0000_0101;
+    for (idx, (crashed, survivor)) in [(2usize, 1usize), (1, 2)].into_iter().enumerate() {
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false);
+        assert!(
+            run.crash_packets_dropped > 0,
+            "premise: the crash blocked traffic (crashed node {crashed})"
+        );
+        assert!(
+            run.retry_advances > 0,
+            "premise: node {crashed} was the first hop, so the PUT must have failed an \
+             attempt on it and advanced (seed {})",
+            seed + idx as u64
+        );
+        let survivor_label = freenet::dev_tool::NodeLabel::node(network, survivor);
+        assert!(
+            run.remote_hosts.contains(&survivor_label),
+            "node {crashed} is dead, so the PUT must be retried to node {survivor} and \
+             the contract must reach it; remote hosts: {:?} (client saw {} success, {} failure)",
+            run.remote_hosts,
+            run.successes,
+            run.failures
+        );
+        // The client outcome is deliberately not asserted. The dead peer is
+        // the first hop because it is closest to the key, so the survivor
+        // (which now holds the contract) forwards onward to that same dead
+        // peer, and its relay reports the lost forward upstream as an error
+        // although it already stored the state. Reporting success there is a
+        // separate relay change.
+    }
+}
+
+fn dead_first_hop_is_retried(network: &'static str, seed: u64) {
+    let mut undelivered = 0;
+    for (idx, (crashed, survivor)) in [(1usize, 2usize), (2, 1)].into_iter().enumerate() {
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], true);
+        undelivered += run.undelivered_attempts;
+        assert!(
+            run.crash_packets_dropped > 0,
+            "premise: the crash blocked traffic (crashed node {crashed})"
+        );
+        let survivor_label = freenet::dev_tool::NodeLabel::node(network, survivor);
+        assert!(
+            run.remote_hosts.contains(&survivor_label),
+            "node {crashed} is dead, so the PUT must be retried to node {survivor} and \
+             the contract must reach it; remote hosts: {:?} (client saw {} success, {} failure)",
+            run.remote_hosts,
+            run.successes,
+            run.failures
+        );
+        assert_eq!(
+            (run.successes, run.failures),
+            (1, 0),
+            "once the retry lands, the client is told success (crashed node {crashed})"
+        );
+    }
+    assert!(
+        undelivered > 0,
+        "premise: in one of the two runs the first hop was the dead one, so an \
+         undelivered attempt must have been seen and retried"
+    );
+}
+
+/// No peer can be reached. The contract is stored locally and goes nowhere, so
+/// the client must be told the PUT failed, not that it succeeded. Red before
+/// the fix: the streaming test (it reported the #5458 local success).
+#[test_log::test]
+fn test_put_no_reachable_peer_reports_failure_not_success() {
+    no_reachable_peer_fails("put-no-reachable-peer", 0x5E4_0000_0010, true);
+}
+
+/// Non-regression guard, NOT a red-before test: a non-streaming PUT that
+/// exhausts every peer was already an error on main (the #5458 local success is
+/// streaming-only). It keeps that from widening.
+#[test_log::test]
+fn test_put_no_reachable_peer_reports_failure_not_success_non_streaming() {
+    no_reachable_peer_fails("put-no-reachable-peer-ns", 0x5E4_0000_0110, false);
+}
+
+fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool) {
+    let run = run_dead_first_hop_put(network, seed, &[1, 2], streaming);
+    assert!(
+        run.crash_packets_dropped > 0,
+        "premise: the crashes blocked traffic"
+    );
+    if streaming {
+        assert!(
+            run.undelivered_attempts > 0,
+            "premise: an attempt was seen to end undelivered, not just packets dropped"
+        );
+    } else {
+        // A non-streaming attempt on a dead peer times out (ambiguous) and the
+        // retry goes to the other dead peer, which times out too, so no attempt
+        // is seen as undelivered; the PUT must still fail.
+        assert!(
+            run.retry_advances > 0,
+            "premise: the first attempt failed and the PUT advanced to the other peer"
+        );
+    }
+    assert!(
+        run.remote_hosts.is_empty(),
+        "premise: every peer is dead, so none can hold the contract: {:?}",
+        run.remote_hosts
+    );
+    assert_eq!(
+        (run.successes, run.failures),
+        (0, 1),
+        "the contract never left the originator; the client must see a failure, not success"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // PUT stops only when no connected peer is strictly closer to the key
 // (hosting invariant 4; the gw1 live repro).

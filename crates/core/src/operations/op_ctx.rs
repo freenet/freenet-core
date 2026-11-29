@@ -494,6 +494,14 @@ pub(crate) trait RetryDriver {
     /// Pick the next peer or signal exhaustion.
     fn advance(&mut self) -> AdvanceOutcome;
 
+    /// Called when a local callback drop is about to be retried on the same
+    /// peer, which does not go through [`advance`](Self::advance). Return
+    /// `false` when the driver's own budget no longer allows another attempt;
+    /// the loop then exhausts. Default: always allow (GET / SUBSCRIBE).
+    fn on_infra_retry(&mut self) -> bool {
+        true
+    }
+
     /// Per-attempt wall-clock timeout. Defaults to [`OPERATION_TTL`].
     ///
     /// PUT overrides this to scale with payload size: large streaming
@@ -502,6 +510,15 @@ pub(crate) trait RetryDriver {
     /// while the original streaming op is still in flight (#4001).
     fn attempt_timeout(&self) -> std::time::Duration {
         OPERATION_TTL
+    }
+
+    /// Hard ceiling for one streaming attempt (the `StreamCeiling` timeout).
+    /// Defaults to [`crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP`]. A
+    /// driver whose retries share one wall-clock budget (PUT) returns what is
+    /// left of it, so a later attempt cannot run a full cap past the first
+    /// (freenet-git#53). Unused when `stream_progress()` is `None`.
+    fn streaming_attempt_ceiling(&self) -> std::time::Duration {
+        crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP
     }
 
     /// Optional per-attempt stream-progress liveness for streaming PUTs (#4001).
@@ -565,6 +582,20 @@ pub(crate) trait RetryDriver {
     /// dropped on this node, retried on the same peer without spending the
     /// retry budget): no verdict came from the peer. Default: ignore.
     fn on_attempt_hop(&mut self, _hop: Option<&crate::ring::PeerKeyLocation>) {}
+
+    /// Called when the connection to the peer the attempt was forwarded to
+    /// dropped before any reply (`OpError::PeerDisconnected` for that hop),
+    /// before `advance()`. Unlike a timeout, this tells the driver the
+    /// request did not get a verdict from that peer, so the forward is known
+    /// not to have completed. Default: ignore.
+    fn on_attempt_peer_disconnected(&mut self, _hop: &crate::ring::PeerKeyLocation) {}
+
+    /// Called on a timed-out attempt with the hop the router blames, i.e. only
+    /// when that hop had its share of the attempt budget, before `advance()`.
+    /// A timeout stays ambiguous for delivery (the hop may have applied the
+    /// request and only the reply was lost), so implementations must not treat
+    /// it as undelivered. Default: ignore.
+    fn on_attempt_timed_out(&mut self, _hop: Option<&crate::ring::PeerKeyLocation>) {}
 
     /// Peers the originator-loopback relay should not pick as this attempt's
     /// first hop, handed to it through
@@ -675,11 +706,15 @@ impl TimeoutCause {
     /// constants. Logging `attempt_timeout` for those is what made #4912 hard
     /// to read — pair this with [`Self::label`] so a reader can tell which
     /// bound the number refers to.
-    fn budget(self, attempt_timeout: std::time::Duration) -> std::time::Duration {
+    fn budget(
+        self,
+        attempt_timeout: std::time::Duration,
+        stream_ceiling: std::time::Duration,
+    ) -> std::time::Duration {
         match self {
             Self::Deadline => attempt_timeout,
             Self::StreamStall => crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT,
-            Self::StreamCeiling => crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+            Self::StreamCeiling => stream_ceiling,
         }
     }
 }
@@ -711,8 +746,8 @@ async fn await_streaming_attempt(
     ctx: &mut OpCtx,
     request: NetMessage,
     progress: &crate::operations::stream_progress::StreamProgress,
+    ceiling: std::time::Duration,
 ) -> Result<Result<NetMessage, OpError>, TimeoutCause> {
-    use crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP;
     use crate::operations::stream_progress::STREAM_OP_INACTIVITY_TIMEOUT;
 
     // A streaming attempt is live by its own rule (no
@@ -739,7 +774,7 @@ async fn await_streaming_attempt(
 
     // Arm 3: hard ceiling sibling — a single sleep started once, raced against
     // the terminal reply and the inactivity loop.
-    let ceiling = progress.sleep(STREAMING_ATTEMPT_TIMEOUT_CAP);
+    let ceiling = progress.sleep(ceiling);
     tokio::pin!(ceiling);
 
     loop {
@@ -843,6 +878,9 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         let attempt_started = tokio::time::Instant::now();
 
         let attempt_timeout = driver.attempt_timeout();
+        // Read once per attempt: the ceiling the streaming path enforces and
+        // the one the timeout log reports are the same value.
+        let stream_ceiling = driver.streaming_attempt_ceiling();
         let mut ctx = op_manager.op_ctx(attempt_tx);
 
         // `round_trip: Result<Result<NetMessage, OpError>, TimeoutCause>` —
@@ -872,7 +910,7 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     attempt_tx,
                     progress.handle(),
                 );
-                await_streaming_attempt(&mut ctx, request, &progress).await
+                await_streaming_attempt(&mut ctx, request, &progress, stream_ceiling).await
             }
         };
 
@@ -930,6 +968,14 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                 let jitter_factor = crate::config::GlobalRng::random_range::<f64, _>(0.8..1.2);
                 let sleep_ms = (base_ms as f64 * jitter_factor) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                if !driver.on_infra_retry() {
+                    return RetryLoopOutcome::Exhausted(format!(
+                        "{op_label} budget spent after {} peer attempt(s) \
+                         ({infra_retries} infra-retries on same peer; last error: \
+                         callback dropped)",
+                        attempt_count.saturating_sub(infra_retries)
+                    ));
+                }
                 continue;
             }
             Ok(Err(err)) => {
@@ -950,6 +996,9 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     (OpError::PeerDisconnected { peer }, Some(hop_addr)) => *peer == hop_addr,
                     _ => false,
                 };
+                if blame && let Some(hop) = hop.as_ref() {
+                    driver.on_attempt_peer_disconnected(hop);
+                }
                 if blame {
                     record_attempt_failure(
                         driver,
@@ -975,7 +1024,7 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     attempt = attempt_count,
                     outcome = "timeout",
                     timeout_kind = cause.label(),
-                    timeout_secs = cause.budget(attempt_timeout).as_secs(),
+                    timeout_secs = cause.budget(attempt_timeout, stream_ceiling).as_secs(),
                     "{op_label}: attempt timed out; advancing"
                 );
                 // Blame the hop only if the loopback relay's local dispatch
@@ -993,9 +1042,10 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     .map(|(hop, _)| hop);
                 record_attempt_failure(
                     driver,
-                    blamed,
+                    blamed.clone(),
                     crate::operations::route_attempt::AttemptFailure::Timeout,
                 );
+                driver.on_attempt_timed_out(blamed.as_ref());
                 match driver.advance() {
                     AdvanceOutcome::Next => continue,
                     AdvanceOutcome::Exhausted => {
@@ -1102,6 +1152,37 @@ mod tests {
             !body[release..].contains("hop_slot.hop"),
             "no hop read may follow the release await"
         );
+    }
+
+    /// The timeout arm tells the driver which hop the router blamed, at
+    /// statement position and BEFORE `advance()` picks the next attempt (PUT
+    /// uses it to stop re-picking a dead first hop). A commented-out or
+    /// reordered call must fail this pin.
+    ///
+    /// FALSIFY: delete the `driver.on_attempt_timed_out(` line; or move it
+    /// after `driver.advance()`.
+    #[test]
+    fn timeout_arm_reports_blamed_hop_before_advance() {
+        use crate::operations::route_attempt::driver_test_support::production_fn_body;
+        let body = production_fn_body(
+            include_str!("op_ctx.rs"),
+            "pub(crate) async fn drive_retry_loop<D: RetryDriver>(",
+        );
+        let arm = body
+            .split("outcome = \"timeout\"")
+            .nth(1)
+            .and_then(|rest| rest.split("AdvanceOutcome::Exhausted").next())
+            .expect("timeout arm of drive_retry_loop");
+        let code: Vec<&str> = arm
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(l).trim())
+            .collect();
+        let line_of = |needle: &str| code.iter().position(|l| l.starts_with(needle));
+        let hook = line_of("driver.on_attempt_timed_out(blamed.as_ref());")
+            .expect("the timeout arm must call driver.on_attempt_timed_out at statement position");
+        let advance =
+            line_of("match driver.advance()").expect("the timeout arm must call driver.advance()");
+        assert!(hook < advance, "the hook must run before driver.advance()");
     }
 
     /// Behavioural pin on `drive_retry_loop`'s `AttemptOutcome::Terminal`
@@ -2046,6 +2127,18 @@ mod tests {
              point is to decouple cheap callback-drop retries from the \
              slow peer-stall budget. Arm body:\n{infra_arm}"
         );
+        let hook_line = infra_arm
+            .lines()
+            .position(|l| l.trim_start().starts_with("if !driver.on_infra_retry() {"))
+            .expect("infra-retry arm must call driver.on_infra_retry() at statement position");
+        let continue_line = infra_arm
+            .lines()
+            .position(|l| l.trim() == "continue;")
+            .expect("infra-retry arm must `continue;`");
+        assert!(
+            hook_line < continue_line,
+            "on_infra_retry must be consulted before the infra-retry `continue;`"
+        );
         assert!(
             infra_arm.contains("continue;"),
             "infra-retry arm must `continue;` to re-attempt the same peer \
@@ -2080,6 +2173,88 @@ mod tests {
         }
         let d = DefaultDriver;
         assert_eq!(d.attempt_timeout(), OPERATION_TTL);
+    }
+
+    /// Drive `drive_retry_loop` with one attempt whose recorded hop is `hop`
+    /// and whose waiter is told that `disconnected` dropped; returns how many
+    /// times the driver's `on_attempt_peer_disconnected` ran.
+    async fn disconnect_hook_calls(label: &str, disconnected_is_attempted_hop: bool) -> usize {
+        use crate::operations::put::PutMsg;
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers;
+
+        struct HookDriver {
+            hook_calls: usize,
+        }
+        impl RetryDriver for HookDriver {
+            type Terminal = ();
+            fn new_attempt_tx(&mut self) -> Transaction {
+                Transaction::new::<PutMsg>()
+            }
+            fn build_request(&mut self, attempt_tx: Transaction) -> NetMessage {
+                NetMessage::from(PutMsg::Error {
+                    id: attempt_tx,
+                    cause: "request".to_string(),
+                })
+            }
+            fn classify(&mut self, _reply: NetMessage) -> AttemptOutcome<()> {
+                AttemptOutcome::Unexpected
+            }
+            fn advance(&mut self) -> AdvanceOutcome {
+                AdvanceOutcome::Exhausted
+            }
+            fn on_attempt_peer_disconnected(&mut self, _hop: &crate::ring::PeerKeyLocation) {
+                self.hook_calls += 1;
+            }
+        }
+
+        let (op_manager, mut rx, peers, _guards) = op_manager_with_peers(label, 2).await;
+        let hop = peers[0].clone();
+        let hop_addr = hop.socket_addr().expect("peer address");
+        let other_addr = peers[1].socket_addr().expect("peer address");
+        let gone = if disconnected_is_attempted_hop {
+            hop_addr
+        } else {
+            other_addr
+        };
+        let registry = op_manager.clone();
+        tokio::spawn(async move {
+            while let Some((reply_tx, msg, _target)) = rx.recv().await {
+                registry.attempt_hop_registry().record_hop(msg.id(), &hop);
+                reply_tx
+                    .try_send(WaiterReply::PeerDisconnected { peer: gone })
+                    .expect("the attempt's waiter accepts the signal");
+            }
+        });
+        let mut driver = HookDriver { hook_calls: 0 };
+        let outcome = drive_retry_loop(
+            &op_manager,
+            Transaction::new::<PutMsg>(),
+            "put",
+            &mut driver,
+        )
+        .await;
+        assert!(matches!(outcome, RetryLoopOutcome::Exhausted(_)));
+        driver.hook_calls
+    }
+
+    /// `on_attempt_peer_disconnected` runs only for a drop of the ATTEMPTED
+    /// hop: a disconnect of some other peer is not this hop's doing and must
+    /// not mark the attempt undelivered.
+    ///
+    /// FALSIFY: move the hook call out of the `blame` check (the other-peer
+    /// case then counts 1).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn only_the_attempted_hops_disconnect_calls_the_hook() {
+        assert_eq!(
+            disconnect_hook_calls("disconnect-hook-other", false).await,
+            0,
+            "a disconnect of a peer other than the attempted hop must not call the hook"
+        );
+        assert_eq!(
+            disconnect_hook_calls("disconnect-hook-hop", true).await,
+            1,
+            "a disconnect of the attempted hop calls the hook once"
+        );
     }
 
     /// `send_and_collect_replies` returns a receiver that buffers
@@ -2423,7 +2598,13 @@ mod tests {
         });
 
         let outbound = dummy_reply_with_tx(tx);
-        let result = await_streaming_attempt(&mut ctx, outbound, &progress).await;
+        let result = await_streaming_attempt(
+            &mut ctx,
+            outbound,
+            &progress,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "stream that keeps flowing for 125 s must deliver the terminal \
@@ -2483,7 +2664,12 @@ mod tests {
         });
         let result = crate::node::with_client_op_drain(
             guard.drain_handle(),
-            await_streaming_attempt(&mut ctx, dummy_reply_with_tx(tx), &progress),
+            await_streaming_attempt(
+                &mut ctx,
+                dummy_reply_with_tx(tx),
+                &progress,
+                crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+            ),
         )
         .await;
         let replied = tokio::time::Instant::now();
@@ -2525,7 +2711,12 @@ mod tests {
         });
         let result = crate::node::with_client_op_drain(
             guard.drain_handle(),
-            await_streaming_attempt(&mut ctx, dummy_reply_with_tx(tx), &progress),
+            await_streaming_attempt(
+                &mut ctx,
+                dummy_reply_with_tx(tx),
+                &progress,
+                crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+            ),
         )
         .await;
         let ended = tokio::time::Instant::now();
@@ -2569,7 +2760,13 @@ mod tests {
         let start = RealTime::new();
         let t0 = start.now();
         let outbound = dummy_reply_with_tx(tx);
-        let result = await_streaming_attempt(&mut ctx, outbound, &progress).await;
+        let result = await_streaming_attempt(
+            &mut ctx,
+            outbound,
+            &progress,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+        )
+        .await;
         let elapsed = start.now().saturating_sub(t0);
         // Assert the CAUSE, not merely that it failed: a stall reported as a
         // ceiling (or vice versa) is the same class of misattribution #4912 is
@@ -2640,7 +2837,13 @@ mod tests {
         });
 
         let outbound = dummy_reply_with_tx(tx);
-        let result = await_streaming_attempt(&mut ctx, outbound, &progress).await;
+        let result = await_streaming_attempt(
+            &mut ctx,
+            outbound,
+            &progress,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "silence before the first fragment is local work, not a dead \
@@ -2692,7 +2895,13 @@ mod tests {
         });
 
         let outbound = dummy_reply_with_tx(tx);
-        let result = await_streaming_attempt(&mut ctx, outbound, &progress).await;
+        let result = await_streaming_attempt(
+            &mut ctx,
+            outbound,
+            &progress,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "silence after the last fragment is downstream work, not a dead \
@@ -2737,7 +2946,13 @@ mod tests {
         });
 
         let outbound = dummy_reply_with_tx(tx);
-        let result = await_streaming_attempt(&mut ctx, outbound, &progress).await;
+        let result = await_streaming_attempt(
+            &mut ctx,
+            outbound,
+            &progress,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "a long upload's downstream phase must get the full inactivity \
@@ -2771,7 +2986,13 @@ mod tests {
         let start = RealTime::new();
         let t0 = start.now();
         let outbound = dummy_reply_with_tx(tx);
-        let result = await_streaming_attempt(&mut ctx, outbound, &progress).await;
+        let result = await_streaming_attempt(
+            &mut ctx,
+            outbound,
+            &progress,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+        )
+        .await;
         let elapsed = start.now().saturating_sub(t0);
 
         assert_eq!(
@@ -2818,7 +3039,13 @@ mod tests {
         let start = RealTime::new();
         let t0 = start.now();
         let outbound = dummy_reply_with_tx(tx);
-        let result = await_streaming_attempt(&mut ctx, outbound, &progress).await;
+        let result = await_streaming_attempt(
+            &mut ctx,
+            outbound,
+            &progress,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+        )
+        .await;
         let elapsed = start.now().saturating_sub(t0);
         // Assert the CAUSE, not merely that it failed: reporting a ceiling as
         // a stall (or vice versa) is the misattribution class #4912 is about,
@@ -2887,7 +3114,13 @@ mod tests {
         });
 
         let outbound = dummy_reply_with_tx(tx);
-        let result = await_streaming_attempt(&mut ctx, outbound, &progress).await;
+        let result = await_streaming_attempt(
+            &mut ctx,
+            outbound,
+            &progress,
+            crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "a fragment landing inside the inactivity window must reset it, \
@@ -2973,25 +3206,32 @@ mod tests {
         let attempt_timeout = Duration::from_secs(117);
 
         assert_eq!(
-            TimeoutCause::Deadline.budget(attempt_timeout),
+            TimeoutCause::Deadline.budget(attempt_timeout, STREAMING_ATTEMPT_TIMEOUT_CAP),
             attempt_timeout,
             "the fixed-deadline path IS bounded by attempt_timeout"
         );
         assert_eq!(
-            TimeoutCause::StreamStall.budget(attempt_timeout),
+            TimeoutCause::StreamStall.budget(attempt_timeout, STREAMING_ATTEMPT_TIMEOUT_CAP),
             STREAM_OP_INACTIVITY_TIMEOUT,
             "a stream stall is bounded by the inactivity window, NOT attempt_timeout"
         );
         assert_eq!(
-            TimeoutCause::StreamCeiling.budget(attempt_timeout),
+            TimeoutCause::StreamCeiling.budget(attempt_timeout, STREAMING_ATTEMPT_TIMEOUT_CAP),
             STREAMING_ATTEMPT_TIMEOUT_CAP,
             "the hard ceiling is bounded by the cap, NOT attempt_timeout"
+        );
+        // A shortened (retry) ceiling is what the log must report, not the cap.
+        let shortened = Duration::from_secs(321);
+        assert_eq!(
+            TimeoutCause::StreamCeiling.budget(attempt_timeout, shortened),
+            shortened,
+            "the ceiling reported is the one this attempt actually ran under"
         );
 
         // The specific #4912 misreport: a stall must never be described
         // using the driver's per-attempt budget.
         assert_ne!(
-            TimeoutCause::StreamStall.budget(attempt_timeout),
+            TimeoutCause::StreamStall.budget(attempt_timeout, STREAMING_ATTEMPT_TIMEOUT_CAP),
             attempt_timeout,
             "#4912 regression: a stream stall reported as a 117s \
              attempt deadline is exactly the misattribution this fixes"
@@ -3107,7 +3347,7 @@ mod tests {
             "the timeout warning MUST name which condition fired via timeout_kind"
         );
         assert!(
-            window.contains("timeout_secs = cause.budget(attempt_timeout)"),
+            window.contains("timeout_secs = cause.budget(attempt_timeout, stream_ceiling)"),
             "the timeout warning MUST report the budget that actually governed \
              the attempt, derived from the cause"
         );
