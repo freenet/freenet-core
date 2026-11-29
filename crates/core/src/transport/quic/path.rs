@@ -1900,11 +1900,30 @@ impl QuicPath {
         observer: Option<&dyn StreamProgressObserver>,
     ) -> BoundedSend {
         bounded_send(time, deadlines, self.connection_progress(), |progress| {
-            self.send_stream_with(stream_id, metadata, payload, observer, progress)
+            self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, false)
         })
         .await
     }
 
+    /// Like [`Self::send_stream_bounded`], but emits a `FrameKind::StreamZstd`
+    /// frame (`payload` must carry the 8-byte big-endian uncompressed length
+    /// followed by a single zstd frame).
+    pub(crate) async fn send_stream_zstd_bounded<T: TimeSource>(
+        &self,
+        time: &T,
+        deadlines: impl Into<SendDeadlines>,
+        stream_id: StreamId,
+        metadata: Option<&[u8]>,
+        payload: Bytes,
+        observer: Option<&dyn StreamProgressObserver>,
+    ) -> BoundedSend {
+        bounded_send(time, deadlines, self.connection_progress(), |progress| {
+            self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, true)
+        })
+        .await
+    }
+
+    #[cfg(test)]
     async fn send_stream_with(
         &self,
         stream_id: StreamId,
@@ -1913,9 +1932,26 @@ impl QuicPath {
         observer: Option<&dyn StreamProgressObserver>,
         progress: SendProgress,
     ) -> Result<(), QuicSendError> {
+        self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, false)
+            .await
+    }
+
+    async fn send_stream_with_kind(
+        &self,
+        stream_id: StreamId,
+        metadata: Option<&[u8]>,
+        payload: Bytes,
+        observer: Option<&dyn StreamProgressObserver>,
+        progress: SendProgress,
+        zstd_compressed: bool,
+    ) -> Result<(), QuicSendError> {
         self.debug_assert_carries_data();
         let metadata = frame_metadata(metadata);
-        let header = FrameHeader::stream(stream_id, payload.len() as u64, metadata.len())?;
+        let header = if zstd_compressed {
+            FrameHeader::stream_zstd(stream_id, payload.len() as u64, metadata.len())?
+        } else {
+            FrameHeader::stream(stream_id, payload.len() as u64, metadata.len())?
+        };
         let slot = self.stream_slot(header.total_len()).await?;
         let mut send = self
             .open(

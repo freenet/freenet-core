@@ -2115,7 +2115,7 @@ async fn read_one<T: TimeSource>(
         Ok(header) => {
             let body = match header.kind() {
                 FrameKind::Control => header.total_len(),
-                FrameKind::Short | FrameKind::Stream => {
+                FrameKind::Short | FrameKind::Stream | FrameKind::StreamZstd => {
                     u64::from(header.metadata_len()).saturating_add(header.total_len())
                 }
             };
@@ -2167,6 +2167,7 @@ async fn read_one<T: TimeSource>(
     match header.kind() {
         FrameKind::Short => receiver.read_short(reader, header).await,
         FrameKind::Stream => receiver.read_stream(reader, header).await,
+        FrameKind::StreamZstd => receiver.read_stream_zstd(reader, header).await,
         FrameKind::Control => receiver.read_control(reader, header).await,
     }
 }
@@ -2685,6 +2686,378 @@ impl<T: TimeSource> Receiver<T> {
         guard.complete = true;
         self.stats.record(QuicInboundOutcome::CompletedStream);
         self.completed(&mut reader);
+    }
+
+    async fn read_stream_zstd(&self, mut reader: BodyReader<T>, header: FrameHeader) {
+        use crate::transport::peer_connection::streaming::{
+            StreamLengthRejection, check_declared_stream_length,
+        };
+        use crate::transport::wire_compression::{
+            MAX_ZSTD_PENDING_BYTES, STREAM_ZSTD_LEN_PREFIX_BYTES, WireDecompressError,
+            ZstdStreamDecompressor, ZstdStreamError,
+        };
+
+        let stream_id = header.stream_id();
+        let meta_len = header.metadata_len() as usize;
+        let prefix_len = meta_len + STREAM_ZSTD_LEN_PREFIX_BYTES;
+        let prefix = match reader.read_exact(prefix_len).await {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                self.fail(&mut reader, failure, Charged::No);
+                return;
+            }
+        };
+        let metadata = if meta_len == 0 {
+            None
+        } else {
+            Some(prefix.slice(..meta_len))
+        };
+        let uncompressed_len = u64::from_be_bytes(
+            prefix[meta_len..prefix_len]
+                .try_into()
+                .expect("exact 8-byte uncompressed length"),
+        );
+        if let Err(rejection) = check_declared_stream_length(uncompressed_len) {
+            self.stats.record(QuicInboundOutcome::of_header_error(
+                &HeaderError::InvalidLength(rejection),
+            ));
+            self.stats
+                .record_shared(InboundStreamOutcome::RefusedInvalidLength);
+            tracing::debug!(
+                uncompressed_len,
+                ?rejection,
+                "QUIC path: refusing StreamZstd with invalid uncompressed length"
+            );
+            reader.stop(stop_code::HEADER_REFUSED);
+            return;
+        }
+        // Honest senders only emit `StreamZstd` when `8 + compressed_len < uncompressed_len`.
+        // Rejecting `header.total_len() >= uncompressed_len` before admission closes
+        // memory-amplification attacks where a peer declares a tiny `uncompressed_len`
+        // with a huge compressed body.
+        if header.total_len() >= uncompressed_len {
+            self.stats.record(QuicInboundOutcome::of_header_error(
+                &HeaderError::InvalidLength(StreamLengthRejection::TooLarge),
+            ));
+            self.stats
+                .record_shared(InboundStreamOutcome::RefusedInvalidLength);
+            tracing::debug!(
+                wire_len = header.total_len(),
+                uncompressed_len,
+                "QUIC path: refusing StreamZstd whose wire length is not strictly smaller than uncompressed length"
+            );
+            reader.stop(stop_code::HEADER_REFUSED);
+            return;
+        }
+        let compressed_len = header.total_len() - STREAM_ZSTD_LEN_PREFIX_BYTES as u64;
+        let pending_cap = usize::try_from(compressed_len)
+            .unwrap_or(usize::MAX)
+            .min(MAX_ZSTD_PENDING_BYTES);
+        let charge_bytes = uncompressed_len.saturating_add(pending_cap as u64);
+
+        let handle = {
+            let mut budget = self.budget.lock();
+            let key = InboundKey::Quic(stream_id);
+            budget.release_if_gone(key);
+            if budget.contains(key) {
+                drop(budget);
+                self.stats.record(QuicInboundOutcome::StreamIdInUse);
+                reader.stop(stop_code::STREAM_ID_IN_USE);
+                return;
+            }
+            if let Err(rejection) = budget.check(charge_bytes, Releaser::Quic) {
+                drop(budget);
+                self.refuse(
+                    &mut reader,
+                    rejection,
+                    charge_bytes,
+                    QuicInboundOutcome::StreamRefusedBudget,
+                );
+                return;
+            }
+            let handle = StreamHandle::new_quic(stream_id, uncompressed_len);
+            budget.charge(
+                key,
+                charge_bytes,
+                self.time.now_nanos(),
+                inbound_stream_age_limit(uncompressed_len),
+                Liveness::Buffer(handle.buffer_weak()),
+            );
+            handle
+        };
+        let mut guard = StreamGuard {
+            budget: self.budget.clone(),
+            key: InboundKey::Quic(stream_id),
+            handle: Some(handle),
+            token: None,
+            complete: false,
+        };
+        // Construct the zstd decoder only AFTER budget admission succeeds.
+        let mut decompressor = match ZstdStreamDecompressor::with_pending_cap(
+            compressed_len,
+            uncompressed_len,
+            pending_cap,
+        ) {
+            Ok(dec) => dec,
+            Err(err) => {
+                tracing::warn!(%err, "QUIC path: failed to initialize zstd stream decoder");
+                self.fail(&mut reader, ReadFailure::Other, Charged::Yes);
+                reader.stop(stop_code::FRAGMENT_REFUSED);
+                return;
+            }
+        };
+        reader.set_stream_age(uncompressed_len);
+        reader.source = guard.handle().quic_source().cloned();
+        if let Some(source) = &reader.source {
+            self.rtt.set(self.closer.rtt());
+            source.set_path(QuicSourcePath {
+                rtt: self.rtt.clone(),
+                idle: Duration::from_nanos(reader.idle_nanos),
+                throttle: self.throttle_probe(),
+            });
+        }
+        let payload_start = (HEADER_LEN as u64)
+            + u64::from(header.metadata_len())
+            + (STREAM_ZSTD_LEN_PREFIX_BYTES as u64);
+        let mut rechunker = Rechunker::new(uncompressed_len);
+        let arrival = InboundStreamArrival {
+            stream_id,
+            metadata,
+            handle: guard.handle().clone(),
+        };
+
+        // Drain any compressed pieces staged past `prefix_len`.
+        let mut staged_err: Option<u32> = None;
+        let handle_for_stage = guard.handle().clone();
+        reader.staging.drain(&reader.ranges, |offset, piece| {
+            if staged_err.is_some() {
+                return;
+            }
+            let Some(rel) = offset.checked_sub(payload_start) else {
+                self.stats.record(QuicInboundOutcome::Overlong);
+                staged_err = Some(stop_code::OVERLONG);
+                return;
+            };
+            let res = decompressor.push_piece(rel, piece, |out_off, slice| {
+                self.feed_staged(&mut rechunker, &handle_for_stage, out_off, slice)
+            });
+            if let Err(err) = res {
+                staged_err = Some(match err {
+                    ZstdStreamError::Emit(code) => code,
+                    ZstdStreamError::Wire(WireDecompressError::ExceedsLimit { .. })
+                    | ZstdStreamError::Wire(WireDecompressError::TrailingBytes) => {
+                        self.stats.record(QuicInboundOutcome::Overlong);
+                        stop_code::OVERLONG
+                    }
+                    ZstdStreamError::Wire(WireDecompressError::ReorderBufferFull { .. }) => {
+                        self.stats.record(QuicInboundOutcome::EvictedStaged);
+                        stop_code::EVICTED
+                    }
+                    ZstdStreamError::Wire(_) => {
+                        self.stats.record(QuicInboundOutcome::Truncated);
+                        stop_code::FRAGMENT_REFUSED
+                    }
+                });
+            }
+        });
+        drop(handle_for_stage);
+        if let Some(code) = staged_err {
+            if code == stop_code::CANCELLED {
+                ended_locally(&mut reader);
+            } else if let Some(source) = &reader.source {
+                source.end(QuicSourceEnd::Ended);
+            }
+            reader.stop(code);
+            return;
+        }
+
+        let permit = match self.streams.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                let waiting =
+                    WaitingGuard::new(&self.stats, QuicInboundOutcome::StreamAbandonedWaiting);
+                let mut reserve = std::pin::pin!(self.streams.reserve());
+                let waited = loop {
+                    if reader.all_read() {
+                        break reader.read_while_waiting(&mut reserve).await;
+                    }
+                    enum Next<P> {
+                        Room(P),
+                        Piece(Result<Option<(u64, Bytes)>, ReadFailure>),
+                    }
+                    let next = tokio::select! {
+                        room = &mut reserve => Next::Room(room),
+                        piece = reader.next_piece() => Next::Piece(piece),
+                    };
+                    match next {
+                        Next::Room(room) => break Ok(room),
+                        Next::Piece(Ok(Some((offset, piece)))) => {
+                            if !self.feed_zstd(
+                                &mut reader,
+                                &mut decompressor,
+                                &mut rechunker,
+                                guard.handle(),
+                                payload_start,
+                                offset,
+                                &piece,
+                            ) {
+                                waiting.disarm();
+                                return;
+                            }
+                        }
+                        Next::Piece(Ok(None)) => {
+                            break Err(ReadFailure::Truncated(
+                                guard.handle().received_bytes() as usize
+                            ));
+                        }
+                        Next::Piece(Err(failure)) => break Err(failure),
+                    }
+                };
+                waiting.disarm();
+                match waited {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        self.stats.record(QuicInboundOutcome::StreamDroppedFull);
+                        ended_locally(&mut reader);
+                        reader.stop(stop_code::CHANNEL_FULL);
+                        return;
+                    }
+                    Err(failure) => {
+                        self.fail(&mut reader, failure, Charged::Yes);
+                        return;
+                    }
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                self.stats.record(QuicInboundOutcome::StreamDroppedFull);
+                ended_locally(&mut reader);
+                reader.stop(stop_code::CHANNEL_FULL);
+                return;
+            }
+        };
+        permit.send(arrival);
+        self.stats.record(QuicInboundOutcome::AnnouncedStream);
+
+        loop {
+            match reader.next_piece().await {
+                Ok(Some((offset, piece))) => {
+                    if !self.feed_zstd(
+                        &mut reader,
+                        &mut decompressor,
+                        &mut rechunker,
+                        guard.handle(),
+                        payload_start,
+                        offset,
+                        &piece,
+                    ) {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(failure) => {
+                    self.fail(&mut reader, failure, Charged::Yes);
+                    return;
+                }
+            }
+        }
+        let handle_ref = guard.handle().clone();
+        let finish_res = decompressor.finish(|out_off, slice| {
+            if self.feed(&mut reader, &mut rechunker, &handle_ref, out_off, slice) {
+                Ok(())
+            } else {
+                Err(())
+            }
+        });
+        drop(handle_ref);
+        match finish_res {
+            Ok(()) => {}
+            Err(ZstdStreamError::Emit(())) => return,
+            Err(ZstdStreamError::Wire(WireDecompressError::ExceedsLimit { .. }))
+            | Err(ZstdStreamError::Wire(WireDecompressError::TrailingBytes)) => {
+                self.fail(&mut reader, ReadFailure::Overlong, Charged::Yes);
+                return;
+            }
+            Err(ZstdStreamError::Wire(_)) => {
+                self.fail(
+                    &mut reader,
+                    ReadFailure::Truncated(guard.handle().received_bytes() as usize),
+                    Charged::Yes,
+                );
+                reader.stop(stop_code::FRAGMENT_REFUSED);
+                return;
+            }
+        }
+        let (number, last) = match rechunker.finish() {
+            Ok(last) => last,
+            Err(failure) => {
+                self.fail(&mut reader, failure, Charged::Yes);
+                return;
+            }
+        };
+        if !self.push(&mut reader, guard.handle(), number, last) {
+            return;
+        }
+        debug_assert_eq!(guard.handle().received_bytes(), uncompressed_len);
+        guard.complete = true;
+        self.stats.record(QuicInboundOutcome::CompletedStream);
+        self.completed(&mut reader);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed_zstd(
+        &self,
+        reader: &mut BodyReader<T>,
+        decompressor: &mut crate::transport::wire_compression::ZstdStreamDecompressor,
+        rechunker: &mut Rechunker,
+        handle: &StreamHandle,
+        payload_start: u64,
+        offset: u64,
+        piece: &[u8],
+    ) -> bool {
+        use crate::transport::wire_compression::{WireDecompressError, ZstdStreamError};
+        let Some(rel_offset) = offset.checked_sub(payload_start) else {
+            self.fail(reader, ReadFailure::Overlong, Charged::Yes);
+            return false;
+        };
+        let res = decompressor.push_piece(rel_offset, piece, |out_off, slice| {
+            if self.feed(reader, rechunker, handle, out_off, slice) {
+                Ok(())
+            } else {
+                Err(())
+            }
+        });
+        match res {
+            Ok(()) => true,
+            Err(ZstdStreamError::Emit(())) => false,
+            Err(ZstdStreamError::Wire(WireDecompressError::ExceedsLimit { .. }))
+            | Err(ZstdStreamError::Wire(WireDecompressError::TrailingBytes)) => {
+                self.fail(reader, ReadFailure::Overlong, Charged::Yes);
+                false
+            }
+            Err(ZstdStreamError::Wire(WireDecompressError::ReorderBufferFull { .. })) => {
+                // Keep StreamZstd reorder-buffer eviction stream-scoped (matching
+                // `staging.drain`): high-BDP single-packet loss must not trip
+                // `ConnStaging::trip` and close the entire QUIC connection.
+                if let Some(source) = &reader.source {
+                    source.end(QuicSourceEnd::Ended);
+                }
+                self.stats.record(QuicInboundOutcome::EvictedStaged);
+                reader.stop(stop_code::EVICTED);
+                false
+            }
+            Err(ZstdStreamError::Wire(_)) => {
+                self.fail(
+                    reader,
+                    ReadFailure::Truncated(handle.received_bytes() as usize),
+                    Charged::Yes,
+                );
+                // `Receiver::fail` does not emit STOP_SENDING for `Truncated`
+                // (uncompressed streams only truncate at FIN). Stop explicitly
+                // with a non-retryable wire code so quinn never emits bare 0.
+                reader.stop(stop_code::FRAGMENT_REFUSED);
+                false
+            }
+        }
     }
 
     /// Feed one payload piece to `rechunker` and push the fragments it

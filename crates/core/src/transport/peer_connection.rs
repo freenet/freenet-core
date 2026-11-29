@@ -1132,7 +1132,14 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
     fn take_quic_short(&mut self, short: super::quic::path::InboundShort) -> Vec<u8> {
         let bytes = self.dispatch.take_short(short, &self.inbound_budget);
         self.note_quic_delivery(|| {
-            let decoded = bincode::deserialize::<crate::message::NetMessage>(&bytes).is_ok();
+            let decoded = crate::transport::wire_compression::maybe_decompress_net_message(
+                &bytes,
+                streaming::MAX_STREAM_TOTAL_BYTES as usize,
+            )
+            .ok()
+            .is_some_and(|plain| {
+                bincode::deserialize::<crate::message::NetMessage>(&plain).is_ok()
+            });
             format!(
                 "received a short on the path, {} B, {}",
                 bytes.len(),
@@ -3773,6 +3780,8 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
     ) {
         let udp = self.udp_stream_sender();
+        let allow_zstd =
+            crate::transport::wire_compression::version_supports_wire_zstd(self.remote_version());
         let task = match self.quic_data_route() {
             Some(route) => GlobalExecutor::spawn(
                 quic_send::send_stream_on_path(
@@ -3783,6 +3792,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     completion_tx,
                     progress,
                     udp,
+                    allow_zstd,
                 )
                 .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
             ),

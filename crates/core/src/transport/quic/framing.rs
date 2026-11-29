@@ -9,10 +9,10 @@
 //! ```text
 //! offset  size  field
 //! 0       1     version       HEADER_VERSION (1)
-//! 1       1     kind          0 Short, 1 Stream, 2 Control
-//! 2       4     stream_id     big-endian u32 (Stream only; 0 otherwise)
+//! 1       1     kind          0 Short, 1 Stream, 2 Control, 3 StreamZstd
+//! 2       4     stream_id     big-endian u32 (Stream/StreamZstd only; 0 otherwise)
 //! 6       8     total_len     big-endian u64, payload bytes
-//! 14      4     metadata_len  big-endian u32 (Stream only; 0 otherwise)
+//! 14      4     metadata_len  big-endian u32 (Stream/StreamZstd only; 0 otherwise)
 //! ```
 //!
 //! - `Short`: one serialized message of any size the UDP transport carries
@@ -36,9 +36,10 @@
 //! its header through the same checks ([`FrameHeader::stream`] and the
 //! others), so it never sends a header the receiver refuses.
 //!
-//! A new kind or field needs a new header version: a receiver refuses a
-//! version it does not know, so a sender may use one only after the peer
-//! said it understands it.
+//! New fields require a new header version; a new kind (like `StreamZstd`,
+//! kind 3) is refused with [`HeaderError::UnknownKind`] by older peers and
+//! must be version-gated on the peer's negotiated protocol version
+//! (`WIRE_ZSTD_MIN_VERSION`).
 
 use super::super::StreamId;
 use super::super::peer_connection::streaming::{
@@ -78,6 +79,10 @@ pub(crate) enum FrameKind {
     Stream,
     /// A QUIC path control frame.
     Control,
+    /// A zstd-compressed caller-named stream with optional metadata
+    /// (8-byte big-endian uncompressed length followed by a single zstd frame).
+    /// Version-gated at `WIRE_ZSTD_MIN_VERSION`.
+    StreamZstd,
 }
 
 impl FrameKind {
@@ -86,6 +91,7 @@ impl FrameKind {
             FrameKind::Short => 0,
             FrameKind::Stream => 1,
             FrameKind::Control => 2,
+            FrameKind::StreamZstd => 3,
         }
     }
 
@@ -94,6 +100,7 @@ impl FrameKind {
             0 => Some(FrameKind::Short),
             1 => Some(FrameKind::Stream),
             2 => Some(FrameKind::Control),
+            3 => Some(FrameKind::StreamZstd),
             _ => None,
         }
     }
@@ -159,6 +166,18 @@ impl FrameHeader {
         Self::checked(FrameKind::Stream, stream_id, total_len, metadata_len)
     }
 
+    /// The header of a zstd-compressed stream `stream_id` with `total_len`
+    /// wire body bytes (`8`-byte uncompressed length prefix + zstd frame) and
+    /// `metadata_len` metadata bytes.
+    pub(crate) fn stream_zstd(
+        stream_id: StreamId,
+        total_len: u64,
+        metadata_len: usize,
+    ) -> Result<Self, HeaderError> {
+        let metadata_len = u32::try_from(metadata_len).unwrap_or(u32::MAX);
+        Self::checked(FrameKind::StreamZstd, stream_id, total_len, metadata_len)
+    }
+
     /// The header of a control frame of `len` bytes.
     pub(crate) fn control(len: u64) -> Result<Self, HeaderError> {
         Self::checked(FrameKind::Control, StreamId(0), len, 0)
@@ -180,7 +199,7 @@ impl FrameHeader {
                     return Err(HeaderError::UnexpectedMetadata);
                 }
             }
-            FrameKind::Stream => {
+            FrameKind::Stream | FrameKind::StreamZstd => {
                 if !stream_id.is_caller_named() {
                     return Err(HeaderError::NotCallerNamed(stream_id));
                 }
@@ -192,6 +211,14 @@ impl FrameHeader {
         match kind {
             FrameKind::Short | FrameKind::Stream => {
                 check_declared_stream_length(total_len).map_err(HeaderError::InvalidLength)?;
+            }
+            FrameKind::StreamZstd => {
+                check_declared_stream_length(total_len).map_err(HeaderError::InvalidLength)?;
+                if total_len
+                    <= crate::transport::wire_compression::STREAM_ZSTD_LEN_PREFIX_BYTES as u64
+                {
+                    return Err(HeaderError::InvalidLength(StreamLengthRejection::Empty));
+                }
             }
             FrameKind::Control => {
                 if total_len == 0 || total_len > MAX_CONTROL_BYTES {
@@ -301,6 +328,13 @@ mod tests {
                 MAX_METADATA_BYTES as usize,
             )
             .unwrap(),
+            FrameHeader::stream_zstd(caller_named(2), 9, 0).unwrap(),
+            FrameHeader::stream_zstd(
+                caller_named(2),
+                MAX_STREAM_TOTAL_BYTES,
+                MAX_METADATA_BYTES as usize,
+            )
+            .unwrap(),
         ] {
             assert_eq!(FrameHeader::decode(&header.encode()), Ok(header));
         }
@@ -352,14 +386,23 @@ mod tests {
             ),
             (raw(0, 0, 0, 10, 0), HeaderError::UnknownVersion(0)),
             (raw(2, 0, 0, 10, 0), HeaderError::UnknownVersion(2)),
-            (raw(1, 3, 0, 10, 0), HeaderError::UnknownKind(3)),
+            (raw(1, 4, 0, 10, 0), HeaderError::UnknownKind(4)),
             (raw(1, 0xFF, 0, 10, 0), HeaderError::UnknownKind(0xFF)),
+            (
+                raw(1, 3, 5, 16, 0),
+                HeaderError::NotCallerNamed(StreamId(5)),
+            ),
+            (
+                raw(1, 3, 0x8000_0001, 8, 0),
+                HeaderError::InvalidLength(StreamLengthRejection::Empty),
+            ),
         ];
         for (bytes, expected) in cases {
             assert_eq!(FrameHeader::decode(&bytes), Err(expected), "{bytes:?}");
         }
         // The edges themselves are accepted.
         assert!(FrameHeader::decode(&raw(1, 1, 0x8000_0001, 10, MAX_METADATA_BYTES)).is_ok());
+        assert!(FrameHeader::decode(&raw(1, 3, 0x8000_0001, 9, MAX_METADATA_BYTES)).is_ok());
         assert!(FrameHeader::decode(&raw(1, 2, 0, MAX_CONTROL_BYTES, 0)).is_ok());
         assert!(FrameHeader::decode(&raw(1, 2, 0, 1, 0)).is_ok());
         assert!(FrameHeader::decode(&raw(1, 0, 0, MAX_STREAM_TOTAL_BYTES, 0)).is_ok());
@@ -397,6 +440,11 @@ mod tests {
         assert!(FrameHeader::stream(StreamId(1), 10, 0).is_err());
         assert!(FrameHeader::stream(caller_named(1), 10, MAX_METADATA_BYTES as usize + 1).is_err());
         assert!(FrameHeader::stream(caller_named(1), 10, usize::MAX).is_err());
+        assert!(FrameHeader::stream_zstd(StreamId(1), 16, 0).is_err());
+        assert!(FrameHeader::stream_zstd(caller_named(1), 8, 0).is_err());
+        assert!(
+            FrameHeader::stream_zstd(caller_named(1), 16, MAX_METADATA_BYTES as usize + 1).is_err()
+        );
     }
 
     /// Headers built from each field's valid and edge values: the decoder
@@ -412,7 +460,7 @@ mod tests {
         let mut refused = 0;
         for _ in 0..20_000 {
             let version = pick(&[1, 1, 1, 0, 2]) as u8;
-            let kind = pick(&[0, 1, 2, 3]) as u8;
+            let kind = pick(&[0, 1, 2, 3, 4]) as u8;
             let stream_id = pick(&[
                 0,
                 0x8000_0000 | GlobalRng::random_range(0..0x7FFF_FFFFu64),
@@ -421,6 +469,8 @@ mod tests {
             let total_len = pick(&[
                 0,
                 1,
+                8,
+                9,
                 GlobalRng::random_range(1..=MAX_CONTROL_BYTES + 1),
                 GlobalRng::random_range(1..=MAX_STREAM_TOTAL_BYTES),
                 MAX_STREAM_TOTAL_BYTES,
@@ -435,25 +485,32 @@ mod tests {
                 u64::from(MAX_METADATA_BYTES) + 1,
                 u64::from(u32::MAX),
             ]) as u32;
-            let valid = version == 1
-                && match kind {
-                    0 => {
-                        stream_id == 0
-                            && metadata_len == 0
-                            && (1..=MAX_STREAM_TOTAL_BYTES).contains(&total_len)
-                    }
-                    1 => {
-                        stream_id & 0x8000_0000 != 0
+            let valid =
+                version == 1
+                    && match kind {
+                        0 => {
+                            stream_id == 0
+                                && metadata_len == 0
+                                && (1..=MAX_STREAM_TOTAL_BYTES).contains(&total_len)
+                        }
+                        1 => {
+                            stream_id & 0x8000_0000 != 0
+                                && metadata_len <= MAX_METADATA_BYTES
+                                && (1..=MAX_STREAM_TOTAL_BYTES).contains(&total_len)
+                        }
+                        2 => {
+                            stream_id == 0
+                                && metadata_len == 0
+                                && (1..=MAX_CONTROL_BYTES).contains(&total_len)
+                        }
+                        3 => stream_id & 0x8000_0000 != 0
                             && metadata_len <= MAX_METADATA_BYTES
-                            && (1..=MAX_STREAM_TOTAL_BYTES).contains(&total_len)
-                    }
-                    2 => {
-                        stream_id == 0
-                            && metadata_len == 0
-                            && (1..=MAX_CONTROL_BYTES).contains(&total_len)
-                    }
-                    _ => false,
-                };
+                            && ((crate::transport::wire_compression::STREAM_ZSTD_LEN_PREFIX_BYTES
+                                as u64
+                                + 1)..=MAX_STREAM_TOTAL_BYTES)
+                                .contains(&total_len),
+                        _ => false,
+                    };
             let bytes = raw(version, kind, stream_id, total_len, metadata_len);
             match FrameHeader::decode(&bytes) {
                 Ok(header) => {

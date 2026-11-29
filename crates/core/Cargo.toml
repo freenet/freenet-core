@@ -115,6 +115,7 @@ rayon = { workspace = true, optional = true }
 # PUT time must run regardless of which WASM execution backend is compiled in.
 wasmparser = { workspace = true }
 xz2 = { workspace = true }
+zstd = { workspace = true }
 # `blocking` named explicitly (not just inherited via feature unification from
 # opentelemetry-http) because tracing::otel constructs reqwest::blocking::Client.
 reqwest = { workspace = true, features = ["blocking"] }

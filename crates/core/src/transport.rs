@@ -257,6 +257,7 @@ pub(crate) type DefaultSocket = UdpSocket;
 mod sent_packet_tracker;
 mod symmetric_message;
 pub(crate) mod token_bucket;
+pub(crate) mod wire_compression;
 
 // Re-export LEDBAT stats for telemetry
 pub use ledbat::LedbatStats;

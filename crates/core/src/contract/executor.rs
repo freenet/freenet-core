@@ -3490,6 +3490,33 @@ mod tests {
                 "QUIC loss gate: bytes a round trip must acknowledge or lose before its \
                  loss share is sampled (quic::recycle::loss_gate), a threshold, not memory",
             ),
+            (
+                "WIRE_ZSTD_MIN_BYTES",
+                "minimum payload length before attempting zstd wire compression \
+                 (transport::wire_compression), a threshold, not memory",
+            ),
+            (
+                "WIRE_ZSTD_MIN_SAVINGS_BYTES",
+                "minimum byte savings required to emit a zstd wire frame \
+                 (transport::wire_compression), a threshold, not memory",
+            ),
+            (
+                "STREAM_DECOMPRESS_SCRATCH_BYTES",
+                "64 KiB per-stream scratch buffer inside ZstdStreamDecompressor while an \
+                 active StreamZstd is reading (transport::wire_compression), bounded by \
+                 MAX_UNI_STREAMS and accounted under per-stream receive overhead",
+            ),
+            (
+                "STREAM_ZSTD_LEN_PREFIX_BYTES",
+                "8-byte big-endian uncompressed length prefix on QUIC StreamZstd frames \
+                 (transport::wire_compression), a wire header size, not memory",
+            ),
+            (
+                "MAX_ZSTD_PENDING_BYTES",
+                "per-stream cap on out-of-order compressed chunks inside \
+                 ZstdStreamDecompressor (transport::wire_compression), charged directly to \
+                 InboundStreamBudget alongside the stream's uncompressed length",
+            ),
         ];
 
         // WHAT THE SUM ACTUALLY CONSUMED, not what its source text mentions.
