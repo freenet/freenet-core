@@ -307,6 +307,11 @@ streaming PUT ends as `exhausted_attempt_is_local_success` decides, which is
 never a success when the last attempt was undelivered. A relay further along
 that stored and then hears the cause from its next hop reports success
 upstream (it holds a copy), and an overload reply labels no route failure.
+The chain's end answers the same way (`PUT_RELATED_UNAVAILABLE_CAUSE`, handled
+everywhere `PUT_RELAY_OVERLOADED_CAUSE` is, via `is_retryable_put_cause`) when
+the contract needs related state it could not fetch before the driver's
+absolute deadline (taken at driver entry, 40 s): a plain error there would end
+the client's PUT while other hops hold copies.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.
 

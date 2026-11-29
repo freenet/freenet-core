@@ -657,6 +657,28 @@ MUST:
     parked by `deferral_id`), and the resume re-reads CURRENT state, so
     concurrent same-key deferrals reconcile via the contract's CRDT merge
     exactly as two concurrent same-key UPDATEs would — no lost update.
+
+  * RELAYED PUT vs RELAYED UPDATE needing related state. Both fetch only
+    what THIS node resolves (its store, or its own sub-op GET) and neither
+    applies a peer-supplied related map to validation. They differ in
+    shape: a relayed UPDATE defers on the node's own fetch and applies the
+    result in place (`refuse_related_deferral == false`), because it has no
+    downstream forward to protect and a contract already hosted here. A
+    relayed PUT refuses the deferral (`PutOrigin::RelayedPutStore`): the
+    hop skips its first store and forwards at once, keeping only the key;
+    after the downstream reports success it starts one ordinary GET of the
+    contract (`RelayPutTerminusStore::get_after_success`). At the chain's
+    end, and wherever such a hop would answer as the storer (a lost
+    forward, an overloaded or wrong-key next hop), it fetches and stores
+    synchronously before answering, and answers a retryable cause if it
+    cannot. Every
+    related-contract fetch for other work, deferral or hop, draws on one
+    node-wide cap (`contract/related_fetch.rs`): a per-source share
+    (IPv4 address / IPv6 /64) for fetches caused by a peer's PUT, a
+    reserve (`LOCAL_RESERVE`) only the node's own client's PUT/UPDATE may
+    use, one GET per related id shared by concurrent callers, and a slot
+    held until its GET ends. A deferral does not know which peer caused it,
+    so it counts as unattributed unless the event ran on the client lane.
 ```
 
 ### WHEN a contract's validate_state returns RequestRelated
@@ -665,17 +687,31 @@ MUST:
 The fetch_related_for_validation helper handles this:
   1. Reject empty request, self-reference, >10 contracts
   2. Dedup requested IDs
-  3. Try local lookup first (lookup_key + state_store.get); on
+  3. Try the local store first (lookup_key + state_store.get); on
      miss, escalate via fetch_related_via_network → start_sub_op_get
      when op_manager is wired (production Executor<Runtime>).
      op_manager == None paths (mock executors, local-only test
      harnesses) surface MissingRelated synchronously as before.
+     In network mode, caller-supplied related states are never used
+     for validation, whether they came from a peer or from this node's
+     own client: the first validate_state call sees an empty map, and
+     the states for the second call come only from the local store or
+     this node's own fetch (`resolve_related_verified`). A fetched
+     state is a store re-read: the sub-op GET stores the contract
+     before it answers, and an id absent from the store after a
+     successful fetch is MissingRelated. (OperationMode::Local, the
+     `fetch_related_for_validation_network` helper in contract_ops.rs,
+     has no peers and still validates with the map its caller passes.)
   4. Re-call validate_state with populated RelatedContracts
   5. If second call returns RequestRelated → error (depth>1)
 
-This helper is used in:
+The network-mode helper is used in:
   - bridged_upsert_contract_state (new PUT validation)
   - bridged_upsert_contract_state (post-merge validation)
+  - replay_queued_ops (queued UPDATEs replayed after initialization;
+    deferring mode, so related state not held locally drops the
+    operation with a warning)
+and the Local-mode helper (`fetch_related_for_validation_network`) in:
   - perform_contract_put (existing contract merge validation)
   - get_updated_state (post-update validation)
   - verify_and_store_contract (depth=1 simplified)
@@ -688,6 +724,14 @@ appends RelatedState entries to the update slice, and re-attempts
 the merge. Depth-1 limit applies to both branches (a second
 RequestRelated/requires after the retry is rejected). See
 PR #4006 / #4008 / freenet/mail#80.
+
+Corrupted-state recovery (a failed merge of a full incoming state) replaces
+the stored state only on a definite verdict from `classify_local_for_recovery`:
+`Invalid` (including a guest-side `validate_state` error on the stored bytes).
+Related state for that check is resolved from the local store only and never
+fetched. An unresolved `RequestRelated`, a malformed request, a depth>1 request,
+or a host timeout / scheduler overload is `Unknown`, and the merge error is
+returned without replacing anything.
 ```
 
 ### Abuse prevention

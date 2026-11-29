@@ -42,6 +42,7 @@ pub(crate) mod mock_wasm_runtime;
 #[cfg(test)]
 mod pool_tests;
 pub(super) mod runtime;
+pub(crate) use runtime::MAX_RELATED_CONTRACTS_PER_REQUEST;
 
 /// Notification sent when a subscribed contract's state changes.
 ///
@@ -703,6 +704,32 @@ impl ExecutorError {
         match &self.inner {
             Either::Left(_) => false,
             Either::Right(err) => err.downcast_ref::<ContractQueueFull>().is_some(),
+        }
+    }
+
+    /// Returns true if this error is the typed `MissingRelated` request error:
+    /// related contract state the operation needs is not available here.
+    pub fn is_missing_related(&self) -> bool {
+        matches!(
+            &self.inner,
+            Either::Left(req)
+                if matches!(
+                    req.as_ref(),
+                    RequestError::ContractError(StdContractError::MissingRelated { .. })
+                )
+        )
+    }
+
+    /// The id named by a typed `MissingRelated` request error, if this is one.
+    pub(crate) fn missing_related_id(&self) -> Option<ContractInstanceId> {
+        let Either::Left(req) = &self.inner else {
+            return None;
+        };
+        if let RequestError::ContractError(StdContractError::MissingRelated { key }) = req.as_ref()
+        {
+            Some(*key)
+        } else {
+            None
         }
     }
 

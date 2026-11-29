@@ -190,6 +190,20 @@ impl OpError {
         matches!(self, Self::ExecutorError(e) if e.is_contract_queue_full())
     }
 
+    /// Returns true when the executor refused because related contract state
+    /// the operation needs is not available on this node.
+    pub fn is_missing_related(&self) -> bool {
+        matches!(self, Self::ExecutorError(e) if e.is_missing_related())
+    }
+
+    /// The related contract a `MissingRelated` refusal names, if this is one.
+    pub(crate) fn missing_related_id(&self) -> Option<freenet_stdlib::prelude::ContractInstanceId> {
+        let Self::ExecutorError(e) = self else {
+            return None;
+        };
+        e.missing_related_id()
+    }
+
     /// Returns true ONLY when the contract's WASM merge/validate hit the
     /// execution time limit (#4861). Used by the per-contract merge-failure
     /// backoff to select the longer Timeout-class cooldown. See

@@ -1,5 +1,54 @@
 use super::*;
 
+/// Where `resolve_related_verified` may look for related-contract state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RelatedResolveMode {
+    /// Local store only; never fetches.
+    LocalOnly,
+    /// Local store only; the caller defers the fetch off the serial loop.
+    Defer,
+    /// Local store, then this node's own fetch.
+    Network,
+}
+
+/// Verdict on the stored state for the corrupted-state recovery check.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::contract::executor) enum LocalVerdict {
+    Valid,
+    Invalid,
+    Unknown,
+}
+
+/// Classify an error from `validate_state` run on the STORED state.
+///
+/// `Invalid` only for a failure the guest itself produced about those bytes:
+/// an error the contract returned (`ContractExecError::ContractError`, which
+/// includes deserialization and invalid-state errors) or a guest trap
+/// (`WasmError::Runtime`). Every other class is the host failing to reach a
+/// verdict and is `Unknown`: timeouts, scheduler overload, a host-side compute
+/// budget (`OutOfGas`, `WasmError::OutOfGas`), instantiation / compile / memory
+/// / IO / store errors, a missing contract, a malformed guest result
+/// (`UnexpectedResult`, `InvalidGuestMemory`) and anything not named here.
+/// Recovery replaces the stored state, so it needs a definite verdict.
+fn classify_validate_error(e: &crate::wasm_runtime::ContractError) -> LocalVerdict {
+    use crate::wasm_runtime::engine::WasmError;
+    use crate::wasm_runtime::{ContractExecError, RuntimeInnerError};
+    #[allow(clippy::wildcard_enum_match_arm)] // every other class is Unknown by design
+    match e.deref() {
+        RuntimeInnerError::ContractExecError(ContractExecError::ContractError(_)) => {
+            LocalVerdict::Invalid
+        }
+        RuntimeInnerError::WasmError(WasmError::Runtime(_)) => LocalVerdict::Invalid,
+        _ => LocalVerdict::Unknown,
+    }
+}
+
+/// Outcome of `resolve_related_verified`.
+enum RelatedResolution {
+    Resolved(HashMap<ContractInstanceId, Option<State<'static>>>),
+    Missing(Vec<ContractInstanceId>),
+}
+
 // ============================================================================
 // Single Executor Implementation
 // ============================================================================
@@ -720,7 +769,6 @@ where
                             &key,
                             &params,
                             &incoming_state,
-                            &related_contracts,
                             defer_related_fetch,
                         )
                         .await?
@@ -846,91 +894,15 @@ where
                                     // These were UPDATE operations that couldn't proceed while the
                                     // contract was being initialized. Now that initialization is
                                     // complete, we apply them in order to the stored state.
-                                    for op in completion_info.queued_ops {
-                                        let queue_time = ContractInitTracker::queue_wait_duration(
-                                            &op,
+                                    replay_committed = self
+                                        .replay_queued_ops(
+                                            key,
+                                            &params,
+                                            &mut installed_state,
+                                            completion_info.queued_ops,
                                             completion_now,
-                                        );
-                                        tracing::info!(
-                                            contract = %key,
-                                            queue_time_ms = queue_time.as_millis(),
-                                            is_delta = matches!(op.update, Either::Right(_)),
-                                            has_related = op.related_contracts.states().next().is_some(),
-                                            "Replaying queued operation after initialization"
-                                        );
-
-                                        let replay_updates = match op.update {
-                                            Either::Left(state) => {
-                                                vec![UpdateData::State(state.into())]
-                                            }
-                                            Either::Right(delta) => {
-                                                vec![UpdateData::Delta(delta)]
-                                            }
-                                        };
-
-                                        match self
-                                            .attempt_state_update(
-                                                &params,
-                                                &installed_state,
-                                                &key,
-                                                &replay_updates,
-                                            )
-                                            .await
-                                        {
-                                            Ok(Either::Left(new_state)) => {
-                                                // Validate before accepting
-                                                let valid = self
-                                                    .runtime
-                                                    .validate_state(
-                                                        &key,
-                                                        &params,
-                                                        &new_state,
-                                                        &op.related_contracts,
-                                                    )
-                                                    .map(|r| r == ValidateResult::Valid)
-                                                    .unwrap_or(false);
-
-                                                if valid
-                                                    && new_state.as_ref() != installed_state.as_ref()
-                                                {
-                                                    match self
-                                                        .commit_state_update(&key, &params, &new_state)
-                                                        .await
-                                                    {
-                                                        Ok(()) => {
-                                                            installed_state = new_state;
-                                                            replay_committed = true;
-                                                        }
-                                                        Err(e) => {
-                                                            tracing::warn!(
-                                                                contract = %key,
-                                                                error = %e,
-                                                                "Failed to commit replayed queued operation"
-                                                            );
-                                                        }
-                                                    }
-                                                } else if !valid {
-                                                    tracing::warn!(
-                                                        contract = %key,
-                                                        "Queued operation produced invalid state, skipping"
-                                                    );
-                                                }
-                                            }
-                                            Ok(Either::Right(_missing)) => {
-                                                tracing::warn!(
-                                                    contract = %key,
-                                                    "Queued operation needs related contracts, skipping"
-                                                );
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    contract = %key,
-                                                    error = %e,
-                                                    "Failed to replay queued operation, skipping"
-                                                );
-                                            }
-                                        }
-                                    }
+                                        )
+                                        .await;
                                 }
 
                                 tracing::info!(
@@ -1032,7 +1004,6 @@ where
                             &key,
                             &params,
                             incoming,
-                            &related_contracts,
                             defer_related_fetch,
                         )
                         .await?;
@@ -1181,16 +1152,13 @@ where
                         // contract keeps requiring it — hits the one-deferral cap →
                         // MissingRelated, never an inline network GET. See #4391.
                         //
-                        // Asymmetry with the validate-side deferrable block (which
-                        // ALSO consults the caller-supplied `initial_related`) is
-                        // INTENTIONAL: here, any related state the caller supplied
-                        // was already folded into `updates` as `UpdateData::RelatedState`
-                        // before `update_state` ran, so a well-behaved contract's
-                        // `requires()` never lists a supplied id. A misbehaving one
-                        // that re-requires it defers once, then the one-deferral cap
+                        // Like the validate-side resolver, this consults only the
+                        // local state_store. A well-behaved contract's `requires()`
+                        // does not list an id whose state was already folded into
+                        // `updates` as `UpdateData::RelatedState`; one that
+                        // re-requires it defers once, then the one-deferral cap
                         // converts the second `DeferRelated` to `MissingRelated`.
-                        // Either way the no-inline-fetch invariant holds, so checking
-                        // only the state_store here is sufficient.
+                        // Either way the no-inline-fetch invariant holds.
                         let mut missing = Vec::new();
                         for id in &unique_ids {
                             let resolved = if let Some(full_key) = self.bridged_lookup_key(id) {
@@ -1312,12 +1280,28 @@ where
                     //
                     // A trusted stored state is known valid, so the merge failure
                     // is legitimate and the stored state is not validated again.
-                    let local_valid = trusted_stored
-                        || self
-                            .runtime
-                            .validate_state(&key, &params, &current_state, &related_contracts)
-                            .map(|r| r == ValidateResult::Valid)
-                            .unwrap_or(false);
+                    let verdict = if trusted_stored {
+                        LocalVerdict::Valid
+                    } else {
+                        self.classify_local_for_recovery(&key, &params, &current_state)
+                            .await
+                    };
+                    let local_valid = verdict == LocalVerdict::Valid;
+
+                    // The local state cannot be judged (related state not held,
+                    // malformed request, host timeout): recovery requires a
+                    // definite verdict, so keep the stored state.
+                    if verdict == LocalVerdict::Unknown {
+                        tracing::debug!(
+                            contract = %key,
+                            error = %merge_err,
+                            local_state_size = current_state.size(),
+                            incoming_state_size = valid_incoming.size(),
+                            event = "corrupted_state_recovery_indeterminate",
+                            "Merge failed and local state could not be validated - not replacing"
+                        );
+                        return Err(merge_err);
+                    }
 
                     // Local state is valid — the merge failure is legitimate, not corruption.
                     if local_valid {
@@ -1440,7 +1424,6 @@ where
                     &key,
                     &params,
                     &updated_state,
-                    &related_contracts,
                     defer_related_fetch,
                 )
                 .await?
@@ -2762,52 +2745,208 @@ where
         }
     }
 
-    /// Validate a contract's state, automatically fetching related contracts if requested.
+    /// Judge this node's stored state for the corrupted-state recovery check.
     ///
-    /// Depth=1 only: the original contract may request related contract states via
-    /// `RequestRelated`. Those related contracts are fetched locally and
-    /// `validate_state` is called exactly once more. If the second call also returns
-    /// `RequestRelated`, that's an error — contracts must declare all dependencies in
-    /// one round.
-    ///
-    /// # Return value
-    /// On success, returns only `Valid` or `Invalid`, never `RequestRelated`.
-    /// `RequestRelated` is resolved internally or converted to an error.
-    ///
-    /// # Safety limits
-    /// - At most `MAX_RELATED_CONTRACTS_PER_REQUEST` (10) related contracts
-    /// - Self-reference (requesting own ID) is rejected
-    /// - Empty `RequestRelated` is rejected
-    /// - Overall timeout of `RELATED_FETCH_TIMEOUT` (10s)
-    async fn fetch_related_for_validation(
+    /// Related state is resolved from the local store only and never fetched,
+    /// and no caller-supplied map is used. Only a definite `Invalid` (including
+    /// a guest-side validation error on the stored bytes) permits recovery; a
+    /// host timeout, scheduler overload, unresolved or malformed related
+    /// request is `Unknown`.
+    pub(in crate::contract::executor) async fn classify_local_for_recovery(
         &mut self,
         key: &ContractKey,
         params: &Parameters<'_>,
-        state: &WrappedState,
-        initial_related: &RelatedContracts<'_>,
-        defer_related_fetch: bool,
-    ) -> Result<ValidateResult, ExecutorError> {
-        let result = self
+        current_state: &WrappedState,
+    ) -> LocalVerdict {
+        let classify_err = |e: crate::wasm_runtime::ContractError| classify_validate_error(&e);
+        match self
             .runtime
-            .validate_state(key, params, state, initial_related)
-            // #4864 round-7 (Codex P1): a validation-phase WASM error (a runaway
-            // `validate_state` that blows the deadline, or a queue-saturation
-            // scheduler timeout) must classify exactly like a merge-phase error.
-            // With `op = Some(Upsert(*key))` it routes through `update_exec_error`
-            // → `Update{cause: "execution error: ..."}`, so `is_wasm_timeout` /
-            // `is_scheduler_timeout` / `is_contract_exec_rejection` all match and
-            // the UPDATE driver records the backoff. `op = None` would route it to
-            // `ExecutorError::other` and the driver would record NOTHING, letting a
-            // contract whose runaway half is `validate_state` burn the full budget
-            // per broadcast without ever backing off. `key` is in scope here, so
-            // the fix is trivially correct.
-            .map_err(|e| ExecutorError::execution(e, Some(InnerOpError::Upsert(*key))))?;
+            .validate_state(key, params, current_state, &RelatedContracts::default())
+        {
+            Ok(ValidateResult::Valid) => LocalVerdict::Valid,
+            Ok(ValidateResult::Invalid) => LocalVerdict::Invalid,
+            Err(e) => classify_err(e),
+            Ok(ValidateResult::RequestRelated(ids)) => {
+                let map = match self
+                    .resolve_related_verified(key, ids, RelatedResolveMode::LocalOnly)
+                    .await
+                {
+                    Ok(RelatedResolution::Resolved(map)) => map,
+                    Ok(RelatedResolution::Missing(_)) | Err(_) => return LocalVerdict::Unknown,
+                };
+                match self.runtime.validate_state(
+                    key,
+                    params,
+                    current_state,
+                    &RelatedContracts::from(map),
+                ) {
+                    Ok(ValidateResult::Valid) => LocalVerdict::Valid,
+                    Ok(ValidateResult::Invalid) => LocalVerdict::Invalid,
+                    Ok(ValidateResult::RequestRelated(_)) => LocalVerdict::Unknown,
+                    Err(e) => classify_err(e),
+                }
+            }
+        }
+    }
 
-        let requested_ids = match result {
-            ValidateResult::Valid | ValidateResult::Invalid => return Ok(result),
-            ValidateResult::RequestRelated(ids) => ids,
-        };
+    /// Replay UPDATEs that were queued while a contract was initializing onto
+    /// the state just installed, in order. Returns whether a replay committed.
+    ///
+    /// Each operation is validated through `fetch_related_for_validation` with
+    /// the deferral flag set: related state comes from this node's store only,
+    /// and an operation that needs related state this node does not hold is
+    /// DROPPED (logged at warn), never fetched and never parked. A definite
+    /// `Valid` is required to commit. The queued operation's own related map is
+    /// not used.
+    pub(in crate::contract::executor) async fn replay_queued_ops(
+        &mut self,
+        key: ContractKey,
+        params: &Parameters<'_>,
+        installed_state: &mut WrappedState,
+        queued_ops: Vec<crate::contract::executor::init_tracker::QueuedOperation>,
+        completion_now: u64,
+    ) -> bool {
+        let mut replay_committed = false;
+        for op in queued_ops {
+            let queue_time = ContractInitTracker::queue_wait_duration(&op, completion_now);
+            tracing::info!(
+                contract = %key,
+                queue_time_ms = queue_time.as_millis(),
+                is_delta = matches!(op.update, Either::Right(_)),
+                has_related = op.related_contracts.states().next().is_some(),
+                "Replaying queued operation after initialization"
+            );
 
+            let replay_updates = match op.update {
+                Either::Left(state) => {
+                    vec![UpdateData::State(state.into())]
+                }
+                Either::Right(delta) => {
+                    vec![UpdateData::Delta(delta)]
+                }
+            };
+
+            match self
+                .attempt_state_update(params, &*installed_state, &key, &replay_updates)
+                .await
+            {
+                Ok(Either::Left(new_state)) => {
+                    // Validate before accepting. Related state
+                    // is resolved from this node's store only
+                    // (deferred fetches are skipped, not run
+                    // inline); a definite Valid is required.
+                    let valid = match self
+                        .fetch_related_for_validation(&key, params, &new_state, true)
+                        .await
+                    {
+                        Ok(ValidateResult::Valid) => true,
+                        Ok(_) => false,
+                        Err(e) => {
+                            // A queued operation is dropped, not
+                            // deferred, when its related state is
+                            // not held (design: replay never
+                            // fetches). Say so, apart from a
+                            // genuinely invalid result.
+                            match e.into_defer_related_fetch() {
+                                Ok(missing) => tracing::warn!(
+                                    contract = %key,
+                                    missing = missing.len(),
+                                    "Queued operation dropped: related state not held locally"
+                                ),
+                                Err(e) => tracing::warn!(
+                                    contract = %key,
+                                    error = %e,
+                                    "Queued operation dropped: validation failed"
+                                ),
+                            }
+                            continue;
+                        }
+                    };
+
+                    if valid && new_state.as_ref() != installed_state.as_ref() {
+                        match self.commit_state_update(&key, params, &new_state).await {
+                            Ok(()) => {
+                                *installed_state = new_state;
+                                replay_committed = true;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    contract = %key,
+                                    error = %e,
+                                    "Failed to commit replayed queued operation"
+                                );
+                            }
+                        }
+                    } else if !valid {
+                        tracing::warn!(
+                            contract = %key,
+                            "Queued operation produced invalid state, skipping"
+                        );
+                    }
+                }
+                Ok(Either::Right(_missing)) => {
+                    tracing::warn!(
+                        contract = %key,
+                        "Queued operation needs related contracts, skipping"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        contract = %key,
+                        error = %e,
+                        "Failed to replay queued operation, skipping"
+                    );
+                }
+            }
+        }
+        replay_committed
+    }
+
+    /// Test stand-in for the store write the real sub-op GET performs before it
+    /// answers: caches the declared contract and the state the stub returned.
+    #[cfg(test)]
+    async fn test_apply_stubbed_fetch_cache(
+        &mut self,
+        fetched: &[(ContractInstanceId, Option<WrappedState>)],
+    ) {
+        for (id, answer) in fetched {
+            let (Some(state), Some(container)) = (answer, super::test_fetch_cache_container(id))
+            else {
+                continue;
+            };
+            let key = container.key();
+            let params = container.params().into_owned();
+            self.runtime
+                .store_contract(container)
+                .expect("test fetch cache: store contract");
+            self.state_store
+                .store(key, state.clone(), params)
+                .await
+                .expect("test fetch cache: store state");
+        }
+    }
+
+    /// Resolve the states of `requested_ids` from this node's own sources and
+    /// nothing else: the local `state_store`, then (in `Network` mode only)
+    /// this node's own sub-operation GET. No caller-supplied map is consulted,
+    /// so every state returned here is store-backed.
+    ///
+    /// Shared by validation, the deferral resume path and the corrupted-state
+    /// recovery check (`classify_local_for_recovery`). Rejects an empty
+    /// request, a self-reference and more than
+    /// `MAX_RELATED_CONTRACTS_PER_REQUEST` distinct ids.
+    ///
+    /// - `LocalOnly`: never fetches; ids not in the store come back as `Missing`.
+    /// - `Defer`: like `LocalOnly`, the caller turns `Missing` into
+    ///   `DeferRelated` so the GET runs off the serial loop (#4391).
+    /// - `Network`: parallel own-GET for ids not in the store, bounded by
+    ///   `RELATED_FETCH_TIMEOUT` (#4077).
+    async fn resolve_related_verified(
+        &mut self,
+        key: &ContractKey,
+        requested_ids: Vec<ContractInstanceId>,
+        mode: RelatedResolveMode,
+    ) -> Result<RelatedResolution, ExecutorError> {
         // Reject empty requests
         if requested_ids.is_empty() {
             tracing::warn!(
@@ -2856,33 +2995,14 @@ where
             }));
         }
 
-        let initial_owned = initial_related.clone().into_owned();
-
-        // `related_map` is the populated set fed to the second validate_state
-        // call. It is built differently per mode (see below), but both modes
-        // end at the same `populated_related` / re-validate.
         let mut related_map: HashMap<ContractInstanceId, Option<State<'static>>> =
             HashMap::with_capacity(unique_ids.len());
 
-        if defer_related_fetch {
-            // DEFERRABLE mode (serial `contract_handling` loop): resolve
-            // LOCAL-ONLY — caller-supplied `initial_related` states OR the local
-            // `state_store`. This path MUST NEVER call `fetch_related_via_network`
-            // (which awaits a network GET inline on the serial loop). Anything
-            // still unresolved is surfaced via `DeferRelated` so the caller
-            // off-loads the fetch; on resume that re-enters here with the state
-            // supplied, OR (if a misbehaving contract re-requests something never
-            // supplied) hits the one-deferral cap → MissingRelated — never an
-            // inline network GET. See #4391.
+        if mode != RelatedResolveMode::Network {
+            // LOCAL-ONLY: this path MUST NEVER call `fetch_related_via_network`
+            // (which awaits a network GET inline on the serial loop). See #4391.
             let mut missing = Vec::new();
-            for id in &unique_ids {
-                if let Some(s) = initial_owned
-                    .states()
-                    .find_map(|(rid, s)| if rid == id { s.as_ref() } else { None })
-                {
-                    related_map.insert(*id, Some(s.clone().into_owned()));
-                    continue;
-                }
+            for id in unique_ids.iter() {
                 if let Some(full_key) = self.bridged_lookup_key(id) {
                     if let Ok(state) = self.state_store.get(&full_key).await {
                         related_map.insert(*id, Some(State::from(state.as_ref().to_vec())));
@@ -2892,100 +3012,175 @@ where
                 missing.push(*id);
             }
             if !missing.is_empty() {
+                return Ok(RelatedResolution::Missing(missing));
+            }
+            return Ok(RelatedResolution::Resolved(related_map));
+        }
+
+        tracing::debug!(
+            contract = %key,
+            related_count = unique_ids.len(),
+            "Fetching related contracts for validation"
+        );
+
+        // Network mode (delegate-driven PUTs, direct callers): try the local
+        // state_store first, escalate to a network GET when the executor has an
+        // `op_manager` attached. The GET is this node's own sub-operation, whose
+        // result is store-backed (see `fetch_related_via_network`). Mock
+        // executors that lack an `op_manager` get the legacy MissingRelated.
+        //
+        // Parallel fetch via `join_all`: each id races its own sub-op GET, so
+        // the budget is per-id in the common case. See freenet/freenet-core#4077.
+        // Step 1 (shared borrow): per id, a local hit or this node's own GET.
+        // The GET's ANSWER is not trusted as state: only whether it succeeded.
+        let this: &Self = &*self;
+        let fetch_all = async {
+            let results: Vec<(
+                ContractInstanceId,
+                Result<Option<WrappedState>, ExecutorError>,
+            )> = futures::future::join_all(unique_ids.iter().map(|id| {
+                let id = *id;
+                async move {
+                    if let Some(full_key) = this.bridged_lookup_key(&id) {
+                        if this.state_store.get(&full_key).await.is_ok() {
+                            return (id, Ok(None));
+                        }
+                    }
+                    let outcome = fetch_related_via_network(this.op_manager.as_ref(), &id)
+                        .await
+                        .map(Some);
+                    (id, outcome)
+                }
+            }))
+            .await;
+            let mut fetched = Vec::with_capacity(results.len());
+            for (id, res) in results {
+                fetched.push((id, res?));
+            }
+            Ok::<_, ExecutorError>(fetched)
+        };
+
+        let fetched = match tokio::time::timeout(RELATED_FETCH_TIMEOUT, fetch_all).await {
+            Ok(Ok(fetched)) => fetched,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    contract = %key,
+                    error = %e,
+                    "Failed to fetch related contracts"
+                );
+                return Err(e);
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    contract = %key,
+                    timeout_secs = RELATED_FETCH_TIMEOUT.as_secs(),
+                    total = unique_ids.len(),
+                    "Timed out fetching related contracts"
+                );
+                return Err(ExecutorError::request(StdContractError::Put {
+                    key: *key,
+                    cause: "timed out fetching related contracts".into(),
+                }));
+            }
+        };
+
+        // Step 2 (exclusive borrow): a test stub stands in for the sub-op GET's
+        // store write; production does nothing here.
+        #[cfg(test)]
+        self.test_apply_stubbed_fetch_cache(&fetched).await;
+
+        // Step 3: every state handed to validation is a STORE re-read, fetched
+        // or not. A fetched id that is not in the store afterwards is missing.
+        for (id, _) in &fetched {
+            let state = match self.bridged_lookup_key(id) {
+                Some(full_key) => self.state_store.get(&full_key).await.ok(),
+                None => None,
+            };
+            match state {
+                Some(state) => {
+                    related_map.insert(*id, Some(State::from(state.as_ref().to_vec())));
+                }
+                None => {
+                    tracing::warn!(
+                        contract = %key,
+                        related = %id,
+                        "Related contract not in the store after a successful fetch"
+                    );
+                    return Err(ExecutorError::missing_related(*id));
+                }
+            }
+        }
+        Ok(RelatedResolution::Resolved(related_map))
+    }
+
+    /// Validate a contract's state, resolving related contracts if requested.
+    ///
+    /// Related-contract state given to `validate_state` comes only from this
+    /// node's `state_store` or this node's own fetch (`resolve_related_verified`);
+    /// the first call always sees an empty map.
+    ///
+    /// Depth=1 only: the original contract may request related contract states via
+    /// `RequestRelated`. Those are resolved and `validate_state` is called exactly
+    /// once more. If the second call also returns `RequestRelated`, that's an
+    /// error — contracts must declare all dependencies in one round.
+    ///
+    /// # Return value
+    /// On success, returns only `Valid` or `Invalid`, never `RequestRelated`.
+    /// `RequestRelated` is resolved internally or converted to an error.
+    ///
+    /// # Safety limits
+    /// - At most `MAX_RELATED_CONTRACTS_PER_REQUEST` (10) related contracts
+    /// - Self-reference (requesting own ID) is rejected
+    /// - Empty `RequestRelated` is rejected
+    /// - Overall timeout of `RELATED_FETCH_TIMEOUT` (10s)
+    async fn fetch_related_for_validation(
+        &mut self,
+        key: &ContractKey,
+        params: &Parameters<'_>,
+        state: &WrappedState,
+        defer_related_fetch: bool,
+    ) -> Result<ValidateResult, ExecutorError> {
+        let result = self
+            .runtime
+            .validate_state(key, params, state, &RelatedContracts::default())
+            // #4864 round-7 (Codex P1): a validation-phase WASM error (a runaway
+            // `validate_state` that blows the deadline, or a queue-saturation
+            // scheduler timeout) must classify exactly like a merge-phase error.
+            // With `op = Some(Upsert(*key))` it routes through `update_exec_error`
+            // → `Update{cause: "execution error: ..."}`, so `is_wasm_timeout` /
+            // `is_scheduler_timeout` / `is_contract_exec_rejection` all match and
+            // the UPDATE driver records the backoff. `op = None` would route it to
+            // `ExecutorError::other` and the driver would record NOTHING, letting a
+            // contract whose runaway half is `validate_state` burn the full budget
+            // per broadcast without ever backing off. `key` is in scope here, so
+            // the fix is trivially correct.
+            .map_err(|e| ExecutorError::execution(e, Some(InnerOpError::Upsert(*key))))?;
+
+        let requested_ids = match result {
+            ValidateResult::Valid | ValidateResult::Invalid => return Ok(result),
+            ValidateResult::RequestRelated(ids) => ids,
+        };
+
+        let mode = if defer_related_fetch {
+            RelatedResolveMode::Defer
+        } else {
+            RelatedResolveMode::Network
+        };
+        let related_map = match self
+            .resolve_related_verified(key, requested_ids, mode)
+            .await?
+        {
+            RelatedResolution::Resolved(map) => map,
+            // Deferrable mode: anything unresolved is surfaced via `DeferRelated`
+            // so the caller off-loads the fetch; on resume the fetched (store
+            // re-read) state is in the store, OR (if a misbehaving contract
+            // re-requests something never stored) the one-deferral cap yields
+            // MissingRelated — never an inline network GET. See #4391.
+            RelatedResolution::Missing(missing) => {
                 return Err(ExecutorError::defer_related_fetch(missing));
             }
-        } else {
-            tracing::debug!(
-                contract = %key,
-                related_count = unique_ids.len(),
-                "Fetching related contracts for validation"
-            );
+        };
 
-            // NON-deferrable mode (delegate-driven PUTs, direct callers): fetch
-            // each related contract — try the local state_store first, escalate
-            // to a network GET when the executor has an `op_manager` attached.
-            // The previous version was local-only, which silently failed
-            // cross-node UPDATE flows where the validating node was a fresh
-            // receiver that hadn't yet cached the related contract (see
-            // freenet/mail#80 — the recipient's inbox UPDATE always carried
-            // `RequestRelated` for the sender's AFT record, which the receiver
-            // hadn't seen before).
-            //
-            // Parallel fetch via `join_all`: previously serial under a single
-            // 10s wall-clock budget, so N related ids each got ~10s/N effective.
-            // Each id now races its own sub-op GET, so the budget is per-id in
-            // the common case. See freenet/freenet-core#4077.
-            //
-            // Reborrow as `&Self` so the per-id futures share an immutable
-            // borrow; the outer `&mut self` is reclaimed once `fetch_all`
-            // is awaited.
-            let this: &Self = &*self;
-            let fetch_all = async {
-                let results: Vec<(ContractInstanceId, Result<State<'static>, ExecutorError>)> =
-                    futures::future::join_all(unique_ids.iter().map(|id| {
-                        let id = *id;
-                        async move {
-                            if let Some(full_key) = this.bridged_lookup_key(&id) {
-                                if let Ok(state) = this.state_store.get(&full_key).await {
-                                    return (id, Ok(State::from(state.as_ref().to_vec())));
-                                }
-                            }
-                            // Local lookup miss → escalate via the
-                            // network-fallback helper (factored out so the
-                            // per-id branch logic is testable with a stubbed
-                            // fetcher). Mock executors that lack an
-                            // `op_manager` get the legacy MissingRelated.
-                            let outcome = fetch_related_via_network(this.op_manager.as_ref(), &id)
-                                .await
-                                .map(|state| State::from(state.as_ref().to_vec()));
-                            (id, outcome)
-                        }
-                    }))
-                    .await;
-                for (id, res) in results {
-                    related_map.insert(id, Some(res?));
-                }
-                Ok::<(), ExecutorError>(())
-            };
-
-            match tokio::time::timeout(RELATED_FETCH_TIMEOUT, fetch_all).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        contract = %key,
-                        error = %e,
-                        "Failed to fetch related contracts"
-                    );
-                    return Err(e);
-                }
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        contract = %key,
-                        timeout_secs = RELATED_FETCH_TIMEOUT.as_secs(),
-                        fetched = related_map.len(),
-                        total = unique_ids.len(),
-                        "Timed out fetching related contracts"
-                    );
-                    return Err(ExecutorError::request(StdContractError::Put {
-                        key: *key,
-                        cause: "timed out fetching related contracts".into(),
-                    }));
-                }
-            }
-        }
-
-        // Merge initial_related (caller-provided) with the resolved states.
-        // The contract's first call saw initial_related; the second call should
-        // see both the original entries and the resolved ones. (Deferrable mode
-        // already inserted supplied states above; `or_insert` makes this a no-op
-        // there and only fills gaps for the non-deferrable fetch path.)
-        for (id, state) in initial_owned.states() {
-            if let Some(s) = state {
-                related_map
-                    .entry(*id)
-                    .or_insert_with(|| Some(s.clone().into_owned()));
-            }
-        }
         // Conformance capture (#5376), production path.
         //
         // Related state reaches this executor by two routes and capture used to see
@@ -3689,11 +3884,73 @@ mod full_state_version_gate_pins {
         let start = src
             .find("pub(in crate::contract::executor) async fn bridged_upsert_contract_state_inner(")
             .expect("bridged_upsert_contract_state_inner not found");
-        let after = &src[start..];
-        let end = after
-            .find("pub(in crate::contract::executor) async fn bridged_summarize_contract_state(")
-            .expect("next method after bridged_upsert_contract_state_inner not found");
-        &after[..end]
+        // Bound by brace depth from the body's opening `{`, not by the next
+        // method's signature: that signature also appears as a string literal
+        // in this test module, which made the region run into the tests, where
+        // a pin's own anchor strings could satisfy it.
+        let open = start
+            + src[start..]
+                .find(") -> Result<UpsertResult, ExecutorError> {")
+                .expect("upsert signature end not found");
+        let open = open + src[open..].find('{').expect("upsert body");
+        // Braces inside `//` comments and "string literals" (format strings
+        // such as "{incoming_size}") are skipped, so only code braces count.
+        // Raw strings, byte strings and `'{'` char literals are not handled;
+        // none occur in this body. A stray one could shift the end of the
+        // region, so the result is checked below: a region that ran past the
+        // function (into this test module, where the pins' anchors exist as
+        // string literals) or stopped early fails loudly instead of letting
+        // the pins pass vacuously.
+        let check = |region: &'static str| -> &'static str {
+            for forbidden in [
+                "#[cfg(test)]",
+                "#[test]",
+                "mod full_state_version_gate_pins",
+            ] {
+                assert!(
+                    !region.contains(forbidden),
+                    "upsert_body region ran past the function (contains `{forbidden}`)"
+                );
+            }
+            assert!(
+                region.contains("recovery_performed = true;"),
+                "upsert_body region ended before the function's tail"
+            );
+            region
+        };
+        let mut depth = 0i32;
+        let mut chars = src[open..].char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            match ch {
+                '/' if matches!(chars.peek(), Some((_, '/'))) => {
+                    for (_, c) in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '"' => {
+                    while let Some((_, c)) = chars.next() {
+                        match c {
+                            '\\' => {
+                                chars.next();
+                            }
+                            '"' => break,
+                            _ => {}
+                        }
+                    }
+                }
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return check(&src[start..open + i + 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated upsert body");
     }
 
     /// `upsert_body` with `//` comment lines removed, so a pin can assert that a
@@ -3834,32 +4091,51 @@ mod full_state_version_gate_pins {
     /// this module pins against.
     #[test]
     fn corrupted_state_recovery_requires_invalid_local_state() {
-        let body = upsert_body();
+        let code = upsert_code_only();
 
-        let local_valid_pos = body
-            .find("let local_valid = trusted_stored")
-            .expect("recovery path must validate the LOCAL state (#3109)");
-        assert!(
-            body[local_valid_pos..]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .starts_with(
-                    "let local_valid = trusted_stored || self .runtime .validate_state(&key, &params, &current_state"
-                ),
-            "only a trusted stored state may skip validating the LOCAL state"
-        );
-        let keep_local_pos = body
-            .find("if local_valid {")
+        // Statement-position anchors. Only a trusted stored state may skip
+        // judging the LOCAL state; every other state goes through the
+        // local-only classifier.
+        let classify_pos = code
+            .find("let verdict = if trusted_stored {")
+            .filter(|&p| {
+                let next: String = code[p..]
+                    .split_whitespace()
+                    .take(11)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                next.starts_with(
+                    "let verdict = if trusted_stored { LocalVerdict::Valid } else { self.classify_local_for_recovery(",
+                )
+            })
+            .expect("recovery must judge the LOCAL state via the local-only classifier (#3109), skipping it only for a trusted stored state");
+        let indeterminate_pos = code
+            .find("if verdict == LocalVerdict::Unknown {\n")
+            .expect("recovery must keep the stored state when the verdict is Unknown");
+        let keep_local_pos = code
+            .find("if local_valid {\n")
             .expect("recovery must return the merge error when local state is valid");
-        let recovery_pos = body
-            .find("recovery_performed = true;")
+        let recovery_pos = code
+            .find("recovery_performed = true;\n")
             .expect("corrupted-state recovery marker not found");
         assert!(
-            local_valid_pos < keep_local_pos && keep_local_pos < recovery_pos,
-            "recovery ordering must be: validate local ({local_valid_pos}) < \
-             keep-local-when-valid ({keep_local_pos}) < recovery ({recovery_pos}) — \
-             recovery may only replace state the contract itself calls invalid"
+            classify_pos < indeterminate_pos
+                && indeterminate_pos < keep_local_pos
+                && keep_local_pos < recovery_pos,
+            "recovery ordering must be: classify local ({classify_pos}) < \
+             keep-local-when-Unknown ({indeterminate_pos}) < \
+             keep-local-when-valid ({keep_local_pos}) < recovery ({recovery_pos}) \
+             - recovery may only replace state with a definite Invalid verdict"
+        );
+        // The Unknown guard must return the merge error before any recovery.
+        let guard = &code[indeterminate_pos..keep_local_pos];
+        assert!(
+            guard.contains("return Err(merge_err);"),
+            "the Unknown guard must return the merge error"
+        );
+        assert!(
+            !code.contains(".validate_state("),
+            "recovery must not call validate_state directly"
         );
     }
 }

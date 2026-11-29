@@ -2110,6 +2110,7 @@ async fn cache_contract_locally(
                 state,
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract_code),
+                origin: crate::contract::PutOrigin::GetCacheWrite,
             })
             .await
         {

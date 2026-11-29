@@ -496,6 +496,7 @@ async fn append_contracts(
                 state,
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract),
+                origin: crate::contract::PutOrigin::LocalClient,
             })
             .await?;
         tracing::debug!(
