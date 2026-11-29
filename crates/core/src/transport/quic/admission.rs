@@ -823,6 +823,14 @@ pub(in crate::transport::quic) mod tests {
             }
             now.store(start + tick * step, Ordering::Relaxed);
             time.advance(Duration::from_nanos(tick.min(1) * step));
+            if tick == 1200 {
+                // Just before the ramp ends, ahead of this tick's attempts.
+                assert_eq!(
+                    (native_admitted, udp_admitted),
+                    (150 + 90 * 20, 150 + 90 * 20),
+                    "first 2 minutes"
+                );
+            }
             for _ in 0..40 {
                 // A new address each attempt, so only the global limits bind.
                 next_port = next_port.wrapping_add(1).max(1);
@@ -834,13 +842,6 @@ pub(in crate::transport::quic) mod tests {
                 if udp.try_accept() {
                     udp_admitted += 1;
                 }
-            }
-            if tick == 1200 {
-                assert_eq!(
-                    (native_admitted, udp_admitted),
-                    (150 + 90 * 20, 150 + 90 * 20),
-                    "first 2 minutes"
-                );
             }
         }
         assert_eq!(at_30s, (150, 150), "first 30 seconds");
