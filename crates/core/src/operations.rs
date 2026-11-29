@@ -2491,16 +2491,19 @@ mod routing_dataset_call_site_pins {
         let relay = fn_body(&production, "drive_relay_put");
         assert!(relay.contains("letpeer=hop.peer;"));
         assert!(relay.contains("letreplicate_to=peer.socket_addr();"));
-        // Every failure of a forward to an overridden hop finalizes locally:
-        // waiter registration, stream send, send/recv error, timeout.
+        // Every failure of a forward by a relay that stored the contract goes
+        // through the decision function with the stored-here and override
+        // inputs: four lost-forward sites (waiter registration, stream send,
+        // send/recv error, timeout), the overload arm and the other-error arm.
         assert_eq!(
             relay
-                .matches("put_forward_failure_finalizes_locally(hop_overridden)")
+                .matches("put_forward_failure_finalizes_locally(stored_here,hop_overridden,")
                 .count(),
-            5,
-            "each forward-failure arm and the downstream-error arm of drive_relay_put \
-             must consult the override flag"
+            6,
+            "each forward-failure arm and both downstream-error arms of drive_relay_put \
+             must consult the stored-here and override inputs"
         );
+        assert_eq!(relay.matches("PutForwardFailure::Lost").count(), 4);
     }
 
     fn production_ring() -> String {

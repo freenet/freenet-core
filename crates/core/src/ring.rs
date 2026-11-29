@@ -2453,6 +2453,9 @@ impl Ring {
                     crate::operations::relay_admission::telemetry_counts();
                 snapshot.relay_admission_refused_total = Some(refused);
                 snapshot.relay_get_overload_not_found_total = Some(overload_not_found);
+                snapshot.put_finalized_local_after_forward_failure_total = Some(
+                    crate::operations::relay_admission::put_finalized_local_after_forward_failure_total(),
+                );
             }
 
             // Connect-event emission counters (firehose-retirement precursor).

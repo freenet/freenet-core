@@ -64,6 +64,21 @@ pub(crate) fn record_overload_not_found() {
     OVERLOAD_NOT_FOUND_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
+/// PUT relays that had stored the contract, then lost their forward to the
+/// next hop (send failure, disconnect or timeout), and answered upstream as
+/// the storer (`finalized_local_after_forward_failure`). Distinct from an
+/// overload reply and from an overridden hop's error reply. For telemetry.
+static PUT_FINALIZED_LOCAL_AFTER_FORWARD_FAILURE_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_put_finalized_local_after_forward_failure() {
+    PUT_FINALIZED_LOCAL_AFTER_FORWARD_FAILURE_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Total of [`record_put_finalized_local_after_forward_failure`] so far.
+pub(crate) fn put_finalized_local_after_forward_failure_total() -> u64 {
+    PUT_FINALIZED_LOCAL_AFTER_FORWARD_FAILURE_TOTAL.load(Ordering::Relaxed)
+}
+
 /// `(relay admission refusals, overload NotFounds)` so far, for the telemetry
 /// snapshot.
 pub(crate) fn telemetry_counts() -> (u64, u64) {
