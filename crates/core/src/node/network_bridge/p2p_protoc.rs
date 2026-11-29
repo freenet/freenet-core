@@ -1217,7 +1217,7 @@ pub(crate) fn version_supports_broadcast_target_list(
 /// above the current crate version; `Some(v)` means it shipped in `v`, which
 /// must equal the floor. Write the literal release tuple when shipping.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const ANTI_ENTROPY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+pub(crate) const ANTI_ENTROPY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)> = Some((0, 2, 168));
 
 /// Version floor for digest-first `NeighborHosting` and `Interests` heartbeat
 /// variants (#5157).
@@ -1247,7 +1247,7 @@ pub(crate) fn version_supports_anti_entropy_digests(
 /// strictly above the current crate version; `Some(v)` means it shipped in `v`,
 /// which must equal the floor. Write the literal release tuple when shipping.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const HASH_BEFORE_STREAM_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+pub(crate) const HASH_BEFORE_STREAM_SHIPPED_IN: Option<(u8, u8, u16)> = Some((0, 2, 168));
 
 /// Version floor for hash-before-stream (`UpdateMsg::OfferState` /
 /// `UpdateMsg::OfferResponse`) on large full-state broadcasts (`> 64 KiB`).

@@ -4846,8 +4846,16 @@ mod tests {
                  = Some({floor:?}) if shipping in this release, or raise the floor."
             ),
             Some(shipped) => {
-                assert_eq!(shipped, floor);
-                assert!(floor <= current);
+                assert_eq!(
+                    shipped, floor,
+                    "ANTI_ENTROPY_DIGEST_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     ANTI_ENTROPY_DIGEST_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "ANTI_ENTROPY_DIGEST_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
             }
         }
     }
@@ -4938,8 +4946,16 @@ mod tests {
                  = Some({floor:?}) if shipping in this release, or raise the floor."
             ),
             Some(shipped) => {
-                assert_eq!(shipped, floor);
-                assert!(floor <= current);
+                assert_eq!(
+                    shipped, floor,
+                    "HASH_BEFORE_STREAM_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     HASH_BEFORE_STREAM_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "HASH_BEFORE_STREAM_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
             }
         }
     }

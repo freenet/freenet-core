@@ -363,21 +363,13 @@ Current wire-gated floors:
   `crates/core/src/node/network_bridge/p2p_protoc.rs` (digest-first
   `NeighborHosting` and `InterestSync` heartbeats, #5157).
 
-  Set to **`(0, 2, 168)`**, the release intended to first ship
-  `NeighborHostingMessage::HostingStateDigestRequest` / `HostingStateUnchanged`
-  and `InterestMessage::InterestsDigest` / `InterestsRequest`.
+  Set to **`(0, 2, 168)`** and FROZEN (shipping `NeighborHostingMessage::HostingStateDigestRequest` /
+  `HostingStateUnchanged` and `InterestMessage::InterestsDigest` / `InterestsRequest`
+  in `v0.2.168`).
 
   Guarded by the marker `ANTI_ENTROPY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)>`
-  (currently `None`), checked by
+  (set to `Some((0, 2, 168))`), checked by
   `connection_manager.rs::anti_entropy_digest_floor_tracks_the_shipping_release`.
-  When a release bump raises `Cargo.toml` to `(0, 2, 168)`, that test fails
-  until the releaser explicitly chooses:
-
-  - **this release carries #5157** -> set
-    `ANTI_ENTROPY_DIGEST_SHIPPED_IN = Some(ANTI_ENTROPY_DIGEST_MIN_VERSION)`
-    and freeze both; or
-  - **it does not** -> raise `ANTI_ENTROPY_DIGEST_MIN_VERSION` to the release
-    that will.
 
   `anti_entropy_digest_floor_stays_above_every_release_without_the_variants` is
   the companion catching the floor being lowered onto a pre-variant release.
@@ -387,19 +379,12 @@ Current wire-gated floors:
   `UpdateMsg::OfferState` / `UpdateMsg::OfferResponse` for large full-state
   broadcasts strictly above `streaming_threshold`).
 
-  Set to **`(0, 2, 168)`**, the release intended to first ship
-  `UpdateMsg::OfferState` and `UpdateMsg::OfferResponse`.
+  Set to **`(0, 2, 168)`** and FROZEN (shipping `UpdateMsg::OfferState` and
+  `UpdateMsg::OfferResponse` in `v0.2.168`).
 
   Guarded by the marker `HASH_BEFORE_STREAM_SHIPPED_IN: Option<(u8, u8, u16)>`
-  (currently `None`), checked by
+  (set to `Some((0, 2, 168))`), checked by
   `connection_manager.rs::hash_before_stream_floor_tracks_the_shipping_release`.
-  When a release bump raises `Cargo.toml` to `(0, 2, 168)`, that test fails
-  until the releaser explicitly chooses:
-
-  - **this release carries hash-before-stream** -> set
-    `HASH_BEFORE_STREAM_SHIPPED_IN = Some((0, 2, 168))` and freeze both; or
-  - **it does not** -> raise `HASH_BEFORE_STREAM_MIN_VERSION` to the release
-    that will.
 
   `hash_before_stream_floor_stays_above_every_release_without_the_variants` is
   the companion catching the floor being lowered onto a pre-variant release.
