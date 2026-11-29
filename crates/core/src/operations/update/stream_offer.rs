@@ -809,7 +809,7 @@ pub(crate) fn handle_inbound_offer_state(
         return;
     }
 
-    let gen_before = op_manager.ring.state_generation(&key);
+    let token_before = op_manager.ring.state_hash_token(&key);
     let estimated_size = op_manager
         .ring
         .committed_state_size(&key)
@@ -860,7 +860,7 @@ pub(crate) fn handle_inbound_offer_state(
                 if let Some(hash) = stored_hash
                     && op_manager.ring.should_summarize_or_broadcast(&key)
                 {
-                    op_manager.ring.cache_state_blake3(&key, gen_before, hash);
+                    op_manager.ring.cache_state_blake3(&key, token_before, hash);
                 }
                 classify_offer_hash(
                     &state_hash,
@@ -892,7 +892,7 @@ pub(crate) fn handle_inbound_offer_state(
 /// leg (`should_offer_state`, non-forced, peer at or above
 /// `HASH_BEFORE_STREAM_MIN_VERSION`).
 ///
-/// When `snapshot_gen` is `Some(gen)`, reuses (or populates) the generation-
+/// When `snapshot_token` is `Some(token)`, reuses (or populates) the token-
 /// verified per-contract `blake3` cache on `Ring` so multi-peer fan-outs hash
 /// the state at most once. When `None` (queued-state fallback), hashes `state`
 /// directly without reading or populating the committed-state cache.
@@ -905,7 +905,7 @@ pub(crate) async fn negotiate_large_stream_offer<B: NetworkBridge>(
     peer_addr: SocketAddr,
     peer_key: &PeerKey,
     state: &WrappedState,
-    snapshot_gen: Option<u64>,
+    snapshot_token: Option<crate::ring::StateHashToken>,
     sent_summary: Option<&StateSummary<'static>>,
     sent_state_size: usize,
     deltas_suppressed: bool,
@@ -921,18 +921,16 @@ pub(crate) async fn negotiate_large_stream_offer<B: NetworkBridge>(
         return StreamOfferOutcome::ProceedStreaming;
     };
 
-    let state_hash = if let Some(state_gen) = snapshot_gen
-        && let Some(cached) = op_manager.ring.cached_state_blake3_for_gen(&key, state_gen)
+    let state_hash = if let Some(token) = snapshot_token
+        && let Some(cached) = op_manager.ring.cached_state_blake3_for_token(&key, token)
     {
         cached
     } else {
         let Some(computed) = hash_wrapped_state_async(state.clone()).await else {
             return StreamOfferOutcome::ProceedStreaming;
         };
-        if let Some(state_gen) = snapshot_gen {
-            op_manager
-                .ring
-                .cache_state_blake3(&key, state_gen, computed);
+        if let Some(token) = snapshot_token {
+            op_manager.ring.cache_state_blake3(&key, token, computed);
         }
         computed
     };
@@ -1662,7 +1660,7 @@ mod tests {
         );
         let peer1 = addr(18_100);
         let peer2 = addr(18_101);
-        let peer_cache_hit = addr(18_103);
+        let peer_cache_hit = addr(18_109);
 
         // 1. Hosted contract with cold cache and matching blake3 hash -> runs
         //    1 GetStateAndSummaryQuery, populates the O(1) BLAKE3 cache, and
@@ -1832,11 +1830,75 @@ mod tests {
         );
         assert_eq!(
             snapshot_queries.load(Ordering::Relaxed),
-            3,
+            2,
             "saturated per-peer permits must short-circuit without touching the handler"
         );
         drop(p_a);
         drop(p_b);
+
+        // 5b. Cache-hit mismatch with saturated per-peer permits -> immediate
+        //     WantState(None) with zero GetSummaryQuery calls.
+        let tok_warm = op_manager.ring.state_hash_token(&hosted_key);
+        op_manager
+            .ring
+            .cache_state_blake3(&hosted_key, tok_warm, state_hash);
+        let peer_sat_mismatch = addr(18_110);
+        let p_c = op_manager
+            .stream_offers
+            .try_admit_inbound_offer(peer_sat_mismatch, 1)
+            .unwrap();
+        let p_d = op_manager
+            .stream_offers
+            .try_admit_inbound_offer(peer_sat_mismatch, 1)
+            .unwrap();
+        let tx5b = Transaction::new::<UpdateMsg>();
+        handle_inbound_offer_state(
+            Arc::clone(&op_manager),
+            tx5b,
+            hosted_key,
+            state_blake3_hash(b"different-state-sat"),
+            peer_sat_mismatch,
+        );
+        let (to, id, key, decision) = recv_offer_response(&mut notifications).await;
+        assert_eq!((to, id, key), (peer_sat_mismatch, tx5b, hosted_key));
+        assert_eq!(
+            decision,
+            OfferDecision::WantState {
+                receiver_summary: None,
+            }
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::Relaxed),
+            1,
+            "saturated per-peer permits on cache-hit mismatch must not query GetSummaryQuery"
+        );
+        drop(p_c);
+        drop(p_d);
+
+        // 5c. Cache-hit mismatch with GetSummaryQuery Err -> WantState(None)
+        //     and permit released cleanly.
+        *snap_behavior.lock() = HandlerSnapshotBehavior::Err;
+        let peer_err_mismatch = addr(18_111);
+        let tx5c = Transaction::new::<UpdateMsg>();
+        handle_inbound_offer_state(
+            Arc::clone(&op_manager),
+            tx5c,
+            hosted_key,
+            state_blake3_hash(b"different-state-err"),
+            peer_err_mismatch,
+        );
+        let (to, id, key, decision) = recv_offer_response(&mut notifications).await;
+        assert_eq!((to, id, key), (peer_err_mismatch, tx5c, hosted_key));
+        assert_eq!(
+            decision,
+            OfferDecision::WantState {
+                receiver_summary: None,
+            }
+        );
+        assert_eq!(summary_queries.load(Ordering::Relaxed), 2);
+        tokio::task::yield_now().await;
+        assert_eq!(op_manager.stream_offers.inbound_active_len(), 0);
+        op_manager.ring.invalidate_state_blake3(&hosted_key);
 
         // 6. Stalled contract handler -> INBOUND_OFFER_HANDLER_TIMEOUT fires,
         //    emits WantState(None), and releases inbound permit cleanly.
@@ -2366,50 +2428,100 @@ mod tests {
 
         let hash_v1 = state_blake3_hash(state.as_ref());
         let hash_v2 = state_blake3_hash(b"updated-state-v2");
+        let sentinel_hash = state_blake3_hash(b"sentinel-cached-digest");
 
         // 1. Unhosted contract refuses cache insertion.
-        op_manager.ring.cache_state_blake3(&unhosted, 0, hash_v1);
+        let unhosted_tok = op_manager.ring.state_hash_token(&unhosted);
+        op_manager
+            .ring
+            .cache_state_blake3(&unhosted, unhosted_tok, hash_v1);
         assert_eq!(op_manager.ring.cached_state_blake3(&unhosted), None);
 
-        // 2. Hosted contract caches at current generation and reads back in O(1).
-        let gen0 = op_manager.ring.state_generation(&key);
-        op_manager.ring.cache_state_blake3(&key, gen0, hash_v1);
+        // 2. Hosted contract caches at current token and reads back in O(1).
+        let tok0 = op_manager.ring.state_hash_token(&key);
+        op_manager.ring.cache_state_blake3(&key, tok0, hash_v1);
         assert_eq!(op_manager.ring.cached_state_blake3(&key), Some(hash_v1));
         assert_eq!(
-            op_manager.ring.cached_state_blake3_for_gen(&key, gen0),
+            op_manager.ring.cached_state_blake3_for_token(&key, tok0),
             Some(hash_v1)
+        );
+
+        // 2b. Zero-gen eviction TOCTOU: `record_state_removed` advances the
+        //     zero-gen epoch so a stale `tok0` captured before eviction cannot
+        //     re-populate the cache afterward.
+        op_manager.ring.record_state_removed(&key);
+        assert_eq!(op_manager.ring.cached_state_blake3(&key), None);
+        op_manager.ring.cache_state_blake3(&key, tok0, hash_v1);
+        assert_eq!(
+            op_manager.ring.cached_state_blake3(&key),
+            None,
+            "stale zero-gen token captured before record_state_removed must be rejected"
         );
 
         // 3. `commit_state_write` bumps generation and invalidates cached hash.
         op_manager.ring.commit_state_write(&key, state.size());
-        let gen1 = op_manager.ring.state_generation(&key);
-        assert_eq!(gen1, gen0 + 1);
+        let tok1 = op_manager.ring.state_hash_token(&key);
+        assert_eq!(op_manager.ring.state_generation(&key), 1);
+        assert_ne!(tok1, tok0);
         assert_eq!(op_manager.ring.cached_state_blake3(&key), None);
 
-        // 4. Stale write race: inserting with `gen0` after `commit_state_write`
-        //    is ignored and cannot poison `gen1`.
-        op_manager.ring.cache_state_blake3(&key, gen0, hash_v1);
+        // 4. Stale write race: inserting with `tok0` after `commit_state_write`
+        //    is ignored and cannot poison `tok1`.
+        op_manager.ring.cache_state_blake3(&key, tok0, hash_v1);
         assert_eq!(op_manager.ring.cached_state_blake3(&key), None);
-        op_manager.ring.cache_state_blake3(&key, gen1, hash_v2);
+        op_manager.ring.cache_state_blake3(&key, tok1, hash_v2);
         assert_eq!(op_manager.ring.cached_state_blake3(&key), Some(hash_v2));
 
-        // 5. `record_state_removed` invalidates cached hash.
+        // 4b. ABA lifecycle regression (`gen 1 -> evict/forget -> gen 0 -> re-PUT
+        //     gen 1`): stale `tok1` from lifecycle 1 must NOT match or overwrite
+        //     lifecycle 2 even though both have `state_generation == 1`.
+        op_manager.ring.record_state_removed(&key);
+        op_manager.ring.forget_state_generation(&key);
+        assert_eq!(op_manager.ring.state_generation(&key), 0);
+        op_manager.ring.commit_state_write(&key, state.size());
+        assert_eq!(op_manager.ring.state_generation(&key), 1);
+        let tok2 = op_manager.ring.state_hash_token(&key);
+        assert_ne!(
+            tok2, tok1,
+            "re-PUT after forget must produce a distinct StateHashToken"
+        );
+        op_manager.ring.cache_state_blake3(&key, tok1, hash_v1);
+        assert_eq!(
+            op_manager.ring.cached_state_blake3(&key),
+            None,
+            "stale token from prior lifecycle must not poison re-PUT at gen 1"
+        );
+
+        // 5. `record_state_removed` invalidates cached hash and advances epoch.
+        op_manager.ring.cache_state_blake3(&key, tok2, hash_v2);
+        assert_eq!(op_manager.ring.cached_state_blake3(&key), Some(hash_v2));
         op_manager.ring.record_state_removed(&key);
         assert_eq!(op_manager.ring.cached_state_blake3(&key), None);
+        let tok3 = op_manager.ring.state_hash_token(&key);
+        assert_ne!(tok3, tok2);
 
         // 6. Outbound `negotiate_large_stream_offer` populates cache when
-        //    `snapshot_gen == Some(gen)` and does NOT read/pollute when `None`.
+        //    `snapshot_token == Some(tok)`, reuses cached digest on subsequent
+        //    fan-out legs, and neither reads nor populates cache when `None`.
         let peer_addr = addr(18_400);
         let peer_key = PeerKey::from(crate::transport::TransportPublicKey::from_bytes([11u8; 32]));
         let om_cb = Arc::clone(&op_manager);
+        let sent_offers = Arc::new(Mutex::new(Vec::<[u8; 32]>::new()));
+        let sent_offers_cb = Arc::clone(&sent_offers);
         let bridge_ok = MockBridge {
             sent: Arc::new(Mutex::new(Vec::new())),
             fail_send: false,
             on_send: Some(Arc::new(move |to, msg| {
                 if let NetMessage::V1(crate::message::NetMessageV1::Update(
-                    UpdateMsg::OfferState { id, key, .. },
+                    UpdateMsg::OfferState {
+                        id,
+                        key,
+                        state_hash,
+                        ..
+                    },
                 )) = msg
                 {
+                    sent_offers_cb.lock().push(*state_hash);
                     assert!(om_cb.stream_offers.resolve_ref(
                         *id,
                         to,
@@ -2437,8 +2549,9 @@ mod tests {
         assert_eq!(
             op_manager.ring.cached_state_blake3(&key),
             None,
-            "snapshot_gen == None must not populate committed-state cache"
+            "snapshot_token == None must not populate committed-state cache"
         );
+        assert_eq!(*sent_offers.lock(), vec![hash_v1]);
 
         let out = negotiate_large_stream_offer(
             &bridge_ok,
@@ -2448,7 +2561,7 @@ mod tests {
             peer_addr,
             &peer_key,
             &state,
-            Some(gen1),
+            Some(tok3),
             Some(&our_summary),
             state.size(),
             false,
@@ -2456,9 +2569,59 @@ mod tests {
         .await;
         assert_eq!(out, StreamOfferOutcome::SkipAlreadyHave);
         assert_eq!(
-            op_manager.ring.cached_state_blake3_for_gen(&key, gen1),
+            op_manager.ring.cached_state_blake3_for_token(&key, tok3),
             Some(hash_v1),
-            "snapshot_gen == Some(gen1) must populate committed-state cache for reuse"
+            "snapshot_token == Some(tok3) must populate committed-state cache for reuse"
+        );
+
+        // Seed a distinct sentinel digest under `tok3` to prove:
+        // (a) `Some(tok3)` reuses the cached digest without recomputing, and
+        // (b) `None` ignores the populated cache and computes `hash_v1` directly.
+        op_manager
+            .ring
+            .cache_state_blake3(&key, tok3, sentinel_hash);
+        sent_offers.lock().clear();
+        let out = negotiate_large_stream_offer(
+            &bridge_ok,
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            peer_addr,
+            &peer_key,
+            &state,
+            Some(tok3),
+            Some(&our_summary),
+            state.size(),
+            false,
+        )
+        .await;
+        assert_eq!(out, StreamOfferOutcome::SkipAlreadyHave);
+        assert_eq!(
+            *sent_offers.lock(),
+            vec![sentinel_hash],
+            "Some(tok3) must reuse the cached digest on subsequent fan-out legs"
+        );
+
+        sent_offers.lock().clear();
+        let out = negotiate_large_stream_offer(
+            &bridge_ok,
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            peer_addr,
+            &peer_key,
+            &state,
+            None,
+            Some(&our_summary),
+            state.size(),
+            false,
+        )
+        .await;
+        assert_eq!(out, StreamOfferOutcome::SkipAlreadyHave);
+        assert_eq!(
+            *sent_offers.lock(),
+            vec![hash_v1],
+            "snapshot_token == None must not read the populated committed-state cache"
         );
 
         // 7. `apply_offer_decision` refuses a delta >= sent_state_size on a

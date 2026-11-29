@@ -1250,13 +1250,14 @@ pub(crate) fn version_supports_anti_entropy_digests(
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const HASH_BEFORE_STREAM_SHIPPED_IN: Option<(u8, u8, u16)> = Some((0, 2, 168));
 
-/// Version floor for hash-before-stream (`UpdateMsg::OfferState` /
-/// `UpdateMsg::OfferResponse`) on large full-state broadcasts (`> 64 KiB`).
+/// Version floor for hash-before-send (`UpdateMsg::OfferState` /
+/// `UpdateMsg::OfferResponse`) on full-state broadcasts (`>= 8 KiB` or
+/// `> streaming_threshold`).
 ///
 /// Below this floor, a peer has no variant indices 6 and 7 on `UpdateMsg` and
 /// would close the connection on bincode decode failure. Fail-closed on unknown
-/// or pre-floor versions; fallback is normal `BroadcastToStreaming` /
-/// `BroadcastToStreamingV2`.
+/// or pre-floor versions; fallback is direct inline `BroadcastTo`/`BroadcastToV2`
+/// or `BroadcastToStreaming`/`BroadcastToStreamingV2`.
 pub(crate) const HASH_BEFORE_STREAM_MIN_VERSION: (u8, u8, u16) = (0, 2, 168);
 
 /// Pure version gate for hash-before-stream: `true` iff `remote` is known

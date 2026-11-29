@@ -136,6 +136,7 @@ pub(crate) use hosting::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
 #[cfg(test)]
 pub(crate) use hosting::PROVISIONAL_RETRY_INTERVAL;
 pub(crate) use hosting::ReceivingUpdatesSource;
+pub(crate) use hosting::StateHashToken;
 /// Single source of truth for the default hosted-contract-state budget.
 /// `config::default_max_hosting_storage()` resolves to this so the
 /// operator-facing default and the in-code fallback can never drift. The
@@ -5236,36 +5237,41 @@ impl Ring {
         self.hosting_manager.forget_state_generation(contract)
     }
 
+    /// Capture the current monotonic [`hosting::StateHashToken`] for `contract`.
+    pub(crate) fn state_hash_token(&self, contract: &ContractKey) -> hosting::StateHashToken {
+        self.hosting_manager.state_hash_token(contract)
+    }
+
     /// Look up the cached 256-bit `blake3` digest for `contract` if valid for
-    /// the current `state_generation`.
+    /// the current [`hosting::StateHashToken`].
     pub(crate) fn cached_state_blake3(&self, contract: &ContractKey) -> Option<[u8; 32]> {
         self.hosting_manager.cached_state_blake3(contract)
     }
 
     /// Look up the cached 256-bit `blake3` digest for `contract` if both live
-    /// and cached generations match `expected_gen`.
-    pub(crate) fn cached_state_blake3_for_gen(
+    /// and cached tokens match `expected_token`.
+    pub(crate) fn cached_state_blake3_for_token(
         &self,
         contract: &ContractKey,
-        expected_gen: u64,
+        expected_token: hosting::StateHashToken,
     ) -> Option<[u8; 32]> {
         self.hosting_manager
-            .cached_state_blake3_for_gen(contract, expected_gen)
+            .cached_state_blake3_for_token(contract, expected_token)
     }
 
-    /// Cache a 256-bit `blake3` digest for `contract` at `expected_gen`.
+    /// Cache a 256-bit `blake3` digest for `contract` at `expected_token`.
     pub(crate) fn cache_state_blake3(
         &self,
         contract: &ContractKey,
-        expected_gen: u64,
+        expected_token: hosting::StateHashToken,
         hash: [u8; 32],
     ) {
         self.hosting_manager
-            .cache_state_blake3(contract, expected_gen, hash);
+            .cache_state_blake3(contract, expected_token, hash);
     }
 
-    /// Invalidate any cached 256-bit `blake3` digest for `contract`.
-    #[cfg(test)]
+    /// Invalidate any cached 256-bit `blake3` digest for `contract` and advance
+    /// its hash-cache epoch so in-flight async hashes cannot poison it.
     pub(crate) fn invalidate_state_blake3(&self, contract: &ContractKey) {
         self.hosting_manager.invalidate_state_blake3(contract);
     }

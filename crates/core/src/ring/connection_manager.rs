@@ -1985,10 +1985,11 @@ impl ConnectionManager {
         crate::node::version_supports_anti_entropy_digests(self.remote_version(addr), floor)
     }
 
-    /// Whether the peer at `addr` supports hash-before-stream (`OfferState` /
-    /// `OfferResponse`) for large full-state broadcasts (`> 64 KiB`).
-    /// Fail-closed on unknown or pre-floor versions; fallback is direct
-    /// `BroadcastToStreaming` / `BroadcastToStreamingV2`.
+    /// Whether the peer at `addr` supports hash-before-send (`OfferState` /
+    /// `OfferResponse`) for full-state broadcasts (`>= 8 KiB` or
+    /// `> streaming_threshold`). Fail-closed on unknown or pre-floor versions;
+    /// fallback is direct inline `BroadcastTo`/`BroadcastToV2` or
+    /// `BroadcastToStreaming`/`BroadcastToStreamingV2`.
     pub(crate) fn supports_hash_before_stream(&self, addr: SocketAddr) -> bool {
         let floor = self
             .hash_before_stream_floor_override

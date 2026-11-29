@@ -1801,9 +1801,9 @@ mod messages {
             covered: crate::ring::broadcast_coverage::CoveredPeers,
         },
 
-        /// Compact pre-stream offer (`IHAVE`) sent before a large full-state
-        /// broadcast (`> streaming_threshold`, non-forced) to a peer at or
-        /// above [`crate::node::HASH_BEFORE_STREAM_MIN_VERSION`].
+        /// Compact pre-send offer (`IHAVE`) sent before a non-forced full-state
+        /// broadcast (`>= OFFER_STATE_MIN_SIZE` (8 KiB) or `> streaming_threshold`)
+        /// to a peer at or above [`crate::node::HASH_BEFORE_STREAM_MIN_VERSION`].
         ///
         /// Carries no originator target list (preserving the #5147 security
         /// rule that only payload-bearing broadcast variants carry one).

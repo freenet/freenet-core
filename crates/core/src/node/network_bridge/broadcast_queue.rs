@@ -5164,7 +5164,7 @@ pub(super) async fn broadcast_to_single_peer(
     // from, so the summary recorded for the peer can only be OLDER than what it
     // received. An older recorded summary costs at most a redundant send; a
     // newer one loses an update.
-    let (payload, sent_summary, sent_state_size, snapshot_gen) = match payload {
+    let (payload, sent_summary, sent_state_size, snapshot_token) = match payload {
         // `our_summary` is `None` when the summary query already failed,
         // usually a handler timeout. Asking the same handler again would only
         // hold this leg's permit for a second timeout; there is no summary to
@@ -5179,21 +5179,21 @@ pub(super) async fn broadcast_to_single_peer(
             (LegPayload::FullState(queued), None, new_state.size(), None)
         }
         LegPayload::FullState(queued) => {
-            let gen_before = op_manager.ring.state_generation(&key);
+            let token_before = op_manager.ring.state_hash_token(&key);
             match get_contract_snapshot(op_manager, &key).await {
                 Some((state, summary)) => {
                     drop(queued);
                     let size = state.size();
-                    // Only bind `snapshot_gen` when `state_generation` did not
-                    // move during the snapshot read, so a concurrent write can
-                    // never be paired with an earlier snapshot's digest.
-                    let snapshot_gen = (op_manager.ring.state_generation(&key) == gen_before)
-                        .then_some(gen_before);
+                    // Only bind `snapshot_token` when the monotonic token did not
+                    // move during the snapshot read, so a concurrent write or
+                    // eviction/re-PUT can never be paired with an earlier digest.
+                    let snapshot_token = (op_manager.ring.state_hash_token(&key) == token_before)
+                        .then_some(token_before);
                     (
                         LegPayload::FullState(state),
                         Some(summary),
                         size,
-                        snapshot_gen,
+                        snapshot_token,
                     )
                 }
                 // Without a snapshot we cannot say which state a summary describes,
@@ -5248,11 +5248,16 @@ pub(super) async fn broadcast_to_single_peer(
 
     // Hash-before-send (`IHAVE`) for non-forced full-state broadcasts at or
     // above `OFFER_STATE_MIN_SIZE` (8 KiB) or above `streaming_threshold` to
-    // capable peers (`>= 0.2.168`). Parks the leg on a bounded `upgrade_slots`
-    // permit before releasing any held lane permit so a slow peer cannot starve
-    // the 2-slot large lane and `drain_lane` cannot accumulate unbounded parked
-    // sends. Small full states (< 8 KiB) and deltas (for example River chat)
-    // never enter this branch and keep zero extra RTTs.
+    // capable peers (`>= 0.2.168`).
+    //
+    // Large legs (currently holding a scarce `large_pool` permit or `>= 64 KiB`)
+    // park on a bounded `upgrade_slots` permit so a slow peer cannot starve the
+    // 2-slot large lane. Small-lane legs (`8..=64 KiB`, holding a 12-slot
+    // `small_pool` permit) keep their held `small_pool` permit across the offer
+    // RTT instead of parking on `upgrade_slots` so they cannot starve multi-MB
+    // stream offers or fall back into `large_pool` via `restore_after_offer`.
+    // Small full states (< 8 KiB) and deltas (for example River chat) never
+    // enter this branch and keep zero extra RTTs.
     let (payload, payload_size, sent_delta, payload_arm) =
         if matches!(&payload, LegPayload::FullState(_))
             && !forced_full
@@ -5265,12 +5270,16 @@ pub(super) async fn broadcast_to_single_peer(
                 .connection_manager
                 .supports_hash_before_stream(peer_addr)
         {
-            let (can_offer, park_slot) = match lane_permit.as_mut() {
-                Some(permit) => match permit.try_park_for_offer() {
+            let needs_park = lane_permit.as_ref().is_some_and(|permit| {
+                permit.lane == QueuedPayloadClass::Large
+                    || payload_size >= BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD
+            });
+            let (can_offer, park_slot) = match (needs_park, lane_permit.as_mut()) {
+                (true, Some(permit)) => match permit.try_park_for_offer() {
                     Some(slot) => (true, Some(slot)),
                     None => (false, None),
                 },
-                None => (true, None),
+                _ => (true, None),
             };
             if !can_offer {
                 (payload, payload_size, sent_delta, payload_arm)
@@ -5288,7 +5297,7 @@ pub(super) async fn broadcast_to_single_peer(
                         peer_addr,
                         &peer_key,
                         offered_state,
-                        snapshot_gen,
+                        snapshot_token,
                         sent_summary.as_ref(),
                         sent_state_size,
                         deltas_suppressed,
@@ -8972,8 +8981,18 @@ mod tests {
         let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
         let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
 
-        // 1. 16 KiB full state to 0.2.168 peer -> sends OfferState; AlreadyHave skips send.
+        // 1. 16 KiB full state to 0.2.168 peer -> sends OfferState while
+        //    retaining its small_pool permit (without touching upgrade_slots or
+        //    large_pool, even when both are saturated); AlreadyHave skips send.
         {
+            let _upgrade_full = upgrade_slots
+                .clone()
+                .try_acquire_owned()
+                .expect("saturate upgrade_slots");
+            let _large_full = large_pool
+                .clone()
+                .try_acquire_owned()
+                .expect("saturate large_pool");
             let leg = super::broadcast_to_single_peer(
                 &bridge,
                 op_manager,
@@ -8995,6 +9014,11 @@ mod tests {
                         })) => {
                             assert_eq!(offered_key, key);
                             assert_eq!(total_size, 16_384);
+                            assert_eq!(
+                                small_pool.available_permits(),
+                                1,
+                                "small-lane 16 KiB offer must retain its small_pool permit"
+                            );
                             assert!(op_manager.stream_offers.resolve_ref(
                                 id,
                                 peer_addr,
@@ -9011,18 +9035,23 @@ mod tests {
                 tokio::join!(leg, responder)
             })
             .await
-            .expect("16 KiB AlreadyHave completed");
+            .expect("16 KiB AlreadyHave completed without touching upgrade_slots or large_pool");
             assert!(bridge_rx.try_recv().is_err());
+            assert_eq!(small_pool.available_permits(), 2);
         }
 
         // 2. 16 KiB full state with WantState(None) -> falls back to INLINE BroadcastTo(V2),
-        //    NOT BroadcastToStreaming.
+        //    NOT BroadcastToStreaming, and never touches upgrade_slots or large_pool.
         op_manager.interest_manager.clear_peer_summary(
             &key,
             &node.peer_key,
             SummaryMissingReason::ClearedByNoneReport,
         );
         {
+            let _large_full = large_pool
+                .clone()
+                .try_acquire_owned()
+                .expect("saturate large_pool to prove 16 KiB fallback never blocks on it");
             let leg = super::broadcast_to_single_peer(
                 &bridge,
                 op_manager,
@@ -9041,6 +9070,11 @@ mod tests {
                             key: offered_key,
                             ..
                         })) => {
+                            assert_eq!(
+                                upgrade_slots.available_permits(),
+                                1,
+                                "16 KiB small-lane offer must not consume upgrade_slots"
+                            );
                             assert!(op_manager.stream_offers.resolve_ref(
                                 id,
                                 peer_addr,
@@ -9082,17 +9116,88 @@ mod tests {
             assert!(bridge_rx.try_recv().is_err());
         }
 
-        // 3. Pre-0.2.168 peer skips OfferState for 16 KiB full state and sends inline directly.
+        // 2b. 16 KiB full state with WantState(Some(summary)) -> downgrades to inline delta.
         op_manager.interest_manager.clear_peer_summary(
             &key,
             &node.peer_key,
             SummaryMissingReason::ClearedByNoneReport,
         );
-        op_manager
-            .ring
-            .connection_manager
-            .record_remote_version(peer_addr, Some((0, 2, 167)));
         {
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(make_small_sched()),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev1 = bridge_rx.recv().await.expect("OfferState");
+                match ev1 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::WantState {
+                                    receiver_summary: Some(DELTA_PEER.to_vec()),
+                                },
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+                let ev2 = bridge_rx.recv().await.expect("downgraded inline delta");
+                match ev2 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastTo {
+                                payload: DeltaOrFullState::Delta(delta_bytes),
+                                ..
+                            }
+                            | UpdateMsg::BroadcastToV2 {
+                                payload: DeltaOrFullState::Delta(delta_bytes),
+                                ..
+                            },
+                        )) => {
+                            assert_eq!(
+                                delta_bytes.as_slice(),
+                                &[0xD1, 0xD2],
+                                "16 KiB WantState(DELTA_PEER) must downgrade to inline delta"
+                            );
+                        }
+                        other => panic!("expected inline Delta BroadcastTo(V2), got {other:?}"),
+                    },
+                    other => panic!("expected inline delta Message, got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("16 KiB WantState(summary) inline delta downgrade completed");
+            assert!(bridge_rx.try_recv().is_err());
+        }
+
+        // 3. Pre-0.2.168 and unknown-version (None) peers skip OfferState for
+        //    16 KiB full state and send inline directly (fail-closed).
+        for version in [Some((0, 2, 167)), None] {
+            op_manager.interest_manager.clear_peer_summary(
+                &key,
+                &node.peer_key,
+                SummaryMissingReason::ClearedByNoneReport,
+            );
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, version);
             let leg = super::broadcast_to_single_peer(
                 &bridge,
                 op_manager,
@@ -9118,7 +9223,7 @@ mod tests {
                         )) => {
                             assert_eq!(bytes.len(), 16_384);
                         }
-                        other => panic!("pre-0.2.168 peer must skip OfferState, got {other:?}"),
+                        other => panic!("version {version:?} must skip OfferState, got {other:?}"),
                     },
                     other => panic!("expected inline Message, got {other:?}"),
                 }
@@ -9127,7 +9232,7 @@ mod tests {
                 tokio::join!(leg, responder)
             })
             .await
-            .expect("pre-0.2.168 direct inline send completed");
+            .expect("fail-closed direct inline send completed");
         }
         node.handler.abort();
 
