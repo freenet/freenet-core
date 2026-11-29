@@ -273,10 +273,10 @@ struct InboundAdmissionState {
 /// `OfferResponse` replies, plus per-peer, global, interval, reply-rate, and
 /// in-flight state-size admission control for inbound offers.
 ///
-/// Uses `parking_lot::Mutex` rather than `DashMap` because global + per-peer
-/// capacity checks and multi-map updates (`entries` + `per_peer`; `active_total`
-/// + `active_per_peer` + `inflight_size`) must happen atomically under one
-/// critical section without lock-ordering races.
+/// Uses `parking_lot::Mutex` rather than `DashMap` because global and per-peer
+/// capacity checks and multi-map updates (`entries`/`per_peer` and
+/// `active_total`/`active_per_peer`/`inflight_size`) must happen atomically
+/// under one critical section without lock-ordering races.
 pub(crate) struct StreamOfferRegistry {
     pending: Mutex<PendingState>,
     inbound: Mutex<InboundAdmissionState>,
