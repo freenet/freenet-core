@@ -842,6 +842,7 @@ async fn drive_client_connect(
                     // (e.g. transport prematurely fills the joiner's address).
                     debug_assert!(
                         !started_without_address
+                            || applied_observed_address
                             || op_manager.ring.connection_manager.get_own_addr().is_some(),
                         "BUG: Connect completed but joiner never received ObservedAddress. \
                          This indicates the transport layer may have prematurely filled in \
@@ -1204,7 +1205,7 @@ async fn drive_client_connect(
                     ObservedAddrOutcome::Ignored => tracing::info!(
                         tx = %tx,
                         observed_address = %address,
-                        "connect driver: ignoring private ObservedAddress, a public own_addr is known"
+                        "connect driver: ignoring ObservedAddress (invalid, private overwrite, or remote peer/gateway address)"
                     ),
                 }
             }

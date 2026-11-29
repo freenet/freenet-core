@@ -164,10 +164,12 @@ for every inbound wire message. Pattern per op:
    CONNECT forwards
    all four non-`Request` variants (multi-reply fan-in).
 2. **Relay dispatch.** Spawn the matching `start_relay_*` driver.
-   Originator-loopback (`source_addr=None`) is mapped to
-   `upstream_addr=own_addr` for GET/PUT/SUBSCRIBE so the same driver
-   handles both relay hops and originator loopback. UPDATE has no
-   loopback (fire-and-forget end-to-end).
+   Originator-loopback (`originator_loopback = source_addr.is_none()`) is
+   passed explicitly to the GET/PUT/SUBSCRIBE relay drivers alongside
+   `upstream_addr = source_addr.or_else(|| get_own_addr())` so the same
+   driver handles both relay hops and originator loopback without inferring
+   loopback from `upstream_addr == own_addr`. UPDATE has no loopback
+   (fire-and-forget end-to-end).
 3. **No fallthrough.** Every wire variant either bypasses to a waiter,
    dispatches a driver, or hits a dedicated free-function handler (e.g.
    `handle_unsubscribe_inbound`, `ForwardingAck` no-op). Anything else
@@ -199,9 +201,11 @@ Rules for choosing the class at a send site:
                  - drive_client_update → update_contract(.., ClientLocal)
                  - hosted_export.rs ExportUserSecrets
                  - a client's own PUT reaches the relay driver via
-                   originator-loopback (upstream_addr == own_addr); compute it
-                   with put_store_priority() — DO NOT hardcode NetworkRelay on
-                   the relay PUT store path.
+                   originator-loopback (explicit `originator_loopback =
+                   source_addr.is_none()` from dispatch); compute it with
+                   `put_store_priority(originator_loopback)`: DO NOT
+                   hardcode NetworkRelay on the relay PUT store path or
+                   infer loopback from `upstream_addr == own_addr`.
 
   NetworkRelay → serving a remote peer's relayed op (the default). All
                  drive_relay_* drivers, ResyncResponse apply, broadcast-path
