@@ -655,6 +655,10 @@ pub(crate) struct RouterSnapshotInfo {
     /// contracts. Populated by `Ring` on the snapshot cadence. `None` until the
     /// ring is built. Per-node aggregate scalar.
     pub hosting_cost_evictions_total: Option<u64>,
+    /// Idle-contract TTL eviction counter: monotonic count of zero-subscriber
+    /// idle contracts shed under closer co-host quorum independently of byte or
+    /// resident pressure. Populated by `Ring` on the snapshot cadence.
+    pub hosting_idle_ttl_evictions_total: Option<u64>,
     /// Resident-overhead pressure axis (#5325, #5647), populated by `Ring` from
     /// the `HostingManager` on the snapshot cadence. This is the SECOND,
     /// independent eviction pressure: `hosting_budget_bytes` /
@@ -3639,6 +3643,7 @@ impl Router {
             hosting_oom_valve_evictions_total: None,
             hosting_subscribed_evictions_total: None,
             hosting_cost_evictions_total: None,
+            hosting_idle_ttl_evictions_total: None,
             hosting_resident_overhead_budget_bytes: None,
             hosting_resident_overhead_bytes: None,
             hosting_resident_overhead_evictions_total: None,

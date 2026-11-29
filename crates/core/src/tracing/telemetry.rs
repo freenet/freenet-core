@@ -4390,6 +4390,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "hosting_cost_evictions_total".to_string(),
                     serde_json::json!(snapshot.hosting_cost_evictions_total),
                 );
+                obj.insert(
+                    "hosting_idle_ttl_evictions_total".to_string(),
+                    serde_json::json!(snapshot.hosting_idle_ttl_evictions_total),
+                );
                 // Local notification-delivery outcomes (#4681). These replace a
                 // diagnostic that #5040 had to remove: the no-local-subscriber
                 // case cannot be logged per occurrence (22k lines/day) and its
@@ -5524,6 +5528,20 @@ mod tests {
         assert_eq!(
             json["hosting_cost_evictions_total"], 58,
             "hosting_cost_evictions_total must reach the OTLP body"
+        );
+    }
+
+    #[test]
+    fn router_snapshot_json_includes_idle_ttl_evictions_gauge() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.hosting_idle_ttl_evictions_total = Some(19);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["hosting_idle_ttl_evictions_total"], 19,
+            "hosting_idle_ttl_evictions_total must reach the OTLP body"
         );
     }
 

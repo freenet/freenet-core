@@ -889,6 +889,20 @@ impl NeighborHostingManager {
         neighbors
     }
 
+    /// Returns `true` if `pub_key` currently advertises hosting `contract_id`.
+    ///
+    /// Lock-free DashMap shard lookup used by idle-TTL eviction to count
+    /// strictly closer connected co-hosts without cloning contract sets.
+    pub(crate) fn neighbor_hosts_contract(
+        &self,
+        pub_key: &TransportPublicKey,
+        contract_id: &ContractInstanceId,
+    ) -> bool {
+        self.neighbor_contracts
+            .get(pub_key)
+            .is_some_and(|entry| entry.value().contracts.contains(contract_id))
+    }
+
     /// The set of contract instance-ids `pub_key` currently advertises hosting.
     ///
     /// Read-only reverse lookup (does NOT mutate, unlike

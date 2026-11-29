@@ -47,6 +47,8 @@ pub(crate) use cache::HOSTED_ENTRY_BYTES;
 /// name their cause at the `Ring::host_contract` boundary.
 pub(crate) use cache::HostingCause;
 pub(crate) use cache::HostingContractScore;
+#[cfg(test)]
+pub(crate) use cache::IDLE_CONTRACT_TTL;
 /// The pre-A2 flat 1 GiB budget, used as the upgrade-migration sentinel in
 /// `config::ConfigArgs::build` (see the constant's docs).
 pub(crate) use cache::LEGACY_FLAT_HOSTING_BUDGET_BYTES;
@@ -56,6 +58,7 @@ pub(crate) use cache::LEGACY_FLAT_HOSTING_BUDGET_BYTES;
 /// under `-D warnings` in release.
 #[cfg(test)]
 pub(crate) use cache::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
+pub(crate) use cache::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION;
 /// The shared MIN budget floor (#4683 eviction floor uses it as the disk-budget
 /// clamp lower bound; the config round-trip test asserts the RAM default lands
 /// within [MIN, MAX]). `pub(crate)` so `ring` can re-export it for that test.
@@ -3548,6 +3551,24 @@ impl HostingManager {
         &self,
         cost_axes: &[cache::CostAxisPressure],
     ) -> HostingSweepResult {
+        self.sweep_expired_hosting_with_cost_and_idle(cost_axes, |_| 0)
+    }
+
+    /// Full periodic hosting sweep: byte/resident budget eviction, cost-pressure
+    /// eviction, and proactive idle-TTL eviction (gated on `closer_co_hosts`).
+    ///
+    /// All three phases run under ONE `hosting_cache.write()` guard so the
+    /// combined decision is atomic against concurrent accesses. `closer_co_hosts`
+    /// MUST NOT acquire `hosting_cache` or `ConnectionManager` locks; callers
+    /// snapshot connected peer locations before invoking this method.
+    pub fn sweep_expired_hosting_with_cost_and_idle<C>(
+        &self,
+        cost_axes: &[cache::CostAxisPressure],
+        closer_co_hosts: C,
+    ) -> HostingSweepResult
+    where
+        C: Fn(&ContractKey) -> usize,
+    {
         // AtCapacity: the Overflow op-backstop-pierce trigger is intentionally
         // unwired in production (see cache::MemoryPressure). AtCapacity itself
         // CAN now shed a subscribed contract as a last resort — see below.
@@ -3567,6 +3588,10 @@ impl HostingManager {
                     cost_axes,
                 ));
             }
+            evicted.extend(cache_guard.evict_idle_ttl(
+                &|key: &ContractKey| self.local_and_downstream_counts(key),
+                &closer_co_hosts,
+            ));
             evicted
         };
 

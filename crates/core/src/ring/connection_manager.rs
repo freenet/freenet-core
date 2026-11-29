@@ -3339,6 +3339,27 @@ impl ConnectionManager {
         self.connections_by_location.read().clone()
     }
 
+    /// Snapshot `(Location, TransportPublicKey)` for all currently ring-connected
+    /// peers, deduplicated by public key and excluding self.
+    ///
+    /// Takes a single brief read lock on `connections_by_location` so callers
+    /// can evaluate ring proximity without holding any `ConnectionManager` lock
+    /// across downstream locks (such as `hosting_cache.write()`).
+    pub(crate) fn connected_peer_locations_and_keys(&self) -> Vec<(Location, TransportPublicKey)> {
+        let conns = self.connections_by_location.read();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (loc, list) in conns.iter() {
+            for conn in list {
+                let pk = conn.location.pub_key();
+                if pk != self.pub_key.as_ref() && seen.insert(pk.clone()) {
+                    out.push((*loc, pk.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Route an op to the most optimal target.
     /// Note: this applies readiness gating (`check_readiness=true`). For CONNECT
     /// operations that need to bypass readiness, use `routing_candidates` directly.

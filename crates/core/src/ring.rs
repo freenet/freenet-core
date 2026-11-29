@@ -2292,6 +2292,7 @@ impl Ring {
             // (CPU / broadcast fan-out) dominated the node's total. Nonzero =
             // the trigger is firing; runaway = floors/share miscalibrated.
             snapshot.hosting_cost_evictions_total = Some(hosting.cost_evictions_total);
+            snapshot.hosting_idle_ttl_evictions_total = Some(hosting.idle_ttl_evictions_total);
             // Resident-overhead pressure axis (#5325). These were computed and
             // rendered on the node's own dashboard from the day the axis landed,
             // but never mirrored here, so the collector could not see the SECOND
@@ -6310,8 +6311,29 @@ impl Ring {
         // broadcast capacity is shed even while UNDER the byte budget (the
         // byte-gated sweep alone never fires for a tiny-state storm contract).
         let cost_axes = self.hosting_cost_pressure_axes();
+        // Idle-TTL eviction: snapshot connected peer locations BEFORE acquiring
+        // `hosting_cache.write()` (strict lock ordering). Fail closed (0 closer
+        // co-hosts) if own location or OpManager is not yet available.
+        let own_loc = self.connection_manager.get_stored_location();
+        let own_pub_key = self.connection_manager.pub_key.clone();
+        let idle_peer_ctx = own_loc.and_then(|my_loc| {
+            let op_manager = self.upgrade_op_manager()?;
+            let connected_peers = self.connection_manager.connected_peer_locations_and_keys();
+            Some((my_loc, op_manager, connected_peers))
+        });
         self.hosting_manager
-            .sweep_expired_hosting_with_cost(&cost_axes)
+            .sweep_expired_hosting_with_cost_and_idle(&cost_axes, |key| {
+                let Some((my_loc, op_manager, connected_peers)) = idle_peer_ctx.as_ref() else {
+                    return 0;
+                };
+                count_closer_co_hosts(
+                    key,
+                    *my_loc,
+                    own_pub_key.as_ref(),
+                    connected_peers,
+                    |pk, id| op_manager.neighbor_hosting.neighbor_hosts_contract(pk, id),
+                )
+            })
     }
 
     /// Build the per-axis attributed-cost snapshots for the hosting sweep's
@@ -8047,6 +8069,43 @@ pub mod put_cost_pick_hook {
             .get(window.min(by_dist.len()).checked_sub(1)?)
             .copied()
     }
+}
+
+/// Count how many connected peers in `connected_peers` are strictly closer to
+/// `contract_key` than `(own_loc, own_pub_key)` under the strict total order
+/// `(distance, pub_key)` and currently advertise hosting `contract_key`.
+///
+/// Short-circuits once `hosting::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION` is
+/// reached, and filters by ring proximity before calling `neighbor_hosts` so
+/// farther peers never touch the `NeighborHostingManager` map.
+fn count_closer_co_hosts<F>(
+    contract_key: &ContractKey,
+    own_loc: Location,
+    own_pub_key: &TransportPublicKey,
+    connected_peers: &[(Location, TransportPublicKey)],
+    neighbor_hosts: F,
+) -> usize
+where
+    F: Fn(&TransportPublicKey, &ContractInstanceId) -> bool,
+{
+    let contract_loc = Location::from(contract_key);
+    let own_dist = own_loc.distance(contract_loc);
+    let mut count = 0usize;
+    for (peer_loc, peer_pk) in connected_peers {
+        if peer_pk == own_pub_key {
+            continue;
+        }
+        let peer_dist = peer_loc.distance(contract_loc);
+        let strictly_closer = peer_dist < own_dist
+            || (peer_dist == own_dist && peer_pk.as_bytes() < own_pub_key.as_bytes());
+        if strictly_closer && neighbor_hosts(peer_pk, contract_key.id()) {
+            count += 1;
+            if count >= hosting::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION {
+                return count;
+            }
+        }
+    }
+    count
 }
 
 #[cfg(test)]
@@ -11829,6 +11888,173 @@ mod cost_pressure_seam_tests {
         );
     }
 
+    #[test]
+    fn count_closer_co_hosts_enforces_strict_total_order_preventing_mutual_eviction() {
+        use crate::ring::Location;
+        use crate::transport::TransportPublicKey;
+
+        let key = wiring_key(77);
+        let contract_loc = Location::from(&key);
+        let loc_offset =
+            |delta: f64| Location::new((contract_loc.as_f64() + delta).rem_euclid(1.0));
+
+        // 3 peers A < B < C ordered strictly by distance to contract_loc.
+        let pk_a = TransportPublicKey::from_bytes([1u8; 32]);
+        let pk_b = TransportPublicKey::from_bytes([2u8; 32]);
+        let pk_c = TransportPublicKey::from_bytes([3u8; 32]);
+        let peers = [
+            (loc_offset(0.01), pk_a.clone()),
+            (loc_offset(0.05), pk_b.clone()),
+            (loc_offset(0.20), pk_c.clone()),
+        ];
+
+        // All 3 peers advertise hosting `key`.
+        let hosts_all =
+            |_: &TransportPublicKey, _: &freenet_stdlib::prelude::ContractInstanceId| true;
+        assert_eq!(
+            super::count_closer_co_hosts(&key, peers[0].0, &pk_a, &peers, hosts_all),
+            0,
+            "closest anchor peer A must see 0 closer co-hosts and never idle-evict"
+        );
+        assert_eq!(
+            super::count_closer_co_hosts(&key, peers[1].0, &pk_b, &peers, hosts_all),
+            1,
+            "second-closest anchor peer B must see only 1 closer co-host (< quorum 2)"
+        );
+        assert_eq!(
+            super::count_closer_co_hosts(&key, peers[2].0, &pk_c, &peers, hosts_all),
+            2,
+            "farther transit peer C sees >= 2 strictly closer co-hosts and may idle-evict"
+        );
+
+        // Exact equal-distance tiebreak uses pubkey bytes asymmetrically:
+        // pk_a < pk_b => B sees A as closer (1), A sees B as NOT closer (0).
+        let eq_loc = loc_offset(0.10);
+        let eq_peers = [(eq_loc, pk_a.clone()), (eq_loc, pk_b.clone())];
+        assert_eq!(
+            super::count_closer_co_hosts(&key, eq_loc, &pk_a, &eq_peers, hosts_all),
+            0
+        );
+        assert_eq!(
+            super::count_closer_co_hosts(&key, eq_loc, &pk_b, &eq_peers, hosts_all),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweep_expired_hosting_sheds_idle_contract_only_with_two_closer_co_hosts() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        use crate::message::NeighborHostingMessage;
+        use crate::ring::Location;
+        use crate::transport::TransportPublicKey;
+
+        let op_manager = attached_op_manager("idle-ttl-sweep-e2e").await;
+        let key_shed = wiring_key(101);
+        let key_farther_only = wiring_key(102);
+        let key_one_closer = wiring_key(103);
+
+        // Place our node at distance 0.25 from key_shed's location, and pick
+        // explicit peer locations strictly closer or farther for each contract.
+        let loc_shed = Location::from(&key_shed);
+        let my_loc = Location::new((loc_shed.as_f64() + 0.25).rem_euclid(1.0));
+        op_manager
+            .ring
+            .connection_manager
+            .update_location(Some(my_loc));
+
+        let closer1_loc = Location::new((loc_shed.as_f64() + 0.01).rem_euclid(1.0));
+        let closer2_loc = Location::new((loc_shed.as_f64() + 0.02).rem_euclid(1.0));
+        let farther1_loc =
+            Location::new((Location::from(&key_farther_only).as_f64() + 0.49).rem_euclid(1.0));
+        let farther2_loc =
+            Location::new((Location::from(&key_farther_only).as_f64() + 0.48).rem_euclid(1.0));
+
+        let pk_c1 = TransportPublicKey::from_bytes([10u8; 32]);
+        let pk_c2 = TransportPublicKey::from_bytes([11u8; 32]);
+        let pk_f1 = TransportPublicKey::from_bytes([12u8; 32]);
+        let pk_f2 = TransportPublicKey::from_bytes([13u8; 32]);
+
+        for (idx, (loc, pk)) in [
+            (closer1_loc, pk_c1.clone()),
+            (closer2_loc, pk_c2.clone()),
+            (farther1_loc, pk_f1.clone()),
+            (farther2_loc, pk_f2.clone()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_000 + idx as u16);
+            assert!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .add_connection(loc, addr, pk, false)
+            );
+        }
+
+        // closer1 & closer2 advertise key_shed; only closer1 advertises key_one_closer;
+        // only farther1 & farther2 advertise key_farther_only.
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_c1,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_shed.id(), *key_one_closer.id()],
+            },
+        );
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_c2,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_shed.id()],
+            },
+        );
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_f1,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_farther_only.id()],
+            },
+        );
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_f2,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_farther_only.id()],
+            },
+        );
+
+        for key in [key_shed, key_farther_only, key_one_closer] {
+            op_manager.ring.hosting_manager.record_contract_access(
+                key,
+                1024,
+                crate::ring::hosting::AccessType::Put,
+                crate::ring::hosting::HostingCause::Other,
+            );
+        }
+
+        // Advance past IDLE_CONTRACT_TTL (and startup grace) and run the real sweep.
+        tokio::time::advance(crate::ring::hosting::IDLE_CONTRACT_TTL + Duration::from_secs(60))
+            .await;
+        let sweep = op_manager.ring.sweep_expired_hosting();
+
+        let expired_keys: Vec<_> = sweep.expired.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            expired_keys,
+            vec![key_shed],
+            "only the idle contract with >= 2 strictly closer connected co-hosts may be evicted"
+        );
+        assert!(sweep.evicted_in_use_teardown.is_empty());
+        assert!(!op_manager.ring.is_hosting_contract(&key_shed));
+        assert!(op_manager.ring.is_hosting_contract(&key_farther_only));
+        assert!(op_manager.ring.is_hosting_contract(&key_one_closer));
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_manager
+                .hosting_cache_stats()
+                .idle_ttl_evictions_total,
+            1
+        );
+    }
+
     /// A state write must re-charge an already-hosted contract to the hosting
     /// budget. Goes through the production funnel (`Ring::commit_state_write`,
     /// the post-write step of every executor PUT/UPDATE chokepoint) and the
@@ -12944,11 +13170,8 @@ mod hosting_stats_mirror_source_tests {
     /// scrape below can only under-count (a declaration shape it cannot parse),
     /// and a floor set below the true count lets exactly that go unnoticed.
     /// Adding a field means bumping this deliberately AND mirroring the field.
-    // 19 since #5647: `contract_slot_budget` was removed (no per-contract
-    // constant to divide by), the estimated field was renamed
-    // `resident_overhead_bytes`, and `resident_overhead_evicted_charged_bytes_total`
-    // was added.
-    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 19;
+    // 20 since idle-TTL eviction added `idle_ttl_evictions_total`.
+    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 20;
 
     fn production_source() -> &'static str {
         const FULL: &str = include_str!("ring.rs");

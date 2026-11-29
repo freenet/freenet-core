@@ -454,6 +454,11 @@ pub(crate) struct HostingCacheStats {
     /// means the floors / share threshold are miscalibrated and churning cheap
     /// contracts.
     pub cost_evictions_total: u64,
+    /// Monotonic count of idle-TTL evictions: zero-subscriber contracts that
+    /// have had no access for at least [`IDLE_CONTRACT_TTL`] and have at least
+    /// [`MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION`] strictly closer connected
+    /// co-hosts, shed independently of byte/resident pressure.
+    pub idle_ttl_evictions_total: u64,
     /// Resident-overhead budget (bytes, #5325/#5647): the memory hosted
     /// contracts may hold in RAM, `--hosting-mem-share` of the node's memory
     /// limit. Compare against [`Self::resident_overhead_bytes`] the same way
@@ -1036,6 +1041,27 @@ pub struct HostedContract {
     /// flagged this as a "currently write-only" foot-gun worth pinning
     /// in the rustdoc.
     pub abandoned_at: Option<Instant>,
+    /// Unrepresentable pre-restart idle age carried over from persistence when
+    /// `now.checked_sub(last_access_age)` underflows (e.g. fresh container boot
+    /// or `MockTimeSource` starting at `t = 0`). Zeroed on any live access,
+    /// touch, local-client access, or abandonment.
+    pub persisted_idle_overflow: Duration,
+}
+
+impl HostedContract {
+    /// Time elapsed since this contract's latest access or abandonment event,
+    /// preserving any pre-restart `persisted_idle_overflow`.
+    pub(crate) fn idle_age(&self, now: Instant) -> Duration {
+        let mut latest = self.last_accessed;
+        if let Some(t) = self.last_genuine_access {
+            latest = latest.max(t);
+        }
+        if let Some(t) = self.abandoned_at {
+            latest = latest.max(t);
+        }
+        now.saturating_duration_since(latest)
+            .saturating_add(self.persisted_idle_overflow)
+    }
 }
 
 /// Unified hosting cache with a byte-budget and subscriber-primary eviction.
@@ -1129,6 +1155,14 @@ pub struct HostingCache<T: TimeSource> {
     /// #4861). Only [`Self::evict_cost_pressure`] increments it. See
     /// [`HostingCacheStats::cost_evictions_total`].
     cost_evictions_total: u64,
+    /// Monotonic count of idle-TTL evictions. Only [`Self::evict_idle_ttl`]
+    /// increments it. See [`HostingCacheStats::idle_ttl_evictions_total`].
+    idle_ttl_evictions_total: u64,
+    /// When this `HostingCache` instance was constructed. Used to enforce
+    /// [`IDLE_EVICTION_STARTUP_GRACE`] so restarted nodes do not shed persisted
+    /// contracts before peer connections, subscriptions, and `NeighborHosting`
+    /// views settle.
+    created_at: Instant,
     /// Memory budget for what hosted contracts hold in RAM (#5325, #5647):
     /// the resident-overhead pressure axis, composed into the same
     /// over-budget decision as `budget_bytes`. Defaults to
@@ -1405,6 +1439,35 @@ pub(crate) fn cost_eviction_candidate(
     local_subs == 0 && downstream_subs == 0 && !recently_accessed && attributed_rate > 0.0
 }
 
+// =============================================================================
+// Idle-contract TTL eviction
+// =============================================================================
+
+/// Minimum idle age (24 hours) without GET, PUT, SUBSCRIBE, live local-client
+/// access, or subscription abandonment before a zero-subscriber contract is
+/// eligible for proactive idle-TTL eviction.
+pub(crate) const IDLE_CONTRACT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Post-startup grace window (15 minutes, 3x `INTEREST_HEARTBEAT_INTERVAL`)
+/// during which [`HostingCache::evict_idle_ttl`] does not evict any contract,
+/// giving restarted nodes time to re-establish connections, local client
+/// subscriptions, and `NeighborHosting` views.
+pub(crate) const IDLE_EVICTION_STARTUP_GRACE: Duration = Duration::from_secs(15 * 60);
+
+/// Minimum number of strictly closer connected co-hosts advertising the
+/// contract before this peer may shed it via idle-TTL eviction.
+///
+/// Using strict ring-proximity `(distance, pub_key)` comparison forms a strict
+/// total order: two peers can never mutually count each other as closer
+/// co-hosts, and the 2 closest hosting replicas remain durable anchors while
+/// farther transit/relay peers cleanly shed idle contracts.
+pub(crate) const MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION: usize = 2;
+
+/// Maximum contracts evicted by [`HostingCache::evict_idle_ttl`] in a single
+/// 60-second sweep, preventing bulk post-uptime/restart expiry storms from
+/// flooding redb deletes, `HostingAnnounce` retractions, or `ChangeInterests`.
+pub(crate) const MAX_IDLE_EVICTIONS_PER_SWEEP: usize = 64;
+
 impl<T: TimeSource> HostingCache<T> {
     /// Create a new hosting cache with the given byte budget.
     ///
@@ -1420,6 +1483,7 @@ impl<T: TimeSource> HostingCache<T> {
     /// would thread through the same way `--max-hosting-storage` does today —
     /// left as a follow-up unless field data shows the default needs tuning.
     pub fn new(budget_bytes: u64, time_source: T) -> Self {
+        let created_at = time_source.now();
         Self {
             budget_bytes,
             current_bytes: 0,
@@ -1433,6 +1497,8 @@ impl<T: TimeSource> HostingCache<T> {
             oom_valve_evictions_total: 0,
             subscribed_evictions_total: 0,
             cost_evictions_total: 0,
+            idle_ttl_evictions_total: 0,
+            created_at,
             resident_overhead_budget_bytes: default_resident_overhead_budget_bytes(),
             interest_bytes_total: 0,
             interest_bytes_provider: None,
@@ -1916,6 +1982,7 @@ impl<T: TimeSource> HostingCache<T> {
                 existing.size_bytes = size_bytes;
             }
             existing.last_accessed = now;
+            existing.persisted_idle_overflow = Duration::ZERO;
             existing.last_access_seq = seq;
             existing.access_type = access_type;
             // Refresh the generation snapshot: a re-access is a fresh
@@ -1987,6 +2054,7 @@ impl<T: TimeSource> HostingCache<T> {
                 local_client_last_access: None,
                 write_generation,
                 abandoned_at: None,
+                persisted_idle_overflow: Duration::ZERO,
             };
             self.contracts.insert(key, contract);
             self.current_bytes = self.current_bytes.saturating_add(size_bytes);
@@ -2059,8 +2127,11 @@ impl<T: TimeSource> HostingCache<T> {
     /// No-op if the contract is not in the cache.
     pub fn mark_local_client_access(&mut self, key: &ContractKey) {
         if let Some(existing) = self.contracts.get_mut(key) {
+            let now = self.time_source.now();
             existing.local_client_access = true;
-            existing.local_client_last_access = Some(self.time_source.now());
+            existing.local_client_last_access = Some(now);
+            existing.last_accessed = now;
+            existing.persisted_idle_overflow = Duration::ZERO;
         }
     }
 
@@ -2119,6 +2190,7 @@ impl<T: TimeSource> HostingCache<T> {
         let now = self.time_source.now();
         if let Some(existing) = self.contracts.get_mut(key) {
             existing.last_accessed = now;
+            existing.persisted_idle_overflow = Duration::ZERO;
             existing.last_access_seq = seq;
             // A touch is a local-cache GET serve — a real GET read, so it
             // refreshes the eviction recency key (unlike SUBSCRIBE/renewal)
@@ -2201,6 +2273,7 @@ impl<T: TimeSource> HostingCache<T> {
         let now = self.time_source.now();
         if let Some(existing) = self.contracts.get_mut(key) {
             existing.abandoned_at = Some(now);
+            existing.persisted_idle_overflow = Duration::ZERO;
             // Reset the recency clock at termination (see the doc above) so the
             // formerly-subscribed contract is not instantly evicted for an old
             // last-read accrued while it sat in the subscription tier. The
@@ -2462,6 +2535,7 @@ impl<T: TimeSource> HostingCache<T> {
             budget_evictions_total: self.budget_evictions_total,
             subscribed_evictions_total: self.subscribed_evictions_total,
             cost_evictions_total: self.cost_evictions_total,
+            idle_ttl_evictions_total: self.idle_ttl_evictions_total,
             eviction_victim_counts: self.eviction_victim_counts,
             eviction_victim_bytes: self.eviction_victim_bytes,
             evictions_of_recently_read_total: self.evictions_of_recently_read_total,
@@ -2777,6 +2851,103 @@ impl<T: TimeSource> HostingCache<T> {
         evicted
     }
 
+    /// Proactive idle-contract TTL eviction: shed zero-subscriber contracts
+    /// that have had no access for at least [`IDLE_CONTRACT_TTL`] when at least
+    /// [`MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION`] strictly closer connected
+    /// neighbors advertise hosting the contract.
+    ///
+    /// Runs even when under byte and resident budgets so transit/relay peers
+    /// (especially gateways) stop accumulating stale contracts that generate
+    /// unbounded anti-entropy (`InterestSync`, `NeighborHosting`) and UPDATE
+    /// fan-out traffic.
+    ///
+    /// Safety guards:
+    /// 1. Post-startup grace ([`IDLE_EVICTION_STARTUP_GRACE`]): never evicts
+    ///    before peer connections, local subscriptions, and `NeighborHosting`
+    ///    views have settled after startup.
+    /// 2. Zero active subscribers (`subscriber_counts(key) == (0, 0)`) and no
+    ///    active post-restart local-client renewal lease
+    ///    (`local_client_last_access` older than `SUBSCRIPTION_LEASE_DURATION`).
+    /// 3. Strict ring-proximity co-host quorum (`closer_co_hosts(key) >= 2`):
+    ///    prevents last-replica loss and simultaneous mutual eviction.
+    /// 4. Per-sweep rate cap ([`MAX_IDLE_EVICTIONS_PER_SWEEP`] = 64), evicted
+    ///    oldest-idle first with deterministic key-byte tiebreak.
+    pub fn evict_idle_ttl<G, C>(
+        &mut self,
+        subscriber_counts: &G,
+        closer_co_hosts: &C,
+    ) -> Vec<EvictedContract>
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+        C: Fn(&ContractKey) -> usize,
+    {
+        let now = self.time_source.now();
+        if now.saturating_duration_since(self.created_at) < IDLE_EVICTION_STARTUP_GRACE {
+            return Vec::new();
+        }
+
+        let mut candidates: Vec<(ContractKey, Duration, usize)> = self
+            .contracts
+            .iter()
+            .filter_map(|(key, entry)| {
+                let idle_age = entry.idle_age(now);
+                if idle_age < IDLE_CONTRACT_TTL {
+                    return None;
+                }
+                if entry.local_client_last_access.is_some_and(|at| {
+                    now.saturating_duration_since(at) < super::SUBSCRIPTION_LEASE_DURATION
+                }) {
+                    return None;
+                }
+                let (local, downstream) = subscriber_counts(key);
+                if local > 0 || downstream > 0 {
+                    return None;
+                }
+                let closer = closer_co_hosts(key);
+                if closer < MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION {
+                    return None;
+                }
+                Some((*key, idle_age, closer))
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // Oldest idle first, deterministic key-byte tiebreak.
+        candidates.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+        });
+        candidates.truncate(MAX_IDLE_EVICTIONS_PER_SWEEP);
+
+        let mut evicted = Vec::with_capacity(candidates.len());
+        for (key, idle_age, closer_hosts) in candidates {
+            if let Some(entry) = self.contracts.remove(&key) {
+                self.current_bytes = self.current_bytes.saturating_sub(entry.size_bytes);
+                self.interest_bytes_total = self
+                    .interest_bytes_total
+                    .saturating_sub(entry.interest_bytes);
+                self.idle_ttl_evictions_total = self.idle_ttl_evictions_total.saturating_add(1);
+                tracing::info!(
+                    contract = %key,
+                    idle_secs = idle_age.as_secs(),
+                    closer_co_hosts = closer_hosts,
+                    state_bytes = entry.size_bytes,
+                    read_count = entry.read_count,
+                    "idle-TTL eviction: shedding zero-subscriber idle contract with closer co-host quorum"
+                );
+                evicted.push(EvictedContract {
+                    key,
+                    write_generation: entry.write_generation,
+                    was_in_use: false,
+                });
+            }
+        }
+        evicted
+    }
+
     /// Load a contract entry from persisted data during startup, using an
     /// explicit cold `predicted_demand`.
     ///
@@ -2815,9 +2986,14 @@ impl<T: TimeSource> HostingCache<T> {
             return;
         }
 
-        // Calculate the last_accessed time from age
+        // Calculate the last_accessed time from age, preserving any overflow
+        // when `last_access_age` exceeds monotonic uptime (e.g. fresh container
+        // boot or `MockTimeSource` at t=0) so idle-TTL tracking stays accurate.
         let now = self.time_source.now();
-        let last_accessed = now.checked_sub(last_access_age).unwrap_or(now);
+        let (last_accessed, persisted_idle_overflow) = match now.checked_sub(last_access_age) {
+            Some(ts) => (ts, Duration::ZERO),
+            None => (now, last_access_age),
+        };
 
         // Locally-accessed contracts loaded from disk get one renewal window
         // (set to "now") so they can re-establish subscriptions after restart.
@@ -2897,6 +3073,7 @@ impl<T: TimeSource> HostingCache<T> {
             // transition would be re-observed by the running node if
             // subscribers fail to re-attach after restart.
             abandoned_at: None,
+            persisted_idle_overflow,
         };
 
         self.contracts.insert(key, contract);
@@ -6423,5 +6600,197 @@ mod tests {
             0,
             "AtCapacity last-resort shed is NOT an OOM-valve eviction"
         );
+    }
+
+    #[test]
+    fn evict_idle_ttl_sheds_expired_zero_sub_contract_under_budget_with_closer_quorum() {
+        let (mut cache, time) = make_cache(10_000);
+        let key = make_key(1);
+        cache.record_access(key, 500, AccessType::Put, 9, |_| (0, 0));
+        cache.set_interest_bytes_provider(std::sync::Arc::new(|_| 128));
+        cache.refresh_interest_bytes();
+        assert_eq!(cache.current_bytes(), 500);
+        assert_eq!(cache.interest_bytes_total, 128);
+
+        // Just before IDLE_CONTRACT_TTL: not evicted.
+        time.advance_time(IDLE_CONTRACT_TTL - Duration::from_secs(1));
+        assert!(cache.evict_idle_ttl(&|_| (0, 0), &|_| 2).is_empty());
+
+        // Reach IDLE_CONTRACT_TTL (which is also past startup grace): evicted
+        // even though 500 << 10_000 budget.
+        time.advance_time(Duration::from_secs(1));
+        let evicted = cache.evict_idle_ttl(&|_| (0, 0), &|_| 2);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, key);
+        assert_eq!(evicted[0].write_generation, 9);
+        assert!(!evicted[0].was_in_use);
+        assert!(!cache.contains(&key));
+        assert_eq!(cache.current_bytes(), 0);
+        assert_eq!(cache.interest_bytes_total, 0);
+        assert_eq!(cache.stats().idle_ttl_evictions_total, 1);
+    }
+
+    #[test]
+    fn evict_idle_ttl_respects_startup_grace_for_persisted_expired_entries() {
+        let (mut cache, time) = make_cache(10_000);
+        let key = make_key(2);
+        // Persisted contract already 48h idle when loaded at startup (t=0).
+        cache.load_persisted_entry_with_demand(
+            key,
+            256,
+            AccessType::Put,
+            Duration::from_secs(48 * 3600),
+            false,
+            NEUTRAL_DEMAND,
+        );
+
+        // Before IDLE_EVICTION_STARTUP_GRACE: zero evictions.
+        time.advance_time(IDLE_EVICTION_STARTUP_GRACE - Duration::from_secs(1));
+        assert!(
+            cache.evict_idle_ttl(&|_| (0, 0), &|_| 3).is_empty(),
+            "startup grace must block idle eviction of persisted entries"
+        );
+
+        // Once startup grace elapses, persisted_idle_overflow makes it eligible immediately.
+        time.advance_time(Duration::from_secs(1));
+        let evicted = cache.evict_idle_ttl(&|_| (0, 0), &|_| 3);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, key);
+    }
+
+    #[test]
+    fn evict_idle_ttl_requires_closer_co_host_quorum() {
+        let (mut cache, time) = make_cache(10_000);
+        let key = make_key(3);
+        cache.record_access(key, 256, AccessType::Put, 1, |_| (0, 0));
+        time.advance_time(IDLE_CONTRACT_TTL + Duration::from_secs(60));
+
+        assert!(cache.evict_idle_ttl(&|_| (0, 0), &|_| 0).is_empty());
+        assert!(cache.evict_idle_ttl(&|_| (0, 0), &|_| 1).is_empty());
+        assert!(cache.contains(&key));
+
+        let evicted = cache.evict_idle_ttl(&|_| (0, 0), &|_| 2);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, key);
+    }
+
+    #[test]
+    fn evict_idle_ttl_protects_subscribers_and_recent_activity() {
+        let (mut cache, time) = make_cache(100_000);
+        let k_local_sub = make_key(10);
+        let k_down_sub = make_key(11);
+        let k_touched = make_key(12);
+        let k_reput = make_key(13);
+        let k_local_client = make_key(14);
+        let k_abandoned = make_key(15);
+        let k_idle = make_key(16);
+
+        for k in [
+            k_local_sub,
+            k_down_sub,
+            k_touched,
+            k_reput,
+            k_local_client,
+            k_abandoned,
+            k_idle,
+        ] {
+            cache.record_access(k, 100, AccessType::Put, 1, |_| (0, 0));
+        }
+
+        // Advance half the TTL, then refresh each protected variant.
+        time.advance_time(IDLE_CONTRACT_TTL / 2);
+        cache.touch(&k_touched);
+        cache.record_access(k_reput, 100, AccessType::Put, 2, |_| (0, 0));
+        cache.mark_local_client_access(&k_local_client);
+        cache.record_abandonment(&k_abandoned);
+
+        // Advance another half TTL + 1s so original inserts are past TTL,
+        // while refreshed contracts are only half-TTL old.
+        time.advance_time((IDLE_CONTRACT_TTL / 2) + Duration::from_secs(1));
+
+        let subs = |k: &ContractKey| {
+            if *k == k_local_sub {
+                (1, 0)
+            } else if *k == k_down_sub {
+                (0, 1)
+            } else {
+                (0, 0)
+            }
+        };
+        let evicted = cache.evict_idle_ttl(&subs, &|_| 3);
+        assert_eq!(
+            evicted.iter().map(|e| e.key).collect::<Vec<_>>(),
+            vec![k_idle],
+            "only the truly idle zero-subscriber contract may be evicted"
+        );
+    }
+
+    #[test]
+    fn evict_idle_ttl_caps_per_sweep_oldest_first_and_drains_on_next_sweep() {
+        let (mut cache, time) = make_cache(1_000_000);
+        let mut keys = Vec::new();
+        for i in 0..80u8 {
+            let k = make_key(100 + i);
+            cache.record_access(k, 100, AccessType::Put, 1, |_| (0, 0));
+            keys.push(k);
+            // Stagger insert timestamps by 1s so keys[0] is strictly oldest.
+            time.advance_time(Duration::from_secs(1));
+        }
+        time.advance_time(IDLE_CONTRACT_TTL + Duration::from_secs(10));
+
+        let first = cache.evict_idle_ttl(&|_| (0, 0), &|_| 2);
+        assert_eq!(first.len(), MAX_IDLE_EVICTIONS_PER_SWEEP);
+        // Oldest 64 keys evicted in strict oldest-first order.
+        assert_eq!(
+            first.iter().map(|e| e.key).collect::<Vec<_>>(),
+            keys[..MAX_IDLE_EVICTIONS_PER_SWEEP].to_vec()
+        );
+        assert_eq!(cache.len(), 80 - MAX_IDLE_EVICTIONS_PER_SWEEP);
+
+        let second = cache.evict_idle_ttl(&|_| (0, 0), &|_| 2);
+        assert_eq!(second.len(), 80 - MAX_IDLE_EVICTIONS_PER_SWEEP);
+        assert_eq!(
+            second.iter().map(|e| e.key).collect::<Vec<_>>(),
+            keys[MAX_IDLE_EVICTIONS_PER_SWEEP..].to_vec()
+        );
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.stats().idle_ttl_evictions_total, 80);
+    }
+
+    #[test]
+    fn evict_idle_ttl_persisted_local_client_lease_does_not_reset_24h_clock_on_reload() {
+        let (mut cache, time) = make_cache(10_000);
+        let key = make_key(25);
+        // Reload a contract that had local_client_access=true 30h ago.
+        cache.load_persisted_entry_with_demand(
+            key,
+            128,
+            AccessType::Get,
+            Duration::from_secs(30 * 3600),
+            true,
+            NEUTRAL_DEMAND,
+        );
+        // After startup grace (15m > 8m SUBSCRIPTION_LEASE_DURATION), if no
+        // live local client returned, the 30h persisted idle age makes it eligible.
+        time.advance_time(IDLE_EVICTION_STARTUP_GRACE);
+        let evicted = cache.evict_idle_ttl(&|_| (0, 0), &|_| 2);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, key);
+
+        // Conversely, a live `mark_local_client_access` zeroes overflow and
+        // protects the contract for a full IDLE_CONTRACT_TTL.
+        let key2 = make_key(26);
+        cache.load_persisted_entry_with_demand(
+            key2,
+            128,
+            AccessType::Get,
+            Duration::from_secs(30 * 3600),
+            true,
+            NEUTRAL_DEMAND,
+        );
+        cache.mark_local_client_access(&key2);
+        time.advance_time(IDLE_CONTRACT_TTL - Duration::from_secs(1));
+        assert!(cache.evict_idle_ttl(&|_| (0, 0), &|_| 2).is_empty());
+        assert!(cache.contains(&key2));
     }
 }

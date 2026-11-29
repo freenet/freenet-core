@@ -2759,18 +2759,29 @@ impl StateStorage for ReDb {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
-            // Default to PUT access type (1) since we're storing state
-            // Store the code hash so we can reconstruct ContractKey on load
             let code_hash: [u8; 32] = **key.code_hash();
-            // Preserve existing local_client_access flag on update
-            let existing_local = tbl
+            // When updating an already-stored contract (such as UPDATE merges),
+            // preserve existing `last_access_ms`, `access_type`, and
+            // `local_client_access` so background UPDATE churn does not reset
+            // persisted idle age or overwrite an `AccessType::Get` marker
+            // across restarts. Real GET/PUT/SUBSCRIBE accesses refresh metadata
+            // via `store_hosting_metadata`.
+            let existing = tbl
                 .get(key.as_bytes())
                 .ok()
                 .flatten()
-                .and_then(|v| HostingMetadata::from_bytes(v.value()))
-                .map(|m| m.local_client_access)
-                .unwrap_or(false);
-            let metadata = HostingMetadata::new(now_ms, 1, state_size, code_hash, existing_local);
+                .and_then(|v| HostingMetadata::from_bytes(v.value()));
+            let (last_access_ms, access_type, existing_local) = match existing {
+                Some(m) => (m.last_access_ms, m.access_type, m.local_client_access),
+                None => (now_ms, 1, false),
+            };
+            let metadata = HostingMetadata::new(
+                last_access_ms,
+                access_type,
+                state_size,
+                code_hash,
+                existing_local,
+            );
             tbl.insert(key.as_bytes(), metadata.to_bytes().as_slice())?;
         }
 
@@ -3413,6 +3424,29 @@ mod tests {
     fn test_hosting_metadata_too_short() {
         assert!(HostingMetadata::from_bytes(&[0u8; 48]).is_none());
         assert!(HostingMetadata::from_bytes(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_store_preserves_existing_last_access_ms_and_access_type() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = ReDb::new(temp_dir.path()).await.unwrap();
+        let key = make_test_key();
+        let code_hash: [u8; 32] = **key.code_hash();
+
+        // Seed existing metadata as a genuine GET from long ago with local_client_access = true.
+        let seeded = HostingMetadata::new(42_000, 0, 16, code_hash, true);
+        db.store_hosting_metadata(&key, seeded).unwrap();
+
+        // A subsequent state write (e.g. UPDATE merge) updates size_bytes
+        // without clobbering last_access_ms, access_type, or local_client_access.
+        db.store(key, WrappedState::new(vec![0xAAu8; 128]))
+            .await
+            .unwrap();
+        let after = db.get_hosting_metadata(&key).unwrap().unwrap();
+        assert_eq!(after.last_access_ms, 42_000);
+        assert_eq!(after.access_type, 0);
+        assert_eq!(after.size_bytes, 128);
+        assert!(after.local_client_access);
     }
 
     fn make_test_key() -> ContractKey {
