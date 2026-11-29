@@ -1950,14 +1950,18 @@ impl P2pConnManager {
                 pending_claim_retry.run_again_now(Instant::now());
             }
 
-            // Flush any coalesced BroadcastStateChange entries whose window has elapsed.
-            for pending in broadcast_coalescer.drain_due(Instant::now()) {
+            // Flush at most one due coalesced BroadcastStateChange per loop
+            // iteration so inline simulation sends cannot saturate the cap-512
+            // bridge channel; if more entries are due, `next_deadline()` stays
+            // `<= now` and drains the next one after servicing `select_stream`.
+            if let Some(pending) = broadcast_coalescer.drain_one_due(Instant::now()) {
                 ctx.handle_broadcast_state_change(
                     &op_manager,
                     pending.key,
                     pending.new_state,
                     pending.is_retry,
                     pending.is_reemit,
+                    Some(pending.origin),
                 )
                 .await;
             }
@@ -1974,6 +1978,9 @@ impl P2pConnManager {
                     notification_channel_capacity = notifier.notifications_sender.capacity(),
                     active_connections = transport_connections,
                     ring_connections,
+                    coalesced_broadcasts = broadcast_coalescer.coalesced_updates(),
+                    coalescer_cap_bypasses = broadcast_coalescer.cap_bypass_flushes(),
+                    coalescer_last_flushed_evictions = broadcast_coalescer.last_flushed_evictions(),
                     "Event loop stats"
                 );
                 if let Some(unexpected) = ring_transport_desync(
@@ -3390,27 +3397,33 @@ impl P2pConnManager {
                             } => {
                                 let is_banned =
                                     op_manager.ring.contract_ban_list.is_banned(key.id());
-                                let outcome = broadcast_coalescer.submit(
+                                // Capture #5147 coverage ONCE at arrival so a buffered
+                                // entry carries its own provenance and cannot steal a
+                                // later in-flight update's coverage at flush time.
+                                let origin = if is_banned {
+                                    let _ = op_manager.broadcast_coverage.take(key.id());
+                                    crate::ring::broadcast_coverage::BroadcastOrigin::local()
+                                } else if is_retry || is_reemit {
+                                    crate::ring::broadcast_coverage::BroadcastOrigin::local()
+                                } else {
+                                    op_manager.broadcast_coverage.take(key.id())
+                                };
+                                if let Some(pending) = broadcast_coalescer.submit(
                                     key,
                                     new_state,
                                     is_retry,
                                     is_reemit,
                                     is_banned,
+                                    origin,
                                     Instant::now(),
-                                );
-                                if outcome.replaced_buffered {
-                                    // Coalescing merged multiple updates into one state: drop any
-                                    // single-origin #5147 coverage before flushing so peers that
-                                    // only saw one of the merged updates are not over-suppressed.
-                                    let _ = op_manager.broadcast_coverage.take(key.id());
-                                }
-                                for pending in outcome.to_flush {
+                                ) {
                                     ctx.handle_broadcast_state_change(
                                         &op_manager,
                                         pending.key,
                                         pending.new_state,
                                         pending.is_retry,
                                         pending.is_reemit,
+                                        Some(pending.origin),
                                     )
                                     .await;
                                 }

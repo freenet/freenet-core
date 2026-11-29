@@ -541,13 +541,14 @@ pub(crate) fn quic_memory_ceiling_terms(memory_limit: usize) -> [(&'static str, 
 }
 
 /// The most memory a node's QUIC connections hold with data off: every one a
-/// shadow path ([`QUIC_SHADOW_CONNECTION_CHARGE_BYTES`]) at the default
-/// connection limit, which is not lowered without data. Shadow paths take no
-/// growth budget. A node set to more connections holds proportionally more
-/// (1,000 shadow paths: about 475 MiB); that is stated, not clamped.
+/// shadow path ([`QUIC_SHADOW_CONNECTION_CHARGE_BYTES`]) at the highest
+/// default connection limit ([`crate::config::DEFAULT_GATEWAY_MAX_CONNECTIONS`],
+/// which is not lowered without data). Shadow paths take no growth budget. A
+/// node set to more connections holds proportionally more (1,000 shadow paths:
+/// about 475 MiB); that is stated, not clamped.
 #[cfg(test)]
 pub(crate) fn quic_shadow_memory_ceiling() -> usize {
-    crate::config::DEFAULT_MAX_CONNECTIONS * QUIC_SHADOW_CONNECTION_CHARGE_BYTES
+    crate::config::DEFAULT_GATEWAY_MAX_CONNECTIONS * QUIC_SHADOW_CONNECTION_CHARGE_BYTES
 }
 
 /// The most memory a node's QUIC connections hold, data on or off: the sum of

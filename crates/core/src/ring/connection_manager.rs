@@ -210,8 +210,9 @@ pub(crate) fn nn_lattice_enabled() -> bool {
 /// lattice (mechanisms 1-4) activates. Below this floor the feature disables
 /// itself. Anchored to [`Ring::DEFAULT_MIN_CONNECTIONS`].
 ///
-/// This is keyed on the `max_connections` a node is built with (200 by
-/// default in production via `DEFAULT_MAX_CONNECTIONS`), NOT the live
+/// This is keyed on the `max_connections` a node is built with (64 by
+/// default for regular peers via `DEFAULT_MAX_CONNECTIONS`, 200 for gateways
+/// via `DEFAULT_GATEWAY_MAX_CONNECTIONS`), NOT the live
 /// connection count. While a node may carry QUIC data, that limit is lowered
 /// to the QUIC connection cap (`NetworkApiConfig::connection_limit`), but never
 /// below min-number-of-connections (default 25, this floor), so on defaults
@@ -740,9 +741,9 @@ impl ConnectionManager {
             // Gateways keep a higher connection cap (200) for bootstrap and
             // routing diversity while regular peers stay in the small-world
             // degree range (64).
-            Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS
+            Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS.max(min_connections)
         } else {
-            Ring::DEFAULT_MAX_CONNECTIONS
+            Ring::DEFAULT_MAX_CONNECTIONS.max(min_connections)
         };
 
         let max_upstream_bandwidth = if let Some(v) = config.max_upstream_bandwidth {
