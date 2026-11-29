@@ -26640,12 +26640,17 @@ fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
             run.successes,
             run.failures
         );
-        // The client outcome is deliberately not asserted. The dead peer is
-        // the first hop because it is closest to the key, so the survivor
-        // (which now holds the contract) forwards onward to that same dead
-        // peer, and its relay reports the lost forward upstream as an error
-        // although it already stored the state. Reporting success there is a
-        // separate relay change.
+        // The dead peer is the first hop because it is closest to the key, so
+        // the survivor (which now holds the contract) forwards onward to that
+        // same dead peer. Its forward times out or fails, and because it
+        // already stored the contract it must answer as the storer rather than
+        // bubble the lost forward upstream as an error.
+        assert_eq!(
+            (run.successes, run.failures),
+            (1, 0),
+            "the survivor stored the contract, so a lost forward to the dead node \
+             {crashed} must still be reported to the client as success"
+        );
     }
 }
 
