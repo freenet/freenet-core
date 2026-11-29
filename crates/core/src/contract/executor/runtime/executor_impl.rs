@@ -8,17 +8,17 @@ use super::*;
 // Bridged methods - shared production logic for Runtime and MockWasmRuntime
 // ============================================================================
 
-/// Tracks newly written contract artifacts during `bridged_upsert_contract_state_inner`
-/// so every error path before initial state persistence rolls them back uniformly.
+/// Tracks newly written contract artifacts during new-contract puts so every
+/// error path before initial state persistence rolls them back uniformly.
 #[derive(Default)]
-struct PendingNewContractRollback {
-    remove_contract: bool,
-    charged_wasm: Option<usize>,
-    init_started: bool,
+pub(super) struct PendingNewContractRollback {
+    pub(super) remove_contract: bool,
+    pub(super) charged_wasm: Option<usize>,
+    pub(super) init_started: bool,
 }
 
 impl PendingNewContractRollback {
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.remove_contract = false;
         self.charged_wasm = None;
         self.init_started = false;
@@ -193,10 +193,32 @@ where
         }
     }
 
+    /// Cleans up any partial state persisted by `StateStore::store` when a
+    /// new-contract store errors (for example if `store_params` failed after
+    /// state committed). If deletion fails, disarms code and wasm-charge
+    /// rollback so partial state is not stranded without code while leaving
+    /// `init_started` intact for `rollback_pending_new_contract`.
+    pub(super) async fn cleanup_partial_state_on_store_err(
+        &mut self,
+        key: &ContractKey,
+        pending: &mut PendingNewContractRollback,
+    ) {
+        if let Err(del_err) = self.state_store.delete(key).await {
+            tracing::warn!(
+                contract = %key,
+                error = %del_err,
+                "failed to delete partial state after state_store.store error; \
+                 keeping contract code and index"
+            );
+            pending.remove_contract = false;
+            pending.charged_wasm = None;
+        }
+    }
+
     /// Rolls back newly stored contract code, its disk-budget wasm charge, and
-    /// any active `init_tracker` entry when a new-contract upsert fails before
+    /// any active `init_tracker` entry when a new-contract put fails before
     /// persisting state.
-    fn rollback_pending_new_contract(
+    pub(super) fn rollback_pending_new_contract(
         &mut self,
         key: &ContractKey,
         pending: PendingNewContractRollback,
@@ -760,20 +782,8 @@ where
                                     .store(key, state_to_store, params.clone())
                                     .await
                                 {
-                                    // `StateStore::store` persists state before params. If the
-                                    // params write failed after state landed, delete the partial
-                                    // state row before rolling back code/index so we do not strand
-                                    // state without code.
-                                    if let Err(del_err) = self.state_store.delete(&key).await {
-                                        tracing::warn!(
-                                            contract = %key,
-                                            error = %del_err,
-                                            "failed to delete partial state after state_store.store \
-                                             error; keeping contract code and index"
-                                        );
-                                        pending.remove_contract = false;
-                                        pending.charged_wasm = None;
-                                    }
+                                    self.cleanup_partial_state_on_store_err(&key, &mut pending)
+                                        .await;
                                     return Err(ExecutorError::other(err));
                                 }
                                 // State and params are now durably persisted; disarm

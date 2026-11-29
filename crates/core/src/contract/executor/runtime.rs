@@ -1741,10 +1741,12 @@ mod remove_contract_tests {
     /// `fetch_related_for_validation` (and therefore before any WASM call), so the
     /// forged container is rejected without the module ever being compiled. The
     /// control below relies on the same ordering from the other side: an HONEST
-    /// second instance gets past the identity check and is indexed, then fails
-    /// later in WASM validation because `vec![3u8; 64]` is not a real module. That
-    /// asymmetry — indexed-and-failed-late versus refused-and-not-indexed — is
-    /// what makes this discriminating rather than a blanket "PUT fails" assertion.
+    /// second instance gets past the identity check and reaches WASM compilation,
+    /// where `vec![3u8; 64]` fails to parse as a WebAssembly module (and rollback
+    /// then removes the failed second instance's index row while preserving the
+    /// sibling's index and shared blob). That asymmetry (reached WASM compilation
+    /// versus refused at the identity check before WASM compilation) is what
+    /// makes this discriminating rather than a blanket "PUT fails" assertion.
     #[tokio::test]
     async fn already_stored_branch_refuses_an_underived_instance() {
         use crate::contract::executor::ContractExecutor;
@@ -1770,7 +1772,10 @@ mod remove_contract_tests {
         );
 
         // CONTROL first: an honest second instance of the same code. Its identity
-        // is derived, so the branch indexes it; it then dies in WASM validation.
+        // is derived, so the branch indexes it, proceeds to WASM compilation
+        // (failing on the non-WASM payload rather than the identity check), and
+        // rolls back the failed second instance's index row while keeping the
+        // first instance and shared blob intact.
         let (honest_b, honest_b_key) = make_contract(3, 9);
         assert_eq!(
             honest_b_key.code_hash(),
@@ -1778,23 +1783,39 @@ mod remove_contract_tests {
             "fixture must share the code blob"
         );
         assert_ne!(honest_b_key.id(), honest_key.id(), "must be a NEW instance");
-        let control = executor
+        let control_err = executor
             .upsert_contract_state(
                 honest_b_key,
                 Either::Left(WrappedState::new(vec![7u8; 8])),
                 RelatedContracts::default(),
                 Some(honest_b),
             )
-            .await;
+            .await
+            .expect_err("non-WASM control payload must fail in WASM compilation");
+        let control_msg = format!("{control_err:?}");
         assert!(
-            !format!("{control:?}").contains("identity does not match its code"),
+            !control_msg.contains("identity does not match its code"),
             "an honestly-derived instance must pass the identity check (it may fail \
-             later in WASM validation): {control:?}"
+             later in WASM validation): {control_msg}"
+        );
+        assert!(
+            control_msg.contains("magic") || control_msg.contains("WebAssembly"),
+            "honest control must reach WASM compilation after passing store_contract, \
+             got: {control_msg}"
         );
         assert_eq!(
             executor.runtime.code_hash_from_id(honest_b_key.id()),
+            None,
+            "rollback must clean up the failed second instance's index row"
+        );
+        assert_eq!(
+            executor.runtime.code_hash_from_id(honest_key.id()),
             Some(*honest_key.code_hash()),
-            "the honest new instance must have been indexed by the guarded ingress"
+            "rollback of the second instance must preserve the existing sibling's index"
+        );
+        assert!(
+            wasm_path(&contracts_dir, &honest_key).exists(),
+            "rollback of the second instance must preserve the shared code blob"
         );
 
         // Now the forgery: same code, so the blob is present and the branch is

@@ -424,7 +424,7 @@ impl Executor<Runtime> {
     /// 1. Store the contract code in the runtime store
     /// 2. Validate state (fetching related contracts if requested, one round only)
     /// 3. If valid, persist to state_store
-    async fn verify_and_store_contract(
+    pub(in crate::contract::executor) async fn verify_and_store_contract(
         &mut self,
         state: WrappedState,
         contract: ContractContainer,
@@ -514,7 +514,7 @@ impl Executor<Runtime> {
         // bounded within a du-walk window. Rolled back by the single error
         // handler below if a new-contract PUT fails. Only when the code was
         // newly stored (deduped away above).
-        let mut charged_wasm: Option<usize> = if !code_already_stored {
+        let charged_wasm: Option<usize> = if !code_already_stored {
             if let Some(op_manager) = &self.op_manager {
                 op_manager.ring.record_wasm_write(blob_len);
                 Some(blob_len)
@@ -524,8 +524,11 @@ impl Executor<Runtime> {
         } else {
             None
         };
-        let mut rollback_code =
-            is_new_contract && (!code_already_stored || !instance_already_indexed);
+        let mut pending = super::executor_impl::PendingNewContractRollback {
+            remove_contract: is_new_contract && (!code_already_stored || !instance_already_indexed),
+            charged_wasm,
+            init_started: false,
+        };
 
         let written_bytes = state.as_ref().len();
         let store_result: Result<(), ExecutorError> = async {
@@ -603,52 +606,19 @@ impl Executor<Runtime> {
                     ExecutorError::other(e)
                 })
             {
-                // If `store_params` failed after state committed on a new
-                // contract, clean up the partial state before removing code.
                 if is_new_contract {
-                    if let Err(del_err) = self.state_store.delete(&key).await {
-                        tracing::warn!(
-                            contract = %key,
-                            error = %del_err,
-                            "failed to delete partial state after state_store.store error; \
-                             keeping contract code and index"
-                        );
-                        rollback_code = false;
-                        charged_wasm = None;
-                    }
+                    self.cleanup_partial_state_on_store_err(&key, &mut pending)
+                        .await;
                 }
                 return Err(err);
             }
+            pending.disarm();
             Ok(())
         }
         .await;
 
         if store_result.is_err() {
-            if rollback_code {
-                let removed_ok = match self.runtime.contract_store.remove_contract(&key) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!(
-                            contract = %key,
-                            error = %e,
-                            "failed to remove contract during verify_and_store rollback"
-                        );
-                        false
-                    }
-                };
-                // Reverse the wasm charge (#4683) only when the blob was actually
-                // deleted from disk.
-                if let (Some(len), Some(op_manager)) = (charged_wasm, &self.op_manager) {
-                    if removed_ok
-                        && !self
-                            .runtime
-                            .contract_store
-                            .code_blob_stored(key.code_hash())
-                    {
-                        op_manager.ring.record_wasm_removed(len);
-                    }
-                }
-            }
+            self.rollback_pending_new_contract(&key, pending);
             return store_result;
         }
         // State-write chokepoint (verify_and_store PUT): delegate to

@@ -20,15 +20,15 @@
 //! call sites in `executor_impl.rs` (220/246/417/434 …) are the real ones. No
 //! wasm compilation needed — the mock stores state without executing code.
 //!
-//! Scope note: the `contract_ops.rs` gate sites (`perform_contract_put` re-PUT
-//! growth-only, `verify_and_store_contract`) live on `Executor<Runtime>` only
-//! (real wasmtime, unreachable via any mock runtime) and would require a compiled
-//! test-contract fixture to reach past `validate_state`. They call the SAME
-//! `Ring::{admit_wasm_write, admit_state_write, admit_state_update,
-//! record_wasm_write, record_wasm_removed}` methods proven here; the
-//! charge/reverse wiring pattern is identical. The high-value, error-prone
-//! rollback branches (wasm-charge reversal on a state-gate rejection) are the
-//! bridged ones covered below.
+//! Scope note: both `bridged_upsert_contract_state` (`executor_impl.rs`) and
+//! `verify_and_store_contract` (`contract_ops.rs`) share the same
+//! `PendingNewContractRollback`, `cleanup_partial_state_on_store_err`, and
+//! `rollback_pending_new_contract` helpers. The bridged tests below use
+//! `Executor<MockWasmRuntime, MockStateStorage>` to inject storage, params, and
+//! delete failures deterministically, while the `Executor<Runtime>` tests at
+//! the bottom exercise `verify_and_store_contract` end-to-end with a real
+//! `ContractStore`, real `StateStore`, real `OpManager`, and compiled WASM
+//! test-contract fixture.
 
 use either::Either;
 use freenet_stdlib::prelude::*;
@@ -819,10 +819,10 @@ async fn v1_put_delta_with_code_for_new_contract_rolls_back_wasm_and_init_tracke
         )
         .await
         .expect_err("delta-only upsert for new contract must return Err");
+    let expected_missing = format!("missing contract: {key}");
     assert!(
-        err.to_string().to_lowercase().contains("not found")
-            || err.to_string().to_lowercase().contains("missing"),
-        "expected missing-contract error, got: {err}"
+        err.to_string().contains(&expected_missing),
+        "expected MissingContract error `{expected_missing}`, got: {err}"
     );
 
     assert!(
@@ -1250,5 +1250,417 @@ async fn v1_reput_failure_on_existing_contract_preserves_live_contract_and_handl
             .expect("get_params")
             .is_some(),
         "failed re-PUT must preserve existing stored params"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_partial_store_params_and_delete_failure_preserves_code_and_clears_init_tracker() {
+    let (op_manager, _guards) = build_op_manager("rollback-delete-fail").await;
+    let contract = test_contract(b"rollback_delete_fail_wasm_bytes");
+    let key = contract.key();
+    let blob_len = blob_len_of(&contract);
+
+    let seed_key = test_contract(b"rollback_delete_fail_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let storage = MockStateStorage::new();
+    // Simulate `store_params` failing after state landed AND `state_store.delete`
+    // failing during partial-state cleanup.
+    storage.fail_next_store_params(1);
+    storage.fail_next_removes(1);
+
+    let mut executor =
+        Executor::new_mock_wasm("t", storage.clone(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+
+    let err = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![0x55; 64])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect_err("PUT must fail when store_params fails");
+    assert!(
+        err.to_string().contains("store_params"),
+        "expected injected store_params failure, got: {err}"
+    );
+
+    // Partial state survived because delete failed, so code, index, and wasm
+    // disk charge must remain intact (never strand state without code).
+    assert!(
+        storage.get_stored_state(&key).is_some(),
+        "partial state remains when delete fails"
+    );
+    assert!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "delete failure must keep wasm blob so partial state is not stranded"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key.id()),
+        Some(*key.code_hash()),
+        "delete failure must keep contract index entry"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before + blob_len,
+        "delete failure must keep wasm disk charge"
+    );
+    // `init_tracker` must still be cleared so future operations are not blocked.
+    assert!(
+        !executor.init_tracker.is_initializing(&key),
+        "init_tracker must be cleared even when partial-state delete fails"
+    );
+}
+
+// ============================================================================
+// Direct `Executor<Runtime>::verify_and_store_contract` rollback tests
+// ============================================================================
+
+async fn build_real_runtime_executor(
+    op_manager: Arc<OpManager>,
+) -> (
+    Executor<crate::wasm_runtime::Runtime>,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    use crate::wasm_runtime::{ContractStore, DelegateStore, Runtime, SecretsStore, StateStore};
+
+    let temp_dir = crate::util::tests::get_temp_dir();
+    let contracts_dir = temp_dir.path().join("contract");
+    let db = crate::contract::storages::Storage::new(temp_dir.path())
+        .await
+        .expect("init ReDb storage");
+    let contract_store =
+        ContractStore::new(contracts_dir.clone(), 10_000_000, db.clone()).expect("contract_store");
+    let delegate_store =
+        DelegateStore::new(temp_dir.path().join("delegate"), 10_000_000, db.clone())
+            .expect("delegate_store");
+    let secrets_store = SecretsStore::new(
+        temp_dir.path().join("secrets"),
+        Default::default(),
+        db.clone(),
+    )
+    .expect("secrets_store");
+    let state_store = StateStore::new(db, 10_000_000).expect("state_store");
+    let runtime =
+        Runtime::build(contract_store, delegate_store, secrets_store, false).expect("runtime");
+    let executor = Executor::new(
+        state_store,
+        || Ok(()),
+        OperationMode::Local,
+        runtime,
+        Some(op_manager),
+    )
+    .await
+    .expect("build Executor<Runtime>");
+    (executor, contracts_dir, temp_dir)
+}
+
+async fn load_valid_test_contract(params: Parameters<'static>) -> ContractContainer {
+    tokio::task::spawn_blocking(move || {
+        crate::test_utils::load_contract("test-contract-mock-aligned", params)
+    })
+    .await
+    .expect("join contract compile")
+    .expect("compile test-contract-mock-aligned")
+}
+
+#[tokio::test]
+async fn verify_and_store_contract_rolls_back_wasm_and_charge_on_validation_failure() {
+    let (op_manager, _guards) = build_op_manager("vas-validation-fail").await;
+    let seed_key = test_contract(b"vas_validation_fail_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let (mut executor, _contracts_dir, _temp) =
+        build_real_runtime_executor(op_manager.clone()).await;
+
+    // Non-WASM bytes pass `store_contract` identity verification but fail in
+    // WASM validation inside `verify_and_store_contract`.
+    let contract = test_contract(b"vas_uncompilable_wasm_payload");
+    let key = contract.key();
+
+    executor
+        .verify_and_store_contract(
+            WrappedState::new(vec![1u8; 32]),
+            contract,
+            RelatedContracts::default(),
+        )
+        .await
+        .expect_err("non-WASM contract must fail validation");
+
+    assert!(
+        !executor
+            .runtime
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "verify_and_store_contract must remove wasm blob on validation failure"
+    );
+    assert_eq!(
+        executor.runtime.contract_store.code_hash_from_id(key.id()),
+        None,
+        "verify_and_store_contract must remove index entry on validation failure"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before,
+        "verify_and_store_contract must reverse wasm disk charge on validation failure"
+    );
+}
+
+#[tokio::test]
+async fn verify_and_store_contract_rolls_back_on_budget_and_preserves_hosted_and_shared() {
+    let (op_manager, _guards) = build_op_manager("vas-budget-and-preserve").await;
+    let contract1 = load_valid_test_contract(Parameters::from(vec![1u8; 8])).await;
+    let contract2 = load_valid_test_contract(Parameters::from(vec![2u8; 8])).await;
+    let key1 = contract1.key();
+    let key2 = contract2.key();
+    assert_eq!(
+        key1.code_hash(),
+        key2.code_hash(),
+        "fixture instances must share code_hash"
+    );
+    let blob_len = blob_len_of(&contract1);
+
+    let (mut executor, contracts_dir, _temp) =
+        build_real_runtime_executor(op_manager.clone()).await;
+
+    // 1. Tight budget: fits wasm blob, rejects 256 KiB state after validation.
+    let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
+    let state_over = 256 * 1024usize;
+    let headroom = blob_len + 64 * 1024;
+    let seed_size = budget - headroom as u64;
+    let seed_key = test_contract(b"vas_budget_seed").key();
+    install_tight_budget(&op_manager, seed_key, seed_size, budget);
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    executor
+        .verify_and_store_contract(
+            WrappedState::new(vec![0xAA; state_over]),
+            contract1.clone(),
+            RelatedContracts::default(),
+        )
+        .await
+        .expect_err("over-budget state must be rejected");
+
+    assert!(
+        !executor
+            .runtime
+            .contract_store
+            .code_blob_stored(key1.code_hash()),
+        "new-contract budget rejection must remove wasm blob"
+    );
+    assert_eq!(
+        executor.runtime.contract_store.code_hash_from_id(key1.id()),
+        None,
+        "new-contract budget rejection must remove index entry"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before,
+        "new-contract budget rejection must reverse wasm charge"
+    );
+
+    // 2. Stale index without blob on disk (`is_new_contract && !code_already_stored
+    //    && instance_already_indexed`): over-budget failure must still remove the
+    //    newly written blob and reverse its wasm charge.
+    executor
+        .runtime
+        .contract_store
+        .store_contract(contract1.clone())
+        .expect("seed contract1");
+    let wasm_file = contracts_dir
+        .join(key1.code_hash().encode())
+        .with_extension("wasm");
+    std::fs::remove_file(&wasm_file).expect("remove blob to construct stale index");
+    assert!(
+        !executor
+            .runtime
+            .contract_store
+            .code_blob_stored(key1.code_hash())
+    );
+    assert_eq!(
+        executor.runtime.contract_store.code_hash_from_id(key1.id()),
+        Some(*key1.code_hash())
+    );
+
+    executor
+        .verify_and_store_contract(
+            WrappedState::new(vec![0xBB; state_over]),
+            contract1.clone(),
+            RelatedContracts::default(),
+        )
+        .await
+        .expect_err("stale-index over-budget state must be rejected");
+
+    assert!(
+        !executor
+            .runtime
+            .contract_store
+            .code_blob_stored(key1.code_hash()),
+        "stale-index rollback must remove newly written wasm blob"
+    );
+    assert_eq!(
+        executor.runtime.contract_store.code_hash_from_id(key1.id()),
+        None,
+        "stale-index rollback must remove stale index entry"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before,
+        "stale-index rollback must reverse newly charged wasm bytes"
+    );
+
+    // 3. Admit contract1 with a small state under budget.
+    let small_state = WrappedState::new(vec![0x11; 64]);
+    executor
+        .verify_and_store_contract(
+            small_state.clone(),
+            contract1.clone(),
+            RelatedContracts::default(),
+        )
+        .await
+        .expect("under-budget contract1 must succeed");
+    assert!(
+        executor
+            .runtime
+            .contract_store
+            .code_blob_stored(key1.code_hash())
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before + blob_len
+    );
+
+    // 4. Re-PUT failure on already-hosted contract1 (over budget) must NOT delete
+    //    its live code blob, index, stored state, or wasm charge.
+    executor
+        .verify_and_store_contract(
+            WrappedState::new(vec![0xCC; state_over]),
+            contract1.clone(),
+            RelatedContracts::default(),
+        )
+        .await
+        .expect_err("over-budget re-PUT on hosted contract1 must fail");
+
+    assert!(
+        executor
+            .runtime
+            .contract_store
+            .code_blob_stored(key1.code_hash()),
+        "failed re-PUT must preserve hosted wasm blob"
+    );
+    assert_eq!(
+        executor.runtime.contract_store.code_hash_from_id(key1.id()),
+        Some(*key1.code_hash()),
+        "failed re-PUT must preserve hosted index entry"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before + blob_len,
+        "failed re-PUT must preserve hosted wasm charge"
+    );
+    assert_eq!(
+        executor
+            .state_store
+            .get(&key1)
+            .await
+            .expect("hosted state must remain readable")
+            .as_ref(),
+        small_state.as_ref()
+    );
+
+    // 5. Failed second instance sharing contract1's code must remove key2's index
+    //    while keeping key1's index, the shared wasm blob, and wasm charge.
+    executor
+        .verify_and_store_contract(
+            WrappedState::new(vec![0xDD; state_over]),
+            contract2,
+            RelatedContracts::default(),
+        )
+        .await
+        .expect_err("over-budget second instance must fail");
+
+    assert_eq!(
+        executor.runtime.contract_store.code_hash_from_id(key2.id()),
+        None,
+        "failed second instance must remove its own index entry"
+    );
+    assert_eq!(
+        executor.runtime.contract_store.code_hash_from_id(key1.id()),
+        Some(*key1.code_hash()),
+        "failed second instance must preserve first instance's index"
+    );
+    assert!(
+        executor
+            .runtime
+            .contract_store
+            .code_blob_stored(key1.code_hash()),
+        "failed second instance must preserve shared wasm blob"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before + blob_len,
+        "failed second instance must preserve shared wasm disk charge"
     );
 }
