@@ -970,8 +970,11 @@ impl P2pConnManager {
     /// it.
     ///
     /// Per-slice logging is at debug; the info-level summary is emitted once per
-    /// stats tick by [`ZombieSweepState::report`]. Each cap eviction also logs
-    /// one info line with the address, age and idle time.
+    /// stats tick by [`ZombieSweepState::report`]. A cap eviction also logs one
+    /// info line with the address, age and idle time, at most
+    /// [`EVICTION_LOG_LINES_PER_WINDOW`] per [`EVICTION_LOG_WINDOW`]
+    /// ([`ZombieSweepState::should_log_eviction`]); the lines suppressed beyond
+    /// that are counted in the next stats-tick summary.
     ///
     /// What the remote sees: dropping a QUIC-native transport ends its task,
     /// which drops the connection and sends CONNECTION_CLOSE
