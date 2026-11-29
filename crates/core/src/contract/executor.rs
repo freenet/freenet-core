@@ -2838,7 +2838,7 @@ mod tests {
             ),
             (
                 "BROADCAST_COALESCE_MAX_BYTES",
-                "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes earliest-deadline states immediately",
+                "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
             ),
             (
                 "MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES",

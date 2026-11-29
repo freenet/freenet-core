@@ -1093,13 +1093,10 @@ impl ConfigArgs {
                 .min_connections
                 .unwrap_or(DEFAULT_MIN_CONNECTIONS);
             let effective_is_gateway = self.network_api.is_gateway || cfg.is_gateway;
-            let skip_persisted_max_connections = if effective_is_gateway {
-                if cfg.is_gateway {
-                    !max_connections_explicit
-                } else {
-                    !max_connections_explicit
-                        || cfg.network_api.max_connections == DEFAULT_MAX_CONNECTIONS
-                }
+            let skip_persisted_max_connections = if !max_connections_explicit {
+                true
+            } else if effective_is_gateway {
+                !cfg.is_gateway && cfg.network_api.max_connections == DEFAULT_MAX_CONNECTIONS
             } else {
                 let migrating_legacy = cfg.network_api.max_connections
                     == LEGACY_DEFAULT_MAX_CONNECTIONS
@@ -10748,6 +10745,57 @@ shutdown-drain-secs = 42
             built_fresh_high_min.network_api.max_connections, 80,
             "default max_connections must clamp up to min_connections"
         );
+
+        // 8. Minimal non-gateway config.toml omitting `max-number-of-connections`
+        //    with `min-number-of-connections = 80` must clamp up to 80 (never 64).
+        let omitted_high_min_dir = tempfile::tempdir().unwrap();
+        let saved_high_min =
+            std::fs::read_to_string(fresh_high_min_dir.path().join("config.toml")).unwrap();
+        let stripped_high_min: String = saved_high_min
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(
+            omitted_high_min_dir.path().join("config.toml"),
+            stripped_high_min,
+        )
+        .unwrap();
+        let omitted_high_min = local_args(omitted_high_min_dir.path())
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(omitted_high_min.network_api.min_connections, 80);
+        assert_eq!(
+            omitted_high_min.network_api.max_connections, 80,
+            "omitted max-number-of-connections must clamp up to min_connections = 80"
+        );
+
+        // 9. Peer-to-gateway promotion via `--is-gateway`: persisted peer default
+        //    (64) promotes to 200, while explicit CLI `--max-number-of-connections 64`
+        //    stays 64.
+        let promo_dir = tempfile::tempdir().unwrap();
+        let promo_peer = local_args(promo_dir.path()).build().await.unwrap();
+        assert_eq!(promo_peer.network_api.max_connections, 64);
+        let mut promo_gw = local_args(promo_dir.path());
+        promo_gw.network_api.is_gateway = true;
+        promo_gw.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)));
+        promo_gw.network_api.public_port = Some(31337);
+        let promoted = promo_gw.build().await.unwrap();
+        assert_eq!(
+            promoted.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+
+        let promo_cli_dir = tempfile::tempdir().unwrap();
+        let _ = local_args(promo_cli_dir.path()).build().await.unwrap();
+        let mut promo_cli_gw = local_args(promo_cli_dir.path());
+        promo_cli_gw.network_api.is_gateway = true;
+        promo_cli_gw.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)));
+        promo_cli_gw.network_api.public_port = Some(31337);
+        promo_cli_gw.network_api.max_connections = Some(64);
+        let promoted_cli = promo_cli_gw.build().await.unwrap();
+        assert_eq!(promoted_cli.network_api.max_connections, 64);
     }
 
     /// `quic-max-paths` (#5940) survives a bare restart, an unparsable value
