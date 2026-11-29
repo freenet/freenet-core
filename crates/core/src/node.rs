@@ -1273,6 +1273,11 @@ impl InitPeerNode {
             .then(|| self.peer_key_location.socket_addr())
             .flatten()
     }
+
+    /// The gateway's key and advertised location.
+    pub(crate) fn peer_key_location(&self) -> &PeerKeyLocation {
+        &self.peer_key_location
+    }
 }
 
 async fn report_result(
@@ -1712,9 +1717,11 @@ where
             //
             // Originator loopback: `start_client_put`'s
             // `send_and_await(target=None)` arrives with
-            // `source_addr=None`. Map to `upstream_addr=own_addr`
-            // so the same driver handles both relay hops and
-            // originator loopback.
+            // `source_addr=None`. Pass `originator_loopback` explicitly
+            // alongside `upstream_addr = source_addr.or_else(|| own_addr)`
+            // so the same driver handles both relay hops and originator
+            // loopback without inferring loopback from `upstream_addr == own_addr`.
+            let originator_loopback = source_addr.is_none();
             let effective_upstream =
                 source_addr.or_else(|| op_manager.ring.connection_manager.get_own_addr());
             if let Some(upstream_addr) = effective_upstream {
@@ -1738,6 +1745,7 @@ where
                             *htl,
                             skip_list.clone(),
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -1769,6 +1777,7 @@ where
                             skip_list.clone(),
                             *subscribe,
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -1795,6 +1804,7 @@ where
                             *htl,
                             skip_list.clone(),
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -1857,6 +1867,7 @@ where
                             *htl,
                             skip_list.clone(),
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -1920,9 +1931,9 @@ where
             }
 
             // Relay GET dispatch. Originator loopback
-            // (`source_addr=None`) is mapped to
-            // `upstream_addr=own_addr` so the same `start_relay_get`
-            // driver handles both relay hops and loopback.
+            // (`source_addr=None`) is passed explicitly rather than
+            // inferred from `upstream_addr == own_addr`.
+            let originator_loopback = source_addr.is_none();
             let effective_upstream =
                 source_addr.or_else(|| op_manager.ring.connection_manager.get_own_addr());
             if let Some(upstream_addr) = effective_upstream {
@@ -1943,6 +1954,7 @@ where
                             *instance_id,
                             *htl,
                             upstream_addr,
+                            originator_loopback,
                             visited.clone(),
                             *fetch_contract,
                             *subscribe,
@@ -2580,9 +2592,9 @@ where
             }
 
             // Relay SUBSCRIBE dispatch. Originator loopback
-            // (`source_addr=None`) is mapped to
-            // `upstream_addr=own_addr` so the same
-            // `start_relay_subscribe` driver handles both.
+            // (`source_addr=None`) is passed explicitly rather than
+            // inferred from `upstream_addr == own_addr`.
+            let originator_loopback = source_addr.is_none();
             let effective_upstream =
                 source_addr.or_else(|| op_manager.ring.connection_manager.get_own_addr());
             if let Some(upstream_addr) = effective_upstream {
@@ -2618,6 +2630,7 @@ where
                             visited.clone(),
                             *is_renewal,
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -11613,6 +11626,182 @@ mod tests {
                  BEFORE relay dispatch (start_relay_subscribe). Swapping order \
                  would break the client-driver terminal-reply fast path."
             );
+        }
+
+        /// Dispatch-seam regression test: `handle_pure_network_message_v1` must
+        /// derive `originator_loopback` from `source_addr.is_none()`, so remote
+        /// GET/PUT/SUBSCRIBE requests whose `source_addr == Some(own_addr)`
+        /// still hit `relay_driver_admission`, while `source_addr == None`
+        /// bypasses it.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn dispatch_does_not_treat_remote_some_own_addr_as_originator_loopback() {
+            use crate::message::{NetMessageV1, Transaction};
+            use crate::operations::VisitedPeers;
+            use crate::operations::get::GetMsg;
+            use crate::operations::put::PutMsg;
+            use crate::operations::relay_admission::PER_SOURCE_CAP;
+            use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+            use crate::operations::subscribe::SubscribeMsg;
+            use crate::operations::test_utils::{MockNetworkBridge, make_test_contract};
+            use crate::tracing::NetEventRegister;
+            use freenet_stdlib::prelude::{ContractInstanceId, RelatedContracts, WrappedState};
+            use std::collections::HashSet;
+
+            let (op_manager, mut rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store("dispatch-own-addr-provenance", 2).await;
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some((reply_tx, _msg, _target)) = rx.recv().await {
+                    held.push(reply_tx);
+                }
+            });
+
+            let own_addr = op_manager
+                .ring
+                .connection_manager
+                .get_own_addr()
+                .expect("own addr");
+            let held: Vec<_> = (0..PER_SOURCE_CAP)
+                .map(|_| {
+                    op_manager
+                        .relay_driver_admission
+                        .try_admit(own_addr)
+                        .expect("fill own_addr cap")
+                })
+                .collect();
+
+            let bridge = MockNetworkBridge::new();
+            let mut listener: Box<dyn NetEventRegister> =
+                Box::new(crate::tracing::DynamicRegister::new(vec![]));
+            let contract = make_test_contract(b"dispatch-own-addr-provenance");
+            let instance_id = ContractInstanceId::new([0xa1; 32]);
+
+            // Remote `Some(own_addr)` must NOT get the loopback exemption.
+            let get_tx = Transaction::new::<GetMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Get(GetMsg::Request {
+                    id: get_tx,
+                    instance_id,
+                    fetch_contract: false,
+                    htl: 3,
+                    visited: VisitedPeers::new(&get_tx),
+                    subscribe: false,
+                }),
+                Some(own_addr),
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("remote GET dispatch succeeds");
+
+            let put_tx = Transaction::new::<PutMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Put(PutMsg::Request {
+                    id: put_tx,
+                    contract: contract.clone(),
+                    related_contracts: RelatedContracts::default(),
+                    value: WrappedState::new(vec![1u8; 32]),
+                    htl: 3,
+                    skip_list: HashSet::new(),
+                }),
+                Some(own_addr),
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("remote PUT dispatch succeeds");
+
+            let sub_tx = Transaction::new::<SubscribeMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id: sub_tx,
+                    instance_id,
+                    htl: 3,
+                    visited: VisitedPeers::new(&sub_tx),
+                    is_renewal: false,
+                }),
+                Some(own_addr),
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("remote SUBSCRIBE dispatch succeeds");
+
+            assert_eq!(
+                op_manager.relay_driver_admission.refused_total(),
+                3,
+                "remote GET/PUT/SUBSCRIBE with Some(own_addr) must all hit relay_driver_admission"
+            );
+
+            // Genuine local loopback (`source_addr = None`) IS exempt.
+            let lb_get_tx = Transaction::new::<GetMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Get(GetMsg::Request {
+                    id: lb_get_tx,
+                    instance_id,
+                    fetch_contract: false,
+                    htl: 3,
+                    visited: VisitedPeers::new(&lb_get_tx),
+                    subscribe: false,
+                }),
+                None,
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("loopback GET dispatch succeeds");
+
+            let lb_put_tx = Transaction::new::<PutMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Put(PutMsg::Request {
+                    id: lb_put_tx,
+                    contract,
+                    related_contracts: RelatedContracts::default(),
+                    value: WrappedState::new(vec![2u8; 32]),
+                    htl: 3,
+                    skip_list: HashSet::new(),
+                }),
+                None,
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("loopback PUT dispatch succeeds");
+
+            let lb_sub_tx = Transaction::new::<SubscribeMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id: lb_sub_tx,
+                    instance_id,
+                    htl: 3,
+                    visited: VisitedPeers::new(&lb_sub_tx),
+                    is_renewal: false,
+                }),
+                None,
+                op_manager.clone(),
+                bridge,
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("loopback SUBSCRIBE dispatch succeeds");
+
+            assert_eq!(
+                op_manager.relay_driver_admission.refused_total(),
+                3,
+                "genuine loopback (source_addr = None) must bypass relay_driver_admission"
+            );
+            drop(held);
         }
     }
 

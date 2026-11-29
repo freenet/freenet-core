@@ -916,6 +916,7 @@ pub(crate) async fn register_downstream_subscriber(
 ///
 /// The `requester_addr` / `source_addr` / `tx` / `warn_suffix` params are
 /// forwarded verbatim to [`register_downstream_subscriber`].
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn finalize_host_subscribe(
     op_manager: &OpManager,
     key: ContractKey,
@@ -929,6 +930,7 @@ pub(super) async fn finalize_host_subscribe(
     // `Subscribed` upstream — a chain hole that drops updates). `None` = ordinary
     // greedy fetch (used by the local-hit path, where state is already present).
     directed_holder: Option<PeerKeyLocation>,
+    originator_loopback: bool,
     tx: &Transaction,
     warn_suffix: &str,
 ) {
@@ -944,8 +946,6 @@ pub(super) async fn finalize_host_subscribe(
 
     // Fetch BEFORE register (D-ORDER). `directed_holder` routes the fetch through
     // the responding peer when known, else greedy toward the key.
-    let originator_loopback =
-        Some(requester_addr) == op_manager.ring.connection_manager.get_own_addr();
     let have_body = match fetch_contract_if_missing(
         op_manager,
         *key.id(),
@@ -1079,10 +1079,9 @@ pub(crate) async fn handle_unsubscribe_inbound(
         "received unsubscribe notification"
     );
 
-    let originator_loopback =
-        source_addr.is_none() || source_addr == op_manager.ring.connection_manager.get_own_addr();
+    let originator_loopback = source_addr.is_none();
     let _driver_permit = match source_addr {
-        Some(addr) if !originator_loopback => {
+        Some(addr) => {
             match op_manager
                 .relay_driver_admission
                 .try_admit_logged(addr, "unsubscribe")
@@ -1091,7 +1090,7 @@ pub(crate) async fn handle_unsubscribe_inbound(
                 Err(_refusal) => return,
             }
         }
-        Some(_) | None => None,
+        None => None,
     };
 
     let sender_peer = source_addr.and_then(|addr| {

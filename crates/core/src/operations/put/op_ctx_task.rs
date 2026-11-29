@@ -2028,6 +2028,7 @@ pub(crate) async fn start_relay_put<CB>(
     htl: usize,
     skip_list: HashSet<SocketAddr>,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), OpError>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -2049,12 +2050,9 @@ where
 
     // Routing/hosting attribution (Group C): count this as a genuine relayed
     // PUT (past the dedup gate — a deduped duplicate is not a relay). Exclude
-    // the originator-loopback case: node.rs maps a client-originated PUT
-    // (`source_addr=None`) to `upstream_addr=own_addr` and drives it here, so
-    // counting it would inflate `relayed_puts_total` with the node's OWN
-    // originations rather than genuine downstream forwards.
-    let originator_loopback =
-        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
+    // the originator-loopback case (`originator_loopback == true` from
+    // `source_addr.is_none()` in `node.rs`), so counting it would not inflate
+    // `relayed_puts_total` with the node's own originations.
     if !originator_loopback {
         crate::node::network_status::record_relayed_put();
     }
@@ -2080,6 +2078,7 @@ where
                     incoming_tx,
                     crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string(),
                     upstream_addr,
+                    false,
                 )
                 .await
                 {
@@ -2133,6 +2132,7 @@ where
         htl,
         skip_list,
         upstream_addr,
+        originator_loopback,
     ));
     Ok(())
 }
@@ -2183,6 +2183,7 @@ async fn run_relay_put<CB>(
     htl: usize,
     skip_list: HashSet<SocketAddr>,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) where
     CB: NetworkBridge + Clone + Send + 'static,
 {
@@ -2198,6 +2199,7 @@ async fn run_relay_put<CB>(
         htl,
         skip_list,
         upstream_addr,
+        originator_loopback,
     )
     .await;
 
@@ -2230,8 +2232,6 @@ async fn run_relay_put<CB>(
     // operation reply" for the M1/M2 race rationale (`send_client_result`
     // + `completed()` is forbidden here; we deliver via send_local_loopback
     // → bypass instead).
-    let own_addr = op_manager.ring.connection_manager.get_own_addr();
-    let originator_loopback = Some(upstream_addr) == own_addr;
     if originator_loopback {
         if let Err(err) = drive_result {
             // Terminal for the node's own client, including a refused store
@@ -2287,8 +2287,14 @@ async fn run_relay_put<CB>(
         // invariant for any node along the chain that happens to be
         // the originator.
         let cause = relay_put_error_cause(&err);
-        if let Err(send_err) =
-            relay_put_send_error(&op_manager, incoming_tx, cause.clone(), upstream_addr).await
+        if let Err(send_err) = relay_put_send_error(
+            &op_manager,
+            incoming_tx,
+            cause.clone(),
+            upstream_addr,
+            false,
+        )
+        .await
         {
             tracing::warn!(
                 tx = %incoming_tx,
@@ -2306,16 +2312,15 @@ async fn run_relay_put<CB>(
     // sender in the slot that only the 60s sweep would reclaim without
     // this explicit release.
     //
-    // Originator-loopback exception: when this driver runs on the
-    // originator's own node
-    // (`upstream_addr == own_addr`), the `pending_op_results` callback
-    // for `incoming_tx` is the *originator's* `send_and_await` waiter,
-    // NOT one this driver installed. Releasing it here would emit
-    // `TransactionCompleted` and remove the originator's callback
-    // BEFORE the loopback `PutMsg::Response` arrives at the bypass —
-    // racing the originator's wait. The originator's own driver
-    // completion path (via `send_client_result` →
-    // `release_pending_op_slot`) cleans up the slot.
+    // Originator-loopback exception: when this driver runs for a locally
+    // originated request (`originator_loopback == true`), the
+    // `pending_op_results` callback for `incoming_tx` is the *originator's*
+    // `send_and_await` waiter, NOT one this driver installed. Releasing it
+    // here would emit `TransactionCompleted` and remove the originator's
+    // callback BEFORE the loopback `PutMsg::Response` arrives at the bypass,
+    // racing the originator's wait. The originator's own driver completion
+    // path (via `send_client_result` -> `release_pending_op_slot`) cleans up
+    // the slot.
     tokio::task::yield_now().await;
     if !originator_loopback {
         op_manager.release_pending_op_slot(incoming_tx).await;
@@ -2603,6 +2608,7 @@ async fn drive_relay_put<CB>(
     htl: usize,
     skip_list: HashSet<SocketAddr>,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), OpError>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -2628,13 +2634,10 @@ where
     // legitimate hosting (a routed PUT is demand), evictable under LRU, not a
     // lesser cache tier. To be renamed hosting-* after 0.2.94.
     // See .claude/rules/hosting-invariants.md + #4642.
-    // Originator-loopback (a local client's own PUT, mapped to
-    // upstream_addr=own_addr in dispatch) is ClientLocal so it lands in the
-    // reserved fair-queue lane; a genuine relay store stays NetworkRelay (#4534).
-    let originator_loopback = put_is_originator_loopback(
-        op_manager.ring.connection_manager.get_own_addr(),
-        upstream_addr,
-    );
+    // Originator-loopback (a local client's own PUT, signaled explicitly by
+    // `originator_loopback = source_addr.is_none()` in dispatch) is ClientLocal
+    // so it lands in the reserved fair-queue lane; a genuine relay store stays
+    // NetworkRelay (#4534).
     let store_priority = put_store_priority(originator_loopback);
     // A store the contract handler refuses for overload fails this driver
     // with the queue-full error, which `run_relay_put` answers upstream with
@@ -2797,6 +2800,7 @@ where
                     key,
                     merged_value,
                     upstream_addr,
+                    originator_loopback,
                     hop_count,
                 )
                 .await;
@@ -2849,6 +2853,7 @@ where
                         key,
                         merged_value,
                         upstream_addr,
+                        originator_loopback,
                         hop_count,
                     )
                     .await;
@@ -2956,6 +2961,7 @@ where
                         key,
                         merged_value,
                         upstream_addr,
+                        originator_loopback,
                         hop_count,
                     )
                     .await;
@@ -2993,7 +2999,7 @@ where
         hop_source,
     );
 
-    // Originator-loopback mode (`upstream_addr == own_addr`): the
+    // Originator-loopback mode (`originator_loopback == true`): the
     // originator's `send_and_await` already installed a
     // `pending_op_results` callback under
     // `incoming_tx`. Using `send_to_and_await` here would overwrite
@@ -3004,8 +3010,6 @@ where
     // the originator's still-installed callback. The relay does not
     // bubble up (skipping `relay_put_send_response`) because the
     // originator IS the upstream and is already waiting.
-    let own_addr = op_manager.ring.connection_manager.get_own_addr();
-    let originator_loopback = Some(upstream_addr) == own_addr;
 
     // Streaming upgrade on forward: serialize the payload, and if it
     // exceeds `streaming_threshold`, send a `RequestStreaming` metadata
@@ -3093,6 +3097,7 @@ where
                     incoming_tx,
                     PUT_FORWARD_UNDELIVERED_CAUSE.to_string(),
                     upstream_addr,
+                    true,
                 )
                 .await;
             }
@@ -3133,6 +3138,7 @@ where
                     incoming_tx,
                     PUT_FORWARD_UNDELIVERED_CAUSE.to_string(),
                     upstream_addr,
+                    true,
                 )
                 .await;
             }
@@ -3162,6 +3168,7 @@ where
                     incoming_tx,
                     PUT_FORWARD_UNDELIVERED_CAUSE.to_string(),
                     upstream_addr,
+                    true,
                 )
                 .await;
             }
@@ -3228,6 +3235,7 @@ where
                         key,
                         merged_value,
                         upstream_addr,
+                        false,
                         local_finalize_hop_count,
                     )
                     .await;
@@ -3266,6 +3274,7 @@ where
                     key,
                     merged_value,
                     upstream_addr,
+                    false,
                     local_finalize_hop_count,
                 )
                 .await;
@@ -3334,6 +3343,7 @@ where
                     key,
                     merged_value,
                     upstream_addr,
+                    false,
                     local_finalize_hop_count,
                 )
                 .await;
@@ -3366,6 +3376,7 @@ where
                     key,
                     merged_value,
                     upstream_addr,
+                    false,
                     local_finalize_hop_count,
                 )
                 .await;
@@ -3408,6 +3419,7 @@ where
                 key,
                 merged_value,
                 upstream_addr,
+                false,
                 hop_count,
             )
             .await
@@ -3438,6 +3450,7 @@ where
                 incoming_tx,
                 reply_key,
                 upstream_addr,
+                false,
                 downstream_hop_count,
             )
             .await
@@ -3473,6 +3486,7 @@ where
                 incoming_tx,
                 reply_key,
                 upstream_addr,
+                false,
                 downstream_hop_count,
             )
             .await
@@ -3507,6 +3521,7 @@ where
                 key,
                 merged_value,
                 upstream_addr,
+                false,
                 hop_count,
             )
             .await
@@ -3540,6 +3555,7 @@ where
                 key,
                 merged_value,
                 upstream_addr,
+                false,
                 local_finalize_hop_count,
             )
             .await
@@ -3562,7 +3578,7 @@ where
                 phase = "relay_put_bubble_error_upstream",
                 "PUT relay: downstream PutMsg::Error — propagating cause to upstream"
             );
-            relay_put_send_error(op_manager, incoming_tx, bubbled, upstream_addr).await
+            relay_put_send_error(op_manager, incoming_tx, bubbled, upstream_addr, false).await
         }
         other => {
             // Unexpected reply variant: unclear whether it's a local
@@ -3597,10 +3613,9 @@ where
 /// Fair-queue priority for a relay PUT's local store (#4534).
 ///
 /// A local client's own PUT enters the forwarding driver via originator-loopback,
-/// which dispatch maps to `upstream_addr = own_addr` (see operations.md) — see
-/// [`put_is_originator_loopback`], which is where that fact is read. That case is
-/// `ClientLocal` so the store uses the reserved admission lane; any genuine
-/// upstream peer is `NetworkRelay`.
+/// signaled explicitly by `originator_loopback = source_addr.is_none()` in
+/// dispatch. That case is `ClientLocal` so the store uses the reserved admission
+/// lane; any genuine upstream peer is `NetworkRelay`.
 fn put_store_priority(originator_loopback: bool) -> crate::contract::Priority {
     if originator_loopback {
         crate::contract::Priority::ClientLocal
@@ -3609,23 +3624,9 @@ fn put_store_priority(originator_loopback: bool) -> crate::contract::Priority {
     }
 }
 
-/// Did this PUT reach the forwarding driver via originator-loopback — i.e. is it
-/// our OWN client's PUT rather than someone else's in transit?
-///
-/// The single authoritative read of that fact. Both the scheduling lane
-/// ([`put_store_priority`]) and the hosting attribution ([`put_store_cause`])
-/// derive from it, so they cannot disagree, and the `get_own_addr()` lock is
-/// taken once per store rather than once per consumer.
-///
-/// Fails safe to `false` when our own address is unknown: never over-prioritize
-/// an ambiguous store, and never credit an unattributable one to a local client.
-fn put_is_originator_loopback(own_addr: Option<SocketAddr>, upstream_addr: SocketAddr) -> bool {
-    matches!(own_addr, Some(own) if own == upstream_addr)
-}
-
 /// Hosting attribution for a forwarding-driver local store.
 ///
-/// Derived from the same [`put_is_originator_loopback`] fact as
+/// Derived from the same explicit `originator_loopback` provenance as
 /// [`put_store_priority`], NOT from the priority that function returns:
 /// priority is a scheduling lane that may be re-tuned, and a counter that reads
 /// a proxy silently re-labels itself when the proxy moves.
@@ -3972,6 +3973,7 @@ async fn relay_put_finalize_local(
     key: ContractKey,
     merged_value: WrappedState,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     hop_count: usize,
 ) -> Result<(), OpError> {
     // Telemetry: non-originator target peer — emit put_success for
@@ -3991,7 +3993,15 @@ async fn relay_put_finalize_local(
         op_manager.ring.register_events(Either::Left(event)).await;
     }
 
-    relay_put_send_response(op_manager, incoming_tx, key, upstream_addr, hop_count).await
+    relay_put_send_response(
+        op_manager,
+        incoming_tx,
+        key,
+        upstream_addr,
+        originator_loopback,
+        hop_count,
+    )
+    .await
 }
 
 /// Finalize at this node because the forward to the next hop was lost (send
@@ -4005,6 +4015,7 @@ async fn relay_put_finalize_after_forward_failure(
     key: ContractKey,
     merged_value: WrappedState,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     hop_count: usize,
 ) -> Result<(), OpError> {
     crate::operations::relay_admission::record_put_finalized_local_after_forward_failure();
@@ -4014,6 +4025,7 @@ async fn relay_put_finalize_after_forward_failure(
         key,
         merged_value,
         upstream_addr,
+        originator_loopback,
         hop_count,
     )
     .await
@@ -4028,8 +4040,8 @@ async fn relay_put_finalize_after_forward_failure(
 /// upstream, pass the downstream's `hop_count` verbatim — relays do NOT
 /// increment on the return path.
 ///
-/// Originator-loopback case (`upstream_addr == own_addr`): when
-/// the relay driver runs on the originator's own node, the
+/// Originator-loopback case (`originator_loopback == true`): when
+/// the relay driver runs for a locally originated request, the
 /// Response cannot ship over the wire (no self-connection). Route
 /// via `send_local_loopback` so the message lands as an
 /// `InboundMessage`, hits the PUT bypass, and forwards to the
@@ -4039,6 +4051,7 @@ async fn relay_put_send_response(
     incoming_tx: Transaction,
     key: ContractKey,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     hop_count: usize,
 ) -> Result<(), OpError> {
     let msg = NetMessage::from(PutMsg::Response {
@@ -4047,8 +4060,7 @@ async fn relay_put_send_response(
         hop_count,
     });
     let mut ctx = op_manager.op_ctx(incoming_tx);
-    let own_addr = op_manager.ring.connection_manager.get_own_addr();
-    if Some(upstream_addr) == own_addr {
+    if originator_loopback {
         ctx.send_local_loopback(msg)
             .await
             .map_err(|_| OpError::NotificationError)
@@ -4071,10 +4083,17 @@ async fn relay_put_send_error(
     incoming_tx: Transaction,
     cause: String,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), OpError> {
     let mut ctx = op_manager.op_ctx(incoming_tx);
-    let own_addr = op_manager.ring.connection_manager.get_own_addr();
-    relay_put_send_error_with_ctx(&mut ctx, own_addr, incoming_tx, cause, upstream_addr).await
+    relay_put_send_error_with_ctx(
+        &mut ctx,
+        originator_loopback,
+        incoming_tx,
+        cause,
+        upstream_addr,
+    )
+    .await
 }
 
 /// Shutdown fallback for `run_relay_put`'s originator-loopback error
@@ -4138,7 +4157,7 @@ fn dispatch_loopback_shutdown_fallback(
 /// directly.
 async fn relay_put_send_error_with_ctx(
     ctx: &mut OpCtx,
-    own_addr: Option<SocketAddr>,
+    originator_loopback: bool,
     incoming_tx: Transaction,
     cause: String,
     upstream_addr: SocketAddr,
@@ -4147,7 +4166,7 @@ async fn relay_put_send_error_with_ctx(
         id: incoming_tx,
         cause,
     });
-    if Some(upstream_addr) == own_addr {
+    if originator_loopback {
         ctx.send_local_loopback(msg)
             .await
             .map_err(|_| OpError::NotificationError)
@@ -4228,15 +4247,13 @@ pub(crate) async fn start_relay_put_streaming<CB>(
     skip_list: HashSet<SocketAddr>,
     subscribe: bool,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), OpError>
 where
     CB: NetworkBridge + Clone + Send + 'static,
 {
     #[cfg(any(test, feature = "testing"))]
     RELAY_PUT_STREAMING_DRIVER_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-    let originator_loopback =
-        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
 
     if !op_manager.active_relay_put_txs.insert(incoming_tx) {
         RELAY_PUT_STREAMING_DEDUP_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4278,6 +4295,7 @@ where
                     incoming_tx,
                     crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string(),
                     upstream_addr,
+                    false,
                 )
                 .await
                 {
@@ -4343,6 +4361,7 @@ where
                     incoming_tx,
                     STREAM_ADMISSION_REFUSED_CAUSE.to_string(),
                     upstream_addr,
+                    false,
                 )
                 .await
                 {
@@ -4395,6 +4414,7 @@ where
         skip_list,
         subscribe,
         upstream_addr,
+        originator_loopback,
     ));
     Ok(())
 }
@@ -4439,6 +4459,7 @@ async fn run_relay_put_streaming<CB>(
     skip_list: HashSet<SocketAddr>,
     subscribe: bool,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) where
     CB: NetworkBridge + Clone + Send + 'static,
 {
@@ -4456,6 +4477,7 @@ async fn run_relay_put_streaming<CB>(
         skip_list,
         subscribe,
         upstream_addr,
+        originator_loopback,
     )
     .await;
 
@@ -4496,8 +4518,6 @@ async fn run_relay_put_streaming<CB>(
         // A store refused for overload at a REMOTE hop gets the cause the
         // originator retries on, as in `run_relay_put` (ANT-2026-K0YQ8CG4).
         // The node's own streaming PUT keeps the terminal error.
-        let originator_loopback =
-            Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
         let cause = if err.is_contract_queue_full() && !originator_loopback {
             crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string()
         } else {
@@ -4505,8 +4525,14 @@ async fn run_relay_put_streaming<CB>(
         };
         #[cfg(any(test, feature = "testing"))]
         RELAY_PUT_STREAMING_FAILURES_REPORTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Err(send_err) =
-            relay_put_send_error(&op_manager, incoming_tx, cause.clone(), upstream_addr).await
+        if let Err(send_err) = relay_put_send_error(
+            &op_manager,
+            incoming_tx,
+            cause.clone(),
+            upstream_addr,
+            originator_loopback,
+        )
+        .await
         {
             tracing::warn!(
                 tx = %incoming_tx,
@@ -4521,7 +4547,9 @@ async fn run_relay_put_streaming<CB>(
 
     // Release per-tx pending_op_results slot (same rationale as slice A).
     tokio::task::yield_now().await;
-    op_manager.release_pending_op_slot(incoming_tx).await;
+    if !originator_loopback {
+        op_manager.release_pending_op_slot(incoming_tx).await;
+    }
 }
 
 /// Counter: streaming relay failures reported upstream as `PutMsg::Error`
@@ -4639,6 +4667,7 @@ async fn drive_relay_put_streaming<CB>(
     skip_list: HashSet<SocketAddr>,
     subscribe: bool,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), RelayStreamingFailure>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -4721,6 +4750,7 @@ where
             incoming_tx,
             STREAM_ADMISSION_REFUSED_CAUSE.to_string(),
             upstream_addr,
+            originator_loopback,
         )
         .await
         {
@@ -5070,12 +5100,8 @@ where
     // forward (#4509) before the store consumes `related_contracts`.
     let replicate_payload =
         terminus_replicate_to.map(|addr| (addr, contract.clone(), related_contracts.clone()));
-    // Originator-loopback client PUT → ClientLocal reserved lane (#4534), and the
-    // same fact names the hosting cause.
-    let originator_loopback = put_is_originator_loopback(
-        op_manager.ring.connection_manager.get_own_addr(),
-        upstream_addr,
-    );
+    // Originator-loopback client PUT -> ClientLocal reserved lane (#4534), and
+    // the same explicit provenance names the hosting cause.
     let store_priority = put_store_priority(originator_loopback);
     let (merged_value, _stored) = relay_put_store_locally(
         op_manager,
@@ -5165,7 +5191,9 @@ where
                         crate::node::network_status::OpType::Put,
                     );
                 }
-                op_manager.release_pending_op_slot(incoming_tx).await;
+                if !originator_loopback {
+                    op_manager.release_pending_op_slot(incoming_tx).await;
+                }
                 // Same outcome as the non-streaming relay's lost forward.
                 crate::operations::relay_admission::record_put_finalized_local_after_forward_failure();
                 // Best-effort upstream reply after downstream failure: this
@@ -5177,6 +5205,7 @@ where
                     incoming_tx,
                     key,
                     upstream_addr,
+                    originator_loopback,
                     hop_count,
                 )
                 .await
@@ -5197,7 +5226,9 @@ where
                         crate::node::network_status::OpType::Put,
                     );
                 }
-                op_manager.release_pending_op_slot(incoming_tx).await;
+                if !originator_loopback {
+                    op_manager.release_pending_op_slot(incoming_tx).await;
+                }
                 // Same outcome as the non-streaming relay's lost forward.
                 crate::operations::relay_admission::record_put_finalized_local_after_forward_failure();
                 // Same as the channel-closed arm: this node stored locally
@@ -5208,13 +5239,16 @@ where
                     incoming_tx,
                     key,
                     upstream_addr,
+                    originator_loopback,
                     hop_count,
                 )
                 .await
                 .map_err(RelayStreamingFailure::ReplyDispatch);
             }
         };
-        op_manager.release_pending_op_slot(incoming_tx).await;
+        if !originator_loopback {
+            op_manager.release_pending_op_slot(incoming_tx).await;
+        }
 
         match reply {
             // A reply for another contract is not an acknowledgement of this
@@ -5247,9 +5281,16 @@ where
                     );
                 }
                 let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
-                relay_put_send_response(op_manager, incoming_tx, key, upstream_addr, hop_count)
-                    .await
-                    .map_err(RelayStreamingFailure::ReplyDispatch)
+                relay_put_send_response(
+                    op_manager,
+                    incoming_tx,
+                    key,
+                    upstream_addr,
+                    originator_loopback,
+                    hop_count,
+                )
+                .await
+                .map_err(RelayStreamingFailure::ReplyDispatch)
             }
             NetMessage::V1(NetMessageV1::Put(PutMsg::Response {
                 key: reply_key,
@@ -5282,6 +5323,7 @@ where
                     incoming_tx,
                     reply_key,
                     upstream_addr,
+                    originator_loopback,
                     downstream_hop_count,
                 )
                 .await
@@ -5324,9 +5366,16 @@ where
                     );
                 }
                 let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
-                relay_put_send_response(op_manager, incoming_tx, key, upstream_addr, hop_count)
-                    .await
-                    .map_err(RelayStreamingFailure::ReplyDispatch)
+                relay_put_send_response(
+                    op_manager,
+                    incoming_tx,
+                    key,
+                    upstream_addr,
+                    originator_loopback,
+                    hop_count,
+                )
+                .await
+                .map_err(RelayStreamingFailure::ReplyDispatch)
             }
             other => {
                 // Unexpected reply variant: unclear attribution. Skip the
@@ -5340,9 +5389,16 @@ where
                 );
                 // Same as the error arms: this node stored locally.
                 let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
-                relay_put_send_response(op_manager, incoming_tx, key, upstream_addr, hop_count)
-                    .await
-                    .map_err(RelayStreamingFailure::ReplyDispatch)
+                relay_put_send_response(
+                    op_manager,
+                    incoming_tx,
+                    key,
+                    upstream_addr,
+                    originator_loopback,
+                    hop_count,
+                )
+                .await
+                .map_err(RelayStreamingFailure::ReplyDispatch)
             }
         }
     } else {
@@ -5356,6 +5412,7 @@ where
             key,
             merged_value,
             upstream_addr,
+            originator_loopback,
             hop_count,
         )
         .await
@@ -5379,6 +5436,7 @@ where
 /// (`ConnectionManager::supports_summary_first_put`) — a pre-floor peer
 /// never receives this variant, so this driver needs no additional
 /// version check on the receive side.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_relay_probe(
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
@@ -5387,6 +5445,7 @@ pub(crate) async fn start_relay_probe(
     htl: usize,
     skip_list: HashSet<SocketAddr>,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), OpError> {
     // Shares the PUT relay dedup set (same tx space; a `ProbeRequest`'s
     // `id` never collides with a concurrent `PutMsg::Request`'s tx because
@@ -5409,9 +5468,6 @@ pub(crate) async fn start_relay_probe(
     }
 
     let dedup_guard = RelayPutDedupGuard::new(&op_manager, incoming_tx);
-
-    let originator_loopback =
-        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
 
     // Bound the relay drivers one source may have in flight, and the node's
     // total. Held for the driver's lifetime via `RelayProbeInflightGuard`.
@@ -5438,6 +5494,7 @@ pub(crate) async fn start_relay_probe(
                     None,
                     None,
                     upstream_addr,
+                    false,
                 )
                 .await
                 {
@@ -5471,6 +5528,7 @@ pub(crate) async fn start_relay_probe(
             htl,
             skip_list,
             upstream_addr,
+            originator_loopback,
         )
         .await
         {
@@ -5567,6 +5625,7 @@ async fn relay_probe_send_response(
     holder_summary: Option<StateSummary<'static>>,
     reverse_delta: Option<StateDelta<'static>>,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), OpError> {
     let msg = NetMessage::from(PutMsg::ProbeResponse {
         id: incoming_tx,
@@ -5577,8 +5636,7 @@ async fn relay_probe_send_response(
         reverse_delta,
     });
     let mut ctx = op_manager.op_ctx(incoming_tx);
-    let own_addr = op_manager.ring.connection_manager.get_own_addr();
-    if Some(upstream_addr) == own_addr {
+    if originator_loopback {
         ctx.send_local_loopback(msg)
             .await
             .map_err(|_| OpError::NotificationError)
@@ -5722,6 +5780,7 @@ fn reverse_delta_from_compute_result(
 /// happens on the full-state `PutMsg::Request` path (every-hop placement,
 /// `relay_put_store_locally`); hosting for an existing mesh happens lazily
 /// on the contract's next real read.
+#[allow(clippy::too_many_arguments)]
 async fn drive_relay_probe(
     op_manager: &Arc<OpManager>,
     incoming_tx: Transaction,
@@ -5730,6 +5789,7 @@ async fn drive_relay_probe(
     htl: usize,
     skip_list: HashSet<SocketAddr>,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), OpError> {
     let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
 
@@ -5783,6 +5843,7 @@ async fn drive_relay_probe(
                     Some(s),
                     reverse_delta,
                     upstream_addr,
+                    originator_loopback,
                 )
                 .await
             }
@@ -5820,6 +5881,7 @@ async fn drive_relay_probe(
                     None,
                     None,
                     upstream_addr,
+                    originator_loopback,
                 )
                 .await
             }
@@ -5862,6 +5924,7 @@ async fn drive_relay_probe(
                     None,
                     None,
                     upstream_addr,
+                    originator_loopback,
                 )
                 .await;
             }
@@ -5877,6 +5940,7 @@ async fn drive_relay_probe(
                         None,
                         None,
                         upstream_addr,
+                        originator_loopback,
                     )
                     .await;
                 }
@@ -5892,6 +5956,7 @@ async fn drive_relay_probe(
                 None,
                 None,
                 upstream_addr,
+                originator_loopback,
             )
             .await;
         }
@@ -5933,6 +5998,7 @@ async fn drive_relay_probe(
             None,
             None,
             upstream_addr,
+            originator_loopback,
         )
         .await;
     }
@@ -5964,7 +6030,9 @@ async fn drive_relay_probe(
     // release: the downstream reply has already arrived (or timed out), and
     // the upstream `ProbeResponse` send below re-registers under the same
     // tx; the final release happens at `start_relay_probe`'s driver exit.
-    op_manager.release_pending_op_slot(incoming_tx).await;
+    if !originator_loopback {
+        op_manager.release_pending_op_slot(incoming_tx).await;
+    }
 
     // Any downstream failure (send error, timeout, unexpected reply) is
     // answered upstream with `holder_found = false` rather than dropped
@@ -6008,6 +6076,7 @@ async fn drive_relay_probe(
                 holder_summary,
                 reverse_delta,
                 upstream_addr,
+                originator_loopback,
             )
             .await;
         }
@@ -6035,6 +6104,7 @@ async fn drive_relay_probe(
         None,
         None,
         upstream_addr,
+        originator_loopback,
     )
     .await
 }
@@ -6046,6 +6116,7 @@ async fn drive_relay_probe(
 /// rustdoc), so unlike the probe driver there is no downstream round-trip
 /// to await; [`drive_relay_probe_reconcile`] either merges locally or
 /// forwards once and returns.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_relay_probe_reconcile(
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
@@ -6054,6 +6125,7 @@ pub(crate) async fn start_relay_probe_reconcile(
     htl: usize,
     skip_list: HashSet<SocketAddr>,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
 ) -> Result<(), OpError> {
     if !op_manager.active_relay_put_txs.insert(incoming_tx) {
         tracing::debug!(
@@ -6067,9 +6139,6 @@ pub(crate) async fn start_relay_probe_reconcile(
     }
 
     let dedup_guard = RelayPutDedupGuard::new(&op_manager, incoming_tx);
-
-    let originator_loopback =
-        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
 
     // Bound the relay drivers one source may have in flight, and the node's
     // total. `ProbeReconcile` is fire-and-forget (best-effort; anti-entropy
@@ -6907,34 +6976,9 @@ mod tests {
     }
 
     /// The scheduling lane and the hosting attribution must BOTH follow the
-    /// originator-loopback fact, and must agree — they are two readings of one
-    /// question ("is this our own client's PUT?"), and a node whose store runs
-    /// in the client-reserved lane while its telemetry files the contract under
-    /// transit is reporting something no operator could reconcile.
-    ///
-    /// Both derive from `put_is_originator_loopback` for that reason, so this
-    /// pins the mapping rather than the (now impossible) disagreement.
+    /// explicit `originator_loopback` flag, and must agree.
     #[test]
     fn put_store_lane_and_cause_follow_originator_loopback() {
-        let own: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        let peer: SocketAddr = "127.0.0.1:5001".parse().unwrap();
-
-        assert!(
-            super::put_is_originator_loopback(Some(own), own),
-            "upstream == own_addr is the originator-loopback PUT"
-        );
-        assert!(
-            !super::put_is_originator_loopback(Some(own), peer),
-            "a genuine upstream peer is not loopback"
-        );
-        // Fail safe: unknown own address must not be read as loopback, or a node
-        // that has not yet learned its address would both over-prioritize every
-        // forwarded store and credit it to a local client.
-        assert!(
-            !super::put_is_originator_loopback(None, peer),
-            "unknown own address must not be treated as loopback"
-        );
-
         assert_eq!(
             super::put_store_priority(true),
             crate::contract::Priority::ClientLocal
@@ -8767,73 +8811,61 @@ mod tests {
         );
     }
 
-    /// Pin: `relay_put_send_response` MUST switch to local-loopback
-    /// when `upstream_addr == own_addr`. Without this, the wire-bound
-    /// `send_fire_and_forget(own_addr, ...)` tries to ship over a
-    /// non-existent self-connection and the originator-loopback PUT
-    /// fails with "Cannot establish connection - peer not found".
-    /// Repro: `test_minimal_state_put_get` and the rest of
-    /// `edge_case_state_sizes`.
+    /// Pin: `relay_put_send_response` MUST switch to local-loopback when
+    /// `originator_loopback` is true, and MUST NOT infer loopback from
+    /// `get_own_addr()`.
     #[test]
     fn relay_put_send_response_uses_loopback_when_upstream_is_own_addr() {
-        let src = include_str!("op_ctx_task.rs");
+        let src = production_source();
+        let fn_name = "async fn relay_put_send_response(";
         let fn_start = src
-            .find("async fn relay_put_send_response(")
+            .find(fn_name)
             .expect("relay_put_send_response not found");
-        let fn_end = src[fn_start..]
-            .find("\n// ── Relay streaming PUT driver")
-            .expect("end-of-relay-fn marker not found")
-            + fn_start;
-        let body = &src[fn_start..fn_end];
+        let brace = src[fn_start..].find('{').expect("fn sig must have body");
+        let sig = &src[fn_start..fn_start + brace];
+        let body = extract_fn_body(src, fn_name);
         assert!(
-            body.contains("send_local_loopback("),
-            "relay_put_send_response must call send_local_loopback for the \
-             upstream==own_addr branch (originator-loopback PUT path)"
+            sig.contains("originator_loopback: bool"),
+            "relay_put_send_response must accept explicit originator_loopback"
         );
         assert!(
-            body.contains("get_own_addr()"),
-            "relay_put_send_response must compare upstream_addr to \
-             connection_manager.get_own_addr() to detect the loopback case"
+            body.contains("if originator_loopback") && body.contains("send_local_loopback("),
+            "relay_put_send_response must branch on originator_loopback and call \
+             send_local_loopback"
+        );
+        assert!(
+            !body.contains("get_own_addr()"),
+            "relay_put_send_response must not infer loopback from get_own_addr()"
         );
     }
 
-    /// Pin: `run_relay_put` MUST skip `release_pending_op_slot` when
-    /// running in originator-loopback mode (`upstream_addr ==
-    /// own_addr`). The `pending_op_results` callback for `incoming_tx`
-    /// in that mode is the originator's `send_and_await` waiter, not
-    /// one this driver installed; releasing it would emit
-    /// `TransactionCompleted` and remove the originator's callback
-    /// BEFORE the loopback `PutMsg::Response` reaches the bypass
-    /// (notifications channel has higher priority than op_execution
-    /// in priority_select). Repro: `test_minimal_state_put_get`.
+    /// Pin: `run_relay_put` MUST skip `release_pending_op_slot` when running
+    /// with `originator_loopback == true`, and MUST NOT infer loopback from
+    /// `get_own_addr()`.
     #[test]
     fn run_relay_put_skips_release_in_originator_loopback() {
-        let src = include_str!("op_ctx_task.rs");
-        let fn_start = src
-            .find("async fn run_relay_put<CB>(")
-            .expect("run_relay_put not found");
-        let fn_end = src[fn_start..]
-            .find("\n#[allow(clippy::too_many_arguments)]\nasync fn drive_relay_put<CB>(")
-            .expect("end-of-run_relay_put marker not found")
-            + fn_start;
-        let body = &src[fn_start..fn_end];
-        // The release call must be guarded by an own_addr comparison.
+        let src = production_source();
+        let fn_name = "async fn run_relay_put<CB>(";
+        let fn_start = src.find(fn_name).expect("run_relay_put not found");
+        let brace = src[fn_start..].find('{').expect("fn sig must have body");
+        let sig = &src[fn_start..fn_start + brace];
+        let body = extract_fn_body(src, fn_name);
         let release_pos = body
             .find("release_pending_op_slot(incoming_tx)")
             .expect("release_pending_op_slot call not found in run_relay_put");
         let preceding = &body[..release_pos];
         assert!(
-            preceding.rfind("get_own_addr()").is_some(),
-            "run_relay_put must call get_own_addr() before \
-             release_pending_op_slot to gate the release on the \
-             upstream != own_addr case"
+            sig.contains("originator_loopback: bool"),
+            "run_relay_put must accept explicit originator_loopback provenance"
         );
         assert!(
-            preceding.rfind("Some(upstream_addr) != own_addr").is_some()
-                || preceding.rfind("upstream_addr) != own_addr").is_some()
-                || preceding.rfind("!originator_loopback").is_some(),
-            "run_relay_put must guard release_pending_op_slot with an \
-             upstream != own_addr check (originator-loopback exception)"
+            !body.contains("get_own_addr()"),
+            "run_relay_put must not infer loopback from get_own_addr()"
+        );
+        assert!(
+            preceding.rfind("!originator_loopback").is_some(),
+            "run_relay_put must guard release_pending_op_slot with \
+             `!originator_loopback` (originator-loopback exception)"
         );
     }
 
@@ -9825,10 +9857,10 @@ mod tests {
         let cause = "rejected: deterministic local failure".to_string();
         let result = relay_put_send_error_with_ctx(
             &mut ctx,
-            Some(own), // own_addr known
+            true, // explicit originator_loopback
             tx,
             cause.clone(),
-            own, // upstream is own_addr → loopback
+            own,
         )
         .await;
         assert!(result.is_ok(), "loopback dispatch must succeed");
@@ -9886,7 +9918,7 @@ mod tests {
 
         let cause = "remote contract rejection: version not increasing".to_string();
         let result =
-            relay_put_send_error_with_ctx(&mut ctx, Some(own), tx, cause.clone(), upstream).await;
+            relay_put_send_error_with_ctx(&mut ctx, false, tx, cause.clone(), upstream).await;
         assert!(result.is_ok(), "fire-and-forget dispatch must succeed");
 
         let (_reply_sender, outbound, target_addr) = op_execution_receiver
@@ -9910,46 +9942,36 @@ mod tests {
         }
     }
 
-    /// When `own_addr` is `None` (node hasn't received its public
-    /// address yet — pre-handshake state), the loopback comparison
-    /// `Some(upstream_addr) == None` is always false, so the helper
-    /// MUST take the fire-and-forget branch. This is the conservative
-    /// choice: shipping a `PutMsg::Error` over the wire to a peer
-    /// fails closed (NotificationError) rather than being silently
-    /// suppressed as a phantom loopback.
-    #[tokio::test]
-    async fn relay_put_send_error_with_ctx_unknown_own_addr_uses_fire_and_forget() {
-        use crate::node::{EventLoopNotificationsReceiver, event_loop_notification_channel};
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    /// When `originator_loopback == false`, `relay_put_send_error` MUST ship
+    /// via `send_fire_and_forget` (`target_addr = Some(upstream_addr)`) even
+    /// when `upstream_addr == own_addr`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_send_error_non_loopback_matching_own_addr_uses_fire_and_forget() {
+        use crate::message::MessageStats;
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers;
 
-        let (receiver, sender) = event_loop_notification_channel();
-        let EventLoopNotificationsReceiver {
-            mut op_execution_receiver,
-            ..
-        } = receiver;
-
+        let (op_manager, mut rx, _peers, _guards) =
+            op_manager_with_peers("relay-put-send-err-own-addr-non-lb", 1).await;
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .expect("own addr");
         let tx = dummy_tx();
-        let upstream = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42)), 31337);
-        let mut ctx = OpCtx::new(tx, sender.op_execution_sender.clone());
-
-        let result = relay_put_send_error_with_ctx(
-            &mut ctx,
-            None, // own_addr unknown
-            tx,
-            "x".into(),
-            upstream,
-        )
-        .await;
+        let result = relay_put_send_error(&op_manager, tx, "x".into(), own_addr, false).await;
         assert!(result.is_ok());
 
-        let (_reply_sender, _outbound, target_addr) = op_execution_receiver
-            .recv()
-            .await
-            .expect("envelope should still be delivered when own_addr is unknown");
+        let mut target_for_tx = None;
+        while let Ok((_reply, msg, target)) = rx.try_recv() {
+            if *msg.id() == tx {
+                target_for_tx = Some(target);
+                break;
+            }
+        }
         assert_eq!(
-            target_addr,
-            Some(upstream),
-            "own_addr=None MUST NOT mask as loopback — dispatch over the wire"
+            target_for_tx,
+            Some(Some(own_addr)),
+            "non-loopback relay_put_send_error matching own_addr must dispatch over the wire to Some(own_addr)"
         );
     }
 
@@ -9972,10 +9994,7 @@ mod tests {
 
         let result = relay_put_send_error_with_ctx(
             &mut ctx,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-                9001,
-            )),
+            false,
             tx,
             "shutdown-time failure".into(),
             upstream,
@@ -10911,6 +10930,7 @@ mod route_attempt_driver_tests {
                 3,
                 HashSet::new(),
                 own,
+                true,
             )
             .await
         });
@@ -11250,6 +11270,7 @@ mod streaming_relay_failure_tests {
             HashSet::new(),
             false,
             upstream,
+            false,
         )
         .await
         .expect("the relay starts");
@@ -11708,6 +11729,7 @@ mod streaming_relay_failure_tests {
             HashSet::new(),
             false,
             upstream,
+            false,
         )
         .await;
         assert!(
@@ -11939,6 +11961,7 @@ mod relay_probe_failure_tests {
             htl,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await;
         let elapsed = start.elapsed();
@@ -12011,6 +12034,7 @@ mod relay_probe_failure_tests {
             RELAY_HTL,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("answering upstream is the relay's success path");
@@ -12094,6 +12118,7 @@ mod relay_probe_failure_tests {
             RELAY_HTL,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("the duplicate is dropped quietly");
@@ -12308,6 +12333,7 @@ mod relay_sender_bound_tests {
             usize::MAX,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("the relay starts");
@@ -12352,6 +12378,7 @@ mod relay_sender_bound_tests {
             HashSet::new(),
             false,
             upstream(),
+            false,
         )
         .await
         .expect("the relay starts");
@@ -12416,9 +12443,34 @@ mod relay_sender_bound_tests {
             HashSet::new(),
             false,
             from,
+            false,
         )
         .await
         .expect("an announcement is dispatched or refused quietly");
+    }
+
+    async fn announce_loopback(
+        op_manager: &Arc<OpManager>,
+        tx: Transaction,
+        stream_id: StreamId,
+        key: ContractKey,
+        own: SocketAddr,
+    ) {
+        start_relay_put_streaming(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            stream_id,
+            key,
+            4096,
+            3,
+            HashSet::new(),
+            false,
+            own,
+            true,
+        )
+        .await
+        .expect("a loopback announcement is dispatched");
     }
 
     /// The `PutMsg::Error`s this node sent to `to` for `tx`.
@@ -12668,6 +12720,7 @@ mod relay_sender_bound_tests {
             HashSet::new(),
             false,
             upstream(),
+            false,
         )
         .await
         .expect("the relay starts");
@@ -12710,7 +12763,7 @@ mod relay_sender_bound_tests {
             .get_own_addr()
             .expect("own address");
         let own_tx = Transaction::new::<PutMsg>();
-        announce(&op_manager, own_tx, StreamId::next(), key, own).await;
+        announce_loopback(&op_manager, own_tx, StreamId::next(), key, own).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             op_manager.active_relay_put_txs.contains(&own_tx),
@@ -12747,6 +12800,7 @@ mod relay_sender_bound_tests {
             htl,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("the relay starts");
@@ -12791,6 +12845,7 @@ mod relay_sender_bound_tests {
             op_manager.ring.max_hops_to_live,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("the relay starts");
@@ -12852,6 +12907,7 @@ mod relay_sender_bound_tests {
             op_manager.ring.max_hops_to_live,
             HashSet::new(),
             own,
+            true,
         )
         .await
         .expect("the relay starts");
@@ -12928,6 +12984,7 @@ mod relay_sender_bound_tests {
             op_manager.ring.max_hops_to_live,
             [own].into_iter().collect(),
             own,
+            true,
         )
         .await
         .expect("the relay starts");
@@ -13172,6 +13229,7 @@ mod overloaded_first_hop_failover_tests {
                             *htl,
                             skip_list.clone(),
                             own,
+                            true,
                         );
                         tokio::spawn(async move {
                             relay.await.expect("the loopback relay starts");
@@ -13604,6 +13662,7 @@ mod relay_forward_failure_tests {
             3,
             HashSet::new(),
             upstream_addr,
+            false,
         )
         .await;
         tokio::task::yield_now().await;
@@ -13825,6 +13884,7 @@ mod relay_probe_admission_tests {
             usize::MAX,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("refusal returns Ok");
@@ -13917,6 +13977,7 @@ mod relay_probe_admission_tests {
             RELAY_HTL,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("admitted probe starts");
@@ -13955,6 +14016,7 @@ mod relay_probe_admission_tests {
             RELAY_HTL,
             HashSet::new(),
             own_addr,
+            true,
         )
         .await
         .expect("loopback probe starts");
@@ -14028,6 +14090,7 @@ mod relay_probe_admission_tests {
             RELAY_HTL,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("refusal returns Ok");
@@ -14080,6 +14143,7 @@ mod relay_probe_admission_tests {
             RELAY_HTL,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("admitted probe-reconcile starts");
@@ -14146,6 +14210,7 @@ mod relay_probe_admission_tests {
             RELAY_HTL,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("duplicate probe returns Ok");
@@ -14161,6 +14226,7 @@ mod relay_probe_admission_tests {
             RELAY_HTL,
             HashSet::new(),
             upstream(),
+            false,
         )
         .await
         .expect("duplicate reconcile returns Ok");
@@ -14196,6 +14262,7 @@ mod relay_probe_admission_tests {
             RELAY_HTL,
             HashSet::new(),
             own_addr,
+            true,
         )
         .await
         .expect("loopback probe-reconcile starts");
@@ -14260,6 +14327,7 @@ mod relay_probe_admission_tests {
             RELAY_HTL,
             HashSet::new(),
             fresh_source,
+            false,
         )
         .await
         .expect("node-cap refusal returns Ok");
@@ -14327,6 +14395,7 @@ mod relay_probe_admission_tests {
             HashSet::new(),
             false,
             upstream(),
+            false,
         )
         .await
         .expect("driver-refused streaming PUT returns Ok");
@@ -14347,5 +14416,265 @@ mod relay_probe_admission_tests {
         );
         drop(held_drivers);
         drop(honest_streams);
+    }
+
+    /// Non-loopback PUT / streaming PUT / probe / probe-reconcile entry points
+    /// with `upstream_addr == own_addr` and `originator_loopback = false` must
+    /// still be refused by `relay_driver_admission` and
+    /// `relay_put_stream_admission`, and must send their replies over the wire
+    /// (`target == Some(own_addr)`) rather than via `send_local_loopback`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn put_relay_entries_non_loopback_matching_own_addr_are_not_exempt() {
+        use crate::operations::put::stream_admission::PER_SOURCE_CAP as STREAM_PER_SOURCE_CAP;
+        use crate::operations::test_utils::MockNetworkBridge;
+
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("relay-put-non-loopback-own-addr", 1).await;
+        let peer_addr = peers[0].socket_addr().expect("peer addr");
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(PROBE_CAPABLE_VERSION));
+        let sent = record_put_messages(rx);
+
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .expect("own addr");
+        let held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(own_addr)
+                    .expect("fill own_addr cap")
+            })
+            .collect();
+
+        let contract = crate::operations::test_utils::make_test_contract(b"put-own-addr-non-lb");
+        let tx_put = Transaction::new::<PutMsg>();
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_put,
+            contract.clone(),
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            own_addr,
+            false,
+        )
+        .await
+        .expect("refused put returns Ok");
+
+        let tx_stream = Transaction::new::<PutMsg>();
+        start_relay_put_streaming(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_stream,
+            crate::transport::StreamId::next(),
+            contract.key(),
+            128 * 1024,
+            RELAY_HTL,
+            HashSet::new(),
+            false,
+            own_addr,
+            false,
+        )
+        .await
+        .expect("refused streaming put returns Ok");
+
+        let tx_probe = Transaction::new::<PutMsg>();
+        start_relay_probe(
+            op_manager.clone(),
+            tx_probe,
+            key(),
+            StateSummary::from(vec![10u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            own_addr,
+            false,
+        )
+        .await
+        .expect("refused probe returns Ok");
+
+        let tx_reconcile = Transaction::new::<PutMsg>();
+        start_relay_probe_reconcile(
+            op_manager.clone(),
+            tx_reconcile,
+            key(),
+            StateDelta::from(vec![11u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            own_addr,
+            false,
+        )
+        .await
+        .expect("refused probe-reconcile returns Ok");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            4,
+            "all four non-loopback PUT entry points matching own_addr must hit admission"
+        );
+        assert!(!op_manager.active_relay_put_txs.contains(&tx_put));
+        assert!(!op_manager.active_relay_put_txs.contains(&tx_stream));
+        assert!(!op_manager.active_relay_put_txs.contains(&tx_probe));
+        assert!(!op_manager.active_relay_put_txs.contains(&tx_reconcile));
+
+        {
+            let msgs = sent.lock();
+            assert!(
+                msgs.iter().any(|(m, target)| *target == Some(own_addr)
+                    && matches!(
+                        m,
+                        NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause }))
+                            if *id == tx_put
+                                && cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
+                    )),
+                "refused non-loopback PUT must reply over wire to Some(own_addr): {:?}",
+                *msgs
+            );
+            assert!(
+                msgs.iter().any(|(m, target)| *target == Some(own_addr)
+                    && matches!(
+                        m,
+                        NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause }))
+                            if *id == tx_stream
+                                && cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
+                    )),
+                "refused non-loopback streaming PUT must reply over wire to Some(own_addr): {:?}",
+                *msgs
+            );
+            assert!(
+                msgs.iter().any(|(m, target)| *target == Some(own_addr)
+                    && matches!(
+                        m,
+                        NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
+                            id,
+                            holder_found: false,
+                            ..
+                        })) if *id == tx_probe
+                    )),
+                "refused non-loopback probe must reply over wire to Some(own_addr): {:?}",
+                *msgs
+            );
+        }
+
+        // Free driver admission and saturate `relay_put_stream_admission` for
+        // `own_addr` to prove streaming admission also refuses non-loopback
+        // requests matching `own_addr`.
+        drop(held);
+        let held_streams: Vec<_> = (0..STREAM_PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_put_stream_admission
+                    .try_admit(own_addr)
+                    .expect("fill own_addr stream cap")
+            })
+            .collect();
+        let tx_stream_cap = Transaction::new::<PutMsg>();
+        start_relay_put_streaming(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_stream_cap,
+            crate::transport::StreamId::next(),
+            contract.key(),
+            128 * 1024,
+            RELAY_HTL,
+            HashSet::new(),
+            false,
+            own_addr,
+            false,
+        )
+        .await
+        .expect("stream-cap refused streaming PUT returns Ok");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            op_manager.relay_put_stream_admission.refused_total(),
+            1,
+            "non-loopback streaming PUT matching own_addr must hit relay_put_stream_admission"
+        );
+        assert!(
+            sent.lock()
+                .iter()
+                .any(|(m, target)| *target == Some(own_addr)
+                    && matches!(
+                        m,
+                        NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause }))
+                            if *id == tx_stream_cap && cause == STREAM_ADMISSION_REFUSED_CAUSE
+                    )),
+            "stream-cap refusal must go over wire to Some(own_addr)"
+        );
+        drop(held_streams);
+    }
+
+    /// An admitted non-loopback `start_relay_put` whose `upstream_addr == own_addr`
+    /// must store on `Priority::NetworkRelay` (so an overloaded relay lane sheds
+    /// it with `PUT_RELAY_OVERLOADED_CAUSE` to `Some(own_addr)`, never bypassing
+    /// on `Priority::ClientLocal` or sending `ContractQueueFull` via loopback).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_put_admitted_non_loopback_matching_own_addr_uses_relay_lane_and_wire_reply()
+     {
+        use crate::operations::route_attempt::driver_test_support::{
+            op_manager_with_peers_and_store, overload_relay_lane,
+        };
+        use crate::operations::test_utils::MockNetworkBridge;
+
+        let label = "relay-put-admitted-non-lb-own-addr";
+        let (op_manager, rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        overload_relay_lane(label);
+        let sent = record_put_messages(rx);
+
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .expect("own addr");
+        let tx = Transaction::new::<PutMsg>();
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            crate::operations::test_utils::make_test_contract(label.as_bytes()),
+            RelatedContracts::default(),
+            WrappedState::new(vec![7u8; 64]),
+            op_manager.ring.max_hops_to_live,
+            HashSet::new(),
+            own_addr,
+            false,
+        )
+        .await
+        .expect("admitted non-loopback PUT starts");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let msgs = sent.lock();
+        assert!(
+            store.lock().is_none(),
+            "overloaded relay lane must prevent local store for non-loopback PUT matching own_addr"
+        );
+        assert!(
+            !msgs.iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::Request { id, .. })) if *id == tx
+            )),
+            "overloaded non-loopback PUT must not forward downstream: {:?}",
+            *msgs
+        );
+        assert!(
+            msgs.iter().any(|(m, target)| *target == Some(own_addr)
+                && matches!(
+                    m,
+                    NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause }))
+                        if *id == tx
+                            && cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
+                )),
+            "admitted non-loopback PUT matching own_addr must reply with PUT_RELAY_OVERLOADED_CAUSE \
+             to Some(own_addr) (not loopback ContractQueueFull): {:?}",
+            *msgs
+        );
     }
 }

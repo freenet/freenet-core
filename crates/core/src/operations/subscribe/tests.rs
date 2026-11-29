@@ -670,4 +670,9 @@ fn finalize_host_subscribe_fetches_before_register() {
         "finalize_host_subscribe must flush deferred broadcasts on a newly-viable upstream \
          (#4359), mirroring finalize_originator_subscribe (review Fix D)"
     );
+    assert!(
+        body.contains("originator_loopback: bool") && !body.contains("get_own_addr()"),
+        "finalize_host_subscribe must take explicit originator_loopback rather than \
+         inferring loopback via get_own_addr()"
+    );
 }
