@@ -160,10 +160,11 @@ impl OpCtx {
             "OpCtx::send_fire_and_forget: msg.id must match ctx.tx"
         );
 
-        let (response_sender, _response_receiver) = mpsc::channel::<WaiterReply>(1);
-        // _response_receiver is dropped here. The sender stored in
-        // pending_op_results becomes is_closed() == true, reclaimable by
-        // the 60s sweep or an explicit release_pending_op_slot call.
+        let (response_sender, response_receiver) = mpsc::channel::<WaiterReply>(1);
+        // Drop the receiver BEFORE enqueuing so `install_pending_op_callback`
+        // always observes `callback.is_closed() == true` and skips inserting a
+        // stale slot into `pending_op_results`.
+        drop(response_receiver);
 
         self.op_execution_sender
             .send((response_sender, msg, Some(target_addr)))
@@ -189,7 +190,8 @@ impl OpCtx {
             "OpCtx::send_local_loopback: msg.id must match ctx.tx"
         );
 
-        let (response_sender, _response_receiver) = mpsc::channel::<WaiterReply>(1);
+        let (response_sender, response_receiver) = mpsc::channel::<WaiterReply>(1);
+        drop(response_receiver);
 
         self.op_execution_sender
             .send((response_sender, msg, None))
@@ -3368,6 +3370,77 @@ mod tests {
             "an elapsed_secs field must not be reintroduced without a \
              clock-correct source for BOTH the streaming and non-streaming \
              paths; a wall-clock reading is wrong under VirtualTime"
+        );
+    }
+
+    /// Regression guard: `send_fire_and_forget` and `send_local_loopback` MUST
+    /// drop `response_receiver` BEFORE awaiting `op_execution_sender.send()`,
+    /// so `install_pending_op_callback` always observes `is_closed() == true`
+    /// on arrival and never inserts a stale slot into `pending_op_results`.
+    #[tokio::test]
+    async fn fire_and_forget_drops_receiver_before_send_completes() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Structural pin: `drop(response_receiver)` must occur BEFORE
+        // `self.op_execution_sender.send(` in both fire-and-forget methods
+        // (reverting the explicit drop fails this guard immediately, whereas
+        // checking only after `.await` completes would pass even with a named
+        // binding dropped at scope exit).
+        let src = include_str!("op_ctx.rs");
+        let cutoff = src.find("\n#[cfg(test)]").expect("test cutoff");
+        let prod = &src[..cutoff];
+        for (sig, next_anchor) in [
+            (
+                "pub async fn send_fire_and_forget(",
+                "\n    /// Fire-and-forget loopback:",
+            ),
+            (
+                "pub async fn send_local_loopback(",
+                "\n    /// Dispatch `msg` to `target_addr` and return the reply receiver",
+            ),
+        ] {
+            let start = prod.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
+            let end = prod[start..]
+                .find(next_anchor)
+                .unwrap_or_else(|| panic!("missing anchor after {sig}"))
+                + start;
+            let body = &prod[start..end];
+            let drop_pos = body
+                .find("drop(response_receiver);")
+                .unwrap_or_else(|| panic!("{sig} must drop(response_receiver) before send"));
+            let send_pos = body
+                .find("self.op_execution_sender")
+                .unwrap_or_else(|| panic!("{sig} missing op_execution_sender send"));
+            assert!(
+                drop_pos < send_pos,
+                "{sig} must drop(response_receiver) strictly before enqueueing on op_execution_sender"
+            );
+        }
+
+        // Behavioral check: both methods deliver a closed callback sender with the expected target.
+        let (op_tx, mut op_rx) = mpsc::channel(2);
+        let tx = Transaction::new::<ConnectMsg>();
+        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 9001);
+        let mut ctx = OpCtx::new(tx, op_tx);
+
+        ctx.send_fire_and_forget(target, dummy_reply_with_tx(tx))
+            .await
+            .unwrap();
+        let (delivered_sender, _, delivered_target) = op_rx.recv().await.unwrap();
+        assert_eq!(delivered_target, Some(target));
+        assert!(
+            delivered_sender.is_closed(),
+            "send_fire_and_forget must deliver an already-closed callback sender"
+        );
+
+        ctx.send_local_loopback(dummy_reply_with_tx(tx))
+            .await
+            .unwrap();
+        let (loopback_sender, _, loopback_target) = op_rx.recv().await.unwrap();
+        assert_eq!(loopback_target, None);
+        assert!(
+            loopback_sender.is_closed(),
+            "send_local_loopback must deliver an already-closed callback sender"
         );
     }
 }

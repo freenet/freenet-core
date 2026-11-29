@@ -10,7 +10,7 @@
 //!
 //! The wire-format types, the originator-shared helpers
 //! (`InitialRequest`, `prepare_initial_request`,
-//! `complete_local_subscription`, `wait_for_contract_with_timeout`),
+//! `complete_local_subscription`, `wait_for_contract_with_timeout_for_relay`),
 //! the inbound `Unsubscribe` handler, and
 //! `register_downstream_subscriber` survive here because the
 //! drivers consume them.
@@ -63,41 +63,91 @@ pub(super) const RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 /// Used when a subscription arrives before the contract has been propagated via PUT.
 pub(super) const CONTRACT_WAIT_TIMEOUT_MS: u64 = 2_000;
 
-/// Wait for a contract to become available, using channel-based notification.
+/// Outcome of a local contract presence check in relay subscribe paths.
+pub(super) enum LocalContractWait {
+    /// Contract state is stored locally.
+    Found(ContractKey),
+    /// Contract is not present locally.
+    Missing,
+    /// The contract handler refused or timed out on the query (`ContractQueueFull`
+    /// or `NoEvHandlerResponse` on the relay lane).
+    HandlerOverloaded,
+}
+
+pub(super) async fn has_contract_for_relay(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    originator_loopback: bool,
+) -> Result<LocalContractWait, OpError> {
+    let query = crate::contract::ContractHandlerEvent::GetQuery {
+        instance_id,
+        return_contract_code: false,
+    };
+    let result = if originator_loopback {
+        op_manager
+            .notify_contract_handler_prioritized(query, crate::contract::Priority::ClientLocal)
+            .await
+    } else {
+        op_manager.notify_contract_handler_relay(query).await
+    };
+    let event = match result {
+        Ok(event) => event,
+        Err(crate::contract::ContractError::NoEvHandlerResponse) if !originator_loopback => {
+            return Ok(LocalContractWait::HandlerOverloaded);
+        }
+        Err(err) => return Err(OpError::from(err)),
+    };
+    if let crate::contract::ContractHandlerEvent::GetResponse { key, response } = event {
+        match response {
+            Ok(crate::contract::StoreResponse { state: Some(_), .. }) => {
+                if let Some(key) = key {
+                    return Ok(LocalContractWait::Found(key));
+                }
+            }
+            Err(ref err) if err.is_contract_queue_full() => {
+                return Ok(LocalContractWait::HandlerOverloaded);
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(LocalContractWait::Missing)
+}
+
+/// Wait for a contract to become available locally, using relay-aware handler
+/// queries.
 ///
-/// This handles the race condition where a subscription arrives before the contract
-/// has been propagated via PUT. The flow is:
-/// 1. Fast path: check if contract already exists
-/// 2. Register notification waiter
-/// 3. Check again (handles race between step 1 and 2)
-/// 4. Wait for notification or timeout
-/// 5. Final verification of actual state
-pub(super) async fn wait_for_contract_with_timeout(
+/// Queries the contract handler on `Priority::ClientLocal` for originator
+/// loopback and via [`OpManager::notify_contract_handler_relay`] for remote
+/// peers, short-circuiting immediately without sleeping when the relay lane
+/// refuses or times out on the query.
+pub(super) async fn wait_for_contract_with_timeout_for_relay(
     op_manager: &OpManager,
     instance_id: ContractInstanceId,
     timeout_ms: u64,
-) -> Result<Option<ContractKey>, OpError> {
-    // Fast path - contract already exists
-    if let Some(key) = super::has_contract(op_manager, instance_id).await? {
-        return Ok(Some(key));
+    originator_loopback: bool,
+) -> Result<LocalContractWait, OpError> {
+    match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+        LocalContractWait::Missing => {}
+        other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+            return Ok(other);
+        }
     }
 
-    // Register waiter BEFORE second check to avoid race condition
     let notifier = op_manager.wait_for_contract(instance_id);
 
-    // Check again - contract may have arrived between first check and registration
-    if let Some(key) = super::has_contract(op_manager, instance_id).await? {
-        return Ok(Some(key));
+    match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+        LocalContractWait::Missing => {}
+        other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+            return Ok(other);
+        }
     }
 
-    // Wait for notification or timeout (we don't care which triggers first)
     crate::deterministic_select! {
         _ = notifier => {},
         _ = sleep(Duration::from_millis(timeout_ms)) => {},
     }
 
-    // Always verify actual state - don't trust notification alone
-    super::has_contract(op_manager, instance_id).await
+    has_contract_for_relay(op_manager, instance_id, originator_loopback).await
 }
 
 /// Outcome of [`prepare_initial_request`]: the decision about how to originate
@@ -467,15 +517,18 @@ pub(super) async fn fetch_contract_if_missing(
     op_manager: &OpManager,
     instance_id: ContractInstanceId,
     directed_holder: Option<PeerKeyLocation>,
+    originator_loopback: bool,
 ) -> Result<Option<ContractKey>, OpError> {
-    if let Some(key) = super::has_contract(op_manager, instance_id).await? {
-        return Ok(Some(key));
+    match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+        LocalContractWait::Found(key) => return Ok(Some(key)),
+        LocalContractWait::HandlerOverloaded if !originator_loopback => return Ok(None),
+        LocalContractWait::HandlerOverloaded | LocalContractWait::Missing => {}
     }
 
     // Spawn the sub-op GET. We drop the receiver/transaction — we don't care
     // about the structured `SubOpGetOutcome`, only the side effect of caching
-    // the contract locally. `wait_for_contract_with_timeout` (storage poll +
-    // wait_for_contract channel + timeout) detects arrival.
+    // the contract locally. `wait_for_contract_with_timeout_for_relay` (storage
+    // poll + wait_for_contract channel + timeout) detects arrival.
     match directed_holder {
         // Placement nudge: fetch the body THROUGH the holder, not greedily.
         // A greedy GET toward the key could dead-end at the close non-hosting
@@ -491,7 +544,17 @@ pub(super) async fn fetch_contract_if_missing(
         }
     }
 
-    wait_for_contract_with_timeout(op_manager, instance_id, CONTRACT_WAIT_TIMEOUT_MS).await
+    match wait_for_contract_with_timeout_for_relay(
+        op_manager,
+        instance_id,
+        CONTRACT_WAIT_TIMEOUT_MS,
+        originator_loopback,
+    )
+    .await?
+    {
+        LocalContractWait::Found(key) => Ok(Some(key)),
+        LocalContractWait::Missing | LocalContractWait::HandlerOverloaded => Ok(None),
+    }
 }
 
 /// Finalize an originator-side subscribe success.
@@ -641,7 +704,7 @@ pub(super) async fn finalize_originator_subscribe(
             .get_peer_by_addr(upstream_addr)
     });
     let have_body =
-        match fetch_contract_if_missing(op_manager, *key.id(), directed_fetch_target).await {
+        match fetch_contract_if_missing(op_manager, *key.id(), directed_fetch_target, true).await {
             Ok(Some(_)) => true,
             Ok(None) => {
                 tracing::debug!(
@@ -881,7 +944,16 @@ pub(super) async fn finalize_host_subscribe(
 
     // Fetch BEFORE register (D-ORDER). `directed_holder` routes the fetch through
     // the responding peer when known, else greedy toward the key.
-    let have_body = match fetch_contract_if_missing(op_manager, *key.id(), directed_holder).await {
+    let originator_loopback =
+        Some(requester_addr) == op_manager.ring.connection_manager.get_own_addr();
+    let have_body = match fetch_contract_if_missing(
+        op_manager,
+        *key.id(),
+        directed_holder,
+        originator_loopback,
+    )
+    .await
+    {
         Ok(Some(_)) => true,
         Ok(None) => {
             tracing::debug!(
@@ -1007,6 +1079,21 @@ pub(crate) async fn handle_unsubscribe_inbound(
         "received unsubscribe notification"
     );
 
+    let originator_loopback =
+        source_addr.is_none() || source_addr == op_manager.ring.connection_manager.get_own_addr();
+    let _driver_permit = match source_addr {
+        Some(addr) if !originator_loopback => {
+            match op_manager
+                .relay_driver_admission
+                .try_admit_logged(addr, "unsubscribe")
+            {
+                Ok(permit) => Some(permit),
+                Err(_refusal) => return,
+            }
+        }
+        Some(_) | None => None,
+    };
+
     let sender_peer = source_addr.and_then(|addr| {
         op_manager
             .ring
@@ -1015,13 +1102,21 @@ pub(crate) async fn handle_unsubscribe_inbound(
             .map(|pkl| crate::ring::interest::PeerKey::from(pkl.pub_key))
     });
 
-    let key = match super::has_contract(op_manager, instance_id).await {
-        Ok(Some(key)) => key,
-        Ok(None) => {
+    let key = match has_contract_for_relay(op_manager, instance_id, originator_loopback).await {
+        Ok(LocalContractWait::Found(key)) => key,
+        Ok(LocalContractWait::Missing) => {
             tracing::debug!(
                 tx = %tx,
                 %instance_id,
                 "Contract not found locally, ignoring unsubscribe"
+            );
+            return;
+        }
+        Ok(LocalContractWait::HandlerOverloaded) => {
+            tracing::debug!(
+                tx = %tx,
+                %instance_id,
+                "Contract handler relay lane overloaded, ignoring unsubscribe"
             );
             return;
         }
