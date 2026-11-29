@@ -1120,6 +1120,8 @@ mod tests {
             // but the guard had stopped guarding.
             "UpdateMsg::BroadcastToV2 {",
             "UpdateMsg::BroadcastToStreamingV2 {",
+            "UpdateMsg::OfferState {",
+            "UpdateMsg::OfferResponse {",
         ] {
             assert!(
                 block.contains(variant),

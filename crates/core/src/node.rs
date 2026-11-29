@@ -63,8 +63,9 @@ pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIEN
 // `BROADCAST_STREAM_METRICS` above.
 pub(crate) use network_bridge::p2p_protoc::{
     ANTI_ENTROPY_DIGEST_MIN_VERSION, BROADCAST_TARGET_LIST_MIN_VERSION,
-    HASH_FIRST_SUMMARIES_MIN_VERSION, QUIC_NATIVE_MIN_VERSION, SUMMARY_FIRST_PUT_MIN_VERSION,
-    version_supports_anti_entropy_digests, version_supports_broadcast_target_list,
+    HASH_BEFORE_STREAM_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION, QUIC_NATIVE_MIN_VERSION,
+    SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_anti_entropy_digests,
+    version_supports_broadcast_target_list, version_supports_hash_before_stream,
     version_supports_hash_first_summaries, version_supports_summary_first_put,
 };
 // The visited-peers bloom gates its index check on the handshake floor (#5994).
@@ -80,6 +81,9 @@ pub(crate) use network_bridge::p2p_protoc::ANTI_ENTROPY_DIGEST_SHIPPED_IN;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use network_bridge::p2p_protoc::BROADCAST_TARGET_LIST_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::HASH_BEFORE_STREAM_SHIPPED_IN;
 #[cfg(test)]
 pub(crate) use network_bridge::p2p_protoc::HASH_FIRST_SHIPPED_IN;
 #[cfg(test)]
@@ -532,6 +536,10 @@ pub struct NodeConfig {
     /// ([`ANTI_ENTROPY_DIGEST_MIN_VERSION`], #5157). `None` in production.
     #[serde(skip)]
     pub(crate) anti_entropy_digest_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the hash-before-stream version floor
+    /// ([`HASH_BEFORE_STREAM_MIN_VERSION`]). `None` in production.
+    #[serde(skip)]
+    pub(crate) hash_before_stream_floor_override: Option<(u8, u8, u16)>,
     /// Simulation-only: the protocol version this node advertises in its
     /// transport handshakes instead of the real one, so a simulation can
     /// emulate an older peer (`SimNetwork::with_node_advertised_version`).
@@ -971,6 +979,7 @@ impl NodeConfig {
             ack_version_floor_override: None,
             broadcast_target_list_floor_override: None,
             anti_entropy_digest_floor_override: None,
+            hash_before_stream_floor_override: None,
             advertised_version_override: None,
             quic_native_floor_override: None,
             native_connect_override: None,
@@ -2001,8 +2010,68 @@ where
                     | update::UpdateMsg::RequestUpdateStreaming { key, .. }
                     | update::UpdateMsg::BroadcastToStreaming { key, .. }
                     | update::UpdateMsg::BroadcastToV2 { key, .. }
-                    | update::UpdateMsg::BroadcastToStreamingV2 { key, .. } => *key,
+                    | update::UpdateMsg::BroadcastToStreamingV2 { key, .. }
+                    | update::UpdateMsg::OfferState { key, .. }
+                    | update::UpdateMsg::OfferResponse { key, .. } => *key,
                 };
+
+                // Phase 7 ban-list gate. Runs BEFORE offer control handling and
+                // the rate limiter so a banned contract's traffic doesn't even
+                // touch offer admission or the per-(sender, contract) window.
+                if op_manager.ring.contract_ban_list.is_banned(key.id()) {
+                    tracing::debug!(
+                        tx = %op.id(),
+                        %key,
+                        %sender_addr,
+                        phase = "update_dispatch_banned_drop",
+                        "UPDATE dispatch: dropping request for banned contract"
+                    );
+                    return Ok(());
+                }
+
+                // Hash-before-stream control variants (`OfferState` /
+                // `OfferResponse`) are handled BEFORE the payload rate limiter
+                // and `contract_merge_budget`:
+                // - Charging `OfferState` to `UpdateClass::Broadcast` would
+                //   stamp `(sender, key)` with the 20 ms `MIN_BROADCAST_INTERVAL`
+                //   and cause the immediate follow-up `BroadcastToStreaming*` or
+                //   downgraded inline `BroadcastTo*` on fast (<20 ms) links to
+                //   self-throttle and emit spurious `ResyncRequest`s.
+                // - `OfferResponse` performs no merge and is gated by O(1)
+                //   membership in our bounded `StreamOfferRegistry` (checked
+                //   before cloning); `OfferState` is gated by its own per-peer,
+                //   global, per-(peer, contract) interval, reply-rate, and
+                //   in-flight size guards inside `StreamOfferRegistry`.
+                match op {
+                    update::UpdateMsg::OfferState {
+                        id,
+                        key,
+                        state_hash,
+                        ..
+                    } => {
+                        update::stream_offer::handle_inbound_offer_state(
+                            op_manager.clone(),
+                            *id,
+                            *key,
+                            *state_hash,
+                            sender_addr,
+                        );
+                        return Ok(());
+                    }
+                    update::UpdateMsg::OfferResponse { id, key, decision } => {
+                        let _ =
+                            op_manager
+                                .stream_offers
+                                .resolve_ref(*id, sender_addr, *key, decision);
+                        return Ok(());
+                    }
+                    update::UpdateMsg::RequestUpdate { .. }
+                    | update::UpdateMsg::BroadcastTo { .. }
+                    | update::UpdateMsg::RequestUpdateStreaming { .. }
+                    | update::UpdateMsg::BroadcastToStreaming { .. }
+                    | update::UpdateMsg::BroadcastToV2 { .. }
+                    | update::UpdateMsg::BroadcastToStreamingV2 { .. } => {}
+                }
 
                 // Which budget this message is charged against (#5510).
                 // Matched exhaustively, and the four broadcast opcodes map
@@ -2029,22 +2098,16 @@ where
                     | update::UpdateMsg::BroadcastToStreamingV2 { .. } => {
                         crate::ring::update_rate_limit::UpdateClass::Broadcast
                     }
+                    update::UpdateMsg::OfferState { .. }
+                    | update::UpdateMsg::OfferResponse { .. } => {
+                        tracing::warn!(
+                            tx = %op.id(),
+                            %sender_addr,
+                            "unexpected offer control message reached rate limiter; ignoring"
+                        );
+                        return Ok(());
+                    }
                 };
-
-                // Phase 7 ban-list gate. Runs BEFORE the rate limiter
-                // so a banned contract's traffic doesn't even count
-                // against the per-(sender, contract) window — keeps
-                // the rate limiter's signal-to-noise high.
-                if op_manager.ring.contract_ban_list.is_banned(key.id()) {
-                    tracing::debug!(
-                        tx = %op.id(),
-                        %key,
-                        %sender_addr,
-                        phase = "update_dispatch_banned_drop",
-                        "UPDATE dispatch: dropping request for banned contract"
-                    );
-                    return Ok(());
-                }
 
                 let rate_decision = op_manager.ring.update_rate_limiter.check_and_record(
                     sender_addr,
@@ -2480,6 +2543,15 @@ where
                                 "UPDATE relay dispatch: start_relay_broadcast_to_streaming (v2) failed"
                             );
                         }
+                        return Ok(());
+                    }
+                    update::UpdateMsg::OfferState { .. }
+                    | update::UpdateMsg::OfferResponse { .. } => {
+                        tracing::warn!(
+                            tx = %op.id(),
+                            %sender_addr,
+                            "unexpected offer control message reached relay dispatch; ignoring"
+                        );
                         return Ok(());
                     }
                 }

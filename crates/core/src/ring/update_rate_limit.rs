@@ -1966,6 +1966,17 @@ mod tests {
             );
         }
 
+        // Offer control variants (`OfferState`, `OfferResponse`) are handled
+        // before `update_rate_limiter` by `StreamOfferRegistry`'s dedicated
+        // admission guards so they never self-throttle the follow-up stream
+        // within the 20 ms broadcast window or emit spurious `ResyncRequest`s.
+        for opcode in ["UpdateMsg::OfferState{..}", "UpdateMsg::OfferResponse{..}"] {
+            assert!(
+                body.contains(opcode),
+                "classifier must explicitly match `{opcode}` as unreachable after early dispatch"
+            );
+        }
+
         // A `_ =>` is only the most obvious way to smuggle in a catch-all.
         // `other => UpdateClass::Broadcast` and `_ if cond =>` both defeat a
         // bare `!contains("_=>")` while doing exactly the damage this pin
@@ -1981,8 +1992,8 @@ mod tests {
 
         let variants = body.matches("UpdateMsg::").count();
         assert_eq!(
-            variants, 6,
-            "the classifier must name all six UpdateMsg variants explicitly, found \
+            variants, 8,
+            "the classifier must name all eight UpdateMsg variants explicitly, found \
              {variants}. Fewer means a variant is being matched by something other \
              than its own name — which is a catch-all however it is spelled"
         );
@@ -1993,9 +2004,9 @@ mod tests {
         // needing to enumerate them.
         let arms = body.matches("=>").count();
         assert_eq!(
-            arms, 2,
-            "expected exactly two arms (Request and Broadcast), found {arms}; a \
-             third arm is a catch-all or an unintended reclassification"
+            arms, 3,
+            "expected exactly three arms (Request, Broadcast, and early-returned Offer control), \
+             found {arms}; an extra arm is a catch-all or an unintended reclassification"
         );
         for (i, _) in body.match_indices("=>") {
             let preceding = &body[..i];
@@ -3355,6 +3366,8 @@ mod tests {
             // but the guard had stopped guarding.
             "UpdateMsg::BroadcastToV2 {",
             "UpdateMsg::BroadcastToStreamingV2 {",
+            "UpdateMsg::OfferState {",
+            "UpdateMsg::OfferResponse {",
         ] {
             assert!(
                 block.contains(variant),

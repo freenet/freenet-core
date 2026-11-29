@@ -14,6 +14,7 @@ pub(crate) mod op_ctx_task;
 pub(crate) mod pending_broadcast;
 pub(crate) mod propagation_stats;
 pub(crate) mod recent_requests;
+pub(crate) mod stream_offer;
 pub(crate) mod verify_soon;
 
 use freenet_stdlib::prelude::*;
@@ -1781,6 +1782,29 @@ mod messages {
             total_size: u64,
             covered: crate::ring::broadcast_coverage::CoveredPeers,
         },
+
+        /// Compact pre-stream offer (`IHAVE`) sent before a large full-state
+        /// broadcast (`> streaming_threshold`, non-forced) to a peer at or
+        /// above [`crate::node::HASH_BEFORE_STREAM_MIN_VERSION`].
+        ///
+        /// Carries no originator target list (preserving the #5147 security
+        /// rule that only payload-bearing broadcast variants carry one).
+        OfferState {
+            id: Transaction,
+            key: ContractKey,
+            /// `blake3` digest of the offered full state bytes.
+            state_hash: [u8; 32],
+            /// Uncompressed full state size in bytes.
+            total_size: u64,
+        },
+
+        /// Receiver's response to [`Self::OfferState`]. Gated by
+        /// [`crate::node::HASH_BEFORE_STREAM_MIN_VERSION`].
+        OfferResponse {
+            id: Transaction,
+            key: ContractKey,
+            decision: crate::operations::update::stream_offer::OfferDecision,
+        },
     }
 
     impl InnerMessage for UpdateMsg {
@@ -1791,7 +1815,9 @@ mod messages {
                 | UpdateMsg::RequestUpdateStreaming { id, .. }
                 | UpdateMsg::BroadcastToStreaming { id, .. }
                 | UpdateMsg::BroadcastToV2 { id, .. }
-                | UpdateMsg::BroadcastToStreamingV2 { id, .. } => id,
+                | UpdateMsg::BroadcastToStreamingV2 { id, .. }
+                | UpdateMsg::OfferState { id, .. }
+                | UpdateMsg::OfferResponse { id, .. } => id,
             }
         }
 
@@ -1802,7 +1828,9 @@ mod messages {
                 | UpdateMsg::RequestUpdateStreaming { key, .. }
                 | UpdateMsg::BroadcastToStreaming { key, .. }
                 | UpdateMsg::BroadcastToV2 { key, .. }
-                | UpdateMsg::BroadcastToStreamingV2 { key, .. } => Some(Location::from(key.id())),
+                | UpdateMsg::BroadcastToStreamingV2 { key, .. }
+                | UpdateMsg::OfferState { key, .. }
+                | UpdateMsg::OfferResponse { key, .. } => Some(Location::from(key.id())),
             }
         }
     }
@@ -1832,6 +1860,12 @@ mod messages {
                         "BroadcastToStreamingV2(id: {id}, stream: {stream_id}, covered: {})",
                         covered.len()
                     )
+                }
+                UpdateMsg::OfferState { id, total_size, .. } => {
+                    write!(f, "OfferState(id: {id}, total_size: {total_size})")
+                }
+                UpdateMsg::OfferResponse { id, decision, .. } => {
+                    write!(f, "OfferResponse(id: {id}, decision: {decision:?})")
                 }
             }
         }
@@ -1907,10 +1941,13 @@ mod tests {
                 UpdateMsg::BroadcastToStreaming { .. } => 3,
                 UpdateMsg::BroadcastToV2 { .. } => 4,
                 UpdateMsg::BroadcastToStreamingV2 { .. } => 5,
+                UpdateMsg::OfferState { .. } => 6,
+                UpdateMsg::OfferResponse { .. } => 7,
             }
         }
 
         use crate::message::DeltaOrFullState;
+        use crate::operations::update::stream_offer::OfferDecision;
         use crate::ring::broadcast_coverage::CoveredPeers;
         use crate::transport::StreamId;
 
@@ -1921,7 +1958,7 @@ mod tests {
 
         let id = Transaction::new::<UpdateMsg>();
         let key = make_contract_key(1);
-        let expected: [(u32, UpdateMsg); 6] = [
+        let expected: [(u32, UpdateMsg); 8] = [
             (
                 0,
                 UpdateMsg::RequestUpdate {
@@ -1976,6 +2013,23 @@ mod tests {
                     key,
                     total_size: 1,
                     covered: CoveredPeers::empty(),
+                },
+            ),
+            (
+                6,
+                UpdateMsg::OfferState {
+                    id,
+                    key,
+                    state_hash: [0xAB; 32],
+                    total_size: 65_536,
+                },
+            ),
+            (
+                7,
+                UpdateMsg::OfferResponse {
+                    id,
+                    key,
+                    decision: OfferDecision::AlreadyHave,
                 },
             ),
         ];

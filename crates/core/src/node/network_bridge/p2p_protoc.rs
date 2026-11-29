@@ -1239,6 +1239,34 @@ pub(crate) fn version_supports_anti_entropy_digests(
     remote.is_some_and(|v| v >= floor)
 }
 
+/// Has hash-before-stream (`UpdateMsg::OfferState` / `UpdateMsg::OfferResponse`)
+/// actually shipped, and in which release?
+///
+/// Guarded by `hash_before_stream_floor_tracks_the_shipping_release`: `None`
+/// means [`HASH_BEFORE_STREAM_MIN_VERSION`] is a prediction that must stay
+/// strictly above the current crate version; `Some(v)` means it shipped in `v`,
+/// which must equal the floor. Write the literal release tuple when shipping.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const HASH_BEFORE_STREAM_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+
+/// Version floor for hash-before-stream (`UpdateMsg::OfferState` /
+/// `UpdateMsg::OfferResponse`) on large full-state broadcasts (`> 64 KiB`).
+///
+/// Below this floor, a peer has no variant indices 6 and 7 on `UpdateMsg` and
+/// would close the connection on bincode decode failure. Fail-closed on unknown
+/// or pre-floor versions; fallback is normal `BroadcastToStreaming` /
+/// `BroadcastToStreamingV2`.
+pub(crate) const HASH_BEFORE_STREAM_MIN_VERSION: (u8, u8, u16) = (0, 2, 168);
+
+/// Pure version gate for hash-before-stream: `true` iff `remote` is known
+/// (`Some`) and at least `floor`. Fail-closed on `None`.
+pub(crate) fn version_supports_hash_before_stream(
+    remote: Option<(u8, u8, u16)>,
+    floor: (u8, u8, u16),
+) -> bool {
+    remote.is_some_and(|v| v >= floor)
+}
+
 use crate::operations::connect::native::NativeWire;
 
 /// Version floor for the QUIC-native fields of `ConnectMsg` (#5940): the
@@ -1374,6 +1402,9 @@ impl P2pConnManager {
         // A native connection held beside the entry belongs to its session:
         // it must never be promoted onto a later entry at this address.
         self.held_native.remove(&addr);
+        // Wake any outbound hash-before-stream offers awaiting this peer so
+        // they fall back immediately instead of waiting out the 2s offer timeout.
+        self.bridge.op_manager.stream_offers.cancel_peer(addr);
         #[cfg(any(test, feature = "testing"))]
         if removed.is_some() {
             self.trace_transport(addr, None);
