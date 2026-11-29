@@ -412,7 +412,11 @@ impl HttpClientApi {
                 "/contract/{key}",
                 axum::routing::get(home_page::contract_detail),
             )
-            // Applies to the four dashboard routes above only.
+            .route(
+                "/dashboard-assets/{file}",
+                axum::routing::get(home_page::dashboard_asset),
+            )
+            // Applies to the dashboard routes above only.
             .route_layer(axum::middleware::from_fn(require_trusted_host))
             // Notification service worker, served at the origin root so its
             // default scope (`/`) covers every contract shell page. The shell

@@ -7,19 +7,13 @@ a.header-title:hover {
   opacity: 0.8;
 }
 a.header-title {
-  background: linear-gradient(
-    135deg,
-    var(--accent-light) 0%,
-    var(--accent-primary) 50%,
-    var(--accent-dark) 100%
-  );
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-  font-family: var(--font-mono);
+  /* Solid Inter 600, -0.025em: the design language's proposed wordmark,
+   * as on freenet.org. Was gradient-filled monospace. */
+  color: var(--fn-text);
+  font-family: var(--font-sans);
   font-weight: 600;
   font-size: 1.1rem;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
 }
 .header-sep {
   color: var(--text-muted);
@@ -34,7 +28,7 @@ a.header-title {
 }
 .info-label {
   color: var(--text-secondary);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-weight: 500;
   text-transform: uppercase;
   font-size: 0.75rem;
@@ -49,7 +43,7 @@ a.header-title {
 .chart-section h3 {
   font-size: 0.8rem;
   color: var(--text-secondary);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-weight: 500;
   text-transform: uppercase;
   margin-bottom: 0.5rem;
@@ -93,7 +87,7 @@ a.header-title {
   overflow-x: auto;
 }
 .tab-label {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.75rem;
   font-weight: 500;
   text-transform: uppercase;
@@ -133,7 +127,7 @@ a.header-title {
   text-align: center;
 }
 .tab-label.tab-active .tab-count {
-  background: rgba(10, 186, 181, 0.15);
+  background: color-mix(in srgb, var(--fn-accent) 15%, transparent);
   color: var(--accent-primary);
 }
 .tab-panel {
@@ -152,7 +146,7 @@ a.header-title {
   border-radius: 6px;
   color: var(--text-muted);
   font-size: 0.8rem;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 
 /* What one chart's window holds, under the chart. */
@@ -180,7 +174,7 @@ a.header-title {
 }
 details.diag summary {
   cursor: pointer;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.78rem;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -253,7 +247,7 @@ details.diag .info-grid {
   padding: 0.75rem 0.9rem;
 }
 .tile .k {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.72rem;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -290,7 +284,7 @@ details.diag .info-grid {
   color: var(--text-secondary);
 }
 .chart-title {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.75rem;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -359,7 +353,7 @@ svg.mchart .baseline {
 /* Other peers' dots: a step lighter than secondary text on the dark ground,
    where --text-secondary at reduced opacity all but disappeared. */
 :root {
-  --chart-dot: #b8babe;
+  --chart-dot: var(--fn-muted);
 }
 [data-theme='light'] {
   --chart-dot: var(--text-secondary);

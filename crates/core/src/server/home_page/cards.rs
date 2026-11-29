@@ -1178,13 +1178,13 @@ pub fn build_ring_svg(
     // === Background rings ===
     write!(
         svg,
-        "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r_outer}\" fill=\"none\" stroke=\"#363c4a\" stroke-width=\"1\"/>"
+        "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r_outer}\" class=\"ring-track\"/>"
     )
     .ok();
     if has_inner_ring {
         write!(
             svg,
-            "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r_inner}\" fill=\"none\" stroke=\"#363c4a\" stroke-width=\"1\"/>"
+            "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r_inner}\" class=\"ring-track\"/>"
         )
         .ok();
     }
@@ -1218,14 +1218,14 @@ pub fn build_ring_svg(
     // === Ring labels at top ===
     write!(
         svg,
-        "<text x=\"{cx}\" y=\"{y:.1}\" text-anchor=\"middle\" fill=\"#6b7280\" font-family=\"monospace\" font-size=\"9\" letter-spacing=\"0.18em\">PEERS</text>",
+        "<text x=\"{cx}\" y=\"{y:.1}\" text-anchor=\"middle\" class=\"ring-label\">PEERS</text>",
         y = cy - r_outer - 8.0,
     )
     .ok();
     if has_inner_ring {
         write!(
             svg,
-            "<text x=\"{cx}\" y=\"{y:.1}\" text-anchor=\"middle\" fill=\"#6b7280\" font-family=\"monospace\" font-size=\"9\" letter-spacing=\"0.18em\">CONTRACTS</text>",
+            "<text x=\"{cx}\" y=\"{y:.1}\" text-anchor=\"middle\" class=\"ring-label\">CONTRACTS</text>",
             y = cy - r_inner - 8.0,
         )
         .ok();
@@ -1237,7 +1237,8 @@ pub fn build_ring_svg(
     // Stroke width scales with total bytes transferred to this peer,
     // giving a visual "data flow" indication.  Floor at 0.6 so even
     // idle peers are visible; ceiling at 3.0 for the busiest peer.
-    // Gateways get a warm amber arc, regular peers a teal one.
+    // Gateway arcs and peer arcs are told apart by class (see style.css):
+    // colours come from the design-language tokens so they follow the theme.
     if let Some((ox, oy)) = own_xy {
         // Find max transfer for relative scaling
         let max_xfer = peers
@@ -1251,15 +1252,15 @@ pub fn build_ring_svg(
                 let (px, py) = loc_to_xy(ploc, r_outer);
                 let total = p.bytes_sent.saturating_add(p.bytes_received);
                 let sw = 0.6 + 2.4 * (total as f64 / max_xfer as f64);
-                let (stroke, opacity) = if p.is_gateway {
-                    ("#f0a030", 0.55)
+                let class = if p.is_gateway {
+                    "ring-arc ring-arc-gw"
                 } else {
-                    ("#0abab5", 0.45)
+                    "ring-arc"
                 };
                 let path = curve_path(ox, oy, px, py, 0.55);
                 write!(
                     svg,
-                    "<path d=\"{path}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" stroke-opacity=\"{opacity}\" stroke-linecap=\"round\"/>"
+                    "<path d=\"{path}\" class=\"{class}\" stroke-width=\"{sw:.1}\"/>"
                 )
                 .ok();
             }
@@ -1306,11 +1307,10 @@ pub fn build_ring_svg(
         // key_full vs instance_id mismatch.
         let loc = hash_to_loc(&c.instance_id);
         let (kx, ky) = loc_to_xy(loc, r_inner);
-        // Dim teal dot — same brand color as YOU but smaller and
-        // translucent so flagged dots stand out by contrast.
+        // Small translucent dot so flagged contracts stand out by contrast.
         write!(
             svg,
-            "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.5\" fill=\"#43c178\" fill-opacity=\"0.45\"><title>{title}</title></circle>",
+            "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.5\" class=\"ring-hosted\"><title>{title}</title></circle>",
             x = kx,
             y = ky,
             title = html_escape(&format!("{} (hosted)", &c.key_short)),
@@ -1323,12 +1323,15 @@ pub fn build_ring_svg(
         for c in &gov.contracts {
             let loc = hash_to_loc(&c.instance_id);
             let (kx, ky) = loc_to_xy(loc, r_inner);
-            let (fill, glow) = match c.state {
-                network_status::GovernanceStateSnapshot::Normal => ("#43c178", false),
-                network_status::GovernanceStateSnapshot::Borderline => ("#ffb610", false),
-                network_status::GovernanceStateSnapshot::WouldEvict => ("#ff8a3d", true),
-                network_status::GovernanceStateSnapshot::Evicted => ("#ff667a", true),
-                network_status::GovernanceStateSnapshot::Banned => ("#d33682", true),
+            // One class per state; style.css maps each to a token. Flagged
+            // states used to add a drop-shadow glow; the design language rules
+            // glow out, so size and shape (below) carry the emphasis instead.
+            let state_class = match c.state {
+                network_status::GovernanceStateSnapshot::Normal => "ring-gov-normal",
+                network_status::GovernanceStateSnapshot::Borderline => "ring-gov-borderline",
+                network_status::GovernanceStateSnapshot::WouldEvict => "ring-gov-wouldevict",
+                network_status::GovernanceStateSnapshot::Evicted => "ring-gov-evicted",
+                network_status::GovernanceStateSnapshot::Banned => "ring-gov-banned",
             };
             // Flagged contracts get a curve from YOU into the inner
             // ring + a small label of the short instance id. Normal
@@ -1340,7 +1343,7 @@ pub fn build_ring_svg(
                     let path = curve_path(ox, oy, kx, ky, 0.6);
                     write!(
                         svg,
-                        "<path d=\"{path}\" fill=\"none\" stroke=\"{fill}\" stroke-width=\"1.4\" stroke-opacity=\"0.7\"/>"
+                        "<path d=\"{path}\" class=\"ring-gov-arc {state_class}\"/>"
                     )
                     .ok();
                 }
@@ -1350,14 +1353,9 @@ pub fn build_ring_svg(
             // ring surfaces flagged contracts first.
             let size_px = if is_flagged { 6.0 } else { 3.0 };
             let opacity = if is_flagged { "1.0" } else { "0.55" };
-            let glow_attr = if glow {
-                "filter=\"drop-shadow(0 0 3px currentColor)\""
-            } else {
-                ""
-            };
             write!(
                 svg,
-                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{size_px:.1}\" height=\"{size_px:.1}\" fill=\"{fill}\" fill-opacity=\"{opacity}\" {glow_attr}><title>{title}</title></rect>",
+                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{size_px:.1}\" height=\"{size_px:.1}\" class=\"ring-gov-dot {state_class}\" fill-opacity=\"{opacity}\"><title>{title}</title></rect>",
                 x = kx - size_px / 2.0,
                 y = ky - size_px / 2.0,
                 title = html_escape(&format!("{} ({:?})", c.instance_id_short, c.state)),
@@ -1370,7 +1368,7 @@ pub fn build_ring_svg(
                 let (lx, ly) = loc_to_xy(loc, label_loc_r);
                 write!(
                     svg,
-                    "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"{fill}\" font-family=\"monospace\" font-size=\"9\" font-weight=\"500\">{label}</text>",
+                    "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" dominant-baseline=\"middle\" class=\"ring-gov-label {state_class}\">{label}</text>",
                     label = html_escape(&c.instance_id_short),
                 )
                 .ok();
@@ -1382,13 +1380,19 @@ pub fn build_ring_svg(
     for p in peers {
         if let Some(loc) = p.location {
             let (px, py) = loc_to_xy(loc, r_outer);
-            let fill = if p.is_gateway { "#ffb610" } else { "#66d9ff" };
+            // Gateways are ordinary peers on the same ring, set apart by a
+            // hollow drawn marker rather than a separate colour.
+            let class = if p.is_gateway {
+                "ring-peer ring-peer-gw"
+            } else {
+                "ring-peer"
+            };
             let kind = if p.is_gateway { "Gateway" } else { "Peer" };
             let addr = p.address.to_string();
             let title = format!("{kind} {addr} (loc {loc:.4})");
             write!(
                 svg,
-                "<a href=\"/peer/{href}\" class=\"ring-peer-link\"><title>{title}</title><circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"4\" fill=\"{fill}\"/></a>",
+                "<a href=\"/peer/{href}\" class=\"ring-peer-link\"><title>{title}</title><circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"4\" class=\"{class}\"/></a>",
                 href = html_escape(&addr),
                 title = html_escape(&title),
             )
@@ -1401,7 +1405,7 @@ pub fn build_ring_svg(
         let (ox, oy) = loc_to_xy(own_loc, r_outer);
         write!(
             svg,
-            "<g class=\"ring-self\"><title>You (loc {own_loc:.4})</title><circle cx=\"{ox:.1}\" cy=\"{oy:.1}\" r=\"6\" fill=\"#43c178\" stroke=\"#ebecf0\" stroke-width=\"1.5\" class=\"you-dot\"/><text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" fill=\"#43c178\" font-family=\"monospace\" font-size=\"9\" font-weight=\"500\" letter-spacing=\"0.05em\">YOU</text></g>",
+            "<g class=\"ring-self\"><title>You (loc {own_loc:.4})</title><circle cx=\"{ox:.1}\" cy=\"{oy:.1}\" r=\"6\" class=\"you-dot\"/><text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" class=\"you-label\">YOU</text></g>",
             lx = ox,
             ly = oy + 18.0,
         )
