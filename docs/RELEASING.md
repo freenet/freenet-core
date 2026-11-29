@@ -375,9 +375,10 @@ Current wire-gated floors:
   the companion catching the floor being lowered onto a pre-variant release.
 
 - `HASH_BEFORE_STREAM_MIN_VERSION` in
-  `crates/core/src/node/network_bridge/p2p_protoc.rs` (hash-before-stream
-  `UpdateMsg::OfferState` / `UpdateMsg::OfferResponse` for large full-state
-  broadcasts strictly above `streaming_threshold`).
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (hash-before-send
+  `UpdateMsg::OfferState` / `UpdateMsg::OfferResponse` for full-state
+  broadcasts at or above `OFFER_STATE_MIN_SIZE` (8 KiB) or above
+  `streaming_threshold`).
 
   Set to **`(0, 2, 168)`** and FROZEN (shipping `UpdateMsg::OfferState` and
   `UpdateMsg::OfferResponse` in `v0.2.168`).

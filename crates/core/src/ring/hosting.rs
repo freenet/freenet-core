@@ -652,6 +652,22 @@ impl ReceivingUpdatesSource {
     }
 }
 
+/// Maximum number of per-contract `blake3` digests retained in
+/// [`HostingManager::state_blake3_cache`]. Each entry is ~64 bytes (under 1 MiB
+/// total at capacity) and covers far more contracts than any single node hosts.
+pub(crate) const STATE_BLAKE3_CACHE_CAPACITY: usize = 8_192;
+
+/// Opaque monotonic coherence token for [`HostingManager::state_blake3_cache`].
+///
+/// Pairs a contract's `state_generation` write counter with a monotonic
+/// lifecycle epoch so distinct lifecycles (such as `gen 1 -> evict/forget ->
+/// gen 0 -> re-PUT -> gen 1` or `gen 0 -> evict`) can never share a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateHashToken {
+    write_gen: u64,
+    epoch: u64,
+}
+
 /// Manages contract hosting and subscription state.
 ///
 /// # Subscription Model
@@ -780,7 +796,42 @@ pub(crate) struct HostingManager {
     /// race this token closes (the driver-side `host_contract` re-mark
     /// of a freshly-PUT contract runs after `PutQuery.await` returns,
     /// so the existing `is_hosting_contract` check is not sufficient).
-    state_generation: DashMap<ContractKey, u64>,
+    /// Tracks `(write_generation, lifecycle_epoch)` per contract.
+    ///
+    /// `write_generation` starts at 1 on the first write and restarts at 1
+    /// after `forget_state_generation` (preserving `EvictContract` and
+    /// `test_state_generation_lifecycle` semantics). `lifecycle_epoch` is
+    /// drawn from `next_state_lifecycle_epoch` on first insert and advanced on
+    /// `invalidate_state_blake3` / `record_state_removed` so two lifecycles
+    /// can never share a [`StateHashToken`].
+    state_generation: DashMap<ContractKey, (u64, u64)>,
+
+    /// Monotonic allocator for per-contract `lifecycle_epoch` values stored in
+    /// `state_generation`. Starts at 1 so non-zero epochs never collide with
+    /// initial `zero_gen_invalidation_epoch`.
+    next_state_lifecycle_epoch: AtomicU64,
+
+    /// Monotonic epoch stamped onto [`StateHashToken`] for contracts not yet
+    /// present in `state_generation` (`write_gen == 0`, e.g. disk-loaded on
+    /// restart or `MockRuntime` writes). Incremented on `forget_state_generation`
+    /// and on `invalidate_state_blake3` for zero-gen contracts so a concurrent
+    /// eviction or mock write invalidates any in-flight zero-gen hash without
+    /// affecting live `write_gen >= 1` entries of unrelated contracts.
+    zero_gen_invalidation_epoch: AtomicU64,
+
+    /// Bounded O(1) LRU cache mapping `ContractInstanceId` -> `(StateHashToken, blake3_hash)`
+    /// for committed contract states. Invalidated on every `bump_state_generation`,
+    /// `forget_state_generation`, `record_state_removed`, and `invalidate_state_blake3`,
+    /// and verified against the live [`StateHashToken`] under this mutex on both
+    /// reads and writes so stale async hashes can never poison a newer write.
+    ///
+    /// Lock ordering: ALWAYS acquire `state_blake3_cache` BEFORE touching
+    /// `state_generation` (never acquire `state_blake3_cache` while holding a
+    /// `state_generation` DashMap shard guard), and NEVER acquire
+    /// `hosting_cache`, subscription locks, or `disk_tracker` while holding
+    /// `state_blake3_cache`.
+    state_blake3_cache:
+        parking_lot::Mutex<lru::LruCache<ContractInstanceId, (StateHashToken, [u8; 32])>>,
 
     /// Retry queue for contracts whose `EvictContract` could not be
     /// completed at the original eviction time. Maps contract key →
@@ -924,6 +975,16 @@ impl HostingManager {
             )),
             storage: RwLock::new(None),
             state_generation: DashMap::new(),
+            next_state_lifecycle_epoch: AtomicU64::new(1),
+            zero_gen_invalidation_epoch: AtomicU64::new(0),
+            state_blake3_cache: parking_lot::Mutex::new(lru::LruCache::new(
+                const {
+                    match std::num::NonZeroUsize::new(STATE_BLAKE3_CACHE_CAPACITY) {
+                        Some(n) => n,
+                        None => panic!("STATE_BLAKE3_CACHE_CAPACITY must be non-zero"),
+                    }
+                },
+            )),
             pending_reclamation: std::sync::Arc::new(Default::default()),
             phantom_repair: DashMap::new(),
             disk_tracker: RwLock::new(None),
@@ -948,31 +1009,128 @@ impl HostingManager {
     /// callouts in `contract/executor/runtime.rs`.
     pub(crate) fn bump_state_generation(&self, key: &ContractKey) -> u64 {
         use dashmap::mapref::entry::Entry;
-        match self.state_generation.entry(*key) {
+        let mut cache = self.state_blake3_cache.lock();
+        let next = match self.state_generation.entry(*key) {
             Entry::Occupied(mut e) => {
-                let next = e.get().saturating_add(1);
-                *e.get_mut() = next;
+                let next = e.get().0.saturating_add(1);
+                e.get_mut().0 = next;
                 next
             }
             Entry::Vacant(e) => {
-                e.insert(1);
+                let epoch = self
+                    .next_state_lifecycle_epoch
+                    .fetch_add(1, Ordering::AcqRel);
+                e.insert((1, epoch));
                 1
             }
-        }
+        };
+        cache.pop(key.id());
+        next
     }
 
     /// Read the current state-write generation for `key` (0 if never written).
     pub(crate) fn state_generation(&self, key: &ContractKey) -> u64 {
         self.state_generation
             .get(key)
-            .map(|v| *v.value())
+            .map(|v| v.value().0)
             .unwrap_or(0)
+    }
+
+    /// Capture the current monotonic [`StateHashToken`] for `key`.
+    pub(crate) fn state_hash_token(&self, key: &ContractKey) -> StateHashToken {
+        match self.state_generation.get(key) {
+            Some(v) => StateHashToken {
+                write_gen: v.value().0,
+                epoch: v.value().1,
+            },
+            None => StateHashToken {
+                write_gen: 0,
+                epoch: self.zero_gen_invalidation_epoch.load(Ordering::Acquire),
+            },
+        }
     }
 
     /// Remove the generation entry for `key`. Called after a successful disk
     /// reclamation so the map does not grow unbounded.
     pub(crate) fn forget_state_generation(&self, key: &ContractKey) {
+        let mut cache = self.state_blake3_cache.lock();
         self.state_generation.remove(key);
+        self.zero_gen_invalidation_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        cache.pop(key.id());
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `key` if it matches the
+    /// current [`StateHashToken`]. Drops and ignores any stale entry.
+    pub(crate) fn cached_state_blake3(&self, key: &ContractKey) -> Option<[u8; 32]> {
+        let mut cache = self.state_blake3_cache.lock();
+        let live_token = self.state_hash_token(key);
+        let entry = cache.get(key.id()).copied()?;
+        if entry.0 == live_token {
+            Some(entry.1)
+        } else {
+            cache.pop(key.id());
+            None
+        }
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `key` only if both the
+    /// live [`StateHashToken`] and the cached entry match `expected_token`.
+    pub(crate) fn cached_state_blake3_for_token(
+        &self,
+        key: &ContractKey,
+        expected_token: StateHashToken,
+    ) -> Option<[u8; 32]> {
+        let mut cache = self.state_blake3_cache.lock();
+        let live_token = self.state_hash_token(key);
+        if live_token != expected_token {
+            return None;
+        }
+        let entry = cache.get(key.id()).copied()?;
+        if entry.0 == expected_token {
+            Some(entry.1)
+        } else {
+            cache.pop(key.id());
+            None
+        }
+    }
+
+    /// Insert a `blake3` digest for `key` captured at `expected_token`.
+    ///
+    /// No-op if the contract is no longer hosted or in use, or if a concurrent
+    /// state write, eviction, or invalidation moved [`StateHashToken`] past
+    /// `expected_token`.
+    pub(crate) fn cache_state_blake3(
+        &self,
+        key: &ContractKey,
+        expected_token: StateHashToken,
+        hash: [u8; 32],
+    ) {
+        // Check hosting/in-use before taking `state_blake3_cache` so we preserve
+        // strict lock ordering (never nest hosting/subscription locks inside it).
+        if !self.is_hosting_contract(key) && !self.contract_in_use(key) {
+            return;
+        }
+        let mut cache = self.state_blake3_cache.lock();
+        if self.state_hash_token(key) == expected_token {
+            cache.put(*key.id(), (expected_token, hash));
+        }
+    }
+
+    /// Remove any cached `blake3` digest for `key` and advance its hash-cache
+    /// epoch (without mutating `write_gen`), preventing any in-flight async hash
+    /// captured before this invalidation from populating the cache afterward.
+    pub(crate) fn invalidate_state_blake3(&self, key: &ContractKey) {
+        let mut cache = self.state_blake3_cache.lock();
+        if let Some(mut entry) = self.state_generation.get_mut(key) {
+            entry.value_mut().1 = self
+                .next_state_lifecycle_epoch
+                .fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.zero_gen_invalidation_epoch
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        cache.pop(key.id());
     }
 
     /// Update the hosting-cache snapshot of `key`'s state-write generation
@@ -1323,6 +1481,7 @@ impl HostingManager {
     /// is absent. Like [`Self::record_state_write`], calls through even while
     /// unseeded so the per-key buffer stays consistent with the seed.
     pub(crate) fn record_state_removed(&self, key: &ContractKey) {
+        self.invalidate_state_blake3(key);
         if let Some(tracker) = self.disk_tracker.read().as_ref() {
             tracker.record_state_removed(key);
         }

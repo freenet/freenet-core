@@ -606,6 +606,13 @@ impl Executor<Runtime> {
                     ExecutorError::other(e)
                 })
             {
+                if let Some(op_manager) = &self.op_manager {
+                    // `StateStore::store` writes state before params, so a
+                    // failure (or subsequent partial-state cleanup) may have
+                    // mutated on-disk state. Invalidate the BLAKE3 cache and
+                    // advance its epoch without bumping `write_gen`.
+                    op_manager.ring.invalidate_state_blake3(&key);
+                }
                 if is_new_contract {
                     self.cleanup_partial_state_on_store_err(&key, &mut pending)
                         .await;
