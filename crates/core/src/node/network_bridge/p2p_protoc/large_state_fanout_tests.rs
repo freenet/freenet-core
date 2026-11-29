@@ -108,6 +108,7 @@ fn fan_out(id: &str, delta_bytes: usize) -> Fanout {
                         state.clone(),
                         false,
                         false,
+                        None,
                     )
                     .await;
                     let mut transfers = tokio::task::JoinSet::new();

@@ -2837,6 +2837,10 @@ mod tests {
                 "digest-first Interests hash cache (#5157), flat 2 MiB ceiling at any host size (like VERDICT_CACHE_MAX_BYTES), so there is no host-size scaling to sum and LRU eviction fails safe to InterestsRequest",
             ),
             (
+                "BROADCAST_COALESCE_MAX_BYTES",
+                "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
+            ),
+            (
                 "MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES",
                 "clamp inside budget_for_ram",
             ),

@@ -52,6 +52,7 @@ use crate::{
 use freenet_stdlib::client_api::{ContractResponse, HostResponse};
 
 mod broadcast;
+mod broadcast_coalescer;
 mod connection_lifecycle;
 mod connection_map;
 mod dispatch;
@@ -1862,6 +1863,7 @@ impl P2pConnManager {
         );
         const STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
         let mut zombie_sweep_state = ZombieSweepState::new(Instant::now());
+        let mut broadcast_coalescer = broadcast_coalescer::BroadcastCoalescer::new();
         const SLOW_EVENT_THRESHOLD: Duration = Duration::from_millis(100);
 
         // Monitor both the event stream AND the UDP listen task.
@@ -1878,9 +1880,9 @@ impl P2pConnManager {
                     return Err(listener_exit_error(&exit));
                 },
 
-                // Also wakes for a zombie sweep backlog deadline and for the
-                // pending-claim retry deadline, so both run on a quiet node
-                // (see `zombie_sweep::next_wake`).
+                // Also wakes for a zombie sweep backlog deadline, pending-claim
+                // retry, held-native, and broadcast coalescer deadlines, so all
+                // run on a quiet node (see `zombie_sweep::next_wake`).
                 wake = zombie_sweep::next_wake(
                     &mut select_stream,
                     zombie_sweep::earliest(
@@ -1888,7 +1890,10 @@ impl P2pConnManager {
                         zombie_sweep::earliest(
                             pending_claim_retry
                                 .deadline(ctx.addr_by_pub_key.may_have_pending_claims()),
-                            ctx.held_native_deadline(),
+                            zombie_sweep::earliest(
+                                ctx.held_native_deadline(),
+                                broadcast_coalescer.next_deadline(),
+                            ),
                         ),
                     ),
                 ) => {
@@ -1945,6 +1950,22 @@ impl P2pConnManager {
                 pending_claim_retry.run_again_now(Instant::now());
             }
 
+            // Flush at most one due coalesced BroadcastStateChange per loop
+            // iteration so inline simulation sends cannot saturate the cap-512
+            // bridge channel; if more entries are due, `next_deadline()` stays
+            // `<= now` and drains the next one after servicing `select_stream`.
+            if let Some(pending) = broadcast_coalescer.drain_one_due(Instant::now()) {
+                ctx.handle_broadcast_state_change(
+                    &op_manager,
+                    pending.key,
+                    pending.new_state,
+                    pending.is_retry,
+                    pending.is_reemit,
+                    Some(pending.origin),
+                )
+                .await;
+            }
+
             // Periodic stats logging
             if last_stats_log.elapsed() > STATS_LOG_INTERVAL {
                 let notifier = &op_manager.to_event_listener;
@@ -1957,6 +1978,10 @@ impl P2pConnManager {
                     notification_channel_capacity = notifier.notifications_sender.capacity(),
                     active_connections = transport_connections,
                     ring_connections,
+                    coalesced_broadcasts = broadcast_coalescer.coalesced_updates(),
+                    coalescer_superseded_retries = broadcast_coalescer.superseded_retries(),
+                    coalescer_cap_bypasses = broadcast_coalescer.cap_bypass_flushes(),
+                    coalescer_last_flushed_evictions = broadcast_coalescer.last_flushed_evictions(),
                     "Event loop stats"
                 );
                 if let Some(unexpected) = ring_transport_desync(
@@ -3371,14 +3396,38 @@ impl P2pConnManager {
                                 is_retry,
                                 is_reemit,
                             } => {
-                                ctx.handle_broadcast_state_change(
-                                    &op_manager,
+                                let is_banned =
+                                    op_manager.ring.contract_ban_list.is_banned(key.id());
+                                // Capture #5147 coverage ONCE at arrival so a buffered
+                                // entry carries its own provenance and cannot steal a
+                                // later in-flight update's coverage at flush time.
+                                let origin = if is_banned {
+                                    let _ = op_manager.broadcast_coverage.take(key.id());
+                                    crate::ring::broadcast_coverage::BroadcastOrigin::local()
+                                } else if is_retry || is_reemit {
+                                    crate::ring::broadcast_coverage::BroadcastOrigin::local()
+                                } else {
+                                    op_manager.broadcast_coverage.take(key.id())
+                                };
+                                if let Some(pending) = broadcast_coalescer.submit(
                                     key,
                                     new_state,
                                     is_retry,
                                     is_reemit,
-                                )
-                                .await;
+                                    is_banned,
+                                    origin,
+                                    Instant::now(),
+                                ) {
+                                    ctx.handle_broadcast_state_change(
+                                        &op_manager,
+                                        pending.key,
+                                        pending.new_state,
+                                        pending.is_retry,
+                                        pending.is_reemit,
+                                        Some(pending.origin),
+                                    )
+                                    .await;
+                                }
                             }
                             NodeEvent::SyncStateToPeer {
                                 key,
@@ -7275,6 +7324,77 @@ pub(crate) mod tests {
             "banned-egress skip must clear broadcast_no_target_streak for the \
              contract so a ban mid-retry-cycle doesn't leave a stale entry. \
              Branch:\n{banned_branch}"
+        );
+    }
+
+    /// Wiring pin for `BroadcastCoalescer` in
+    /// `P2pConnManager::run_event_listener_with_transport`: verifies that the
+    /// event loop arms `broadcast_coalescer.next_deadline()` inside
+    /// `zombie_sweep::next_wake`, drains at most one due entry via
+    /// `broadcast_coalescer.drain_one_due` passing `Some(pending.origin)`, and
+    /// on `NodeEvent::BroadcastStateChange` captures `#5147` coverage
+    /// (`broadcast_coverage.take(key.id())`) on both the banned and normal
+    /// branches BEFORE `broadcast_coalescer.submit(...)` and passes
+    /// `Some(pending.origin)` into `handle_broadcast_state_change`.
+    #[test]
+    fn broadcast_coalescer_event_loop_wiring_pin() {
+        const SOURCE: &str = include_str!("p2p_protoc.rs");
+        // Slice strictly before the test modules at the end of p2p_protoc.rs
+        // using `split_once` (so a renamed delimiter fails instead of silently
+        // returning the whole file).
+        let (prod, _) = SOURCE
+            .split_once("\n#[cfg(test)]\nmod ring_transport_desync_tests")
+            .expect("p2p_protoc.rs must contain test modules");
+
+        let wake_pos = prod
+            .find("broadcast_coalescer.next_deadline()")
+            .expect("event loop must pass broadcast_coalescer.next_deadline() to next_wake");
+        let drain_pos = prod
+            .find("broadcast_coalescer.drain_one_due(")
+            .expect("event loop must drain coalesced broadcasts via drain_one_due");
+        assert!(
+            wake_pos < drain_pos,
+            "next_deadline() wake arm must precede drain_one_due() in the event loop"
+        );
+        let drain_end = prod[drain_pos..]
+            .find(".await;")
+            .map(|rel| drain_pos + rel)
+            .expect("drain_one_due block must await handle_broadcast_state_change");
+        let drain_block = &prod[drain_pos..drain_end];
+        assert!(
+            drain_block.contains("Some(pending.origin)"),
+            "drain_one_due flush must pass Some(pending.origin) to handle_broadcast_state_change"
+        );
+
+        let arm_anchor = "NodeEvent::BroadcastStateChange {";
+        let arm_start = prod
+            .find(arm_anchor)
+            .expect("NodeEvent::BroadcastStateChange arm missing in p2p_protoc.rs");
+        let arm_end = prod[arm_start..]
+            .find("NodeEvent::SyncStateToPeer {")
+            .map(|rel| arm_start + rel)
+            .expect("NodeEvent::SyncStateToPeer arm missing after BroadcastStateChange");
+        let arm = &prod[arm_start..arm_end];
+
+        let submit_pos = arm
+            .find("broadcast_coalescer.submit(")
+            .expect("BroadcastStateChange arm must route through broadcast_coalescer.submit");
+        let take_positions: Vec<usize> = arm
+            .match_indices("op_manager.broadcast_coverage.take(key.id())")
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(
+            take_positions.len(),
+            2,
+            "BroadcastStateChange arm must capture #5147 coverage on both banned and normal branches"
+        );
+        assert!(
+            take_positions.iter().all(|&pos| pos < submit_pos),
+            "every broadcast_coverage.take(key.id()) must run BEFORE broadcast_coalescer.submit"
+        );
+        assert!(
+            arm.contains("Some(pending.origin)"),
+            "BroadcastStateChange arm must pass captured Some(pending.origin) to handle_broadcast_state_change"
         );
     }
 

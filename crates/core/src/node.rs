@@ -947,7 +947,7 @@ impl NodeConfig {
             tracing::info!("Node external address: {}", own_addr.socket_addr());
         }
         let connection_limit = config.network_api.connection_limit();
-        connection_limit.log();
+        connection_limit.log(config.is_gateway);
         let location = config
             .location
             .map(Location::try_from)

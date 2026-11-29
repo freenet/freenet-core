@@ -191,6 +191,9 @@ impl P2pConnManager {
         // counted one when it first gave up) so a flush per interested peer
         // does not inflate the #4281 stats.
         is_reemit: bool,
+        // Pre-captured `#5147` coverage provenance from `BroadcastCoalescer`
+        // (or `None` for direct callers, which take from `broadcast_coverage`).
+        origin_override: Option<crate::ring::broadcast_coverage::BroadcastOrigin>,
     ) {
         tracing::debug!(
             contract = %key,
@@ -246,7 +249,8 @@ impl P2pConnManager {
         // Taken ONCE and reused by the stash recheck below: taking it again
         // there would find it already consumed and silently drop the
         // suppression on the re-emitted path.
-        let origin = op_manager.broadcast_coverage.take(key.id());
+        let origin =
+            origin_override.unwrap_or_else(|| op_manager.broadcast_coverage.take(key.id()));
 
         let target_result = op_manager.get_broadcast_targets_update(&key, &origin);
         tracing::debug!(

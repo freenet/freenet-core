@@ -3502,11 +3502,19 @@ mod tests {
     /// the op_manager plus a guard box that keeps the receivers + task monitor
     /// alive for the test scope.
     async fn build_reroot_test_op_manager(id: &str) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
-        let config_args = crate::config::ConfigArgs {
+        build_reroot_test_op_manager_with_max_connections(id, None).await
+    }
+
+    async fn build_reroot_test_op_manager_with_max_connections(
+        id: &str,
+        max_connections: Option<usize>,
+    ) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
+        let mut config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
             ..Default::default()
         };
+        config_args.network_api.max_connections = max_connections;
         let node_config =
             crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
                 .await
@@ -3611,7 +3619,11 @@ mod tests {
         std::net::SocketAddr,
         Vec<crate::transport::TransportKeypair>,
     ) {
-        let (op_manager, guards) = build_reroot_test_op_manager(id).await;
+        let (op_manager, guards) = build_reroot_test_op_manager_with_max_connections(
+            id,
+            Some(count.max(crate::ring::Ring::DEFAULT_MAX_CONNECTIONS)),
+        )
+        .await;
         let self_addr: std::net::SocketAddr = "127.0.0.1:12000".parse().unwrap();
         op_manager
             .ring

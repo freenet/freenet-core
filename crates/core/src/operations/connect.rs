@@ -1873,7 +1873,7 @@ fn log_acceptor_dial(
 /// with k=4 hash functions. Pre-loading N entries raises the false-positive
 /// rate; at typical network sizes (≤ 20 connections in current deployments)
 /// it stays below about 0.1% (measured rates are in the `VisitedPeers` docs).
-/// At DEFAULT_MAX_CONNECTIONS (200), the rate reaches ~39%, which would cause
+/// At DEFAULT_GATEWAY_MAX_CONNECTIONS (200), the rate reaches ~39%, which would cause
 /// routing to occasionally skip reachable peers. This is an accepted trade-off
 /// for current network sizes.
 pub(crate) fn prepare_join_request(
