@@ -768,7 +768,11 @@ impl QuicEndpoint {
     /// joiners' server configuration once ([`QuicIdentity::server_tls_proven`],
     /// stateless, so one serves every join). Whether it took effect (once per
     /// endpoint; not if that configuration cannot be built).
-    pub(crate) fn enable_gateway_admission<T: TimeSource>(&self, time: T) -> bool {
+    pub(crate) fn enable_gateway_admission<T: TimeSource>(
+        &self,
+        time: T,
+        ramp: Arc<super::ramp::RestartRamp>,
+    ) -> bool {
         let tls = match self.identity.server_tls_proven() {
             Ok(tls) => tls,
             Err(error) => {
@@ -779,7 +783,7 @@ impl QuicEndpoint {
         let mut config = (*self.server).clone();
         config.crypto = Arc::new(tls);
         let gate = GatewayAdmission {
-            decisions: admission::Admission::new(move || time.now_nanos()),
+            decisions: admission::Admission::new(move || time.now_nanos(), ramp),
             config: Arc::new(config),
         };
         self.admission.set(gate).is_ok() && self.sources.enable_unknown_source_lane()
@@ -1228,7 +1232,8 @@ impl EndpointCore {
             }
             Err(
                 refusal @ (admission::Refusal::ThrottledAddress
-                | admission::Refusal::ThrottledGlobal),
+                | admission::Refusal::ThrottledGlobal
+                | admission::Refusal::ThrottledRamp),
             ) => {
                 super::TRANSPORT_METRICS.record_gateway_admission(refusal.outcome());
                 incoming.ignore();

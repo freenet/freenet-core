@@ -62,6 +62,7 @@ use std::time::Duration;
 
 use crate::transport::metrics::GatewayAdmission;
 use crate::transport::normalize_mapped_addr;
+use crate::transport::ramp::{RampSlot, RestartRamp};
 
 /// Whether a gateway admits native joins from sources it was not told
 /// about. True since the floor release. Turning it on waited for:
@@ -245,6 +246,9 @@ pub(crate) enum Refusal {
     ThrottledAddress,
     /// Ignore: the node's rate is spent.
     ThrottledGlobal,
+    /// Ignore: the gateway restart join ramp has no slot left this second
+    /// (only in the first two minutes after the gateway started).
+    ThrottledRamp,
 }
 
 impl Refusal {
@@ -254,6 +258,7 @@ impl Refusal {
             Self::Retry => GatewayAdmission::Retried,
             Self::ThrottledAddress => GatewayAdmission::ThrottledAddress,
             Self::ThrottledGlobal => GatewayAdmission::ThrottledGlobal,
+            Self::ThrottledRamp => GatewayAdmission::ThrottledRamp,
         }
     }
 }
@@ -262,9 +267,10 @@ impl Refusal {
 pub(crate) struct Admission {
     /// Nanoseconds on the endpoint's clock.
     now: Box<dyn Fn() -> u64 + Send + Sync>,
-    /// The clock when this was created: the gateway's start, which the
-    /// restart join ramp counts from.
-    started_at: u64,
+    /// The gateway restart join ramp, shared with the UDP listener
+    /// ([`crate::transport::ramp`]): one budget for both paths. Its clock is
+    /// its own (elapsed since the gateway started), not `now`.
+    ramp: Arc<RestartRamp>,
     state: parking_lot::Mutex<State>,
 }
 
@@ -276,11 +282,6 @@ struct State {
     credit: u64,
     /// When the credit was last refilled.
     refilled_at: u64,
-    /// Start of the current one-second window of the gateway restart join
-    /// ramp, and the admissions counted in it. The same tumbling window the
-    /// UDP path uses (`connection_handler::GatewayConnectionRateLimiter`).
-    ramp_window_start: u64,
-    ramp_window_count: u64,
 }
 
 const NANOS_PER_TOKEN: u64 = 1_000_000_000;
@@ -301,6 +302,7 @@ pub(crate) struct AdmissionTicket {
     from: SocketAddr,
     at: u64,
     previous: Option<u64>,
+    slot: RampSlot,
     kept: bool,
 }
 
@@ -324,34 +326,38 @@ impl Drop for AdmissionTicket {
         if self.kept {
             return;
         }
-        self.admission.give_back(self.from, self.at, self.previous);
+        self.admission
+            .give_back(self.from, self.at, self.previous, self.slot);
         crate::transport::TRANSPORT_METRICS.record_gateway_admission(GatewayAdmission::Refunded);
     }
 }
 
 impl Admission {
     /// Admission on the clock `now` (nanoseconds), starting with a full
-    /// bucket.
-    pub(crate) fn new(now: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
+    /// bucket, inside the gateway's restart join `ramp`.
+    pub(crate) fn new(
+        now: impl Fn() -> u64 + Send + Sync + 'static,
+        ramp: Arc<RestartRamp>,
+    ) -> Arc<Self> {
         let at = now();
         Arc::new(Self {
             now: Box::new(now),
-            started_at: at,
+            ramp,
             state: parking_lot::Mutex::new(State {
                 last_admitted: HashMap::new(),
                 credit: CREDIT_CAP,
                 refilled_at: at,
-                ramp_window_start: 0,
-                ramp_window_count: 0,
             }),
         })
     }
 
     /// Decide an attempt from `from` (an address not on the allow-set).
     /// `validated` is whether it returned a Retry token. The checks run in
-    /// order, Retry, address, global. A refusal records nothing; an
-    /// admission is recorded against both limits and returned as a ticket,
-    /// which gives it back unless kept.
+    /// order: Retry, address, the node's bucket, then the restart ramp. The
+    /// ramp runs last so that a refusal by an earlier check never uses up a
+    /// ramp slot, and a ramp refusal charges nothing to the bucket. A refusal
+    /// records nothing; an admission is recorded against all the limits and
+    /// returned as a ticket, which gives it back unless kept.
     pub(crate) fn decide(
         self: &Arc<Self>,
         from: SocketAddr,
@@ -371,19 +377,6 @@ impl Admission {
         {
             return Err(Refusal::ThrottledAddress);
         }
-        // The gateway restart join ramp, shared with the UDP path: at most
-        // `gw_ramp_rate` admissions per one-second window after start.
-        let since_start = now.saturating_sub(self.started_at);
-        if let Some(max_rate) = crate::transport::connection_handler::gw_ramp_rate(since_start) {
-            if since_start.saturating_sub(state.ramp_window_start) >= NANOS_PER_TOKEN {
-                state.ramp_window_start = since_start;
-                state.ramp_window_count = 0;
-            }
-            if state.ramp_window_count >= max_rate {
-                return Err(Refusal::ThrottledGlobal);
-            }
-            state.ramp_window_count += 1;
-        }
         let elapsed = now.saturating_sub(state.refilled_at);
         state.credit = state
             .credit
@@ -391,9 +384,9 @@ impl Admission {
             .min(CREDIT_CAP);
         state.refilled_at = now;
         if state.credit < NANOS_PER_TOKEN {
-            state.ramp_window_count = state.ramp_window_count.saturating_sub(1);
             return Err(Refusal::ThrottledGlobal);
         }
+        let slot = self.ramp.try_admit().map_err(|()| Refusal::ThrottledRamp)?;
         state.credit -= NANOS_PER_TOKEN;
         if state.last_admitted.len() >= PER_ADDRESS_PRUNE_AT {
             state
@@ -406,6 +399,7 @@ impl Admission {
             from,
             at: now,
             previous,
+            slot,
             kept: false,
         })
     }
@@ -413,17 +407,16 @@ impl Admission {
     /// Undo an admission at `at` for `from`: the token goes back, and the
     /// address's record goes back to `previous` if it is still this
     /// admission's.
-    fn give_back(&self, from: SocketAddr, at: u64, previous: Option<u64>) {
+    fn give_back(&self, from: SocketAddr, at: u64, previous: Option<u64>, slot: RampSlot) {
         let mut state = self.state.lock();
         state.credit = state.credit.saturating_add(NANOS_PER_TOKEN).min(CREDIT_CAP);
         // The ramp slot goes back too, only because this admission never
         // reached its handshake (the ticket was dropped, not kept), so the
         // load it was counted for did not happen. The UDP path does not
-        // refund, so native can admit slightly more than UDP's raw count
-        // when such admissions are dropped.
-        if at.saturating_sub(self.started_at) >= state.ramp_window_start {
-            state.ramp_window_count = state.ramp_window_count.saturating_sub(1);
-        }
+        // refund, so the shared ramp can admit slightly more than its raw
+        // count when such admissions are dropped. A slot of an earlier
+        // window frees nothing in the current one.
+        self.ramp.refund(slot);
         if state.last_admitted.get(&from) == Some(&at) {
             match previous {
                 Some(earlier) => {
@@ -447,23 +440,37 @@ impl Admission {
 pub(in crate::transport::quic) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
 
     use super::*;
 
-    /// An admission at the moment its gateway started, with the restart
-    /// join ramp still ahead.
-    fn clock_at_start() -> (Arc<AtomicU64>, Arc<Admission>) {
-        let now = Arc::new(AtomicU64::new(1_000_000_000_000));
-        let reader = now.clone();
-        (now, Admission::new(move || reader.load(Ordering::Relaxed)))
+    const BASE: u64 = 1_000_000_000_000;
+
+    /// An admission and its two clocks: `now` for the per-address record and
+    /// the bucket, `ramp_now` for the restart ramp (nanoseconds since the
+    /// gateway started). Separate so a test can hold either still.
+    struct Rig {
+        now: Arc<AtomicU64>,
+        ramp_now: Arc<AtomicU64>,
+        admission: Arc<Admission>,
     }
 
-    /// An admission past the restart join ramp, at the steady-state rate.
+    fn rig_at(ramp_elapsed: u64) -> Rig {
+        let now = Arc::new(AtomicU64::new(BASE));
+        let ramp_now = Arc::new(AtomicU64::new(ramp_elapsed));
+        let (reader, ramp_reader) = (now.clone(), ramp_now.clone());
+        let ramp = RestartRamp::with_clock(move || ramp_reader.load(Ordering::Relaxed));
+        let admission = Admission::new(move || reader.load(Ordering::Relaxed), ramp);
+        Rig {
+            now,
+            ramp_now,
+            admission,
+        }
+    }
+
+    /// Past the restart ramp, at the steady-state rate.
     fn clock() -> (Arc<AtomicU64>, Arc<Admission>) {
-        let (now, admission) = clock_at_start();
-        now.fetch_add(120 * 1_000_000_000, Ordering::Relaxed);
-        (now, admission)
+        let rig = rig_at(120 * 1_000_000_000);
+        (rig.now, rig.admission)
     }
 
     /// A decision as a value, with an admission kept (its handshake started).
@@ -472,6 +479,7 @@ pub(in crate::transport::quic) mod tests {
         Retry,
         ThrottledAddress,
         ThrottledGlobal,
+        ThrottledRamp,
         Admit,
     }
 
@@ -489,6 +497,7 @@ pub(in crate::transport::quic) mod tests {
                 Err(Refusal::Retry) => Verdict::Retry,
                 Err(Refusal::ThrottledAddress) => Verdict::ThrottledAddress,
                 Err(Refusal::ThrottledGlobal) => Verdict::ThrottledGlobal,
+                Err(Refusal::ThrottledRamp) => Verdict::ThrottledRamp,
             }
         }
     }
@@ -801,71 +810,169 @@ pub(in crate::transport::quic) mod tests {
         assert_eq!(admission.decide_kept(addr(1), true), Verdict::Admit);
     }
 
-    /// The gateway restart join ramp applies to native joins as it does to
-    /// UDP ones: fresh addresses offered every 100 ms admit exactly as many
-    /// as the UDP limiter admits over the first 30 s and the first 2 min.
+    /// Fresh addresses offered every 100 ms admit 150 by 30 s and 1,950 by
+    /// 2 min (the UDP path's totals), then the bucket's 50 a second.
     #[test]
-    fn native_admissions_follow_the_udp_restart_ramp() {
-        use crate::simulation::VirtualTime;
-        use crate::transport::connection_handler::GatewayConnectionRateLimiter;
-
-        let (now, admission) = clock_at_start();
-        let time = VirtualTime::new();
-        let mut udp = GatewayConnectionRateLimiter::new(time.clone(), None);
-        let start = now.load(Ordering::Relaxed);
-        let (mut native_admitted, mut udp_admitted) = (0u64, 0u64);
-        let mut at_30s = (0, 0);
-        let mut next_port = 1u16;
-        let step = SECOND / 10;
-        for tick in 0..=1250u64 {
+    fn native_admissions_follow_the_restart_ramp() {
+        let rig = rig_at(0);
+        let mut admitted = 0u64;
+        let (mut at_30s, mut at_120s) = (0, 0);
+        let mut port = 0u16;
+        for tick in 0..=1300u64 {
+            let t = tick * SECOND / 10;
+            rig.now.store(BASE + t, Ordering::Relaxed);
+            rig.ramp_now.store(t, Ordering::Relaxed);
             if tick == 300 {
-                at_30s = (native_admitted, udp_admitted);
+                at_30s = admitted;
             }
-            now.store(start + tick * step, Ordering::Relaxed);
-            time.advance(Duration::from_nanos(tick.min(1) * step));
             if tick == 1200 {
-                // Just before the ramp ends, ahead of this tick's attempts.
-                assert_eq!(
-                    (native_admitted, udp_admitted),
-                    (150 + 90 * 20, 150 + 90 * 20),
-                    "first 2 minutes"
-                );
+                at_120s = admitted;
             }
-            for _ in 0..40 {
-                // A new address each attempt, so only the global limits bind.
-                next_port = next_port.wrapping_add(1).max(1);
-                let from =
-                    SocketAddr::from(([198, 51, 100, (next_port % 250) as u8 + 1], next_port));
-                if admission.decide_kept(from, true) == Verdict::Admit {
-                    native_admitted += 1;
-                }
-                if udp.try_accept() {
-                    udp_admitted += 1;
+            for _ in 0..60 {
+                port = port.wrapping_add(1).max(1);
+                let from = SocketAddr::from(([198, 51, 100, (port % 250) as u8 + 1], port));
+                if rig.admission.decide_kept(from, true) == Verdict::Admit {
+                    admitted += 1;
                 }
             }
         }
-        assert_eq!(at_30s, (150, 150), "first 30 seconds");
+        assert_eq!(at_30s, 150, "first 30 seconds");
+        assert_eq!(at_120s, 1950, "first 2 minutes");
+        // Afterwards only the bucket limits: its full 50, then 5 per 100 ms.
+        assert_eq!(
+            admitted - at_120s,
+            50 + 100 * 5,
+            "the normal rate afterwards"
+        );
+    }
+
+    /// Native and UDP joins spend one ramp: together they stay within it.
+    #[test]
+    fn native_and_udp_share_one_budget() {
+        let rig = rig_at(0);
+        let udp = rig.admission.ramp.clone();
+        let (mut native, mut udp_admitted) = (0u64, 0u64);
+        for port in 1..=40u16 {
+            if rig.admission.decide_kept(addr(port), true) == Verdict::Admit {
+                native += 1;
+            }
+            if udp.try_admit().is_ok() {
+                udp_admitted += 1;
+            }
+        }
+        assert_eq!(native + udp_admitted, 5, "one budget for both paths");
+    }
+
+    /// The ramp is checked last: a bucket refusal does not use up a ramp
+    /// slot, and a ramp refusal does not charge the bucket.
+    #[test]
+    fn the_ramp_is_checked_after_the_bucket() {
+        let rig = rig_at(120 * SECOND);
+        // Drain the bucket with the ramp over.
+        for port in 1..=50u16 {
+            assert_eq!(rig.admission.decide_kept(addr(port), true), Verdict::Admit);
+        }
+        assert_eq!(
+            rig.admission.decide_kept(addr(51), true),
+            Verdict::ThrottledGlobal
+        );
+        // Back inside the ramp, bucket still drained: refused by the bucket,
+        // costing the ramp nothing.
+        rig.ramp_now.store(10 * SECOND, Ordering::Relaxed);
+        assert_eq!(
+            rig.admission.decide_kept(addr(52), true),
+            Verdict::ThrottledGlobal
+        );
+        rig.now.fetch_add(SECOND, Ordering::Relaxed);
+        for port in 60..65u16 {
+            assert_eq!(
+                rig.admission.decide_kept(addr(port), true),
+                Verdict::Admit,
+                "all five ramp slots are still free"
+            );
+        }
+        // The ramp's slots are spent: refused by the ramp, bucket uncharged.
+        let credit = rig.admission.state.lock().credit;
+        assert_eq!(
+            rig.admission.decide_kept(addr(70), true),
+            Verdict::ThrottledRamp
+        );
+        assert_eq!(rig.admission.state.lock().credit, credit);
+        assert_eq!(rig.admission.tracked(), 55, "no address recorded either");
+    }
+
+    /// During the ramp the same address twice is `ThrottledAddress` (the
+    /// address check runs before the ramp), not a ramp refusal.
+    #[test]
+    fn during_the_ramp_the_address_check_comes_first() {
+        let rig = rig_at(0);
+        assert_eq!(rig.admission.decide_kept(addr(1), true), Verdict::Admit);
+        assert_eq!(
+            rig.admission.decide_kept(addr(1), true),
+            Verdict::ThrottledAddress
+        );
+        // An unvalidated attempt is Retried before anything is charged.
+        assert_eq!(rig.admission.decide_kept(addr(2), false), Verdict::Retry);
     }
 
     /// An admission dropped before its handshake gives its ramp slot back;
-    /// a kept one does not.
+    /// one kept does not; one dropped in a later window frees nothing there;
+    /// one dropped after the ramp has ended changes nothing.
     #[test]
-    fn a_dropped_ticket_gives_the_ramp_slot_back() {
-        let (_now, admission) = clock_at_start();
+    fn a_dropped_ticket_gives_the_ramp_slot_back_in_its_window_only() {
+        let rig = rig_at(0);
         let tickets: Vec<_> = (1..=5)
-            .map(|p| admission.decide(addr(p), true).expect("within the ramp"))
+            .map(|p| {
+                rig.admission
+                    .decide(addr(p), true)
+                    .expect("within the ramp")
+            })
             .collect();
         assert_eq!(
-            admission.decide_kept(addr(100), true),
-            Verdict::ThrottledGlobal
+            rig.admission.decide_kept(addr(100), true),
+            Verdict::ThrottledRamp
         );
         drop(tickets);
         for p in 101..=105 {
-            assert_eq!(admission.decide_kept(addr(p), true), Verdict::Admit);
+            assert_eq!(rig.admission.decide_kept(addr(p), true), Verdict::Admit);
         }
         assert_eq!(
-            admission.decide_kept(addr(106), true),
-            Verdict::ThrottledGlobal
+            rig.admission.decide_kept(addr(106), true),
+            Verdict::ThrottledRamp
         );
+
+        // A ticket from this window, dropped in the next, frees nothing there.
+        let (later, ticket) = rig_at_second_window();
+        drop(ticket);
+        assert_eq!(
+            later.admission.decide_kept(addr(206), true),
+            Verdict::ThrottledRamp,
+            "the first window's slot is not the second window's"
+        );
+
+        // After the ramp has ended a drop does not disturb anything.
+        let ended = rig_at(120 * SECOND);
+        let ticket = ended
+            .admission
+            .decide(addr(1), true)
+            .expect("no ramp limit");
+        ended.ramp_now.store(130 * SECOND, Ordering::Relaxed);
+        drop(ticket);
+        assert_eq!(ended.admission.decide_kept(addr(2), true), Verdict::Admit);
+    }
+
+    /// A rig in its second ramp window, which is full, holding a ticket taken
+    /// in the first.
+    fn rig_at_second_window() -> (Rig, AdmissionTicket) {
+        let rig = rig_at(0);
+        let ticket = rig.admission.decide(addr(1), true).expect("first window");
+        rig.now.fetch_add(SECOND, Ordering::Relaxed);
+        rig.ramp_now.store(SECOND, Ordering::Relaxed);
+        // Fill the new window.
+        for p in 2..=6u16 {
+            let t = rig.admission.decide(addr(p + 1000), true).expect("slot");
+            t.keep();
+        }
+        (rig, ticket)
     }
 }

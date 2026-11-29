@@ -1656,6 +1656,7 @@ impl P2pConnManager {
                 quic_policy: Some(self.quic_policy),
                 advertised_version_override: self.advertised_version_override,
                 task_registrar: Some(self.task_registrar.clone()),
+                restart_ramp: None,
             },
         )
         .await?;

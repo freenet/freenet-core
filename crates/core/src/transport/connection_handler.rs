@@ -182,6 +182,7 @@ use super::{
 use crate::simulation::{RealTime, TimeSource, VirtualTime};
 use crate::transport::in_memory_socket::get_socket_virtual_time;
 use crate::transport::metrics::NatAttemptOrigin;
+use crate::transport::ramp::RestartRamp;
 use stray_intro::RecentTraversalFailures;
 
 // Constants for interval increase
@@ -206,34 +207,9 @@ const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// Allows in-flight packets to drain without triggering asymmetric decryption.
 const RECENTLY_CLOSED_DURATION: Duration = Duration::from_secs(2);
 
-/// Gateway connection acceptance rate limiting after restart.
-///
-/// When a gateway restarts, all connected peers detect their connections are dead
-/// and attempt to reconnect simultaneously ("thundering herd"). This overwhelms
-/// the inbound channel buffers for inter-gateway links, triggering packet drops
-/// that can cascade into a non-recovering overflow loop.
-///
-/// The rate limiter gradually increases the connection acceptance rate:
-/// - Phase 1 (0-30s):   max 5 new connections/second
-/// - Phase 2 (30s-2m):  max 20 new connections/second
-/// - Phase 3 (>2m):     unlimited
-const GW_RAMP_PHASE1_DURATION: Duration = Duration::from_secs(30);
-const GW_RAMP_PHASE2_DURATION: Duration = Duration::from_secs(120);
-const GW_RAMP_PHASE1_RATE: u64 = 5;
-const GW_RAMP_PHASE2_RATE: u64 = 20;
-
-/// The gateway restart join ramp: the most joins per second a gateway admits
-/// `elapsed_nanos` after it started, `None` once the ramp is over. Shared by
-/// the UDP path and the native admission (`quic::admission`).
-pub(crate) fn gw_ramp_rate(elapsed_nanos: u64) -> Option<u64> {
-    if elapsed_nanos < GW_RAMP_PHASE1_DURATION.as_nanos() as u64 {
-        Some(GW_RAMP_PHASE1_RATE)
-    } else if elapsed_nanos < GW_RAMP_PHASE2_DURATION.as_nanos() as u64 {
-        Some(GW_RAMP_PHASE2_RATE)
-    } else {
-        None
-    }
-}
+/// Gateway connection acceptance rate limiting after restart: see
+/// [`super::ramp`], whose single [`RestartRamp`] this path shares with the
+/// QUIC endpoint's native admission.
 
 /// Duration to keep outdated peer entries before cleanup.
 /// Peers with incompatible protocol versions are ignored for this duration.
@@ -323,6 +299,7 @@ pub async fn create_connection_handler<S: Socket>(
             quic_policy: None,
             advertised_version_override: None,
             task_registrar: None,
+            restart_ramp: None,
         },
     )
     .await
@@ -364,6 +341,10 @@ pub(crate) struct UdpTransportConfig {
     /// accept loop) with the node's background-task monitor. The node
     /// passes one; `None` (tools and tests) starts no accept loop.
     pub(crate) task_registrar: Option<crate::node::background_task_monitor::LateRegistrar>,
+    /// The gateway restart join ramp this listener and its QUIC endpoint
+    /// share (`super::ramp`). `bind_udp_listener` sets it; `None` (tests that
+    /// build a listener directly) gives the listener a ramp of its own.
+    pub(crate) restart_ramp: Option<Arc<RestartRamp>>,
 }
 
 pub(super) type UdpListenerParts<S> = (
@@ -383,8 +364,21 @@ pub(super) async fn bind_udp_listener<S: Socket>(
     listen_host: IpAddr,
     listen_port: u16,
     is_gateway: bool,
-    config: UdpTransportConfig,
+    mut config: UdpTransportConfig,
 ) -> Result<UdpListenerParts<DemuxSocket<S>>, TransportError> {
+    // The gateway restart join ramp, built once for this node: the UDP
+    // listener and the QUIC endpoint's native admission (including an
+    // endpoint the node rebuilds) all spend it. In simulation it advances
+    // with the network's VirtualTime (see `RestartRamp::new`).
+    let restart_ramp = config
+        .restart_ramp
+        .get_or_insert_with(|| {
+            RestartRamp::new(
+                RealTime::new(),
+                get_socket_virtual_time(&(listen_host, listen_port).into()),
+            )
+        })
+        .clone();
     // Bind the UDP socket to the specified port with retry for transient failures
     let bind_addr: SocketAddr = (listen_host, listen_port).into();
     tracing::debug!(
@@ -516,6 +510,7 @@ pub(super) async fn bind_udp_listener<S: Socket>(
         admits_native,
         bind_addr,
         quic_virtual_time.clone(),
+        &restart_ramp,
     );
     // What a node that rebuilds its endpoint when it dies (`quic::rebuild`)
     // builds in place of the dead one: the same build, on this socket.
@@ -531,6 +526,7 @@ pub(super) async fn bind_udp_listener<S: Socket>(
                 admits_native,
                 settings,
                 quic_virtual_time.clone(),
+                restart_ramp.clone(),
             )
         });
 
@@ -579,12 +575,13 @@ fn admit_native_joins_if_on(
     prefer: bool,
     bind_addr: SocketAddr,
     quic_virtual_time: Option<VirtualTime>,
+    ramp: &Arc<RestartRamp>,
 ) {
     if let Some(endpoint) = endpoint.filter(|_| prefer) {
         if super::quic::admission::enabled_at(is_gateway, bind_addr) {
             let enabled = match quic_virtual_time {
-                Some(time) => endpoint.enable_gateway_admission(time),
-                None => endpoint.enable_gateway_admission(RealTime::new()),
+                Some(time) => endpoint.enable_gateway_admission(time, ramp.clone()),
+                None => endpoint.enable_gateway_admission(RealTime::new(), ramp.clone()),
             };
             tracing::info!(enabled, "QUIC gateway admission of native joins");
         }
@@ -605,6 +602,7 @@ fn endpoint_rebuilder<S: Socket>(
     prefer: bool,
     settings: super::quic::QuicSettings,
     quic_virtual_time: Option<VirtualTime>,
+    restart_ramp: Arc<RestartRamp>,
 ) -> super::quic::rebuild::EndpointFactory {
     use super::quic::QuicEndpoint;
     Box::new(move || {
@@ -633,6 +631,7 @@ fn endpoint_rebuilder<S: Socket>(
             prefer,
             bind_addr,
             quic_virtual_time.clone(),
+            &restart_ramp,
         );
         Some(endpoint)
     })
@@ -1366,6 +1365,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             quic_policy,
             advertised_version_override,
             task_registrar,
+            restart_ramp,
         } = config;
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
         let (new_connection_sender, new_connection_notifier) = mpsc::channel(10);
@@ -1495,16 +1495,14 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             ledbat_min_ssthresh,
             expected_non_gateway: expected_non_gateway.clone(),
             recent_traversal_failures: RecentTraversalFailures::default(),
-            // In simulation the admission ramp must advance with the network's
-            // VirtualTime, not only the RealTime source this handler is built with
-            // (see `GatewayConnectionRateLimiter::effective_elapsed_nanos`).
-            // `get_socket_virtual_time` returns `Some` only when a SimNetwork has
-            // registered a VirtualTime for this address, and `None` in production
-            // (where the ramp stays on real wall-clock exactly as before).
-            gw_rate_limiter: GatewayConnectionRateLimiter::new(
-                time_source.clone(),
-                get_socket_virtual_time(&socket_addr),
-            ),
+            // The ramp is the one `bind_udp_listener` built, shared with the QUIC
+            // endpoint's admission. A listener built without one (tests) makes
+            // its own; in simulation it advances with the network's VirtualTime
+            // (`get_socket_virtual_time`, `Some` only when a SimNetwork has
+            // registered one for this address), in production on real time.
+            gw_rate_limiter: GatewayConnectionRateLimiter::with_ramp(restart_ramp.unwrap_or_else(
+                || RestartRamp::new(time_source.clone(), get_socket_virtual_time(&socket_addr)),
+            )),
             legacy_responder: legacy_responder::build(
                 time_source.clone(),
                 legacy_responder_override,
@@ -1803,7 +1801,10 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
             recent_traversal_failures: RecentTraversalFailures::default(),
             // This listener's `time_source` is already VirtualTime, so the admission
             // clock needs no override.
-            gw_rate_limiter: GatewayConnectionRateLimiter::new(time_source.clone(), None),
+            gw_rate_limiter: GatewayConnectionRateLimiter::with_ramp(RestartRamp::new(
+                time_source.clone(),
+                None,
+            )),
             legacy_responder: legacy_responder::build(time_source.clone(), None),
             #[cfg(test)]
             quic_stack_for_test: std::sync::Weak::new(),
@@ -1982,7 +1983,7 @@ struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     /// Rate limiter for gateway connection acceptance after restart.
     /// Ramps up connection acceptance rate to prevent thundering herd.
     /// Only active when `is_gateway` is true.
-    gw_rate_limiter: GatewayConnectionRateLimiter<T>,
+    gw_rate_limiter: GatewayConnectionRateLimiter,
     /// The stateless reply to a legacy intro, which replaces the gateway
     /// handshake when present. `None` (the handshake runs) until D-8.
     legacy_responder: Option<legacy_responder::LegacyResponder<T>>,
@@ -2559,100 +2560,31 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
 /// Rate limiter for gateway connection acceptance after restart.
 ///
 /// Prevents thundering herd when a gateway restarts and all peers reconnect
-/// simultaneously. Uses a 1-second tumbling window to count accepted connections
-/// and compares against a rate that ramps up over time since gateway start.
-pub(in crate::transport) struct GatewayConnectionRateLimiter<T: TimeSource> {
-    /// Real-clock timestamp (`time_source`) captured when the gateway started listening.
-    real_start_nanos: u64,
-    /// Simulation `VirtualTime` timestamp at gateway start, when a sim override clock is present.
-    virtual_start_nanos: Option<u64>,
-    /// Start of the current 1-second window, in effective-elapsed nanos
-    /// (see [`Self::effective_elapsed_nanos`]).
-    window_start_effective_nanos: u64,
-    /// Number of connections accepted in the current window.
-    window_count: u64,
-    time_source: T,
-    /// Simulation override clock. See [`Self::effective_elapsed_nanos`] for why the
-    /// admission ramp uses `max(real_elapsed, virtual_elapsed)` rather than either clock alone.
-    ///
-    /// `Some` only in simulation (a `VirtualTime` is registered for this socket's
-    /// network — note `VirtualTime is now always enabled` for SimNetworks). `None` in
-    /// production, where the real `time_source` is the only and correct admission clock.
-    virtual_clock: Option<VirtualTime>,
+/// simultaneously. It spends the gateway's [`RestartRamp`], which the QUIC
+/// endpoint's native admission spends too.
+struct GatewayConnectionRateLimiter {
+    ramp: Arc<RestartRamp>,
 }
 
-impl<T: TimeSource> GatewayConnectionRateLimiter<T> {
-    pub(in crate::transport) fn new(time_source: T, virtual_clock: Option<VirtualTime>) -> Self {
-        let real_start_nanos = time_source.now_nanos();
-        let virtual_start_nanos = virtual_clock.as_ref().map(|v| v.now_nanos());
-        Self {
-            real_start_nanos,
-            virtual_start_nanos,
-            window_start_effective_nanos: 0,
-            window_count: 0,
-            time_source,
-            virtual_clock,
-        }
+impl GatewayConnectionRateLimiter {
+    /// A limiter on its own new ramp (tests).
+    #[cfg(test)]
+    fn new<T: TimeSource>(time_source: T, virtual_clock: Option<VirtualTime>) -> Self {
+        Self::with_ramp(RestartRamp::new(time_source, virtual_clock))
     }
 
-    /// Nanoseconds of *simulation progress* since gateway start, defined as
-    /// `max(real_elapsed, virtual_elapsed)`.
-    ///
-    /// The admission ramp (5/s for 30s, 20/s to 2min, then unlimited) must advance with
-    /// whatever clock the simulation is actually progressing on, and the two SimNetwork
-    /// execution modes use different clocks:
-    /// - **Virtual-time-driven** (e.g. `test_thundering_herd_connect_storm` advances
-    ///   `VirtualTime` explicitly while spending only ~10ms real per 100ms virtual): the
-    ///   ramp must follow the virtual clock or it never progresses, leaving admission
-    ///   pinned at the throttled initial rate and nondeterministic in real-scheduler order
-    ///   (the root cause of that test's flakiness).
-    /// - **Real-time-driven** (the virtual clock is not advanced): the ramp must follow the
-    ///   real clock or the 1-second window never resets and the gateway permanently blocks
-    ///   new peers after the first burst, so the network never forms.
-    ///
-    /// `max()` advances at least as fast as either clock alone, so it is correct for both
-    /// modes and is **never more restrictive than the pre-existing real-clock behavior**
-    /// (it can only let the ramp complete sooner, never later). Both elapsed terms are
-    /// monotonic, so their max is monotonic. In production `virtual_clock` is `None`, so
-    /// this is exactly real-clock elapsed and behavior is unchanged.
-    fn effective_elapsed_nanos(&self) -> u64 {
-        let real_elapsed = self
-            .time_source
-            .now_nanos()
-            .saturating_sub(self.real_start_nanos);
-        let virtual_elapsed = match (&self.virtual_clock, self.virtual_start_nanos) {
-            (Some(virtual_time), Some(start)) => virtual_time.now_nanos().saturating_sub(start),
-            _ => 0,
-        };
-        real_elapsed.max(virtual_elapsed)
+    fn with_ramp(ramp: Arc<RestartRamp>) -> Self {
+        Self { ramp }
     }
 
     /// Returns the maximum connections/second allowed based on time since gateway start.
     fn current_rate_limit(&self) -> Option<u64> {
-        gw_ramp_rate(self.effective_elapsed_nanos())
+        self.ramp.current_rate()
     }
 
     /// Check if a new connection should be accepted. Returns true if allowed.
-    pub(in crate::transport) fn try_accept(&mut self) -> bool {
-        let Some(max_rate) = self.current_rate_limit() else {
-            return true; // Unlimited phase
-        };
-
-        let now = self.effective_elapsed_nanos();
-        let window_elapsed = now.saturating_sub(self.window_start_effective_nanos);
-
-        // Reset window every second
-        if window_elapsed >= Duration::from_secs(1).as_nanos() as u64 {
-            self.window_start_effective_nanos = now;
-            self.window_count = 0;
-        }
-
-        if self.window_count < max_rate {
-            self.window_count += 1;
-            true
-        } else {
-            false
-        }
+    fn try_accept(&mut self) -> bool {
+        self.ramp.try_admit().is_ok()
     }
 }
 

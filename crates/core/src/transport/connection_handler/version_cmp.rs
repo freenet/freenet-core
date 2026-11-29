@@ -1425,11 +1425,11 @@ async fn test_try_send_nat_traversal_never_blocks_when_full() {
 
 #[test]
 fn test_gateway_connection_rate_limiter() {
-    use super::{
-        GW_RAMP_PHASE1_DURATION, GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_DURATION, GW_RAMP_PHASE2_RATE,
-        GatewayConnectionRateLimiter,
-    };
+    use super::GatewayConnectionRateLimiter;
     use crate::simulation::VirtualTime;
+    use crate::transport::ramp::{
+        GW_RAMP_PHASE1_DURATION, GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_DURATION, GW_RAMP_PHASE2_RATE,
+    };
     use std::time::Duration;
 
     let time = VirtualTime::new();
@@ -1506,16 +1506,18 @@ fn test_gateway_connection_rate_limiter() {
 /// real-driven half, pure-real fails the virtual-driven half.
 #[test]
 fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
-    use super::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE, GatewayConnectionRateLimiter};
+    use super::GatewayConnectionRateLimiter;
     use crate::simulation::VirtualTime;
+    use crate::transport::ramp::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE};
     use std::time::Duration;
 
     // Drives the ramp through phase 1 -> reset -> phase 2 by advancing only the
     // named clock, asserting the OTHER clock staying frozen does not matter.
-    fn drive(advance: impl Fn(&mut GatewayConnectionRateLimiter<VirtualTime>)) {
+    fn drive(advance: impl Fn(&VirtualTime, &VirtualTime, &mut GatewayConnectionRateLimiter)) {
         let real = VirtualTime::new();
         let virtual_clock = VirtualTime::new();
-        let mut limiter = GatewayConnectionRateLimiter::new(real, Some(virtual_clock));
+        let mut limiter =
+            GatewayConnectionRateLimiter::new(real.clone(), Some(virtual_clock.clone()));
         // Phase 1: exactly GW_RAMP_PHASE1_RATE admits, then throttled.
         for _ in 0..GW_RAMP_PHASE1_RATE {
             assert!(limiter.try_accept(), "phase 1 admits within rate");
@@ -1524,22 +1526,22 @@ fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
             !limiter.try_accept(),
             "phase 1 rate exhausted (no clock advanced)"
         );
-        advance(&mut limiter);
+        advance(&real, &virtual_clock, &mut limiter);
     }
 
     // Helpers to advance one clock of the limiter under test.
-    fn adv_virtual(l: &mut GatewayConnectionRateLimiter<VirtualTime>, d: Duration) {
-        l.virtual_clock.as_ref().unwrap().advance(d);
+    fn adv_virtual(v: &VirtualTime, d: Duration) {
+        v.advance(d);
     }
-    fn adv_real(l: &mut GatewayConnectionRateLimiter<VirtualTime>, d: Duration) {
-        l.time_source.advance(d);
+    fn adv_real(r: &VirtualTime, d: Duration) {
+        r.advance(d);
     }
 
     // Virtual-time-driven: advancing ONLY the virtual clock ramps the limiter.
-    drive(|l| {
-        adv_virtual(l, Duration::from_millis(1001));
+    drive(|_, v, l| {
+        adv_virtual(v, Duration::from_millis(1001));
         assert!(l.try_accept(), "virtual-clock advance resets the window");
-        adv_virtual(l, Duration::from_secs(31));
+        adv_virtual(v, Duration::from_secs(31));
         assert_eq!(
             l.current_rate_limit(),
             Some(GW_RAMP_PHASE2_RATE),
@@ -1549,10 +1551,10 @@ fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
 
     // Real-time-driven (the case that regressed under a virtual-only clock):
     // advancing ONLY the real clock, with the virtual clock frozen, ramps it too.
-    drive(|l| {
-        adv_real(l, Duration::from_millis(1001));
+    drive(|r, _, l| {
+        adv_real(r, Duration::from_millis(1001));
         assert!(l.try_accept(), "real-clock advance resets the window");
-        adv_real(l, Duration::from_secs(31));
+        adv_real(r, Duration::from_secs(31));
         assert_eq!(
             l.current_rate_limit(),
             Some(GW_RAMP_PHASE2_RATE),
@@ -1564,9 +1566,9 @@ fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
     // effective elapsed at max(20s, 20s) = 20s, still phase 1. A sum would reach
     // 40s and report phase 2, a min would report phase 1 only because one term is
     // frozen — this both-clocks case distinguishes max from sum.
-    drive(|l| {
-        adv_real(l, Duration::from_secs(20));
-        adv_virtual(l, Duration::from_secs(20));
+    drive(|r, v, l| {
+        adv_real(r, Duration::from_secs(20));
+        adv_virtual(v, Duration::from_secs(20));
         assert_eq!(
             l.current_rate_limit(),
             Some(GW_RAMP_PHASE1_RATE),

@@ -790,6 +790,9 @@ labelled_counters! {
         ThrottledAddress => "throttled_address",
         /// An attempt was ignored: the node's rate was spent.
         ThrottledGlobal => "throttled_global",
+        /// An attempt was ignored: the gateway restart join ramp
+        /// (`transport::ramp`) had no slot left this second.
+        ThrottledRamp => "throttled_ramp",
         /// An attempt was ignored: the allow-set was full.
         AllowSetFull => "allow_set_full",
         /// An attempt was admitted: recorded against both limits.
