@@ -1,44 +1,45 @@
-//! Hash-before-stream (`IHAVE`) negotiation for large full-state broadcasts.
+//! Hash-before-send (`IHAVE`) negotiation for full-state broadcasts.
 //!
 //! # Scope and latency guarantee
 //!
-//! This exchange runs **only** for non-forced full-state broadcasts strictly
-//! above `OpManager::streaming_threshold` (default 64 KiB, matching
-//! [`crate::operations::should_use_streaming`]) to peers at or above
+//! This exchange runs **only** for non-forced full-state broadcasts at or above
+//! [`OFFER_STATE_MIN_SIZE`] (8 KiB) or above `OpManager::streaming_threshold`
+//! (default 64 KiB, matching [`should_offer_state`]) to peers at or above
 //! [`crate::node::HASH_BEFORE_STREAM_MIN_VERSION`]. Ordinary small updates and
 //! deltas (for example River group chat messages) never enter this path and pay
 //! zero extra round trips.
 //!
 //! # Protocol
 //!
-//! 1. Before acquiring large-lane stream capacity or opening a multi-fragment
-//!    stream for a large full state, the sender computes
-//!    `state_hash = blake3(state_bytes)` (offloaded via `spawn_blocking` for
-//!    large buffers) and sends a compact
+//! 1. Before sending a full state (`>= 8 KiB` or `> streaming_threshold`), the
+//!    sender looks up or computes `state_hash = blake3(state_bytes)` (reusing
+//!    the generation-stamped per-contract cache on `Ring` across fan-out legs,
+//!    offloaded via `offload_blocking` for large buffers) and sends a compact
 //!    `UpdateMsg::OfferState { id, key, state_hash, total_size }`.
 //! 2. The receiver admits inbound offers through bounded per-peer, global,
 //!    per-`(peer, contract)` interval, and in-flight state-size guards. When
-//!    admitted and `should_summarize_or_broadcast(&key)` is true, it runs a
-//!    single `GetStateAndSummaryQuery` (bounded by
-//!    [`INBOUND_OFFER_HANDLER_TIMEOUT`]):
-//!    - If the stored state's `blake3` digest equals `state_hash`, it replies
-//!      `OfferDecision::AlreadyHave` and the sender skips the stream completely
-//!      (zero stream bytes) while refreshing peer interest and seeding its
-//!      peer-summary cache with the state's matching summary.
-//!    - Otherwise it replies `OfferDecision::WantState { receiver_summary }`
-//!      carrying its local summary (if non-empty and at most
-//!      [`MAX_OFFER_SUMMARY_LEN`]).
+//!    `should_summarize_or_broadcast(&key)` is true:
+//!    - On a generation-verified O(1) `blake3` cache hit matching `state_hash`,
+//!      it replies `OfferDecision::AlreadyHave` synchronously without acquiring
+//!      an inbound offer permit or touching the contract handler.
+//!    - On a cache hit that does NOT match `state_hash`, it queries only
+//!      `GetSummaryQuery` (zero full-state bytes read) to attach its local
+//!      summary.
+//!    - On a cache miss, it runs a single `GetStateAndSummaryQuery` (bounded by
+//!      [`INBOUND_OFFER_HANDLER_TIMEOUT`]), hashes and caches the stored state
+//!      if the generation did not change, and replies `AlreadyHave` or
+//!      `WantState { receiver_summary }`.
 //! 3. When the sender receives `WantState { receiver_summary: Some(summary) }`,
 //!    it warms its peer-summary cache via `upsert_peer_summary_bounded` and
 //!    runs metered `compute_delta`:
 //!    - Empty delta (`Ok(None)`): the peer is already logically converged, so
-//!      the sender refreshes peer interest and skips streaming (zero bytes).
-//!    - Small delta (`<= streaming_threshold`): the sender downgrades the leg
-//!      to an inline delta `BroadcastTo`/`BroadcastToV2` instead of streaming
-//!      full state.
+//!      the sender refreshes peer interest and skips sending (zero bytes).
+//!    - Smaller inline delta (`< sent_state_size` and `<= streaming_threshold`):
+//!      the sender downgrades the leg to an inline delta `BroadcastTo`/`BroadcastToV2`.
 //!    - Otherwise (no summary, rejected oversized summary, delta suppressed,
-//!      failed, or large, or timeout/disconnect): the sender falls back cleanly
-//!      to the normal full-state stream.
+//!      failed, or not smaller, or timeout/disconnect): the sender falls back
+//!      cleanly to the normal full-state path (inline when `<= streaming_threshold`,
+//!      streamed when `> streaming_threshold`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -103,8 +104,28 @@ const INBOUND_PEER_REPLY_RATE_CAPACITY: usize = 1024;
 /// the 64 KiB streaming threshold and bounding deserialization memory).
 pub(crate) const MAX_OFFER_SUMMARY_LEN: usize = 60 * 1024;
 
-/// Buffer length threshold above which `blake3` hashing is offloaded to
-/// `tokio::task::spawn_blocking` so large states never stall async workers.
+/// Minimum full-state payload size (8 KiB) before running `OfferState`
+/// (`IHAVE`) hash-before-send negotiation.
+///
+/// An `OfferState` + `OfferResponse` control round-trip is ~230 B bincode
+/// (~300 B on QUIC). At 8 KiB, an `AlreadyHave` hit saves >96% of the payload
+/// while keeping small single-cwnd first deliveries (< 8 KiB) and deltas off
+/// the offer path. Compatible with all `>= 0.2.168` peers without wire changes.
+pub(crate) const OFFER_STATE_MIN_SIZE: usize = 8 * 1024;
+
+/// Whether a non-forced full-state broadcast of `payload_size` bytes should
+/// run `OfferState` (`IHAVE`) negotiation before transmission.
+///
+/// Also returns `true` whenever `should_use_streaming` is true so tests with a
+/// low custom `streaming_threshold` keep exercising hash-before-stream.
+pub(crate) fn should_offer_state(streaming_threshold: usize, payload_size: usize) -> bool {
+    payload_size >= OFFER_STATE_MIN_SIZE
+        || crate::operations::should_use_streaming(streaming_threshold, payload_size)
+}
+
+/// Buffer length threshold above which `blake3` hashing is offloaded via
+/// `crate::util::blocking::offload_blocking` so large states never stall async
+/// workers while staying DST-deterministic.
 const ASYNC_HASH_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
 /// Maximum time the sender waits for `OfferResponse` before falling back to
@@ -620,7 +641,7 @@ async fn hash_wrapped_state_async(state: WrappedState) -> Option<[u8; 32]> {
     if state.as_ref().len() <= ASYNC_HASH_OFFLOAD_THRESHOLD {
         return Some(state_blake3_hash(state.as_ref()));
     }
-    tokio::task::spawn_blocking(move || state_blake3_hash(state.as_ref()))
+    crate::util::blocking::offload_blocking(move || state_blake3_hash(state.as_ref()))
         .await
         .ok()
 }
@@ -721,6 +742,74 @@ pub(crate) fn handle_inbound_offer_state(
         return;
     }
 
+    // O(1) generation-verified BLAKE3 cache fast path:
+    // - Match: reply `AlreadyHave` synchronously (zero permit, zero task spawn,
+    //   zero contract-handler round-trip).
+    // - Mismatch: we already know we want the state, so query only the summary
+    //   (`GetSummaryQuery`, 0 full-state bytes read) to let the sender compute
+    //   a small delta.
+    if let Some(cached_hash) = op_manager.ring.cached_state_blake3(&key) {
+        if cached_hash == state_hash {
+            send_offer_response(
+                &op_manager,
+                sender_addr,
+                id,
+                key,
+                OfferDecision::AlreadyHave,
+            );
+            return;
+        }
+        let Some(permit) = op_manager
+            .stream_offers
+            .try_admit_inbound_offer(sender_addr, 0)
+        else {
+            send_offer_response(
+                &op_manager,
+                sender_addr,
+                id,
+                key,
+                OfferDecision::WantState {
+                    receiver_summary: None,
+                },
+            );
+            return;
+        };
+        drop(crate::config::GlobalExecutor::spawn(async move {
+            let _permit = permit;
+            let query_res = tokio::time::timeout(
+                INBOUND_OFFER_HANDLER_TIMEOUT,
+                op_manager.notify_contract_handler_prioritized(
+                    ContractHandlerEvent::GetSummaryQuery { key },
+                    Priority::NetworkRelay,
+                ),
+            )
+            .await;
+            let decision = match query_res {
+                Ok(Ok(ContractHandlerEvent::GetSummaryResponse {
+                    summary: Ok(local_summary),
+                    ..
+                })) => classify_offer_hash(&state_hash, None, Some(local_summary.as_ref())),
+                Ok(Ok(ContractHandlerEvent::GetSummaryResponse {
+                    summary: Err(_), ..
+                }))
+                | Ok(Err(_))
+                | Err(_) => OfferDecision::WantState {
+                    receiver_summary: None,
+                },
+                #[allow(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "only GetSummaryResponse is a valid reply to GetSummaryQuery"
+                )]
+                Ok(Ok(_)) => OfferDecision::WantState {
+                    receiver_summary: None,
+                },
+            };
+            send_offer_response(&op_manager, sender_addr, id, key, decision);
+        }));
+        return;
+    }
+
+    let gen_before = op_manager.ring.state_generation(&key);
     let estimated_size = op_manager
         .ring
         .committed_state_size(&key)
@@ -768,6 +857,11 @@ pub(crate) fn handle_inbound_offer_state(
                 ..
             })) => {
                 let stored_hash = hash_wrapped_state_async(stored_state).await;
+                if let Some(hash) = stored_hash
+                    && op_manager.ring.should_summarize_or_broadcast(&key)
+                {
+                    op_manager.ring.cache_state_blake3(&key, gen_before, hash);
+                }
                 classify_offer_hash(
                     &state_hash,
                     stored_hash.as_ref(),
@@ -794,9 +888,14 @@ pub(crate) fn handle_inbound_offer_state(
     }));
 }
 
-/// Run sender-side hash-before-stream negotiation for one large full-state
-/// broadcast leg (`> streaming_threshold`, non-forced, peer at or above
+/// Run sender-side hash-before-send negotiation for one full-state broadcast
+/// leg (`should_offer_state`, non-forced, peer at or above
 /// `HASH_BEFORE_STREAM_MIN_VERSION`).
+///
+/// When `snapshot_gen` is `Some(gen)`, reuses (or populates) the generation-
+/// verified per-contract `blake3` cache on `Ring` so multi-peer fan-outs hash
+/// the state at most once. When `None` (queued-state fallback), hashes `state`
+/// directly without reading or populating the committed-state cache.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn negotiate_large_stream_offer<B: NetworkBridge>(
     bridge: &B,
@@ -806,6 +905,7 @@ pub(crate) async fn negotiate_large_stream_offer<B: NetworkBridge>(
     peer_addr: SocketAddr,
     peer_key: &PeerKey,
     state: &WrappedState,
+    snapshot_gen: Option<u64>,
     sent_summary: Option<&StateSummary<'static>>,
     sent_state_size: usize,
     deltas_suppressed: bool,
@@ -816,13 +916,25 @@ pub(crate) async fn negotiate_large_stream_offer<B: NetworkBridge>(
             tx = %update_tx,
             contract = %key,
             peer = %peer_addr,
-            "StreamOfferRegistry full; falling back to direct streaming"
+            "StreamOfferRegistry full; falling back to direct send"
         );
         return StreamOfferOutcome::ProceedStreaming;
     };
 
-    let Some(state_hash) = hash_wrapped_state_async(state.clone()).await else {
-        return StreamOfferOutcome::ProceedStreaming;
+    let state_hash = if let Some(state_gen) = snapshot_gen
+        && let Some(cached) = op_manager.ring.cached_state_blake3_for_gen(&key, state_gen)
+    {
+        cached
+    } else {
+        let Some(computed) = hash_wrapped_state_async(state.clone()).await else {
+            return StreamOfferOutcome::ProceedStreaming;
+        };
+        if let Some(state_gen) = snapshot_gen {
+            op_manager
+                .ring
+                .cache_state_blake3(&key, state_gen, computed);
+        }
+        computed
     };
     let offer = UpdateMsg::OfferState {
         id: update_tx,
@@ -974,10 +1086,11 @@ pub(crate) async fn apply_offer_decision(
                     StreamOfferOutcome::SkipLogicallyConverged
                 }
                 Ok(Some(delta))
-                    if !crate::operations::should_use_streaming(
-                        op_manager.streaming_threshold,
-                        delta.as_ref().len(),
-                    ) =>
+                    if delta.as_ref().len() < sent_state_size
+                        && !crate::operations::should_use_streaming(
+                            op_manager.streaming_threshold,
+                            delta.as_ref().len(),
+                        ) =>
                 {
                     tracing::debug!(
                         tx = %update_tx,
@@ -1352,6 +1465,7 @@ mod tests {
         crate::node::EventLoopNotificationsReceiver,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
         Box<dyn std::any::Any>,
     ) {
         let config_args = crate::config::ConfigArgs {
@@ -1384,8 +1498,10 @@ mod tests {
         op_manager.ring.attach_op_manager(&op_manager);
 
         let snapshot_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let summary_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let delta_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let snap_q = Arc::clone(&snapshot_queries);
+        let sum_q = Arc::clone(&summary_queries);
         let delta_q = Arc::clone(&delta_queries);
         let handler = tokio::spawn(async move {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
@@ -1411,6 +1527,35 @@ mod tests {
                                 let resp = ContractHandlerEvent::GetStateAndSummaryResponse {
                                     key,
                                     snapshot: Err(crate::contract::ExecutorError::other(
+                                        crate::contract::ContractQueueFull,
+                                    )),
+                                };
+                                if ch_channel.send_to_sender(id, resp).await.is_err() {
+                                    break;
+                                }
+                            }
+                            HandlerSnapshotBehavior::Hang => {
+                                // Intentionally do not reply so INBOUND_OFFER_HANDLER_TIMEOUT fires.
+                            }
+                        }
+                    }
+                    ContractHandlerEvent::GetSummaryQuery { key } => {
+                        sum_q.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let behavior = snapshot_behavior.lock().clone();
+                        match behavior {
+                            HandlerSnapshotBehavior::Ok(_state, summary) => {
+                                let resp = ContractHandlerEvent::GetSummaryResponse {
+                                    key,
+                                    summary: Ok(StateSummary::from(summary)),
+                                };
+                                if ch_channel.send_to_sender(id, resp).await.is_err() {
+                                    break;
+                                }
+                            }
+                            HandlerSnapshotBehavior::Err => {
+                                let resp = ContractHandlerEvent::GetSummaryResponse {
+                                    key,
+                                    summary: Err(crate::contract::ExecutorError::other(
                                         crate::contract::ContractQueueFull,
                                     )),
                                 };
@@ -1451,6 +1596,7 @@ mod tests {
             op_manager,
             notifications,
             snapshot_queries,
+            summary_queries,
             delta_queries,
             guard,
         )
@@ -1492,13 +1638,19 @@ mod tests {
             summary_bytes.clone(),
         )));
         let delta_behavior = Arc::new(Mutex::new(HandlerDeltaBehavior::Ok(Vec::new())));
-        let (op_manager, mut notifications, snapshot_queries, _delta_queries, _guard) =
-            build_offer_test_op_manager(
-                "offer-inbound-e2e",
-                Arc::clone(&snap_behavior),
-                delta_behavior,
-            )
-            .await;
+        let (
+            op_manager,
+            mut notifications,
+            snapshot_queries,
+            summary_queries,
+            _delta_queries,
+            _guard,
+        ) = build_offer_test_op_manager(
+            "offer-inbound-e2e",
+            Arc::clone(&snap_behavior),
+            delta_behavior,
+        )
+        .await;
 
         let hosted_key = make_contract_key(10);
         let unhosted_key = make_contract_key(11);
@@ -1510,12 +1662,12 @@ mod tests {
         );
         let peer1 = addr(18_100);
         let peer2 = addr(18_101);
+        let peer_cache_hit = addr(18_103);
 
-        // 1. Hosted contract with matching blake3 hash -> AlreadyHave, and an
-        //    immediate back-to-back duplicate for the same (peer, contract)
-        //    (no `.await` between calls, avoiding any real-clock race) is
-        //    dropped silently without emitting a response or querying the
-        //    contract handler.
+        // 1. Hosted contract with cold cache and matching blake3 hash -> runs
+        //    1 GetStateAndSummaryQuery, populates the O(1) BLAKE3 cache, and
+        //    replies AlreadyHave. An immediate back-to-back duplicate for the
+        //    same (peer, contract) is dropped silently by the throttle.
         let tx1 = Transaction::new::<UpdateMsg>();
         let state_hash = state_blake3_hash(&state_bytes);
         handle_inbound_offer_state(Arc::clone(&op_manager), tx1, hosted_key, state_hash, peer1);
@@ -1535,9 +1687,35 @@ mod tests {
             "throttled duplicate OfferState must be dropped silently"
         );
         assert_eq!(snapshot_queries.load(Ordering::Relaxed), 1);
+        assert_eq!(summary_queries.load(Ordering::Relaxed), 0);
 
-        // 2. Hosted contract with mismatching hash (different peer avoids 50ms
-        //    per-(peer, contract) throttle) -> WantState with local summary.
+        // 1b. Another peer offering the SAME hash hits the O(1) BLAKE3 cache
+        //     synchronously with ZERO contract handler queries.
+        let tx1b = Transaction::new::<UpdateMsg>();
+        handle_inbound_offer_state(
+            Arc::clone(&op_manager),
+            tx1b,
+            hosted_key,
+            state_hash,
+            peer_cache_hit,
+        );
+        let (to, id, key, decision) = recv_offer_response(&mut notifications).await;
+        assert_eq!((to, id, key), (peer_cache_hit, tx1b, hosted_key));
+        assert_eq!(decision, OfferDecision::AlreadyHave);
+        assert_eq!(
+            snapshot_queries.load(Ordering::Relaxed),
+            1,
+            "cache-hit AlreadyHave must not query GetStateAndSummaryQuery"
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::Relaxed),
+            0,
+            "cache-hit AlreadyHave must not query GetSummaryQuery"
+        );
+
+        // 2. Hosted contract with warm cache and MISMATCHING hash -> skips
+        //    GetStateAndSummaryQuery and runs only GetSummaryQuery (0 state
+        //    bytes read), replying WantState with local summary.
         let tx2 = Transaction::new::<UpdateMsg>();
         handle_inbound_offer_state(
             Arc::clone(&op_manager),
@@ -1554,9 +1732,22 @@ mod tests {
                 receiver_summary: Some(summary_bytes),
             }
         );
-        assert_eq!(snapshot_queries.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            snapshot_queries.load(Ordering::Relaxed),
+            1,
+            "cache-hit mismatch must not re-read full state"
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::Relaxed),
+            1,
+            "cache-hit mismatch must query GetSummaryQuery"
+        );
 
-        // 3. Handler returns Err -> WantState(None).
+        // 3. After `commit_state_write` invalidates the cache, a handler Err on
+        //    GetStateAndSummaryQuery returns WantState(None).
+        op_manager
+            .ring
+            .commit_state_write(&hosted_key, state_bytes.len());
         *snap_behavior.lock() = HandlerSnapshotBehavior::Err;
         let peer3 = addr(18_102);
         let tx3 = Transaction::new::<UpdateMsg>();
@@ -1575,7 +1766,7 @@ mod tests {
                 receiver_summary: None,
             }
         );
-        assert_eq!(snapshot_queries.load(Ordering::Relaxed), 3);
+        assert_eq!(snapshot_queries.load(Ordering::Relaxed), 2);
 
         // 4. Unhosted contract -> immediate WantState(None) with ZERO handler queries,
         //    and an immediate duplicate for the same (peer, unhosted_key) is dropped
@@ -1609,7 +1800,7 @@ mod tests {
         );
         assert_eq!(
             snapshot_queries.load(Ordering::Relaxed),
-            3,
+            2,
             "unhosted contract must not touch the contract handler"
         );
 
@@ -1687,7 +1878,7 @@ mod tests {
             our_summary.as_ref().to_vec(),
         )));
         let delta_behavior = Arc::new(Mutex::new(HandlerDeltaBehavior::Ok(vec![1u8, 2, 3, 4])));
-        let (op_manager, _notifications, _snap_queries, delta_queries, _guard) =
+        let (op_manager, _notifications, _snap_queries, _summary_queries, delta_queries, _guard) =
             build_offer_test_op_manager(
                 "offer-sender-decision",
                 snap_behavior,
@@ -1949,7 +2140,7 @@ mod tests {
             our_summary.as_ref().to_vec(),
         )));
         let delta_behavior = Arc::new(Mutex::new(HandlerDeltaBehavior::Ok(vec![5u8; 64])));
-        let (op_manager, _notifications, _snap_q, _delta_q, _guard) =
+        let (op_manager, _notifications, _snap_q, _sum_q, _delta_q, _guard) =
             build_offer_test_op_manager("offer-negotiate-e2e", snap_behavior, delta_behavior).await;
 
         let key = make_contract_key(30);
@@ -2002,6 +2193,7 @@ mod tests {
             peer_addr,
             &peer_key,
             &state,
+            None,
             Some(&our_summary),
             state.size(),
             false,
@@ -2024,6 +2216,7 @@ mod tests {
             peer_addr,
             &peer_key,
             &state,
+            None,
             Some(&our_summary),
             state.size(),
             false,
@@ -2035,7 +2228,7 @@ mod tests {
 
         // 3. Peer disconnect (cancel_peer) wakes sender immediately without waiting 2s.
         //    Capture the paused Tokio clock inside `on_send` (after
-        //    `spawn_blocking` hashing completes and right before `timeout`) so
+        //    `offload_blocking` hashing completes and right before `timeout`) so
         //    background OpManager timers cannot auto-advance the virtual clock
         //    during the blocking hash thread.
         let om_cancel = Arc::clone(&op_manager);
@@ -2057,6 +2250,7 @@ mod tests {
             peer_addr,
             &peer_key,
             &state,
+            None,
             Some(&our_summary),
             state.size(),
             false,
@@ -2087,6 +2281,7 @@ mod tests {
             peer_addr,
             &peer_key,
             &state,
+            None,
             Some(&our_summary),
             state.size(),
             false,
@@ -2119,6 +2314,7 @@ mod tests {
             peer_addr,
             &peer_key,
             &state,
+            None,
             Some(&our_summary),
             state.size(),
             false,
@@ -2130,6 +2326,165 @@ mod tests {
             "registry full must skip sending OfferState"
         );
         drop(guards);
+    }
+
+    #[test]
+    fn should_offer_state_respects_8kib_floor_and_custom_streaming_threshold() {
+        assert_eq!(OFFER_STATE_MIN_SIZE, 8 * 1024);
+        // Default 64 KiB streaming threshold: offers start at 8 KiB.
+        assert!(!should_offer_state(65_536, 0));
+        assert!(!should_offer_state(65_536, 4_096));
+        assert!(!should_offer_state(65_536, OFFER_STATE_MIN_SIZE - 1));
+        assert!(should_offer_state(65_536, OFFER_STATE_MIN_SIZE));
+        assert!(should_offer_state(65_536, 16_384));
+        assert!(should_offer_state(65_536, 80_000));
+        // Custom low streaming threshold (e.g. tests at 1 KiB): still offers above it.
+        assert!(!should_offer_state(1_024, 1_024));
+        assert!(should_offer_state(1_024, 1_025));
+    }
+
+    #[tokio::test]
+    async fn state_blake3_cache_invalidation_generation_guard_and_outbound_reuse() {
+        let state = WrappedState::new(vec![0xABu8; 16_384]);
+        let our_summary = StateSummary::from(vec![0x33u8; 32]);
+        let snap_behavior = Arc::new(Mutex::new(HandlerSnapshotBehavior::Ok(
+            state.as_ref().to_vec(),
+            our_summary.as_ref().to_vec(),
+        )));
+        let delta_behavior = Arc::new(Mutex::new(HandlerDeltaBehavior::Ok(vec![0x99u8; 16_384])));
+        let (op_manager, _notifications, _snap_q, _sum_q, _delta_q, _guard) =
+            build_offer_test_op_manager("offer-blake3-cache", snap_behavior, delta_behavior).await;
+
+        let key = make_contract_key(42);
+        let unhosted = make_contract_key(43);
+        let _ = op_manager.ring.host_contract(
+            key,
+            state.size() as u64,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+
+        let hash_v1 = state_blake3_hash(state.as_ref());
+        let hash_v2 = state_blake3_hash(b"updated-state-v2");
+
+        // 1. Unhosted contract refuses cache insertion.
+        op_manager.ring.cache_state_blake3(&unhosted, 0, hash_v1);
+        assert_eq!(op_manager.ring.cached_state_blake3(&unhosted), None);
+
+        // 2. Hosted contract caches at current generation and reads back in O(1).
+        let gen0 = op_manager.ring.state_generation(&key);
+        op_manager.ring.cache_state_blake3(&key, gen0, hash_v1);
+        assert_eq!(op_manager.ring.cached_state_blake3(&key), Some(hash_v1));
+        assert_eq!(
+            op_manager.ring.cached_state_blake3_for_gen(&key, gen0),
+            Some(hash_v1)
+        );
+
+        // 3. `commit_state_write` bumps generation and invalidates cached hash.
+        op_manager.ring.commit_state_write(&key, state.size());
+        let gen1 = op_manager.ring.state_generation(&key);
+        assert_eq!(gen1, gen0 + 1);
+        assert_eq!(op_manager.ring.cached_state_blake3(&key), None);
+
+        // 4. Stale write race: inserting with `gen0` after `commit_state_write`
+        //    is ignored and cannot poison `gen1`.
+        op_manager.ring.cache_state_blake3(&key, gen0, hash_v1);
+        assert_eq!(op_manager.ring.cached_state_blake3(&key), None);
+        op_manager.ring.cache_state_blake3(&key, gen1, hash_v2);
+        assert_eq!(op_manager.ring.cached_state_blake3(&key), Some(hash_v2));
+
+        // 5. `record_state_removed` invalidates cached hash.
+        op_manager.ring.record_state_removed(&key);
+        assert_eq!(op_manager.ring.cached_state_blake3(&key), None);
+
+        // 6. Outbound `negotiate_large_stream_offer` populates cache when
+        //    `snapshot_gen == Some(gen)` and does NOT read/pollute when `None`.
+        let peer_addr = addr(18_400);
+        let peer_key = PeerKey::from(crate::transport::TransportPublicKey::from_bytes([11u8; 32]));
+        let om_cb = Arc::clone(&op_manager);
+        let bridge_ok = MockBridge {
+            sent: Arc::new(Mutex::new(Vec::new())),
+            fail_send: false,
+            on_send: Some(Arc::new(move |to, msg| {
+                if let NetMessage::V1(crate::message::NetMessageV1::Update(
+                    UpdateMsg::OfferState { id, key, .. },
+                )) = msg
+                {
+                    assert!(om_cb.stream_offers.resolve_ref(
+                        *id,
+                        to,
+                        *key,
+                        &OfferDecision::AlreadyHave,
+                    ));
+                }
+            })),
+        };
+        let out = negotiate_large_stream_offer(
+            &bridge_ok,
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            peer_addr,
+            &peer_key,
+            &state,
+            None,
+            Some(&our_summary),
+            state.size(),
+            false,
+        )
+        .await;
+        assert_eq!(out, StreamOfferOutcome::SkipAlreadyHave);
+        assert_eq!(
+            op_manager.ring.cached_state_blake3(&key),
+            None,
+            "snapshot_gen == None must not populate committed-state cache"
+        );
+
+        let out = negotiate_large_stream_offer(
+            &bridge_ok,
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            peer_addr,
+            &peer_key,
+            &state,
+            Some(gen1),
+            Some(&our_summary),
+            state.size(),
+            false,
+        )
+        .await;
+        assert_eq!(out, StreamOfferOutcome::SkipAlreadyHave);
+        assert_eq!(
+            op_manager.ring.cached_state_blake3_for_gen(&key, gen1),
+            Some(hash_v1),
+            "snapshot_gen == Some(gen1) must populate committed-state cache for reuse"
+        );
+
+        // 7. `apply_offer_decision` refuses a delta >= sent_state_size on a
+        //    16 KiB full state even though the delta is <= streaming_threshold.
+        let out = apply_offer_decision(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            peer_addr,
+            &peer_key,
+            Some(&our_summary),
+            state.size(),
+            false,
+            OfferDecision::WantState {
+                receiver_summary: Some(vec![0x44u8; 32]),
+            },
+        )
+        .await;
+        assert_eq!(
+            out,
+            StreamOfferOutcome::ProceedStreaming,
+            "delta >= sent_state_size must not replace a smaller full state"
+        );
+
+        op_manager.ring.invalidate_state_blake3(&key);
+        assert_eq!(op_manager.ring.cached_state_blake3(&key), None);
     }
 
     /// Source-scrape pin: `P2pConnManager::remove_connection` must cancel

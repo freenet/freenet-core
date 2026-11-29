@@ -782,6 +782,15 @@ pub(crate) struct HostingManager {
     /// so the existing `is_hosting_contract` check is not sufficient).
     state_generation: DashMap<ContractKey, u64>,
 
+    /// Bounded O(1) LRU cache mapping `ContractInstanceId` -> `(state_generation, blake3_hash)`
+    /// for committed contract states. Invalidated on every `bump_state_generation`,
+    /// `forget_state_generation`, and `record_state_removed`, and verified against the
+    /// current `state_generation` on both reads and writes so stale async hashes can
+    /// never poison a newer write. Used by `stream_offer` (`OfferState`) to answer
+    /// duplicate inbound offers synchronously without hitting the contract handler and
+    /// to reuse the digest across outbound fan-out legs.
+    state_blake3_cache: parking_lot::Mutex<lru::LruCache<ContractInstanceId, (u64, [u8; 32])>>,
+
     /// Retry queue for contracts whose `EvictContract` could not be
     /// completed at the original eviction time. Maps contract key →
     /// `expected_generation` captured when the original `EvictContract`
@@ -924,6 +933,14 @@ impl HostingManager {
             )),
             storage: RwLock::new(None),
             state_generation: DashMap::new(),
+            state_blake3_cache: parking_lot::Mutex::new(lru::LruCache::new(
+                const {
+                    match std::num::NonZeroUsize::new(8_192) {
+                        Some(n) => n,
+                        None => panic!("state_blake3_cache capacity must be non-zero"),
+                    }
+                },
+            )),
             pending_reclamation: std::sync::Arc::new(Default::default()),
             phantom_repair: DashMap::new(),
             disk_tracker: RwLock::new(None),
@@ -948,7 +965,7 @@ impl HostingManager {
     /// callouts in `contract/executor/runtime.rs`.
     pub(crate) fn bump_state_generation(&self, key: &ContractKey) -> u64 {
         use dashmap::mapref::entry::Entry;
-        match self.state_generation.entry(*key) {
+        let next = match self.state_generation.entry(*key) {
             Entry::Occupied(mut e) => {
                 let next = e.get().saturating_add(1);
                 *e.get_mut() = next;
@@ -958,7 +975,9 @@ impl HostingManager {
                 e.insert(1);
                 1
             }
-        }
+        };
+        self.invalidate_state_blake3(key);
+        next
     }
 
     /// Read the current state-write generation for `key` (0 if never written).
@@ -973,6 +992,60 @@ impl HostingManager {
     /// reclamation so the map does not grow unbounded.
     pub(crate) fn forget_state_generation(&self, key: &ContractKey) {
         self.state_generation.remove(key);
+        self.invalidate_state_blake3(key);
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `key` if it matches the
+    /// current `state_generation`. Drops and ignores any stale entry.
+    pub(crate) fn cached_state_blake3(&self, key: &ContractKey) -> Option<[u8; 32]> {
+        let current_gen = self.state_generation(key);
+        let mut cache = self.state_blake3_cache.lock();
+        let entry = cache.get(key.id()).copied()?;
+        if entry.0 == current_gen {
+            Some(entry.1)
+        } else {
+            cache.pop(key.id());
+            None
+        }
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `key` only if both the
+    /// live `state_generation` and the cached entry match `expected_gen`.
+    pub(crate) fn cached_state_blake3_for_gen(
+        &self,
+        key: &ContractKey,
+        expected_gen: u64,
+    ) -> Option<[u8; 32]> {
+        if self.state_generation(key) != expected_gen {
+            return None;
+        }
+        let mut cache = self.state_blake3_cache.lock();
+        let entry = cache.get(key.id()).copied()?;
+        if entry.0 == expected_gen {
+            Some(entry.1)
+        } else {
+            cache.pop(key.id());
+            None
+        }
+    }
+
+    /// Insert a `blake3` digest for `key` captured at `expected_gen`.
+    ///
+    /// No-op if the contract is no longer hosted or in use, or if a concurrent
+    /// state write bumped `state_generation` past `expected_gen`.
+    pub(crate) fn cache_state_blake3(&self, key: &ContractKey, expected_gen: u64, hash: [u8; 32]) {
+        if !self.is_hosting_contract(key) && !self.contract_in_use(key) {
+            return;
+        }
+        let mut cache = self.state_blake3_cache.lock();
+        if self.state_generation(key) == expected_gen {
+            cache.put(*key.id(), (expected_gen, hash));
+        }
+    }
+
+    /// Remove any cached `blake3` digest for `key`.
+    pub(crate) fn invalidate_state_blake3(&self, key: &ContractKey) {
+        self.state_blake3_cache.lock().pop(key.id());
     }
 
     /// Update the hosting-cache snapshot of `key`'s state-write generation
@@ -1323,6 +1396,7 @@ impl HostingManager {
     /// is absent. Like [`Self::record_state_write`], calls through even while
     /// unseeded so the per-key buffer stays consistent with the seed.
     pub(crate) fn record_state_removed(&self, key: &ContractKey) {
+        self.invalidate_state_blake3(key);
         if let Some(tracker) = self.disk_tracker.read().as_ref() {
             tracker.record_state_removed(key);
         }

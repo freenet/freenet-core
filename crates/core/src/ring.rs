@@ -5236,6 +5236,40 @@ impl Ring {
         self.hosting_manager.forget_state_generation(contract)
     }
 
+    /// Look up the cached 256-bit `blake3` digest for `contract` if valid for
+    /// the current `state_generation`.
+    pub(crate) fn cached_state_blake3(&self, contract: &ContractKey) -> Option<[u8; 32]> {
+        self.hosting_manager.cached_state_blake3(contract)
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `contract` if both live
+    /// and cached generations match `expected_gen`.
+    pub(crate) fn cached_state_blake3_for_gen(
+        &self,
+        contract: &ContractKey,
+        expected_gen: u64,
+    ) -> Option<[u8; 32]> {
+        self.hosting_manager
+            .cached_state_blake3_for_gen(contract, expected_gen)
+    }
+
+    /// Cache a 256-bit `blake3` digest for `contract` at `expected_gen`.
+    pub(crate) fn cache_state_blake3(
+        &self,
+        contract: &ContractKey,
+        expected_gen: u64,
+        hash: [u8; 32],
+    ) {
+        self.hosting_manager
+            .cache_state_blake3(contract, expected_gen, hash);
+    }
+
+    /// Invalidate any cached 256-bit `blake3` digest for `contract`.
+    #[cfg(test)]
+    pub(crate) fn invalidate_state_blake3(&self, contract: &ContractKey) {
+        self.hosting_manager.invalidate_state_blake3(contract);
+    }
+
     /// Add `contract` to the pending-reclamation retry queue with the
     /// captured `expected_generation`. Called from the two skip points
     /// that drop an `EvictContract` event before it can complete (fair
