@@ -11,7 +11,7 @@ use freenet_release_agent::{
     announcer::Announcer,
     config::Config,
     github::GitHubLatest,
-    server::{AppState, build_router, serve},
+    server::{AppState, LatestRetryPolicy, build_router, serve},
     updater::Updater,
     version::{ServiceHealthCache, VersionCache},
 };
@@ -57,14 +57,12 @@ async fn main() -> Result<()> {
     );
 
     let listen_addr = config.listen_addr;
-    let latest_source = Arc::new(GitHubLatest {
-        client: http,
-        repo: config.github_repo.clone(),
-    });
+    let latest_source = Arc::new(GitHubLatest::new(http, config.github_repo.clone()));
     let state = AppState {
         config: Arc::new(config),
         secret: Arc::new(secret),
         latest_source,
+        latest_retry_policy: LatestRetryPolicy::default(),
         updater,
         announcer,
         version_cache: VersionCache::new(),

@@ -14,7 +14,7 @@ use freenet_release_agent::{
     auth::{HEADER_SIGNATURE, sign},
     config::Config,
     github::{LatestSource, StaticLatest},
-    server::{AppState, UpdateRequest, build_router},
+    server::{AppState, LatestRetryPolicy, UpdateRequest, build_router},
     updater::Updater,
     version::{ServiceHealthCache, VersionCache},
 };
@@ -149,6 +149,7 @@ impl Harness {
             config: Arc::new(config.clone()),
             secret: Arc::new(secret.clone()),
             latest_source,
+            latest_retry_policy: LatestRetryPolicy::none(),
             updater: Updater::new_with_sudo(config.update_command.clone(), true),
             announcer: freenet_release_agent::announcer::Announcer::new_with_sudo(
                 std::path::PathBuf::new(),
@@ -210,6 +211,7 @@ impl Harness {
             config: Arc::new(config.clone()),
             secret: Arc::new(secret.clone()),
             latest_source,
+            latest_retry_policy: LatestRetryPolicy::none(),
             updater: Updater::new_with_sudo(config.update_command.clone(), true),
             announcer: freenet_release_agent::announcer::Announcer::new_with_sudo(
                 std::path::PathBuf::new(),
@@ -306,6 +308,7 @@ impl Harness {
             config: Arc::new(config),
             secret: Arc::new(secret.clone()),
             latest_source,
+            latest_retry_policy: LatestRetryPolicy::none(),
             updater,
             announcer: freenet_release_agent::announcer::Announcer::new_with_sudo(
                 std::path::PathBuf::new(),
@@ -1019,6 +1022,7 @@ async fn build_with_announcer(announce_script: &str, record_file: &Path) -> Harn
         config: Arc::new(config),
         secret: Arc::new(secret.clone()),
         latest_source,
+        latest_retry_policy: LatestRetryPolicy::none(),
         updater: Updater::new_with_sudo(std::path::PathBuf::from("/bin/true"), true),
         announcer,
         version_cache: VersionCache::new(),
@@ -1529,5 +1533,586 @@ async fn oversized_body_rejected() {
         resp.status() == 413 || resp.status() == 400,
         "oversized body must be rejected before HMAC, got {}",
         resp.status()
+    );
+}
+
+struct ScriptedLatest {
+    responses: std::sync::Mutex<std::collections::VecDeque<anyhow::Result<Version>>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedLatest {
+    fn new(responses: Vec<anyhow::Result<Version>>) -> Self {
+        Self {
+            responses: std::sync::Mutex::new(responses.into()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl LatestSource for ScriptedLatest {
+    async fn fetch_latest(&self) -> anyhow::Result<Version> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut guard = self.responses.lock().unwrap();
+        match guard.pop_front() {
+            Some(res) => res,
+            None => anyhow::bail!("scripted latest responses exhausted"),
+        }
+    }
+}
+
+async fn build_with_latest_source(
+    current_binary_version: &str,
+    latest_source: Arc<dyn LatestSource>,
+    retry_policy: LatestRetryPolicy,
+) -> Harness {
+    let tmp = tempfile::tempdir().unwrap();
+    let binary_path = write_stub_freenet(tmp.path(), current_binary_version);
+    let secret: Vec<u8> = (0..32).map(|i| i as u8).collect();
+    let secret_path = tmp.path().join("hmac.key");
+    std::fs::write(&secret_path, hex::encode(&secret)).unwrap();
+
+    let config = Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        binary_path,
+        update_command: tmp.path().join("never-invoked.sh"),
+        hmac_secret_path: secret_path,
+        github_repo: "freenet/freenet-core".into(),
+        dry_run: true,
+        rate_limit_seconds: 600,
+        clock_skew_tolerance_seconds: 300,
+        river_announce_command: std::path::PathBuf::new(),
+        river_announce_user: String::new(),
+        managed_service: "freenet-gateway".into(),
+    };
+    let systemctl_path = write_stub_systemctl(tmp.path(), "active");
+    let state = AppState {
+        config: Arc::new(config.clone()),
+        secret: Arc::new(secret.clone()),
+        latest_source,
+        latest_retry_policy: retry_policy,
+        updater: Updater::new_with_sudo(config.update_command.clone(), true),
+        announcer: freenet_release_agent::announcer::Announcer::new_with_sudo(
+            std::path::PathBuf::new(),
+            true,
+            String::new(),
+        ),
+        version_cache: VersionCache::new(),
+        service_health_cache: ServiceHealthCache::new(),
+        systemctl_path,
+        last_update_attempt: Arc::new(Mutex::new(None)),
+        last_announce_attempt: Arc::new(Mutex::new(None)),
+        update_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    Harness {
+        base: format!("http://{addr}"),
+        secret,
+        _tmp: tmp,
+    }
+}
+
+#[tokio::test]
+async fn version_pin_lag_converges_on_retry() {
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Ok(Version::new(0, 2, 55)),
+        Ok(Version::new(0, 2, 55)),
+        Ok(Version::new(0, 2, 56)),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 4,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let j: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(j["accepted"], true);
+    assert_eq!(j["no_op"], false);
+    assert_eq!(source.calls(), 3);
+}
+
+#[tokio::test]
+async fn version_pin_lag_exhausted_returns_403_with_exact_body_and_preserves_rate_limit() {
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Ok(Version::new(0, 2, 55)),
+        Ok(Version::new(0, 2, 55)),
+        Ok(Version::new(0, 2, 55)),
+        Ok(Version::new(0, 2, 56)),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 3,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.54", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let text = resp.text().await.unwrap();
+    assert_eq!(
+        text, "requested version 0.2.56 does not match GitHub latest 0.2.55",
+        "403 body must match exact format parsed by verify-version-decision.sh"
+    );
+    assert_eq!(source.calls(), 3);
+
+    // Rate-limit window must not have been consumed by the 403 retry exhaustion.
+    let (body2, sig2) = h.signed_body("0.2.56", now_secs());
+    let resp2 = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig2)
+        .body(body2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+    assert_eq!(source.calls(), 4);
+}
+
+#[tokio::test]
+async fn version_pin_older_target_fails_fast_without_retry() {
+    // Target (0.2.57) is strictly older than GitHub latest (0.2.58): retrying
+    // can never succeed and must return 403 after a single lookup.
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Ok(Version::new(0, 2, 58)),
+        Ok(Version::new(0, 2, 57)),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 4,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.57", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        "requested version 0.2.57 does not match GitHub latest 0.2.58"
+    );
+    assert_eq!(
+        source.calls(),
+        1,
+        "target < latest must not retry GitHub lookup"
+    );
+}
+
+#[tokio::test]
+async fn version_pin_build_metadata_mismatch_fails_fast_without_retry() {
+    // `semver::Version`'s `Ord` compares build metadata (making `0.2.56 < 0.2.56+meta`),
+    // whereas `cmp_precedence` ignores build metadata per SemVer 2.0.0. An
+    // equal-precedence build-metadata mismatch must fail fast with 403 on attempt 1.
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Ok(Version::new(0, 2, 56)),
+        Ok(Version::new(0, 2, 56)),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 3,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56+meta", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(source.calls(), 1);
+}
+
+#[tokio::test]
+async fn version_pin_stale_then_error_returns_502_not_stale_403() {
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Ok(Version::new(0, 2, 55)),
+        Err(anyhow::anyhow!("GitHub 502")),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 2,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.54", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert_eq!(source.calls(), 2);
+}
+
+#[tokio::test]
+async fn version_pin_error_then_stale_returns_403() {
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Err(anyhow::anyhow!("transient err")),
+        Ok(Version::new(0, 2, 55)),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 2,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.54", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        "requested version 0.2.56 does not match GitHub latest 0.2.55"
+    );
+    assert_eq!(source.calls(), 2);
+}
+
+#[tokio::test]
+async fn version_pin_zero_max_attempts_clamps_to_one() {
+    let source = Arc::new(ScriptedLatest::new(vec![Ok(Version::new(0, 2, 56))]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 0,
+        retry_delay: std::time::Duration::ZERO,
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(source.calls(), 1);
+}
+
+#[tokio::test]
+async fn github_rate_limit_error_fails_fast_without_retry() {
+    use freenet_release_agent::github::GitHubRateLimited;
+
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Err(GitHubRateLimited {
+            reset_unix: Some(1_700_000_000),
+        }
+        .into()),
+        Ok(Version::new(0, 2, 56)),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 3,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert_eq!(
+        source.calls(),
+        1,
+        "GitHub rate-limit exhaustion must fail fast without retrying"
+    );
+}
+
+struct SlowLatest {
+    delay: std::time::Duration,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LatestSource for SlowLatest {
+    async fn fetch_latest(&self) -> anyhow::Result<Version> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Ok(Version::new(0, 2, 56))
+    }
+}
+
+#[tokio::test]
+async fn version_pin_max_elapsed_caps_slow_github_lookups() {
+    let source = Arc::new(SlowLatest {
+        delay: std::time::Duration::from_secs(5),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let policy = LatestRetryPolicy {
+        max_attempts: 3,
+        retry_delay: std::time::Duration::from_millis(50),
+        max_elapsed: std::time::Duration::from_millis(80),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let start = std::time::Instant::now();
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(resp.status(), 502);
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "max_elapsed must bound slow lookups promptly, took {elapsed:?}"
+    );
+    assert_eq!(source.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn github_lookup_transient_error_recovers_on_retry() {
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Err(anyhow::anyhow!("transient 502")),
+        Ok(Version::new(0, 2, 56)),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 3,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let j: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(j["accepted"], true);
+    assert_eq!(j["no_op"], false);
+    assert_eq!(source.calls(), 2);
+}
+
+#[tokio::test]
+async fn github_lookup_persistent_error_returns_502_without_consuming_rate_limit() {
+    let source = Arc::new(ScriptedLatest::new(vec![
+        Err(anyhow::anyhow!("err 1")),
+        Err(anyhow::anyhow!("err 2")),
+        Ok(Version::new(0, 2, 56)),
+    ]));
+    let policy = LatestRetryPolicy {
+        max_attempts: 2,
+        retry_delay: std::time::Duration::from_millis(5),
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let (body, sig) = h.signed_body("0.2.56", now_secs());
+    let resp = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert_eq!(source.calls(), 2);
+
+    // Rate-limit window must remain unconsumed so the immediate follow-up succeeds.
+    let (body2, sig2) = h.signed_body("0.2.56", now_secs());
+    let resp2 = reqwest::Client::new()
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &sig2)
+        .body(body2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+    let j: serde_json::Value = resp2.json().await.unwrap();
+    assert_eq!(j["accepted"], true);
+    assert_eq!(j["no_op"], false);
+    assert_eq!(source.calls(), 3);
+}
+
+struct BarrierLatest {
+    entered: tokio::sync::Notify,
+    entered_count: std::sync::atomic::AtomicUsize,
+    release: tokio::sync::Notify,
+    released: std::sync::atomic::AtomicBool,
+    version: Version,
+}
+
+impl BarrierLatest {
+    fn new(version: Version) -> Self {
+        Self {
+            entered: tokio::sync::Notify::new(),
+            entered_count: std::sync::atomic::AtomicUsize::new(0),
+            release: tokio::sync::Notify::new(),
+            released: std::sync::atomic::AtomicBool::new(false),
+            version,
+        }
+    }
+
+    fn release_all(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
+#[async_trait::async_trait]
+impl LatestSource for BarrierLatest {
+    async fn fetch_latest(&self) -> anyhow::Result<Version> {
+        self.entered_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entered.notify_waiters();
+        while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            let notified = self.release.notified();
+            if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+        Ok(self.version.clone())
+    }
+}
+
+#[tokio::test]
+async fn concurrent_latest_lookups_capped_with_503_and_recover_after_release() {
+    let source = Arc::new(BarrierLatest::new(Version::new(0, 2, 56)));
+    let policy = LatestRetryPolicy {
+        max_attempts: 1,
+        retry_delay: std::time::Duration::ZERO,
+        max_elapsed: std::time::Duration::from_secs(5),
+    };
+    let h = build_with_latest_source("0.2.55", source.clone(), policy).await;
+    let client = reqwest::Client::new();
+
+    // Launch 2 concurrent requests that saturate MAX_CONCURRENT_LATEST_LOOKUPS (= 2).
+    let (b1, s1) = h.signed_body("0.2.56", now_secs());
+    let (b2, s2) = h.signed_body("0.2.56", now_secs());
+    let req1 = tokio::spawn({
+        let client = client.clone();
+        let url = format!("{}/update", h.base);
+        async move {
+            client
+                .post(url)
+                .header(HEADER_SIGNATURE.as_str(), &s1)
+                .body(b1)
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    let req2 = tokio::spawn({
+        let client = client.clone();
+        let url = format!("{}/update", h.base);
+        async move {
+            client
+                .post(url)
+                .header(HEADER_SIGNATURE.as_str(), &s2)
+                .body(b2)
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+
+    // Wait until both requests are parked inside `fetch_latest`.
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while source
+        .entered_count
+        .load(std::sync::atomic::Ordering::SeqCst)
+        < 2
+    {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "two concurrent lookups did not enter fetch_latest in time"
+        );
+        let notified = source.entered.notified();
+        if source
+            .entered_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2
+        {
+            break;
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), notified).await;
+    }
+
+    // 3rd concurrent request must be rejected immediately with 503.
+    let (b3, s3) = h.signed_body("0.2.56", now_secs());
+    let resp3 = client
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &s3)
+        .body(b3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), 503);
+
+    // Release the 2 in-flight lookups and confirm permits are returned cleanly.
+    source.release_all();
+    let r1 = req1.await.unwrap();
+    let r2 = req2.await.unwrap();
+    assert!(
+        matches!(r1.status().as_u16(), 200 | 429) && matches!(r2.status().as_u16(), 200 | 429),
+        "released requests must complete cleanly (200/429), got {} and {}",
+        r1.status(),
+        r2.status()
+    );
+
+    // Next request must no longer hit 503 (permits were released; returns 429 due to rate limit).
+    let (b4, s4) = h.signed_body("0.2.56", now_secs());
+    let resp4 = client
+        .post(format!("{}/update", h.base))
+        .header(HEADER_SIGNATURE.as_str(), &s4)
+        .body(b4)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp4.status(),
+        503,
+        "lookup permits must be released after in-flight requests finish"
     );
 }
