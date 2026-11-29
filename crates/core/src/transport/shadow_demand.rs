@@ -348,7 +348,10 @@ impl DemandWindow {
 /// the active-connection count, the broadcast-queue depth, and the
 /// global-pool rate `R` when available — each as a per-window mean plus the
 /// distribution fields the #4074 floor analysis consumes.
-pub(crate) fn spawn_demand_aggregator(local_peer_id: String, monitor: &BackgroundTaskMonitor) {
+pub(crate) fn spawn_demand_aggregator(
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
+    monitor: &BackgroundTaskMonitor,
+) {
     let handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(AGGREGATOR_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -364,7 +367,7 @@ pub(crate) fn spawn_demand_aggregator(local_peer_id: String, monitor: &Backgroun
             prev_sent = now_sent;
             window.record(demand_sample(sent_delta));
             if window.is_full() {
-                emit_demand_rollup(&local_peer_id, &window);
+                emit_demand_rollup(&local_peer_id.get(), &window);
                 window = DemandWindow::default();
             }
         }
@@ -464,7 +467,7 @@ impl ClassWindow {
 /// combines with the OS counter), sampled at 1 Hz and emitted as one rollup
 /// per [`SHADOW_ROLLUP_WINDOW_SECS`].
 pub(crate) fn spawn_outbound_class_aggregator(
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &BackgroundTaskMonitor,
 ) {
     let handle = tokio::spawn(async move {
@@ -480,7 +483,7 @@ pub(crate) fn spawn_outbound_class_aggregator(
             prev = now;
             window.record(must_flow, short, bulk);
             if window.is_full() {
-                emit_class_rollup(&local_peer_id, &window);
+                emit_class_rollup(&local_peer_id.get(), &window);
                 window = ClassWindow::default();
             }
         }
@@ -729,7 +732,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn demand_aggregator_survives_multiple_ticks() {
         let monitor = BackgroundTaskMonitor::new();
-        spawn_demand_aggregator("test-peer".to_string(), &monitor);
+        spawn_demand_aggregator(
+            crate::tracing::telemetry::TelemetryPeerId::fixed("test-peer"),
+            &monitor,
+        );
 
         tokio::time::advance(AGGREGATOR_INTERVAL * 3 + Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
@@ -749,7 +755,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn class_aggregator_survives_multiple_ticks() {
         let monitor = BackgroundTaskMonitor::new();
-        spawn_outbound_class_aggregator("test-peer".to_string(), &monitor);
+        spawn_outbound_class_aggregator(
+            crate::tracing::telemetry::TelemetryPeerId::fixed("test-peer"),
+            &monitor,
+        );
 
         tokio::time::advance(AGGREGATOR_INTERVAL * 3 + Duration::from_millis(100)).await;
         tokio::task::yield_now().await;

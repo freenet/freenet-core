@@ -84,7 +84,7 @@ const QUERY_NAME: &str = "freenet.org";
 /// error, response timeout, malformed response) are absorbed: the
 /// sample is skipped and the next tick proceeds.
 pub(crate) fn spawn_reference_ping(
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     target: SocketAddr,
     monitor: &crate::node::background_task_monitor::BackgroundTaskMonitor,
 ) {
@@ -124,7 +124,11 @@ pub(crate) fn spawn_reference_ping(
     monitor.register("reference_ping", handle);
 }
 
-async fn run_probe_loop(local_peer_id: String, target: SocketAddr, socket: DefaultSocket) {
+async fn run_probe_loop(
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
+    target: SocketAddr,
+    socket: DefaultSocket,
+) {
     let stats = RollingRttStats::new(RealTime::new());
     let mut ticker = tokio::time::interval(PROBE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -154,7 +158,7 @@ async fn run_probe_loop(local_peer_id: String, target: SocketAddr, socket: Defau
         // SHADOW_ROLLUP_WINDOW_SECS to keep central telemetry volume down.
         window.record(sample_for_outcome(&outcome, &stats));
         if window.is_full() {
-            emit_reference_ping_rollup(&local_peer_id, target, &window);
+            emit_reference_ping_rollup(&local_peer_id.get(), target, &window);
             window = RefPingWindow::default();
         }
     }
@@ -711,7 +715,11 @@ mod tests {
         let silent_addr = silent.local_addr().unwrap();
 
         let monitor = BackgroundTaskMonitor::new();
-        spawn_reference_ping("test-peer".to_string(), silent_addr, &monitor);
+        spawn_reference_ping(
+            crate::tracing::telemetry::TelemetryPeerId::fixed("test-peer"),
+            silent_addr,
+            &monitor,
+        );
 
         // Advance past several probe + timeout cycles. Each probe is
         // PROBE_INTERVAL(1s) + RESPONSE_TIMEOUT(1s) = 2s; advance 5s

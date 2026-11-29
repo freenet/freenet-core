@@ -518,6 +518,10 @@ pub(crate) struct ConnectionManager {
     own_location: Arc<AtomicU64>,
     /// Our own socket address, set once we know it (e.g., from gateway observation).
     own_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Mirror of `own_addr` that telemetry emitters read at emit time (see
+    /// `TelemetryPeerId`). Written under the `own_addr` lock at every write of
+    /// `own_addr`. Per node, shared with that node's `NodeConfig`.
+    telemetry_learned_addr: crate::tracing::telemetry::TelemetryAddrCell,
     /// Whether `own_location` was set from an observed address, as opposed to
     /// configuration (#6378).
     location_from_observation: Arc<std::sync::atomic::AtomicBool>,
@@ -794,6 +798,8 @@ impl ConnectionManager {
         // Set after init (rather than threading through init's many call sites):
         // None for all the test-helper constructions, Some(floor) only when a
         // sim opted into the migration cascade.
+        cm.telemetry_learned_addr = config.telemetry_learned_addr.clone();
+        *cm.telemetry_learned_addr.write() = config.own_addr;
         cm.subscribe_hint_floor_override = config.subscribe_hint_floor_override;
         cm.summary_first_put_floor_override = config.summary_first_put_floor_override;
         cm.hash_first_summaries_floor_override = config.hash_first_summaries_floor_override;
@@ -858,6 +864,7 @@ impl ConnectionManager {
             topology_manager,
             own_location: own_location.into(),
             own_addr: Arc::new(Mutex::new(own_addr)),
+            telemetry_learned_addr: Arc::new(parking_lot::RwLock::new(own_addr)),
             location_from_observation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_gateway,
             // Default off; `new(config)` overrides from config after init.
@@ -2473,6 +2480,7 @@ impl ConnectionManager {
         let mut own_addr = self.own_addr.lock();
         if own_addr.is_none() {
             *own_addr = Some(addr);
+            *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             tracing::info!(
                 addr = %addr,
@@ -2515,6 +2523,7 @@ impl ConnectionManager {
             let mut own_addr = self.own_addr.lock();
             let old = *own_addr;
             *own_addr = Some(addr);
+            *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             old
         };
@@ -2606,6 +2615,7 @@ impl ConnectionManager {
         // Same atomicity discipline as `set_own_addr`: hold the lock across
         // the mirror write.
         *own_addr = Some(addr);
+        *self.telemetry_learned_addr.write() = Some(addr);
         crate::node::network_status::set_external_address(addr);
         let before = self.get_stored_location();
         let new_location = Location::from_address(&addr);
@@ -2658,12 +2668,14 @@ impl ConnectionManager {
     #[cfg(test)]
     pub(crate) fn set_own_addr_local_for_test(&self, addr: SocketAddr) {
         *self.own_addr.lock() = Some(addr);
+        *self.telemetry_learned_addr.write() = Some(addr);
     }
 
     /// Forgets this node's address, as for a fresh joiner (test-only).
     #[cfg(test)]
     pub(crate) fn clear_own_addr_for_test(&self) {
         *self.own_addr.lock() = None;
+        *self.telemetry_learned_addr.write() = None;
     }
 
     pub fn prune_alive_connection(&self, addr: SocketAddr) -> Option<Location> {
@@ -6753,6 +6765,37 @@ mod tests {
         if let Some(msg) = divergence {
             panic!("{msg}");
         }
+    }
+
+    /// Every production write of `own_addr` must also update the telemetry
+    /// address cell, or telemetry from that node keeps the old (listener)
+    /// address in its peer id. Covers all three writers: `try_set_own_addr`
+    /// (first learn), `set_own_addr` (explicit change) and
+    /// `apply_observed_address` (the path a peer normally learns its address
+    /// on). Dropping the cell write from any one of them fails this test.
+    #[test]
+    fn every_own_addr_write_updates_the_telemetry_cell() {
+        let first: SocketAddr = "203.0.113.7:41000".parse().unwrap();
+        let changed: SocketAddr = "198.51.100.9:42000".parse().unwrap();
+        let observed: SocketAddr = "192.0.2.33:43000".parse().unwrap();
+
+        let cm = make_connection_manager(None, 1, 10, false);
+        assert_eq!(*cm.telemetry_learned_addr.read(), None);
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(first);
+            assert_eq!(*cm.telemetry_learned_addr.read(), Some(first));
+            // GLOBAL-ADDR-WRITE-OK: holds TEST_GLOBAL_STATE_LOCK (#4918).
+            cm.set_own_addr(changed);
+            assert_eq!(*cm.telemetry_learned_addr.read(), Some(changed));
+        }
+        assert!(matches!(
+            observe(&cm, observed),
+            ObservedAddrOutcome::Applied { .. }
+        ));
+        assert_eq!(*cm.telemetry_learned_addr.read(), Some(observed));
     }
 
     /// Guard for #4918: tests that only need routing to know their address

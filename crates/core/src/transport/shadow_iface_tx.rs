@@ -69,7 +69,10 @@ const PROC_NET_DEV: &str = "/proc/net/dev";
 /// interface counter again and emits the per-interval deltas. A failed
 /// read omits that tick and leaves the baseline untouched, so a transient
 /// failure cannot produce a spurious huge delta on recovery.
-pub(crate) fn spawn_iface_tx_monitor(local_peer_id: String, monitor: &BackgroundTaskMonitor) {
+pub(crate) fn spawn_iface_tx_monitor(
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
+    monitor: &BackgroundTaskMonitor,
+) {
     let handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -117,7 +120,7 @@ pub(crate) fn spawn_iface_tx_monitor(local_peer_id: String, monitor: &Background
             }
             window.ticks += 1;
             if window.ticks >= SHADOW_ROLLUP_WINDOW_SECS {
-                emit_iface_rollup(&local_peer_id, &window);
+                emit_iface_rollup(&local_peer_id.get(), &window);
                 window = IfaceWindow::default();
             }
             // Advance the baseline only on a successful read so that a
@@ -452,7 +455,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn monitor_survives_multiple_ticks() {
         let monitor = BackgroundTaskMonitor::new();
-        spawn_iface_tx_monitor("test-peer".to_string(), &monitor);
+        spawn_iface_tx_monitor(
+            crate::tracing::telemetry::TelemetryPeerId::fixed("test-peer"),
+            &monitor,
+        );
 
         tokio::time::advance(MONITOR_INTERVAL * 4 + Duration::from_millis(100)).await;
         tokio::task::yield_now().await;

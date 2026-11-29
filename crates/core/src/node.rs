@@ -373,6 +373,12 @@ pub struct NodeConfig {
     pub network_listener_port: u16,
     /// Our own external socket address, if known (set for gateways, learned for peers).
     pub(crate) own_addr: Option<SocketAddr>,
+    /// External address learned after startup, shared with this node's
+    /// `ConnectionManager` (which writes it) and with every telemetry emitter
+    /// holding a [`TelemetryPeerId`](crate::tracing::telemetry::TelemetryPeerId)
+    /// (which read it per emission). Not serialized: it is runtime state.
+    #[serde(skip)]
+    pub(crate) telemetry_learned_addr: crate::tracing::telemetry::TelemetryAddrCell,
     pub(crate) config: Arc<Config>,
     /// At least one gateway is required for joining the network.
     /// Not necessary if this is an initial node.
@@ -674,17 +680,22 @@ impl NodeConfig {
         })
     }
 
-    /// This node's own peer id as a telemetry attribution string
-    /// (public key + best-effort address). The address portion falls
-    /// back to the listener address for non-gateway nodes until
-    /// external-address discovery — a refresh path is tracked in
-    /// #4294. Shared by the telemetry reporter and the shadow-RTT /
-    /// reference-ping emitters so the two constructions can't drift.
-    pub(crate) fn local_peer_id_string(&self) -> String {
-        let addr = self.own_addr.unwrap_or_else(|| {
+    /// This node's own peer id as a telemetry attribution handle
+    /// (public key + address). The address starts as the configured
+    /// external address, or the listener address for a non-gateway node
+    /// that has not joined yet, and follows the address `ConnectionManager`
+    /// learns from then on: emitters call `get()` at emit time instead of
+    /// caching a string. Shared by the telemetry reporter and the
+    /// shadow-RTT / reference-ping emitters so the constructions can't drift.
+    pub(crate) fn local_peer_id(&self) -> crate::tracing::telemetry::TelemetryPeerId {
+        let fallback = self.own_addr.unwrap_or_else(|| {
             std::net::SocketAddr::new(self.network_listener_ip, self.network_listener_port)
         });
-        PeerId::new(self.key_pair.public().clone(), addr).to_string()
+        crate::tracing::telemetry::TelemetryPeerId::new(
+            self.key_pair.public().clone(),
+            fallback,
+            self.telemetry_learned_addr.clone(),
+        )
     }
 
     pub async fn new(config: Config) -> anyhow::Result<NodeConfig> {
@@ -953,6 +964,7 @@ impl NodeConfig {
             key_pair: config.transport_keypair().clone(),
             gateways,
             own_addr: config.peer_id.clone().map(|p| p.socket_addr()),
+            telemetry_learned_addr: Default::default(),
             network_listener_ip: config.network_api.address,
             network_listener_port: config.network_api.port,
             location,
@@ -1173,7 +1185,7 @@ impl NodeConfig {
             // empty peer_id and cannot be correlated to a sender in
             // the collector (#4345 observability gap).
             if let Some(telemetry) =
-                TelemetryReporter::new(&self.config.telemetry, self.local_peer_id_string())
+                TelemetryReporter::new(&self.config.telemetry, self.local_peer_id())
             {
                 registers.push(Box::new(telemetry));
             }

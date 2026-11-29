@@ -492,7 +492,7 @@ const AGGREGATOR_INTERVAL: Duration = Duration::from_secs(1);
 /// aggregator silently dying would freeze the shadow telemetry stream
 /// without any user-visible failure.
 pub(crate) fn spawn_aggregator(
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &crate::node::background_task_monitor::BackgroundTaskMonitor,
 ) {
     let handle = tokio::spawn(async move {
@@ -514,7 +514,7 @@ pub(crate) fn spawn_aggregator(
             }
             window.ticks += 1;
             if window.ticks >= SHADOW_ROLLUP_WINDOW_SECS {
-                emit_aggregate_rollup(&local_peer_id, &window);
+                emit_aggregate_rollup(&local_peer_id.get(), &window);
                 window = RttWindow::default();
             }
         }
@@ -1165,7 +1165,10 @@ mod tests {
         use crate::node::background_task_monitor::BackgroundTaskMonitor;
 
         let monitor = BackgroundTaskMonitor::new();
-        spawn_aggregator("test-peer".to_string(), &monitor);
+        spawn_aggregator(
+            crate::tracing::telemetry::TelemetryPeerId::fixed("test-peer"),
+            &monitor,
+        );
 
         // Register a peer so sample_aggregate has something to
         // report (active_peers == 0 short-circuits).
@@ -1215,7 +1218,10 @@ mod tests {
         use crate::node::background_task_monitor::BackgroundTaskMonitor;
 
         let monitor = BackgroundTaskMonitor::new();
-        spawn_aggregator("test-peer".to_string(), &monitor);
+        spawn_aggregator(
+            crate::tracing::telemetry::TelemetryPeerId::fixed("test-peer"),
+            &monitor,
+        );
 
         // Advance past a full window plus a few samples into the next one, so
         // the loop hits `is_full`, emits (skipped: no samples), resets, and
