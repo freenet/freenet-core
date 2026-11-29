@@ -2456,8 +2456,9 @@ FrameHeader::decode refuses, never panics: unknown version or kind;
   None, deliberately); metadata or a nonzero
   stream_id on Short or Control; a Stream id that is not caller-named;
   fewer than 18 bytes. The sender builds headers through the same
-  checks. A new kind or field needs a new version, sent only to a peer
-  that said it reads it.
+  checks. New header fields need a new version; a new kind (StreamZstd,
+  kind 3, total_len > 8) is refused with UnknownKind by older peers and
+  must be version-gated (WIRE_ZSTD_MIN_VERSION).
 Sending (QuicPath::send_short_bounded / send_stream_bounded /
   send_stream_chunks_bounded / send_control_bounded; the forms without a
   deadline are #[cfg(test)]): returns when the peer's QUIC stack acked every byte, or

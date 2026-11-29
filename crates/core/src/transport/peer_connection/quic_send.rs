@@ -345,6 +345,7 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
 
 /// A Stream on the path, in the shape of `send_stream`. `completion_tx` is told
 /// how it ended, or goes with the message to UDP.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_stream_on_path<S: Socket, T: TimeSource>(
     route: DataRoute,
     stream_id: StreamId,
@@ -353,6 +354,7 @@ pub(super) async fn send_stream_on_path<S: Socket, T: TimeSource>(
     completion_tx: Option<oneshot::Sender<StreamSendOutcome>>,
     progress: Option<Arc<dyn StreamProgressObserver>>,
     udp: UdpStreamSender<S, T>,
+    allow_zstd: bool,
 ) -> OutboundStreamResult {
     let (remote_addr, time_source) = (udp.remote_addr, udp.time_source.clone());
     send_stream_with(
@@ -365,6 +367,7 @@ pub(super) async fn send_stream_on_path<S: Socket, T: TimeSource>(
         Some(Box::new(udp)),
         remote_addr,
         time_source,
+        allow_zstd,
     )
     .await
 }
@@ -381,22 +384,45 @@ pub(super) async fn send_stream_with<T: TimeSource>(
     udp: Option<Box<dyn UdpStreams>>,
     remote_addr: SocketAddr,
     time_source: T,
+    allow_zstd: bool,
 ) -> OutboundStreamResult {
     let bytes = data.len() as u64;
-    let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
+    let compressed_wire = if allow_zstd {
+        crate::transport::wire_compression::try_compress_stream_payload_async(data.clone()).await
+    } else {
+        None
+    };
+    let wire_bytes = compressed_wire
+        .as_ref()
+        .map_or(bytes, |buf| buf.len() as u64);
+    let transfer = PathTransfer::start(stream_id, remote_addr, wire_bytes, time_source);
     let mut attempt = 0;
     let outcome = loop {
-        let outcome = route
-            .path()
-            .send_stream_bounded(
-                route.clock(),
-                route.path().stream_deadlines(bytes),
-                stream_id,
-                metadata.as_deref(),
-                data.clone(),
-                progress.as_deref(),
-            )
-            .await;
+        let outcome = if let Some(ref zstd_payload) = compressed_wire {
+            route
+                .path()
+                .send_stream_zstd_bounded(
+                    route.clock(),
+                    route.path().stream_deadlines(wire_bytes),
+                    stream_id,
+                    metadata.as_deref(),
+                    zstd_payload.clone(),
+                    progress.as_deref(),
+                )
+                .await
+        } else {
+            route
+                .path()
+                .send_stream_bounded(
+                    route.clock(),
+                    route.path().stream_deadlines(bytes),
+                    stream_id,
+                    metadata.as_deref(),
+                    data.clone(),
+                    progress.as_deref(),
+                )
+                .await
+        };
         route.note(|| format!("sent a stream on the path: {outcome:?}"));
         if !route.path().retry_not_opened(&outcome, attempt) {
             break outcome;

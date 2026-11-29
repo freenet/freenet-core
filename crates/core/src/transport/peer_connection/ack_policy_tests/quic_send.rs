@@ -849,6 +849,7 @@ fn a_charged_stream_that_stalls_on_the_path_returns_its_charge() {
                 None,
                 to,
                 rig.e.conn.time_source.clone(),
+                false,
             ));
 
             // Both are in flight and stalled, well before any deadline:
@@ -2171,4 +2172,93 @@ fn pipe_ends_are_counted_by_source_and_cause() {
             },
         );
     }
+}
+
+#[test]
+fn stream_zstd_delivers_on_quic_and_falls_back_uncompressed_to_udp() {
+    // 1. Live QUIC path with allow_zstd = true delivers compressed payload cleanly.
+    run(
+        "qs-zstd-quic",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            let raw = Bytes::from(b"quic-send-zstd-compressible-stream-body\n".repeat(1024));
+            let before = crate::transport::wire_compression::wire_zstd_stats();
+            let sid = StreamId::next();
+            let (done_tx, done_rx) = oneshot::channel();
+            let udp = rig.e.conn.udp_stream_sender();
+            let task = tokio::spawn(super::super::quic_send::send_stream_on_path(
+                rig.route.clone(),
+                sid,
+                raw.clone(),
+                None,
+                Some(done_tx),
+                None,
+                udp,
+                true,
+            ));
+            rig.path.settle(Duration::from_millis(500)).await;
+            assert!(task.await.expect("send task").is_ok());
+            assert_eq!(done_rx.await.unwrap(), StreamSendOutcome::Delivered);
+            let after = crate::transport::wire_compression::wire_zstd_stats();
+            assert!(
+                after.frames_compressed > before.frames_compressed,
+                "allow_zstd=true must actually compress and send StreamZstd"
+            );
+            let arrival = rig
+                .path
+                .peer_inbound()
+                .streams
+                .try_recv()
+                .expect("quic arrival");
+            assert_eq!(arrival.stream_id, sid);
+            assert_eq!(
+                arrival.handle.try_assemble().expect("assembled").as_slice(),
+                raw.as_ref()
+            );
+            // Zero UDP stream bytes carried this transfer.
+            assert!(rig.udp_data().stream_bytes.is_empty());
+        },
+    );
+
+    // 2. Stalled QUIC path (NotOpened -> SendOnUdp) falls back to UDP with the
+    // ORIGINAL uncompressed payload, not the StreamZstd bytes.
+    run(
+        "qs-zstd-udp-fallback",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            let _held = rig.hold_stream_credit().await;
+            let raw = Bytes::from(b"quic-send-zstd-udp-fallback-body\n".repeat(128));
+            let sid = StreamId::next();
+            let (done_tx, done_rx) = oneshot::channel();
+            let udp = rig.e.conn.udp_stream_sender();
+            let task = tokio::spawn(super::super::quic_send::send_stream_on_path(
+                rig.route.clone(),
+                sid,
+                raw.clone(),
+                None,
+                Some(done_tx),
+                None,
+                udp,
+                true,
+            ));
+            rig.path.settle(Duration::from_secs(3)).await;
+            tokio::task::yield_now().await;
+            assert!(task.await.expect("send task").is_ok());
+            let udp_sent = rig.udp_data();
+            assert!(udp_sent.stream_ids.iter().all(|sent| *sent == sid));
+            assert_eq!(
+                udp_sent.stream_bytes,
+                raw.to_vec(),
+                "UDP fallback must carry original uncompressed bytes, not StreamZstd wire bytes"
+            );
+            assert_eq!(done_rx.await.unwrap(), StreamSendOutcome::Delivered);
+            assert_eq!(rig.stats().send_count(SendKind::Stream, R::NotOpenedUdp), 1);
+            while let Ok(arr) = rig.path.peer_inbound().streams.try_recv() {
+                assert_ne!(
+                    arr.stream_id, sid,
+                    "stalled QUIC path must not receive the stream"
+                );
+            }
+        },
+    );
 }

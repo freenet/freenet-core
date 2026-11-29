@@ -3894,6 +3894,31 @@ async fn handle_peer_channel_message(
                     record_at(conn.remote_addr(), NativeWireEvent::NativeFieldsDropped);
                 }
             }
+            let serialized = match serialized {
+                Ok(bytes)
+                    if crate::transport::wire_compression::version_supports_wire_zstd(
+                        conn.remote_version(),
+                    ) =>
+                {
+                    match crate::transport::wire_compression::maybe_compress_net_message_async(
+                        bytes,
+                    )
+                    .await
+                    {
+                        Ok(wire) => Ok(wire),
+                        Err(err) => {
+                            if let Some(contract) = broadcast_contract {
+                                propagation.record(
+                                    &contract,
+                                    crate::operations::update::propagation_stats::PropagationEvent::WireSendFailed,
+                                );
+                            }
+                            return Err(TransportError::Other(anyhow::Error::from(err)));
+                        }
+                    }
+                }
+                other => other,
+            };
             let sent =
                 send_serialized_message(conn, serialized, broadcast_contract, propagation).await;
             match sent {
@@ -4272,7 +4297,24 @@ async fn peer_connection_listener(
             },
             msg = conn.recv() => {
                 match msg {
-                    Ok(msg) => match native_wire.decode(|| decode_msg(&msg)) {
+                    Ok(msg) => {
+                        let decoded = match crate::transport::wire_compression::maybe_decompress_net_message_async(
+                            msg,
+                            crate::transport::peer_connection::streaming::MAX_STREAM_TOTAL_BYTES as usize,
+                        )
+                        .await
+                        {
+                            Ok(plain) => native_wire.decode(|| decode_msg(&plain)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    from = %remote_addr,
+                                    error = %err,
+                                    "[CONN_LIFECYCLE] Wire zstd NetMessage decompression failed"
+                                );
+                                Err(ConnectionError::Serialization(None))
+                            }
+                        };
+                        match decoded {
                         Ok(net_message) => {
                             let tx = *net_message.id();
                             tracing::debug!(
@@ -4343,6 +4385,7 @@ async fn peer_connection_listener(
                             .await;
                             return;
                         }
+                    }
                     },
                     Err(error) if !error.closes_connection() => {
                         // Transient send failure from internal sends (ACKs, etc.) that

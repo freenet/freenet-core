@@ -12900,3 +12900,299 @@ fn received_wire_bytes_count_only_authenticated_reads() {
         );
     })
 }
+
+#[test]
+fn stream_zstd_multi_packet_round_trips_over_quic_path_and_releases_budget() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let mut p = paths("quic-path-stream-zstd", QuicPathLimits::DEFAULT).await;
+        let (a, time) = (p.a.clone(), p.pair.time.clone());
+        // Build a 180 KiB semi-compressible payload that compresses to ~30-50 KiB
+        // (25+ QUIC packets), exercising both staging drain AND the main `feed_zstd`
+        // receive loop rather than fitting in a single QUIC packet.
+        let mut rng_state = 0x5157_2026_0216_9001u64;
+        let mut raw = Vec::with_capacity(180 * 1024);
+        for block in 0..180 {
+            let mut chunk = [0u8; 256];
+            for b in &mut chunk {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (rng_state >> 33) as u8;
+            }
+            // 256 random bytes + 768 structured bytes per 1 KiB block => ~45 KiB compressed.
+            raw.extend_from_slice(&chunk);
+            let tag = format!(
+                "{{\"block\":{block:04},\"status\":\"ok\",\"pad\":\"{}\"}}\n",
+                "z".repeat(768)
+            );
+            raw.extend_from_slice(&tag.as_bytes()[..768]);
+        }
+        let wire = crate::transport::wire_compression::try_compress_stream_payload(&raw)
+            .expect("semi-compressible payload must produce StreamZstd wire bytes");
+        assert!(
+            wire.len() > 20 * 1024 && wire.len() < raw.len() / 2,
+            "expected multi-packet compressed stream (20 KiB..90 KiB), got {} vs {}",
+            wire.len(),
+            raw.len()
+        );
+        let sid = StreamId::next();
+        let meta = b"announce-meta".to_vec();
+        let meta_for_send = meta.clone();
+        let wire_for_send = wire.clone();
+        let wire_len = wire.len() as u64;
+        let sent = p
+            .drive(async move {
+                a.send_stream_zstd_bounded(
+                    &time,
+                    a.stream_deadlines(wire_len),
+                    sid,
+                    Some(&meta_for_send),
+                    wire_for_send,
+                    None,
+                )
+                .await
+            })
+            .await;
+        assert!(matches!(sent, BoundedSend::Sent), "{sent:?}");
+        assert_eq!(p.b.stats().count(QuicInboundOutcome::AnnouncedStream), 1);
+        assert_eq!(p.b.stats().count(QuicInboundOutcome::CompletedStream), 1);
+
+        let arrival = p.b_in.streams.try_recv().expect("stream arrival");
+        assert_eq!(arrival.stream_id, sid);
+        assert_eq!(arrival.metadata.as_deref(), Some(meta.as_slice()));
+        let assembled = arrival.handle.try_assemble().expect("assembled");
+        assert_eq!(assembled.as_slice(), raw.as_slice());
+        drop(arrival);
+        assert_eq!(
+            p.b.charged(),
+            (0, 0),
+            "inbound budget must be fully released after StreamZstd drops"
+        );
+
+        let udp_rx_bytes = p.b.connection().inner().stats().udp_rx.bytes;
+        assert!(
+            udp_rx_bytes < (raw.len() as u64) / 2,
+            "expected QUIC UDP RX ({udp_rx_bytes}) to be well below uncompressed payload ({})",
+            raw.len()
+        );
+    })
+}
+
+#[test]
+fn stream_zstd_rejects_zip_bomb_oversized_wire_window_dos_and_corrupt_mid_stream() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let mut p = paths("quic-path-stream-zstd-errors", QuicPathLimits::DEFAULT).await;
+        let (a, time) = (p.a.clone(), p.pair.time.clone());
+
+        // 1. Zip bomb: 256 KiB of zeros compressed with small windowLog=12 so it
+        // passes WindowLogMax and hits the output-length ExceedsLimit -> Overlong guard.
+        let bomb_raw = vec![0u8; 256 * 1024];
+        let mut bomb_comp = zstd::bulk::Compressor::new(1).unwrap();
+        bomb_comp
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(12))
+            .unwrap();
+        bomb_comp.include_contentsize(false).unwrap();
+        let bomb_zstd = bomb_comp.compress(&bomb_raw).unwrap();
+        let mut forged_bomb = Vec::with_capacity(8 + bomb_zstd.len());
+        forged_bomb.extend_from_slice(&(4096u64).to_be_bytes());
+        forged_bomb.extend_from_slice(&bomb_zstd);
+        let sid1 = StreamId::next();
+        let a1 = a.clone();
+        let t1 = time.clone();
+        let _ = p
+            .drive(async move {
+                a1.send_stream_zstd_bounded(
+                    &t1,
+                    a1.stream_deadlines(4096),
+                    sid1,
+                    None,
+                    Bytes::from(forged_bomb),
+                    None,
+                )
+                .await
+            })
+            .await;
+        if let Ok(arr) = p.b_in.streams.try_recv() {
+            assert!(
+                arr.handle.is_cancelled() && arr.handle.try_assemble().is_none(),
+                "announced zip-bomb handle must be cancelled"
+            );
+            drop(arr);
+        }
+        assert!(
+            p.b.stats().count(QuicInboundOutcome::Overlong) >= 1,
+            "expected Overlong outcome on zip bomb"
+        );
+        assert_eq!(p.b.charged(), (0, 0), "zip bomb must leak zero budget");
+
+        // 2. Wire length >= uncompressed_len rejected before budget admission.
+        let mut forged_ratio = Vec::with_capacity(64);
+        forged_ratio.extend_from_slice(&(32u64).to_be_bytes());
+        forged_ratio.extend_from_slice(&[0u8; 56]);
+        let sid2 = StreamId::next();
+        let a2 = a.clone();
+        let t2 = time.clone();
+        let ratio_outcome = p
+            .drive(async move {
+                a2.send_stream_zstd_bounded(
+                    &t2,
+                    a2.stream_deadlines(64),
+                    sid2,
+                    None,
+                    Bytes::from(forged_ratio),
+                    None,
+                )
+                .await
+            })
+            .await;
+        assert!(
+            p.b_in.streams.try_recv().is_err(),
+            "wire_len >= uncompressed_len must be refused before announcing"
+        );
+        assert!(
+            p.b.stats().count(QuicInboundOutcome::HeaderInvalidLength) >= 1,
+            "expected HeaderInvalidLength, send outcome={ratio_outcome:?}"
+        );
+        assert_eq!(p.b.charged(), (0, 0));
+
+        // 3. 128 MiB windowLog=27 header DoS frame over QuicPath must be rejected
+        // immediately without allocating 128 MiB or completing.
+        let mut dos_wire = Vec::with_capacity(18);
+        dos_wire.extend_from_slice(&(1024u64).to_be_bytes());
+        dos_wire.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x88, 0x09, 0x00, 0x00, b'x']);
+        let sid_dos = StreamId::next();
+        let a_dos = a.clone();
+        let t_dos = time.clone();
+        let dos_trunc_before = p.b.stats().count(QuicInboundOutcome::Truncated);
+        let _ = p
+            .drive(async move {
+                a_dos
+                    .send_stream_zstd_bounded(
+                        &t_dos,
+                        a_dos.stream_deadlines(1024),
+                        sid_dos,
+                        None,
+                        Bytes::from(dos_wire),
+                        None,
+                    )
+                    .await
+            })
+            .await;
+        if let Ok(arr) = p.b_in.streams.try_recv() {
+            assert!(arr.handle.is_cancelled() && arr.handle.try_assemble().is_none());
+            drop(arr);
+        }
+        assert_eq!(p.b.stats().count(QuicInboundOutcome::CompletedStream), 0);
+        assert!(
+            p.b.stats().count(QuicInboundOutcome::Truncated) > dos_trunc_before,
+            "window-DoS frame must be rejected by zstd decoder and increment Truncated"
+        );
+        assert_eq!(
+            p.b.charged(),
+            (0, 0),
+            "window-DoS frame must leak zero budget"
+        );
+
+        // 4. Multi-packet StreamZstd corrupted mid-stream must fail zstd checksum/decode,
+        // emit stop_code::FRAGMENT_REFUSED (never bare STOP_SENDING(0)), and leave zero budget charged.
+        let mut rng_state = 0xCAFE_BABE_1234_5678u64;
+        let mut good_raw = Vec::with_capacity(120 * 1024);
+        for block in 0..120 {
+            let mut chunk = [0u8; 256];
+            for b in &mut chunk {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (rng_state >> 33) as u8;
+            }
+            good_raw.extend_from_slice(&chunk);
+            let tag = format!("{{\"b\":{block:04},\"p\":\"{}\"}}\n", "q".repeat(750));
+            good_raw.extend_from_slice(&tag.as_bytes()[..768]);
+        }
+        let mut corrupt_wire =
+            crate::transport::wire_compression::try_compress_stream_payload(&good_raw)
+                .expect("compress")
+                .to_vec();
+        assert!(corrupt_wire.len() > 20 * 1024);
+        // Flip bytes deep into the compressed payload (well past packet 1 / staging).
+        let mid = corrupt_wire.len() / 2;
+        for b in &mut corrupt_wire[mid..mid + 32] {
+            *b ^= 0xFF;
+        }
+        let sid3 = StreamId::next();
+        let a3 = a.clone();
+        let t3 = time.clone();
+        let corrupt_len = corrupt_wire.len() as u64;
+        let trunc_before = p.b.stats().count(QuicInboundOutcome::Truncated);
+        let corrupt_send = p
+            .drive(async move {
+                a3.send_stream_zstd_bounded(
+                    &t3,
+                    a3.stream_deadlines(corrupt_len),
+                    sid3,
+                    None,
+                    Bytes::from(corrupt_wire),
+                    None,
+                )
+                .await
+            })
+            .await;
+        if let Ok(arr) = p.b_in.streams.try_recv() {
+            assert!(
+                arr.handle.is_cancelled() && arr.handle.try_assemble().is_none(),
+                "corrupt mid-stream StreamZstd handle must be cancelled"
+            );
+            drop(arr);
+        }
+        assert_eq!(
+            p.b.stats().count(QuicInboundOutcome::CompletedStream),
+            0,
+            "corrupt mid-stream StreamZstd must never complete"
+        );
+        assert!(
+            p.b.stats().count(QuicInboundOutcome::Truncated) > trunc_before,
+            "corrupt mid-stream StreamZstd must increment Truncated"
+        );
+        // If sender observed STOP_SENDING before finishing, it must be FRAGMENT_REFUSED (never 0).
+        if let BoundedSend::Failed(SendFailure::Error(QuicSendError::Stopped(code))) = corrupt_send
+        {
+            assert_eq!(
+                code,
+                u64::from(stop_code::FRAGMENT_REFUSED),
+                "corrupt mid-stream StreamZstd must stop with FRAGMENT_REFUSED, got {code}"
+            );
+        }
+        assert_eq!(
+            p.b.charged(),
+            (0, 0),
+            "corrupt stream must leak zero budget"
+        );
+
+        // 5. Connection stays healthy after all four rejections: a valid follow-up stream succeeds.
+        let ok_raw = b"follow-up-healthy-stream-payload\n".repeat(200);
+        let ok_wire = crate::transport::wire_compression::try_compress_stream_payload(&ok_raw)
+            .expect("compress follow-up");
+        let sid4 = StreamId::next();
+        let ok_len = ok_wire.len() as u64;
+        let ok_send = p
+            .drive(async move {
+                a.send_stream_zstd_bounded(
+                    &time,
+                    a.stream_deadlines(ok_len),
+                    sid4,
+                    None,
+                    ok_wire,
+                    None,
+                )
+                .await
+            })
+            .await;
+        assert!(matches!(ok_send, BoundedSend::Sent), "{ok_send:?}");
+        let arrival = p.b_in.streams.try_recv().expect("follow-up stream");
+        assert_eq!(arrival.stream_id, sid4);
+        assert_eq!(
+            arrival.handle.try_assemble().expect("assembled").as_slice(),
+            ok_raw.as_slice()
+        );
+        drop(arrival);
+        assert_eq!(p.b.charged(), (0, 0));
+    })
+}

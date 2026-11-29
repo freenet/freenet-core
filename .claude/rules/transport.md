@@ -530,9 +530,9 @@ Mechanism detail: docs/architecture/transport/rules-reference.md § QUIC-native 
 The upgrade driver builds a `QuicPath` and sends control frames on it. Data goes on it by "QUIC send route" below.
 
 **Frame header** (one message per uni stream: 18-byte header, metadata, payload, end)
-- `FrameHeader::decode` refuses, never panics: unknown version or kind; `total_len` 0 or > `MAX_STREAM_TOTAL_BYTES` (Short, Stream); Control 0 or > `MAX_CONTROL_BYTES` (4 KiB); fewer than 18 bytes.
-- Also refused: `metadata_len` > `MAX_METADATA_BYTES` (1120; larger metadata is left out, as on UDP); metadata or nonzero `stream_id` on Short/Control; a Stream id not caller-named.
-- The sender builds headers through the same checks. A new kind or field needs a new version, sent only to a peer that said it reads it.
+- `FrameHeader::decode` refuses, never panics: unknown version or kind; `total_len` 0 or > `MAX_STREAM_TOTAL_BYTES` (Short, Stream, StreamZstd; StreamZstd also requires `total_len > 8`); Control 0 or > `MAX_CONTROL_BYTES` (4 KiB); fewer than 18 bytes.
+- Also refused: `metadata_len` > `MAX_METADATA_BYTES` (1120; larger metadata is left out, as on UDP); metadata or nonzero `stream_id` on Short/Control; a Stream/StreamZstd id not caller-named.
+- The sender builds headers through the same checks. New header fields need a new version; a new kind (`StreamZstd`, kind 3) is refused as `UnknownKind` by older peers and must be version-gated (`WIRE_ZSTD_MIN_VERSION`).
 
 **Sending** (`send_short_bounded` / `send_stream_bounded` / `send_stream_chunks_bounded` / `send_control_bounded`)
 - Sent is NOT delivered: a refusal or a drop for a full channel can read as success at the sender.

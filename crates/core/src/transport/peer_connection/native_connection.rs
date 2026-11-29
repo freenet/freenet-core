@@ -503,6 +503,9 @@ impl PeerConnectionApi for NativePeerConnection {
         progress: Option<Arc<dyn StreamProgressObserver>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
     {
+        let allow_zstd = crate::transport::wire_compression::version_supports_wire_zstd(Some(
+            self.remote_version,
+        ));
         self.spawn(quic_send::send_stream_with(
             self.route.clone(),
             stream_id,
@@ -513,6 +516,7 @@ impl PeerConnectionApi for NativePeerConnection {
             None,
             self.remote_addr,
             self.clock.clone(),
+            allow_zstd,
         ));
         Box::pin(async { Ok(()) })
     }

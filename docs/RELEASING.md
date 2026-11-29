@@ -389,9 +389,31 @@ Current wire-gated floors:
   `hash_before_stream_floor_stays_above_every_release_without_the_variants` is
   the companion catching the floor being lowered onto a pre-variant release.
 
+- `WIRE_ZSTD_MIN_VERSION` in
+  `crates/core/src/transport/wire_compression.rs` (transparent zstd wire
+  compression for `NetMessage` envelopes `>= 1200` bytes and QUIC
+  `FrameKind::StreamZstd` caller-named streams).
+
+  Set to **`(0, 2, 169)`**, the release intended to first ship `[1, 0, 0, 0]`
+  zstd-compressed `NetMessage` decoding and QUIC `FrameKind::StreamZstd`
+  decoding.
+
+  Guarded by the marker `WIRE_ZSTD_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (currently `None`), checked by
+  `wire_compression.rs::wire_zstd_floor_tracks_the_shipping_release`. When a
+  release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries wire zstd** -> set
+    `WIRE_ZSTD_SHIPPED_IN = Some((0, 2, 169))` and freeze both; or
+  - **it does not** -> raise `WIRE_ZSTD_MIN_VERSION` to the release that will.
+
+  `wire_zstd_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
-  file and a different layer from the five above** (version-carrying connection
+  file and a different layer from the six above** (version-carrying connection
   ack, #5161).
 
   Set to **`(0, 2, 120)`**, the release intended to first ship the
