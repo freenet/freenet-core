@@ -23,7 +23,7 @@ pub enum WebContractError {
     /// since it is the only way a site's author learns why the page does not
     /// load. The decompressed-stream cap and the state-framing checks in
     /// `TryFrom` still report `UnpackingError`, or `StoringError` when the cap
-    /// trips while `unpack_in` reads a file's data; both are shown
+    /// trips while extracting a file's data; both are shown
     /// generically. They fire only for padded or malformed archives, never for
     /// an ordinary site under the network's state-size limit.
     ///
@@ -247,8 +247,12 @@ impl WebApp {
     ///   whatever the tar headers claim.
     ///
     /// Overwrite is disabled so a republished contract cannot clobber files
-    /// already present at the destination via a crafted duplicate entry. On any
-    /// error, everything this call created under `dst` is removed again.
+    /// already present at the destination via a crafted duplicate entry.
+    /// Untrusted archive permission bits are ignored: directories and regular
+    /// files are created with safe default non-executable permissions so an
+    /// archive cannot leave read-only/untraversable directories or executable
+    /// static assets on disk. On any error, everything this call created under
+    /// `dst` is removed again.
     #[instrument(level = "debug", skip(self, dst))]
     pub fn unpack(&mut self, dst: impl AsRef<Path>) -> Result<(), WebContractError> {
         let dst = dst.as_ref();
@@ -258,10 +262,11 @@ impl WebApp {
         let result = self.unpack_checked(dst, &mut created);
         if result.is_err() {
             for path in created.iter().rev() {
-                let removed = if path.is_dir() {
-                    std::fs::remove_dir_all(path)
-                } else {
-                    std::fs::remove_file(path)
+                let removed = match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.file_type().is_dir() => remove_dir_all_permissive(path),
+                    Ok(_) => remove_file_permissive(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
                 };
                 if let Err(e) = removed {
                     debug!("could not remove partial web archive output {path:?}: {e}");
@@ -282,13 +287,16 @@ impl WebApp {
         let reject = WebContractError::Refused;
 
         let mut decoded_web = self.decode_web()?;
-        decoded_web.set_overwrite(false);
-        decoded_web.set_preserve_mtime(false);
 
         let entries = decoded_web
             .entries()
             .map_err(|e| WebContractError::UnpackingError(anyhow::anyhow!(e)))?;
 
+        let dst_existed_before = !matches!(
+            std::fs::symlink_metadata(dst),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        let mut canon_dst: Option<PathBuf> = None;
         let mut total: u64 = 0;
         let mut count: usize = 0;
         for entry in entries {
@@ -321,14 +329,16 @@ impl WebApp {
                 .map_err(|e| WebContractError::UnpackingError(anyhow::anyhow!(e)))?
                 .into_owned();
 
-            // Reject absolute paths and any `..` component before touching the
-            // filesystem. `tar`'s own `unpack_in` would merely *skip* such
-            // entries; we want a hard error so a malicious archive is visible
-            // to the operator instead of partially extracting.
+            // Reject absolute/rooted paths and any `..` component before
+            // touching the filesystem (checking `RootDir` as well as
+            // `is_absolute()` so leading `/` or `\` is rejected on Windows too).
             if path.is_absolute()
-                || path
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+                || path.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                    )
+                })
             {
                 return Err(reject(format!(
                     "the website contains the path {}, which points outside the website.",
@@ -361,24 +371,48 @@ impl WebApp {
                 )));
             }
 
-            // Remember the first new top-level path so a failure can remove
-            // what this call created without touching what was already in `dst`.
-            if let Some(first) = path.components().find_map(|c| match c {
-                Component::Normal(n) => Some(dst.join(n)),
-                Component::Prefix(_)
-                | Component::RootDir
-                | Component::CurDir
-                | Component::ParentDir => None,
-            }) {
-                if !first.exists() && !created.contains(&first) {
+            let normal_parts =
+                collect_normal_components(&path).map_err(WebContractError::StoringError)?;
+            if normal_parts.is_empty() {
+                if entry_type == EntryType::Directory {
+                    continue;
+                }
+                return Err(WebContractError::StoringError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "regular file entry has empty normalized path",
+                )));
+            }
+
+            let resolved_dst = match &canon_dst {
+                Some(p) => p.as_path(),
+                None => {
+                    if !dst_existed_before {
+                        std::fs::create_dir_all(dst).map_err(WebContractError::StoringError)?;
+                        created.push(dst.to_path_buf());
+                    }
+                    let c = dst.canonicalize().map_err(WebContractError::StoringError)?;
+                    canon_dst.insert(c).as_path()
+                }
+            };
+
+            // Remember the first new top-level path under `dst` so a failure
+            // can remove what this call created without touching pre-existing
+            // files or dangling symlinks in `dst`.
+            if dst_existed_before {
+                let first = resolved_dst.join(normal_parts[0]);
+                let is_absent = matches!(
+                    std::fs::symlink_metadata(&first),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                );
+                if is_absent && !created.contains(&first) {
                     created.push(first);
                 }
             }
 
-            // `unpack_in` performs an additional canonicalization-based
-            // containment check as defense in depth.
-            entry
-                .unpack_in(dst)
+            // Extract without applying untrusted tar header permission bits
+            // (`tar::Entry::unpack_in` unconditionally chmods entries to
+            // `mode & 0o777` even when `preserve_permissions` is false).
+            extract_entry_safely(&mut entry, entry_type, size, &normal_parts, resolved_dst)
                 .map_err(WebContractError::StoringError)?;
         }
 
@@ -424,6 +458,264 @@ impl WebApp {
             remaining: MAX_DECOMPRESSED_STREAM_BYTES,
         }))
     }
+}
+
+/// Collect normalized relative path components, failing closed on any root,
+/// prefix, or parent-directory component.
+fn collect_normal_components(path: &Path) -> std::io::Result<Vec<&std::ffi::OsStr>> {
+    use std::path::Component;
+
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(p) => parts.push(p),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-relative path component in `{}`",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// Extract a validated regular file or directory entry into `canon_dst` without
+/// applying untrusted tar header permission bits.
+///
+/// Enforces canonical containment inside `canon_dst`, rejects symlinks along
+/// any parent component, refuses to overwrite existing files (`create_new`),
+/// checks exact written length against the header size, and creates
+/// directories/files with safe default non-executable permissions.
+fn extract_entry_safely<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    entry_type: tar::EntryType,
+    size: u64,
+    normal_parts: &[&std::ffi::OsStr],
+    canon_dst: &Path,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    let Some((leaf, parents)) = normal_parts.split_last() else {
+        return Ok(());
+    };
+
+    // Create/verify every intermediate parent directory starting from
+    // `canon_dst` without traversing symlinks.
+    let mut cur = canon_dst.to_path_buf();
+    for part in parents {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("refusing to traverse symlink parent `{}`", cur.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("parent path `{}` is not a directory", cur.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                create_dir_safe(&cur)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Defense in depth: verify the resolved parent directory stays within `canon_dst`.
+    let canon_parent = cur.canonicalize()?;
+    if !canon_parent.starts_with(canon_dst) {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "path `{}` escapes destination directory",
+                canon_parent.display()
+            ),
+        ));
+    }
+
+    let file_dst = canon_parent.join(leaf);
+    let ends_with_slash = entry.path_bytes().ends_with(b"/");
+    let is_legacy_bsd_dir = entry_type == tar::EntryType::Regular
+        && entry.header().as_ustar().is_none()
+        && ends_with_slash;
+    if entry_type == tar::EntryType::Regular && ends_with_slash && (!is_legacy_bsd_dir || size != 0)
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "regular file entry path must not end with '/'",
+        ));
+    }
+    let is_dir = entry_type == tar::EntryType::Directory || is_legacy_bsd_dir;
+
+    if is_dir {
+        match create_dir_safe(&file_dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&file_dst)?;
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        let mut file = opts.open(&file_dst)?;
+        let written = std::io::copy(entry, &mut file)?;
+        if written != size {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "failed to write entire file",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn create_dir_safe(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o755);
+    builder.create(path)
+}
+
+#[cfg(not(unix))]
+fn create_dir_safe(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+pub(crate) fn remove_file_permissive(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        #[cfg(not(unix))]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if !meta.file_type().is_symlink() {
+                    let mut perms = meta.permissions();
+                    // Gated to non-Unix (Windows): clears FILE_ATTRIBUTE_READONLY
+                    // so remove_file can delete read-only files.
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    if let Err(perm_err) = std::fs::set_permissions(path, perms) {
+                        debug!("could not clear readonly flag on {path:?}: {perm_err}");
+                    }
+                }
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove a directory tree, restoring owner permissions on non-symlink entries
+/// if an initial `remove_dir_all` fails with `PermissionDenied`.
+///
+/// Symlinks are never followed or chmodded, so a symlink inside the directory
+/// cannot cause permission changes on external targets.
+pub(crate) fn remove_dir_all_permissive(path: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(e),
+    }
+
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            make_entry_writable(&cur, &meta, true);
+            if let Ok(entries) = std::fs::read_dir(&cur) {
+                for entry in entries.flatten() {
+                    if let Ok(ft) = entry.file_type() {
+                        if !ft.is_symlink() {
+                            stack.push(entry.path());
+                        }
+                    }
+                }
+            }
+        } else {
+            make_entry_writable(&cur, &meta, false);
+        }
+    }
+
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn make_entry_writable(path: &Path, meta: &std::fs::Metadata, is_dir: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if is_dir {
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                // Restrict to owner-only rwx during teardown rather than
+                // widening any legacy group/world/special bits.
+                if let Err(e) =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                {
+                    debug!("could not restore owner permissions on {path:?}: {e}");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = is_dir;
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            // Gated to non-Unix (Windows): clears FILE_ATTRIBUTE_READONLY so
+            // remove_dir_all can delete read-only directories and files.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            if let Err(e) = std::fs::set_permissions(path, perms) {
+                debug!("could not clear readonly flag on {path:?}: {e}");
+            }
+        }
+    }
+}
+
+/// Async wrapper around [`remove_dir_all_permissive`] running on a blocking thread.
+pub(crate) async fn remove_dir_all_permissive_async(path: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || remove_dir_all_permissive(&path))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 impl<'a> TryFrom<&'a [u8]> for WebApp {
@@ -1290,5 +1582,593 @@ mod tests {
             err.to_string().contains("Truncated metadata"),
             "expected pre-allocation truncation check, got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_normalizes_read_only_zero_and_executable_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+
+        // File inside a dir, followed by a 0o500 dir entry (the exact order
+        // that used to lock the unpacked tree against remove_dir_all).
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(5);
+        h.set_mode(0o000);
+        builder
+            .append_data(&mut h, "ro_dir/inner.txt", &b"hello"[..])
+            .unwrap();
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o500);
+        builder
+            .append_data(&mut h, "ro_dir/", std::io::empty())
+            .unwrap();
+
+        // 0o000 dir BEFORE its child file.
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o000);
+        builder
+            .append_data(&mut h, "zero_dir/", std::io::empty())
+            .unwrap();
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(5);
+        h.set_mode(0o444);
+        builder
+            .append_data(&mut h, "zero_dir/inside.txt", &b"world"[..])
+            .unwrap();
+
+        // Executable and special-bit static assets (0o777, 0o4777) and
+        // world-writable/sticky directories (0o7777) must not land with
+        // execute, group/world-write, or special bits.
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(15);
+        h.set_mode(0o777);
+        builder
+            .append_data(&mut h, "exec.js", &b"console.log(1);"[..])
+            .unwrap();
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(4);
+        h.set_mode(0o4777);
+        builder
+            .append_data(&mut h, "suid.txt", &b"suid"[..])
+            .unwrap();
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o7777);
+        builder
+            .append_data(&mut h, "sticky_dir/", std::io::empty())
+            .unwrap();
+
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        web.unpack(dst.path())
+            .expect("archive with restrictive/executable tar modes must unpack cleanly");
+
+        for dir in ["ro_dir", "zero_dir", "sticky_dir"] {
+            let mode = std::fs::metadata(dst.path().join(dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o700,
+                0o700,
+                "directory {dir} must keep owner rwx, got mode {mode:o}"
+            );
+            assert_eq!(
+                mode & 0o7022,
+                0,
+                "directory {dir} must not keep special or group/world-write bits, got mode {mode:o}"
+            );
+        }
+        for file in [
+            "ro_dir/inner.txt",
+            "zero_dir/inside.txt",
+            "exec.js",
+            "suid.txt",
+        ] {
+            let mode = std::fs::metadata(dst.path().join(file))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o600,
+                0o600,
+                "file {file} must keep owner rw, got mode {mode:o}"
+            );
+            assert_eq!(
+                mode & 0o111,
+                0,
+                "static web asset {file} must not be executable, got mode {mode:o}"
+            );
+            assert_eq!(
+                mode & 0o7022,
+                0,
+                "static web asset {file} must not keep special or group/world-write bits, got mode {mode:o}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("ro_dir/inner.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("zero_dir/inside.txt")).unwrap(),
+            "world"
+        );
+        std::fs::remove_dir_all(dst.path().join("ro_dir"))
+            .expect("ro_dir must be removable with standard remove_dir_all");
+        std::fs::remove_dir_all(dst.path().join("zero_dir"))
+            .expect("zero_dir must be removable with standard remove_dir_all");
+    }
+
+    #[test]
+    fn unpack_readonly_tar_modes_are_writable_and_removable_cross_platform() {
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o000);
+        builder
+            .append_data(&mut h, "sub/", std::io::empty())
+            .unwrap();
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(4);
+        h.set_mode(0o444);
+        builder
+            .append_data(&mut h, "sub/ro.txt", &b"data"[..])
+            .unwrap();
+
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        web.unpack(dst.path())
+            .expect("restrictive tar modes must unpack cleanly on all platforms");
+
+        let meta = std::fs::metadata(dst.path().join("sub/ro.txt")).unwrap();
+        assert!(
+            !meta.permissions().readonly(),
+            "extracted file must not be marked readonly"
+        );
+        std::fs::remove_dir_all(dst.path().join("sub"))
+            .expect("extracted tree must be removable with standard remove_dir_all");
+    }
+
+    #[test]
+    fn remove_permissive_helpers_delete_readonly_entries_and_ignore_not_found() {
+        let parent = tempfile::tempdir().unwrap();
+
+        // Non-existent paths succeed idempotently.
+        remove_dir_all_permissive(&parent.path().join("does_not_exist"))
+            .expect("NotFound dir must be Ok(())");
+        remove_file_permissive(&parent.path().join("no_such_file.txt"))
+            .expect("NotFound file must be Ok(())");
+
+        // Read-only file inside a directory tree (exercises Windows
+        // FILE_ATTRIBUTE_READONLY clearing on non-Unix and standard removal on Unix).
+        let tree = parent.path().join("ro_tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        let ro_nested = tree.join("sub").join("locked.txt");
+        std::fs::write(&ro_nested, b"readonly").unwrap();
+        let mut perms = std::fs::metadata(&ro_nested).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_nested, perms).unwrap();
+
+        remove_dir_all_permissive(&tree)
+            .expect("remove_dir_all_permissive must delete tree with readonly file");
+        assert!(!tree.exists(), "tree with readonly file must be removed");
+
+        // Standalone read-only file via remove_file_permissive.
+        let standalone = parent.path().join("standalone_ro.txt");
+        std::fs::write(&standalone, b"readonly").unwrap();
+        let mut perms = std::fs::metadata(&standalone).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&standalone, perms).unwrap();
+
+        remove_file_permissive(&standalone)
+            .expect("remove_file_permissive must delete standalone readonly file");
+        assert!(
+            !standalone.exists(),
+            "standalone readonly file must be gone"
+        );
+    }
+
+    #[test]
+    fn unpack_handles_dot_entries_bsd_dirs_and_nonexistent_dst_rollback() {
+        // 1. Archive with `.`, `./index.html`, and an old-format BSD-tar
+        //    trailing-slash directory unpacking into a non-existent `dst`.
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o755);
+        builder.append_data(&mut h, ".", std::io::empty()).unwrap();
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(2);
+        h.set_mode(0o644);
+        builder
+            .append_data(&mut h, "./index.html", &b"ok"[..])
+            .unwrap();
+
+        let mut old_dir = Header::new_old();
+        old_dir.set_entry_type(EntryType::Regular);
+        old_dir.set_size(0);
+        old_dir.set_mode(0o755);
+        builder
+            .append_data(&mut old_dir, "bsd_dir/", std::io::empty())
+            .unwrap();
+
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let new_dst = parent.path().join("fresh_dst");
+        assert!(!new_dst.exists());
+        web.unpack(&new_dst)
+            .expect("archive with `.`, `./`, and old BSD dir must unpack into nonexistent dst");
+        assert_eq!(
+            std::fs::read_to_string(new_dst.join("index.html")).unwrap(),
+            "ok"
+        );
+        assert!(
+            new_dst.join("bsd_dir").is_dir(),
+            "old-format trailing-slash entry must unpack as a directory"
+        );
+
+        // 2. Failing unpack into a non-existent `dst` cleans up the newly created `dst`.
+        let mut failing = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(2);
+        h.set_mode(0o644);
+        failing.append_data(&mut h, "ok.txt", &b"hi"[..]).unwrap();
+        let mut sym = Header::new_gnu();
+        sym.set_entry_type(EntryType::Symlink);
+        sym.set_size(0);
+        sym.set_mode(0o777);
+        failing.append_link(&mut sym, "bad", "/etc/passwd").unwrap();
+
+        let mut web = WebApp::from_data(b"meta".to_vec(), failing).unwrap();
+        let rollback_dst = parent.path().join("should_be_removed");
+        assert!(web.unpack(&rollback_dst).is_err());
+        assert!(
+            !rollback_dst.exists(),
+            "newly created dst must be removed when unpack fails"
+        );
+    }
+
+    #[test]
+    fn unpack_rejects_truncated_file_collisions_and_trailing_slash_regular_files() {
+        // 1. Mid-entry truncated tar stream (header claims 64 bytes, only 10 present).
+        let mut raw_tar = Vec::new();
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_path("partial.bin").unwrap();
+        h.set_size(64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        raw_tar.extend_from_slice(h.as_bytes());
+        raw_tar.extend_from_slice(&[0xAA; 10]); // truncated before 64 bytes
+
+        let mut encoder = XzEncoder::new(Cursor::new(raw_tar), 1);
+        let mut compressed = Vec::new();
+        encoder.read_to_end(&mut compressed).unwrap();
+        let mut web = WebApp::from_compressed(b"meta".to_vec(), compressed).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let err = web
+            .unpack(dst.path())
+            .expect_err("truncated tar entry must fail");
+        assert!(
+            matches!(err, WebContractError::StoringError(_)),
+            "expected StoringError on truncated entry, got: {err:?}"
+        );
+        assert!(
+            dir_is_empty(dst.path()),
+            "partial file from truncated entry must be rolled back"
+        );
+
+        // 2. File-as-parent collision ("a" file, then "a/b.txt").
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        builder.append_data(&mut h, "a", &b"x"[..]).unwrap();
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        builder.append_data(&mut h, "a/b.txt", &b"y"[..]).unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            web.unpack(dst.path()),
+            Err(WebContractError::StoringError(_))
+        ));
+        assert!(dir_is_empty(dst.path()));
+
+        // 3. Dir-over-file collision ("a" file, then "a/" dir).
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        builder.append_data(&mut h, "a", &b"x"[..]).unwrap();
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o755);
+        builder.append_data(&mut h, "a/", std::io::empty()).unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            web.unpack(dst.path()),
+            Err(WebContractError::StoringError(_))
+        ));
+        assert!(dir_is_empty(dst.path()));
+
+        // 4. File-over-dir collision ("a/" dir, then "a" file).
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o755);
+        builder.append_data(&mut h, "a/", std::io::empty()).unwrap();
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        builder.append_data(&mut h, "a", &b"x"[..]).unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            web.unpack(dst.path()),
+            Err(WebContractError::StoringError(_))
+        ));
+        assert!(dir_is_empty(dst.path()));
+
+        // 5. Regular file with trailing slash and non-zero size must be rejected.
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(3);
+        h.set_mode(0o644);
+        builder.append_data(&mut h, "ambig/", &b"abc"[..]).unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            web.unpack(dst.path()),
+            Err(WebContractError::StoringError(_))
+        ));
+        assert!(dir_is_empty(dst.path()));
+
+        // 6. Regular file whose normalized path is `.` must be rejected.
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        builder.append_data(&mut h, ".", &b"x"[..]).unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            web.unpack(dst.path()),
+            Err(WebContractError::StoringError(_))
+        ));
+        assert!(dir_is_empty(dst.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_rejects_preexisting_symlinks_without_deleting_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().unwrap();
+        let outside = parent.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let dst = parent.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+
+        // Pre-create symlinks inside `dst`: directory symlink, file symlink,
+        // and a dangling symlink.
+        let sym_dir = dst.join("sym_dir");
+        symlink(&outside, &sym_dir).unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, b"untouched").unwrap();
+        let sym_file = dst.join("sym_file");
+        symlink(&outside_file, &sym_file).unwrap();
+        let dangling = dst.join("dangling");
+        symlink(outside.join("nonexistent"), &dangling).unwrap();
+
+        // 1. Symlink parent traversal must be refused.
+        let mut b1 = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(4);
+        h.set_mode(0o644);
+        b1.append_data(&mut h, "sym_dir/evil.txt", &b"evil"[..])
+            .unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), b1).unwrap();
+        assert!(matches!(
+            web.unpack(&dst),
+            Err(WebContractError::StoringError(_))
+        ));
+        assert!(!outside.join("evil.txt").exists());
+
+        // 2. Directory entry targeting an existing symlink must be refused.
+        let mut b2 = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o755);
+        b2.append_data(&mut h, "sym_dir/", std::io::empty())
+            .unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), b2).unwrap();
+        assert!(matches!(
+            web.unpack(&dst),
+            Err(WebContractError::StoringError(_))
+        ));
+
+        // 3. Regular file targeting an existing symlink must be refused.
+        let mut b3 = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(4);
+        h.set_mode(0o644);
+        b3.append_data(&mut h, "sym_file", &b"evil"[..]).unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), b3).unwrap();
+        assert!(matches!(
+            web.unpack(&dst),
+            Err(WebContractError::StoringError(_))
+        ));
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"untouched");
+
+        // 4. Entry colliding with a pre-existing dangling symlink must be
+        //    refused AND rollback must NOT delete the pre-existing dangling symlink.
+        let mut b4 = Builder::new(Cursor::new(Vec::new()));
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(4);
+        h.set_mode(0o644);
+        b4.append_data(&mut h, "dangling", &b"evil"[..]).unwrap();
+        let mut web = WebApp::from_data(b"meta".to_vec(), b4).unwrap();
+        assert!(matches!(
+            web.unpack(&dst),
+            Err(WebContractError::StoringError(_))
+        ));
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "rollback must not delete a pre-existing dangling symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_failure_rolls_back_read_only_directory_entries() {
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(1024);
+        h.set_mode(0o644);
+        builder
+            .append_data(&mut h, "locked/payload.bin", &vec![0xAB; 1024][..])
+            .unwrap();
+
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(0o500);
+        builder
+            .append_data(&mut h, "locked/", std::io::empty())
+            .unwrap();
+
+        // Trigger a refusal after the read-only directory was emitted.
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Symlink);
+        h.set_size(0);
+        h.set_mode(0o777);
+        builder
+            .append_link(&mut h, "escape", "/etc/passwd")
+            .unwrap();
+
+        let mut web = WebApp::from_data(b"meta".to_vec(), builder).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let err = web
+            .unpack(dst.path())
+            .expect_err("symlink entry must fail unpack");
+        assert!(matches!(err, WebContractError::Refused(_)), "got: {err:?}");
+        assert!(
+            dir_is_empty(dst.path()),
+            "partial output with 0o500 directory must be cleaned up on failure"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_all_permissive_deletes_read_only_tree_without_following_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let parent = tempfile::tempdir().unwrap();
+        let outside_dir = parent.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("keep.txt");
+        std::fs::write(&outside_file, b"keep").unwrap();
+        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let tree = parent.path().join("cache_entry");
+        let nested = tree.join("outer").join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("payload.bin"), b"data").unwrap();
+        symlink(&outside_dir, tree.join("outer").join("link_to_outside")).unwrap();
+
+        // Lock inner (0o000) and outer (0o500) so plain remove_dir_all fails with EACCES.
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(tree.join("outer"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+
+        // SAFETY: `geteuid` is an infallible POSIX syscall with no preconditions.
+        let is_non_root = unsafe { libc::geteuid() != 0 };
+        if is_non_root {
+            assert!(
+                std::fs::remove_dir_all(&tree).is_err(),
+                "premise: plain remove_dir_all fails on 0o500/0o000 tree"
+            );
+        }
+
+        remove_dir_all_permissive(&tree).expect("permissive cleanup must remove locked tree");
+        assert!(!tree.exists(), "locked tree must be gone");
+
+        // Also cover a 0o000 root directory itself and a top-level symlink.
+        let locked_root = parent.path().join("locked_root");
+        std::fs::create_dir(&locked_root).unwrap();
+        std::fs::write(locked_root.join("child.txt"), b"x").unwrap();
+        std::fs::set_permissions(&locked_root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        remove_dir_all_permissive(&locked_root)
+            .expect("permissive cleanup must remove a 0o000 root directory");
+        assert!(!locked_root.exists(), "0o000 root directory must be gone");
+
+        let top_symlink = parent.path().join("top_link");
+        symlink(&outside_dir, &top_symlink).unwrap();
+        remove_dir_all_permissive(&top_symlink)
+            .expect("permissive cleanup must unlink top-level symlink without following it");
+        assert!(
+            std::fs::symlink_metadata(&top_symlink).is_err(),
+            "top-level symlink itself must be removed"
+        );
+
+        // Symlink target outside `tree` must remain intact with unchanged permissions.
+        let outside_dir_mode = std::fs::symlink_metadata(&outside_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            outside_dir_mode, 0o500,
+            "permissive cleanup must never chmod symlink targets outside the tree"
+        );
+        assert!(outside_file.exists(), "external target file must survive");
+
+        // Restore permissions so TempDir cleanup succeeds cleanly.
+        std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }
