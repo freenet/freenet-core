@@ -45,6 +45,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use freenet_stdlib::prelude::{ContractInstanceId, ContractKey, StateSummary, WrappedState};
@@ -271,6 +272,11 @@ struct InboundAdmissionState {
 /// Bounded registry matching outbound `OfferState` transactions to inbound
 /// `OfferResponse` replies, plus per-peer, global, interval, reply-rate, and
 /// in-flight state-size admission control for inbound offers.
+///
+/// Uses `parking_lot::Mutex` rather than `DashMap` because global + per-peer
+/// capacity checks and multi-map updates (`entries` + `per_peer`; `active_total`
+/// + `active_per_peer` + `inflight_size`) must happen atomically under one
+/// critical section without lock-ordering races.
 pub(crate) struct StreamOfferRegistry {
     pending: Mutex<PendingState>,
     inbound: Mutex<InboundAdmissionState>,
@@ -281,6 +287,11 @@ pub(crate) struct StreamOfferRegistry {
     max_inbound_inflight_size: usize,
     min_inbound_interval: Duration,
     max_inbound_replies_per_peer_per_sec: usize,
+    /// Release-visible saturation counters (also logged at `info!` on
+    /// power-of-two milestones so bounded-map drops are observable in release).
+    outbound_cap_rejects: AtomicU64,
+    inbound_reply_throttled: AtomicU64,
+    inbound_admit_rejected: AtomicU64,
 }
 
 impl Default for StreamOfferRegistry {
@@ -336,6 +347,23 @@ impl StreamOfferRegistry {
             max_inbound_inflight_size,
             min_inbound_interval,
             max_inbound_replies_per_peer_per_sec: MAX_INBOUND_OFFER_REPLIES_PER_PEER_PER_SEC,
+            outbound_cap_rejects: AtomicU64::new(0),
+            inbound_reply_throttled: AtomicU64::new(0),
+            inbound_admit_rejected: AtomicU64::new(0),
+        }
+    }
+
+    /// Increment a saturation counter and log at `info!` on power-of-two counts
+    /// (1, 2, 4, 8, ...) so release builds surface cap pressure without log spam.
+    fn record_saturation(counter: &AtomicU64, reason: &'static str, peer: SocketAddr) {
+        let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            tracing::info!(
+                %peer,
+                reason,
+                count,
+                "StreamOfferRegistry bounded guard saturated"
+            );
         }
     }
 
@@ -350,10 +378,19 @@ impl StreamOfferRegistry {
     ) -> Option<(PendingOfferGuard, oneshot::Receiver<OfferDecision>)> {
         let mut state = self.pending.lock();
         if state.entries.len() >= self.max_pending {
+            drop(state);
+            Self::record_saturation(&self.outbound_cap_rejects, "outbound_global_cap", peer);
             return None;
         }
         let peer_count = state.per_peer.get(&peer).copied().unwrap_or(0);
-        if peer_count >= self.max_per_peer || state.entries.contains_key(&tx_id) {
+        if peer_count >= self.max_per_peer {
+            drop(state);
+            Self::record_saturation(&self.outbound_cap_rejects, "outbound_per_peer_cap", peer);
+            return None;
+        }
+        if state.entries.contains_key(&tx_id) {
+            drop(state);
+            Self::record_saturation(&self.outbound_cap_rejects, "outbound_duplicate_tx", peer);
             return None;
         }
         let (tx, rx) = oneshot::channel();
@@ -433,12 +470,16 @@ impl StreamOfferRegistry {
         if let Some(last) = state.throttle.peek(&(peer, contract_id))
             && now.saturating_duration_since(*last) < self.min_inbound_interval
         {
+            drop(state);
+            Self::record_saturation(&self.inbound_reply_throttled, "inbound_interval", peer);
             return false;
         }
         if let Some((window_start, count)) = state.peer_reply_window.get_mut(&peer)
             && now.saturating_duration_since(*window_start) < Duration::from_secs(1)
         {
             if *count >= self.max_inbound_replies_per_peer_per_sec {
+                drop(state);
+                Self::record_saturation(&self.inbound_reply_throttled, "inbound_reply_rate", peer);
                 return false;
             }
             *count += 1;
@@ -459,16 +500,22 @@ impl StreamOfferRegistry {
     ) -> Option<InboundOfferPermit> {
         let mut state = self.inbound.lock();
         if state.active_total >= self.max_inbound_total {
+            drop(state);
+            Self::record_saturation(&self.inbound_admit_rejected, "inbound_global_cap", peer);
             return None;
         }
         let peer_active = state.active_per_peer.get(&peer).copied().unwrap_or(0);
         if peer_active >= self.max_inbound_per_peer {
+            drop(state);
+            Self::record_saturation(&self.inbound_admit_rejected, "inbound_per_peer_cap", peer);
             return None;
         }
         if estimated_state_size > self.max_inbound_inflight_size
             || state.inflight_size.saturating_add(estimated_state_size)
                 > self.max_inbound_inflight_size
         {
+            drop(state);
+            Self::record_saturation(&self.inbound_admit_rejected, "inbound_size_cap", peer);
             return None;
         }
 
@@ -701,6 +748,9 @@ pub(crate) fn handle_inbound_offer_state(
         return;
     };
 
+    // Fire-and-forget bounded task: lifetime is strictly capped by
+    // `INBOUND_OFFER_HANDLER_TIMEOUT` and concurrency/memory are bounded by the
+    // RAII `InboundOfferPermit` moved into the task.
     drop(crate::config::GlobalExecutor::spawn(async move {
         let _permit = permit;
         let query_res = tokio::time::timeout(
@@ -2080,5 +2130,30 @@ mod tests {
             "registry full must skip sending OfferState"
         );
         drop(guards);
+    }
+
+    /// Source-scrape pin: `P2pConnManager::remove_connection` must cancel
+    /// pending outbound hash-before-stream offers for the departed peer so
+    /// senders do not sit on a 2-second timeout after disconnect.
+    #[test]
+    fn remove_connection_cancels_pending_stream_offers_pin() {
+        const SOURCE: &str = include_str!("../../node/network_bridge/p2p_protoc.rs");
+        let start = SOURCE
+            .find("fn remove_connection(&mut self, addr: SocketAddr)")
+            .expect("P2pConnManager::remove_connection not found");
+        let end = start
+            + SOURCE[start..]
+                .find("\n    }\n")
+                .expect("end of remove_connection not found");
+        let body = &SOURCE[start..end];
+        let has_code_call = body.lines().any(|line| {
+            line.split("//")
+                .next()
+                .is_some_and(|code| code.contains("stream_offers.cancel_peer(addr)"))
+        });
+        assert!(
+            has_code_call,
+            "remove_connection must call stream_offers.cancel_peer(addr) on disconnect: {body}"
+        );
     }
 }

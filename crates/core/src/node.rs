@@ -2100,7 +2100,12 @@ where
                     }
                     update::UpdateMsg::OfferState { .. }
                     | update::UpdateMsg::OfferResponse { .. } => {
-                        unreachable!("offer control messages returned above before rate limiter")
+                        tracing::warn!(
+                            tx = %op.id(),
+                            %sender_addr,
+                            "unexpected offer control message reached rate limiter; ignoring"
+                        );
+                        return Ok(());
                     }
                 };
 
@@ -2542,7 +2547,12 @@ where
                     }
                     update::UpdateMsg::OfferState { .. }
                     | update::UpdateMsg::OfferResponse { .. } => {
-                        unreachable!("offer control messages returned above before rate limiter");
+                        tracing::warn!(
+                            tx = %op.id(),
+                            %sender_addr,
+                            "unexpected offer control message reached relay dispatch; ignoring"
+                        );
+                        return Ok(());
                     }
                 }
             } else {

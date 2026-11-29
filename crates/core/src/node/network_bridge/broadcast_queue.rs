@@ -8558,4 +8558,348 @@ mod tests {
         );
         node.handler.abort();
     }
+
+    /// End-to-end wiring of hash-before-stream (`IHAVE`) inside
+    /// `broadcast_to_single_peer` across all four production paths:
+    /// 1. `SkipAlreadyHave`: parks on `upgrade_slots` releasing `large_pool`
+    ///    across the RTT wait, drops `park_slot` on early return, sends nothing,
+    ///    records `PropagationEvent::SkipSummaryEqual`.
+    /// 2. `SkipLogicallyConverged`: drops `park_slot` on early return, sends
+    ///    nothing, records `PropagationEvent::SkipEmptyDelta`.
+    /// 3. `SendInlineDelta`: swaps `LegPayload::FullState` -> `LegPayload::Delta`,
+    ///    sends inline `UpdateMsg::BroadcastTo` (not `StreamSend`), restores a
+    ///    real lane permit and frees `upgrade_slots`, records `PayloadArm::Delta`.
+    /// 4. `try_park_for_offer` returning `None` when `upgrade_slots` is full:
+    ///    skips `OfferState` and falls straight through to `StreamSend`.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "test asserts specific P2pBridgeEvent and UpdateMsg variants"
+    )]
+    async fn broadcast_to_single_peer_hash_before_stream_covers_skip_downgrade_and_park_full() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+        use tokio::sync::Semaphore;
+
+        use crate::message::{NetMessage, NetMessageV1};
+        use crate::node::network_bridge::broadcast_payload_mix::PayloadArm;
+        use crate::node::network_bridge::p2p_protoc::{
+            HASH_BEFORE_STREAM_MIN_VERSION, P2pBridge, P2pBridgeEvent,
+        };
+        use crate::operations::update::UpdateMsg;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::operations::update::stream_offer::OfferDecision;
+        use crate::ring::interest::SummaryMissingReason;
+
+        let stored = WrappedState::new(vec![0x55u8; 80_000]);
+        let node = one_peer_node("bq-ihave-e2e", stored.clone(), true).await;
+        let op_manager = &node.op_manager;
+        let key = node.key;
+        let peer_addr = node.target.socket_addr().expect("peer has socket_addr");
+        let fanout: super::FanoutTargets = Arc::new(vec![node.target.pub_key().clone()]);
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(HASH_BEFORE_STREAM_MIN_VERSION));
+
+        let small_pool = Arc::new(Semaphore::new(2));
+        let large_pool = Arc::new(Semaphore::new(1));
+        let upgrade_slots = Arc::new(Semaphore::new(1));
+        let make_sched = || super::QueueScheduling {
+            queued_class: super::QueuedPayloadClass::Large,
+            permit: super::SendLanePermit::new(
+                super::QueuedPayloadClass::Large,
+                large_pool
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("large permit available"),
+                small_pool.clone(),
+                large_pool.clone(),
+                upgrade_slots.clone(),
+            ),
+        };
+        let events = || {
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+        };
+
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+
+        // 1. SkipAlreadyHave: OfferState sent while large_pool is released and
+        //    upgrade_slots is held; early return drops park_slot with 0 streams.
+        {
+            let sched = make_sched();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                stored.clone(),
+                node.target.clone(),
+                Some(sched),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev = bridge_rx.recv().await.expect("OfferState event");
+                match ev {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert_eq!(offered_key, key);
+                            assert_eq!(
+                                large_pool.available_permits(),
+                                1,
+                                "large_pool must be released while awaiting OfferResponse"
+                            );
+                            assert_eq!(
+                                upgrade_slots.available_permits(),
+                                0,
+                                "upgrade_slots must be held while awaiting OfferResponse"
+                            );
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::AlreadyHave,
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("SkipAlreadyHave leg completed within timeout");
+            assert!(
+                bridge_rx.try_recv().is_err(),
+                "SkipAlreadyHave must emit no stream or broadcast"
+            );
+            assert_eq!(large_pool.available_permits(), 1);
+            assert_eq!(upgrade_slots.available_permits(), 1);
+            assert_eq!(events().get(Ev::SkipSummaryEqual), 1);
+        }
+
+        // 2. SkipLogicallyConverged: clear cached summary so the leg reaches
+        //    IHAVE, reply WantState with a summary that yields an empty delta.
+        op_manager.interest_manager.clear_peer_summary(
+            &key,
+            &node.peer_key,
+            SummaryMissingReason::ClearedByNoneReport,
+        );
+        {
+            let sched = make_sched();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                stored.clone(),
+                node.target.clone(),
+                Some(sched),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev = bridge_rx.recv().await.expect("OfferState event");
+                match ev {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::WantState {
+                                    receiver_summary: Some(vec![0xCCu8; 32]),
+                                },
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("SkipLogicallyConverged leg completed within timeout");
+            assert!(
+                bridge_rx.try_recv().is_err(),
+                "SkipLogicallyConverged must emit no stream or broadcast"
+            );
+            assert_eq!(large_pool.available_permits(), 1);
+            assert_eq!(upgrade_slots.available_permits(), 1);
+            assert_eq!(events().get(Ev::SkipEmptyDelta), 1);
+        }
+
+        // 3. SendInlineDelta: reply WantState(DELTA_PEER) -> downgrades to
+        //    inline BroadcastTo delta (no StreamSend) and records PayloadArm::Delta.
+        op_manager.interest_manager.clear_peer_summary(
+            &key,
+            &node.peer_key,
+            SummaryMissingReason::ClearedByNoneReport,
+        );
+        {
+            let sched = make_sched();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                stored.clone(),
+                node.target.clone(),
+                Some(sched),
+                fanout.clone(),
+            );
+            let responder = async {
+                // First message: OfferState -> reply WantState(DELTA_PEER).
+                let ev1 = bridge_rx.recv().await.expect("OfferState event");
+                match ev1 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::WantState {
+                                    receiver_summary: Some(DELTA_PEER.to_vec()),
+                                },
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+                // Second message: downgraded inline BroadcastTo / BroadcastToV2
+                // carrying the 2-byte delta [0xD1, 0xD2].
+                let ev2 = bridge_rx.recv().await.expect("inline delta broadcast");
+                match ev2 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastTo {
+                                payload: crate::message::DeltaOrFullState::Delta(delta_bytes),
+                                ..
+                            }
+                            | UpdateMsg::BroadcastToV2 {
+                                payload: crate::message::DeltaOrFullState::Delta(delta_bytes),
+                                ..
+                            },
+                        )) => {
+                            assert_eq!(
+                                delta_bytes.as_slice(),
+                                &[0xD1, 0xD2],
+                                "downgraded inline broadcast must carry the computed delta bytes"
+                            );
+                        }
+                        other => panic!("expected inline BroadcastTo delta, got {other:?}"),
+                    },
+                    other => panic!("expected inline Message, not StreamSend: {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("SendInlineDelta leg completed within timeout");
+            assert!(
+                bridge_rx.try_recv().is_err(),
+                "SendInlineDelta must emit no extra StreamSend after inline delta"
+            );
+            assert_eq!(large_pool.available_permits(), 1);
+            assert_eq!(small_pool.available_permits(), 2);
+            assert_eq!(upgrade_slots.available_permits(), 1);
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta).0,
+                1,
+                "downgraded inline delta must be accounted under PayloadArm::Delta"
+            );
+        }
+
+        // 4. Parking pool saturated (`try_park_for_offer` returns `None`):
+        //    skips OfferState completely and falls straight through to
+        //    BroadcastToStreaming(V2) + StreamSend while keeping large_pool held.
+        op_manager.interest_manager.clear_peer_summary(
+            &key,
+            &node.peer_key,
+            SummaryMissingReason::ClearedByNoneReport,
+        );
+        {
+            let _park_full = upgrade_slots
+                .clone()
+                .try_acquire_owned()
+                .expect("saturate upgrade_slots");
+            let sched = make_sched();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                stored.clone(),
+                node.target.clone(),
+                Some(sched),
+                fanout.clone(),
+            );
+            let responder = async {
+                // First event must be the streaming announcement (NOT OfferState).
+                let ev1 = bridge_rx
+                    .recv()
+                    .await
+                    .expect("streaming announcement when parking is full");
+                match ev1 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastToStreaming { .. }
+                            | UpdateMsg::BroadcastToStreamingV2 { .. },
+                        )) => {}
+                        other => panic!(
+                            "expected BroadcastToStreaming(V2) without OfferState, got {other:?}"
+                        ),
+                    },
+                    other => panic!("expected Message(BroadcastToStreaming), got {other:?}"),
+                }
+                // Second event must be the StreamSend carrying the full state.
+                let ev2 = bridge_rx
+                    .recv()
+                    .await
+                    .expect("direct StreamSend when parking is full");
+                match ev2 {
+                    P2pBridgeEvent::StreamSend { completion_tx, .. } => {
+                        assert_eq!(
+                            large_pool.available_permits(),
+                            0,
+                            "large_pool must stay held across fallback stream"
+                        );
+                        if let Some(done) = completion_tx {
+                            let _ignored = done.send(StreamSendOutcome::Delivered);
+                        }
+                    }
+                    other => panic!("expected StreamSend after announcement, got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("park-full fallback leg completed within timeout");
+            assert!(
+                bridge_rx.try_recv().is_err(),
+                "no unexpected extra events after fallback stream"
+            );
+            assert_eq!(large_pool.available_permits(), 1);
+        }
+
+        node.handler.abort();
+    }
 }
