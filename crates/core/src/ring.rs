@@ -752,7 +752,14 @@ pub struct PruneConnectionResult {
 impl Ring {
     pub const DEFAULT_MIN_CONNECTIONS: usize = 25;
 
-    pub const DEFAULT_MAX_CONNECTIONS: usize = 200;
+    /// Default small-world connection cap for regular (non-gateway) peers.
+    /// Keeps ring degree in the small-world regime (25..=64) instead of letting
+    /// desktop nodes accumulate ~200 links and multiply broadcast/anti-entropy fan-out.
+    pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+
+    /// Default connection cap for gateway nodes, which serve bootstrap and
+    /// higher-diversity routing duty across the network.
+    pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize = 200;
 
     const DEFAULT_MAX_UPSTREAM_BANDWIDTH: Rate = Rate::new_per_second(1_000_000.0);
 

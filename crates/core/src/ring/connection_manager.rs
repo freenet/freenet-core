@@ -736,11 +736,12 @@ impl ConnectionManager {
 
         let max_connections = if let Some(v) = config.max_number_conn {
             v
+        } else if config.is_gateway {
+            // Gateways keep a higher connection cap (200) for bootstrap and
+            // routing diversity while regular peers stay in the small-world
+            // degree range (64).
+            Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS
         } else {
-            // Previously gateways were hardcoded to 20 here, which artificially capped
-            // them at ~19 ring peers and contributed to CONNECT exclusion death spirals.
-            // Gateways now use the same default (200) as regular peers since they need
-            // MORE connections for routing diversity, not fewer.
             Ring::DEFAULT_MAX_CONNECTIONS
         };
 
@@ -5304,6 +5305,33 @@ mod tests {
     fn test_connection_manager_gateway_mode() {
         let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, true);
         assert!(cm.is_gateway());
+    }
+
+    #[tokio::test]
+    async fn connection_manager_default_max_connections_splits_peer_and_gateway() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("cm-default-max-conns-split".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let cfg = config_args.build().await.expect("build Config");
+        let mut peer_nc = crate::node::NodeConfig::new(cfg.clone())
+            .await
+            .expect("build peer NodeConfig");
+        peer_nc.max_number_conn = None;
+        peer_nc.is_gateway = false;
+        let peer_cm = ConnectionManager::new(&peer_nc);
+        assert_eq!(peer_cm.max_connections, Ring::DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(peer_cm.max_connections, 64);
+
+        let mut gw_nc = crate::node::NodeConfig::new(cfg)
+            .await
+            .expect("build gateway NodeConfig");
+        gw_nc.max_number_conn = None;
+        gw_nc.is_gateway = true;
+        let gw_cm = ConnectionManager::new(&gw_nc);
+        assert_eq!(gw_cm.max_connections, Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS);
+        assert_eq!(gw_cm.max_connections, 200);
     }
 
     /// Test that should_accept rejects connections from own address

@@ -47,7 +47,10 @@ const CONNECT_FAILURE_RATE: f64 = 0.2;
 const DEFERRED_SWAP_DROP_TTL: f64 = 120.0;
 
 const MIN_CONNECTIONS: usize = super::super::Ring::DEFAULT_MIN_CONNECTIONS;
-const MAX_CONNECTIONS: usize = super::super::Ring::DEFAULT_MAX_CONNECTIONS;
+// Pin the #5814 degree-creep regression model at the pre-tightening 200-peer ceiling
+// (now `DEFAULT_GATEWAY_MAX_CONNECTIONS`) so the old continuous-probe arm still has
+// headroom to climb past `1.5 * 2 * MIN_CONNECTIONS` (75) and prove model sensitivity.
+const MAX_CONNECTIONS: usize = super::super::Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS;
 
 const PORT_BASE: u16 = 10_000;
 

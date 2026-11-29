@@ -52,6 +52,7 @@ use crate::{
 use freenet_stdlib::client_api::{ContractResponse, HostResponse};
 
 mod broadcast;
+mod broadcast_coalescer;
 mod connection_lifecycle;
 mod connection_map;
 mod dispatch;
@@ -1862,6 +1863,7 @@ impl P2pConnManager {
         );
         const STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
         let mut zombie_sweep_state = ZombieSweepState::new(Instant::now());
+        let mut broadcast_coalescer = broadcast_coalescer::BroadcastCoalescer::new();
         const SLOW_EVENT_THRESHOLD: Duration = Duration::from_millis(100);
 
         // Monitor both the event stream AND the UDP listen task.
@@ -1878,9 +1880,9 @@ impl P2pConnManager {
                     return Err(listener_exit_error(&exit));
                 },
 
-                // Also wakes for a zombie sweep backlog deadline and for the
-                // pending-claim retry deadline, so both run on a quiet node
-                // (see `zombie_sweep::next_wake`).
+                // Also wakes for a zombie sweep backlog deadline, pending-claim
+                // retry, held-native, and broadcast coalescer deadlines, so all
+                // run on a quiet node (see `zombie_sweep::next_wake`).
                 wake = zombie_sweep::next_wake(
                     &mut select_stream,
                     zombie_sweep::earliest(
@@ -1888,7 +1890,10 @@ impl P2pConnManager {
                         zombie_sweep::earliest(
                             pending_claim_retry
                                 .deadline(ctx.addr_by_pub_key.may_have_pending_claims()),
-                            ctx.held_native_deadline(),
+                            zombie_sweep::earliest(
+                                ctx.held_native_deadline(),
+                                broadcast_coalescer.next_deadline(),
+                            ),
                         ),
                     ),
                 ) => {
@@ -1943,6 +1948,18 @@ impl P2pConnManager {
             {
                 // Work left: run the next pass as soon as no event waits.
                 pending_claim_retry.run_again_now(Instant::now());
+            }
+
+            // Flush any coalesced BroadcastStateChange entries whose window has elapsed.
+            for pending in broadcast_coalescer.drain_due(Instant::now()) {
+                ctx.handle_broadcast_state_change(
+                    &op_manager,
+                    pending.key,
+                    pending.new_state,
+                    pending.is_retry,
+                    pending.is_reemit,
+                )
+                .await;
             }
 
             // Periodic stats logging
@@ -3371,14 +3388,32 @@ impl P2pConnManager {
                                 is_retry,
                                 is_reemit,
                             } => {
-                                ctx.handle_broadcast_state_change(
-                                    &op_manager,
+                                let is_banned =
+                                    op_manager.ring.contract_ban_list.is_banned(key.id());
+                                let outcome = broadcast_coalescer.submit(
                                     key,
                                     new_state,
                                     is_retry,
                                     is_reemit,
-                                )
-                                .await;
+                                    is_banned,
+                                    Instant::now(),
+                                );
+                                if outcome.replaced_buffered {
+                                    // Coalescing merged multiple updates into one state: drop any
+                                    // single-origin #5147 coverage before flushing so peers that
+                                    // only saw one of the merged updates are not over-suppressed.
+                                    let _ = op_manager.broadcast_coverage.take(key.id());
+                                }
+                                for pending in outcome.to_flush {
+                                    ctx.handle_broadcast_state_change(
+                                        &op_manager,
+                                        pending.key,
+                                        pending.new_state,
+                                        pending.is_retry,
+                                        pending.is_reemit,
+                                    )
+                                    .await;
+                                }
                             }
                             NodeEvent::SyncStateToPeer {
                                 key,

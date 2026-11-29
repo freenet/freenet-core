@@ -1131,7 +1131,11 @@ fn a_shadow_path_is_charged_for_what_it_grants() {
         CONTROL_CHANNEL_CAPACITY
     );
     assert_eq!(QUIC_SHADOW_CONNECTION_CHARGE_BYTES, 498_152);
-    assert_eq!(quic_shadow_memory_ceiling(), 200 * 498_152);
+    assert_eq!(crate::config::DEFAULT_MAX_CONNECTIONS, 64);
+    assert_eq!(
+        quic_shadow_memory_ceiling(),
+        crate::config::DEFAULT_MAX_CONNECTIONS * 498_152
+    );
 }
 
 /// Every stream is read unordered from its first byte (`path::inbound`), so
