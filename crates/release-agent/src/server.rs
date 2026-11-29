@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use crate::announcer::Announcer;
 use crate::auth::{HEADER_SIGNATURE, check_clock_skew, verify_signature};
 use crate::config::Config;
-use crate::github::LatestSource;
+use crate::github::{GitHubRateLimited, LatestSource};
 use crate::updater::{InFlightGuard, Updater};
 use crate::version::{ServiceHealthCache, VersionCache};
 
@@ -39,11 +39,79 @@ const ANNOUNCE_BODY_LIMIT_BYTES: usize = 8 * 1024;
 /// body limit at the HTTP layer.
 const ANNOUNCE_MESSAGE_MAX_LEN: usize = 4 * 1024;
 
+/// Retry policy for `LatestSource::fetch_latest()` inside `POST /update`.
+///
+/// GitHub's `/releases/latest` endpoint can lag behind a newly published
+/// release by tens of seconds. Retrying a bounded number of times when
+/// `latest < target` (or on a transient lookup error) absorbs brief CDN
+/// propagation lag, while `max_elapsed` strictly caps the total lookup phase
+/// so `max_elapsed (16s) + lock timeout (5s) + spawn probe (1s) = 22s` stays
+/// well under the workflow's 30s curl `--max-time`.
+///
+/// Retries apply +/-20% jitter (matching `code-style.md` retry rules) and fail
+/// fast without retrying when `target` is not strictly greater than `latest`
+/// or when GitHub reports rate-limit exhaustion.
+#[derive(Debug, Clone, Copy)]
+pub struct LatestRetryPolicy {
+    /// Total number of attempts (clamped to at least 1).
+    pub max_attempts: usize,
+    /// Base delay between consecutive retry attempts (+/-20% jitter applied).
+    pub retry_delay: Duration,
+    /// Total wall-clock budget for all `fetch_latest` attempts and sleeps combined.
+    pub max_elapsed: Duration,
+}
+
+impl Default for LatestRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            retry_delay: Duration::from_secs(2),
+            max_elapsed: Duration::from_secs(16),
+        }
+    }
+}
+
+impl LatestRetryPolicy {
+    /// Single-attempt policy with no retries (useful for fast deterministic tests).
+    pub fn none() -> Self {
+        Self {
+            max_attempts: 1,
+            retry_delay: Duration::ZERO,
+            max_elapsed: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Apply +/-20% jitter to `base` using stdlib's randomized `RandomState` hasher.
+fn jittered_retry_delay(base: Duration, attempt: usize) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let base_ms = base.as_millis();
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_usize(attempt);
+    // Map hash to [800, 1200] permille (0.8x..=1.2x, i.e., +/-20% jitter).
+    let factor_permille = 800u128 + u128::from(hasher.finish() % 401);
+    let jittered_ms = (base_ms * factor_permille) / 1000;
+    Duration::from_millis(u64::try_from(jittered_ms).unwrap_or(u64::MAX))
+}
+
+/// Max concurrent in-flight GitHub `fetch_latest` retry loops per router,
+/// preventing a leaked HMAC token from spawning unbounded sleeping tasks.
+const MAX_CONCURRENT_LATEST_LOOKUPS: usize = 2;
+
+#[derive(Clone)]
+struct LatestLookupLimiter(Arc<tokio::sync::Semaphore>);
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub secret: Arc<Vec<u8>>,
     pub latest_source: Arc<dyn LatestSource>,
+    pub latest_retry_policy: LatestRetryPolicy,
     pub updater: Updater,
     pub announcer: Announcer,
     pub version_cache: VersionCache,
@@ -133,6 +201,9 @@ pub struct UpdateResponse {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let lookup_limiter = LatestLookupLimiter(Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_LATEST_LOOKUPS,
+    )));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/version", get(version_handler))
@@ -144,6 +215,7 @@ pub fn build_router(state: AppState) -> Router {
             "/announce/river",
             post(announce_river_handler).layer(DefaultBodyLimit::max(ANNOUNCE_BODY_LIMIT_BYTES)),
         )
+        .layer(Extension(lookup_limiter))
         .with_state(state)
 }
 
@@ -180,6 +252,7 @@ async fn version_handler(State(state): State<AppState>) -> Response {
 
 async fn update_handler(
     State(state): State<AppState>,
+    Extension(lookup_limiter): Extension<LatestLookupLimiter>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -246,21 +319,123 @@ async fn update_handler(
 
     // 8. Independent verification: target must equal GitHub `latest`. A
     //    leaked HMAC token cannot install an arbitrary version this way.
-    let latest = match state.latest_source.fetch_latest().await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!(error = %e, "GitHub latest lookup failed");
-            // Note: rate-limit window is NOT touched here, so a transient
-            // GitHub outage does not lock out the legitimate retry.
-            return (StatusCode::BAD_GATEWAY, "GitHub lookup failed").into_response();
+    //    GitHub's `/releases/latest` can lag briefly behind a newly published
+    //    release, so retry a bounded number of times when `latest < target` or
+    //    on transient lookup errors, capped by `max_elapsed` so total handler
+    //    latency stays well below the workflow's 30s curl timeout. Fail fast
+    //    without retrying when `latest` is not strictly older than `target`
+    //    (including build-metadata mismatches) or on GitHub rate-limit errors.
+    let _lookup_permit = match lookup_limiter.0.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            tracing::warn!("too many concurrent GitHub latest lookups in flight");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "GitHub latest lookup busy; retry shortly",
+            )
+                .into_response();
         }
     };
-    if target != latest {
-        return (
-            StatusCode::FORBIDDEN,
-            format!("requested version {target} does not match GitHub latest {latest}"),
-        )
-            .into_response();
+    let max_attempts = state.latest_retry_policy.max_attempts.max(1);
+    let base_delay = state.latest_retry_policy.retry_delay;
+    let deadline = Instant::now() + state.latest_retry_policy.max_elapsed;
+    let mut last_seen_latest: Option<Version> = None;
+    let mut matched_latest = false;
+    for attempt in 1..=max_attempts {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if attempt > 1 && remaining.is_zero() {
+            tracing::warn!(
+                attempt,
+                max_attempts,
+                "GitHub latest lookup budget exhausted before retry"
+            );
+            break;
+        }
+        let lookup_result = if remaining.is_zero() {
+            Err(anyhow::anyhow!("GitHub latest lookup budget exhausted"))
+        } else {
+            match tokio::time::timeout(remaining, state.latest_source.fetch_latest()).await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!("GitHub latest lookup timed out")),
+            }
+        };
+        match lookup_result {
+            Ok(v) if v == target => {
+                matched_latest = true;
+                break;
+            }
+            Ok(v) if v.cmp_precedence(&target).is_lt() => {
+                if attempt < max_attempts {
+                    tracing::info!(
+                        attempt,
+                        max_attempts,
+                        target = %target,
+                        latest = %v,
+                        "GitHub latest lags behind requested version; retrying"
+                    );
+                    last_seen_latest = Some(v);
+                    let delay = jittered_retry_delay(base_delay, attempt);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !base_delay.is_zero() && remaining <= delay {
+                        break;
+                    }
+                    // Axum cancels this handler future if the client disconnects,
+                    // and `max_elapsed` strictly caps total retry wait time.
+                    tokio::time::sleep(delay.min(remaining)).await;
+                } else {
+                    last_seen_latest = Some(v);
+                }
+            }
+            Ok(v) => {
+                // Covers both `target < v` and equal-precedence build-metadata
+                // mismatches (e.g., `0.2.56+meta` vs `0.2.56`): retrying cannot help.
+                return (
+                    StatusCode::FORBIDDEN,
+                    format!("requested version {target} does not match GitHub latest {v}"),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                // Clear any earlier stale version so a subsequent outage or
+                // rate-limit error reports 502 rather than masking it as 403.
+                last_seen_latest = None;
+                if e.downcast_ref::<GitHubRateLimited>().is_some() {
+                    tracing::error!(error = %e, "GitHub API rate limit exhausted; failing fast");
+                    break;
+                }
+                if attempt < max_attempts {
+                    tracing::warn!(
+                        attempt,
+                        max_attempts,
+                        error = %e,
+                        "GitHub latest lookup failed; retrying"
+                    );
+                    let delay = jittered_retry_delay(base_delay, attempt);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !base_delay.is_zero() && remaining <= delay {
+                        break;
+                    }
+                    // Axum cancels this handler future if the client disconnects,
+                    // and `max_elapsed` strictly caps total retry wait time.
+                    tokio::time::sleep(delay.min(remaining)).await;
+                } else {
+                    tracing::error!(error = %e, "GitHub latest lookup failed");
+                }
+            }
+        }
+    }
+    drop(_lookup_permit);
+    if !matched_latest {
+        // Note: rate-limit window is NOT touched here, so a transient GitHub
+        // lag or outage does not lock out a legitimate retry.
+        return match last_seen_latest {
+            Some(latest) => (
+                StatusCode::FORBIDDEN,
+                format!("requested version {target} does not match GitHub latest {latest}"),
+            )
+                .into_response(),
+            None => (StatusCode::BAD_GATEWAY, "GitHub lookup failed").into_response(),
+        };
     }
 
     // 9. Rate limit + spawn under a single lock. Holding the mutex across

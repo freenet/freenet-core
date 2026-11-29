@@ -55,10 +55,15 @@ jobs:
   plan:
     name: Plan rollout
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       version: ${{ steps.ver.outputs.version }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Resolve version
         id: ver
         # Pass values via env: rather than ${{ }} interpolation — a tag
@@ -86,24 +91,62 @@ jobs:
       - name: Verify GitHub release exists and is latest
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          REPO: ${{ github.repository }}
         run: |
-          VERSION="${{ steps.ver.outputs.version }}"
-          LATEST=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)
-          LATEST="${LATEST#v}"
-          if [[ "$LATEST" != "$VERSION" ]]; then
-            echo "::error::Version $VERSION is not the GitHub 'latest' release ($LATEST). Refusing to roll out."
-            echo "::error::The agent will reject this anyway (403 not_github_latest); failing fast here."
-            echo "::error::Note: when triggered by release.published, the freshly-created release is normally already 'latest'."
-            exit 1
-          fi
-          echo "GitHub /releases/latest confirms $VERSION is current."
+          set -euo pipefail
+          source scripts/release-agent/verify-version-decision.sh
+
+          # GitHub's /releases/latest endpoint can lag 39-52s after a release
+          # is published (also documented in cross-compile.yml). Poll up to 90s
+          # while latest < VERSION; fail fast if latest is already newer.
+          DEADLINE=$(( $(date +%s) + 90 ))
+          LAST_LATEST=""
+          while true; do
+            GH_ERR_FILE=$(mktemp)
+            RAW_LATEST=$(gh api "repos/${REPO}/releases/latest" \
+              -H "Cache-Control: no-cache" \
+              --jq .tag_name 2>"$GH_ERR_FILE" || true)
+            GH_ERR=$(cat "$GH_ERR_FILE" 2>/dev/null || true)
+            rm -f "$GH_ERR_FILE"
+            LATEST="${RAW_LATEST#v}"
+            LAST_LATEST="$LATEST"
+            DECISION=$(latest_release_decision "$LATEST" "$VERSION")
+            case "$DECISION" in
+              match)
+                echo "GitHub /releases/latest confirms $VERSION is current."
+                exit 0
+                ;;
+              older)
+                echo "::error::Version $VERSION is older than GitHub 'latest' ($LATEST). Refusing to roll out."
+                echo "::error::The agent will reject this anyway (403 not_github_latest); failing fast here."
+                exit 1
+                ;;
+              wait)
+                if [[ -n "$GH_ERR" ]]; then
+                  echo "gh api error: $GH_ERR"
+                fi
+                if (( $(date +%s) >= DEADLINE )); then
+                  echo "::error::Timed out waiting for GitHub /releases/latest to reach $VERSION (last seen: ${LAST_LATEST:-<unavailable>}). Refusing to roll out."
+                  exit 1
+                fi
+                echo "Waiting for GitHub /releases/latest to catch up to $VERSION (currently: ${LATEST:-<unavailable>})..."
+                sleep 5
+                ;;
+              *)
+                echo "::error::Unexpected latest_release_decision token: '$DECISION'"
+                exit 1
+                ;;
+            esac
+          done
 
       - name: Build matrix
         id: plan
+        env:
+          REQUESTED: ${{ inputs.gateways || 'all' }}
         run: |
           # Default to all gateways when triggered by release.published
           # (no inputs available); honor explicit subset on workflow_dispatch.
-          REQUESTED="${{ inputs.gateways || 'all' }}"
           if [[ "$REQUESTED" == "all" ]]; then
             MATRIX='[{"name":"nova","url":"https://nova.locut.us/release-agent"}]'
           else
@@ -125,6 +168,7 @@ jobs:
     name: Update ${{ matrix.gateway.name }}
     needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Serialize so a failure on the first gateway aborts the rest.
     # Phase 3 may parallelize this — for now, blast-radius control wins.
     # On partial failure (e.g. nova upgraded, vega 5xx) the fleet is left
@@ -140,6 +184,8 @@ jobs:
       # scripts/release-agent/verify-version-decision.sh so the workflow and
       # its regression test share one copy of the decision logic.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Resolve secret
         id: secret
@@ -167,65 +213,93 @@ jobs:
           DRY_RUN_WORKFLOW: ${{ inputs.dry_run_workflow }}
         run: |
           set -euo pipefail
+          source scripts/release-agent/verify-version-decision.sh
 
-          ISSUED_AT=$(date +%s)
-          BODY=$(jq -nc \
-            --arg v "$VERSION" \
-            --argjson t "$ISSUED_AT" \
-            '{version: $v, issued_at: $t}')
-
-          SIG=$(printf '%s' "$BODY" \
-            | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$SECRET" \
-            | awk '{print $NF}')
-
-          echo "Target: $GATEWAY_URL"
-          echo "Body:   $BODY"
-          echo "Sig:    ${SIG:0:8}…(truncated)"
+          sign_and_build_body() {
+            ISSUED_AT=$(date +%s)
+            BODY=$(jq -nc \
+              --arg v "$VERSION" \
+              --argjson t "$ISSUED_AT" \
+              '{version: $v, issued_at: $t}')
+            SIG=$(printf '%s' "$BODY" \
+              | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$SECRET" \
+              | awk '{print $NF}')
+          }
 
           if [[ "$DRY_RUN_WORKFLOW" == "true" ]]; then
+            sign_and_build_body
+            echo "Target: $GATEWAY_URL"
+            echo "Body:   $BODY"
+            echo "Sig:    ${SIG:0:8}…(truncated)"
             echo "::notice::dry_run_workflow=true; skipping actual POST"
             exit 0
           fi
 
-          # 30s connect timeout, 30s total. The agent returns within
-          # ~1s on the happy path (it spawns sudo and returns 202
-          # before the script finishes).
-          HTTP_STATUS=$(curl -sS -o /tmp/agent-response.json -w '%{http_code}' \
-            --connect-timeout 30 --max-time 30 \
-            -X POST "$GATEWAY_URL/update" \
-            -H 'Content-Type: application/json' \
-            -H "X-Signature: $SIG" \
-            --data-raw "$BODY")
+          # Retry for up to 90s if the gateway's release-agent sees a stale
+          # cached GitHub /releases/latest behind VERSION or hits a transient
+          # 502/503/504/network error. Re-sign a fresh issued_at each attempt.
+          DEADLINE=$(( $(date +%s) + 90 ))
+          ATTEMPT=0
+          while true; do
+            ATTEMPT=$((ATTEMPT + 1))
+            sign_and_build_body
+            echo "Attempt $ATTEMPT -> Target: $GATEWAY_URL"
+            echo "Body:   $BODY"
+            echo "Sig:    ${SIG:0:8}…(truncated)"
 
-          echo "HTTP $HTTP_STATUS"
-          cat /tmp/agent-response.json
-          echo
+            # 30s connect timeout, 30s total. The agent bounds its inline GitHub
+            # retry phase to 16s (+ up to 5s lock + 1s spawn probe = 22s worst
+            # case), leaving an 8s margin under this 30s client timeout.
+            rm -f /tmp/agent-response.json
+            CURL_RC=0
+            HTTP_STATUS=$(curl -sS -o /tmp/agent-response.json -w '%{http_code}' \
+              --connect-timeout 30 --max-time 30 \
+              -X POST "$GATEWAY_URL/update" \
+              -H 'Content-Type: application/json' \
+              -H "X-Signature: $SIG" \
+              --data-raw "$BODY") || CURL_RC=$?
+            if (( CURL_RC != 0 )); then
+              HTTP_STATUS="000"
+            fi
 
-          case "$HTTP_STATUS" in
-            200|202) ;;
-            409)
-              # 409 Conflict: an update is already in flight on this gateway
-              # (an overlapping/legit re-run — e.g. a manual re-trigger landing
-              # while the release.published rollout is still restarting the
-              # service). The agent's in-flight guard rejected the duplicate to
-              # prevent the #4271 double-stop. This is NOT a failure: the
-              # in-progress update is the one that matters, so fall through to
-              # the verify step below, which polls /version until the gateway
-              # converges on the target version with an active service.
-              echo "::notice::Gateway ${{ matrix.gateway.name }} reports an update already in progress (HTTP 409); skipping duplicate spawn and proceeding to verify."
-              ;;
-            429)
-              # 429 Too Many Requests: the rate-limit window hasn't elapsed
-              # since the last accepted update. Like 409, this means an update
-              # was recently kicked off, so the target is (or will be) applied.
-              # Proceed to verify rather than failing the release.
-              echo "::notice::Gateway ${{ matrix.gateway.name }} rate-limited this update (HTTP 429); a recent update is in effect. Proceeding to verify."
-              ;;
-            *)
-              echo "::error::Gateway ${{ matrix.gateway.name }} rejected update: HTTP $HTTP_STATUS"
-              exit 1
-              ;;
-          esac
+            BODY_RESP=$(cat /tmp/agent-response.json 2>/dev/null || true)
+            echo "HTTP $HTTP_STATUS"
+            echo "$BODY_RESP"
+
+            DECISION=$(update_post_decision "$HTTP_STATUS" "$BODY_RESP" "$VERSION")
+            case "$DECISION" in
+              accepted)
+                break
+                ;;
+              in-flight)
+                # 409 Conflict: an update is already in flight on this gateway
+                # (an overlapping/legit re-run, e.g. a manual re-trigger landing
+                # while the release.published rollout is still restarting the
+                # service). The agent's in-flight guard rejected the duplicate to
+                # prevent the #4271 double-stop. Proceed to the verify step.
+                echo "::notice::Gateway ${{ matrix.gateway.name }} reports an update already in progress (HTTP 409); skipping duplicate spawn and proceeding to verify."
+                break
+                ;;
+              rate-limited)
+                # 429 Too Many Requests: the rate-limit window has not elapsed
+                # since the last accepted update. Proceed to verify.
+                echo "::notice::Gateway ${{ matrix.gateway.name }} rate-limited this update (HTTP 429); a recent update is in effect. Proceeding to verify."
+                break
+                ;;
+              retry)
+                if (( $(date +%s) >= DEADLINE )); then
+                  echo "::error::Gateway ${{ matrix.gateway.name }} still unavailable or behind GitHub latest after retries: HTTP $HTTP_STATUS"
+                  exit 1
+                fi
+                echo "Gateway ${{ matrix.gateway.name }} returned retryable HTTP $HTTP_STATUS; waiting 10s before retrying..."
+                sleep 10
+                ;;
+              *)
+                echo "::error::Gateway ${{ matrix.gateway.name }} rejected update: HTTP $HTTP_STATUS"
+                exit 1
+                ;;
+            esac
+          done
 
       - name: Verify version after update
         if: ${{ inputs.dry_run_workflow != true }}
