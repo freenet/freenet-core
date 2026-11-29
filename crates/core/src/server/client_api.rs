@@ -3609,6 +3609,72 @@ mod tests {
         node.abort();
     }
 
+    /// The dashboard's static assets are served through the real router, with
+    /// the right type and caching, and nothing outside the allowlist is.
+    /// Exercises the route registration itself, which the allowlist unit test
+    /// in `home_page.rs` cannot see.
+    #[tokio::test]
+    async fn dashboard_assets_are_served_by_the_router() {
+        use tower::ServiceExt;
+        let allowed_hosts: crate::server::AllowedHosts = Arc::new(
+            crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
+        );
+        for (file, expected) in [
+            ("inter-latin.woff2", Some("font/woff2")),
+            ("ibm-plex-mono-400-latin.woff2", Some("font/woff2")),
+            ("ibm-plex-mono-600-latin.woff2", Some("font/woff2")),
+            ("freenet-logo.svg", Some("image/svg+xml")),
+            ("style.css", None),
+            ("OFL-Inter.txt", None),
+            ("..%2Fhome_page.rs", None),
+        ] {
+            let (_api, router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+            let router = router
+                .layer(Extension(allowed_hosts.clone()))
+                .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+            let req = axum::http::Request::builder()
+                .uri(format!("/dashboard-assets/{file}"))
+                .header(axum::http::header::HOST, "127.0.0.1:7509")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(10), router.oneshot(req))
+                    .await
+                    .unwrap_or_else(|_| panic!("{file} hung"))
+                    .unwrap();
+            match expected {
+                Some(content_type) => {
+                    assert_eq!(resp.status(), axum::http::StatusCode::OK, "{file}");
+                    let header = |name| {
+                        resp.headers()
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    assert_eq!(
+                        header(axum::http::header::CONTENT_TYPE),
+                        content_type,
+                        "{file}"
+                    );
+                    assert!(
+                        header(axum::http::header::CACHE_CONTROL).contains("max-age"),
+                        "{file} should be cacheable"
+                    );
+                    assert_eq!(
+                        header(axum::http::header::X_CONTENT_TYPE_OPTIONS),
+                        "nosniff"
+                    );
+                }
+                None => assert_eq!(
+                    resp.status(),
+                    axum::http::StatusCode::NOT_FOUND,
+                    "{file} must not be served"
+                ),
+            }
+        }
+    }
+
     /// The node dashboard pages (`/`, `/peer/..`, `/routing`, `/contract/..`) show the
     /// node's identity, peers and hosted contracts, and are reached by
     /// navigation (no `Origin`), so they get the same Host check as the shell.
@@ -3623,6 +3689,7 @@ mod tests {
             "/peer/127.0.0.1:31337",
             "/routing",
             "/contract/EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr",
+            "/dashboard-assets/inter-latin.woff2",
         ] {
             for (host, refused) in [
                 ("other.example:7509", true),

@@ -183,6 +183,10 @@ fn dashboard_asset_bytes(file: &str) -> Option<(&'static str, &'static [u8])> {
             "font/woff2",
             include_bytes!("home_page/assets/static/ibm-plex-mono-400-latin.woff2").as_slice(),
         ),
+        "ibm-plex-mono-600-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("home_page/assets/static/ibm-plex-mono-600-latin.woff2").as_slice(),
+        ),
         "freenet-logo.svg" => (
             "image/svg+xml",
             include_bytes!("home_page/assets/static/freenet-logo.svg").as_slice(),
@@ -2200,8 +2204,8 @@ mod tests {
         assert!(build_ring_svg(None, &[], None, &[]).is_empty());
     }
 
-    /// Pin: build_ring_svg renders hosted contracts as faint dim
-    /// teal dots on the inner ring (non-flagged ones). Without this
+    /// Pin: build_ring_svg renders hosted contracts as faint dots
+    /// (`ring-hosted`) on the inner ring (non-flagged ones). Without this
     /// the inner ring was visually empty in healthy state and made
     /// the renderer look unfinished.
     ///
@@ -4148,6 +4152,7 @@ mod tests {
             include_str!("home_page/assets/contract.html"),
             include_str!("home_page/assets/peer_not_found.html"),
             include_str!("home_page/assets/contract_not_found.html"),
+            include_str!("errors/assets/connecting.html"),
         ];
         let mut referenced = std::collections::BTreeSet::new();
         for src in sources {
@@ -4164,7 +4169,9 @@ mod tests {
             }
         }
         assert!(
-            referenced.contains("inter-latin.woff2") && referenced.contains("freenet-logo.svg"),
+            referenced.contains("inter-latin.woff2")
+                && referenced.contains("ibm-plex-mono-400-latin.woff2")
+                && referenced.contains("freenet-logo.svg"),
             "pages should reference the self-hosted font and logo, got {referenced:?}"
         );
         for name in &referenced {

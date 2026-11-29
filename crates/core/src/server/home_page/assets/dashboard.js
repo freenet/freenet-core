@@ -10,9 +10,11 @@
  * off `[data-theme='light']` directly, with hardcoded colours rather than
  * those variables — every warning banner, NAT diagnostic, health banner and
  * verdict badge among them. An OS-light operator therefore got light page
- * chrome with dark-locked components on top: `.warning` rendering #fbbf24
- * amber on a #f7f5f2 background, which is harder to read than either theme
- * done properly.
+ * chrome with dark-locked components on top: `.warning` rendering a bright
+ * amber on a pale background, which is harder to read than either theme
+ * done properly. (Those per-component light rules have since been folded
+ * into theme-aware colour tokens in style.css; stamping still matters for
+ * anything keyed on the attribute.)
  *
  * Stamping the RESOLVED value fixes all 24 at once, because they were already
  * written correctly — they were simply never reached. The preference stays in

@@ -350,18 +350,10 @@ svg.mchart .baseline {
   stroke-width: 1.5;
   stroke-dasharray: 4 3;
 }
-/* Other peers' dots: a step lighter than secondary text on the dark ground,
-   where --text-secondary at reduced opacity all but disappeared. */
+/* Other peers' dots: mid-grey, so they stay clearly apart from "this peer"
+   (the accent) in both schemes while holding 3:1 against the ground. */
 :root {
-  --chart-dot: var(--fn-muted);
-}
-[data-theme='light'] {
-  --chart-dot: var(--text-secondary);
-}
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme='dark']) {
-    --chart-dot: var(--text-secondary);
-  }
+  --chart-dot: var(--fn-control-border);
 }
 svg.mchart .dot-other {
   fill: var(--chart-dot);

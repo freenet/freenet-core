@@ -19,17 +19,29 @@
   font-style: normal;
   font-display: swap;
 }
+/* Semibold, so bold technical values (metric numbers) use a real face rather
+ * than one the browser synthesises from the regular. A 500 request falls back
+ * to the regular, which is not synthesised either. */
+@font-face {
+  font-family: 'IBM Plex Mono';
+  src: url('/dashboard-assets/ibm-plex-mono-600-latin.woff2') format('woff2');
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+}
 /* ── Design tokens ──
  * The Freenet design language v0.1 (freenet/design-language, tokens.css at
  * 3c79f3f), the same --fn-* set freenet.org uses. Values are copied rather
  * than imported because this CSS is inlined into the page and the dashboard
  * must not fetch anything from outside the node.
  *
- * Three states, not two. `data-theme` is absent until the operator picks a
- * theme; only then is it stamped, and it then wins over the OS in BOTH
- * directions. `[data-theme='dark']` exists to hold an explicit dark choice on
- * a light-mode desktop (see theme_preference.test.mjs). Dark is the default
- * when the OS expresses no preference. */
+ * Three states, not two: follow the OS, explicit light, explicit dark.
+ * dashboard.js stamps the RESOLVED theme on <html> (so `data-theme` is set on
+ * every page once it runs) and keeps the operator's choice, if any, in
+ * localStorage; an explicit choice wins over the OS in BOTH directions (see
+ * theme_preference.test.mjs). The media-query block below covers the moment
+ * before the script runs. Dark is the default when the OS expresses no
+ * preference. */
 :root {
   color-scheme: dark;
   --fn-canvas: #101e27;
@@ -974,20 +986,23 @@ p:last-child {
   stroke-linecap: round;
 }
 .ring-arc-gw {
-  stroke: var(--fn-warning);
-  stroke-opacity: 0.55;
+  /* Gateways are told apart by line style and a hollow marker, not by the
+   * warning hue, which elsewhere on the page means a status. */
+  stroke-dasharray: 3 3;
 }
 .ring-peer {
   fill: var(--fn-node);
 }
 .ring-peer-gw {
   fill: var(--fn-surface);
-  stroke: var(--fn-warning);
+  stroke: var(--fn-node);
   stroke-width: 1.5;
 }
 .ring-hosted {
   fill: var(--fn-success);
-  fill-opacity: 0.45;
+  /* Translucent so flagged contracts stand out, but kept above the 3:1 a
+   * meaningful graphic needs against the card surface. */
+  fill-opacity: 0.75;
 }
 .ring-gov-arc {
   fill: none;
@@ -1003,9 +1018,15 @@ p:last-child {
 .ring-gov-label.ring-gov-normal {
   fill: var(--fn-success);
 }
-.ring-gov-dot.ring-gov-borderline,
 .ring-gov-label.ring-gov-borderline {
   fill: var(--fn-warning);
+}
+/* Borderline is drawn hollow and the evicting states filled: a non-colour
+ * cue that replaces the glow which used to separate them. */
+.ring-gov-dot.ring-gov-borderline {
+  fill: var(--fn-surface);
+  stroke: var(--fn-warning);
+  stroke-width: 1.5;
 }
 .ring-gov-dot.ring-gov-wouldevict,
 .ring-gov-label.ring-gov-wouldevict {
@@ -1018,6 +1039,12 @@ p:last-child {
 .ring-gov-dot.ring-gov-banned,
 .ring-gov-label.ring-gov-banned {
   fill: var(--dash-banned);
+}
+/* Banned also gets an ink outline, so it does not rely on its hue alone to
+ * stand apart from Evicted. */
+.ring-gov-dot.ring-gov-banned {
+  stroke: var(--fn-text);
+  stroke-width: 1.5;
 }
 .ring-gov-arc.ring-gov-normal {
   stroke: var(--fn-success);
@@ -1035,12 +1062,14 @@ p:last-child {
   stroke: var(--dash-banned);
 }
 .you-dot {
-  fill: var(--fn-accent);
+  /* Green, as before the restyle: accent is too close to the peer colour
+   * (--fn-node) to tell "you" from a peer by colour. */
+  fill: var(--fn-success);
   stroke: var(--fn-canvas);
   stroke-width: 1.5;
 }
 .you-label {
-  fill: var(--fn-accent);
+  fill: var(--fn-success);
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 500;
@@ -1065,14 +1094,14 @@ p:last-child {
   display: inline-block;
 }
 .ring-dot-self {
-  background: var(--fn-accent);
+  background: var(--fn-success);
 }
 .ring-dot-peer {
   background: var(--fn-node);
 }
 .ring-dot-gw {
   background: var(--fn-surface);
-  box-shadow: inset 0 0 0 1.5px var(--fn-warning);
+  box-shadow: inset 0 0 0 1.5px var(--fn-node);
 }
 .ring-dot-contract-normal {
   background: var(--fn-success);
@@ -1734,7 +1763,7 @@ table.sortable thead th.sort-desc::after {
 }
 .use-idle {
   background: color-mix(in srgb, var(--fn-muted) 16%, transparent);
-  color: var(--text-muted, var(--fn-muted));
+  color: var(--text-muted);
 }
 
 /* "Closest limit" strip on the Demand-driven eviction card: the card shows
@@ -1749,18 +1778,18 @@ table.sortable thead th.sort-desc::after {
 }
 .hz-binding-head {
   font-size: 0.82rem;
-  color: var(--text-secondary, var(--fn-muted));
+  color: var(--text-secondary);
   margin-bottom: 0.3rem;
 }
 .hz-binding-head strong {
-  color: var(--text-primary, var(--fn-text));
+  color: var(--text-primary);
   font-weight: 600;
 }
 /* `--text-secondary`, not `--text-muted`: this sentence carries the meaning
  * the bar's colour used to, so it has to be comfortably readable. */
 .hz-binding-note {
   font-size: 0.78rem;
-  color: var(--text-secondary, var(--fn-muted));
+  color: var(--text-secondary);
   margin-top: 0.3rem;
 }
 .hz-bar {
@@ -1797,7 +1826,7 @@ table.sortable thead th.sort-desc::after {
  * lost". */
 .hz-next {
   background: color-mix(in srgb, var(--fn-muted) 16%, transparent);
-  color: var(--text-secondary, var(--fn-muted));
+  color: var(--text-secondary);
 }
 
 /* Denominator in the empty-state verdict ("3/30"). Smaller than the
@@ -1805,7 +1834,7 @@ table.sortable thead th.sort-desc::after {
  * second. */
 .verdict-num-denom {
   font-size: 0.55em;
-  color: var(--text-muted, var(--fn-muted));
+  color: var(--text-muted);
   margin-left: 0.1em;
   vertical-align: middle;
 }
