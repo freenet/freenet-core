@@ -1979,6 +1979,7 @@ impl P2pConnManager {
                     active_connections = transport_connections,
                     ring_connections,
                     coalesced_broadcasts = broadcast_coalescer.coalesced_updates(),
+                    coalescer_superseded_retries = broadcast_coalescer.superseded_retries(),
                     coalescer_cap_bypasses = broadcast_coalescer.cap_bypass_flushes(),
                     coalescer_last_flushed_evictions = broadcast_coalescer.last_flushed_evictions(),
                     "Event loop stats"
@@ -7327,6 +7328,61 @@ pub(crate) mod tests {
     }
 
     /// #4359 wiring pin (MUST-FIX 2). The only behavioral unit tests for the
+    /// Wiring pin for `BroadcastCoalescer` in `P2pConnManager::run_event_loop`:
+    /// verifies that the event loop arms `broadcast_coalescer.next_deadline()`
+    /// inside `zombie_sweep::next_wake`, drains at most one due entry via
+    /// `broadcast_coalescer.drain_one_due`, and on `NodeEvent::BroadcastStateChange`
+    /// captures `#5147` coverage (`broadcast_coverage.take(key.id())`) BEFORE
+    /// `broadcast_coalescer.submit(...)` and passes `Some(pending.origin)` into
+    /// `handle_broadcast_state_change`.
+    #[test]
+    fn broadcast_coalescer_event_loop_wiring_pin() {
+        const SOURCE: &str = include_str!("p2p_protoc.rs");
+        // Slice only the production code (before the test modules at the end
+        // of p2p_protoc.rs) so this test's own string literals cannot satisfy
+        // its assertions.
+        let prod = SOURCE
+            .split("\n#[cfg(test)]\nmod ring_transport_desync_tests")
+            .next()
+            .expect("p2p_protoc.rs must contain test modules");
+
+        let wake_pos = prod
+            .find("broadcast_coalescer.next_deadline()")
+            .expect("event loop must pass broadcast_coalescer.next_deadline() to next_wake");
+        let drain_pos = prod
+            .find("broadcast_coalescer.drain_one_due(")
+            .expect("event loop must drain coalesced broadcasts via drain_one_due");
+        assert!(
+            wake_pos < drain_pos,
+            "next_deadline() wake arm must precede drain_one_due() in the event loop"
+        );
+
+        let arm_anchor = "NodeEvent::BroadcastStateChange {";
+        let arm_start = prod
+            .find(arm_anchor)
+            .expect("NodeEvent::BroadcastStateChange arm missing in p2p_protoc.rs");
+        let arm_end = prod[arm_start..]
+            .find("NodeEvent::SyncStateToPeer {")
+            .map(|rel| arm_start + rel)
+            .expect("NodeEvent::SyncStateToPeer arm missing after BroadcastStateChange");
+        let arm = &prod[arm_start..arm_end];
+
+        let take_pos = arm
+            .find("op_manager.broadcast_coverage.take(key.id())")
+            .expect("BroadcastStateChange arm must capture #5147 coverage at arrival");
+        let submit_pos = arm
+            .find("broadcast_coalescer.submit(")
+            .expect("BroadcastStateChange arm must route through broadcast_coalescer.submit");
+        assert!(
+            take_pos < submit_pos,
+            "broadcast_coverage.take(key.id()) must run BEFORE broadcast_coalescer.submit"
+        );
+        assert!(
+            arm.contains("Some(pending.origin)"),
+            "BroadcastStateChange arm must pass captured Some(pending.origin) to handle_broadcast_state_change"
+        );
+    }
+
     /// deferred-broadcast feature exercise the emit-core in isolation; they do
     /// NOT drive `handle_broadcast_state_change`, so deleting the production
     /// stash/take calls would re-open the bug with zero failing behavioral

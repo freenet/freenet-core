@@ -174,7 +174,7 @@ connection distances in log-distance space:
 | Topology swaps | At steady state, a connection may be replaced by one targeting the largest gap, with probability proportional to how far that gap exceeds the expected `ln(k)/k` | `TopologyManager::maybe_swap_connection` |
 | Protected pruning | Peers whose removal would open a gap more than 2x the expected size are excluded from composite-score pruning and from swaps. A fallback drops the lowest-topology-value peer when every removal candidate is protected, or when over `max_connections` and composite pruning finds no candidate | `TopologyManager::select_connections_to_remove`, `TOPOLOGY_PROTECTION_THRESHOLD` |
 
-In addition, peers configured with `max_connections` of at least 25 (production uses 200)
+In addition, peers configured with `max_connections` of at least 25 (production uses 64 for regular peers and 200 for gateways)
 maintain their nearest ring neighbor on each side (the nearest-neighbor lattice): a new
 nearest neighbor is admitted even at capacity (up to a small over-max allowance), lattice
 edges are excluded from score-based pruning and swaps, and a periodic route-to-self probe
@@ -379,7 +379,7 @@ flowchart LR
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `min_connections` | 25 | Minimum maintained connections |
-| `max_connections` | 200 | Maximum allowed connections |
+| `max_connections` | 64 (200 for gateways) | Maximum allowed connections |
 | `max_hops_to_live` | 10 | Maximum routing hops |
 | `rand_walk_above_htl` | 7 | HTL threshold for random walk |
 

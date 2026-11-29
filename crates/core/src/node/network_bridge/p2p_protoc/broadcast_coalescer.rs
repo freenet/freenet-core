@@ -83,6 +83,7 @@ pub(super) struct BroadcastCoalescer {
     /// Secondary timestamp index for O(log N) expiry and capacity eviction.
     last_flushed_order: BTreeSet<(Instant, [u8; 32])>,
     coalesced_updates: u64,
+    superseded_retries: u64,
     cap_bypass_flushes: u64,
     last_flushed_evictions: u64,
 }
@@ -107,6 +108,7 @@ impl BroadcastCoalescer {
             last_flushed: BTreeMap::new(),
             last_flushed_order: BTreeSet::new(),
             coalesced_updates: 0,
+            superseded_retries: 0,
             cap_bypass_flushes: 0,
             last_flushed_evictions: 0,
         }
@@ -115,6 +117,11 @@ impl BroadcastCoalescer {
     /// Total rapid updates absorbed into an already-buffered contract state.
     pub(super) fn coalesced_updates(&self) -> u64 {
         self.coalesced_updates
+    }
+
+    /// Total `is_retry` / `is_reemit` events superseded by a fresher buffered state.
+    pub(super) fn superseded_retries(&self) -> u64 {
+        self.superseded_retries
     }
 
     /// Total updates that bypassed buffering due to contract-count or byte caps.
@@ -172,6 +179,7 @@ impl BroadcastCoalescer {
                 // its coverage to `local()` so peers awaiting the #4359
                 // stashed state or retry are never suppressed when it flushes.
                 existing.origin = BroadcastOrigin::local();
+                self.superseded_retries = self.superseded_retries.saturating_add(1);
                 return None;
             }
             return Some(PendingBroadcast {
@@ -628,6 +636,7 @@ mod tests {
             0,
             "absorbed reemit must downgrade buffered origin to local()"
         );
+        assert_eq!(coalescer.superseded_retries(), 1);
         assert_invariants(&coalescer);
     }
 

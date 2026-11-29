@@ -654,7 +654,7 @@ impl ConfigArgs {
         PCK_VERSION
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn read_config(dir: &PathBuf) -> std::io::Result<Option<Config>> {
         Self::read_config_with_meta(dir).map(|opt| opt.map(|(cfg, _)| cfg))
     }
