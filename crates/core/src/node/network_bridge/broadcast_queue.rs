@@ -5164,6 +5164,8 @@ pub(super) async fn broadcast_to_single_peer(
     // from, so the summary recorded for the peer can only be OLDER than what it
     // received. An older recorded summary costs at most a redundant send; a
     // newer one loses an update.
+    let token_before = (matches!(&payload, LegPayload::FullState(_)) && our_summary.is_some())
+        .then(|| op_manager.ring.state_hash_token(&key));
     let (payload, sent_summary, sent_state_size, snapshot_token) = match payload {
         // `our_summary` is `None` when the summary query already failed,
         // usually a handler timeout. Asking the same handler again would only
@@ -5179,7 +5181,6 @@ pub(super) async fn broadcast_to_single_peer(
             (LegPayload::FullState(queued), None, new_state.size(), None)
         }
         LegPayload::FullState(queued) => {
-            let token_before = op_manager.ring.state_hash_token(&key);
             match get_contract_snapshot(op_manager, &key).await {
                 Some((state, summary)) => {
                     drop(queued);
@@ -5187,8 +5188,8 @@ pub(super) async fn broadcast_to_single_peer(
                     // Only bind `snapshot_token` when the monotonic token did not
                     // move during the snapshot read, so a concurrent write or
                     // eviction/re-PUT can never be paired with an earlier digest.
-                    let snapshot_token = (op_manager.ring.state_hash_token(&key) == token_before)
-                        .then_some(token_before);
+                    let snapshot_token = token_before
+                        .filter(|&before| op_manager.ring.state_hash_token(&key) == before);
                     (
                         LegPayload::FullState(state),
                         Some(summary),
@@ -5252,7 +5253,7 @@ pub(super) async fn broadcast_to_single_peer(
     //
     // Large legs (currently holding a scarce `large_pool` permit or `>= 64 KiB`)
     // park on a bounded `upgrade_slots` permit so a slow peer cannot starve the
-    // 2-slot large lane. Small-lane legs (`8..=64 KiB`, holding a 12-slot
+    // 2-slot large lane. Small-lane legs (`8 KiB..64 KiB`, holding a 12-slot
     // `small_pool` permit) keep their held `small_pool` permit across the offer
     // RTT instead of parking on `upgrade_slots` so they cannot starve multi-MB
     // stream offers or fall back into `large_pool` via `restore_after_offer`.
