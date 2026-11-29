@@ -200,6 +200,9 @@ pub(crate) struct OpManager {
         Arc<crate::ring::interest::InterestManager<crate::util::time_source::DynTimeSource>>,
     /// Dedup cache for skipping redundant broadcast WASM merges
     pub broadcast_dedup_cache: Arc<crate::operations::update::BroadcastDedupCache>,
+    /// Bounded pending-offer registry for hash-before-stream (`OfferState` /
+    /// `OfferResponse`) negotiation on large full-state broadcasts (`> 64 KiB`).
+    pub stream_offers: Arc<crate::operations::update::stream_offer::StreamOfferRegistry>,
     /// Originator target lists awaiting the fan-out they belong to (#5147).
     ///
     /// Written by `update_contract` immediately before the apply enters the
@@ -423,6 +426,7 @@ impl Clone for OpManager {
             outbound_mix: self.outbound_mix.clone(),
             interest_manager: self.interest_manager.clone(),
             broadcast_dedup_cache: self.broadcast_dedup_cache.clone(),
+            stream_offers: self.stream_offers.clone(),
             broadcast_coverage: self.broadcast_coverage.clone(),
             broadcast_spacing: self.broadcast_spacing.clone(),
             verify_soon: self.verify_soon.clone(),
@@ -862,6 +866,9 @@ impl OpManager {
             ),
             interest_manager,
             broadcast_dedup_cache: Arc::new(crate::operations::update::BroadcastDedupCache::new()),
+            stream_offers: Arc::new(
+                crate::operations::update::stream_offer::StreamOfferRegistry::new(),
+            ),
             broadcast_coverage: Arc::new(
                 crate::ring::broadcast_coverage::BroadcastCoverageStore::new(),
             ),

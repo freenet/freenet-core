@@ -610,6 +610,9 @@ pub(crate) struct ConnectionManager {
     /// Test-only override for the digest-first anti-entropy version floor
     /// (#5157). `None` in production (`ANTI_ENTROPY_DIGEST_MIN_VERSION`).
     anti_entropy_digest_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the hash-before-stream version floor. `None` in
+    /// production (`HASH_BEFORE_STREAM_MIN_VERSION`).
+    hash_before_stream_floor_override: Option<(u8, u8, u16)>,
     /// Rotating start offset for the per-new-peer migration scan. The scan
     /// examines at most `MIGRATION_SCAN_CAP_PER_NEW_PEER` hosted contracts per
     /// event; advancing this cursor each event makes successive events cover
@@ -810,6 +813,7 @@ impl ConnectionManager {
         cm.native_connect = Arc::new(native_connect);
         cm.broadcast_target_list_floor_override = config.broadcast_target_list_floor_override;
         cm.anti_entropy_digest_floor_override = config.anti_entropy_digest_floor_override;
+        cm.hash_before_stream_floor_override = config.hash_before_stream_floor_override;
         cm
     }
 
@@ -858,6 +862,7 @@ impl ConnectionManager {
             summary_first_put_declined_pre_floor: Arc::new(AtomicU64::new(0)),
             broadcast_target_list_floor_override: None,
             anti_entropy_digest_floor_override: None,
+            hash_before_stream_floor_override: None,
             migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
             transient_connections: Arc::new(DashMap::new()),
             open_transports: Arc::new(dashmap::DashSet::new()),
@@ -1954,6 +1959,17 @@ impl ConnectionManager {
             .anti_entropy_digest_floor_override
             .unwrap_or(crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION);
         crate::node::version_supports_anti_entropy_digests(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports hash-before-stream (`OfferState` /
+    /// `OfferResponse`) for large full-state broadcasts (`> 64 KiB`).
+    /// Fail-closed on unknown or pre-floor versions; fallback is direct
+    /// `BroadcastToStreaming` / `BroadcastToStreamingV2`.
+    pub(crate) fn supports_hash_before_stream(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .hash_before_stream_floor_override
+            .unwrap_or(crate::node::HASH_BEFORE_STREAM_MIN_VERSION);
+        crate::node::version_supports_hash_before_stream(self.remote_version(addr), floor)
     }
 
     /// Reserve the next `window`-sized slice of the hosting set for a migration
@@ -4843,6 +4859,98 @@ mod tests {
             crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
             "ANTI_ENTROPY_DIGEST_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
             crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_hash_before_stream_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9400)), 1, 10, false);
+
+        let unknown = make_addr(9401);
+        assert!(
+            !cm.supports_hash_before_stream(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9402);
+        cm.record_remote_version(pre_floor, Some((0, 2, 167)));
+        assert!(
+            !cm.supports_hash_before_stream(pre_floor),
+            "0.2.167 does not carry OfferState/OfferResponse and must fail closed"
+        );
+
+        let at_floor = make_addr(9403);
+        cm.record_remote_version(at_floor, Some(crate::node::HASH_BEFORE_STREAM_MIN_VERSION));
+        assert!(
+            cm.supports_hash_before_stream(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9404);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_hash_before_stream(newer),
+            "versions above floor must be accepted"
+        );
+
+        let mut cm_override = make_connection_manager(Some(make_addr(9410)), 1, 10, false);
+        cm_override.hash_before_stream_floor_override = Some((0, 2, 170));
+        let below_override = make_addr(9411);
+        cm_override.record_remote_version(below_override, Some((0, 2, 169)));
+        assert!(
+            !cm_override.supports_hash_before_stream(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9412);
+        cm_override.record_remote_version(at_override, Some((0, 2, 170)));
+        assert!(
+            cm_override.supports_hash_before_stream(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn hash_before_stream_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::HASH_BEFORE_STREAM_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::HASH_BEFORE_STREAM_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "HASH_BEFORE_STREAM_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and HASH_BEFORE_STREAM_SHIPPED_IN is None. Set HASH_BEFORE_STREAM_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(shipped, floor);
+                assert!(floor <= current);
+            }
+        }
+    }
+
+    #[test]
+    fn hash_before_stream_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 167);
+        assert!(
+            crate::node::HASH_BEFORE_STREAM_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "HASH_BEFORE_STREAM_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::HASH_BEFORE_STREAM_MIN_VERSION,
         );
     }
 

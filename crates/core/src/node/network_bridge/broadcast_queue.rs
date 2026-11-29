@@ -238,6 +238,9 @@ pub(super) struct SendLanePermit {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Which pool `permit` came from.
     lane: QueuedPayloadClass,
+    /// The small-payload pool, for restoring a small-lane permit after an
+    /// offer negotiation downgrades a large-queued leg to an inline delta.
+    small_pool: Arc<tokio::sync::Semaphore>,
     /// The large-payload pool, for the upgrade path.
     large_pool: Arc<tokio::sync::Semaphore>,
     /// Parking permits for sends waiting out a congested large lane. Bounds
@@ -301,12 +304,14 @@ impl SendLanePermit {
     fn new(
         lane: QueuedPayloadClass,
         permit: tokio::sync::OwnedSemaphorePermit,
+        small_pool: Arc<tokio::sync::Semaphore>,
         large_pool: Arc<tokio::sync::Semaphore>,
         upgrade_slots: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         Self {
             permit: Some(permit),
             lane,
+            small_pool,
             large_pool,
             upgrade_slots,
         }
@@ -415,6 +420,55 @@ impl SendLanePermit {
     fn take_large(&mut self, large: tokio::sync::OwnedSemaphorePermit) {
         self.permit = Some(large);
         self.lane = QueuedPayloadClass::Large;
+    }
+
+    /// Reserve a bounded `upgrade_slots` parking permit BEFORE releasing the
+    /// held lane permit (large or small) across a hash-before-stream RTT wait.
+    ///
+    /// Returns `None` without releasing the held permit when parking is full,
+    /// preserving `#5118` backpressure so `drain_lane` cannot accumulate
+    /// unbounded parked sends retaining state snapshots.
+    fn try_park_for_offer(&mut self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let park_slot = self.upgrade_slots.clone().try_acquire_owned().ok()?;
+        self.permit = None;
+        self.lane = QueuedPayloadClass::Small;
+        Some(park_slot)
+    }
+
+    /// Re-acquire a lane permit matching `payload_size` after a parked offer
+    /// negotiation decides to send (either a downgraded inline delta or the
+    /// original full-state stream).
+    ///
+    /// Lock ordering & `#5118` bound:
+    /// - `park_slot` is NEVER dropped before a real lane permit is acquired, so
+    ///   tasks cannot accumulate in an unbounded zero-permit wait state.
+    /// - Large payload (`>= BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD`): holds
+    ///   `park_slot` while awaiting `large_pool`, matching `ensure_capacity_for`
+    ///   Phase 2 (`upgrade_slots` -> `large_pool`).
+    /// - Small payload (`< BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD`): tries a
+    ///   non-blocking `small_pool.try_acquire_owned()` first while holding
+    ///   `park_slot` (cannot deadlock because it never blocks on `small_pool`).
+    ///   If `small_pool` is currently saturated, falls back to awaiting
+    ///   `large_pool` while still holding `park_slot` (`upgrade_slots` ->
+    ///   `large_pool`, matching Phase 2).
+    async fn restore_after_offer(
+        &mut self,
+        payload_size: usize,
+        park_slot: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        if payload_size < BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD
+            && let Ok(small) = self.small_pool.clone().try_acquire_owned()
+        {
+            self.permit = Some(small);
+            self.lane = QueuedPayloadClass::Small;
+            drop(park_slot);
+            return;
+        }
+        match self.large_pool.clone().acquire_owned().await {
+            Ok(large) => self.take_large(large),
+            Err(_) => self.large_pool_closed(payload_size),
+        }
+        drop(park_slot);
     }
 
     /// The large pool is closed. Let the send proceed under whatever it still
@@ -1875,6 +1929,7 @@ mod queue {
         let _stop_sibling_on_exit = LaneDrainGuard(group.clone());
         let notify = group.notify(lane).clone();
         let semaphore = group.pool(lane).clone();
+        let small_pool = group.small_pool.clone();
         let large_pool = group.large_pool.clone();
         let upgrade_slots = group.upgrade_slots.clone();
         let lane_is_large = matches!(lane, QueuedPayloadClass::Large);
@@ -1964,6 +2019,7 @@ mod queue {
                     permit: SendLanePermit::new(
                         lane,
                         permit,
+                        small_pool.clone(),
                         large_pool.clone(),
                         upgrade_slots.clone(),
                     ),
@@ -3749,6 +3805,7 @@ mod queue {
                     .clone()
                     .try_acquire_owned()
                     .expect("small pool has capacity"),
+                small.clone(),
                 large.clone(),
                 parking.clone(),
             )
@@ -3853,6 +3910,7 @@ mod queue {
         /// — the whole pool — would wedge full-state broadcasting permanently.
         #[tokio::test(start_paused = true)]
         async fn large_lane_send_does_not_upgrade_against_itself() {
+            let small = Arc::new(Semaphore::new(DEFAULT_SMALL_PAYLOAD_CONCURRENCY));
             let large = Arc::new(Semaphore::new(1));
             let mut permit = SendLanePermit::new(
                 QueuedPayloadClass::Large,
@@ -3860,6 +3918,7 @@ mod queue {
                     .clone()
                     .try_acquire_owned()
                     .expect("large pool has capacity"),
+                small,
                 large.clone(),
                 Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
             );
@@ -3884,6 +3943,86 @@ mod queue {
             );
             drop(permit);
             assert_eq!(large.available_permits(), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn send_lane_permit_parks_for_offer_and_restores_small_or_large_permit() {
+            let small = Arc::new(Semaphore::new(2));
+            let large = Arc::new(Semaphore::new(1));
+            let parking = Arc::new(Semaphore::new(1));
+
+            let mut permit = SendLanePermit::new(
+                QueuedPayloadClass::Large,
+                large
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("large pool has capacity"),
+                small.clone(),
+                large.clone(),
+                parking.clone(),
+            );
+            assert_eq!(large.available_permits(), 0);
+            assert_eq!(parking.available_permits(), 1);
+
+            // Parking reserves upgrade_slots FIRST and releases the large permit.
+            let park_slot = permit.try_park_for_offer().expect("parking slot available");
+            assert_eq!(large.available_permits(), 1);
+            assert_eq!(parking.available_permits(), 0);
+            assert_eq!(small.available_permits(), 2);
+
+            // Restoring for a downgraded inline delta (< 64 KiB) releases the
+            // parking slot and acquires a real small-lane permit.
+            permit.restore_after_offer(1024, park_slot).await;
+            assert_eq!(parking.available_permits(), 1);
+            assert_eq!(small.available_permits(), 1);
+            assert_eq!(large.available_permits(), 1);
+
+            // Parking again from small lane and restoring for a full-state stream
+            // (>= 64 KiB) acquires a real large-lane permit and frees parking.
+            let park_slot2 = permit.try_park_for_offer().expect("parking slot available");
+            assert_eq!(small.available_permits(), 2);
+            assert_eq!(parking.available_permits(), 0);
+            permit.restore_after_offer(BIG, park_slot2).await;
+            assert_eq!(parking.available_permits(), 1);
+            assert_eq!(large.available_permits(), 0);
+            assert_eq!(small.available_permits(), 2);
+
+            // When small_pool is saturated, restoring a small downgraded delta
+            // keeps park_slot held until large_pool grants capacity (preserving
+            // #5118 bounded parked tasks and upgrade_slots -> large_pool order).
+            let s_hold1 = small.clone().try_acquire_owned().expect("fill small 1");
+            let s_hold2 = small.clone().try_acquire_owned().expect("fill small 2");
+            let park_slot3 = permit.try_park_for_offer().expect("parking slot available");
+            assert_eq!(large.available_permits(), 1);
+            let l_hold = large.clone().try_acquire_owned().expect("fill large");
+            assert_eq!(parking.available_permits(), 0);
+
+            let restore_task = tokio::spawn(async move {
+                permit.restore_after_offer(1024, park_slot3).await;
+                permit
+            });
+            tokio::task::yield_now().await;
+            assert!(
+                !restore_task.is_finished(),
+                "restore must wait for large_pool while small_pool is full"
+            );
+            assert_eq!(
+                parking.available_permits(),
+                0,
+                "park_slot must remain held while waiting for a real lane permit"
+            );
+            drop(l_hold);
+            let mut permit = restore_task.await.expect("restore task completed");
+            assert_eq!(parking.available_permits(), 1);
+            assert_eq!(large.available_permits(), 0);
+            drop(s_hold1);
+            drop(s_hold2);
+
+            // When parking is full, try_park_for_offer returns None and retains
+            // the held large permit (backpressure preserved).
+            let _full = parking.clone().try_acquire_owned().expect("fill parking");
+            assert!(permit.try_park_for_offer().is_none());
+            assert_eq!(large.available_permits(), 0);
         }
 
         /// The parking bound, driven through a SHARED pool the way production
@@ -5094,6 +5233,94 @@ pub(super) async fn broadcast_to_single_peer(
     // `broadcast_to_single_peer_gates_wire_payload_on_lane_capacity_pin`.
     report_send_cpu(op_manager);
 
+    let update_tx = crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
+
+    // Hash-before-stream (`IHAVE`) for large non-forced full-state broadcasts
+    // (`> streaming_threshold`, default 64 KiB) to capable peers. Parks the leg
+    // on a bounded `upgrade_slots` permit before releasing any held lane permit
+    // so a slow peer cannot starve the 2-slot large lane and `drain_lane`
+    // cannot accumulate unbounded parked sends. Small updates and deltas (for
+    // example River chat) never enter this branch and keep zero extra RTTs.
+    let (payload, payload_size, sent_delta, payload_arm) =
+        if matches!(&payload, LegPayload::FullState(_))
+            && !forced_full
+            && crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_size)
+            && op_manager
+                .ring
+                .connection_manager
+                .supports_hash_before_stream(peer_addr)
+        {
+            let (can_offer, park_slot) = match lane_permit.as_mut() {
+                Some(permit) => match permit.try_park_for_offer() {
+                    Some(slot) => (true, Some(slot)),
+                    None => (false, None),
+                },
+                None => (true, None),
+            };
+            if !can_offer {
+                (payload, payload_size, sent_delta, payload_arm)
+            } else {
+                let offered_state = match &payload {
+                    LegPayload::FullState(state) => state,
+                    LegPayload::Delta(_) => unreachable!("checked above"),
+                };
+                let outcome =
+                    crate::operations::update::stream_offer::negotiate_large_stream_offer(
+                        bridge,
+                        op_manager,
+                        update_tx,
+                        key,
+                        peer_addr,
+                        &peer_key,
+                        offered_state,
+                        sent_summary.as_ref(),
+                        sent_state_size,
+                        deltas_suppressed,
+                    )
+                    .await;
+                use crate::operations::update::stream_offer::StreamOfferOutcome;
+                let next = match outcome {
+                    StreamOfferOutcome::SkipAlreadyHave => {
+                        drop(park_slot);
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::SkipSummaryEqual,
+                        );
+                        return;
+                    }
+                    StreamOfferOutcome::SkipLogicallyConverged => {
+                        drop(park_slot);
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::SkipEmptyDelta,
+                        );
+                        return;
+                    }
+                    StreamOfferOutcome::SendInlineDelta(delta_bytes) => {
+                        drop(payload);
+                        let delta_len = delta_bytes.len();
+                        (
+                            LegPayload::Delta(delta_bytes),
+                            delta_len,
+                            true,
+                            PayloadArm::Delta,
+                        )
+                    }
+                    StreamOfferOutcome::ProceedStreaming => {
+                        (payload, payload_size, sent_delta, payload_arm)
+                    }
+                };
+                if let (Some(permit), Some(slot)) = (lane_permit.as_mut(), park_slot) {
+                    permit.restore_after_offer(next.1, slot).await;
+                }
+                next
+            }
+        } else {
+            (payload, payload_size, sent_delta, payload_arm)
+        };
+
     // The lane was picked from a PREDICTION of this payload. Now that the real
     // size is known, make the permit match it before any bytes go out: a
     // mispredicted full state must wait for large-lane capacity exactly as if
@@ -5104,8 +5331,6 @@ pub(super) async fn broadcast_to_single_peer(
     if let Some(permit) = lane_permit.as_mut() {
         permit.ensure_capacity_for(payload_size).await;
     }
-
-    let update_tx = crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
 
     // Check if we should use streaming for full state broadcasts
     // A verify-soon escalation always streams, whatever its size.
@@ -5569,6 +5794,7 @@ mod stream_completion_timeout_tests {
             pool.clone()
                 .try_acquire_owned()
                 .expect("large pool has capacity"),
+            Arc::new(Semaphore::new(1)),
             pool.clone(),
             Arc::new(Semaphore::new(1)),
         )
@@ -8194,7 +8420,8 @@ mod tests {
             queued_class: super::QueuedPayloadClass::Small,
             permit: super::SendLanePermit::new(
                 super::QueuedPayloadClass::Small,
-                small_pool.acquire_owned().await.expect("open"),
+                small_pool.clone().acquire_owned().await.expect("open"),
+                small_pool.clone(),
                 large_pool.clone(),
                 Arc::new(Semaphore::new(super::MAX_PARKED_LANE_UPGRADES)),
             ),
