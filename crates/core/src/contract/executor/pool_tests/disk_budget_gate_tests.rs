@@ -449,3 +449,806 @@ fn dedup_probe_call_sites_use_code_blob_stored() {
          fetch_contract probe (double-counts shared code across executors, #4218)"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_invalid_state_removes_wasm_blob_reverses_charge_and_clears_init_tracker() {
+    use super::super::mock_wasm_runtime::ValidateOverride;
+
+    let (op_manager, _guards) = build_op_manager("rollback-invalid-put").await;
+    let contract = test_contract(b"rollback_invalid_put_contract");
+    let key = contract.key();
+    let seed_key = test_contract(b"rollback_invalid_seed_key").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let mut executor =
+        Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+    executor
+        .mock_runtime_mut()
+        .validate_overrides
+        .insert(*key.id(), ValidateOverride::Invalid);
+
+    let err = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![1u8; 32])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect_err("invalid PUT must fail");
+    assert!(
+        err.to_string().to_lowercase().contains("invalid"),
+        "expected invalid-put error, got: {err}"
+    );
+
+    assert!(
+        !executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "invalid PUT must remove newly written wasm blob"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key.id()),
+        None,
+        "invalid PUT must remove instance index entry"
+    );
+    assert!(
+        executor
+            .state_store
+            .get_params(&key)
+            .await
+            .expect("get_params")
+            .is_none(),
+        "invalid PUT must not leave an orphan params row"
+    );
+    let wasm_after = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+    assert_eq!(
+        wasm_after, wasm_before,
+        "invalid PUT must reverse its wasm disk-budget charge"
+    );
+    assert!(
+        !executor.init_tracker.is_initializing(&key),
+        "invalid PUT must clear init_tracker"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_oversized_state_clears_init_tracker_and_reverses_wasm_charge() {
+    use crate::contract::executor::MAX_CONCURRENT_INITIALIZATIONS;
+    use crate::wasm_runtime::MAX_STATE_SIZE;
+
+    let (op_manager, _guards) = build_op_manager("rollback-oversized-put").await;
+    let seed_key = test_contract(b"rollback_oversized_seed_key").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let mut executor =
+        Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+
+    // Pre-fill MAX_CONCURRENT_INITIALIZATIONS - 1 slots so leaking even a single
+    // slot on an oversized PUT immediately saturates the tracker without hashing
+    // 55x50 MiB in debug builds.
+    let now = super::super::init_tracker::now_nanos();
+    for i in 0..(MAX_CONCURRENT_INITIALIZATIONS - 1) {
+        let dummy = test_contract(format!("prefill_init_slot_{i}").as_bytes()).key();
+        executor
+            .init_tracker
+            .start_initialization(dummy, now)
+            .expect("prefill init slot");
+    }
+
+    let oversized = WrappedState::new(vec![0u8; MAX_STATE_SIZE + 1]);
+    for i in 0..3 {
+        let contract = test_contract(format!("oversized_put_contract_{i}").as_bytes());
+        let key = contract.key();
+        let err = executor
+            .upsert_contract_state(
+                key,
+                Either::Left(oversized.clone()),
+                RelatedContracts::default(),
+                Some(contract.clone()),
+            )
+            .await
+            .expect_err("oversized PUT must be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed"),
+            "oversized PUT {i} must cite MAX_STATE_SIZE, got: {err}"
+        );
+        assert!(
+            !executor.init_tracker.is_initializing(&key),
+            "oversized PUT {i} must not leak init_tracker slot"
+        );
+        assert!(
+            !executor
+                .mock_runtime_mut()
+                .contract_store
+                .code_blob_stored(key.code_hash()),
+            "oversized PUT {i} must remove its wasm blob"
+        );
+        assert!(
+            executor
+                .state_store
+                .get_params(&key)
+                .await
+                .expect("get_params")
+                .is_none(),
+            "oversized PUT {i} must not leave an orphan params row"
+        );
+    }
+
+    let wasm_after = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+    assert_eq!(
+        wasm_after, wasm_before,
+        "oversized PUT burst must leave wasm_bytes unchanged"
+    );
+
+    // The remaining 1 slot must still admit a valid PUT (not TooManyConcurrentInits).
+    let valid_contract = test_contract(b"valid_after_oversized_burst");
+    let valid_key = valid_contract.key();
+    executor
+        .upsert_contract_state(
+            valid_key,
+            Either::Left(WrappedState::new(vec![9u8; 16])),
+            RelatedContracts::default(),
+            Some(valid_contract),
+        )
+        .await
+        .expect("valid PUT after oversized burst must not hit TooManyConcurrentInits");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_state_store_failure_removes_wasm_blob_reverses_charge_and_clears_init_tracker() {
+    let (op_manager, _guards) = build_op_manager("rollback-store-error").await;
+    let contract = test_contract(b"rollback_store_error_contract");
+    let key = contract.key();
+    let seed_key = test_contract(b"rollback_store_error_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let storage = MockStateStorage::new();
+    storage.fail_next_stores(1);
+    let mut executor = Executor::new_mock_wasm("t", storage, None, Some(op_manager.clone()))
+        .await
+        .expect("build mock-wasm executor");
+
+    let err = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![2u8; 32])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect_err("state_store.store failure must return Err");
+    assert!(
+        err.to_string().contains("Injected failure"),
+        "expected injected store error, got: {err}"
+    );
+
+    assert!(
+        !executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "state_store.store failure must remove newly written wasm blob"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key.id()),
+        None,
+        "state_store.store failure must remove instance index entry"
+    );
+    assert!(
+        executor
+            .state_store
+            .get_params(&key)
+            .await
+            .expect("get_params")
+            .is_none(),
+        "state_store.store failure must not leave an orphan params row"
+    );
+    let wasm_after = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+    assert_eq!(
+        wasm_after, wasm_before,
+        "state_store.store failure must reverse wasm charge"
+    );
+    assert!(
+        !executor.init_tracker.is_initializing(&key),
+        "state_store.store failure must clear init_tracker"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_partial_store_params_failure_cleans_up_state_wasm_and_init_tracker() {
+    let (op_manager, _guards) = build_op_manager("rollback-store-params-error").await;
+    let contract = test_contract(b"rollback_store_params_error_contract");
+    let key = contract.key();
+    let seed_key = test_contract(b"rollback_store_params_error_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let storage = MockStateStorage::new();
+    // State write succeeds, then store_params fails: rollback must delete the
+    // partially persisted state BEFORE removing the contract code/index.
+    storage.fail_next_store_params(1);
+    let mut executor = Executor::new_mock_wasm("t", storage, None, Some(op_manager.clone()))
+        .await
+        .expect("build mock-wasm executor");
+
+    let err = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![4u8; 32])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect_err("store_params failure must return Err");
+    assert!(
+        err.to_string().contains("Injected failure"),
+        "expected injected store_params error, got: {err}"
+    );
+
+    assert!(
+        executor.state_store.get(&key).await.is_err(),
+        "partial state written before store_params failure must be deleted"
+    );
+    assert!(
+        !executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "store_params failure must remove newly written wasm blob"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key.id()),
+        None,
+        "store_params failure must remove instance index entry"
+    );
+    let wasm_after = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+    assert_eq!(
+        wasm_after, wasm_before,
+        "store_params failure must reverse wasm charge"
+    );
+    assert!(
+        !executor.init_tracker.is_initializing(&key),
+        "store_params failure must clear init_tracker"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_delta_with_code_for_new_contract_rolls_back_wasm_and_init_tracker() {
+    let (op_manager, _guards) = build_op_manager("rollback-delta-new").await;
+    let contract = test_contract(b"rollback_delta_new_contract");
+    let key = contract.key();
+    let seed_key = test_contract(b"rollback_delta_new_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let mut executor =
+        Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+
+    let err = executor
+        .upsert_contract_state(
+            key,
+            Either::Right(StateDelta::from(vec![3u8; 16])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect_err("delta-only upsert for new contract must return Err");
+    assert!(
+        err.to_string().to_lowercase().contains("not found")
+            || err.to_string().to_lowercase().contains("missing"),
+        "expected missing-contract error, got: {err}"
+    );
+
+    assert!(
+        !executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "failed delta-with-code on new contract must not leave wasm blob"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key.id()),
+        None,
+        "failed delta-with-code on new contract must not leave instance index"
+    );
+    let wasm_after = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+    assert_eq!(
+        wasm_after, wasm_before,
+        "failed delta-with-code on new contract must leave wasm charge unchanged"
+    );
+    assert!(
+        !executor.init_tracker.is_initializing(&key),
+        "failed delta-with-code on new contract must not enter init_tracker"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_invalid_state_for_second_instance_of_shared_code_keeps_shared_blob_and_charge() {
+    use super::super::mock_wasm_runtime::ValidateOverride;
+
+    let (op_manager, _guards) = build_op_manager("rollback-shared-code").await;
+    let (contract1, contract2) = same_code_two_instances(b"shared_code_rollback_bytes");
+    let key1 = contract1.key();
+    let key2 = contract2.key();
+    let blob_len = blob_len_of(&contract1);
+
+    let seed_key = test_contract(b"rollback_shared_code_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let mut executor =
+        Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+
+    executor
+        .upsert_contract_state(
+            key1,
+            Either::Left(WrappedState::new(vec![1u8; 16])),
+            RelatedContracts::default(),
+            Some(contract1.clone()),
+        )
+        .await
+        .expect("first instance PUT must succeed");
+
+    executor
+        .mock_runtime_mut()
+        .validate_overrides
+        .insert(*key2.id(), ValidateOverride::Invalid);
+
+    let err = executor
+        .upsert_contract_state(
+            key2,
+            Either::Left(WrappedState::new(vec![2u8; 16])),
+            RelatedContracts::default(),
+            Some(contract2.clone()),
+        )
+        .await
+        .expect_err("invalid second instance PUT must fail");
+    assert!(
+        err.to_string().to_lowercase().contains("invalid"),
+        "expected invalid-put error, got: {err}"
+    );
+
+    assert!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key1.code_hash()),
+        "shared wasm blob must remain stored for first instance"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key1.id()),
+        Some(*key1.code_hash()),
+        "first instance index entry must remain intact"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key2.id()),
+        None,
+        "failed second instance must not leak an orphan index entry"
+    );
+    assert!(
+        executor
+            .state_store
+            .get_params(&key2)
+            .await
+            .expect("get_params")
+            .is_none(),
+        "failed second instance must not leave an orphan params row"
+    );
+    assert!(
+        !executor.init_tracker.is_initializing(&key2),
+        "failed second instance must clear init_tracker"
+    );
+    let wasm_after = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+    assert_eq!(
+        wasm_after,
+        wasm_before + blob_len,
+        "shared blob charge must remain exact for first instance"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_too_many_concurrent_inits_rolls_back_wasm_and_index() {
+    use crate::contract::executor::MAX_CONCURRENT_INITIALIZATIONS;
+
+    let (op_manager, _guards) = build_op_manager("rollback-too-many-inits").await;
+    let contract = test_contract(b"rollback_too_many_inits_contract");
+    let key = contract.key();
+    let seed_key = test_contract(b"rollback_too_many_inits_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let mut executor =
+        Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+
+    let now = super::super::init_tracker::now_nanos();
+    for i in 0..MAX_CONCURRENT_INITIALIZATIONS {
+        let dummy = test_contract(format!("full_init_slot_{i}").as_bytes()).key();
+        executor
+            .init_tracker
+            .start_initialization(dummy, now)
+            .expect("fill init slot");
+    }
+
+    let err = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![5u8; 16])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect_err("full init_tracker must reject PUT");
+    assert!(
+        err.to_string().contains("too many contracts initializing"),
+        "expected TooManyConcurrentInits cause, got: {err}"
+    );
+    assert!(
+        !executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "TooManyConcurrentInits must remove newly written wasm blob"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key.id()),
+        None,
+        "TooManyConcurrentInits must remove instance index entry"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before,
+        "TooManyConcurrentInits must reverse wasm disk-budget charge"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_put_defer_related_rolls_back_wasm_and_init_tracker_and_allows_resume() {
+    use super::super::mock_wasm_runtime::ValidateOverride;
+    use crate::contract::UpsertOutcome;
+
+    let (op_manager, _guards) = build_op_manager("rollback-defer-related").await;
+    let contract = test_contract(b"rollback_defer_related_contract");
+    let key = contract.key();
+    let missing_related_id = *test_contract(b"missing_related_contract").key().id();
+    let seed_key = test_contract(b"rollback_defer_related_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let mut executor =
+        Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+    executor.mock_runtime_mut().validate_overrides.insert(
+        *key.id(),
+        ValidateOverride::RequestRelated(vec![missing_related_id]),
+    );
+
+    let outcome = executor
+        .upsert_contract_state_deferrable(
+            key,
+            Either::Left(WrappedState::new(vec![6u8; 16])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect("deferrable upsert must return DeferRelated outcome");
+    assert!(
+        matches!(outcome, UpsertOutcome::DeferRelated(ref ids) if ids == &[missing_related_id]),
+        "expected DeferRelated([{missing_related_id}]), got {outcome:?}"
+    );
+    assert!(
+        !executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "DeferRelated must roll back newly written wasm blob"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before,
+        "DeferRelated must reverse wasm disk-budget charge"
+    );
+    assert!(
+        !executor.init_tracker.is_initializing(&key),
+        "DeferRelated must clear init_tracker so resume does not hit PutDuringInit"
+    );
+    assert!(
+        executor
+            .state_store
+            .get_params(&key)
+            .await
+            .expect("get_params")
+            .is_none(),
+        "DeferRelated must not leave an orphan params row"
+    );
+
+    // Resuming with the fetched related state must now succeed cleanly.
+    let related = RelatedContracts::from(std::collections::HashMap::from([(
+        missing_related_id,
+        Some(State::from(vec![0xAAu8; 4])),
+    )]));
+    let resumed = executor
+        .upsert_contract_state_deferrable(
+            key,
+            Either::Left(WrappedState::new(vec![6u8; 16])),
+            related,
+            Some(contract),
+        )
+        .await
+        .expect("resumed PUT with related state must succeed");
+    assert!(
+        matches!(
+            resumed,
+            UpsertOutcome::Completed(crate::contract::UpsertResult::Updated(_))
+        ),
+        "resumed PUT must install state, got {resumed:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_reput_failure_on_existing_contract_preserves_live_contract_and_handles_get_error() {
+    use super::super::mock_wasm_runtime::ValidateOverride;
+
+    let (op_manager, _guards) = build_op_manager("rollback-reput-existing").await;
+    let contract = test_contract(b"rollback_reput_existing_contract");
+    let key = contract.key();
+    let blob_len = blob_len_of(&contract);
+    let initial_state = WrappedState::new(vec![0x11u8; 24]);
+
+    let seed_key = test_contract(b"rollback_reput_existing_seed").key();
+    install_tight_budget(
+        &op_manager,
+        seed_key,
+        1024,
+        MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+    );
+    let wasm_before = op_manager
+        .ring
+        .disk_usage_stats_for_test()
+        .expect("tracker seeded")
+        .wasm_bytes;
+
+    let storage = MockStateStorage::new();
+    let mut executor =
+        Executor::new_mock_wasm("t", storage.clone(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+
+    executor
+        .upsert_contract_state(
+            key,
+            Either::Left(initial_state.clone()),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect("initial PUT must succeed");
+
+    // Case 1: failed re-PUT with Invalid validation must leave live contract intact.
+    executor
+        .mock_runtime_mut()
+        .validate_overrides
+        .insert(*key.id(), ValidateOverride::Invalid);
+    let invalid_err = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![0x22u8; 24])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect_err("invalid re-PUT must fail");
+    assert!(
+        invalid_err.to_string().to_lowercase().contains("invalid"),
+        "expected invalid error, got: {invalid_err}"
+    );
+
+    // Case 2: transient state_store.get error on re-PUT must propagate cleanly
+    // without classifying the existing contract as new or deleting it.
+    // Evict the in-memory state cache so `state_store.get` hits backing storage.
+    executor.state_store.cache_invalidator().invalidate(&key);
+    storage.fail_next_gets(1);
+    let get_err = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![0x33u8; 24])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect_err("storage get error must propagate");
+    assert!(
+        get_err.to_string().contains("Injected failure"),
+        "expected injected get error, got: {get_err}"
+    );
+
+    // Live contract code, index, charge, params, and stored state must all survive.
+    assert!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_blob_stored(key.code_hash()),
+        "failed re-PUT must preserve live contract wasm blob"
+    );
+    assert_eq!(
+        executor
+            .mock_runtime_mut()
+            .contract_store
+            .code_hash_from_id(key.id()),
+        Some(*key.code_hash()),
+        "failed re-PUT must preserve live contract index entry"
+    );
+    assert_eq!(
+        op_manager
+            .ring
+            .disk_usage_stats_for_test()
+            .expect("tracker seeded")
+            .wasm_bytes,
+        wasm_before + blob_len,
+        "failed re-PUT must preserve live contract wasm disk charge"
+    );
+    assert_eq!(
+        executor
+            .state_store
+            .get(&key)
+            .await
+            .expect("live state must remain readable")
+            .as_ref(),
+        initial_state.as_ref(),
+        "failed re-PUT must preserve existing stored state"
+    );
+    assert!(
+        executor
+            .state_store
+            .get_params(&key)
+            .await
+            .expect("get_params")
+            .is_some(),
+        "failed re-PUT must preserve existing stored params"
+    );
+}
