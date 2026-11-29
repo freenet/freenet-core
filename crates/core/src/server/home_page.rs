@@ -4156,7 +4156,11 @@ mod tests {
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
                     .collect();
-                referenced.insert(name);
+                // A bare mention in prose ("served by /dashboard-assets/")
+                // names no file; only an actual filename is a reference.
+                if !name.is_empty() {
+                    referenced.insert(name);
+                }
             }
         }
         assert!(
