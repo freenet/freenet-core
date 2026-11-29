@@ -13474,15 +13474,17 @@ mod relay_forward_failure_tests {
                     match downstream {
                         Downstream::Lost => {
                             let peer = target.unwrap();
-                            let _ = reply_tx.try_send(WaiterReply::PeerDisconnected { peer });
+                            reply_tx
+                                .try_send(WaiterReply::PeerDisconnected { peer })
+                                .expect("the waiter accepts the disconnect");
                         }
                         Downstream::Rejects => {
-                            let _ = reply_tx.try_send(WaiterReply::Reply(NetMessage::from(
-                                PutMsg::Error {
+                            reply_tx
+                                .try_send(WaiterReply::Reply(NetMessage::from(PutMsg::Error {
                                     id: tx,
                                     cause: REJECTION.to_string(),
-                                },
-                            )));
+                                })))
+                                .expect("the waiter accepts the reply");
                         }
                     }
                 } else {
