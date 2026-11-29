@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "freenet"
-version = "0.2.167"
+version = "0.2.168"
 dependencies = [
  "aes-gcm",
  "ahash",
@@ -1773,6 +1773,7 @@ dependencies = [
  "rand 0.10.1",
  "rand 0.9.3",
  "rand_core 0.10.1",
+ "rayon",
  "redb",
  "reqwest",
  "ring",
@@ -1804,7 +1805,7 @@ dependencies = [
  "tray-icon",
  "turmoil",
  "ulid",
- "wasmparser 0.258.3",
+ "wasmparser 0.254.2",
  "wasmtime",
  "winapi",
  "winreg",
@@ -6604,19 +6605,6 @@ dependencies = [
 
 [[package]]
 name = "wasmparser"
-version = "0.258.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe9269dd817e0e7021bf534ccd9761bc2d64778b6708e41228b8439d75eaa0b1"
-dependencies = [
- "bitflags 2.11.0",
- "hashbrown 0.17.0",
- "indexmap 2.14.0",
- "semver",
- "serde",
-]
-
-[[package]]
-name = "wasmparser"
 version = "0.259.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f7c12eac7bb587801590f6a67ff0bc84d0748513864b71108e4b311cc3df694"
@@ -6684,7 +6672,6 @@ dependencies = [
  "wasmtime-internal-jit-icache-coherence",
  "wasmtime-internal-unwinder",
  "wasmtime-internal-versioned-export-macros",
- "wat",
  "windows-sys 0.61.2",
 ]
 
