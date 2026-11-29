@@ -780,6 +780,24 @@ pub(crate) fn log_broadcast_to_streaming_failure(
     !err.is_contract_exec_rejection() && !err.is_contract_queue_full()
 }
 
+/// Route `Priority::NetworkRelay` events through `notify_contract_handler_relay`
+/// (`RELAY_HANDLER_TIMEOUT` = `OPERATION_TTL`, with `sim_overload` support) so a
+/// stalled contract handler cannot pin relay driver permits for the 300 s
+/// default timeout; other priorities use `notify_contract_handler_prioritized`.
+async fn notify_contract_handler_for_priority(
+    op_manager: &OpManager,
+    event: ContractHandlerEvent,
+    priority: crate::contract::Priority,
+) -> Result<ContractHandlerEvent, crate::contract::ContractError> {
+    if priority == crate::contract::Priority::NetworkRelay {
+        op_manager.notify_contract_handler_relay(event).await
+    } else {
+        op_manager
+            .notify_contract_handler_prioritized(event, priority)
+            .await
+    }
+}
+
 /// Fetch the contract's REAL `summarize_state` output for `key`, falling back
 /// to an EMPTY summary when the summarize is unavailable (missing state,
 /// saturated executor queue, WASM failure).
@@ -812,12 +830,12 @@ async fn contract_summary_or_empty(
     key: ContractKey,
     priority: crate::contract::Priority,
 ) -> StateSummary<'static> {
-    match op_manager
-        .notify_contract_handler_prioritized(
-            ContractHandlerEvent::GetSummaryQuery { key },
-            priority,
-        )
-        .await
+    match notify_contract_handler_for_priority(
+        op_manager,
+        ContractHandlerEvent::GetSummaryQuery { key },
+        priority,
+    )
+    .await
     {
         Ok(ContractHandlerEvent::GetSummaryResponse {
             summary: Ok(summary),
@@ -893,15 +911,15 @@ pub(crate) async fn update_contract(
         covered,
     );
 
-    let previous_state = match op_manager
-        .notify_contract_handler_prioritized(
-            ContractHandlerEvent::GetQuery {
-                instance_id: *key.id(),
-                return_contract_code: false,
-            },
-            priority,
-        )
-        .await
+    let previous_state = match notify_contract_handler_for_priority(
+        op_manager,
+        ContractHandlerEvent::GetQuery {
+            instance_id: *key.id(),
+            return_contract_code: false,
+        },
+        priority,
+    )
+    .await
     {
         Ok(ContractHandlerEvent::GetResponse {
             response: Ok(StoreResponse { state, .. }),
@@ -917,16 +935,16 @@ pub(crate) async fn update_contract(
         }
     };
 
-    match op_manager
-        .notify_contract_handler_prioritized(
-            ContractHandlerEvent::UpdateQuery {
-                key,
-                data: update_data.clone(),
-                related_contracts,
-            },
-            priority,
-        )
-        .await
+    match notify_contract_handler_for_priority(
+        op_manager,
+        ContractHandlerEvent::UpdateQuery {
+            key,
+            data: update_data.clone(),
+            related_contracts,
+        },
+        priority,
+    )
+    .await
     {
         Ok(ContractHandlerEvent::UpdateResponse {
             new_value: Ok(new_val),
@@ -1018,47 +1036,47 @@ pub(crate) async fn update_contract(
                     // Try to fetch current state from store (same priority as
                     // the rest of this update — keep the ClientLocal lane for a
                     // client UPDATE that CRDT-merges to no change; #4534).
-                    let fetched_state = op_manager
-                        .notify_contract_handler_prioritized(
-                            ContractHandlerEvent::GetQuery {
-                                instance_id: *key.id(),
-                                return_contract_code: false,
-                            },
-                            priority,
-                        )
-                        .await
-                        .ok()
-                        .and_then(|event| match event {
-                            ContractHandlerEvent::GetResponse {
-                                response: Ok(StoreResponse { state, .. }),
-                                ..
-                            } => state,
-                            ContractHandlerEvent::DelegateRequest { .. }
-                            | ContractHandlerEvent::DelegateResponse(_)
-                            | ContractHandlerEvent::ExportUserSecrets { .. }
-                            | ContractHandlerEvent::ExportUserSecretsResponse(_)
-                            | ContractHandlerEvent::ImportSecrets { .. }
-                            | ContractHandlerEvent::ImportSecretsResponse(_)
-                            | ContractHandlerEvent::PutQuery { .. }
-                            | ContractHandlerEvent::PutResponse { .. }
-                            | ContractHandlerEvent::GetQuery { .. }
-                            | ContractHandlerEvent::GetResponse { .. }
-                            | ContractHandlerEvent::UpdateQuery { .. }
-                            | ContractHandlerEvent::UpdateResponse { .. }
-                            | ContractHandlerEvent::UpdateNoChange { .. }
-                            | ContractHandlerEvent::RegisterSubscriberListener { .. }
-                            | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
-                            | ContractHandlerEvent::QuerySubscriptions { .. }
-                            | ContractHandlerEvent::QuerySubscriptionsResponse
-                            | ContractHandlerEvent::GetSummaryQuery { .. }
-                            | ContractHandlerEvent::GetSummaryResponse { .. }
-                            | ContractHandlerEvent::GetDeltaQuery { .. }
-                            | ContractHandlerEvent::GetDeltaResponse { .. }
-                            | ContractHandlerEvent::GetStateAndSummaryQuery { .. }
-                            | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
-                            | ContractHandlerEvent::ClientDisconnect { .. }
-                            | ContractHandlerEvent::EvictContract { .. } => None,
-                        });
+                    let fetched_state = notify_contract_handler_for_priority(
+                        op_manager,
+                        ContractHandlerEvent::GetQuery {
+                            instance_id: *key.id(),
+                            return_contract_code: false,
+                        },
+                        priority,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|event| match event {
+                        ContractHandlerEvent::GetResponse {
+                            response: Ok(StoreResponse { state, .. }),
+                            ..
+                        } => state,
+                        ContractHandlerEvent::DelegateRequest { .. }
+                        | ContractHandlerEvent::DelegateResponse(_)
+                        | ContractHandlerEvent::ExportUserSecrets { .. }
+                        | ContractHandlerEvent::ExportUserSecretsResponse(_)
+                        | ContractHandlerEvent::ImportSecrets { .. }
+                        | ContractHandlerEvent::ImportSecretsResponse(_)
+                        | ContractHandlerEvent::PutQuery { .. }
+                        | ContractHandlerEvent::PutResponse { .. }
+                        | ContractHandlerEvent::GetQuery { .. }
+                        | ContractHandlerEvent::GetResponse { .. }
+                        | ContractHandlerEvent::UpdateQuery { .. }
+                        | ContractHandlerEvent::UpdateResponse { .. }
+                        | ContractHandlerEvent::UpdateNoChange { .. }
+                        | ContractHandlerEvent::RegisterSubscriberListener { .. }
+                        | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+                        | ContractHandlerEvent::QuerySubscriptions { .. }
+                        | ContractHandlerEvent::QuerySubscriptionsResponse
+                        | ContractHandlerEvent::GetSummaryQuery { .. }
+                        | ContractHandlerEvent::GetSummaryResponse { .. }
+                        | ContractHandlerEvent::GetDeltaQuery { .. }
+                        | ContractHandlerEvent::GetDeltaResponse { .. }
+                        | ContractHandlerEvent::GetStateAndSummaryQuery { .. }
+                        | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
+                        | ContractHandlerEvent::ClientDisconnect { .. }
+                        | ContractHandlerEvent::EvictContract { .. } => None,
+                    });
 
                     match fetched_state {
                         Some(state) => state,
@@ -4034,6 +4052,43 @@ mod tests {
              contract must not emit standalone summary notifications either — \
              ungated, this path also pays an unbounded WASM summarize for \
              every phantom contract, the #4473 storm the gate exists to stop"
+        );
+    }
+
+    /// Pin: `update_contract` and `contract_summary_or_empty` must route
+    /// `Priority::NetworkRelay` through `notify_contract_handler_relay`
+    /// (`RELAY_HANDLER_TIMEOUT` = 60 s) rather than the 300 s prioritized wait.
+    #[test]
+    fn update_contract_uses_relay_handler_timeout_for_network_relay() {
+        let src = include_str!("update.rs");
+        let cutoff = src.find("\n#[cfg(test)]").expect("test cutoff");
+        let prod = &src[..cutoff];
+        assert!(
+            prod.contains("async fn notify_contract_handler_for_priority(")
+                && prod.contains("op_manager.notify_contract_handler_relay(event).await"),
+            "update.rs must route Priority::NetworkRelay through notify_contract_handler_relay"
+        );
+        let cs_start = prod
+            .find("async fn contract_summary_or_empty(")
+            .expect("contract_summary_or_empty");
+        let uc_start = prod
+            .find("pub(crate) async fn update_contract(")
+            .expect("update_contract");
+        let cs_body = &prod[cs_start..uc_start];
+        assert!(
+            cs_body.contains("notify_contract_handler_for_priority(")
+                && !cs_body.contains("notify_contract_handler_prioritized("),
+            "contract_summary_or_empty must route through notify_contract_handler_for_priority"
+        );
+        let uc_end = prod[uc_start..]
+            .find("\n/// Send proactive summary notifications")
+            .expect("anchor after update_contract")
+            + uc_start;
+        let uc_body = &prod[uc_start..uc_end];
+        assert!(
+            uc_body.contains("notify_contract_handler_for_priority(")
+                && !uc_body.contains("notify_contract_handler_prioritized("),
+            "update_contract must route all contract-handler calls through notify_contract_handler_for_priority"
         );
     }
 }

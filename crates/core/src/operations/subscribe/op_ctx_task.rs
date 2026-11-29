@@ -1639,27 +1639,71 @@ pub(crate) async fn start_relay_subscribe(
         return Ok(());
     }
 
-    // Construct the guard IMMEDIATELY after `insert` so a panic in any
+    let dedup_guard = RelaySubscribeDedupGuard::new(&op_manager, incoming_tx);
+
+    let originator_loopback =
+        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
+
+    // Bound the relay drivers one source may have in flight, and the node's
+    // total. Held for the driver's lifetime via `RelaySubscribeInflightGuard`.
+    // Originator loopback is exempt. Taken after the dedup gate so a duplicate
+    // takes no slot. `dedup_guard` keeps `incoming_tx` in
+    // `active_relay_subscribe_txs` across the refusal send and cleans it up on
+    // return or panic.
+    let driver_permit = if originator_loopback {
+        None
+    } else {
+        match op_manager
+            .relay_driver_admission
+            .try_admit_logged(upstream_addr, "subscribe")
+        {
+            Ok(permit) => Some(permit),
+            Err(_refusal) => {
+                let max_htl = op_manager.ring.max_hops_to_live;
+                let hop_count = max_htl.saturating_sub(htl.min(max_htl));
+                if let Err(err) = relay_subscribe_send_response(
+                    &op_manager,
+                    incoming_tx,
+                    instance_id,
+                    SubscribeMsgResult::NotFound,
+                    upstream_addr,
+                    hop_count,
+                )
+                .await
+                {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        %upstream_addr,
+                        error = %err,
+                        "SUBSCRIBE relay: admission-refusal NotFound send failed"
+                    );
+                }
+                return Ok(());
+            }
+        }
+    };
+
+    // Construct the guard IMMEDIATELY after admission so a panic in any
     // intervening work (fmt-allocating logs, future OOM) cannot leak
-    // the dedup-set entry. The guard's Drop clears the entry; without
-    // the guard, there is no TTL and no recovery path. (Review M3,
+    // the dedup-set entry or admission permit. The guard's Drop clears both;
+    // without the guard, there is no TTL and no recovery path. (Review M3,
     // skeptical #3932.)
     RELAY_SUBSCRIBE_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_SUBSCRIBE_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dedup_guard.disarm();
     let guard = RelaySubscribeInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        _driver_permit: driver_permit,
     };
 
     // Routing/hosting attribution (Group C): count this as a genuine relayed
-    // SUBSCRIBE (past the dedup gate — a deduped duplicate is not a relay).
-    // Recorded AFTER the inflight guard so the guard sits immediately after the
-    // dedup insert (the #3932 leak-safety invariant). Exclude the
-    // originator-loopback case: node.rs maps a client-originated SUBSCRIBE
-    // (`source_addr=None`) to `upstream_addr=own_addr` and drives it here, so
-    // counting it would inflate `relayed_subscribes_total` with own subscribes.
-    let originator_loopback =
-        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
+    // SUBSCRIBE (past the dedup and admission gates). Recorded AFTER the
+    // inflight guard so the guard sits immediately before attribution (the
+    // #3932 leak-safety invariant). Exclude the originator-loopback case:
+    // node.rs maps a client-originated SUBSCRIBE (`source_addr=None`) to
+    // `upstream_addr=own_addr` and drives it here, so counting it would inflate
+    // `relayed_subscribes_total` with own subscribes.
     if !originator_loopback {
         crate::node::network_status::record_relayed_subscribe();
     }
@@ -1687,12 +1731,50 @@ pub(crate) async fn start_relay_subscribe(
     Ok(())
 }
 
+/// Pre-spawn RAII guard for `active_relay_subscribe_txs`.
+///
+/// Constructed immediately after `active_relay_subscribe_txs.insert(incoming_tx)`
+/// and disarmed when ownership transfers into `RelaySubscribeInflightGuard`.
+/// Holds the dedup entry across refusal cleanup `.await`s and removes it on
+/// early return, cancellation, or panic.
+struct RelaySubscribeDedupGuard<'a> {
+    op_manager: &'a OpManager,
+    incoming_tx: Transaction,
+    armed: bool,
+}
+
+impl<'a> RelaySubscribeDedupGuard<'a> {
+    fn new(op_manager: &'a OpManager, incoming_tx: Transaction) -> Self {
+        Self {
+            op_manager,
+            incoming_tx,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RelaySubscribeDedupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.op_manager
+                .active_relay_subscribe_txs
+                .remove(&self.incoming_tx);
+        }
+    }
+}
+
 /// RAII guard that decrements `RELAY_SUBSCRIBE_INFLIGHT`, bumps
-/// `RELAY_SUBSCRIBE_COMPLETED_TOTAL`, and removes the driver's
-/// `incoming_tx` from `active_relay_subscribe_txs` on drop.
+/// `RELAY_SUBSCRIBE_COMPLETED_TOTAL`, removes the driver's
+/// `incoming_tx` from `active_relay_subscribe_txs`, and releases its relay
+/// driver admission permit on drop.
 struct RelaySubscribeInflightGuard {
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
+    _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
 }
 
 impl Drop for RelaySubscribeInflightGuard {
@@ -1717,6 +1799,8 @@ async fn run_relay_subscribe(
     upstream_addr: std::net::SocketAddr,
 ) {
     let _guard = guard;
+    let originator_loopback =
+        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
 
     if let Err(err) = drive_relay_subscribe(
         &op_manager,
@@ -1734,16 +1818,41 @@ async fn run_relay_subscribe(
             %instance_id,
             error = %err,
             phase = "relay_subscribe_error",
-            "SUBSCRIBE relay: driver returned error"
+            "SUBSCRIBE relay: driver returned error, sending compensating NotFound"
         );
+        // Send a compensating NotFound upstream (mirroring `drive_relay_get`)
+        // so the upstream peer advances immediately instead of waiting out
+        // `OPERATION_TTL` and recording an attributable timeout.
+        let max_htl = op_manager.ring.max_hops_to_live;
+        let hop_count = max_htl.saturating_sub(htl.min(max_htl));
+        if let Err(reply_err) = relay_subscribe_send_response(
+            &op_manager,
+            incoming_tx,
+            instance_id,
+            SubscribeMsgResult::NotFound,
+            upstream_addr,
+            hop_count,
+        )
+        .await
+        {
+            tracing::debug!(
+                tx = %incoming_tx,
+                %upstream_addr,
+                error = %reply_err,
+                "SUBSCRIBE relay: compensating NotFound send failed"
+            );
+        }
     }
 
-    // Release the pending_op_results slot at driver exit. Same reasoning
-    // as GET/PUT relay — `send_to_and_await` leaves a closed sender in
-    // the slot that only the 60s sweep would reclaim without this
-    // explicit release.
-    tokio::task::yield_now().await;
-    op_manager.release_pending_op_slot(incoming_tx).await;
+    // Release the pending_op_results slot at driver exit for non-loopback
+    // relays. Same reasoning as GET/PUT relay — `send_to_and_await` leaves a
+    // closed sender in the slot that only the 60s sweep would reclaim without
+    // this explicit release; skipping loopback avoids disturbing a local
+    // originator's waiter.
+    if !originator_loopback {
+        tokio::task::yield_now().await;
+        op_manager.release_pending_op_slot(incoming_tx).await;
+    }
 }
 
 /// Drive a fresh inbound relay `SubscribeMsg::Request`: fast-path on
@@ -1804,57 +1913,83 @@ async fn drive_relay_subscribe(
         "SUBSCRIBE relay: processing Request"
     );
 
+    let originator_loopback =
+        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
+
     // ── Step 1: Local-hit fast path (with brief wait-for-in-flight-PUT) ──
-    if let Some(key) = super::wait_for_contract_with_timeout(
+    match super::wait_for_contract_with_timeout_for_relay(
         op_manager,
         instance_id,
         super::CONTRACT_WAIT_TIMEOUT_MS,
+        originator_loopback,
     )
     .await?
     {
-        tracing::info!(
-            tx = %incoming_tx,
-            contract = %key,
-            is_renewal,
-            phase = "relay_subscribe_local_hit",
-            "SUBSCRIBE relay: fulfilled locally, sending Response"
-        );
-        // Local-hit storer arm: this node hosts the contract.
-        // hop_count = max_htl - htl_we_received.
-        let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
-        // Forward-Upstream-Before-Contract-Handling-Work (Fix A / operations.md):
-        // send the Subscribed ACK upstream FIRST, THEN become a real subscribed
-        // host. `finalize_host_subscribe` registers the requester as our downstream,
-        // installs our own subscription lease, and announces hosting (register-
-        // after-state — it fetches first, a no-op here since state is present, so
-        // it can never leave a phantom). Deferring it past the send keeps any
-        // contract-handling work off the upstream critical path (uniform with the
-        // forwarded path, where the fetch can take up to CONTRACT_WAIT_TIMEOUT_MS
-        // and must not stack across a multi-hop chain). The relay driver path does
-        // not know the requester's `TransportPublicKey`; the addr-based fallback in
-        // `register_downstream_subscriber` is adequate for relay hops.
-        let send_result = relay_subscribe_send_response(
-            op_manager,
-            incoming_tx,
-            instance_id,
-            SubscribeMsgResult::Subscribed { key },
-            upstream_addr,
-            hop_count,
-        )
-        .await;
-        super::finalize_host_subscribe(
-            op_manager,
-            key,
-            upstream_addr,
-            Some(upstream_addr),
-            // Local hit: state is already present, so the fetch is a no-op — no
-            // directed holder needed.
-            None,
-            &incoming_tx,
-            " (driver relay local hit)",
-        )
-        .await;
-        return send_result;
+        super::LocalContractWait::Found(key) => {
+            tracing::info!(
+                tx = %incoming_tx,
+                contract = %key,
+                is_renewal,
+                phase = "relay_subscribe_local_hit",
+                "SUBSCRIBE relay: fulfilled locally, sending Response"
+            );
+            // Local-hit storer arm: this node hosts the contract.
+            // hop_count = max_htl - htl_we_received.
+            let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+            // Forward-Upstream-Before-Contract-Handling-Work (Fix A / operations.md):
+            // send the Subscribed ACK upstream FIRST, THEN become a real subscribed
+            // host. `finalize_host_subscribe` registers the requester as our downstream,
+            // installs our own subscription lease, and announces hosting (register-
+            // after-state — it fetches first, a no-op here since state is present, so
+            // it can never leave a phantom). Deferring it past the send keeps any
+            // contract-handling work off the upstream critical path (uniform with the
+            // forwarded path, where the fetch can take up to CONTRACT_WAIT_TIMEOUT_MS
+            // and must not stack across a multi-hop chain). The relay driver path does
+            // not know the requester's `TransportPublicKey`; the addr-based fallback in
+            // `register_downstream_subscriber` is adequate for relay hops.
+            let send_result = relay_subscribe_send_response(
+                op_manager,
+                incoming_tx,
+                instance_id,
+                SubscribeMsgResult::Subscribed { key },
+                upstream_addr,
+                hop_count,
+            )
+            .await;
+            super::finalize_host_subscribe(
+                op_manager,
+                key,
+                upstream_addr,
+                Some(upstream_addr),
+                // Local hit: state is already present, so the fetch is a no-op — no
+                // directed holder needed.
+                None,
+                &incoming_tx,
+                " (driver relay local hit)",
+            )
+            .await;
+            return send_result;
+        }
+        super::LocalContractWait::HandlerOverloaded if !originator_loopback => {
+            let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+            tracing::debug!(
+                tx = %incoming_tx,
+                %instance_id,
+                %upstream_addr,
+                phase = "relay_subscribe_handler_overloaded",
+                "SUBSCRIBE relay: contract handler relay lane full, replying NotFound"
+            );
+            return relay_subscribe_send_response(
+                op_manager,
+                incoming_tx,
+                instance_id,
+                SubscribeMsgResult::NotFound,
+                upstream_addr,
+                hop_count,
+            )
+            .await;
+        }
+        super::LocalContractWait::HandlerOverloaded | super::LocalContractWait::Missing => {}
     }
 
     // ── Step 2: HTL / candidate selection ────────────────────────────────
@@ -2602,9 +2737,15 @@ async fn recover_from_stranded_requester(
     // and a free-form cause can carry a peer's address.
     let (key, failure, detail) = match outcome {
         Ok(Ok(SubOpGetOutcome::Found(_))) => {
-            match crate::operations::has_contract(op_manager, instance_id).await {
-                Ok(Some(key)) => (Some(key), None, String::new()),
-                Ok(None) => (None, Some("not_stored"), String::new()),
+            let originator_loopback =
+                Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
+            match super::has_contract_for_relay(op_manager, instance_id, originator_loopback).await
+            {
+                Ok(super::LocalContractWait::Found(key)) => (Some(key), None, String::new()),
+                Ok(super::LocalContractWait::Missing) => (None, Some("not_stored"), String::new()),
+                Ok(super::LocalContractWait::HandlerOverloaded) => {
+                    (None, Some("handler_overloaded"), String::new())
+                }
                 Err(err) => (None, Some("store_lookup"), err.to_string()),
             }
         }
@@ -4613,8 +4754,9 @@ mod tests {
     }
 
     /// Pin (telemetry accuracy + #3932 ordering): `start_relay_subscribe`
-    /// must record `record_relayed_subscribe` AFTER the inflight guard (so the
-    /// guard sits immediately after the dedup insert) and gate it on
+    /// must record `record_relayed_subscribe` AFTER the inflight guard (with
+    /// `RelaySubscribeDedupGuard` covering the admission gate between dedup
+    /// insert and inflight guard construction) and gate it on
     /// `!originator_loopback` (a client-originated SUBSCRIBE is mapped to
     /// `upstream_addr=own_addr` and would otherwise be counted as a relay).
     #[test]
@@ -6423,6 +6565,740 @@ mod relay_htl_clamp_tests {
             Some(max_htl - 1),
             "a wire HTL above max_hops_to_live must be clamped before it is \
              decremented and forwarded"
+        );
+    }
+}
+
+/// Relay admission and overload tests for `start_relay_subscribe` and
+/// `drive_relay_subscribe`.
+#[cfg(test)]
+mod relay_subscribe_admission_tests {
+    use super::*;
+    use crate::node::WaiterReply;
+    use crate::operations::relay_admission::{PER_SOURCE_CAP, Refusal};
+    use crate::operations::route_attempt::driver_test_support::{
+        op_manager_with_peers_and_store, overload_relay_lane,
+    };
+    use freenet_stdlib::prelude::{CodeHash, ContractKey, WrappedState};
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    fn upstream() -> SocketAddr {
+        "10.0.0.88:31337".parse().unwrap()
+    }
+
+    /// When a remote source has filled `PER_SOURCE_CAP`, `start_relay_subscribe`
+    /// refuses the request, removes the dedup entry, answers `NotFound` with
+    /// clamped `hop_count`, and forwards nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_subscribe_refused_at_per_source_cap_answers_not_found_and_cleans_up() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-admission-refused", 3).await;
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("under per-source cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        let instance_id = ContractInstanceId::new([0x88; 32]);
+
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            usize::MAX,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+        )
+        .await
+        .expect("refusal returns Ok");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            !op_manager.active_relay_subscribe_txs.contains(&tx),
+            "refused subscribe must remove tx from active_relay_subscribe_txs"
+        );
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            1,
+            "refusal must be counted by relay_driver_admission"
+        );
+        let msgs = sent.lock();
+        let forwarded: Vec<_> = msgs
+            .iter()
+            .filter(|(m, _)| {
+                matches!(
+                    m,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                )
+            })
+            .collect();
+        assert!(
+            forwarded.is_empty(),
+            "refused subscribe must not forward downstream: {forwarded:?}"
+        );
+        let replies: Vec<_> = msgs
+            .iter()
+            .filter_map(|(m, target)| {
+                if let NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                    id,
+                    instance_id: got_id,
+                    result,
+                    hop_count,
+                })) = m
+                    && *id == tx
+                    && *target == Some(upstream())
+                {
+                    Some((
+                        *got_id,
+                        matches!(result, SubscribeMsgResult::NotFound),
+                        *hop_count,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            vec![(instance_id, true, 0)],
+            "refused subscribe must answer NotFound with clamped hop_count"
+        );
+        drop(held);
+    }
+
+    /// An admitted `start_relay_subscribe` holds its permit while awaiting
+    /// downstream and releases it on exit.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_subscribe_holds_permit_until_exit() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-admission-hold", 2).await;
+        let forward_reply_tx = Arc::new(parking_lot::Mutex::new(None));
+        let slot = forward_reply_tx.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, _target)) = rx.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    *slot.lock() = Some(reply_tx);
+                } else {
+                    held.push(reply_tx);
+                }
+            }
+        });
+
+        let held: Vec<_> = (0..(PER_SOURCE_CAP - 1))
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("under per-source cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        let instance_id = ContractInstanceId::new([0x89; 32]);
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+        )
+        .await
+        .expect("admitted subscribe starts");
+
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if forward_reply_tx.lock().is_some() {
+                break;
+            }
+        }
+        assert!(
+            forward_reply_tx.lock().is_some(),
+            "admitted subscribe must forward downstream"
+        );
+        assert_eq!(
+            op_manager
+                .relay_driver_admission
+                .try_admit(upstream())
+                .err(),
+            Some(Refusal::SourceAtCap),
+            "in-flight subscribe driver must hold its admission permit"
+        );
+
+        // Answer downstream so the driver exits and drops its guard.
+        let reply_tx = forward_reply_tx.lock().take().expect("forward waiter");
+        reply_tx
+            .try_send(WaiterReply::Reply(NetMessage::from(
+                SubscribeMsg::Response {
+                    id: tx,
+                    instance_id,
+                    result: SubscribeMsgResult::NotFound,
+                    hop_count: 2,
+                },
+            )))
+            .expect("send downstream reply");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            op_manager
+                .relay_driver_admission
+                .try_admit(upstream())
+                .is_ok(),
+            "permit must be released when subscribe driver exits"
+        );
+        drop(held);
+    }
+
+    /// When the relay contract-handler lane is overloaded, a remote
+    /// `drive_relay_subscribe` answers `NotFound` immediately instead of
+    /// sleeping `CONTRACT_WAIT_TIMEOUT_MS` (2 s) and forwarding downstream.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_answers_not_found_immediately_on_overloaded_relay_lane() {
+        let label = "relay-sub-overloaded-lane";
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        overload_relay_lane(label);
+
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        let instance_id = ContractInstanceId::new([0x8a; 32]);
+
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+        )
+        .await
+        .expect("subscribe starts");
+
+        // Far less than CONTRACT_WAIT_TIMEOUT_MS (2000 ms).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let msgs = sent.lock();
+        let forwarded: Vec<_> = msgs
+            .iter()
+            .filter(|(m, _)| {
+                matches!(
+                    m,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                )
+            })
+            .collect();
+        assert!(
+            forwarded.is_empty(),
+            "overloaded relay lane must not forward subscribe downstream"
+        );
+        let got_not_found = msgs.iter().any(|(m, target)| {
+            matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                    id,
+                    instance_id: got_id,
+                    result: SubscribeMsgResult::NotFound,
+                    ..
+                })) if *id == tx && *got_id == instance_id && *target == Some(upstream())
+            )
+        });
+        assert!(
+            got_not_found,
+            "overloaded relay lane must answer NotFound immediately: {:?}",
+            *msgs
+        );
+    }
+
+    /// Originator loopback bypasses `relay_driver_admission` and queries the
+    /// contract handler on `Priority::ClientLocal`, so a full relay lane or
+    /// saturated admission cap cannot block the node's own local subscribe.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_subscribe_loopback_bypasses_admission_and_relay_lane_overload() {
+        let label = "relay-sub-loopback-bypass";
+        let (op_manager, mut rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 2).await;
+        overload_relay_lane(label);
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x8b; 32]),
+            CodeHash::new([0x8c; 32]),
+        );
+        let instance_id = *key.id();
+        *store.lock() = Some((key, WrappedState::new(vec![0x22u8; 32])));
+
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .expect("own addr");
+        let own_held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(own_addr)
+                    .expect("fill own_addr cap")
+            })
+            .collect();
+
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            own_addr,
+        )
+        .await
+        .expect("loopback subscribe starts");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            0,
+            "loopback subscribe must not hit relay_driver_admission"
+        );
+        let got_subscribed = sent.lock().iter().any(|(m, target)| {
+            matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                    id,
+                    result: SubscribeMsgResult::Subscribed { key: got_key },
+                    ..
+                })) if *id == tx && *got_key == key && *target == Some(own_addr)
+            )
+        });
+        assert!(
+            got_subscribed,
+            "loopback subscribe must succeed locally through overloaded relay lane: {:?}",
+            *sent.lock()
+        );
+        drop(own_held);
+    }
+
+    /// A duplicate `SubscribeMsg::Request` is rejected at the dedup gate
+    /// before touching `relay_driver_admission`, so it takes no slot and does
+    /// not bump `refused_total`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_subscribe_duplicate_takes_no_permit() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-dup-no-permit", 2).await;
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, _msg, _target)) = rx.recv().await {
+                held.push(reply_tx);
+            }
+        });
+
+        let held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("fill cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        assert!(op_manager.active_relay_subscribe_txs.insert(tx));
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            ContractInstanceId::new([0x8d; 32]),
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+        )
+        .await
+        .expect("duplicate subscribe returns Ok");
+
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            0,
+            "duplicate subscribe must not hit relay_driver_admission"
+        );
+        assert!(op_manager.active_relay_subscribe_txs.contains(&tx));
+        drop(held);
+    }
+
+    /// Ordering pin: `start_relay_subscribe` must check dedup, then take the
+    /// admission permit BEFORE bumping `RELAY_SUBSCRIBE_INFLIGHT` /
+    /// `RELAY_SUBSCRIBE_SPAWNED_TOTAL`, constructing `RelaySubscribeInflightGuard`,
+    /// recording `record_relayed_subscribe`, and spawning the driver.
+    #[test]
+    fn start_relay_subscribe_admission_precedes_counters_guard_and_spawn() {
+        let src = include_str!("op_ctx_task.rs");
+        let cutoff = src.find("\n#[cfg(test)]").expect("test cutoff");
+        let prod = &src[..cutoff];
+        let start = prod
+            .find("pub(crate) async fn start_relay_subscribe(")
+            .expect("start_relay_subscribe");
+        let end = prod[start..]
+            .find("\n/// Pre-spawn RAII guard")
+            .expect("end of start_relay_subscribe")
+            + start;
+        let body = &prod[start..end];
+
+        let dedup = body
+            .find("active_relay_subscribe_txs.insert(incoming_tx)")
+            .expect("dedup");
+        let dedup_guard = body
+            .find("RelaySubscribeDedupGuard::new")
+            .expect("dedup guard");
+        let admit = body
+            .find(".try_admit_logged(upstream_addr, \"subscribe\")")
+            .expect("admit");
+        let inflight = body
+            .find("RELAY_SUBSCRIBE_INFLIGHT.fetch_add")
+            .expect("inflight");
+        let spawned = body
+            .find("RELAY_SUBSCRIBE_SPAWNED_TOTAL.fetch_add")
+            .expect("spawned");
+        let guard = body
+            .find("let guard = RelaySubscribeInflightGuard {")
+            .expect("guard");
+        let attr = body.find("record_relayed_subscribe()").expect("attr");
+        let spawn = body
+            .find("GlobalExecutor::spawn(run_relay_subscribe(")
+            .expect("spawn");
+
+        assert!(dedup < dedup_guard && dedup_guard < admit);
+        assert!(admit < inflight && inflight < spawned && spawned < guard);
+        assert!(guard < attr && attr < spawn);
+    }
+
+    /// If the relay lane becomes overloaded mid-wait (after poll 1 returns
+    /// `Missing`), poll 3 of `wait_for_contract_with_timeout_for_relay` still
+    /// detects `HandlerOverloaded` so `drive_relay_subscribe` answers `NotFound`
+    /// instead of forwarding.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wait_for_contract_with_timeout_for_relay_detects_overload_on_later_poll() {
+        let label = "relay-sub-overload-poll3";
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 2).await;
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        let instance_id = ContractInstanceId::new([0x8e; 32]);
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+        )
+        .await
+        .expect("subscribe starts");
+
+        // Let polls 1 and 2 finish as Missing and enter the 2 s wait.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            sent.lock().is_empty(),
+            "should still be waiting on poll 2/3"
+        );
+
+        // Now overload the relay lane and wake the waiter before the 2 s timeout.
+        overload_relay_lane(label);
+        op_manager.notify_contract_stored(&ContractKey::from_id_and_code(
+            instance_id,
+            CodeHash::new([0x8e; 32]),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let msgs = sent.lock();
+        assert!(
+            !msgs.iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+            )),
+            "later-poll HandlerOverloaded must not forward downstream: {:?}",
+            *msgs
+        );
+        assert!(
+            msgs.iter().any(|(m, target)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                    id,
+                    result: SubscribeMsgResult::NotFound,
+                    ..
+                })) if *id == tx && *target == Some(upstream())
+            )),
+            "later-poll HandlerOverloaded must answer NotFound: {:?}",
+            *msgs
+        );
+    }
+
+    type SentSubMessages = Arc<parking_lot::Mutex<Vec<(NetMessage, Option<SocketAddr>)>>>;
+
+    async fn build_with_handler(
+        id: &str,
+        drop_channel: bool,
+    ) -> (Arc<OpManager>, SentSubMessages, Box<dyn std::any::Any>) {
+        let config_args = crate::config::ConfigArgs {
+            id: Some(id.to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let crate::node::EventLoopNotificationsReceiver {
+            notifications_receiver,
+            mut op_execution_receiver,
+        } = notification_rx;
+        let (ops_ch_channel, mut ch_channel, wait_for_event) =
+            crate::contract::contract_handler_channel();
+        if drop_channel {
+            drop(ch_channel);
+        } else {
+            tokio::spawn(async move {
+                while let Ok((ev_id, _event, _priority)) = ch_channel.recv_from_sender().await {
+                    ch_channel.drop_waiting_response(ev_id);
+                }
+            });
+        }
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = op_execution_receiver.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:12000".parse().unwrap());
+        let kp = crate::transport::TransportKeypair::new();
+        let peer_addr: SocketAddr = "127.0.0.1:30100".parse().unwrap();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.25),
+            peer_addr,
+            kp.public().clone(),
+            false,
+        ));
+        let guards: Box<dyn std::any::Any> = Box::new((
+            notifications_receiver,
+            result_router_rx,
+            wait_for_event,
+            task_monitor,
+        ));
+        (op_manager, sent, guards)
+    }
+
+    /// When the relay contract handler drops a waiter (`NoEvHandlerResponse`),
+    /// `has_contract_for_relay` maps it to `HandlerOverloaded` and the relay
+    /// answers `NotFound` immediately without forwarding downstream.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_relay_subscribe_answers_not_found_on_handler_drop() {
+        let (op_manager, sent, _guards) =
+            build_with_handler("relay-sub-handler-drop-nf", false).await;
+        let tx = Transaction::new::<SubscribeMsg>();
+        let instance_id = ContractInstanceId::new([0x8f; 32]);
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+        )
+        .await
+        .expect("subscribe starts");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let msgs = sent.lock();
+        assert!(
+            !msgs.iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+            )),
+            "NoEvHandlerResponse must not forward downstream: {:?}",
+            *msgs
+        );
+        assert!(
+            msgs.iter().any(|(m, target)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                    id,
+                    instance_id: got_id,
+                    result: SubscribeMsgResult::NotFound,
+                    ..
+                })) if *id == tx && *got_id == instance_id && *target == Some(upstream())
+            )),
+            "NoEvHandlerResponse must answer NotFound immediately: {:?}",
+            *msgs
+        );
+    }
+
+    /// When the contract-handler channel closes (`ChannelDropped`),
+    /// `drive_relay_subscribe` returns `Err` and `run_relay_subscribe` sends
+    /// a compensating `NotFound` upstream rather than hanging for `OPERATION_TTL`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_relay_subscribe_sends_compensating_not_found_on_closed_handler_channel() {
+        let (op_manager, sent, _guards) =
+            build_with_handler("relay-sub-handler-closed-nf", true).await;
+        let tx = Transaction::new::<SubscribeMsg>();
+        let instance_id = ContractInstanceId::new([0x92; 32]);
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+        )
+        .await
+        .expect("subscribe starts");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let msgs = sent.lock();
+        assert!(
+            msgs.iter().any(|(m, target)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                    id,
+                    instance_id: got_id,
+                    result: SubscribeMsgResult::NotFound,
+                    ..
+                })) if *id == tx && *got_id == instance_id && *target == Some(upstream())
+            )),
+            "closed handler channel must trigger compensating NotFound from run_relay_subscribe: {:?}",
+            *msgs
+        );
+    }
+
+    /// `handle_unsubscribe_inbound` is gated by `relay_driver_admission`: a
+    /// remote source already at `PER_SOURCE_CAP` is refused before touching
+    /// the contract handler.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn handle_unsubscribe_inbound_respects_relay_driver_admission() {
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store("relay-unsub-admission", 1).await;
+        let peer_addr = peers[0].socket_addr().expect("peer addr");
+        let peer_key = crate::ring::interest::PeerKey::from(peers[0].pub_key.clone());
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x90; 32]),
+            CodeHash::new([0x91; 32]),
+        );
+        *store.lock() = Some((key, WrappedState::new(vec![0x33u8; 16])));
+        let _ = op_manager
+            .ring
+            .add_downstream_subscriber(&key, peer_key.clone());
+        assert!(op_manager.ring.has_downstream_subscribers(&key));
+
+        let held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(peer_addr)
+                    .expect("fill cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        super::super::handle_unsubscribe_inbound(&op_manager, tx, *key.id(), Some(peer_addr)).await;
+
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            1,
+            "unsubscribe from saturated source must be refused by relay_driver_admission"
+        );
+        assert!(
+            op_manager.ring.has_downstream_subscribers(&key),
+            "refused unsubscribe must not touch downstream state"
+        );
+
+        // Once a permit frees up, unsubscribe succeeds normally.
+        drop(held);
+        super::super::handle_unsubscribe_inbound(&op_manager, tx, *key.id(), Some(peer_addr)).await;
+        assert!(
+            !op_manager.ring.has_downstream_subscribers(&key),
+            "admitted unsubscribe must remove downstream subscriber"
         );
     }
 }

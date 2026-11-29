@@ -256,28 +256,37 @@ picks the lane: a node-originated burst tagged `NetworkRelay` competes with
 peers' requests for relay-lane room.
 
 Relay drivers bound the relay lane per peer. `start_relay_get`,
-`start_relay_put`, `start_relay_put_streaming` and the four relay UPDATE
-starters take a `relay_admission::RelayDriverPermit` (256 per source, an
-IPv4 address or IPv6 /64; 4096 per node) after their dedup gate and hold it
-until the driver exits; the node's own operations (originator loopback) are
-not counted. A refusal is answered upstream at once: GET `NotFound`, PUT
-`PutMsg::Error` with `PUT_RELAY_OVERLOADED_CAUSE` (the originator's
-`classify_reply` treats it as "try the next peer", not terminal), and a
-refused UPDATE broadcast of a held contract gets the same throttled
-`ResyncRequest` repair as a rate-limited one. Relay drivers wait for the
-handler through `OpManager::notify_contract_handler_relay`
-(`RELAY_HANDLER_TIMEOUT` = `OPERATION_TTL`), not the 300 s default. A relay
-GET whose local query is refused for overload answers `NotFound` and does
-NOT forward (`check_local_with_interest_gate` returns `HandlerOverloaded`);
-the node's own GET queries on the client lane instead. A relay PUT whose
-permit or local store is refused for overload is NOT forwarded: the relay
-answers `PUT_RELAY_OVERLOADED_CAUSE`. A first hop's answer reaches the
-originator's client driver directly (the loopback relay forwards without
-waiting), which classifies it `Overloaded` and retries; `PutRetryDriver`
-hands every first hop that answered it, whose connection dropped before a
-reply, or whose attempt timed out while the router blamed it, to the loopback
-relay as first-pick exclusions (`first_hop_exclusions`, via
-`AttemptHopRegistry`, as GET does): local to that one pick, never in the
+`start_relay_put`, `start_relay_put_streaming`, `start_relay_probe`,
+`start_relay_probe_reconcile`, `start_relay_subscribe`,
+`handle_unsubscribe_inbound`, and the four relay UPDATE starters take a
+`relay_admission::RelayDriverPermit` (256 per source, an IPv4 address or IPv6
+/64; 4096 per node) after their dedup gate (where applicable) and hold it until
+the driver exits; the node's own operations (originator loopback) are not
+counted. `start_relay_put_streaming` takes the relay driver permit before the
+unclaimed-stream permit so a driver-capped source cannot evict an honest peer's
+unclaimed stream. A refusal is answered upstream at once: GET and SUBSCRIBE
+`NotFound`, PUT `PutMsg::Error` with `PUT_RELAY_OVERLOADED_CAUSE` (the
+originator's `classify_reply` treats it as "try the next peer", not terminal),
+PUT probe `ProbeResponse { holder_found: false }` (originator falls back to
+full-state PUT), fire-and-forget `ProbeReconcile` and `Unsubscribe` are
+dropped, and a refused UPDATE broadcast of a held contract gets the same
+throttled `ResyncRequest` repair as a rate-limited one. Relay drivers wait for
+the handler through `OpManager::notify_contract_handler_relay`
+(`RELAY_HANDLER_TIMEOUT` = `OPERATION_TTL`), not the 300 s default (including
+`update_contract` when called at `Priority::NetworkRelay`). A relay GET or
+SUBSCRIBE whose local query is refused for overload (or times out on the relay
+lane) answers `NotFound` and does NOT forward
+(`check_local_with_interest_gate` / `wait_for_contract_with_timeout_for_relay`
+returns `HandlerOverloaded`); the node's own GET and SUBSCRIBE query on the
+client lane instead. A relay PUT whose permit or local store is refused for
+overload is NOT forwarded: the relay answers `PUT_RELAY_OVERLOADED_CAUSE`. A
+first hop's answer reaches the originator's client driver directly (the
+loopback relay forwards without waiting), which classifies it `Overloaded` and
+retries; `PutRetryDriver` hands every first hop that answered it, whose
+connection dropped before a reply, or whose attempt timed out while the router
+blamed it, to the loopback relay as first-pick exclusions
+(`first_hop_exclusions`, via `AttemptHopRegistry`, as GET does): local to that
+one pick, never in the
 forwarded `skip_list`, and ignored when they would exclude every candidate, so
 the loopback picks a different first hop when one exists and never ends up with
 an empty pick. A dropped connection counts as an undelivered attempt (the hop

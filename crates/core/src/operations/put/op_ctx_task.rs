@@ -4258,11 +4258,47 @@ where
         return Ok(());
     }
 
+    let dedup_guard = RelayPutDedupGuard::new(&op_manager, incoming_tx);
+
+    // Take the relay driver permit BEFORE the unclaimed-stream permit so a
+    // source already at its driver cap cannot evict an honest peer's unclaimed
+    // streaming PUT before being refused. Neither permit is held across any
+    // refusal `.await`.
+    let driver_permit = if originator_loopback {
+        None
+    } else {
+        match op_manager
+            .relay_driver_admission
+            .try_admit_logged(upstream_addr, "put_streaming")
+        {
+            Ok(permit) => Some(permit),
+            Err(_refusal) => {
+                if let Err(err) = relay_put_send_error(
+                    &op_manager,
+                    incoming_tx,
+                    crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string(),
+                    upstream_addr,
+                )
+                .await
+                {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        %upstream_addr,
+                        error = %err,
+                        "PUT streaming relay: could not report the refusal upstream"
+                    );
+                }
+                return Ok(());
+            }
+        }
+    };
+
     // Bound how many drivers wait for a stream that has not arrived yet, per
     // source and node-wide (ANT-2026-16KQ0AS7). The permit covers only the
     // unclaimed phase; the driver releases it when its claim ends. This node's
-    // own streaming PUT is not counted. Taken after the dedup gate, so a
-    // duplicate neither takes a slot nor evicts anyone.
+    // own streaming PUT is not counted. Taken after the dedup and driver-cap
+    // gates, so a duplicate or over-cap peer neither takes a slot nor evicts
+    // anyone.
     let admission_permit = if originator_loopback {
         None
     } else {
@@ -4272,7 +4308,7 @@ where
         {
             Ok(permit) => Some(permit),
             Err(refusal) => {
-                op_manager.active_relay_put_txs.remove(&incoming_tx);
+                drop(driver_permit);
                 let refused = op_manager.relay_put_stream_admission.refused_total();
                 // Release-visible, but logarithmic in the refusal count so a
                 // sustained flood does not become a log flood.
@@ -4322,51 +4358,6 @@ where
         }
     };
 
-    // Routing/hosting attribution (Group C): count this as a genuine relayed
-    // PUT, mirroring `start_relay_put`. A direct `PutMsg::RequestStreaming`
-    // (or a `PutMsg::Request` that upgrades to streaming on forward) dispatches
-    // here, so without this the largest PUT relays were undercounted. Exclude
-    // the originator-loopback case (own streaming PUT mapped to
-    // `upstream_addr=own_addr`), consistent with the non-streaming path.
-    // The relay driver permit (ANT-2026-K0YQ8CG4): the same per-source and
-    // node-wide bound the non-streaming relay takes, held until the driver
-    // exits. A refusal answers `PUT_RELAY_OVERLOADED_CAUSE` at once. The
-    // reply reaches the originator's client driver directly (its loopback
-    // relay forwards without waiting), which classifies it `Overloaded` and
-    // would retry on another first hop; a streaming originator has no further
-    // attempts (`MAX_PEER_ADVANCEMENTS_STREAMING` = 0), so its PUT ends now,
-    // as `exhausted_attempt_is_local_success` decides (the #5458 local
-    // success when its own store committed), rather than after a timeout.
-    let driver_permit = if originator_loopback {
-        None
-    } else {
-        match op_manager
-            .relay_driver_admission
-            .try_admit_logged(upstream_addr, "put_streaming")
-        {
-            Ok(permit) => Some(permit),
-            Err(_refusal) => {
-                op_manager.active_relay_put_txs.remove(&incoming_tx);
-                if let Err(err) = relay_put_send_error(
-                    &op_manager,
-                    incoming_tx,
-                    crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string(),
-                    upstream_addr,
-                )
-                .await
-                {
-                    tracing::debug!(
-                        tx = %incoming_tx,
-                        %upstream_addr,
-                        error = %err,
-                        "PUT streaming relay: could not report the refusal upstream"
-                    );
-                }
-                return Ok(());
-            }
-        }
-    };
-
     if !originator_loopback {
         crate::node::network_status::record_relayed_put();
     }
@@ -4384,6 +4375,7 @@ where
 
     RELAY_PUT_STREAMING_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_STREAMING_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dedup_guard.disarm();
     let guard = RelayPutStreamingInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
@@ -5416,9 +5408,57 @@ pub(crate) async fn start_relay_probe(
         return Ok(());
     }
 
+    let dedup_guard = RelayPutDedupGuard::new(&op_manager, incoming_tx);
+
+    let originator_loopback =
+        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
+
+    // Bound the relay drivers one source may have in flight, and the node's
+    // total. Held for the driver's lifetime via `RelayProbeInflightGuard`.
+    // Originator loopback is exempt. Taken after the dedup gate so a duplicate
+    // takes no slot. `dedup_guard` keeps `incoming_tx` in `active_relay_put_txs`
+    // across the refusal send and cleans it up on return or panic.
+    let driver_permit = if originator_loopback {
+        None
+    } else {
+        match op_manager
+            .relay_driver_admission
+            .try_admit_logged(upstream_addr, "put_probe")
+        {
+            Ok(permit) => Some(permit),
+            Err(_refusal) => {
+                let max_htl = op_manager.ring.max_hops_to_live;
+                let hop_count = max_htl.saturating_sub(htl.min(max_htl));
+                if let Err(err) = relay_probe_send_response(
+                    &op_manager,
+                    incoming_tx,
+                    key,
+                    false,
+                    hop_count,
+                    None,
+                    None,
+                    upstream_addr,
+                )
+                .await
+                {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        contract = %key,
+                        %upstream_addr,
+                        error = %err,
+                        "PUT probe relay: could not report admission refusal upstream"
+                    );
+                }
+                return Ok(());
+            }
+        }
+    };
+
+    dedup_guard.disarm();
     let guard = RelayProbeInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        _driver_permit: driver_permit,
     };
 
     GlobalExecutor::spawn(async move {
@@ -5442,25 +5482,62 @@ pub(crate) async fn start_relay_probe(
                 "PUT probe relay: driver returned error"
             );
         }
-        // Release at driver exit — every path below either awaits a
-        // downstream reply via `send_to_and_await` (already interim-released,
-        // see `drive_relay_probe`) or sends the upstream `ProbeResponse` via
-        // `send_fire_and_forget`/`send_local_loopback`, both of which leave a
-        // fresh `pending_op_results[incoming_tx]` entry that only this
-        // release reclaims (mirrors `run_relay_put`'s non-loopback release).
-        op_manager.release_pending_op_slot(incoming_tx).await;
+        // Release any `pending_op_results` entry left by downstream round-trip
+        // awaits (skip originator loopback so the client waiter is untouched).
+        if !originator_loopback {
+            tokio::task::yield_now().await;
+            op_manager.release_pending_op_slot(incoming_tx).await;
+        }
     });
     Ok(())
 }
 
-/// RAII guard removing `incoming_tx` from `active_relay_put_txs` on drop.
-/// Constructed BEFORE spawn (see `start_relay_probe`) so a pre-poll drop of
-/// the spawned future cannot permanently leak the dedup entry. Deliberately
+/// Pre-spawn RAII guard for `active_relay_put_txs`.
+///
+/// Constructed immediately after `active_relay_put_txs.insert(incoming_tx)` and
+/// disarmed when ownership transfers into an inflight guard. Holds the dedup
+/// entry across refusal cleanup `.await`s and removes it on early return,
+/// cancellation, or panic.
+struct RelayPutDedupGuard<'a> {
+    op_manager: &'a OpManager,
+    incoming_tx: Transaction,
+    armed: bool,
+}
+
+impl<'a> RelayPutDedupGuard<'a> {
+    fn new(op_manager: &'a OpManager, incoming_tx: Transaction) -> Self {
+        Self {
+            op_manager,
+            incoming_tx,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RelayPutDedupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.op_manager
+                .active_relay_put_txs
+                .remove(&self.incoming_tx);
+        }
+    }
+}
+
+/// RAII guard removing `incoming_tx` from `active_relay_put_txs` and releasing
+/// the relay driver admission permit on drop. Constructed BEFORE spawn (see
+/// `start_relay_probe` and `start_relay_probe_reconcile`) so a pre-poll drop
+/// of the spawned future cannot leak the dedup entry or permit. Deliberately
 /// lighter than [`RelayPutInflightGuard`]: probes are not real PUT relays,
 /// so they do not touch the `RELAY_PUT_*` counters.
 struct RelayProbeInflightGuard {
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
+    _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
 }
 
 impl Drop for RelayProbeInflightGuard {
@@ -5989,9 +6066,32 @@ pub(crate) async fn start_relay_probe_reconcile(
         return Ok(());
     }
 
+    let dedup_guard = RelayPutDedupGuard::new(&op_manager, incoming_tx);
+
+    let originator_loopback =
+        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
+
+    // Bound the relay drivers one source may have in flight, and the node's
+    // total. `ProbeReconcile` is fire-and-forget (best-effort; anti-entropy
+    // heals), so a refusal simply drops `dedup_guard` (undoing the dedup
+    // entry) and returns.
+    let driver_permit = if originator_loopback {
+        None
+    } else {
+        match op_manager
+            .relay_driver_admission
+            .try_admit_logged(upstream_addr, "put_probe_reconcile")
+        {
+            Ok(permit) => Some(permit),
+            Err(_refusal) => return Ok(()),
+        }
+    };
+
+    dedup_guard.disarm();
     let guard = RelayProbeInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        _driver_permit: driver_permit,
     };
 
     GlobalExecutor::spawn(async move {
@@ -6015,11 +6115,10 @@ pub(crate) async fn start_relay_probe_reconcile(
                 "PUT probe-reconcile relay: driver returned error"
             );
         }
-        // A forwarded reconcile (fire-and-forget) registers a fresh
-        // `pending_op_results[incoming_tx]` entry that nothing will ever
-        // reply to (no `ProbeReconcile` response variant); reclaim it here.
-        // A no-op if the merge branch ran instead (nothing was registered).
-        op_manager.release_pending_op_slot(incoming_tx).await;
+        if !originator_loopback {
+            tokio::task::yield_now().await;
+            op_manager.release_pending_op_slot(incoming_tx).await;
+        }
     });
     Ok(())
 }
@@ -13642,5 +13741,611 @@ mod relay_forward_failure_tests {
         assert!(code.contains(
             "snapshot.put_finalized_local_after_forward_failure_total=Some(crate::operations::relay_admission::put_finalized_local_after_forward_failure_total(),);"
         ));
+    }
+}
+
+/// Relay admission tests for `start_relay_probe` and `start_relay_probe_reconcile`.
+///
+/// Both drivers route and invoke the contract handler on `Priority::NetworkRelay`
+/// and must respect `OpManager::relay_driver_admission` for non-loopback peers,
+/// hold the permit for the driver's lifetime, and bypass admission for
+/// originator loopback.
+#[cfg(test)]
+mod relay_probe_admission_tests {
+    use super::*;
+    use crate::message::MessageStats;
+    use crate::node::OpExecutionPayload;
+    use crate::operations::relay_admission::{PER_SOURCE_CAP, Refusal};
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers;
+
+    const PROBE_CAPABLE_VERSION: (u8, u8, u16) = (0, 2, 200);
+    const RELAY_HTL: usize = 6;
+
+    fn upstream() -> SocketAddr {
+        "10.0.0.77:31337".parse().unwrap()
+    }
+
+    fn key() -> ContractKey {
+        ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x77; 32]),
+            CodeHash::new([0x88; 32]),
+        )
+    }
+
+    type SentPutMessages = Arc<parking_lot::Mutex<Vec<(NetMessage, Option<SocketAddr>)>>>;
+
+    fn record_put_messages(
+        mut rx: tokio::sync::mpsc::Receiver<OpExecutionPayload>,
+    ) -> SentPutMessages {
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if msg.id().transaction_type() == crate::message::TransactionType::Put {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+        sent
+    }
+
+    /// When a remote source has filled `PER_SOURCE_CAP`, `start_relay_probe`
+    /// refuses the request, removes the dedup entry, sends an immediate
+    /// no-holder `ProbeResponse` upstream, and forwards nothing downstream.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_probe_refused_at_per_source_cap_answers_no_holder_and_cleans_up() {
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("relay-probe-admission-refused", 2).await;
+        for peer in &peers {
+            if let Some(addr) = peer.socket_addr() {
+                op_manager
+                    .ring
+                    .connection_manager
+                    .record_remote_version(addr, Some(PROBE_CAPABLE_VERSION));
+            }
+        }
+        let sent = record_put_messages(rx);
+        let held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("under per-source cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<PutMsg>();
+        start_relay_probe(
+            op_manager.clone(),
+            tx,
+            key(),
+            StateSummary::from(vec![1u8; 16]),
+            usize::MAX,
+            HashSet::new(),
+            upstream(),
+        )
+        .await
+        .expect("refusal returns Ok");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            !op_manager.active_relay_put_txs.contains(&tx),
+            "refused probe must remove tx from active_relay_put_txs"
+        );
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            1,
+            "refusal must be counted by relay_driver_admission"
+        );
+        let msgs = sent.lock();
+        let forwarded: Vec<_> = msgs
+            .iter()
+            .filter(|(m, _)| {
+                matches!(
+                    m,
+                    NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeRequest { .. }))
+                )
+            })
+            .collect();
+        assert!(
+            forwarded.is_empty(),
+            "refused probe must not forward downstream: {forwarded:?}"
+        );
+        let replies: Vec<_> = msgs
+            .iter()
+            .filter_map(|(m, target)| {
+                if let NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
+                    id,
+                    holder_found,
+                    hop_count,
+                    holder_summary,
+                    reverse_delta,
+                    ..
+                })) = m
+                    && *id == tx
+                    && *target == Some(upstream())
+                {
+                    Some((
+                        *holder_found,
+                        *hop_count,
+                        holder_summary.is_some(),
+                        reverse_delta.is_some(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            vec![(false, 0, false, false)],
+            "refused probe must answer no-holder with clamped hop_count"
+        );
+        drop(held);
+    }
+
+    /// An admitted `start_relay_probe` holds its permit while awaiting
+    /// downstream and releases it on exit; originator loopback bypasses the cap.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_probe_holds_permit_until_exit_and_loopback_bypasses_cap() {
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("relay-probe-admission-hold", 1).await;
+        let peer_addr = peers[0].socket_addr().expect("peer addr");
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(PROBE_CAPABLE_VERSION));
+        let sent = record_put_messages(rx);
+
+        let held: Vec<_> = (0..(PER_SOURCE_CAP - 1))
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("under per-source cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<PutMsg>();
+        start_relay_probe(
+            op_manager.clone(),
+            tx,
+            key(),
+            StateSummary::from(vec![2u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream(),
+        )
+        .await
+        .expect("admitted probe starts");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(
+            op_manager
+                .relay_driver_admission
+                .try_admit(upstream())
+                .err(),
+            Some(Refusal::SourceAtCap),
+            "in-flight probe driver must hold its admission permit"
+        );
+
+        // Originator loopback is exempt even if own_addr is saturated.
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .expect("own addr");
+        let own_held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(own_addr)
+                    .expect("fill own_addr cap")
+            })
+            .collect();
+        let loopback_tx = Transaction::new::<PutMsg>();
+        let before_refused = op_manager.relay_driver_admission.refused_total();
+        start_relay_probe(
+            op_manager.clone(),
+            loopback_tx,
+            key(),
+            StateSummary::from(vec![3u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            own_addr,
+        )
+        .await
+        .expect("loopback probe starts");
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            before_refused,
+            "originator loopback must bypass relay_driver_admission"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            sent.lock().iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeRequest { id, .. }))
+                    if *id == loopback_tx
+            )),
+            "originator loopback probe must forward downstream instead of being refused"
+        );
+        drop(own_held);
+
+        // Advance past the probe timeout so the remote driver finishes and drops its permit.
+        let max_htl = op_manager.ring.max_hops_to_live;
+        tokio::time::sleep(probe_round_trip_timeout(RELAY_HTL, max_htl) + Duration::from_secs(1))
+            .await;
+        assert!(
+            op_manager
+                .relay_driver_admission
+                .try_admit(upstream())
+                .is_ok(),
+            "permit must be released when probe driver exits"
+        );
+        assert!(
+            sent.lock().iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeRequest { id, .. })) if *id == tx
+            )),
+            "admitted probe must have forwarded downstream"
+        );
+        drop(held);
+    }
+
+    /// When a remote source has filled `PER_SOURCE_CAP`, `start_relay_probe_reconcile`
+    /// drops the fire-and-forget request, removes the dedup entry, and forwards nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_probe_reconcile_refused_at_per_source_cap_drops_and_cleans_up() {
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("relay-reconcile-admission-refused", 2).await;
+        for peer in &peers {
+            if let Some(addr) = peer.socket_addr() {
+                op_manager
+                    .ring
+                    .connection_manager
+                    .record_remote_version(addr, Some(PROBE_CAPABLE_VERSION));
+            }
+        }
+        let sent = record_put_messages(rx);
+        let held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("under per-source cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<PutMsg>();
+        start_relay_probe_reconcile(
+            op_manager.clone(),
+            tx,
+            key(),
+            StateDelta::from(vec![4u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream(),
+        )
+        .await
+        .expect("refusal returns Ok");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            !op_manager.active_relay_put_txs.contains(&tx),
+            "refused probe-reconcile must remove tx from active_relay_put_txs"
+        );
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            1,
+            "refusal must be counted by relay_driver_admission"
+        );
+        assert!(
+            sent.lock().is_empty(),
+            "refused probe-reconcile must neither reply nor forward"
+        );
+        drop(held);
+    }
+
+    /// An admitted `start_relay_probe_reconcile` holds its permit until the
+    /// spawned driver finishes and releases it on exit.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_probe_reconcile_holds_permit_until_exit() {
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("relay-reconcile-admission-hold", 1).await;
+        let peer_addr = peers[0].socket_addr().expect("peer addr");
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(PROBE_CAPABLE_VERSION));
+        let sent = record_put_messages(rx);
+
+        let held: Vec<_> = (0..(PER_SOURCE_CAP - 1))
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("under per-source cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<PutMsg>();
+        start_relay_probe_reconcile(
+            op_manager.clone(),
+            tx,
+            key(),
+            StateDelta::from(vec![5u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream(),
+        )
+        .await
+        .expect("admitted probe-reconcile starts");
+
+        // Before yielding to the spawned driver task, the guard already owns the permit.
+        assert_eq!(
+            op_manager
+                .relay_driver_admission
+                .try_admit(upstream())
+                .err(),
+            Some(Refusal::SourceAtCap),
+            "spawned probe-reconcile guard must hold its admission permit"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            op_manager
+                .relay_driver_admission
+                .try_admit(upstream())
+                .is_ok(),
+            "permit must be released when probe-reconcile driver exits"
+        );
+        assert!(
+            sent.lock().iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeReconcile { id, .. })) if *id == tx
+            )),
+            "admitted probe-reconcile must have forwarded downstream"
+        );
+        drop(held);
+    }
+
+    /// Duplicate `ProbeRequest` and `ProbeReconcile` transactions are dropped
+    /// at the dedup gate before touching `relay_driver_admission`, so they
+    /// neither consume a permit nor bump `refused_total`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn duplicate_probe_and_reconcile_take_no_permit_and_reconcile_loopback_bypasses_cap() {
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("relay-probe-dup-and-reconcile-loopback", 1).await;
+        let peer_addr = peers[0].socket_addr().expect("peer addr");
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(PROBE_CAPABLE_VERSION));
+        let sent = record_put_messages(rx);
+
+        let held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("fill per-source cap")
+            })
+            .collect();
+
+        // Duplicate ProbeRequest: already in active_relay_put_txs -> dedup drops without hitting admission.
+        let dup_probe_tx = Transaction::new::<PutMsg>();
+        assert!(op_manager.active_relay_put_txs.insert(dup_probe_tx));
+        start_relay_probe(
+            op_manager.clone(),
+            dup_probe_tx,
+            key(),
+            StateSummary::from(vec![6u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream(),
+        )
+        .await
+        .expect("duplicate probe returns Ok");
+
+        // Duplicate ProbeReconcile: already in active_relay_put_txs -> dedup drops without hitting admission.
+        let dup_reconcile_tx = Transaction::new::<PutMsg>();
+        assert!(op_manager.active_relay_put_txs.insert(dup_reconcile_tx));
+        start_relay_probe_reconcile(
+            op_manager.clone(),
+            dup_reconcile_tx,
+            key(),
+            StateDelta::from(vec![7u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream(),
+        )
+        .await
+        .expect("duplicate reconcile returns Ok");
+
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            0,
+            "dedup-rejected probe and probe-reconcile must not hit relay_driver_admission"
+        );
+        assert!(op_manager.active_relay_put_txs.contains(&dup_probe_tx));
+        assert!(op_manager.active_relay_put_txs.contains(&dup_reconcile_tx));
+
+        // Originator loopback ProbeReconcile bypasses a saturated own_addr cap and forwards.
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .expect("own addr");
+        let own_held: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(own_addr)
+                    .expect("fill own_addr cap")
+            })
+            .collect();
+        let loopback_reconcile_tx = Transaction::new::<PutMsg>();
+        start_relay_probe_reconcile(
+            op_manager.clone(),
+            loopback_reconcile_tx,
+            key(),
+            StateDelta::from(vec![8u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            own_addr,
+        )
+        .await
+        .expect("loopback probe-reconcile starts");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            0,
+            "originator loopback probe-reconcile must bypass relay_driver_admission"
+        );
+        assert!(
+            sent.lock().iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeReconcile { id, .. }))
+                    if *id == loopback_reconcile_tx
+            )),
+            "originator loopback probe-reconcile must forward downstream"
+        );
+        drop(own_held);
+        drop(held);
+    }
+
+    /// Filling `NODE_WIDE_CAP` across distinct sources causes `start_relay_probe`
+    /// from a fresh source to be refused (`Refusal::NodeAtCap`).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_probe_refused_at_node_wide_cap() {
+        use crate::operations::relay_admission::NODE_WIDE_CAP;
+
+        let (op_manager, rx, peers, _guards) =
+            op_manager_with_peers("relay-probe-node-wide-cap", 1).await;
+        let peer_addr = peers[0].socket_addr().expect("peer addr");
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(PROBE_CAPABLE_VERSION));
+        let sent = record_put_messages(rx);
+
+        let mut held = Vec::with_capacity(NODE_WIDE_CAP);
+        for i in 0..NODE_WIDE_CAP {
+            let src: SocketAddr = format!(
+                "10.{}.{}.{}:31337",
+                (i / 65536) & 0xff,
+                (i / 256) & 0xff,
+                (i % 256) & 0xff
+            )
+            .parse()
+            .unwrap();
+            held.push(
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(src)
+                    .expect("under node-wide cap"),
+            );
+        }
+
+        let fresh_source: SocketAddr = "198.51.100.9:31337".parse().unwrap();
+        let tx = Transaction::new::<PutMsg>();
+        start_relay_probe(
+            op_manager.clone(),
+            tx,
+            key(),
+            StateSummary::from(vec![9u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            fresh_source,
+        )
+        .await
+        .expect("node-cap refusal returns Ok");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(op_manager.relay_driver_admission.refused_total(), 1);
+        assert!(!op_manager.active_relay_put_txs.contains(&tx));
+        assert!(sent.lock().iter().any(|(m, target)| matches!(
+            m,
+            NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
+                id,
+                holder_found: false,
+                ..
+            })) if *id == tx && *target == Some(fresh_source)
+        )));
+        drop(held);
+    }
+
+    /// `start_relay_put_streaming` checks `relay_driver_admission` BEFORE
+    /// `relay_put_stream_admission`, so a source already at its driver cap
+    /// cannot evict an honest peer's unclaimed stream when stream admission is
+    /// at `NODE_WIDE_CAP`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_put_streaming_driver_refusal_does_not_evict_honest_stream() {
+        use crate::operations::put::stream_admission::NODE_WIDE_CAP as STREAM_NODE_CAP;
+        use crate::operations::test_utils::MockNetworkBridge;
+
+        let (op_manager, rx, _peers, _guards) =
+            op_manager_with_peers("relay-stream-driver-before-stream-cap", 1).await;
+        let _sent = record_put_messages(rx);
+
+        // Fill `relay_put_stream_admission` to its node-wide cap with honest peers.
+        let mut honest_streams = Vec::with_capacity(STREAM_NODE_CAP);
+        for i in 0..STREAM_NODE_CAP {
+            let src: SocketAddr = format!("10.20.{}.{}:31337", (i / 256) & 0xff, i & 0xff)
+                .parse()
+                .unwrap();
+            honest_streams.push(
+                op_manager
+                    .relay_put_stream_admission
+                    .try_admit(src)
+                    .expect("under stream node-wide cap"),
+            );
+        }
+
+        // Saturate `relay_driver_admission` for `upstream()`.
+        let held_drivers: Vec<_> = (0..PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(upstream())
+                    .expect("under driver per-source cap")
+            })
+            .collect();
+
+        let tx = Transaction::new::<PutMsg>();
+        start_relay_put_streaming(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            crate::transport::StreamId::next(),
+            key(),
+            128 * 1024,
+            RELAY_HTL,
+            HashSet::new(),
+            false,
+            upstream(),
+        )
+        .await
+        .expect("driver-refused streaming PUT returns Ok");
+
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            1,
+            "driver admission must refuse before touching stream admission"
+        );
+        assert_eq!(
+            op_manager.relay_put_stream_admission.evicted_total(),
+            0,
+            "driver-refused streaming PUT must not evict an honest peer's unclaimed stream"
+        );
+        assert!(
+            !op_manager.active_relay_put_txs.contains(&tx),
+            "dedup entry must be cleaned up after refusal"
+        );
+        drop(held_drivers);
+        drop(honest_streams);
     }
 }
