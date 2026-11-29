@@ -156,8 +156,25 @@ pub(crate) const QUARANTINE_MAX_COOLDOWN: Duration = Duration::from_secs(2 * 60 
 /// Maximum doubling steps from [`QUARANTINE_INITIAL_COOLDOWN`] (15m * 2^3 = 120m).
 const QUARANTINE_MAX_BACKOFF_SHIFT: u32 = 3;
 
-/// Compute the quarantine suppression cooldown for an edge whose consecutive
-/// futile streak is `consecutive_futile` (`>= QUARANTINE_THRESHOLD`).
+/// +/-20% jitter bounds (percentage of base cooldown) applied to each quarantine
+/// deadline via `GlobalRng` so both ends of a symmetrically diverged edge do not
+/// expire quarantine and re-probe in lockstep.
+const QUARANTINE_JITTER_MIN_PCT: u32 = 80;
+const QUARANTINE_JITTER_MAX_PCT: u32 = 120;
+
+/// Absolute age TTL bounding how long an unsettled post-cooldown re-probe
+/// (`at_threshold && pending_since.is_some()`) suppresses follow-up re-probes.
+/// Prevents permanent suppression if the peer drops interest, stops reporting a
+/// summary, or hits `ProbeBudgetExhausted`/`ProbeUnavailable` indefinitely.
+pub(crate) const REPROBE_INFLIGHT_SUPPRESSION_TTL: Duration = QUARANTINE_MAX_COOLDOWN;
+
+/// Compute the base (pre-jitter) quarantine suppression cooldown for an edge
+/// whose consecutive futile streak is `consecutive_futile`
+/// (`>= QUARANTINE_THRESHOLD`).
+///
+/// Computed functionally from `consecutive_futile` rather than embedding a
+/// stateful `ExponentialBackoff` instance per edge so `EdgeState` stays compact
+/// across `EDGE_CAPACITY` (32,768) entries.
 pub(crate) fn quarantine_cooldown(consecutive_futile: u32) -> Duration {
     let shift = consecutive_futile
         .saturating_sub(QUARANTINE_THRESHOLD)
@@ -165,6 +182,28 @@ pub(crate) fn quarantine_cooldown(consecutive_futile: u32) -> Duration {
     QUARANTINE_INITIAL_COOLDOWN
         .saturating_mul(1u32 << shift)
         .min(QUARANTINE_MAX_COOLDOWN)
+}
+
+/// Apply +/-20% deterministic-under-DST jitter (`GlobalRng`) to
+/// [`quarantine_cooldown`], preventing symmetric lockstep re-probes on both ends
+/// of a stuck edge.
+fn jittered_quarantine_cooldown(consecutive_futile: u32) -> Duration {
+    let base = quarantine_cooldown(consecutive_futile);
+    let pct = crate::config::GlobalRng::random_range(
+        QUARANTINE_JITTER_MIN_PCT..=QUARANTINE_JITTER_MAX_PCT,
+    );
+    Duration::from_secs(base.as_secs().saturating_mul(u64::from(pct)) / 100)
+}
+
+/// Upper bound of [`jittered_quarantine_cooldown`] for a given base duration
+/// (+20% jitter).
+#[cfg(test)]
+pub(crate) fn quarantine_cooldown_max_jittered(base: Duration) -> Duration {
+    Duration::from_secs(
+        base.as_secs()
+            .saturating_mul(u64::from(QUARANTINE_JITTER_MAX_PCT))
+            / 100,
+    )
 }
 
 /// An attempt settled more than this long after it was emitted is still
@@ -469,6 +508,7 @@ impl EdgeTable {
     ///    first, so 0-streak filler goes before mid-streak `1..4` edges).
     /// 2. Expired-cooldown `at_threshold` edges awaiting re-probe.
     /// 3. Actively quarantined edges (`now < quarantined_until`).
+    ///
     /// Ties within a tier break toward least-recently-used.
     fn evict_one_from_peer(
         peer_edges: &mut LruCache<ContractKey, EdgeState>,
@@ -565,12 +605,33 @@ impl FutileRepairDetector {
 
     /// Whether an edge should suppress a new anti-entropy heal at `now`:
     /// either its quarantine cooldown is still active, OR it is already at
-    /// threshold with an unsettled re-probe attempt in flight (preventing
-    /// sequential retries under `ProbeBudgetExhausted`/`ProbeUnavailable` or
-    /// concurrent back-to-back re-probes from emitting multiple heals per
-    /// cooldown).
+    /// threshold with a recent unsettled re-probe attempt in flight (bounded by
+    /// [`REPROBE_INFLIGHT_SUPPRESSION_TTL`] so a dropped or unclassifiable
+    /// re-probe can never suppress heals indefinitely).
     fn edge_is_suppressed(state: &EdgeState, now: Instant) -> bool {
-        state.is_actively_quarantined(now) || (state.at_threshold && state.pending_since.is_some())
+        state.is_actively_quarantined(now)
+            || (state.at_threshold
+                && state.pending_since.is_some_and(|since| {
+                    now.saturating_duration_since(since) < REPROBE_INFLIGHT_SUPPRESSION_TTL
+                }))
+    }
+
+    /// Record a quarantine suppression and surface it at `info!` on
+    /// power-of-two milestones (1, 2, 4, 8, ...) so release builds show active
+    /// quarantine volume without log spam. Call AFTER dropping `self.lock()`.
+    fn note_suppression(&self, contract: &ContractKey) {
+        let count = self
+            .metrics
+            .quarantine_suppressed
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if count.is_power_of_two() {
+            tracing::info!(
+                %contract,
+                suppressed_total = count,
+                "Futile-repair quarantine suppressed anti-entropy heal"
+            );
+        }
     }
 
     /// Record that a `SyncStateToPeer` heal was emitted for this edge without
@@ -591,7 +652,7 @@ impl FutileRepairDetector {
     ///
     /// Returns `true` when the heal is permitted and recorded as pending, or
     /// `false` (incrementing `quarantine_suppressed`) when suppressed by active
-    /// quarantine or an already-in-flight re-probe on an at-threshold edge.
+    /// quarantine or a bounded in-flight re-probe on an at-threshold edge.
     /// Calling this after `get_contract_state().await` closes the TOCTOU window
     /// between concurrent `Summaries` handlers on the same edge.
     pub(crate) fn try_begin_repair_attempt(
@@ -606,9 +667,8 @@ impl FutileRepairDetector {
             && let Some(state) = peer_edges.get_mut(contract)
         {
             if !bypass_quarantine && Self::edge_is_suppressed(state, now) {
-                self.metrics
-                    .quarantine_suppressed
-                    .fetch_add(1, Ordering::Relaxed);
+                drop(table);
+                self.note_suppression(contract);
                 return false;
             }
             self.metrics.attempts.fetch_add(1, Ordering::Relaxed);
@@ -692,9 +752,8 @@ impl FutileRepairDetector {
             return false;
         };
         if Self::edge_is_suppressed(state, now) {
-            self.metrics
-                .quarantine_suppressed
-                .fetch_add(1, Ordering::Relaxed);
+            drop(table);
+            self.note_suppression(contract);
             true
         } else {
             false
@@ -809,7 +868,7 @@ impl FutileRepairDetector {
                     .fetch_add(1, Ordering::Relaxed);
                 self.edges_at_threshold.fetch_add(1, Ordering::Relaxed);
             }
-            state.quarantined_until = Some(now + quarantine_cooldown(streak));
+            state.quarantined_until = Some(now + jittered_quarantine_cooldown(streak));
         }
     }
 
@@ -1554,7 +1613,7 @@ mod tests {
             QUARANTINE_INITIAL_COOLDOWN
         );
 
-        let expected_cooldowns = [
+        let expected_bases = [
             Duration::from_secs(15 * 60),
             Duration::from_secs(30 * 60),
             Duration::from_secs(60 * 60),
@@ -1562,18 +1621,26 @@ mod tests {
             Duration::from_secs(120 * 60),
         ];
         let mut suppressed_total = 0u64;
-        for expected in expected_cooldowns {
-            // Still suppressed 1 second before deadline.
+        for (i, expected_base) in expected_bases.into_iter().enumerate() {
+            assert_eq!(
+                quarantine_cooldown(QUARANTINE_THRESHOLD + i as u32),
+                expected_base
+            );
+            let min_jittered = Duration::from_secs(
+                expected_base.as_secs() * u64::from(QUARANTINE_JITTER_MIN_PCT) / 100,
+            );
+            let max_jittered = quarantine_cooldown_max_jittered(expected_base);
+            // Still suppressed strictly inside the -20% lower jitter bound.
             assert!(detector.should_suppress_repair(
                 &key,
                 &p,
-                now + expected - Duration::from_secs(1)
+                now + min_jittered - Duration::from_secs(1),
             ));
             suppressed_total += 1;
-            // Re-probe allowed once cooldown expires.
-            now += expected;
+            // Re-probe guaranteed allowed once +20% upper jitter bound elapses.
+            now += max_jittered;
             assert!(!detector.should_suppress_repair(&key, &p, now));
-            // Continued futility doubles the cooldown up to QUARANTINE_MAX_COOLDOWN.
+            // Continued futility doubles the base cooldown up to QUARANTINE_MAX_COOLDOWN.
             detector.record_repair_attempt(&key, &p, now);
             detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
         }
@@ -1581,6 +1648,21 @@ mod tests {
         assert_eq!(snap.quarantine_suppressed, suppressed_total);
         assert_eq!(snap.would_quarantine, 1);
         assert_eq!(snap.edges_at_threshold, 1);
+
+        // Verify jitter produces spread across the [80%, 120%] range under GlobalRng.
+        let _seed = crate::config::GlobalRng::seed_guard(0x5153_0001);
+        let min_b = Duration::from_secs(
+            QUARANTINE_INITIAL_COOLDOWN.as_secs() * u64::from(QUARANTINE_JITTER_MIN_PCT) / 100,
+        );
+        let max_b = quarantine_cooldown_max_jittered(QUARANTINE_INITIAL_COOLDOWN);
+        let samples: HashSet<Duration> = (0..16)
+            .map(|_| jittered_quarantine_cooldown(QUARANTINE_THRESHOLD))
+            .collect();
+        assert!(samples.iter().all(|d| *d >= min_b && *d <= max_b));
+        assert!(
+            samples.len() > 1,
+            "jittered cooldowns must spread across multiple values to avoid lockstep"
+        );
     }
 
     #[test]
@@ -1778,23 +1860,28 @@ mod tests {
             detector.record_repair_outcome(&expired_q, &p, false, OutcomeEvidence::Verdict, now);
         }
 
-        // Advance past expired_q's initial cooldown so it is awaiting re-probe
-        // (at_threshold == true, is_actively_quarantined == false), then flood
-        // 20 zero-streak filler contracts.
-        let later = now + QUARANTINE_INITIAL_COOLDOWN + Duration::from_secs(1);
+        // Advance past expired_q's max jittered initial cooldown so it is
+        // awaiting re-probe (at_threshold == true, is_actively_quarantined == false),
+        // then flood 20 zero-streak filler contracts.
+        let later = now
+            + quarantine_cooldown_max_jittered(QUARANTINE_INITIAL_COOLDOWN)
+            + Duration::from_secs(1);
         for seed in 120..140u8 {
             detector.record_repair_attempt(&contract(seed), &p, later);
         }
 
         // Both mid_streak and expired_q must have survived zero-streak filler!
-        // One more futile attempt on expired_q advances streak 5 -> 6 (30m).
+        // One more futile attempt on expired_q advances streak 5 -> 6 (30m base,
+        // >= 24m with -20% jitter, strictly > 18m max of 15m base).
         assert!(detector.try_begin_repair_attempt(&expired_q, &p, later, false));
         detector.record_repair_outcome(&expired_q, &p, false, OutcomeEvidence::Verdict, later);
         assert!(
             detector.should_suppress_repair(
                 &expired_q,
                 &p,
-                later + QUARANTINE_INITIAL_COOLDOWN + Duration::from_secs(1),
+                later
+                    + quarantine_cooldown_max_jittered(QUARANTINE_INITIAL_COOLDOWN)
+                    + Duration::from_secs(1),
             ),
             "expired-cooldown quarantine must keep its backoff streak across filler flood"
         );
@@ -1823,7 +1910,9 @@ mod tests {
             tiered.record_repair_attempt(&c_exp, &p, now);
             tiered.record_repair_outcome(&c_exp, &p, false, OutcomeEvidence::Verdict, now);
         }
-        let t_late = now + QUARANTINE_INITIAL_COOLDOWN + Duration::from_secs(1);
+        let t_late = now
+            + quarantine_cooldown_max_jittered(QUARANTINE_INITIAL_COOLDOWN)
+            + Duration::from_secs(1);
         for _ in 0..QUARANTINE_THRESHOLD {
             tiered.record_repair_attempt(&c_act, &p, t_late);
             tiered.record_repair_outcome(&c_act, &p, false, OutcomeEvidence::Verdict, t_late);
@@ -1866,7 +1955,7 @@ mod tests {
         assert_eq!(detector.snapshot().edges_at_threshold, 1);
 
         // Post-cooldown re-probe attempt succeeds (paired productive recovery).
-        let after_cooldown = now + QUARANTINE_INITIAL_COOLDOWN;
+        let after_cooldown = now + quarantine_cooldown_max_jittered(QUARANTINE_INITIAL_COOLDOWN);
         assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
         detector.record_repair_outcome(&key, &p, true, OutcomeEvidence::Verdict, after_cooldown);
 
@@ -1906,11 +1995,12 @@ mod tests {
             detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
         }
 
-        let after_cooldown = now + QUARANTINE_INITIAL_COOLDOWN;
+        let after_cooldown = now + quarantine_cooldown_max_jittered(QUARANTINE_INITIAL_COOLDOWN);
         // First re-probe after cooldown is admitted.
         assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
         // Concurrent or sequential retry while that re-probe is unsettled
-        // (including after ProbeBudgetExhausted / ProbeUnavailable) is suppressed.
+        // (including after ProbeBudgetExhausted / ProbeUnavailable) is suppressed
+        // within REPROBE_INFLIGHT_SUPPRESSION_TTL.
         assert!(detector.should_suppress_repair(&key, &p, after_cooldown));
         assert!(!detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
         detector.record_repair_outcome(
@@ -1921,9 +2011,22 @@ mod tests {
             after_cooldown,
         );
         assert!(!detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
-        // bypass_quarantine = true (verify_soon) is still permitted.
-        assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, true));
-        assert_eq!(detector.snapshot().quarantine_suppressed, 3);
+        assert!(detector.should_suppress_repair(
+            &key,
+            &p,
+            after_cooldown + REPROBE_INFLIGHT_SUPPRESSION_TTL - Duration::from_secs(1),
+        ));
+        // Once REPROBE_INFLIGHT_SUPPRESSION_TTL elapses with no verdict,
+        // suppression MUST expire so another re-probe is admitted (bounded TTL).
+        let after_ttl = after_cooldown + REPROBE_INFLIGHT_SUPPRESSION_TTL;
+        assert!(
+            !detector.should_suppress_repair(&key, &p, after_ttl),
+            "in-flight re-probe suppression must expire after REPROBE_INFLIGHT_SUPPRESSION_TTL"
+        );
+        assert!(detector.try_begin_repair_attempt(&key, &p, after_ttl, false));
+        // bypass_quarantine = true (verify_soon) is still permitted immediately.
+        assert!(detector.try_begin_repair_attempt(&key, &p, after_ttl, true));
+        assert_eq!(detector.snapshot().quarantine_suppressed, 4);
     }
 
     #[test]

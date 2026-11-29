@@ -18048,16 +18048,17 @@ mod tests {
                 );
 
                 // Without a force mark, the next diverged round settles that
-                // attempt (streak=6 -> 30m cooldown) and is suppressed.
+                // attempt (streak=6 -> 30m base, [24m..=36m] with +/-20% jitter)
+                // and is suppressed.
                 assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
-                // After 15m (half of 30m backoff), still suppressed!
+                // After 15m (well inside the 24m lower bound), still suppressed!
                 tokio::time::advance(QUARANTINE_INITIAL_COOLDOWN).await;
                 assert!(
                     report_summary(&mut h, peer, &theirs).await.is_empty(),
-                    "streak=6 must back off to 30m, not 15m"
+                    "streak=6 must back off to 30m base (>= 24m with jitter), not 15m"
                 );
-                // After the full 30m, re-probe heal IS emitted.
-                tokio::time::advance(QUARANTINE_INITIAL_COOLDOWN).await;
+                // After the full 36m (+20% upper bound of 30m), re-probe heal IS emitted.
+                tokio::time::advance(Duration::from_secs(21 * 60)).await;
                 assert_eq!(
                     report_summary(&mut h, peer, &theirs).await,
                     vec![(key, peer)],
