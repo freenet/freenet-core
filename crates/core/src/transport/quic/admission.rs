@@ -262,6 +262,9 @@ impl Refusal {
 pub(crate) struct Admission {
     /// Nanoseconds on the endpoint's clock.
     now: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// The clock when this was created: the gateway's start, which the
+    /// restart join ramp counts from.
+    started_at: u64,
     state: parking_lot::Mutex<State>,
 }
 
@@ -273,6 +276,11 @@ struct State {
     credit: u64,
     /// When the credit was last refilled.
     refilled_at: u64,
+    /// Start of the current one-second window of the gateway restart join
+    /// ramp, and the admissions counted in it. The same tumbling window the
+    /// UDP path uses (`connection_handler::GatewayConnectionRateLimiter`).
+    ramp_window_start: u64,
+    ramp_window_count: u64,
 }
 
 const NANOS_PER_TOKEN: u64 = 1_000_000_000;
@@ -328,10 +336,13 @@ impl Admission {
         let at = now();
         Arc::new(Self {
             now: Box::new(now),
+            started_at: at,
             state: parking_lot::Mutex::new(State {
                 last_admitted: HashMap::new(),
                 credit: CREDIT_CAP,
                 refilled_at: at,
+                ramp_window_start: 0,
+                ramp_window_count: 0,
             }),
         })
     }
@@ -360,6 +371,19 @@ impl Admission {
         {
             return Err(Refusal::ThrottledAddress);
         }
+        // The gateway restart join ramp, shared with the UDP path: at most
+        // `gw_ramp_rate` admissions per one-second window after start.
+        let since_start = now.saturating_sub(self.started_at);
+        if let Some(max_rate) = crate::transport::connection_handler::gw_ramp_rate(since_start) {
+            if since_start.saturating_sub(state.ramp_window_start) >= NANOS_PER_TOKEN {
+                state.ramp_window_start = since_start;
+                state.ramp_window_count = 0;
+            }
+            if state.ramp_window_count >= max_rate {
+                return Err(Refusal::ThrottledGlobal);
+            }
+            state.ramp_window_count += 1;
+        }
         let elapsed = now.saturating_sub(state.refilled_at);
         state.credit = state
             .credit
@@ -367,6 +391,7 @@ impl Admission {
             .min(CREDIT_CAP);
         state.refilled_at = now;
         if state.credit < NANOS_PER_TOKEN {
+            state.ramp_window_count = state.ramp_window_count.saturating_sub(1);
             return Err(Refusal::ThrottledGlobal);
         }
         state.credit -= NANOS_PER_TOKEN;
@@ -391,6 +416,14 @@ impl Admission {
     fn give_back(&self, from: SocketAddr, at: u64, previous: Option<u64>) {
         let mut state = self.state.lock();
         state.credit = state.credit.saturating_add(NANOS_PER_TOKEN).min(CREDIT_CAP);
+        // The ramp slot goes back too, only because this admission never
+        // reached its handshake (the ticket was dropped, not kept), so the
+        // load it was counted for did not happen. The UDP path does not
+        // refund, so native can admit slightly more than UDP's raw count
+        // when such admissions are dropped.
+        if at.saturating_sub(self.started_at) >= state.ramp_window_start {
+            state.ramp_window_count = state.ramp_window_count.saturating_sub(1);
+        }
         if state.last_admitted.get(&from) == Some(&at) {
             match previous {
                 Some(earlier) => {
@@ -414,13 +447,23 @@ impl Admission {
 pub(in crate::transport::quic) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
 
     use super::*;
 
-    fn clock() -> (Arc<AtomicU64>, Arc<Admission>) {
+    /// An admission at the moment its gateway started, with the restart
+    /// join ramp still ahead.
+    fn clock_at_start() -> (Arc<AtomicU64>, Arc<Admission>) {
         let now = Arc::new(AtomicU64::new(1_000_000_000_000));
         let reader = now.clone();
         (now, Admission::new(move || reader.load(Ordering::Relaxed)))
+    }
+
+    /// An admission past the restart join ramp, at the steady-state rate.
+    fn clock() -> (Arc<AtomicU64>, Arc<Admission>) {
+        let (now, admission) = clock_at_start();
+        now.fetch_add(120 * 1_000_000_000, Ordering::Relaxed);
+        (now, admission)
     }
 
     /// A decision as a value, with an admission kept (its handshake started).
@@ -756,5 +799,72 @@ pub(in crate::transport::quic) mod tests {
         assert_eq!(admission.decide_kept(addr(1), true), Verdict::Admit);
         now.fetch_sub(100 * SECOND, Ordering::Relaxed);
         assert_eq!(admission.decide_kept(addr(1), true), Verdict::Admit);
+    }
+
+    /// The gateway restart join ramp applies to native joins as it does to
+    /// UDP ones: fresh addresses offered every 100 ms admit exactly as many
+    /// as the UDP limiter admits over the first 30 s and the first 2 min.
+    #[test]
+    fn native_admissions_follow_the_udp_restart_ramp() {
+        use crate::simulation::VirtualTime;
+        use crate::transport::connection_handler::GatewayConnectionRateLimiter;
+
+        let (now, admission) = clock_at_start();
+        let time = VirtualTime::new();
+        let mut udp = GatewayConnectionRateLimiter::new(time.clone(), None);
+        let start = now.load(Ordering::Relaxed);
+        let (mut native_admitted, mut udp_admitted) = (0u64, 0u64);
+        let mut at_30s = (0, 0);
+        let mut next_port = 1u16;
+        let step = SECOND / 10;
+        for tick in 0..=1250u64 {
+            if tick == 300 {
+                at_30s = (native_admitted, udp_admitted);
+            }
+            now.store(start + tick * step, Ordering::Relaxed);
+            time.advance(Duration::from_nanos(tick.min(1) * step));
+            for _ in 0..40 {
+                // A new address each attempt, so only the global limits bind.
+                next_port = next_port.wrapping_add(1).max(1);
+                let from =
+                    SocketAddr::from(([198, 51, 100, (next_port % 250) as u8 + 1], next_port));
+                if admission.decide_kept(from, true) == Verdict::Admit {
+                    native_admitted += 1;
+                }
+                if udp.try_accept() {
+                    udp_admitted += 1;
+                }
+            }
+            if tick == 1200 {
+                assert_eq!(
+                    (native_admitted, udp_admitted),
+                    (150 + 90 * 20, 150 + 90 * 20),
+                    "first 2 minutes"
+                );
+            }
+        }
+        assert_eq!(at_30s, (150, 150), "first 30 seconds");
+    }
+
+    /// An admission dropped before its handshake gives its ramp slot back;
+    /// a kept one does not.
+    #[test]
+    fn a_dropped_ticket_gives_the_ramp_slot_back() {
+        let (_now, admission) = clock_at_start();
+        let tickets: Vec<_> = (1..=5)
+            .map(|p| admission.decide(addr(p), true).expect("within the ramp"))
+            .collect();
+        assert_eq!(
+            admission.decide_kept(addr(100), true),
+            Verdict::ThrottledGlobal
+        );
+        drop(tickets);
+        for p in 101..=105 {
+            assert_eq!(admission.decide_kept(addr(p), true), Verdict::Admit);
+        }
+        assert_eq!(
+            admission.decide_kept(addr(106), true),
+            Verdict::ThrottledGlobal
+        );
     }
 }

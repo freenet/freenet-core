@@ -222,6 +222,19 @@ const GW_RAMP_PHASE2_DURATION: Duration = Duration::from_secs(120);
 const GW_RAMP_PHASE1_RATE: u64 = 5;
 const GW_RAMP_PHASE2_RATE: u64 = 20;
 
+/// The gateway restart join ramp: the most joins per second a gateway admits
+/// `elapsed_nanos` after it started, `None` once the ramp is over. Shared by
+/// the UDP path and the native admission (`quic::admission`).
+pub(crate) fn gw_ramp_rate(elapsed_nanos: u64) -> Option<u64> {
+    if elapsed_nanos < GW_RAMP_PHASE1_DURATION.as_nanos() as u64 {
+        Some(GW_RAMP_PHASE1_RATE)
+    } else if elapsed_nanos < GW_RAMP_PHASE2_DURATION.as_nanos() as u64 {
+        Some(GW_RAMP_PHASE2_RATE)
+    } else {
+        None
+    }
+}
+
 /// Duration to keep outdated peer entries before cleanup.
 /// Peers with incompatible protocol versions are ignored for this duration.
 const OUTDATED_PEER_EXPIRY: Duration = Duration::from_secs(600);
@@ -2548,7 +2561,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
 /// Prevents thundering herd when a gateway restarts and all peers reconnect
 /// simultaneously. Uses a 1-second tumbling window to count accepted connections
 /// and compares against a rate that ramps up over time since gateway start.
-struct GatewayConnectionRateLimiter<T: TimeSource> {
+pub(in crate::transport) struct GatewayConnectionRateLimiter<T: TimeSource> {
     /// Real-clock timestamp (`time_source`) captured when the gateway started listening.
     real_start_nanos: u64,
     /// Simulation `VirtualTime` timestamp at gateway start, when a sim override clock is present.
@@ -2569,7 +2582,7 @@ struct GatewayConnectionRateLimiter<T: TimeSource> {
 }
 
 impl<T: TimeSource> GatewayConnectionRateLimiter<T> {
-    fn new(time_source: T, virtual_clock: Option<VirtualTime>) -> Self {
+    pub(in crate::transport) fn new(time_source: T, virtual_clock: Option<VirtualTime>) -> Self {
         let real_start_nanos = time_source.now_nanos();
         let virtual_start_nanos = virtual_clock.as_ref().map(|v| v.now_nanos());
         Self {
@@ -2616,18 +2629,11 @@ impl<T: TimeSource> GatewayConnectionRateLimiter<T> {
 
     /// Returns the maximum connections/second allowed based on time since gateway start.
     fn current_rate_limit(&self) -> Option<u64> {
-        let elapsed = self.effective_elapsed_nanos();
-        if elapsed < GW_RAMP_PHASE1_DURATION.as_nanos() as u64 {
-            Some(GW_RAMP_PHASE1_RATE)
-        } else if elapsed < GW_RAMP_PHASE2_DURATION.as_nanos() as u64 {
-            Some(GW_RAMP_PHASE2_RATE)
-        } else {
-            None // Unlimited
-        }
+        gw_ramp_rate(self.effective_elapsed_nanos())
     }
 
     /// Check if a new connection should be accepted. Returns true if allowed.
-    fn try_accept(&mut self) -> bool {
+    pub(in crate::transport) fn try_accept(&mut self) -> bool {
         let Some(max_rate) = self.current_rate_limit() else {
             return true; // Unlimited phase
         };
