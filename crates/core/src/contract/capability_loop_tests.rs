@@ -251,6 +251,21 @@ async fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out waiting for: {label}");
 }
 
+/// Advance the paused clock in 100 ms steps until `cond` holds, then stop at
+/// that instant. For a wake-up's FIRST fire, which lands at a random point in
+/// 5s..65s: a fixed sleep long enough to cover the latest draw also runs the
+/// SECOND fire (at least 60s after the first) whenever the first draw was
+/// early, which makes an exact count of runs fail about 1 time in 400.
+async fn advance_until(label: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..700 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out advancing the clock for: {label}");
+}
+
 #[allow(clippy::wildcard_enum_match_arm)]
 fn answer(event: ContractHandlerEvent) -> Result<Vec<OutboundDelegateMsg>, String> {
     match event {
@@ -1352,8 +1367,8 @@ async fn a_sub_floor_interval_fires_no_faster_than_the_floor() {
 #[tokio::test(start_paused = true)]
 async fn revoking_stops_wakeups_and_a_new_grant_rearms_them() {
     // Fixed jitter draws: the counts below assume the first fire lands inside
-    // 66 s and the next ones at least 60 s apart, true for any draw but the
-    // exact-count assertions are easier to trust with a fixed one.
+    // 66 s and the next one does not (an early first draw would otherwise put
+    // the second inside the sleep), which only a fixed draw guarantees.
     let _seed = crate::config::GlobalRng::seed_guard(0x5eed_0001);
     let caps = paused_caps(BudgetLimits::default());
     let key = granted_with_wakeups(&caps, &[("hb", 60)], b"p", 42);
@@ -1383,7 +1398,7 @@ async fn revoking_stops_wakeups_and_a_new_grant_rearms_them() {
         },
         true,
     );
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the re-armed wake-up", || lp.wakeup_runs().len() == 2).await;
     lp.sync().await;
     assert_eq!(lp.wakeup_runs().len(), 2, "re-armed by the grant");
 }
@@ -1466,7 +1481,7 @@ async fn wakeups_are_rearmed_at_node_start() {
         CapabilityPrompter::answering(None),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the wake-up", || !lp.wakeup_runs().is_empty()).await;
     lp.sync().await;
     assert_eq!(lp.wakeup_runs(), vec![(key, b"p".to_vec())]);
 }
@@ -1521,7 +1536,7 @@ async fn a_record_written_without_wakeups_is_refreshed_from_the_code_at_start() 
         vec![(key.clone(), full_code)],
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the wake-up", || !lp.wakeup_runs().is_empty()).await;
     lp.sync().await;
     assert_eq!(lp.wakeup_runs(), vec![(key, b"p".to_vec())]);
 }
@@ -1701,7 +1716,10 @@ async fn a_hop_from_a_background_run_does_no_unbudgeted_network_work() {
         CapabilityPrompter::answering(None),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the wake-up run", || {
+        !lp.observations.lock().unwrap().is_empty()
+    })
+    .await;
     lp.sync().await;
     wait_until("the wake-up run's last leg", || {
         lp.observations.lock().unwrap().len() >= 4
