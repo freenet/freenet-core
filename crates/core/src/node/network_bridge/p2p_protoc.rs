@@ -7327,23 +7327,23 @@ pub(crate) mod tests {
         );
     }
 
-    /// #4359 wiring pin (MUST-FIX 2). The only behavioral unit tests for the
-    /// Wiring pin for `BroadcastCoalescer` in `P2pConnManager::run_event_loop`:
-    /// verifies that the event loop arms `broadcast_coalescer.next_deadline()`
-    /// inside `zombie_sweep::next_wake`, drains at most one due entry via
-    /// `broadcast_coalescer.drain_one_due`, and on `NodeEvent::BroadcastStateChange`
-    /// captures `#5147` coverage (`broadcast_coverage.take(key.id())`) BEFORE
-    /// `broadcast_coalescer.submit(...)` and passes `Some(pending.origin)` into
-    /// `handle_broadcast_state_change`.
+    /// Wiring pin for `BroadcastCoalescer` in
+    /// `P2pConnManager::run_event_listener_with_transport`: verifies that the
+    /// event loop arms `broadcast_coalescer.next_deadline()` inside
+    /// `zombie_sweep::next_wake`, drains at most one due entry via
+    /// `broadcast_coalescer.drain_one_due` passing `Some(pending.origin)`, and
+    /// on `NodeEvent::BroadcastStateChange` captures `#5147` coverage
+    /// (`broadcast_coverage.take(key.id())`) on both the banned and normal
+    /// branches BEFORE `broadcast_coalescer.submit(...)` and passes
+    /// `Some(pending.origin)` into `handle_broadcast_state_change`.
     #[test]
     fn broadcast_coalescer_event_loop_wiring_pin() {
         const SOURCE: &str = include_str!("p2p_protoc.rs");
-        // Slice only the production code (before the test modules at the end
-        // of p2p_protoc.rs) so this test's own string literals cannot satisfy
-        // its assertions.
-        let prod = SOURCE
-            .split("\n#[cfg(test)]\nmod ring_transport_desync_tests")
-            .next()
+        // Slice strictly before the test modules at the end of p2p_protoc.rs
+        // using `split_once` (so a renamed delimiter fails instead of silently
+        // returning the whole file).
+        let (prod, _) = SOURCE
+            .split_once("\n#[cfg(test)]\nmod ring_transport_desync_tests")
             .expect("p2p_protoc.rs must contain test modules");
 
         let wake_pos = prod
@@ -7356,6 +7356,15 @@ pub(crate) mod tests {
             wake_pos < drain_pos,
             "next_deadline() wake arm must precede drain_one_due() in the event loop"
         );
+        let drain_end = prod[drain_pos..]
+            .find(".await;")
+            .map(|rel| drain_pos + rel)
+            .expect("drain_one_due block must await handle_broadcast_state_change");
+        let drain_block = &prod[drain_pos..drain_end];
+        assert!(
+            drain_block.contains("Some(pending.origin)"),
+            "drain_one_due flush must pass Some(pending.origin) to handle_broadcast_state_change"
+        );
 
         let arm_anchor = "NodeEvent::BroadcastStateChange {";
         let arm_start = prod
@@ -7367,15 +7376,21 @@ pub(crate) mod tests {
             .expect("NodeEvent::SyncStateToPeer arm missing after BroadcastStateChange");
         let arm = &prod[arm_start..arm_end];
 
-        let take_pos = arm
-            .find("op_manager.broadcast_coverage.take(key.id())")
-            .expect("BroadcastStateChange arm must capture #5147 coverage at arrival");
         let submit_pos = arm
             .find("broadcast_coalescer.submit(")
             .expect("BroadcastStateChange arm must route through broadcast_coalescer.submit");
+        let take_positions: Vec<usize> = arm
+            .match_indices("op_manager.broadcast_coverage.take(key.id())")
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(
+            take_positions.len(),
+            2,
+            "BroadcastStateChange arm must capture #5147 coverage on both banned and normal branches"
+        );
         assert!(
-            take_pos < submit_pos,
-            "broadcast_coverage.take(key.id()) must run BEFORE broadcast_coalescer.submit"
+            take_positions.iter().all(|&pos| pos < submit_pos),
+            "every broadcast_coverage.take(key.id()) must run BEFORE broadcast_coalescer.submit"
         );
         assert!(
             arm.contains("Some(pending.origin)"),
@@ -7383,6 +7398,7 @@ pub(crate) mod tests {
         );
     }
 
+    /// #4359 wiring pin (MUST-FIX 2). The only behavioral unit tests for the
     /// deferred-broadcast feature exercise the emit-core in isolation; they do
     /// NOT drive `handle_broadcast_state_change`, so deleting the production
     /// stash/take calls would re-open the bug with zero failing behavioral

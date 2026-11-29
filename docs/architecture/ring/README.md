@@ -93,7 +93,7 @@ The `ConnectionManager` maintains peer connections organized by location:
 
 **Limits:**
 - MIN_CONNECTIONS: 25 (always accept below this)
-- MAX_CONNECTIONS: 200 (reject above this)
+- MAX_CONNECTIONS: 64 for regular peers, 200 for gateways (reject above this)
 
 **Code reference:** `crates/core/src/ring/connection_manager.rs:23-45`
 
