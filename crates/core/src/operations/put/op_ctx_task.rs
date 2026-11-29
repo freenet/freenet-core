@@ -1126,7 +1126,7 @@ async fn try_summary_first_put(
     )
     .await
     {
-        Ok(v) => v,
+        Ok((v, _stored)) => v,
         Err(err) => {
             tracing::debug!(
                 tx = %client_tx,
@@ -2640,7 +2640,7 @@ where
     // with the queue-full error, which `run_relay_put` answers upstream with
     // `PUT_RELAY_OVERLOADED_CAUSE`, so the originator tries its next peer
     // (ANT-2026-K0YQ8CG4). Nothing below runs without a stored copy.
-    let merged_value = relay_put_store_locally(
+    let (merged_value, stored_here) = relay_put_store_locally(
         op_manager,
         incoming_tx,
         key,
@@ -2652,9 +2652,8 @@ where
         put_store_cause(originator_loopback),
     )
     .await?;
-    // Reaching here means the store above succeeded (it returns early
-    // otherwise); the forward-failure decision requires it.
-    let stored_here = true;
+    // `stored_here` is the store's own outcome: false when the experiment-only
+    // scatter-disabled path returned Ok without storing a copy.
 
     // #5458: the contract is now durably stored on this node, independent of
     // whatever happens to the downstream forward below. On the
@@ -3661,7 +3660,7 @@ async fn relay_put_store_locally(
     // attribution: deriving the cause from it would silently re-label the
     // counter the first time a lane is re-tuned. Telemetry only.
     cause: crate::ring::HostingCause,
-) -> Result<WrappedState, OpError> {
+) -> Result<(WrappedState, bool), OpError> {
     // EXPERIMENT-ONLY (findability_probe): suppress the every-hop PUT store so
     // the copy lands ONLY at the routing terminus (stored there explicitly by
     // `relay_put_finalize_scatter_disabled_store`). Return the value unmerged —
@@ -3669,7 +3668,7 @@ async fn relay_put_store_locally(
     // NOT for ship. See operations::findability_probe.
     #[cfg(any(test, feature = "testing"))]
     if crate::operations::findability_probe::scatter_disabled() {
-        return Ok(value);
+        return Ok((value, false));
     }
     let (merged_value, _state_changed) = match super::put_contract(
         op_manager,
@@ -3804,7 +3803,7 @@ async fn relay_put_store_locally(
         }
     }
 
-    Ok(merged_value)
+    Ok((merged_value, true))
 }
 
 /// Fire-and-forget a replication-only `PutMsg::Request` to `next_addr`
@@ -5086,7 +5085,7 @@ where
         upstream_addr,
     );
     let store_priority = put_store_priority(originator_loopback);
-    let merged_value = relay_put_store_locally(
+    let (merged_value, _stored) = relay_put_store_locally(
         op_manager,
         incoming_tx,
         key,
@@ -6599,11 +6598,17 @@ mod tests {
             4
         );
         assert!(!step3.contains("relay_put_finalize_local("));
-        let helper = src
-            .find("\nasync fn relay_put_finalize_after_forward_failure(")
-            .unwrap();
-        let body = &src[helper..helper + 600];
-        assert!(body.contains("record_put_finalized_local_after_forward_failure()"));
+        let body = crate::operations::route_attempt::driver_test_support::production_fn_body(
+            src,
+            "async fn relay_put_finalize_after_forward_failure(",
+        );
+        let code: String = crate::contract::source_pin_util::strip_comments(body)
+            .split_whitespace()
+            .collect();
+        assert!(
+            code.contains("relay_admission::record_put_finalized_local_after_forward_failure();"),
+            "the helper must record the finalized-local outcome as a statement"
+        );
     }
 
     /// Issue #4251 follow-up: the PUT relay wrappers must mirror the UPDATE
@@ -13407,5 +13412,233 @@ mod overloaded_first_hop_failover_tests {
             !advance.contains("tokio::time::Instant"),
             "the budget clock must not be tokio's"
         );
+    }
+}
+
+/// Behavioural and pin tests for the relay's decision after a failed forward:
+/// the real `drive_relay_put` against a scripted event loop.
+#[cfg(test)]
+mod relay_forward_failure_tests {
+    use super::*;
+    use crate::message::MessageStats;
+    use crate::operations::route_attempt::driver_test_support::{
+        op_manager_with_peers, production_fn_body,
+    };
+
+    const REJECTION: &str = "contract rejected the state";
+
+    /// What the next hop does with the forwarded request.
+    #[derive(Clone, Copy)]
+    enum Downstream {
+        /// The connection to the hop is lost.
+        Lost,
+        /// The hop answers `PutMsg::Error` with a contract rejection.
+        Rejects,
+    }
+
+    struct RelayRun {
+        result: Result<(), OpError>,
+        /// Messages the relay addressed to its upstream peer.
+        upstream: Vec<NetMessage>,
+        forwarded: usize,
+    }
+
+    /// Clears the thread-local scatter-disable flag even when a test panics.
+    struct ScatterGuard;
+    impl Drop for ScatterGuard {
+        fn drop(&mut self) {
+            crate::operations::findability_probe::set_scatter_disabled(false);
+        }
+    }
+
+    async fn run_relay(label: &str, scatter_disabled: bool, downstream: Downstream) -> RelayRun {
+        let (op_manager, mut rx, peers, _guards) = op_manager_with_peers(label, 4).await;
+        let peer_addrs: HashSet<SocketAddr> =
+            peers.iter().filter_map(|p| p.socket_addr()).collect();
+        let upstream_addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let tx = Transaction::new::<PutMsg>();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<(
+            Option<SocketAddr>,
+            NetMessage,
+        )>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut held_open = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                let is_put = msg.id().transaction_type() == crate::message::TransactionType::Put;
+                if is_put {
+                    log.lock().push((target, msg.clone()));
+                }
+                let to_hop = target.is_some_and(|t| peer_addrs.contains(&t));
+                if is_put && to_hop && *msg.id() == tx {
+                    match downstream {
+                        Downstream::Lost => {
+                            let peer = target.unwrap();
+                            let _ = reply_tx.try_send(WaiterReply::PeerDisconnected { peer });
+                        }
+                        Downstream::Rejects => {
+                            let _ = reply_tx.try_send(WaiterReply::Reply(NetMessage::from(
+                                PutMsg::Error {
+                                    id: tx,
+                                    cause: REJECTION.to_string(),
+                                },
+                            )));
+                        }
+                    }
+                } else {
+                    held_open.push(reply_tx);
+                }
+            }
+        });
+        crate::operations::findability_probe::set_scatter_disabled(scatter_disabled);
+        let _guard = ScatterGuard;
+        let conn_manager = crate::operations::test_utils::MockNetworkBridge::new();
+        let result = drive_relay_put(
+            &op_manager,
+            &conn_manager,
+            tx,
+            crate::operations::test_utils::make_test_contract(label.as_bytes()),
+            RelatedContracts::default(),
+            WrappedState::new(vec![7, 7, 7]),
+            3,
+            HashSet::new(),
+            upstream_addr,
+        )
+        .await;
+        tokio::task::yield_now().await;
+        let seen = seen.lock();
+        RelayRun {
+            result,
+            upstream: seen
+                .iter()
+                .filter(|(t, _)| *t == Some(upstream_addr))
+                .map(|(_, m)| m.clone())
+                .collect(),
+            forwarded: seen
+                .iter()
+                .filter(|(t, m)| {
+                    *t != Some(upstream_addr)
+                        && matches!(m, NetMessage::V1(NetMessageV1::Put(PutMsg::Request { .. })))
+                })
+                .count(),
+        }
+    }
+
+    fn is_response(msg: &NetMessage) -> bool {
+        matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Put(PutMsg::Response { .. }))
+        )
+    }
+
+    fn is_error(msg: &NetMessage) -> bool {
+        matches!(msg, NetMessage::V1(NetMessageV1::Put(PutMsg::Error { .. })))
+    }
+
+    /// A relay that stored the contract and loses its forward answers as the
+    /// storer, and counts it. Control for the unstored case below: the same
+    /// script must reach the forward.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_that_stored_and_lost_its_forward_reports_success() {
+        let before =
+            crate::operations::relay_admission::put_finalized_local_after_forward_failure_total();
+        let run = run_relay("relay-stored-lost", false, Downstream::Lost).await;
+        assert!(run.forwarded >= 1, "the relay must forward to a next hop");
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert!(
+            run.upstream.iter().any(is_response),
+            "success goes upstream"
+        );
+        assert!(!run.upstream.iter().any(is_error));
+        // The counter is process-wide: other tests may add, none may remove.
+        let after =
+            crate::operations::relay_admission::put_finalized_local_after_forward_failure_total();
+        assert!(
+            after > before,
+            "a lost forward after a store must be counted"
+        );
+    }
+
+    /// A relay that did NOT store (scatter-disabled experiment path returns Ok
+    /// without a copy) and then loses its forward has nothing to report as the
+    /// storer: the error bubbles.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_that_did_not_store_and_lost_its_forward_bubbles_an_error() {
+        let run = run_relay("relay-unstored-lost", true, Downstream::Lost).await;
+        assert!(run.forwarded >= 1, "the relay must forward to a next hop");
+        assert!(
+            run.result.is_err() || run.upstream.iter().any(is_error),
+            "no stored copy: the lost forward must surface as an error"
+        );
+        assert!(
+            !run.upstream.iter().any(is_response),
+            "a relay without a copy must not report success"
+        );
+    }
+
+    /// A relay that stored, whose router-picked next hop answers with a
+    /// contract rejection, passes the rejection upstream.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stored_relay_still_bubbles_a_contract_rejection_from_a_router_pick() {
+        let run = run_relay("relay-stored-rejected", false, Downstream::Rejects).await;
+        assert!(run.forwarded >= 1, "the relay must forward to a next hop");
+        assert!(
+            run.upstream.iter().any(is_error),
+            "the rejection must reach upstream: {:?} {:?}",
+            run.result,
+            run.upstream.len()
+        );
+        assert!(!run.upstream.iter().any(is_response));
+    }
+
+    /// The `OtherError` decision site passes the hop-override input, so a
+    /// router-pick hop keeps bubbling rejections.
+    #[test]
+    fn other_error_site_passes_hop_overridden() {
+        let body = production_fn_body(
+            include_str!("op_ctx_task.rs"),
+            "async fn drive_relay_put<CB>(",
+        );
+        let code: String = crate::contract::source_pin_util::strip_comments(body)
+            .split_whitespace()
+            .collect();
+        assert_eq!(
+            code.matches(
+                "put_forward_failure_finalizes_locally(stored_here,hop_overridden,PutForwardFailure::OtherError,)"
+            )
+            .count(),
+            1,
+            "the OtherError site must pass stored_here and hop_overridden"
+        );
+    }
+
+    /// The streaming relay records the lost-forward outcome in both lost
+    /// arms (reply channel closed, reply timed out).
+    #[test]
+    fn streaming_relay_lost_arms_both_record_the_counter() {
+        let body = production_fn_body(
+            include_str!("op_ctx_task.rs"),
+            "async fn drive_relay_put_streaming<CB>(",
+        );
+        let code: String = crate::contract::source_pin_util::strip_comments(body)
+            .split_whitespace()
+            .collect();
+        assert_eq!(
+            code.matches("relay_admission::record_put_finalized_local_after_forward_failure();")
+                .count(),
+            2
+        );
+    }
+
+    /// The router snapshot is populated from the counter.
+    #[test]
+    fn router_snapshot_is_populated_from_the_counter() {
+        let code: String =
+            crate::contract::source_pin_util::strip_comments(include_str!("../../ring.rs"))
+                .split_whitespace()
+                .collect();
+        assert!(code.contains(
+            "snapshot.put_finalized_local_after_forward_failure_total=Some(crate::operations::relay_admission::put_finalized_local_after_forward_failure_total(),);"
+        ));
     }
 }
