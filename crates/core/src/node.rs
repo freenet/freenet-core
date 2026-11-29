@@ -4337,11 +4337,11 @@ pub(crate) fn full_summaries_message(
 /// hash-first exchange must not cost convergence, so there is exactly one
 /// implementation of "we decided this peer is stale, now fix it".
 ///
-/// `peer_key` is the stable identity of `source`, carried in solely so the
-/// shadow-mode futile-repair detector can attribute the attempt to the same
-/// (contract, peer) edge the outcome is later observed on
-/// (`crate::ring::futile_repair`). It gates nothing: a `None` here suppresses
-/// only the diagnostic recording, never a heal.
+/// `peer_key` is the stable identity of `source`, used by the futile-repair
+/// detector (`crate::ring::futile_repair`) to attribute repair attempts and
+/// apply quarantine suppression on the same `(contract, peer)` edge where
+/// outcomes are observed. A `None` here fails open (suppresses neither heals
+/// nor diagnostics for unknown peers).
 async fn emit_stale_peer_syncs(
     op_manager: &Arc<OpManager>,
     source: std::net::SocketAddr,
@@ -4399,6 +4399,30 @@ async fn emit_stale_peer_syncs(
             );
             continue;
         }
+        // #5153: suppress anti-entropy heals on quarantined (contract, peer)
+        // edges whose consecutive repairs never converged, unless verify-soon
+        // has an active force mark for our own originated write. Fast-path
+        // check BEFORE `get_contract_state` avoids contract-handler IPC and
+        // preserves `emit_budget` for healthy edges.
+        let force_verify_soon = peer_key.is_some_and(|pk| {
+            op_manager
+                .verify_soon
+                .has_forced(&contract, pk, op_manager.ring.time_source.now())
+        });
+        if let Some(pk) = peer_key
+            && !force_verify_soon
+            && op_manager
+                .interest_manager
+                .should_suppress_futile_repair(&contract, pk)
+        {
+            tracing::debug!(
+                %contract,
+                stale_peer = %source,
+                phase = "interest_sync_futile_quarantine_skip",
+                "skipping summary-mismatch sync for quarantined futile-repair edge"
+            );
+            continue;
+        }
         let Some(state) = get_contract_state(op_manager, &contract).await else {
             tracing::trace!(
                 contract = %contract,
@@ -4406,23 +4430,31 @@ async fn emit_stale_peer_syncs(
             );
             continue;
         };
-        // Count this contract against the emit budget: it has local state and
-        // is not banned, so we are about to emit a SyncStateToPeer event for
-        // it. Increment before the emit so a channel-full drop still consumes
-        // the budget — the dropped event is retried next cycle exactly like an
-        // over-cap one.
-        emitted += 1;
-        // SHADOW MODE (futile-repair detector, `crate::ring::futile_repair`).
-        // Recorded HERE — past the ban and no-local-state gates and inside the
-        // budget — because those three skips mean no repair was sent. Charging
-        // the edge for a heal we never emitted would make the detector measure
-        // our own emit budget rather than whether repair works. Pure
-        // accounting: no gate, no early return, no behaviour change.
-        if let Some(pk) = peer_key {
-            op_manager
-                .interest_manager
-                .record_repair_attempt(&contract, pk);
+        // Atomically check quarantine and record the repair attempt AFTER
+        // `get_contract_state().await` (past ban, quarantine, no-local-state,
+        // and emit-budget gates) to close the TOCTOU window between concurrent
+        // `Summaries` handlers racing to emit a post-cooldown re-probe.
+        if let Some(pk) = peer_key
+            && !op_manager.interest_manager.try_record_repair_attempt(
+                &contract,
+                pk,
+                force_verify_soon,
+            )
+        {
+            tracing::debug!(
+                %contract,
+                stale_peer = %source,
+                phase = "interest_sync_futile_quarantine_race_skip",
+                "skipping summary-mismatch sync for quarantined futile-repair edge (in-flight re-probe)"
+            );
+            continue;
         }
+        // Count this contract against the emit budget: it has local state and
+        // is not banned or quarantined, so we are about to emit a
+        // SyncStateToPeer event for it. Increment before the emit so a
+        // channel-full drop still consumes the budget: the dropped event is
+        // retried next cycle exactly like an over-cap one.
+        emitted += 1;
         // Fires per stale-peer detection during interest sync, which is
         // dominant on hot contracts. Diagnostic-grade rather than
         // user-actionable; keep accessible via RUST_LOG=…=debug.
@@ -4756,6 +4788,48 @@ async fn handle_interest_sync_message(
                     entries.rotate_left(start);
                     entries.truncate(MAX_SUMMARY_ENTRIES_PER_MESSAGE);
                 }
+                // #5153 prerequisite 2: make the per-message staleness-probe
+                // budget position-independent for contracts with an unsettled
+                // repair attempt. Without this, padding a `Summaries` message
+                // with 32 novel-byte entries puts later stuck contracts into
+                // `OutcomeEvidence::ProbeBudgetExhausted` indefinitely so they
+                // can never advance toward quarantine. Deduplicate by wire hash
+                // (`entry.hash`) so neither repeated entries nor k-way FNV-1a
+                // hash collisions can multiply probes ahead of other pending
+                // contracts, and rotate whenever `pending_entries.len() > 1` so
+                // wire order cannot deterministically pin a stuck contract past
+                // the 32-probe cap even under hash collisions.
+                let pending_repair = op_manager.interest_manager.pending_repair_contracts(&pk);
+                if !pending_repair.is_empty() {
+                    let mut pending_entries = Vec::new();
+                    let mut other_entries = Vec::with_capacity(entries.len());
+                    let mut seen_pending_hashes: HashSet<u32> = HashSet::new();
+                    for entry in entries {
+                        let is_first_pending = entry.summary_bytes.is_some()
+                            && !seen_pending_hashes.contains(&entry.hash)
+                            && op_manager
+                                .interest_manager
+                                .lookup_by_hash(entry.hash)
+                                .into_iter()
+                                .any(|c| {
+                                    op_manager.interest_manager.has_local_interest(&c)
+                                        && pending_repair.contains(&c)
+                                });
+                        if is_first_pending {
+                            seen_pending_hashes.insert(entry.hash);
+                            pending_entries.push(entry);
+                        } else {
+                            other_entries.push(entry);
+                        }
+                    }
+                    if pending_entries.len() > 1 {
+                        let start =
+                            crate::config::GlobalRng::random_range(0..pending_entries.len());
+                        pending_entries.rotate_left(start);
+                    }
+                    pending_entries.extend(other_entries);
+                    entries = pending_entries;
+                }
                 // Charged per ENTRY rather than per contract, as the pre-#5338
                 // cap was: a hash collision makes one entry fetch for several
                 // contracts, so this is the same slight under-count it always
@@ -4820,7 +4894,7 @@ async fn handle_interest_sync_message(
                         // differ byte-wise; ask the contract itself whether we
                         // hold state the peer lacks. See
                         // `summary_indicates_stale_peer`.
-                        // SHADOW MODE (futile-repair detector). What the
+                        // Futile-repair detector (`crate::ring::futile_repair`). What the
                         // `is_stale` below actually RESTS ON. `is_stale` is the
                         // right heal decision in all three cases, but only one
                         // of them is evidence about convergence: the other two
@@ -4945,11 +5019,11 @@ async fn handle_interest_sync_message(
                             _ => false,
                         };
 
-                        // SHADOW MODE (futile-repair detector,
-                        // `crate::ring::futile_repair`). This is the OUTCOME
-                        // observation: a two-sided comparison — both sides
-                        // reported a real summary — that settles whatever heal
-                        // we last sent on this edge. Gated on two-sidedness
+                        // Futile-repair detector (`crate::ring::futile_repair`).
+                        // This is the OUTCOME observation: a two-sided
+                        // comparison (both sides reported a real summary) that
+                        // settles whatever heal we last sent on this edge and
+                        // updates quarantine state. Gated on two-sidedness
                         // because a one-sided comparison is not a verdict about
                         // convergence; the `(None, Some(_))` and `_` arms above
                         // return `false` for "no basis to heal", not for
@@ -4960,7 +5034,7 @@ async fn handle_interest_sync_message(
                         // whole detector: it is what separates a repair that
                         // failed to converge from one that worked. `evidence`
                         // is what keeps the two conservative defaults out of
-                        // that number. Pure accounting, no behaviour change.
+                        // that number.
                         if our_summary.is_some() && their_summary.is_some() {
                             op_manager
                                 .interest_manager
@@ -5471,13 +5545,13 @@ async fn handle_interest_sync_message(
                                 let is_stale = crate::ring::interest::summary_indicates_stale_peer(
                                     &ours, &ours, None,
                                 );
-                                // SHADOW MODE (futile-repair detector,
-                                // `crate::ring::futile_repair`). Two-sided by
-                                // construction: the digest PROVED the peer's
-                                // summary bytes are ours, so this settles an
-                                // outstanding heal on the edge exactly as the
+                                // Futile-repair detector (`crate::ring::futile_repair`).
+                                // Two-sided by construction: the digest PROVED
+                                // the peer's summary bytes are ours, so this
+                                // settles an outstanding heal (and lifts any
+                                // active quarantine) on the edge exactly as the
                                 // `Summaries` arm does. `NeedBytes` deliberately
-                                // records nothing — it defers to the full-bytes
+                                // records nothing: it defers to the full-bytes
                                 // `Summaries` reply, which observes there, so
                                 // one divergence is never counted twice.
                                 //
@@ -5486,8 +5560,7 @@ async fn handle_interest_sync_message(
                                 // called on byte-identical operands here, which
                                 // short-circuits before any delta probe, so no
                                 // probe budget is consulted and no default can
-                                // be taken. Pure accounting, no behaviour
-                                // change.
+                                // be taken.
                                 op_manager.interest_manager.record_repair_outcome(
                                     &contract,
                                     &pk,
@@ -12824,7 +12897,7 @@ mod tests {
                     .expect("stale-contract emission loop not found");
             let window = &SOURCE[start..fn_end];
 
-            let record = window.find("record_repair_attempt(").expect(
+            let record = window.find("try_record_repair_attempt(").expect(
                 "the futile-repair attempt is no longer recorded in the heal \
                  emission loop — the detector cannot pair an outcome with an \
                  attempt that was never recorded",
@@ -12839,12 +12912,12 @@ mod tests {
                     "a banned contract is skipped, not healed",
                 ),
                 (
-                    "Skipping stale-peer sync",
-                    "a contract with no local state is skipped, not healed",
+                    "should_suppress_futile_repair",
+                    "a quarantined futile-repair edge is skipped, not healed",
                 ),
                 (
-                    "emitted += 1;",
-                    "the attempt must be counted with the emission it belongs to",
+                    "Skipping stale-peer sync",
+                    "a contract with no local state is skipped, not healed",
                 ),
             ] {
                 let gate_pos = window.find(gate).unwrap_or_else(|| {
@@ -12852,11 +12925,19 @@ mod tests {
                 });
                 assert!(
                     gate_pos < record,
-                    "record_repair_attempt must come AFTER `{gate}`: {why}, so \
+                    "try_record_repair_attempt must come AFTER `{gate}`: {why}, so \
                      charging the edge for it makes the futile-repair detector \
                      measure our own emit budget instead of whether repair works"
                 );
             }
+            let emitted_pos = window
+                .find("emitted += 1;")
+                .expect("heal-loop gate `emitted += 1;` not found: update this pin");
+            assert!(
+                record < emitted_pos,
+                "emitted += 1 must come AFTER try_record_repair_attempt so a \
+                 quarantine-suppressed edge never consumes emit_budget"
+            );
         }
 
         /// Source-scrape pin: the outcome sites must pass the COMPARISON
@@ -17768,19 +17849,19 @@ mod tests {
             }
         }
 
-        /// End-to-end wiring for the SHADOW-MODE futile-repair detector
-        /// (`crate::ring::futile_repair`).
+        /// End-to-end wiring for the futile-repair detector and quarantine
+        /// (`crate::ring::futile_repair`, `#5153`).
         ///
-        /// The detector's whole claim is that it measures an OUTCOME — whether
-        /// this node's repair actually made the edge converge — rather than
-        /// how much repair traffic there is. These tests drive the REAL
-        /// `handle_interest_sync_message` and hold the attempt count fixed
-        /// while varying only what the peer reports back, so a detector that
-        /// counted attempts (or scored every outcome as failure) cannot pass
-        /// them.
+        /// The detector's whole claim is that it measures an OUTCOME (whether
+        /// this node's repair actually made the edge converge) rather than how
+        /// much repair traffic there is. These tests drive the REAL
+        /// `handle_interest_sync_message` and verify quarantine activation,
+        /// exponential cooldown backoff, live-convergence recovery,
+        /// `verify_soon` forced-heal bypass, and position-independent probe
+        /// priority defeating 32-filler padding evasion.
         mod futile_repair_shadow {
             use super::*;
-            use crate::ring::futile_repair::QUARANTINE_THRESHOLD;
+            use crate::ring::futile_repair::{QUARANTINE_INITIAL_COOLDOWN, QUARANTINE_THRESHOLD};
 
             /// Feed one full-bytes `Summaries` report from `peer` and return
             /// the heals it produced.
@@ -17811,12 +17892,9 @@ mod tests {
             /// non-commutative-merge signature), the other converges after
             /// every heal.
             ///
-            /// A detector that counted repair ATTEMPTS would score these two
-            /// edges identically and report `would_quarantine == 2` with
-            /// `productive == 0`. That is exactly the documented mutation:
-            /// replacing `!is_stale` with `false` at the `Summaries` arm's
-            /// `record_repair_outcome` call makes this test fail on both
-            /// counts.
+            /// Once the stuck edge records `QUARANTINE_THRESHOLD` consecutive
+            /// futile repairs, its anti-entropy heals are suppressed while the
+            /// converging peer continues receiving heals normally.
             #[tokio::test]
             async fn a_stuck_edge_is_separated_from_a_converging_one() {
                 let ours = vec![5u8; 128];
@@ -17824,23 +17902,28 @@ mod tests {
                 let mut h = build_harness("futile-shadow", 17100, ours.clone()).await;
                 let (stuck_peer, healthy_peer, key) = (h.new_peer, h.old_peer, h.key);
 
-                // STUCK edge: the peer reports a divergent summary every
-                // round and never moves — no heal can land.
-                //
-                // One extra round because the first exchange has no
-                // outstanding attempt to settle: round 1 only emits the first
-                // heal, rounds 2..=N+1 each settle the previous one as futile.
-                for round in 0..=QUARANTINE_THRESHOLD {
+                // STUCK edge: rounds 0..QUARANTINE_THRESHOLD emit targeted
+                // heals; the round at QUARANTINE_THRESHOLD settles the 5th
+                // futile repair, activates quarantine, and suppresses the heal.
+                for round in 0..QUARANTINE_THRESHOLD {
                     let heals = report_summary(&mut h, stuck_peer, &theirs).await;
                     assert_eq!(
                         heals.len(),
                         1,
-                        "round {round}: shadow mode must not suppress the heal \
-                         — every diverged round still emits exactly one \
-                         targeted SyncStateToPeer"
+                        "round {round}: edge below quarantine threshold must still emit one targeted heal"
                     );
                     assert_eq!(heals[0], (key, stuck_peer), "the heal must stay targeted");
                 }
+                let quarantined_heals = report_summary(&mut h, stuck_peer, &theirs).await;
+                assert!(
+                    quarantined_heals.is_empty(),
+                    "crossing QUARANTINE_THRESHOLD must suppress the anti-entropy heal"
+                );
+                let second_suppressed = report_summary(&mut h, stuck_peer, &theirs).await;
+                assert!(
+                    second_suppressed.is_empty(),
+                    "subsequent diverged heartbeats during cooldown must remain suppressed"
+                );
 
                 // CONVERGING edge: same number of heals emitted, but each one
                 // lands, so the following round reports OUR summary back.
@@ -17854,9 +17937,8 @@ mod tests {
                 let snap = h.op_manager.interest_manager.futile_repair_snapshot();
                 assert_eq!(
                     snap.attempts,
-                    u64::from(QUARANTINE_THRESHOLD) * 2 + 1,
-                    "both edges were healed the same number of times \
-                     (the stuck edge has one extra opening round)"
+                    u64::from(QUARANTINE_THRESHOLD) * 2,
+                    "both edges emitted exactly QUARANTINE_THRESHOLD heals"
                 );
                 assert_eq!(
                     snap.futile,
@@ -17866,22 +17948,175 @@ mod tests {
                 assert_eq!(
                     snap.productive,
                     u64::from(QUARANTINE_THRESHOLD),
-                    "every repair to the converging edge landed — a detector \
-                     that ignored the comparison verdict would report zero here"
+                    "every repair to the converging edge landed"
                 );
                 assert_eq!(
                     snap.would_quarantine, 1,
-                    "exactly ONE edge reached the shadow threshold; a detector \
-                     counting attempts rather than outcomes would report two"
+                    "exactly ONE edge reached the quarantine threshold"
                 );
                 assert_eq!(
                     snap.edges_at_threshold, 1,
                     "the converging edge must never be at the threshold"
                 );
                 assert_eq!(
-                    snap.evictions, 0,
-                    "two edges cannot overflow the LRU — a non-zero eviction \
-                     count here would mean the counts above are unreliable"
+                    snap.quarantine_suppressed, 2,
+                    "both post-threshold diverged heartbeats must be suppressed"
+                );
+                assert_eq!(snap.evictions, 0, "two edges cannot overflow the LRU");
+            }
+
+            // Quarantine suppresses heals for an exponential cooldown, allows
+            // a re-probe when cooldown expires, doubles cooldown on continued
+            // futility, lifts immediately on live convergence (on BOTH
+            // `Summaries` and `SummaryDigests`), and never blocks `verify_soon`
+            // forced heals for our own originated writes.
+            #[tokio::test(start_paused = true)]
+            async fn quarantine_cooldown_reprobe_backoff_recovery_and_verify_soon_bypass() {
+                let ours = vec![5u8; 128];
+                let theirs = vec![6u8; 128];
+                let mut h = build_harness("futile-quarantine-e2e", 17105, ours.clone()).await;
+                // Park background `run_verify_soon` so this test drives
+                // `verify_soon` rounds deterministically under paused time.
+                h.op_manager.ring.shutdown_token().cancel();
+                tokio::task::yield_now().await;
+
+                let (peer, key) = (h.new_peer, h.key);
+                let peer_key = h.peer_key_of(peer);
+                let hash = contract_hash(&key);
+
+                // Reach QUARANTINE_THRESHOLD -> quarantine activates (15m).
+                for _ in 0..QUARANTINE_THRESHOLD {
+                    assert_eq!(report_summary(&mut h, peer, &theirs).await.len(), 1);
+                }
+                assert!(
+                    report_summary(&mut h, peer, &theirs).await.is_empty(),
+                    "quarantine must suppress immediately at threshold"
+                );
+
+                // Even while quarantined, a verify-soon forced heal for our own
+                // originated write must bypass quarantine.
+                let now = h.op_manager.ring.time_source.now();
+                h.op_manager.verify_soon.note_originated(key, now);
+                tokio::time::advance(Duration::from_secs(60)).await;
+                let due1 = h
+                    .op_manager
+                    .verify_soon
+                    .take_due(h.op_manager.ring.time_source.now());
+                assert!(
+                    due1.rounds.iter().any(|r| r.key == key),
+                    "first verify_soon round must be due"
+                );
+                h.op_manager.verify_soon.record_sent(
+                    &key,
+                    vec![peer_key.clone()],
+                    h.op_manager.ring.time_source.now(),
+                );
+                // First verify_soon round reports stale (still quarantined so
+                // anti-entropy heal is suppressed, but verify_soon schedules Confirm).
+                assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
+                tokio::time::advance(Duration::from_secs(60)).await;
+                let due2 = h
+                    .op_manager
+                    .verify_soon
+                    .take_due(h.op_manager.ring.time_source.now());
+                assert!(
+                    due2.rounds.iter().any(|r| r.key == key),
+                    "confirm verify_soon round must be due"
+                );
+                h.op_manager.verify_soon.record_sent(
+                    &key,
+                    vec![peer_key.clone()],
+                    h.op_manager.ring.time_source.now(),
+                );
+                // Confirm round sets verify_soon force mark -> bypasses quarantine!
+                let forced_heals = report_summary(&mut h, peer, &theirs).await;
+                assert_eq!(
+                    forced_heals,
+                    vec![(key, peer)],
+                    "verify_soon forced heal for our own originated write must bypass quarantine"
+                );
+                // Consume and settle the force mark as broadcast_to_single_peer would.
+                let taken_at = h
+                    .op_manager
+                    .verify_soon
+                    .take_forced(&key, &peer_key, h.op_manager.ring.time_source.now())
+                    .expect("verify_soon force mark must be active");
+                h.op_manager.verify_soon.forced_outcome(
+                    taken_at,
+                    true,
+                    h.op_manager.ring.time_source.now(),
+                );
+
+                // Without a force mark, the next diverged round settles that
+                // attempt (streak=6 -> 30m cooldown) and is suppressed.
+                assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
+                // After 15m (half of 30m backoff), still suppressed!
+                tokio::time::advance(QUARANTINE_INITIAL_COOLDOWN).await;
+                assert!(
+                    report_summary(&mut h, peer, &theirs).await.is_empty(),
+                    "streak=6 must back off to 30m, not 15m"
+                );
+                // After the full 30m, re-probe heal IS emitted.
+                tokio::time::advance(QUARANTINE_INITIAL_COOLDOWN).await;
+                assert_eq!(
+                    report_summary(&mut h, peer, &theirs).await,
+                    vec![(key, peer)],
+                    "expired cooldown must allow a re-probe heal"
+                );
+                // Diverged again -> streak=7 -> re-quarantined (60m).
+                assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
+
+                // Live convergence via `Summaries` while quarantined immediately lifts quarantine.
+                assert!(report_summary(&mut h, peer, &ours).await.is_empty());
+                assert_eq!(
+                    h.op_manager
+                        .interest_manager
+                        .futile_repair_snapshot()
+                        .edges_at_threshold,
+                    0,
+                    "converged `Summaries` while quarantined must clear edges_at_threshold"
+                );
+                // Re-enter quarantine, then verify `SummaryDigests` agreement ALSO lifts quarantine.
+                for _ in 0..QUARANTINE_THRESHOLD {
+                    assert_eq!(
+                        report_summary(&mut h, peer, &theirs).await,
+                        vec![(key, peer)]
+                    );
+                }
+                assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
+                assert_eq!(
+                    h.op_manager
+                        .interest_manager
+                        .futile_repair_snapshot()
+                        .edges_at_threshold,
+                    1
+                );
+                handle_interest_sync_message(
+                    &h.op_manager,
+                    peer,
+                    InterestMessage::SummaryDigests {
+                        emitter: crate::message::SummariesEmitter::Other,
+                        entries: vec![SummaryDigestEntry {
+                            hash,
+                            summary_digest: Some(summary_digest(&ours)),
+                        }],
+                    },
+                )
+                .await;
+                assert!(h.drain_heals().is_empty());
+                assert_eq!(
+                    h.op_manager
+                        .interest_manager
+                        .futile_repair_snapshot()
+                        .edges_at_threshold,
+                    0,
+                    "converged `SummaryDigests` agreement must lift quarantine immediately"
+                );
+                // Subsequent divergence heals immediately without waiting for cooldown.
+                assert_eq!(
+                    report_summary(&mut h, peer, &theirs).await,
+                    vec![(key, peer)],
+                    "edge cleared by digest convergence must heal immediately on new divergence"
                 );
             }
 
@@ -17959,32 +18194,11 @@ mod tests {
                 );
             }
 
-            /// HIGH-2, the load-correlated false-positive channel, end to end.
-            ///
-            /// `MAX_STALENESS_PROBES_PER_SUMMARIES` caps semantic-staleness
-            /// probes at 32 per `Summaries` message. Past that,
-            /// `summary_indicates_stale_peer` takes the conservative
-            /// bytes-differ-means-stale DEFAULT — correct as a heal decision,
-            /// but it means everything after position 32 reads as stale every
-            /// round with no divergence at all. If that fed the detector, the
-            /// headline number would grow with how many contracts a peer
-            /// reports, i.e. with peer breadth and node load, rather than with
-            /// brokenness.
-            ///
-            /// This drives exactly that shape through the real handler: a
-            /// filler contract burns the whole probe budget, and the contract
-            /// we track is always the entry past the budget. Its bytes differ
-            /// every round, but the contract's own delta is EMPTY — it is
-            /// logically converged (the #4857 non-deterministic-summary shape)
-            /// and would be scored converged if it were ever probed. Nothing
-            /// here is broken.
-            ///
-            /// Mutation that must fail this test: pass
-            /// `OutcomeEvidence::Verdict` unconditionally at the `Summaries`
-            /// outcome site — i.e. the pre-fix code, which passed `!is_stale`
-            /// alone. The tracked contract then accrues a futile streak of
-            /// `QUARANTINE_THRESHOLD` from load alone and reports
-            /// `would_quarantine == 1`.
+            /// HIGH-2 + Prerequisite 2 (#5153): probe-budget exhaustion is never
+            /// counted as futility, AND once an over-budget contract receives a
+            /// conservative heal, pending-attempt priority probes it on the
+            /// next round so a logically converged contract stops healing
+            /// instead of looping forever.
             #[tokio::test]
             async fn probe_budget_exhaustion_is_not_counted_as_futility() {
                 let ours = vec![5u8; 128];
@@ -18011,9 +18225,6 @@ mod tests {
 
                 let filler_hash = contract_hash(&filler);
                 let tracked_hash = contract_hash(&h.key);
-                // Novel bytes every entry and every round, so every lookup is a
-                // genuine cache MISS — a cache hit costs no budget and would
-                // answer with a real verdict, defeating the setup.
                 let mut nonce = 0u16;
                 let mut novel = |len: usize| {
                     nonce += 1;
@@ -18023,18 +18234,135 @@ mod tests {
                     bytes
                 };
 
-                // One extra round for the same reason as the stuck-edge test:
-                // the opening round has no outstanding attempt to settle.
-                for _ in 0..=QUARANTINE_THRESHOLD {
-                    let mut entries: Vec<SummaryEntry> = (0..MAX_STALENESS_PROBES_PER_SUMMARIES)
+                // Round 0: h.key has no pending attempt yet, so 32 filler
+                // entries exhaust the probe budget; h.key falls back to
+                // conservative byte-compare and emits one heal without being
+                // charged futility.
+                let mut entries: Vec<SummaryEntry> = (0..MAX_STALENESS_PROBES_PER_SUMMARIES)
+                    .map(|_| SummaryEntry {
+                        hash: filler_hash,
+                        summary_bytes: Some(novel(64)),
+                    })
+                    .collect();
+                entries.push(SummaryEntry {
+                    hash: tracked_hash,
+                    summary_bytes: Some(novel(64)),
+                });
+                handle_interest_sync_message(
+                    &h.op_manager,
+                    peer,
+                    InterestMessage::Summaries {
+                        emitter: crate::message::SummariesEmitter::Other,
+                        entries,
+                    },
+                )
+                .await;
+                assert_eq!(h.drain_heals(), vec![(h.key, peer)]);
+                let snap0 = h.op_manager.interest_manager.futile_repair_snapshot();
+                assert_eq!(snap0.outcomes_probe_budget_exhausted, 1);
+                assert_eq!(snap0.futile, 0);
+                assert_eq!(snap0.would_quarantine, 0);
+
+                // Round 1: h.key now has an unsettled repair attempt, so
+                // pending-attempt priority puts it ahead of the 32 filler
+                // entries, probes it, sees DeltaBehavior::Empty (converged),
+                // scores it productive, and emits ZERO unnecessary heals.
+                let mut entries1: Vec<SummaryEntry> = (0..MAX_STALENESS_PROBES_PER_SUMMARIES)
+                    .map(|_| SummaryEntry {
+                        hash: filler_hash,
+                        summary_bytes: Some(novel(64)),
+                    })
+                    .collect();
+                entries1.push(SummaryEntry {
+                    hash: tracked_hash,
+                    summary_bytes: Some(novel(64)),
+                });
+                handle_interest_sync_message(
+                    &h.op_manager,
+                    peer,
+                    InterestMessage::Summaries {
+                        emitter: crate::message::SummariesEmitter::Other,
+                        entries: entries1,
+                    },
+                )
+                .await;
+                // Only one filler entry past the 32-probe cap (after h.key took
+                // slot 1) falls back; h.key itself is NOT healed again.
+                let round1_heals = h.drain_heals();
+                assert!(
+                    !round1_heals.iter().any(|(k, _)| *k == h.key),
+                    "logically converged tracked contract must be probed and not healed again: {round1_heals:?}"
+                );
+                let snap1 = h.op_manager.interest_manager.futile_repair_snapshot();
+                assert_eq!(snap1.futile, 0);
+                assert_eq!(snap1.would_quarantine, 0);
+                assert_eq!(snap1.productive, 1);
+                assert_eq!(snap1.edges_at_threshold, 0);
+                assert!(snap1.outcomes_probe_budget_exhausted >= 2);
+            }
+
+            /// Prerequisite 2 (#5153): padding a `Summaries` message with 32
+            /// novel-byte filler entries (even for a filler contract that also
+            /// has a pending repair attempt) cannot hide a genuinely stuck
+            /// contract behind `OutcomeEvidence::ProbeBudgetExhausted`.
+            #[tokio::test]
+            async fn pending_attempt_probe_priority_defeats_filler_padding_evasion() {
+                let ours = vec![5u8; 128];
+                let mut h = build_harness_with(
+                    "futile-evasion",
+                    17135,
+                    ours.clone(),
+                    DeltaBehavior::NonEmpty,
+                )
+                .await;
+                let peer = h.new_peer;
+
+                let filler = ContractKey::from_id_and_code(
+                    ContractInstanceId::new([79u8; 32]),
+                    CodeHash::new([80u8; 32]),
+                );
+                let _ = h.op_manager.ring.host_contract(
+                    filler,
+                    128,
+                    crate::ring::AccessType::Put,
+                    crate::ring::HostingCause::Other,
+                );
+                h.op_manager
+                    .interest_manager
+                    .register_local_hosting(&filler);
+
+                let filler_hash = contract_hash(&filler);
+                let stuck_hash = contract_hash(&h.key);
+                let mut nonce = 0u16;
+                let mut novel = |len: usize| {
+                    nonce += 1;
+                    let mut bytes = vec![0u8; len];
+                    bytes[0] = (nonce & 0xff) as u8;
+                    bytes[1] = (nonce >> 8) as u8;
+                    bytes
+                };
+
+                // Round 0 seeds pending attempts for both `filler` and `h.key`
+                // (with `h.key` behind 32 fillers). Rounds 1..=QUARANTINE_THRESHOLD
+                // then stuff 127 duplicate novel-byte filler entries ahead of
+                // `h.key` (hitting MAX_SUMMARY_ENTRIES_PER_MESSAGE = 128).
+                // Per-hash deduplication admits only 1 filler entry + 1 `h.key`
+                // entry into `pending_entries`, so BOTH are probed ahead of the
+                // 126 duplicate fillers and reach quarantine on schedule.
+                for round in 0..=QUARANTINE_THRESHOLD {
+                    let filler_count = if round == 0 {
+                        MAX_STALENESS_PROBES_PER_SUMMARIES
+                    } else {
+                        MAX_SUMMARY_ENTRIES_PER_MESSAGE - 1
+                    };
+                    let mut entries: Vec<SummaryEntry> = (0..filler_count)
                         .map(|_| SummaryEntry {
                             hash: filler_hash,
                             summary_bytes: Some(novel(64)),
                         })
                         .collect();
-                    // The budget is now spent, so THIS entry is defaulted.
                     entries.push(SummaryEntry {
-                        hash: tracked_hash,
+                        hash: stuck_hash,
                         summary_bytes: Some(novel(64)),
                     });
                     handle_interest_sync_message(
@@ -18046,58 +18374,118 @@ mod tests {
                         },
                     )
                     .await;
-                    // SHADOW MODE: the defaulted verdict still heals, exactly
-                    // as before. Only the accounting changes.
                     let heals = h.drain_heals();
-                    assert_eq!(
-                        heals,
-                        vec![(h.key, peer)],
-                        "the conservative default must still emit its heal — \
-                         this change must not alter behaviour"
-                    );
+                    let healed_stuck = heals.iter().any(|(k, _)| *k == h.key);
+                    if round < QUARANTINE_THRESHOLD {
+                        assert!(
+                            healed_stuck,
+                            "round {round}: stuck contract below threshold should still heal"
+                        );
+                    } else {
+                        assert!(
+                            !healed_stuck,
+                            "round {round}: stuck contract padded behind 127 fillers must still be quarantined"
+                        );
+                    }
                 }
 
-                // The harm first, so a regression names it rather than naming
-                // a bookkeeping row.
                 let snap = h.op_manager.interest_manager.futile_repair_snapshot();
                 assert_eq!(
-                    snap.would_quarantine, 0,
-                    "a contract that is logically CONVERGED reached the shadow \
-                     threshold purely because the peer reported more contracts \
-                     than the probe budget covers — the headline is now a load \
-                     metric: {snap:?}"
+                    snap.would_quarantine, 2,
+                    "both filler and padded stuck contract must reach quarantine: {snap:?}"
                 );
                 assert_eq!(
-                    snap.futile, 0,
-                    "running out of probe budget is not evidence that a repair \
-                     failed — counting it makes the headline grow with peer \
-                     breadth and node load instead of with brokenness"
+                    snap.quarantine_suppressed, 2,
+                    "both filler and padded stuck contract must be suppressed at threshold: {snap:?}"
                 );
-                assert_eq!(
-                    snap.outcomes_probe_budget_exhausted,
-                    u64::from(QUARANTINE_THRESHOLD) + 1,
-                    "every round's over-budget entry must be recorded as a \
-                     defaulted verdict, one per message"
-                );
-                assert_eq!(snap.edges_at_threshold, 0);
+            }
+
+            /// When >32 distinct contracts all hold pending repair attempts at
+            /// once, `pending_entries` rotates randomly across rounds so the
+            /// per-message 32-probe cap stays fair AND over-budget pending
+            /// contracts hit `ProbeBudgetExhausted` without accruing futility.
+            #[tokio::test]
+            async fn more_than_32_pending_contracts_rotates_and_does_not_count_budget_exhaustion_as_futility()
+             {
+                let _seed = crate::config::GlobalRng::seed_guard(0x5153_0037);
+                let ours = vec![5u8; 64];
+                let mut h = build_harness_with(
+                    "futile-many-pending",
+                    17138,
+                    ours.clone(),
+                    DeltaBehavior::Empty,
+                )
+                .await;
+                let peer = h.new_peer;
+                let peer_key = h.peer_key_of(peer);
+                let extras = host_many(&h, (MAX_STALENESS_PROBES_PER_SUMMARIES + 4) as u32);
+                let mut all_keys = vec![h.key];
+                all_keys.extend(extras);
+                let tail_key = *all_keys.last().expect("37 contracts present");
+                let mut nonce = 0u16;
+                let mut tail_settled = false;
+
+                // Across multiple rounds where all 37 contracts are pending and
+                // `tail_key` is always placed at wire index 36 (past the 32-probe
+                // cap), rotation must settle `tail_key` while over-budget entries
+                // record ProbeBudgetExhausted without accruing futility.
+                for round in 0..8 {
+                    for key in &all_keys {
+                        h.op_manager
+                            .interest_manager
+                            .record_repair_attempt(key, &peer_key);
+                    }
+                    let entries: Vec<SummaryEntry> = all_keys
+                        .iter()
+                        .map(|k| {
+                            nonce += 1;
+                            let mut bytes = vec![0u8; 64];
+                            bytes[0] = (nonce & 0xff) as u8;
+                            bytes[1] = (nonce >> 8) as u8;
+                            SummaryEntry {
+                                hash: contract_hash(k),
+                                summary_bytes: Some(bytes),
+                            }
+                        })
+                        .collect();
+                    handle_interest_sync_message(
+                        &h.op_manager,
+                        peer,
+                        InterestMessage::Summaries {
+                            emitter: crate::message::SummariesEmitter::Other,
+                            entries,
+                        },
+                    )
+                    .await;
+                    let _ = h.drain_heals();
+                    if round == 0 {
+                        let snap0 = h.op_manager.interest_manager.futile_repair_snapshot();
+                        assert_eq!(
+                            snap0.productive, MAX_STALENESS_PROBES_PER_SUMMARIES as u64,
+                            "round 0: exactly 32 pending contracts must be probed and settled productive: {snap0:?}"
+                        );
+                        assert_eq!(
+                            snap0.outcomes_probe_budget_exhausted, 5,
+                            "round 0: the 5 over-budget pending contracts must record ProbeBudgetExhausted: {snap0:?}"
+                        );
+                    }
+                    if !h
+                        .op_manager
+                        .interest_manager
+                        .pending_repair_contracts(&peer_key)
+                        .contains(&tail_key)
+                    {
+                        tail_settled = true;
+                    }
+                }
+
                 assert!(
-                    snap.attempts >= u64::from(QUARANTINE_THRESHOLD),
-                    "the heals were emitted and charged as attempts; only \
-                     their OUTCOMES are unclassifiable, got {snap:?}"
+                    tail_settled,
+                    "pending-entry rotation must settle wire-index-36 tail contract across rounds"
                 );
-                // The readable signature of the "we cannot tell" regime, and
-                // the one an evasion attempt would produce (see the module
-                // docs' second known limitation): heals keep going out and
-                // keep being superseded unsettled, while `futile` and
-                // `productive` both stay flat. A defaulted outcome must NOT
-                // consume the attempt, so the count rises.
-                assert!(
-                    snap.attempts_superseded >= u64::from(QUARANTINE_THRESHOLD) - 1,
-                    "an unclassifiable outcome must leave the attempt \
-                     outstanding, so the next heal supersedes it — that pairing \
-                     of high `attempts_superseded` with flat futile/productive \
-                     is how the regime is recognised in the field: {snap:?}"
-                );
+                let snap = h.op_manager.interest_manager.futile_repair_snapshot();
+                assert_eq!(snap.futile, 0);
+                assert_eq!(snap.would_quarantine, 0);
             }
 
             /// The other evidence-free provenance: the probe RAN and produced

@@ -838,7 +838,6 @@ impl VerifySoon {
     }
 
     /// Whether a live, unconsumed force mark exists for (`key`, `peer`).
-    #[cfg(feature = "simulation_tests")]
     pub(crate) fn has_forced(&self, key: &ContractKey, peer: &PeerKey, now: Instant) -> bool {
         self.inner.lock().slot.as_ref().is_some_and(|s| {
             s.key == *key && s.peer == *peer && s.mark_until.is_some_and(|until| until > now)

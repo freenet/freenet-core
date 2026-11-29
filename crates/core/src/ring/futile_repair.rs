@@ -1,4 +1,5 @@
-//! Shadow-mode detector for **futile repair** on a (peer, contract) edge.
+//! Detector and bounded-cooldown quarantine for **futile repair** on a
+//! (peer, contract) edge.
 //!
 //! # Why this exists
 //!
@@ -6,7 +7,7 @@
 //! (`crates/core/.claude/rules/contracts.md`: "Merge MUST be commutative").
 //! Nothing enforces it, and nothing can: the core cannot verify contract
 //! correctness. When a contract violates it, two peers hold states that no
-//! exchange can reconcile — last-write-wins merges oscillate forever, and
+//! exchange can reconcile: last-write-wins merges oscillate forever, and
 //! mutually-rejecting merges (`merge(X, Y) == X` while `merge(Y, X) == Y`)
 //! never move at all. Anti-entropy detects the divergence every heartbeat,
 //! sends a heal, the heal cannot land, and the next heartbeat detects the same
@@ -15,11 +16,11 @@
 //! Measured on the live network on 2026-08-09, seven contract instances
 //! accounted for **32.7% of all update applies** for exactly this reason.
 //!
-//! # What it measures
+//! # What it measures and enforces
 //!
 //! The core cannot check a contract's merge, but it *can* check whether its own
 //! repair worked. That is the signal here, and it is an OUTCOME rather than a
-//! threshold on size or rate — a hostile contract cannot evade it by staying
+//! threshold on size or rate: a hostile contract cannot evade it by staying
 //! small or slow, because staying small and slow while never converging still
 //! registers.
 //!
@@ -27,9 +28,9 @@
 //!
 //! * A **repair attempt** is a `SyncStateToPeer` heal this node actually
 //!   emitted for that edge (see `node::emit_stale_peer_syncs`). Contracts the
-//!   heal loop skips — banned, no local state, or over the per-message emit
-//!   budget — are NOT attempts: no repair was sent, so the peer cannot be
-//!   blamed for not converging.
+//!   heal loop skips (banned, quarantined, no local state, or over the
+//!   per-message emit budget) are NOT attempts: no repair was sent, so the peer
+//!   cannot be blamed for not converging.
 //! * An **outcome observation** is the next *two-sided* summary comparison on
 //!   that edge: both this node and the peer reported a summary for the
 //!   contract, and the anti-entropy staleness predicate ruled on them. This
@@ -38,13 +39,19 @@
 //!   `DigestVerdict::Agree` branch (the digest proved the peer's summary bytes
 //!   are ours, so the same predicate runs on real operands).
 //! * The attempt is **futile** when that observation still says the peer is
-//!   stale, and **productive** when it says the two sides agree — but only when
+//!   stale, and **productive** when it says the two sides agree, but only when
 //!   the verdict rests on real evidence; see [`OutcomeEvidence`].
 //!
 //! `consecutive_futile` counts futile outcomes back-to-back on one edge; a
-//! single productive outcome resets it to zero. When it reaches
-//! [`QUARANTINE_THRESHOLD`] the edge is recorded as one this node WOULD
-//! quarantine.
+//! single evidence-backed converged observation resets it to zero and clears
+//! any active quarantine immediately (even when no repair attempt was
+//! outstanding, for example after a live `UPDATE` converged the edge). When
+//! `consecutive_futile` reaches [`QUARANTINE_THRESHOLD`], anti-entropy
+//! `SyncStateToPeer` heals on that specific `(contract, peer)` edge are
+//! suppressed for an exponential cooldown ([`QUARANTINE_INITIAL_COOLDOWN`] up
+//! to [`QUARANTINE_MAX_COOLDOWN`]), with periodic re-probes once each cooldown
+//! expires. Live `UPDATE` broadcasts and `verify_soon` forced heals for our own
+//! originated writes are never suppressed.
 //!
 //! # Pairing an attempt with its outcome
 //!
@@ -53,8 +60,8 @@
 //! interval between two comparisons of one contract is NOT the anti-entropy
 //! heartbeat. On links that still take the full-bytes fallback the reply is
 //! byte-budgeted (`node::MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY`) and carries
-//! only a rotating window of the shared set, so on the heaviest links — which
-//! are exactly the heavy-summary rooms this detector is hunting — a given
+//! only a rotating window of the shared set, so on the heaviest links (which
+//! are exactly the heavy-summary rooms this detector is hunting) a given
 //! contract comes back round on the order of **ten hours**, not five minutes
 //! (see the rustdoc on that constant). An earlier revision expired a pending
 //! attempt after 30 minutes, justified as "six heartbeats of headroom"; on
@@ -66,103 +73,48 @@
 //!
 //! What the wall-clock deadline was really guarding against is a peer that
 //! disconnects with a heal outstanding and comes back much later, so that an
-//! unrelated comparison settles a long-dead attempt. That case is now handled
-//! directly rather than by a timer: peer-interest teardown discards the edge
-//! (see [`FutileRepairDetector::discard_peer_attempts`], wired to
+//! unrelated comparison settles a long-dead attempt. That case is handled
+//! directly rather than by a timer: peer-interest teardown discards the peer's
+//! entire edge bucket (see [`FutileRepairDetector::discard_peer`], wired to
 //! `InterestManager::remove_all_peer_interests_for`, which runs after the
 //! disconnect grace period). An attempt's lifetime is therefore the edge's own
 //! lifetime.
 //!
-//! The residual confound — a long gap in which something OTHER than our heal
-//! changed the state — is measured rather than gated:
+//! The residual confound (a long gap in which something OTHER than our heal
+//! changed the state) is measured rather than gated:
 //! [`FutileRepairSnapshot::outcomes_after_long_gap`] counts outcomes settled
 //! more than [`LONG_GAP_THRESHOLD`] after their attempt. Those are still
 //! classified; the counter is there so the field data can say how much of the
 //! headline is carried by them.
 //!
-//! # Shadow mode
+//! # Bounded state and anti-evasion invariants (#5153)
 //!
-//! Nothing here changes behaviour. There is no quarantine, no suppression, no
-//! eviction, no rate limit, no early return. The detector observes and counts;
-//! every heal that would have been emitted is still emitted. This release
-//! exists to establish the real frequency in production and to prove the
-//! detector fires on the known-true positives before it is allowed to act.
-//!
-//! # What a futile count does NOT prove
-//!
-//! A non-commutative merge is the motivating cause, but it is not the only way
-//! to produce this signature, and the counters do not separate the causes. Read
-//! a high count as "this edge is not converging", never as "this contract's
-//! merge is broken". Specifically:
-//!
-//! * **`futile : productive` is not a repair-efficacy ratio.** Attempts are
-//!   recorded only for anti-entropy heals, but an edge can converge by another
-//!   route entirely — the proximity-overlap heal in the connect handler, or
-//!   plain live UPDATE fan-out — and neither records anything, so the next
-//!   comparison credits that recovery to whatever anti-entropy heal happened to
-//!   be outstanding. `productive` means "the edge had converged by the next
-//!   comparison", not "our heal is what converged it".
-//! * **A contract with a degenerate delta scores healthiest.** The convergence
-//!   verdict comes from the contract's own WASM `get_state_delta`
-//!   (`interest::peer_summary_has_pending_state`), and an empty delta reads as
-//!   converged, counts productive, and RESETS the streak. A contract that
-//!   always returns an empty delta is therefore invisible here — the same trust
-//!   assumption the broadcast delta-optimization path already makes, but worth
-//!   stating because it runs opposite to this detector's purpose.
-//! * **A stuck edge is counted by BOTH of its ends.** Divergence is symmetric:
-//!   A sees B stale while B sees A stale (`node.rs`, `Summaries` arm), so both
-//!   peers heal, both observe futility, and both count it. Every counter here
-//!   is therefore PER OBSERVER. A fleet sum of `would_quarantine` is roughly
-//!   **twice** the number of distinct stuck edges, and there is no per-edge
-//!   identity on the wire to deduplicate with. Halve it, or read it as an upper
-//!   bound.
-//! * **Continuous write load looks the same.** A contract written faster than
-//!   it converges is genuinely diverged at every observation with no merge
-//!   defect at all, as is an edge whose heals are dropped on a full channel or
-//!   lost in transit. Telling these apart is what the shadow-mode field data is
-//!   for.
-//!
-//! # Bounded state
-//!
-//! Per-edge state lives in a fixed-capacity LRU ([`EDGE_CAPACITY`]); the key is
+//! Per-edge state lives in a two-level bounded LRU capped at [`EDGE_CAPACITY`]
+//! total edges and [`MAX_EDGES_PER_PEER`] edges per peer; the key is
 //! remote-influenced (any peer can be interested in any contract), so it MUST
-//! be bounded — see the per-key-collection rule in `.claude/rules/code-style.md`.
+//! be bounded (see the per-key-collection rule in `.claude/rules/code-style.md`).
+//! Both enforcement prerequisites are satisfied:
+//!
+//! * **Per-peer fairness**: each peer has its own sub-LRU capped at
+//!   [`MAX_EDGES_PER_PEER`], so one peer flooding fresh contracts evicts only
+//!   its own entries (preferring non-quarantined entries over actively
+//!   quarantined ones) and cannot flush other peers' streaks. When global
+//!   capacity is reached, eviction targets the peer holding the largest share
+//!   of edges.
+//! * **Position-independent probe budget**: the `Summaries` handler in
+//!   `node.rs` prioritizes contracts returned by
+//!   [`FutileRepairDetector::pending_repair_contracts`] (deduplicated by wire
+//!   hash `entry.hash` and randomly rotated whenever more than one pending
+//!   entry is present) so padding a message with 32 novel-byte entries or
+//!   hash-colliding entries cannot hide a stuck contract behind
+//!   [`OutcomeEvidence::ProbeBudgetExhausted`].
+//!
 //! Eviction is not silent: [`FutileRepairSnapshot::tracked_edges`],
 //! [`FutileRepairSnapshot::evictions`] and
 //! [`FutileRepairSnapshot::evictions_losing_streak`] make saturation directly
-//! readable. That is a deliberate correction of the `ms_unt_age` failure
-//! (`crate::ring::interest::MISSING_SUMMARY_HISTORY_SIZE`), where a saturated
-//! LRU evicting continuously made "no record" indistinguishable from "evicted"
-//! and rendered the counter useless in production.
-//!
-//! # Known limitations, BOTH of which must be resolved before anything ACTS
-//!
-//! Neither matters while the detector only counts. Both become
-//! attacker-controlled the moment a streak gates behaviour.
-//!
-//! * **A peer can flush other peers' entries out of the LRU.** Each
-//!   `Summaries` message can create up to `node::MAX_STALE_SYNCS_PER_SUMMARIES`
-//!   (32) fresh keys, so roughly 1,024 such messages sweep the whole cache. The
-//!   underlying amplification is pre-existing and capped by that same budget,
-//!   and in shadow mode the consequence is only an undercount that
-//!   `evictions_losing_streak` reports. Acting on a streak would make this a
-//!   way to clear another peer's streak, so this cache needs per-peer fairness
-//!   (or per-peer capacity) first.
-//! * **A peer chooses which of its contracts get a real verdict.** Entries are
-//!   evaluated in the order the sender wrote them and the probe budget is
-//!   per-message, so padding a message with 32 novel-byte entries puts
-//!   everything after them into [`OutcomeEvidence::ProbeBudgetExhausted`] —
-//!   never classified, streak never advanced. That is the RIGHT trade for a
-//!   measurement (counting those as futility is a guaranteed false positive
-//!   that grows with load, which is the whole reason they are excluded), but it
-//!   is an evasion channel for an enforcement mechanism. Watch
-//!   `outcomes_probe_budget_exhausted` against `attempts` and
-//!   `attempts_superseded`: an edge that is healed every round while never
-//!   producing a verdict is the signature, and it is exactly what a contract
-//!   hiding from a future quarantine would look like. Closing it means making
-//!   the probe budget per-CONTRACT-position-independent (e.g. reserving budget
-//!   for contracts with an outstanding attempt) rather than first-come.
+//! readable.
 
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -174,46 +126,46 @@ use tokio::time::Instant;
 
 use crate::ring::interest::PeerKey;
 
-/// Consecutive futile repairs on one edge before it is recorded as one this
-/// node WOULD quarantine.
+/// Consecutive futile repairs on one edge before anti-entropy heals on that
+/// `(contract, peer)` edge are quarantined for an exponential cooldown.
 ///
 /// Anti-entropy runs on a ~5-minute heartbeat, so five consecutive futile
 /// repairs is at least ~25 minutes of an edge failing to converge despite this
-/// node repeatedly shipping it state — and considerably longer on links whose
-/// summary rotation is slow (see "Pairing an attempt with its outcome"). That
-/// is far outside the ordinary transient (a lost heal, a write landing between
-/// the heal and the next comparison, a peer mid-resync), while still firing
-/// inside an hour on a genuinely non-convergent contract on a fast link. The
-/// whole point of a shadow release is to find out whether that separation
-/// actually holds in the field, so this is a starting hypothesis rather than a
-/// tuned value.
-///
-/// SHADOW ONLY: crossing this threshold increments a counter. It does not
-/// quarantine, suppress, throttle, or evict anything.
+/// node repeatedly shipping it state (and longer on links whose summary
+/// rotation is slow). That sits far outside ordinary transients (a lost heal,
+/// a concurrent write, a peer mid-resync) while still firing inside an hour on
+/// a genuinely non-convergent contract.
 pub(crate) const QUARANTINE_THRESHOLD: u32 = 5;
 
-/// Hard cap on tracked (contract, peer) edges.
-///
-/// Entries are created only by an emitted repair, never by an observation, so
-/// the population is "edges this node has actually healed" rather than the full
-/// (hosted contract x connected peer) product. On a busy gateway that product
-/// is ~421K (nova: ~2,811 contracts x ~150 connections), but the diverging
-/// subset that draws a heal is a small fraction of it, and the per-message emit
-/// budget (`node::MAX_STALE_SYNCS_PER_SUMMARIES` = 32) bounds how fast new
-/// edges can enter.
-///
-/// 32,768 entries at ~200 bytes (the key is a `ContractKey` plus a
-/// `TransportPublicKey`; the value is ~24 bytes) is a worst case of ~7 MB, in
-/// the same range as the 65,536-entry sibling LRU in
-/// `crate::ring::interest`. It is chosen for headroom over the expected
-/// diverging-edge population, not derived from a measured working set — which
-/// is precisely why `tracked_edges` and the two eviction counters are exported.
-/// If `tracked_edges` sits at capacity and `evictions_losing_streak` is
-/// non-zero in production, this cap is too small and the futility counts are an
-/// UNDERCOUNT (an evicted streak restarts at zero and may never reach the
-/// threshold). Do not read the counters as a floor without checking those two
-/// first.
+/// Hard cap on tracked (contract, peer) edges across all peers.
 pub(crate) const EDGE_CAPACITY: usize = 32_768;
+
+/// Hard cap on tracked contracts per single peer. Prevents one peer from
+/// flushing other peers' streaks out of [`EDGE_CAPACITY`].
+pub(crate) const MAX_EDGES_PER_PEER: usize = 512;
+
+/// Initial anti-entropy heal suppression window once an edge reaches
+/// [`QUARANTINE_THRESHOLD`] (15 minutes, skipping ~3 heartbeat cycles).
+pub(crate) const QUARANTINE_INITIAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum anti-entropy heal suppression window under exponential backoff
+/// (15m -> 30m -> 60m -> 120m). Caps re-probes of a permanently non-convergent
+/// edge at ~12/day while still allowing automatic recovery within two hours.
+pub(crate) const QUARANTINE_MAX_COOLDOWN: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Maximum doubling steps from [`QUARANTINE_INITIAL_COOLDOWN`] (15m * 2^3 = 120m).
+const QUARANTINE_MAX_BACKOFF_SHIFT: u32 = 3;
+
+/// Compute the quarantine suppression cooldown for an edge whose consecutive
+/// futile streak is `consecutive_futile` (`>= QUARANTINE_THRESHOLD`).
+pub(crate) fn quarantine_cooldown(consecutive_futile: u32) -> Duration {
+    let shift = consecutive_futile
+        .saturating_sub(QUARANTINE_THRESHOLD)
+        .min(QUARANTINE_MAX_BACKOFF_SHIFT);
+    QUARANTINE_INITIAL_COOLDOWN
+        .saturating_mul(1u32 << shift)
+        .min(QUARANTINE_MAX_COOLDOWN)
+}
 
 /// An attempt settled more than this long after it was emitted is still
 /// classified, but is ALSO counted in
@@ -280,13 +232,14 @@ pub(crate) enum OutcomeEvidence {
     ProbeUnavailable,
 }
 
-/// Per-edge shadow state. Deliberately holds no state bytes, no summary, and no
-/// timing history beyond the one pending attempt.
+/// Per-edge state. Deliberately holds no state bytes, no summary, and no
+/// timing history beyond the one pending attempt and optional quarantine
+/// deadline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EdgeState {
     /// When a repair was emitted whose outcome has not been observed yet.
     pending_since: Option<Instant>,
-    /// Futile outcomes back-to-back; reset to zero by one productive outcome.
+    /// Futile outcomes back-to-back; reset to zero by one converged verdict.
     consecutive_futile: u32,
     /// How many rungs of [`LADDER_RUNGS`] the CURRENT streak has already been
     /// counted for, so a long streak contributes to each rung once.
@@ -295,11 +248,18 @@ struct EdgeState {
     /// Drives the `edges_at_threshold` gauge and stops one long streak
     /// re-counting the crossing on every further futile outcome.
     at_threshold: bool,
+    /// Active suppression deadline once `consecutive_futile >= QUARANTINE_THRESHOLD`.
+    /// Cleared immediately on any evidence-backed converged observation.
+    quarantined_until: Option<Instant>,
 }
 
 impl EdgeState {
     fn has_streak(&self) -> bool {
         self.consecutive_futile > 0
+    }
+
+    fn is_actively_quarantined(&self, now: Instant) -> bool {
+        self.quarantined_until.is_some_and(|until| now < until)
     }
 }
 
@@ -404,6 +364,11 @@ pub(crate) struct FutileRepairSnapshot {
     pub(crate) evictions_losing_streak: u64,
     /// Survival curve over [`LADDER_RUNGS`]; see that constant.
     pub(crate) ladder: [u64; LADDER_LEN],
+    /// Anti-entropy `SyncStateToPeer` heals suppressed by active quarantine.
+    /// Kept outside [`Self::to_row`] so the 14-scalar `NetworkEfficiencyV1`
+    /// wire layout remains backward-compatible with collectors.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) quarantine_suppressed: u64,
 }
 
 /// Number of scalar counters in [`FutileRepairSnapshot`] before the ladder.
@@ -446,6 +411,7 @@ struct Metrics {
     would_quarantine: AtomicU64,
     evictions: AtomicU64,
     evictions_losing_streak: AtomicU64,
+    quarantine_suppressed: AtomicU64,
     ladder: [AtomicU64; LADDER_LEN],
 }
 
@@ -464,18 +430,108 @@ impl Metrics {
             would_quarantine: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             evictions_losing_streak: AtomicU64::new(0),
+            quarantine_suppressed: AtomicU64::new(0),
             ladder: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
 
-/// Shadow-mode futile-repair detector. See the module docs.
+/// Two-level bounded table storing per-peer contract LRUs under both a
+/// per-peer cap and a global edge ceiling.
+struct EdgeTable {
+    /// Every peer present in this map holds at least one contract edge; empty
+    /// peers are removed immediately on eviction or teardown.
+    peers: LruCache<PeerKey, LruCache<ContractKey, EdgeState>>,
+    /// Exact sum of `peer_edges.len()` across all peers in `peers`.
+    total_edges: usize,
+    global_capacity: usize,
+    per_peer_capacity: usize,
+}
+
+impl EdgeTable {
+    fn new(global_capacity: usize, per_peer_capacity: usize) -> Self {
+        assert!(global_capacity > 0, "futile-repair capacity must be > 0");
+        let clamped_per_peer = per_peer_capacity.clamp(1, global_capacity);
+        Self {
+            peers: LruCache::new(
+                NonZeroUsize::new(global_capacity).expect("global_capacity asserted > 0"),
+            ),
+            total_edges: 0,
+            global_capacity,
+            per_peer_capacity: clamped_per_peer,
+        }
+    }
+
+    /// Evict one contract edge from `peer_edges`, strictly ordered by
+    /// protection tier so a peer cannot flush its own streaks or quarantines
+    /// using zero-streak filler:
+    /// 1. Non-quarantined, pre-threshold edges (lowest `consecutive_futile`
+    ///    first, so 0-streak filler goes before mid-streak `1..4` edges).
+    /// 2. Expired-cooldown `at_threshold` edges awaiting re-probe.
+    /// 3. Actively quarantined edges (`now < quarantined_until`).
+    /// Ties within a tier break toward least-recently-used.
+    fn evict_one_from_peer(
+        peer_edges: &mut LruCache<ContractKey, EdgeState>,
+        now: Instant,
+    ) -> Option<EdgeState> {
+        let victim_key = peer_edges
+            .iter()
+            .rev()
+            .min_by_key(|(_, state)| {
+                let active_q = state.is_actively_quarantined(now);
+                (
+                    active_q,
+                    state.at_threshold,
+                    if active_q {
+                        0
+                    } else {
+                        state.consecutive_futile
+                    },
+                )
+            })
+            .map(|(contract, _)| *contract);
+        victim_key.and_then(|key| peer_edges.pop(&key))
+    }
+
+    /// Pick the peer holding the largest number of tracked edges (breaking ties
+    /// in favor of the least-recently-used peer) and evict one edge from it.
+    fn evict_from_heaviest_peer(&mut self, now: Instant) -> Option<EdgeState> {
+        let mut victim: Option<(PeerKey, usize)> = None;
+        for (peer, peer_edges) in self.peers.iter() {
+            let len = peer_edges.len();
+            // `LruCache::iter()` yields MRU -> LRU, so `>=` breaks ties toward
+            // the least-recently-used peer among those sharing the max count.
+            if victim.as_ref().is_none_or(|(_, max_len)| len >= *max_len) {
+                victim = Some((peer.clone(), len));
+            }
+        }
+        let (victim_peer, _) = victim?;
+        let mut remove_peer = false;
+        let evicted = {
+            let peer_edges = self.peers.peek_mut(&victim_peer)?;
+            let evicted = Self::evict_one_from_peer(peer_edges, now);
+            if peer_edges.is_empty() {
+                remove_peer = true;
+            }
+            evicted
+        };
+        if remove_peer {
+            self.peers.pop(&victim_peer);
+        }
+        if evicted.is_some() {
+            self.total_edges -= 1;
+        }
+        evicted
+    }
+}
+
+/// Futile-repair detector and bounded-cooldown quarantine. See the module docs.
 pub(crate) struct FutileRepairDetector {
-    edges: Mutex<LruCache<(ContractKey, PeerKey), EdgeState>>,
+    edges: Mutex<EdgeTable>,
     /// Live count of edges at or above [`QUARANTINE_THRESHOLD`]. Maintained
-    /// incrementally rather than scanned, and decremented on eviction and on
-    /// teardown so a removed at-threshold edge does not leak into the gauge
-    /// forever.
+    /// incrementally rather than scanned, and decremented on convergence,
+    /// eviction, and teardown so a removed at-threshold edge does not leak into
+    /// the gauge forever.
     edges_at_threshold: AtomicU64,
     metrics: Metrics,
 }
@@ -488,82 +544,188 @@ impl Default for FutileRepairDetector {
 
 impl FutileRepairDetector {
     pub(crate) fn new() -> Self {
-        Self::with_capacity(EDGE_CAPACITY)
+        Self::with_limits(EDGE_CAPACITY, MAX_EDGES_PER_PEER)
     }
 
-    /// Construct with an explicit capacity. Tests use a tiny cap to exercise
-    /// eviction without allocating the production LRU.
+    /// Construct with an explicit global capacity. Tests use a tiny cap to
+    /// exercise eviction without allocating the production table.
+    #[cfg(test)]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::with_limits(capacity, capacity.min(MAX_EDGES_PER_PEER))
+    }
+
+    /// Construct with explicit global and per-peer caps.
+    pub(crate) fn with_limits(global_capacity: usize, per_peer_capacity: usize) -> Self {
         Self {
-            edges: Mutex::new(LruCache::new(
-                NonZeroUsize::new(capacity).expect("futile-repair capacity must be > 0"),
-            )),
+            edges: Mutex::new(EdgeTable::new(global_capacity, per_peer_capacity)),
             edges_at_threshold: AtomicU64::new(0),
             metrics: Metrics::new(),
         }
     }
 
-    /// Record that a `SyncStateToPeer` heal was emitted for this edge.
-    ///
-    /// Call ONLY where the heal is actually sent. A contract skipped for being
-    /// banned, having no local state, or exceeding the per-message emit budget
-    /// is not an attempt: no repair was made, so its failure to converge is not
-    /// evidence about the peer or the contract's merge.
+    /// Whether an edge should suppress a new anti-entropy heal at `now`:
+    /// either its quarantine cooldown is still active, OR it is already at
+    /// threshold with an unsettled re-probe attempt in flight (preventing
+    /// sequential retries under `ProbeBudgetExhausted`/`ProbeUnavailable` or
+    /// concurrent back-to-back re-probes from emitting multiple heals per
+    /// cooldown).
+    fn edge_is_suppressed(state: &EdgeState, now: Instant) -> bool {
+        state.is_actively_quarantined(now) || (state.at_threshold && state.pending_since.is_some())
+    }
+
+    /// Record that a `SyncStateToPeer` heal was emitted for this edge without
+    /// checking quarantine (test helper; production `emit_stale_peer_syncs`
+    /// uses [`Self::try_begin_repair_attempt`]).
+    #[cfg(test)]
     pub(crate) fn record_repair_attempt(
         &self,
         contract: &ContractKey,
         peer: &PeerKey,
         now: Instant,
     ) {
-        self.metrics.attempts.fetch_add(1, Ordering::Relaxed);
-        let mut edges = self.lock();
-        let key = (*contract, peer.clone());
-        if let Some(state) = edges.get_mut(&key) {
+        let _ = self.try_begin_repair_attempt(contract, peer, now, true);
+    }
+
+    /// Atomically check quarantine (unless `bypass_quarantine` is `true`) and
+    /// record a `SyncStateToPeer` repair attempt under a single lock.
+    ///
+    /// Returns `true` when the heal is permitted and recorded as pending, or
+    /// `false` (incrementing `quarantine_suppressed`) when suppressed by active
+    /// quarantine or an already-in-flight re-probe on an at-threshold edge.
+    /// Calling this after `get_contract_state().await` closes the TOCTOU window
+    /// between concurrent `Summaries` handlers on the same edge.
+    pub(crate) fn try_begin_repair_attempt(
+        &self,
+        contract: &ContractKey,
+        peer: &PeerKey,
+        now: Instant,
+        bypass_quarantine: bool,
+    ) -> bool {
+        let mut table = self.lock();
+        if let Some(peer_edges) = table.peers.get_mut(peer)
+            && let Some(state) = peer_edges.get_mut(contract)
+        {
+            if !bypass_quarantine && Self::edge_is_suppressed(state, now) {
+                self.metrics
+                    .quarantine_suppressed
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            self.metrics.attempts.fetch_add(1, Ordering::Relaxed);
             if state.pending_since.is_some() {
                 self.metrics
                     .attempts_superseded
                     .fetch_add(1, Ordering::Relaxed);
             }
             state.pending_since = Some(now);
-            return;
+            return true;
         }
+
+        self.metrics.attempts.fetch_add(1, Ordering::Relaxed);
+
+        // Rule 1: enforce per-peer capacity first so one peer flooding fresh
+        // contracts only evicts its own edges and never touches other peers.
+        let per_peer_full = table
+            .peers
+            .peek(peer)
+            .is_some_and(|peer_edges| peer_edges.len() >= table.per_peer_capacity);
+        if per_peer_full {
+            let evicted = table
+                .peers
+                .peek_mut(peer)
+                .and_then(|peer_edges| EdgeTable::evict_one_from_peer(peer_edges, now));
+            if let Some(displaced) = evicted {
+                table.total_edges -= 1;
+                self.note_eviction(displaced);
+            }
+        } else if table.total_edges >= table.global_capacity
+            && let Some(displaced) = table.evict_from_heaviest_peer(now)
+        {
+            // Rule 2: global table full -> evict from the peer holding the
+            // largest share of edges rather than from light, honest peers.
+            self.note_eviction(displaced);
+        }
+
         let state = EdgeState {
             pending_since: Some(now),
             ..EdgeState::default()
         };
-        // `LruCache::push` returns the displaced entry for BOTH a capacity
-        // eviction and a plain replacement of an already-present key, and only
-        // the first is an eviction. The `get_mut` fast path above already
-        // returns early for a present key, so today only the eviction case can
-        // reach here — but `note_eviction` decrements an unsigned gauge, so a
-        // replacement slipping through would underflow `edges_at_threshold` to
-        // ~1.8e19 and destroy the series. Compare the returned key instead of
-        // depending on that fast path staying where it is.
-        if let Some((displaced_key, displaced)) = edges.push(key.clone(), state)
-            && displaced_key != key
-        {
-            self.note_eviction(displaced);
+        let per_peer_cap =
+            NonZeroUsize::new(table.per_peer_capacity).expect("per_peer_capacity clamped to >= 1");
+        if let Some(peer_edges) = table.peers.get_mut(peer) {
+            let prev = peer_edges.push(*contract, state);
+            if let Some((displaced_key, displaced)) = prev
+                && displaced_key != *contract
+            {
+                self.note_eviction(displaced);
+            } else if prev.is_none() {
+                table.total_edges += 1;
+            }
+        } else {
+            let mut peer_edges = LruCache::new(per_peer_cap);
+            peer_edges.put(*contract, state);
+            let prev_peer = table.peers.put(peer.clone(), peer_edges);
+            debug_assert!(
+                prev_peer.is_none(),
+                "outer peer table capacity equals global_capacity and empty peers are removed"
+            );
+            table.total_edges += 1;
         }
+        true
+    }
+
+    /// Fast pre-`get_contract_state` check: returns `true` (promoting the edge
+    /// in LRU recency and incrementing `quarantine_suppressed`) when
+    /// anti-entropy heals on `(contract, peer)` are currently suppressed by
+    /// active quarantine or an in-flight re-probe on an at-threshold edge.
+    pub(crate) fn should_suppress_repair(
+        &self,
+        contract: &ContractKey,
+        peer: &PeerKey,
+        now: Instant,
+    ) -> bool {
+        let mut table = self.lock();
+        let Some(peer_edges) = table.peers.get_mut(peer) else {
+            return false;
+        };
+        let Some(state) = peer_edges.get_mut(contract) else {
+            return false;
+        };
+        if Self::edge_is_suppressed(state, now) {
+            self.metrics
+                .quarantine_suppressed
+                .fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return all contracts currently holding an unsettled anti-entropy repair
+    /// attempt for `peer`. Does not alter LRU recency; returns an empty set
+    /// without allocating when the peer has no pending attempts.
+    pub(crate) fn pending_repair_contracts(&self, peer: &PeerKey) -> HashSet<ContractKey> {
+        let table = self.lock();
+        let Some(peer_edges) = table.peers.peek(peer) else {
+            return HashSet::new();
+        };
+        peer_edges
+            .iter()
+            .filter_map(|(contract, state)| state.pending_since.map(|_| *contract))
+            .collect()
     }
 
     /// Record the result of a two-sided summary comparison for this edge.
     ///
     /// `converged` is the anti-entropy staleness verdict inverted: `true` when
     /// the predicate ruled the peer is NOT stale. Both operands must be real
-    /// summaries — a comparison where either side reported nothing is not an
+    /// summaries: a comparison where either side reported nothing is not an
     /// outcome and must not be passed here, because there is no divergence to
     /// have repaired.
     ///
     /// `evidence` says what that verdict rests on, and only
-    /// [`OutcomeEvidence::Verdict`] classifies the attempt. See that type: the
-    /// other two are conservative defaults whose frequency tracks node load and
-    /// peer breadth, so folding them in would make the headline number grow
-    /// with how busy this node is rather than with how stuck the network is.
-    ///
-    /// Only an observation that follows an outstanding attempt is classified.
-    /// Everything else is counted as unpaired and changes no streak: the point
-    /// of the detector is whether OUR REPAIRS work, and an edge nobody healed
-    /// says nothing about that either way.
+    /// [`OutcomeEvidence::Verdict`] classifies the attempt or updates
+    /// quarantine state.
     pub(crate) fn record_repair_outcome(
         &self,
         contract: &ContractKey,
@@ -591,9 +753,14 @@ impl FutileRepairDetector {
             OutcomeEvidence::Verdict => {}
         }
 
-        let mut edges = self.lock();
-        let key = (*contract, peer.clone());
-        let Some(state) = edges.get_mut(&key) else {
+        let mut table = self.lock();
+        let Some(peer_edges) = table.peers.get_mut(peer) else {
+            self.metrics
+                .observations_unpaired
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(state) = peer_edges.get_mut(contract) else {
             self.metrics
                 .observations_unpaired
                 .fetch_add(1, Ordering::Relaxed);
@@ -603,9 +770,15 @@ impl FutileRepairDetector {
             self.metrics
                 .observations_unpaired
                 .fetch_add(1, Ordering::Relaxed);
+            // If an edge converged out-of-band (for example via live UPDATE
+            // fan-out while anti-entropy heals were quarantined), lift the
+            // quarantine and reset the streak immediately.
+            if converged {
+                self.clear_streak(state);
+            }
             return;
         };
-        // Visibility only — the outcome is classified either way. See
+        // Visibility only: the outcome is classified either way. See
         // `LONG_GAP_THRESHOLD`.
         if now.saturating_duration_since(pending_since) > LONG_GAP_THRESHOLD {
             self.metrics
@@ -615,11 +788,7 @@ impl FutileRepairDetector {
 
         if converged {
             self.metrics.productive.fetch_add(1, Ordering::Relaxed);
-            state.consecutive_futile = 0;
-            state.ladder_recorded = 0;
-            if std::mem::take(&mut state.at_threshold) {
-                self.edges_at_threshold.fetch_sub(1, Ordering::Relaxed);
-            }
+            self.clear_streak(state);
             return;
         }
 
@@ -632,33 +801,38 @@ impl FutileRepairDetector {
             self.metrics.ladder[state.ladder_recorded as usize].fetch_add(1, Ordering::Relaxed);
             state.ladder_recorded += 1;
         }
-        if !state.at_threshold && streak >= QUARANTINE_THRESHOLD {
-            state.at_threshold = true;
-            self.metrics
-                .would_quarantine
-                .fetch_add(1, Ordering::Relaxed);
-            self.edges_at_threshold.fetch_add(1, Ordering::Relaxed);
+        if streak >= QUARANTINE_THRESHOLD {
+            if !state.at_threshold {
+                state.at_threshold = true;
+                self.metrics
+                    .would_quarantine
+                    .fetch_add(1, Ordering::Relaxed);
+                self.edges_at_threshold.fetch_add(1, Ordering::Relaxed);
+            }
+            state.quarantined_until = Some(now + quarantine_cooldown(streak));
         }
     }
 
-    /// Drop this peer's edges for `contracts`, because the peer's interest
-    /// state is being torn down (it stayed disconnected past the grace period).
-    ///
-    /// This is what bounds an attempt's lifetime now that pairing is not
-    /// wall-clock gated: nothing will ever settle a heal sent to a peer that is
-    /// gone, so leaving the attempt outstanding would let a comparison after
-    /// some later reconnect settle it as though the long-dead heal had just
-    /// failed. See "Pairing an attempt with its outcome" in the module docs.
-    pub(crate) fn discard_peer_attempts<'a>(
-        &self,
-        peer: &PeerKey,
-        contracts: impl IntoIterator<Item = &'a ContractKey>,
-    ) {
-        let mut edges = self.lock();
-        for contract in contracts {
-            let Some(state) = edges.pop(&(*contract, peer.clone())) else {
-                continue;
-            };
+    fn clear_streak(&self, state: &mut EdgeState) {
+        state.consecutive_futile = 0;
+        state.ladder_recorded = 0;
+        state.quarantined_until = None;
+        if std::mem::take(&mut state.at_threshold) {
+            self.edges_at_threshold.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Drop ALL tracked edges for `peer` when the peer's interest state is torn
+    /// down after disconnect grace-period expiry. Popping the entire peer
+    /// bucket avoids leaking edges whose contracts were previously removed from
+    /// `InterestManager::peer_contracts` or rejected at cap.
+    pub(crate) fn discard_peer(&self, peer: &PeerKey) {
+        let mut table = self.lock();
+        let Some(peer_edges) = table.peers.pop(peer) else {
+            return;
+        };
+        table.total_edges -= peer_edges.len();
+        for (_, state) in peer_edges {
             if state.pending_since.is_some() {
                 self.metrics
                     .attempts_discarded
@@ -670,9 +844,46 @@ impl FutileRepairDetector {
         }
     }
 
+    /// Drop this peer's edges for specific `contracts` (kept for targeted unit
+    /// tests; production disconnect teardown uses [`Self::discard_peer`]).
+    #[cfg(test)]
+    pub(crate) fn discard_peer_attempts<'a>(
+        &self,
+        peer: &PeerKey,
+        contracts: impl IntoIterator<Item = &'a ContractKey>,
+    ) {
+        let mut table = self.lock();
+        let EdgeTable {
+            peers, total_edges, ..
+        } = &mut *table;
+        let mut remove_peer = false;
+        if let Some(peer_edges) = peers.peek_mut(peer) {
+            for contract in contracts {
+                let Some(state) = peer_edges.pop(contract) else {
+                    continue;
+                };
+                *total_edges -= 1;
+                if state.pending_since.is_some() {
+                    self.metrics
+                        .attempts_discarded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if state.at_threshold {
+                    self.edges_at_threshold.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            if peer_edges.is_empty() {
+                remove_peer = true;
+            }
+        }
+        if remove_peer {
+            peers.pop(peer);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> FutileRepairSnapshot {
         let load = |value: &AtomicU64| value.load(Ordering::Relaxed);
-        let tracked_edges = self.lock().len() as u64;
+        let tracked_edges = self.lock().total_edges as u64;
         FutileRepairSnapshot {
             attempts: load(&self.metrics.attempts),
             futile: load(&self.metrics.futile),
@@ -689,6 +900,7 @@ impl FutileRepairDetector {
             evictions: load(&self.metrics.evictions),
             evictions_losing_streak: load(&self.metrics.evictions_losing_streak),
             ladder: std::array::from_fn(|i| load(&self.metrics.ladder[i])),
+            quarantine_suppressed: load(&self.metrics.quarantine_suppressed),
         }
     }
 
@@ -704,10 +916,9 @@ impl FutileRepairDetector {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, LruCache<(ContractKey, PeerKey), EdgeState>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, EdgeTable> {
         self.edges.lock().unwrap_or_else(|poisoned| {
-            // Diagnostic-only state: a poisoned lock must never take down the
-            // anti-entropy path it is observing.
+            // A poisoned lock must never take down the anti-entropy path.
             poisoned.into_inner()
         })
     }
@@ -1218,16 +1429,30 @@ mod tests {
         let now = t0();
         let p = peer(1);
 
-        // Build a streak on edge 30, then push it out with two other edges.
+        // Build a streak on edge 30, then fill the second slot with a 0-streak
+        // edge (31) and insert edge 32: tiered eviction must evict 0-streak 31
+        // first (`evictions == 1`, `evictions_losing_streak == 0`).
         let victim = contract(30);
         detector.record_repair_attempt(&victim, &p, now);
         detector.record_repair_outcome(&victim, &p, false, OutcomeEvidence::Verdict, now);
-        for seed in [31u8, 32] {
-            detector.record_repair_attempt(&contract(seed), &p, now);
-        }
+        detector.record_repair_attempt(&contract(31), &p, now);
+        let second = contract(32);
+        detector.record_repair_attempt(&second, &p, now);
+        let snap_mid = detector.snapshot();
+        assert_eq!(snap_mid.tracked_edges, 2, "occupancy is capped");
+        assert_eq!(snap_mid.evictions, 1);
+        assert_eq!(
+            snap_mid.evictions_losing_streak, 0,
+            "0-streak edge must be evicted ahead of a streaked edge"
+        );
+
+        // Give edge 32 a streak too so both slots hold streaks, then insert
+        // edge 33: LRU tie-break now evicts edge 30 and reports the lost streak.
+        detector.record_repair_outcome(&second, &p, false, OutcomeEvidence::Verdict, now);
+        detector.record_repair_attempt(&contract(33), &p, now);
         let snap = detector.snapshot();
         assert_eq!(snap.tracked_edges, 2, "occupancy is capped");
-        assert_eq!(snap.evictions, 1);
+        assert_eq!(snap.evictions, 2);
         assert_eq!(
             snap.evictions_losing_streak, 1,
             "an evicted streak must be reported, or futility counts silently \
@@ -1298,11 +1523,455 @@ mod tests {
             evictions: 13,
             evictions_losing_streak: 14,
             ladder: [0; LADDER_LEN],
+            quarantine_suppressed: 99,
         };
         assert_eq!(
             snap.to_row(),
             [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
+    }
+
+    #[test]
+    fn quarantine_suppresses_during_cooldown_and_backs_off_exponentially() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let mut now = t0();
+        let key = contract(70);
+        let p = peer(1);
+
+        // Before reaching threshold, repairs are never suppressed.
+        for _ in 0..(QUARANTINE_THRESHOLD - 1) {
+            assert!(!detector.should_suppress_repair(&key, &p, now));
+            detector.record_repair_attempt(&key, &p, now);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        assert!(!detector.should_suppress_repair(&key, &p, now));
+
+        // 5th consecutive futile outcome activates initial 15-minute cooldown.
+        detector.record_repair_attempt(&key, &p, now);
+        detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        assert_eq!(
+            quarantine_cooldown(QUARANTINE_THRESHOLD),
+            QUARANTINE_INITIAL_COOLDOWN
+        );
+
+        let expected_cooldowns = [
+            Duration::from_secs(15 * 60),
+            Duration::from_secs(30 * 60),
+            Duration::from_secs(60 * 60),
+            Duration::from_secs(120 * 60),
+            Duration::from_secs(120 * 60),
+        ];
+        let mut suppressed_total = 0u64;
+        for expected in expected_cooldowns {
+            // Still suppressed 1 second before deadline.
+            assert!(detector.should_suppress_repair(
+                &key,
+                &p,
+                now + expected - Duration::from_secs(1)
+            ));
+            suppressed_total += 1;
+            // Re-probe allowed once cooldown expires.
+            now += expected;
+            assert!(!detector.should_suppress_repair(&key, &p, now));
+            // Continued futility doubles the cooldown up to QUARANTINE_MAX_COOLDOWN.
+            detector.record_repair_attempt(&key, &p, now);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        let snap = detector.snapshot();
+        assert_eq!(snap.quarantine_suppressed, suppressed_total);
+        assert_eq!(snap.would_quarantine, 1);
+        assert_eq!(snap.edges_at_threshold, 1);
+    }
+
+    #[test]
+    fn converged_verdict_clears_quarantine_even_without_pending_attempt() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let key = contract(71);
+        let p = peer(1);
+
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&key, &p, now);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        assert!(detector.should_suppress_repair(&key, &p, now + Duration::from_secs(60)));
+        assert_eq!(detector.snapshot().edges_at_threshold, 1);
+
+        // No pending attempt is outstanding (heals are suppressed), yet a real
+        // converged verdict (for example after a live UPDATE converged the edge)
+        // must lift quarantine immediately while preserving unpaired accounting.
+        detector.record_repair_outcome(
+            &key,
+            &p,
+            true,
+            OutcomeEvidence::Verdict,
+            now + Duration::from_secs(120),
+        );
+        assert!(
+            !detector.should_suppress_repair(&key, &p, now + Duration::from_secs(120)),
+            "live convergence must lift quarantine immediately"
+        );
+        let snap = detector.snapshot();
+        assert_eq!(snap.edges_at_threshold, 0);
+        assert_eq!(snap.observations_unpaired, 1);
+
+        // Must require a full QUARANTINE_THRESHOLD streak again to re-quarantine.
+        for _ in 0..(QUARANTINE_THRESHOLD - 1) {
+            detector.record_repair_attempt(&key, &p, now + Duration::from_secs(180));
+            detector.record_repair_outcome(
+                &key,
+                &p,
+                false,
+                OutcomeEvidence::Verdict,
+                now + Duration::from_secs(180),
+            );
+        }
+        assert!(!detector.should_suppress_repair(&key, &p, now + Duration::from_secs(180)));
+    }
+
+    /// Prerequisite 1 (#5153): a single peer flooding fresh contracts hits its
+    /// own per-peer cap and evicts only its own entries, leaving other peers'
+    /// streaks and quarantines untouched.
+    #[test]
+    fn per_peer_cap_prevents_one_peer_from_evicting_other_peers_streaks() {
+        let detector = FutileRepairDetector::with_limits(16, 4);
+        let now = t0();
+        let victim_peer = peer(1);
+        let attacker = peer(2);
+        let stuck_contract = contract(80);
+
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&stuck_contract, &victim_peer, now);
+            detector.record_repair_outcome(
+                &stuck_contract,
+                &victim_peer,
+                false,
+                OutcomeEvidence::Verdict,
+                now,
+            );
+        }
+        assert!(detector.should_suppress_repair(&stuck_contract, &victim_peer, now));
+
+        // Attacker creates 50 distinct contracts, far exceeding both per_peer (4)
+        // and global (16) caps.
+        for seed in 100..150u8 {
+            detector.record_repair_attempt(&contract(seed), &attacker, now);
+        }
+
+        // Victim peer's quarantined edge must survive intact.
+        assert!(
+            detector.should_suppress_repair(&stuck_contract, &victim_peer, now),
+            "one peer flooding contracts must never evict another peer's quarantine"
+        );
+        let snap = detector.snapshot();
+        assert_eq!(snap.edges_at_threshold, 1);
+        assert_eq!(
+            snap.tracked_edges, 5,
+            "1 victim edge + 4 capped attacker edges"
+        );
+        assert_eq!(snap.evictions, 46);
+    }
+
+    /// Prerequisite 1 (#5153): when global capacity fills across multiple peers,
+    /// eviction targets the peer holding the largest share of edges, and within
+    /// a peer non-quarantined entries are evicted before actively quarantined ones.
+    #[test]
+    fn global_eviction_targets_heaviest_peer_and_protects_active_quarantine() {
+        let detector = FutileRepairDetector::with_limits(6, 4);
+        let now = t0();
+        let heavy_peer = peer(1);
+        let light_peer = peer(2);
+        let third_peer = peer(3);
+
+        // Light peer gets 1 quarantined edge.
+        let light_stuck = contract(90);
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&light_stuck, &light_peer, now);
+            detector.record_repair_outcome(
+                &light_stuck,
+                &light_peer,
+                false,
+                OutcomeEvidence::Verdict,
+                now,
+            );
+        }
+
+        // Heavy peer gets 1 quarantined edge plus 3 non-quarantined edges (4 total).
+        let heavy_stuck = contract(91);
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&heavy_stuck, &heavy_peer, now);
+            detector.record_repair_outcome(
+                &heavy_stuck,
+                &heavy_peer,
+                false,
+                OutcomeEvidence::Verdict,
+                now,
+            );
+        }
+        for seed in 92..95u8 {
+            detector.record_repair_attempt(&contract(seed), &heavy_peer, now);
+        }
+        // Even if heavy_peer floods more of its own contracts, its own actively
+        // quarantined edge is preserved ahead of non-quarantined filler edges.
+        for seed in 95..100u8 {
+            detector.record_repair_attempt(&contract(seed), &heavy_peer, now);
+        }
+        assert!(
+            detector.should_suppress_repair(&heavy_stuck, &heavy_peer, now),
+            "peer must not flush its own active quarantine with filler contracts"
+        );
+
+        // Third peer adds 2 edges, crossing global_capacity (6 -> 7): eviction
+        // must come from heavy_peer (4 edges), leaving light_peer (1 edge) intact.
+        detector.record_repair_attempt(&contract(200), &third_peer, now);
+        detector.record_repair_attempt(&contract(201), &third_peer, now);
+
+        assert!(detector.should_suppress_repair(&light_stuck, &light_peer, now));
+        assert!(detector.should_suppress_repair(&heavy_stuck, &heavy_peer, now));
+        assert_eq!(detector.snapshot().tracked_edges, 6);
+        assert_eq!(detector.snapshot().edges_at_threshold, 2);
+    }
+
+    #[test]
+    fn pending_repair_contracts_returns_only_edges_with_outstanding_attempts() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let p1 = peer(1);
+        let p2 = peer(2);
+        let c1 = contract(101);
+        let c2 = contract(102);
+        let c3 = contract(103);
+
+        assert!(detector.pending_repair_contracts(&p1).is_empty());
+
+        detector.record_repair_attempt(&c1, &p1, now);
+        detector.record_repair_attempt(&c2, &p1, now);
+        detector.record_repair_attempt(&c3, &p2, now);
+        // Settle c2 on p1 so only c1 remains pending for p1.
+        detector.record_repair_outcome(&c2, &p1, false, OutcomeEvidence::Verdict, now);
+
+        let p1_pending = detector.pending_repair_contracts(&p1);
+        assert_eq!(p1_pending.len(), 1);
+        assert!(p1_pending.contains(&c1));
+        assert!(!p1_pending.contains(&c2));
+
+        let p2_pending = detector.pending_repair_contracts(&p2);
+        assert_eq!(p2_pending.len(), 1);
+        assert!(p2_pending.contains(&c3));
+    }
+
+    #[test]
+    fn eviction_protects_mid_streak_and_expired_cooldown_ahead_of_zero_streak_filler() {
+        let detector = FutileRepairDetector::with_limits(16, 4);
+        let now = t0();
+        let p = peer(1);
+        let mid_streak = contract(110);
+        let expired_q = contract(111);
+
+        // Build streak = 3 on mid_streak and full quarantine on expired_q.
+        for _ in 0..3 {
+            detector.record_repair_attempt(&mid_streak, &p, now);
+            detector.record_repair_outcome(&mid_streak, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&expired_q, &p, now);
+            detector.record_repair_outcome(&expired_q, &p, false, OutcomeEvidence::Verdict, now);
+        }
+
+        // Advance past expired_q's initial cooldown so it is awaiting re-probe
+        // (at_threshold == true, is_actively_quarantined == false), then flood
+        // 20 zero-streak filler contracts.
+        let later = now + QUARANTINE_INITIAL_COOLDOWN + Duration::from_secs(1);
+        for seed in 120..140u8 {
+            detector.record_repair_attempt(&contract(seed), &p, later);
+        }
+
+        // Both mid_streak and expired_q must have survived zero-streak filler!
+        // One more futile attempt on expired_q advances streak 5 -> 6 (30m).
+        assert!(detector.try_begin_repair_attempt(&expired_q, &p, later, false));
+        detector.record_repair_outcome(&expired_q, &p, false, OutcomeEvidence::Verdict, later);
+        assert!(
+            detector.should_suppress_repair(
+                &expired_q,
+                &p,
+                later + QUARANTINE_INITIAL_COOLDOWN + Duration::from_secs(1),
+            ),
+            "expired-cooldown quarantine must keep its backoff streak across filler flood"
+        );
+        // Two more futile outcomes on mid_streak reach QUARANTINE_THRESHOLD (3 -> 5).
+        for _ in 0..2 {
+            detector.record_repair_attempt(&mid_streak, &p, later);
+            detector.record_repair_outcome(&mid_streak, &p, false, OutcomeEvidence::Verdict, later);
+        }
+        assert!(
+            detector.should_suppress_repair(&mid_streak, &p, later),
+            "mid-streak edge must survive zero-streak filler flood and reach quarantine"
+        );
+        assert_eq!(detector.snapshot().edges_at_threshold, 2);
+
+        // Direct tier ordering with ZERO 0-streak entries, deliberately placing
+        // each expected lower-tier victim at MRU so plain LRU eviction fails:
+        // active_quarantine > expired_cooldown > mid_streak.
+        let tiered = FutileRepairDetector::with_limits(3, 3);
+        let c_mid = contract(141);
+        let c_exp = contract(142);
+        let c_act = contract(143);
+        let c_new = contract(144);
+        let c_new2 = contract(145);
+        // Populate LRU -> MRU: [c_exp, c_act, c_mid] so c_mid is MRU!
+        for _ in 0..QUARANTINE_THRESHOLD {
+            tiered.record_repair_attempt(&c_exp, &p, now);
+            tiered.record_repair_outcome(&c_exp, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        let t_late = now + QUARANTINE_INITIAL_COOLDOWN + Duration::from_secs(1);
+        for _ in 0..QUARANTINE_THRESHOLD {
+            tiered.record_repair_attempt(&c_act, &p, t_late);
+            tiered.record_repair_outcome(&c_act, &p, false, OutcomeEvidence::Verdict, t_late);
+        }
+        for _ in 0..2 {
+            tiered.record_repair_attempt(&c_mid, &p, t_late);
+            tiered.record_repair_outcome(&c_mid, &p, false, OutcomeEvidence::Verdict, t_late);
+        }
+        // Full at 3 edges (LRU -> MRU: [c_exp, c_act, c_mid]). Inserting c_new
+        // must evict MRU c_mid ahead of LRU c_exp (proving expired_cooldown > mid_streak).
+        tiered.record_repair_attempt(&c_new, &p, t_late);
+        assert_eq!(tiered.snapshot().edges_at_threshold, 2);
+        // Make c_new active-quarantined, then promote c_exp to MRU (LRU -> MRU:
+        // [c_act, c_new, c_exp]) without altering its expired state. Inserting
+        // c_new2 must evict MRU c_exp ahead of LRU c_act (proving active_quarantine > expired_cooldown).
+        for _ in 0..QUARANTINE_THRESHOLD {
+            tiered.record_repair_attempt(&c_new, &p, t_late);
+            tiered.record_repair_outcome(&c_new, &p, false, OutcomeEvidence::Verdict, t_late);
+        }
+        assert_eq!(tiered.snapshot().edges_at_threshold, 3);
+        assert!(!tiered.should_suppress_repair(&c_exp, &p, t_late));
+        tiered.record_repair_attempt(&c_new2, &p, t_late);
+        assert!(tiered.should_suppress_repair(&c_act, &p, t_late));
+        assert!(tiered.should_suppress_repair(&c_new, &p, t_late));
+        assert_eq!(tiered.snapshot().edges_at_threshold, 2);
+    }
+
+    #[test]
+    fn paired_productive_recovery_clears_active_quarantine_and_allows_re_quarantine() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let key = contract(150);
+        let p = peer(1);
+
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&key, &p, now);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        assert_eq!(detector.snapshot().would_quarantine, 1);
+        assert_eq!(detector.snapshot().edges_at_threshold, 1);
+
+        // Post-cooldown re-probe attempt succeeds (paired productive recovery).
+        let after_cooldown = now + QUARANTINE_INITIAL_COOLDOWN;
+        assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+        detector.record_repair_outcome(&key, &p, true, OutcomeEvidence::Verdict, after_cooldown);
+
+        assert!(!detector.should_suppress_repair(&key, &p, after_cooldown));
+        let snap = detector.snapshot();
+        assert_eq!(snap.productive, 1);
+        assert_eq!(snap.edges_at_threshold, 0);
+
+        // Reaching threshold a second time requires a full streak and bumps would_quarantine to 2.
+        for _ in 0..(QUARANTINE_THRESHOLD - 1) {
+            assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+            detector.record_repair_outcome(
+                &key,
+                &p,
+                false,
+                OutcomeEvidence::Verdict,
+                after_cooldown,
+            );
+        }
+        assert!(!detector.should_suppress_repair(&key, &p, after_cooldown));
+        assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+        detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, after_cooldown);
+        assert!(detector.should_suppress_repair(&key, &p, after_cooldown));
+        assert_eq!(detector.snapshot().would_quarantine, 2);
+        assert_eq!(detector.snapshot().edges_at_threshold, 1);
+    }
+
+    #[test]
+    fn at_threshold_in_flight_reprobe_suppresses_concurrent_and_unsettled_retries() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let key = contract(151);
+        let p = peer(1);
+
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&key, &p, now);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+
+        let after_cooldown = now + QUARANTINE_INITIAL_COOLDOWN;
+        // First re-probe after cooldown is admitted.
+        assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+        // Concurrent or sequential retry while that re-probe is unsettled
+        // (including after ProbeBudgetExhausted / ProbeUnavailable) is suppressed.
+        assert!(detector.should_suppress_repair(&key, &p, after_cooldown));
+        assert!(!detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+        detector.record_repair_outcome(
+            &key,
+            &p,
+            false,
+            OutcomeEvidence::ProbeBudgetExhausted,
+            after_cooldown,
+        );
+        assert!(!detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+        // bypass_quarantine = true (verify_soon) is still permitted.
+        assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, true));
+        assert_eq!(detector.snapshot().quarantine_suppressed, 3);
+    }
+
+    #[test]
+    fn discard_peer_clears_entire_peer_bucket_and_releases_gauges() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let departing = peer(1);
+        let staying = peer(2);
+        let c1 = contract(160);
+        let c2 = contract(161);
+
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&c1, &departing, now);
+            detector.record_repair_outcome(&c1, &departing, false, OutcomeEvidence::Verdict, now);
+        }
+        detector.record_repair_attempt(&c2, &departing, now);
+        detector.record_repair_attempt(&c1, &staying, now);
+        assert_eq!(detector.snapshot().tracked_edges, 3);
+        assert_eq!(detector.snapshot().edges_at_threshold, 1);
+
+        detector.discard_peer(&departing);
+        let snap = detector.snapshot();
+        assert_eq!(snap.tracked_edges, 1);
+        assert_eq!(snap.edges_at_threshold, 0);
+        assert_eq!(snap.attempts_discarded, 1);
+        assert!(!detector.should_suppress_repair(&c1, &departing, now));
+        assert_eq!(detector.pending_repair_contracts(&staying).len(), 1);
+    }
+
+    #[test]
+    fn evict_from_heaviest_peer_breaks_ties_toward_lru_and_removes_emptied_peer() {
+        let detector = FutileRepairDetector::with_limits(2, 2);
+        let now = t0();
+        let p_old = peer(1);
+        let p_new = peer(2);
+        let p_third = peer(3);
+
+        // p_old and p_new tie at 1 edge each; p_old is LRU.
+        detector.record_repair_attempt(&contract(170), &p_old, now);
+        detector.record_repair_attempt(&contract(171), &p_new, now);
+        // Inserting p_third evicts p_old's single edge and removes p_old cleanly.
+        detector.record_repair_attempt(&contract(172), &p_third, now);
+
+        assert!(detector.pending_repair_contracts(&p_old).is_empty());
+        assert_eq!(detector.pending_repair_contracts(&p_new).len(), 1);
+        assert_eq!(detector.pending_repair_contracts(&p_third).len(), 1);
+        assert_eq!(detector.snapshot().tracked_edges, 2);
+        assert_eq!(detector.snapshot().evictions, 1);
     }
 
     /// The five outcome rows must partition every outcome observation, which is

@@ -2071,33 +2071,59 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         }
     }
 
-    /// SHADOW MODE — record that a `SyncStateToPeer` heal was actually emitted
-    /// for this (contract, peer) edge.
-    ///
-    /// Call from the one site that emits the heal
-    /// (`node::emit_stale_peer_syncs`) and only for contracts that really got
-    /// one: a contract skipped for being banned, having no local state, or
-    /// exceeding the per-message emit budget is not an attempt. Changes no
-    /// behaviour — see [`crate::ring::futile_repair`].
+    /// Record that a `SyncStateToPeer` heal was actually emitted for this
+    /// `(contract, peer)` edge (test helper; production `emit_stale_peer_syncs`
+    /// uses [`Self::try_record_repair_attempt`]).
+    #[cfg(test)]
     pub(crate) fn record_repair_attempt(&self, contract: &ContractKey, peer: &PeerKey) {
         self.futile_repair
             .record_repair_attempt(contract, peer, self.now());
     }
 
-    /// SHADOW MODE — record the verdict of a TWO-SIDED summary comparison for
-    /// this (contract, peer) edge, settling any outstanding repair attempt.
+    /// Atomically check futile-repair quarantine (unless `bypass_quarantine` is
+    /// `true`, e.g. for `verify_soon` forced heals) and record a
+    /// `SyncStateToPeer` repair attempt. Returns `false` when suppressed by an
+    /// active cooldown or an already-in-flight re-probe on an at-threshold edge.
+    pub(crate) fn try_record_repair_attempt(
+        &self,
+        contract: &ContractKey,
+        peer: &PeerKey,
+        bypass_quarantine: bool,
+    ) -> bool {
+        self.futile_repair
+            .try_begin_repair_attempt(contract, peer, self.now(), bypass_quarantine)
+    }
+
+    /// Return `true` when anti-entropy `SyncStateToPeer` heals on this
+    /// `(contract, peer)` edge are currently suppressed by futile-repair
+    /// quarantine.
+    pub(crate) fn should_suppress_futile_repair(
+        &self,
+        contract: &ContractKey,
+        peer: &PeerKey,
+    ) -> bool {
+        self.futile_repair
+            .should_suppress_repair(contract, peer, self.now())
+    }
+
+    /// Return all contracts currently holding an unsettled anti-entropy repair
+    /// attempt for `peer`, so the `Summaries` handler can prioritize their
+    /// staleness probes ahead of filler entries.
+    pub(crate) fn pending_repair_contracts(&self, peer: &PeerKey) -> HashSet<ContractKey> {
+        self.futile_repair.pending_repair_contracts(peer)
+    }
+
+    /// Record the verdict of a TWO-SIDED summary comparison for this
+    /// `(contract, peer)` edge, settling any outstanding repair attempt and
+    /// updating futile-repair quarantine state.
     ///
     /// `converged` is the anti-entropy staleness verdict inverted: pass
     /// `!is_stale` from the comparison that produced it. Only call this where
-    /// BOTH sides reported a real summary — a one-sided comparison is not an
+    /// BOTH sides reported a real summary: a one-sided comparison is not an
     /// outcome, because there was no divergence to repair.
     ///
-    /// `evidence` says what that verdict rests on. `is_stale` collapses a real
-    /// verdict together with two conservative defaults (probe budget spent,
-    /// probe unavailable) that classify as STALE with nothing behind them, and
-    /// whose frequency grows with load; pass the right
-    /// [`OutcomeEvidence`] so the detector can keep them out of the headline.
-    /// Changes no behaviour.
+    /// `evidence` says what that verdict rests on. Only
+    /// [`OutcomeEvidence::Verdict`] advances streaks or activates quarantine.
     pub(crate) fn record_repair_outcome(
         &self,
         contract: &ContractKey,
@@ -3213,19 +3239,14 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             .filter(|contract| self.remove_peer_interest_for(contract, peer, cause))
             .count();
 
-        // SHADOW MODE (futile-repair detector). The edge's state dies with the
-        // peer's interest state: this is what bounds the lifetime of an
-        // outstanding repair attempt now that pairing an attempt with its
-        // outcome is NOT wall-clock gated (a wall-clock gate expired every
-        // attempt on slow-rotation links — see `crate::ring::futile_repair`,
-        // "Pairing an attempt with its outcome"). Nothing will settle a heal
-        // sent to a peer that is gone, so the attempt is discarded rather than
-        // left for a comparison after some later reconnect. Pure accounting:
-        // no gate, no behaviour change. Deliberately hooked HERE and not in
-        // the per-contract `remove_peer_interest`, so ordinary interest churn
-        // (a `ChangeInterests` message) does not throw away live attempts.
-        self.futile_repair
-            .discard_peer_attempts(peer, contracts.iter());
+        // Futile-repair detector (`crate::ring::futile_repair`). The edge's
+        // state dies with the peer's interest state: drop the peer's entire
+        // bucket so no attempts or quarantines outlive a departed peer or leak
+        // orphaned entries for contracts removed earlier. Deliberately hooked
+        // HERE and not in the per-contract `remove_peer_interest`, so ordinary
+        // interest churn (`ChangeInterests`) does not discard active streaks or
+        // quarantines.
+        self.futile_repair.discard_peer(peer);
         self.evict_peer_interest_hash_cache(peer);
 
         if removed_count > 0 {
