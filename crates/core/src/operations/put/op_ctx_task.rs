@@ -2547,15 +2547,42 @@ struct PutNextHop {
     next_hop_loc: Option<Location>,
 }
 
-/// What a relay that already stored the contract does when its forward fails
-/// (send error or downstream timeout). A forward to the router's own pick keeps
-/// returning the error to the caller. A forward to a peer the router ranked
-/// worse, chosen by the stop rule, finalizes locally instead: the copy is
-/// already stored here, and failing the PUT after `OPERATION_TTL` where the old
-/// rule stopped with success would turn a placement improvement into a
-/// regression.
-fn put_forward_failure_finalizes_locally(overridden: bool) -> bool {
-    overridden
+/// How a relay's forward to its next hop failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PutForwardFailure {
+    /// The forward never produced a reply: the send failed, the next hop
+    /// disconnected, or `OPERATION_TTL` elapsed. Nothing says the contract was
+    /// rejected, only that this node cannot learn what happened downstream.
+    Lost,
+    /// The next hop answered `PUT_RELAY_OVERLOADED_CAUSE`.
+    Overloaded,
+    /// The next hop answered a `PutMsg::Error` with any other cause (for
+    /// example a contract-side rejection such as an invalid state).
+    OtherError,
+}
+
+/// What a relay does when its forward fails: finalize locally (answer upstream
+/// with success, this node being the storer) or return the failure.
+///
+/// Only a relay that stored the contract in this op (`stored_here`, step 1)
+/// may report success; without a copy here the error stays. Given a copy:
+/// a lost forward or an overloaded next hop finalizes locally on any hop,
+/// since the PUT already has a hosted copy here and failing it would cost the
+/// client a retry for no gain. A `PutMsg::Error` with another cause is a
+/// verdict from downstream, so it keeps bubbling to the caller, except from a
+/// peer the router ranked worse (`hop_overridden`, chosen by the stop rule):
+/// failing the PUT where the old rule stopped with success would turn a
+/// placement improvement into a regression.
+fn put_forward_failure_finalizes_locally(
+    stored_here: bool,
+    hop_overridden: bool,
+    failure: PutForwardFailure,
+) -> bool {
+    stored_here
+        && match failure {
+            PutForwardFailure::Lost | PutForwardFailure::Overloaded => true,
+            PutForwardFailure::OtherError => hop_overridden,
+        }
 }
 
 // NAMING LANDMINE: "relay" is a fossil of the hollow-relay firefight (#3763).
@@ -2625,6 +2652,9 @@ where
         put_store_cause(originator_loopback),
     )
     .await?;
+    // Reaching here means the store above succeeded (it returns early
+    // otherwise); the forward-failure decision requires it.
+    let stored_here = true;
 
     // #5458: the contract is now durably stored on this node, independent of
     // whatever happens to the downstream forward below. On the
@@ -2938,9 +2968,8 @@ where
     // ── Step 3: Forward downstream, await Response, bubble up ──────────────
 
     let new_htl = htl.saturating_sub(1);
-    // Depth reported when a forward to an overridden next hop fails and this
-    // node finalizes as the storer instead (see
-    // `put_forward_failure_finalizes_locally`).
+    // Depth reported when a forward fails and this node finalizes as the
+    // storer instead (see `put_forward_failure_finalizes_locally`).
     let local_finalize_hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
 
     if let Some(event) = NetEventLog::put_request(
@@ -3188,9 +3217,13 @@ where
                     error = %err,
                     "PUT relay: streaming-upgrade send_to_and_register_waiter failed"
                 );
-                if put_forward_failure_finalizes_locally(hop_overridden) {
+                if put_forward_failure_finalizes_locally(
+                    stored_here,
+                    hop_overridden,
+                    PutForwardFailure::Lost,
+                ) {
                     op_manager.release_pending_op_slot(incoming_tx).await;
-                    return relay_put_finalize_local(
+                    return relay_put_finalize_after_forward_failure(
                         op_manager,
                         incoming_tx,
                         key,
@@ -3222,9 +3255,13 @@ where
                 error = %err,
                 "PUT relay: send_stream failed during streaming upgrade"
             );
-            if put_forward_failure_finalizes_locally(hop_overridden) {
+            if put_forward_failure_finalizes_locally(
+                stored_here,
+                hop_overridden,
+                PutForwardFailure::Lost,
+            ) {
                 op_manager.release_pending_op_slot(incoming_tx).await;
-                return relay_put_finalize_local(
+                return relay_put_finalize_after_forward_failure(
                     op_manager,
                     incoming_tx,
                     key,
@@ -3287,8 +3324,12 @@ where
                 crate::router::RouteOutcome::Failure,
                 crate::node::network_status::OpType::Put,
             );
-            if put_forward_failure_finalizes_locally(hop_overridden) {
-                return relay_put_finalize_local(
+            if put_forward_failure_finalizes_locally(
+                stored_here,
+                hop_overridden,
+                PutForwardFailure::Lost,
+            ) {
+                return relay_put_finalize_after_forward_failure(
                     op_manager,
                     incoming_tx,
                     key,
@@ -3315,8 +3356,12 @@ where
                 crate::router::RouteOutcome::Failure,
                 crate::node::network_status::OpType::Put,
             );
-            if put_forward_failure_finalizes_locally(hop_overridden) {
-                return relay_put_finalize_local(
+            if put_forward_failure_finalizes_locally(
+                stored_here,
+                hop_overridden,
+                PutForwardFailure::Lost,
+            ) {
+                return relay_put_finalize_after_forward_failure(
                     op_manager,
                     incoming_tx,
                     key,
@@ -3437,12 +3482,17 @@ where
         // the contract in step 1, so the PUT has a copy here: report success
         // with this node as the storer, rather than bubble the overload and
         // cost the originator an attempt (ANT-2026-K0YQ8CG4). The streaming
-        // relay already answers every downstream error this way.
+        // relay answers every downstream error this way.
         NetMessage::V1(NetMessageV1::Put(PutMsg::Error {
             cause: downstream_cause,
             ..
         })) if downstream_cause
-            == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE =>
+            == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
+            && put_forward_failure_finalizes_locally(
+                stored_here,
+                hop_overridden,
+                PutForwardFailure::Overloaded,
+            ) =>
         {
             tracing::debug!(
                 tx = %incoming_tx,
@@ -3468,7 +3518,12 @@ where
         NetMessage::V1(NetMessageV1::Put(PutMsg::Error {
             cause: downstream_cause,
             ..
-        })) if put_forward_failure_finalizes_locally(hop_overridden) => {
+        })) if put_forward_failure_finalizes_locally(
+            stored_here,
+            hop_overridden,
+            PutForwardFailure::OtherError,
+        ) =>
+        {
             tracing::warn!(
                 tx = %incoming_tx,
                 contract = %key,
@@ -3938,6 +3993,31 @@ async fn relay_put_finalize_local(
     }
 
     relay_put_send_response(op_manager, incoming_tx, key, upstream_addr, hop_count).await
+}
+
+/// Finalize at this node because the forward to the next hop was lost (send
+/// failure, disconnect or timeout) after this node stored the contract.
+/// Records the release-visible `finalized_local_after_forward_failure`
+/// outcome (`put_finalized_local_after_forward_failure_total` in the router
+/// snapshot), then answers upstream as [`relay_put_finalize_local`] does.
+async fn relay_put_finalize_after_forward_failure(
+    op_manager: &OpManager,
+    incoming_tx: Transaction,
+    key: ContractKey,
+    merged_value: WrappedState,
+    upstream_addr: SocketAddr,
+    hop_count: usize,
+) -> Result<(), OpError> {
+    crate::operations::relay_admission::record_put_finalized_local_after_forward_failure();
+    relay_put_finalize_local(
+        op_manager,
+        incoming_tx,
+        key,
+        merged_value,
+        upstream_addr,
+        hop_count,
+    )
+    .await
 }
 
 /// Send `PutMsg::Response` upstream (fire-and-forget: upstream relay
@@ -5095,6 +5175,8 @@ where
                     );
                 }
                 op_manager.release_pending_op_slot(incoming_tx).await;
+                // Same outcome as the non-streaming relay's lost forward.
+                crate::operations::relay_admission::record_put_finalized_local_after_forward_failure();
                 // Best-effort upstream reply after downstream failure: this
                 // node IS the storer (contract was put locally in step 6),
                 // so hop_count = max_htl - htl_we_received.
@@ -5125,6 +5207,8 @@ where
                     );
                 }
                 op_manager.release_pending_op_slot(incoming_tx).await;
+                // Same outcome as the non-streaming relay's lost forward.
+                crate::operations::relay_admission::record_put_finalized_local_after_forward_failure();
                 // Same as the channel-closed arm: this node stored locally
                 // in step 6 so we report our own forward depth.
                 let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
@@ -6466,13 +6550,60 @@ mod tests {
         assert_eq!(kept, vec![near_a, near_b]);
     }
 
-    /// When an overridden forward fails, the relay (which already stored the
-    /// contract) finalizes locally; a forward to the router's own pick keeps
-    /// reporting the error.
+    /// The decision table for a failed forward. A relay that stored the
+    /// contract answers as the storer when the forward is lost or the next hop
+    /// is overloaded, on any hop. Another downstream error cause keeps
+    /// bubbling unless the hop was an override. Without a stored copy here,
+    /// nothing is ever reported as success.
     #[test]
-    fn only_an_overridden_forward_failure_finalizes_locally() {
-        assert!(put_forward_failure_finalizes_locally(true));
-        assert!(!put_forward_failure_finalizes_locally(false));
+    fn forward_failure_decision_table() {
+        use PutForwardFailure::{Lost, OtherError, Overloaded};
+        for overridden in [false, true] {
+            assert!(put_forward_failure_finalizes_locally(
+                true, overridden, Lost
+            ));
+            assert!(put_forward_failure_finalizes_locally(
+                true, overridden, Overloaded
+            ));
+            for failure in [Lost, Overloaded, OtherError] {
+                assert!(
+                    !put_forward_failure_finalizes_locally(false, overridden, failure),
+                    "no stored copy here: {failure:?} must stay an error"
+                );
+            }
+        }
+        // A real downstream rejection bubbles unless the hop was overridden.
+        assert!(!put_forward_failure_finalizes_locally(
+            true, false, OtherError
+        ));
+        assert!(put_forward_failure_finalizes_locally(
+            true, true, OtherError
+        ));
+    }
+
+    /// Every lost-forward site (streaming-upgrade send, `send_stream`,
+    /// `send_to_and_await` error, timeout) must finalize through the helper
+    /// that records `finalized_local_after_forward_failure`, never through a
+    /// bare `relay_put_finalize_local` that leaves the outcome invisible.
+    #[test]
+    fn lost_forward_sites_record_the_finalized_local_outcome() {
+        let src = include_str!("op_ctx_task.rs");
+        let start = src.find("// ── Step 3: Forward downstream").unwrap();
+        let end = src[start..].find("// ── Step 4: Classify reply").unwrap() + start;
+        let step3 = &src[start..end];
+        assert_eq!(step3.matches("PutForwardFailure::Lost").count(), 4);
+        assert_eq!(
+            step3
+                .matches("relay_put_finalize_after_forward_failure(")
+                .count(),
+            4
+        );
+        assert!(!step3.contains("relay_put_finalize_local("));
+        let helper = src
+            .find("\nasync fn relay_put_finalize_after_forward_failure(")
+            .unwrap();
+        let body = &src[helper..helper + 600];
+        assert!(body.contains("record_put_finalized_local_after_forward_failure()"));
     }
 
     /// Issue #4251 follow-up: the PUT relay wrappers must mirror the UPDATE
@@ -9026,7 +9157,7 @@ mod tests {
             .expect("generic error arm");
         assert!(overridden < propagate);
         let arm_start = body[..overridden]
-            .rfind("})) if put_forward_failure_finalizes_locally(hop_overridden) =>")
+            .rfind("PutForwardFailure::OtherError,\n        ) =>\n        {")
             .expect("the arm is guarded by the override flag");
         assert!(arm_start < overridden);
         let arm = &body[overridden..propagate];

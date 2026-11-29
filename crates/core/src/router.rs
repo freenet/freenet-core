@@ -1401,6 +1401,8 @@ pub(crate) struct RouterSnapshotInfo {
     pub relay_admission_refused_total: Option<u64>,
     #[serde(default)]
     pub relay_get_overload_not_found_total: Option<u64>,
+    #[serde(default)]
+    pub put_finalized_local_after_forward_failure_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -3881,6 +3883,7 @@ impl Router {
             contract_lane_refused_background_total: None,
             relay_admission_refused_total: None,
             relay_get_overload_not_found_total: None,
+            put_finalized_local_after_forward_failure_total: None,
         }
     }
 
