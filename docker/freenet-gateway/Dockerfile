@@ -42,12 +42,10 @@ RUN cargo install --locked --path .
 COPY freenet-gateway-startup.sh /usr/local/bin/freenet-gateway-startup.sh
 RUN chmod +x /usr/local/bin/freenet-gateway-startup.sh
 
-# Copy the keypair generation script
+# Copy the keypair generation script (invoked at container startup so each
+# gateway container generates its own keypair rather than baking one into the image)
 COPY generate-keypair.sh /usr/local/bin/generate-keypair.sh
 RUN chmod +x /usr/local/bin/generate-keypair.sh
-
-# Generate keypair
-RUN /usr/local/bin/generate-keypair.sh
 
 # Expose default gateway ports
 EXPOSE 31337

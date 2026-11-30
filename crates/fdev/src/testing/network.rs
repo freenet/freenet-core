@@ -142,6 +142,7 @@ impl SubProcess {
         }
         let child = command
             .kill_on_drop(true)
+            .env("FREENET_PEER_ID", label.to_string())
             .arg("--id")
             .arg(label.to_string())
             .stdin(Stdio::inherit())
@@ -177,8 +178,6 @@ async fn start_child(config: &TestConfig, cmd_config: &NetworkProcessConfig) -> 
     let Some(peer_id) = &cmd_config.id else {
         bail!("Peer id not set");
     };
-    // SAFETY: single-threaded at this point, no concurrent reads of this env var
-    unsafe { std::env::set_var("FREENET_PEER_ID", peer_id) };
     freenet::config::set_logger(None, None, None);
     let peer = NetworkPeer::new(peer_id.clone()).await?;
     peer.run(config, peer_id.clone()).await?;

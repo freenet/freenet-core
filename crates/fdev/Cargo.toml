@@ -2,7 +2,7 @@
 name = "fdev"
 version = "0.3.330"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 publish = true
 description = "Freenet development tool"
 license-file = "LICENSE.md"
@@ -66,3 +66,10 @@ wat = { workspace = true }
 [features]
 trace-ot = ["freenet/trace-ot"]
 # testing feature is always enabled for fdev (it's a development tool)
+
+[lints.clippy]
+# Bumping rust-version from 1.85 to 1.95 activates Clippy's 1.87+
+# `manual_is_multiple_of` and 1.88+ let-chain `collapsible_if` suggestions on
+# pre-existing sites across all targets.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
