@@ -140,7 +140,6 @@ pub(crate) mod sim_overload {
     /// Saturate `addr` until the returned guard is dropped so panicking tests
     /// cannot leak global saturation state to sibling tests.
     #[cfg(test)]
-    #[must_use]
     pub(crate) fn saturate_guard(addr: SocketAddr) -> SaturateGuard {
         saturated().insert(addr);
         SaturateGuard(addr)
