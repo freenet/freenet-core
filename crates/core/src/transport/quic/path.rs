@@ -3106,10 +3106,9 @@ impl Outgoing {
     /// racing a stop from the peer as every wait on an open stream does. A
     /// refusal ends the send as at its current deadline ([`pace`]).
     async fn pace(&mut self, bytes: usize) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
-        if !self.pacing.as_ref().is_some_and(pacer::Pacing::is_active) {
+        let Some(pacing) = self.pacing.as_ref().filter(|p| p.is_active()).cloned() else {
             return Ok(None);
-        }
-        let pacing = self.pacing.as_ref().expect("checked active").clone();
+        };
         match pacing.take(bytes, self.progress.time_left()) {
             pacer::Paced::Uncapped => Ok(None),
             pacer::Paced::Taken { bytes, wait } => {

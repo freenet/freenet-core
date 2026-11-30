@@ -2410,6 +2410,71 @@ fn a_hold_left_by_an_ended_connection_stops_pausing_the_ack_watch() {
     );
 }
 
+/// Disabling the egress cap live while a `QuicPoller` is held wakes the poller,
+/// clears its `AdmissionWaiter`, releases the recorded hold, and admits writes
+/// immediately; re-enabling the cap later works cleanly with the cleared waiter.
+#[test]
+fn disabling_cap_while_quic_poller_is_held_wakes_and_releases_hold() {
+    use quinn::AsyncUdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake};
+
+    struct FlagWaker(AtomicBool);
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
+    let rate = 100_000;
+    let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((rate, &time)));
+    let cap = demux.egress_cap_handle().expect("cap handle").clone();
+    cap.charge_unpaced(cap.burst_bytes() as usize);
+
+    let holds = Arc::new(socket.cap_holds().like());
+    let mut poller = super::socket::with_poller_holds(&holds, || socket.clone().create_io_poller());
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = std::task::Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
+    assert!(holds.read().held_now, "poller must be recorded as held");
+    assert!(!flag.0.load(Ordering::Acquire));
+
+    time.advance(Duration::from_millis(25));
+    cap.set_rate(0);
+    assert!(
+        flag.0.load(Ordering::Acquire),
+        "disabling the cap must wake the held QuicPoller"
+    );
+    assert!(demux.egress_cap().is_none());
+
+    assert!(
+        poller.as_mut().poll_writable(&mut cx).is_ready(),
+        "disabled cap must admit QuicPoller immediately"
+    );
+    let released = holds.read();
+    assert!(!released.held_now, "hold must be cleared on disable");
+    assert_eq!(released.validity, Duration::ZERO);
+    assert_eq!(holds.held_time(), Duration::from_millis(25));
+
+    // Re-enabling the cap after waiter.clear() must enforce pacing again.
+    cap.set_rate(rate);
+    cap.charge_unpaced(cap.burst_bytes() as usize);
+    assert!(
+        poller.as_mut().poll_writable(&mut cx).is_pending(),
+        "re-enabled drained cap must hold the poller cleanly"
+    );
+    assert!(holds.read().held_now);
+}
+
 /// Recycle guard 2 per connection: while the egress cap holds one
 /// connection's transmit, another connection's acknowledgement watch, reading
 /// its own record, is not paused, and closes a peer that sends and

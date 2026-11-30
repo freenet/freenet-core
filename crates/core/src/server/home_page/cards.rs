@@ -881,9 +881,14 @@ fn bandwidth_chart(width: f64, history: &[RateSample], upload_cap: Option<u64>) 
         .fold(0.0, f64::max);
     // Only stretch the y-axis to include the cap line when doing so will not
     // flatten quiet traffic; otherwise the cap is still shown in the legend.
-    let draw_cap_line = upload_cap
-        .map(|cap| cap as f64)
-        .filter(|&cap_f| cap_f <= peak * 2.0 || (peak == 0.0 && cap_f <= 2_000_000.0));
+    // Above 2x current peak traffic the curve would squash into the bottom
+    // strip; on an idle chart (peak == 0), cap lines up to 2 MB/s remain readable.
+    const CAP_LINE_PEAK_MULTIPLIER: f64 = 2.0;
+    const CAP_LINE_IDLE_MAX_BYTES_PER_SEC: f64 = 2_000_000.0;
+    let draw_cap_line = upload_cap.map(|cap| cap as f64).filter(|&cap_f| {
+        cap_f <= peak * CAP_LINE_PEAK_MULTIPLIER
+            || (peak == 0.0 && cap_f <= CAP_LINE_IDLE_MAX_BYTES_PER_SEC)
+    });
     let axis_max = match draw_cap_line {
         Some(cap_f) => peak.max(cap_f),
         None => peak,

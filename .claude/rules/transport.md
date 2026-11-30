@@ -100,7 +100,7 @@ Mechanism detail: docs/architecture/transport/rules-reference.md § Node-wide eg
 
 ### Retransmit cap (legacy UDP, #6147)
 
-- Resends and probes go through `EgressCap::admit_retransmit` with NO await and NO lock (atomics only; nothing under the `sent_tracker` lock takes a lock). Nothing retransmitted is forgiven; abandonment never asks the cap.
+- Resends and probes go through `EgressCap::admit_retransmit` with NO await and NO lock (atomics only, with a short `rate_epoch` seqlock spin only during rare live `set_rate` updates; nothing under the `sent_tracker` lock takes a lock). Nothing retransmitted is forgiven; abandonment never asks the cap.
 - A refused RTO resend leaves state UNCHANGED. Do NOT remove the deferral limit `RETX_DEFER_LIMIT_RTOS`: without it a packet is never abandoned and pins flight (#4345).
 - Book a slot only on share refusals, NOT bucket refusals (`share_waiters_wake_once_per_slot_whatever_their_number`).
 

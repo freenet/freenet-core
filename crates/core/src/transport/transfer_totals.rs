@@ -49,9 +49,13 @@ struct PersistedTransferTotals {
 /// Dashboard-facing summary of today's and this month's transfer volume.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransferTotalsSnapshot {
+    /// Bytes uploaded during the current local calendar day.
     pub today_uploaded: u64,
+    /// Bytes downloaded during the current local calendar day.
     pub today_downloaded: u64,
+    /// Bytes uploaded during the current local calendar month.
     pub month_uploaded: u64,
+    /// Bytes downloaded during the current local calendar month.
     pub month_downloaded: u64,
 }
 
@@ -242,7 +246,7 @@ impl SharedTransferTotals<RealTime> {
         initial_received: u64,
     ) -> Arc<Self> {
         let load_path = path.clone();
-        let days = tokio::task::spawn_blocking(move || {
+        let days = match tokio::task::spawn_blocking(move || {
             let today = Local::now().date_naive();
             let mut days = TransferTotalsInner::load_from_disk(&load_path);
             let cutoff = today - chrono::Duration::days(RETENTION_DAYS);
@@ -250,7 +254,13 @@ impl SharedTransferTotals<RealTime> {
             days
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok(days) => days,
+            Err(e) => {
+                tracing::warn!(error = %e, "Transfer totals loader task failed; starting fresh");
+                BTreeMap::new()
+            }
+        };
 
         let clock = RealTime::new();
         let now = clock.now();

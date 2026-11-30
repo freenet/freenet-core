@@ -195,6 +195,35 @@ enum CappedAttempt<'a> {
 /// queue. Nothing is reserved on the node-wide cap while the fragment waits:
 /// the queue holds a waker and a place, not bytes. Once admitted, the fragment
 /// holds one datagram until its take, at most `ADMISSION_PASS` (1 ms).
+/// Reserve connection-bucket tokens on the uncapped path (or when the node-wide
+/// cap was disabled mid-attempt). If `capped_attempt` already paid the
+/// connection bucket before the cap was disabled, consume that existing payment
+/// (`paid.spent()`) so the connection bucket is charged exactly once.
+async fn reserve_when_uncapped<T: TimeSource>(
+    token_bucket: &super::super::token_bucket::TokenBucket<T>,
+    time_source: &T,
+    payment: &mut Option<ConnectionPayment<'_, T>>,
+    packet_size: usize,
+    stream_id: Option<StreamId>,
+) {
+    if let Some(paid) = payment.take() {
+        paid.spent();
+        return;
+    }
+    let wait_time = token_bucket.reserve(packet_size);
+    if !wait_time.is_zero() {
+        if let Some(stream_id) = stream_id {
+            tracing::trace!(
+                stream_id = %stream_id.0,
+                wait_time_ms = wait_time.as_millis(),
+                packet_size,
+                "Rate limiting stream transmission"
+            );
+        }
+        time_source.sleep(wait_time).await;
+    }
+}
+
 async fn capped_attempt<'a, S: super::super::Socket, T: TimeSource>(
     socket: &'a S,
     cap: &'a super::super::egress_cap::EgressCap,
@@ -601,23 +630,14 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
             // Token bucket rate limiting - reserve tokens and wait if needed
             let Some(cap) = socket.egress_cap() else {
                 pacing = None;
-                // If the cap was disabled mid-attempt after `capped_attempt`
-                // already paid the connection bucket, consume that payment
-                // instead of reserving a second time.
-                if let Some(paid) = payment.take() {
-                    paid.spent();
-                    break None;
-                }
-                let wait_time = token_bucket.reserve(packet_size);
-                if !wait_time.is_zero() {
-                    tracing::trace!(
-                        stream_id = %stream_id.0,
-                        wait_time_ms = wait_time.as_millis(),
-                        packet_size,
-                        "Rate limiting stream transmission"
-                    );
-                    time_source.sleep(wait_time).await;
-                }
+                reserve_when_uncapped(
+                    &token_bucket,
+                    &time_source,
+                    &mut payment,
+                    packet_size,
+                    Some(stream_id),
+                )
+                .await;
                 break None;
             };
 
@@ -1293,14 +1313,8 @@ where
             // Token bucket rate limiting
             let Some(cap) = socket.egress_cap() else {
                 pacing = None;
-                if let Some(paid) = payment.take() {
-                    paid.spent();
-                    break None;
-                }
-                let wait_time = token_bucket.reserve(packet_size);
-                if !wait_time.is_zero() {
-                    time_source.sleep(wait_time).await;
-                }
+                reserve_when_uncapped(&token_bucket, &time_source, &mut payment, packet_size, None)
+                    .await;
                 break None;
             };
 
@@ -5974,5 +5988,73 @@ mod egress_cap_tests {
                 drop(payment);
             }
         }
+    }
+
+    /// Disabling the node-wide egress cap mid-attempt after `capped_attempt`
+    /// already paid the connection bucket must consume that payment without
+    /// reserving a second time (and without refunding it on drop).
+    #[tokio::test(flavor = "current_thread")]
+    async fn disabling_cap_mid_attempt_spends_existing_payment_without_double_reserve() {
+        let time = VirtualTime::new();
+        let socket = DemuxSocket::wrap(
+            RecordingSocket::new(&time, None),
+            Some(EgressCap::new(10_000, time.clone())),
+        );
+        let cap_handle = socket.egress_cap_handle().expect("cap handle").clone();
+        // Empty the node-wide cap so `capped_attempt` queues and returns Retry
+        // while keeping its `ConnectionPayment` alive across the retry loop.
+        cap_handle.charge_unpaced(cap_handle.level_bytes().max(0) as usize);
+
+        // Connection bucket at 10 KB/s with 1 KB capacity: a single 1 000-byte
+        // payment leaves 0 bytes; a second 1 000-byte reserve would add 100 ms debt.
+        let bucket = TokenBucket::new_with_time_source(1_000, 10_000, time.clone());
+        let mut pacing = crate::transport::egress_cap::StreamPacing::new(&time);
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
+
+        let cap = socket.egress_cap().expect("cap enabled");
+        let attempt = run_virtual(
+            &time,
+            capped_attempt(
+                &socket,
+                cap,
+                &bucket,
+                &time,
+                &mut pacing,
+                &mut payment,
+                1_000,
+            ),
+        )
+        .await;
+        assert!(matches!(attempt, CappedAttempt::Retry));
+        assert!(
+            payment.is_some(),
+            "capped_attempt must hold the connection payment across Retry"
+        );
+        let debt_after_first_pay = bucket.reserve(0);
+
+        // Live-disable the cap while `payment` is still pending, then execute
+        // the uncapped branch that `send_stream` and `pipe_stream` take.
+        cap_handle.set_rate(0);
+        assert!(socket.egress_cap().is_none(), "cap disabled live");
+
+        reserve_when_uncapped(&bucket, &time, &mut payment, 1_000, None).await;
+        assert!(payment.is_none(), "existing payment must be consumed");
+        assert_eq!(
+            bucket.reserve(0),
+            debt_after_first_pay,
+            "connection bucket must be charged once, neither double-reserved nor refunded"
+        );
+
+        // Without a carried payment, `reserve_when_uncapped` reserves normally.
+        let before_fresh = bucket.reserve(0);
+        run_virtual(
+            &time,
+            reserve_when_uncapped(&bucket, &time, &mut payment, 1_000, None),
+        )
+        .await;
+        assert!(
+            time.now() > before_fresh || bucket.reserve(0) == Duration::ZERO,
+            "fresh uncapped reserve advances time or consumes bucket normally"
+        );
     }
 }
