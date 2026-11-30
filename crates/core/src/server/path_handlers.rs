@@ -1547,9 +1547,9 @@ pub(super) async fn contract_home(
         }
     })?;
 
-    // Register the assigned token with origin_contracts so subsequent
-    // WebSocket connections from the shell iframe authenticate against
-    // the correct contract identity, then fetch + unpack the contract.
+    // Fetch and unpack the contract before the caller registers
+    // `assigned_token` in `origin_contracts`, so 404/503 responses never leak
+    // unused tokens into the map.
     //
     // Deliberately NOT behind `SPECULATIVE_FETCH_LIMIT`. This fetch is just as
     // speculative as the subresource one — an unauthenticated `GET
@@ -1562,13 +1562,7 @@ pub(super) async fn contract_home(
     // bounding a machine-fetched subresource, and belongs in its own change.
     // Do NOT read `SPECULATIVE_FETCH_LIMIT` as covering the whole webapp-fetch
     // surface.
-    ensure_contract_cached(
-        instance_id,
-        &request_sender,
-        Some((assigned_token.clone(), instance_id)),
-        cache,
-    )
-    .await?;
+    ensure_contract_cached(instance_id, &request_sender, None, cache).await?;
     // The fetch populated the entry, so it now exists and is about to be read
     // by the iframe load that immediately follows. Marking it in use steers a
     // concurrent budget sweep away from it for that request.

@@ -788,6 +788,42 @@ async fn private_network_filter(
     next.run(req).await
 }
 
+/// Removes authentication tokens from `origin_contracts` whose `last_accessed`
+/// age at `now` is at least `token_ttl`. Returns the exact number of removed
+/// entries. Safe under concurrent insertions: uses `saturating_duration_since`
+/// (an entry inserted concurrently after `now` was sampled has elapsed `0`) and
+/// counts removals inside `retain` rather than subtracting map lengths.
+fn cleanup_expired_origin_contracts(
+    origin_contracts: &OriginContractMap,
+    token_ttl: Duration,
+    now: Instant,
+) -> usize {
+    let mut removed_count = 0usize;
+    origin_contracts.retain(|token, origin| {
+        let elapsed = now.saturating_duration_since(origin.last_accessed);
+        let should_keep = elapsed < token_ttl;
+
+        if !should_keep {
+            removed_count += 1;
+            tracing::info!(
+                ?token,
+                contract_id = ?origin.contract_id,
+                client_id = ?origin.client_id,
+                elapsed_hours = elapsed.as_secs() / 3600,
+                "Removing expired authentication token"
+            );
+        }
+
+        should_keep
+    });
+    removed_count
+}
+
+/// Upper bound on `token_cleanup_interval_seconds` (1 year) so an extreme
+/// misconfiguration like `u64::MAX` cannot overflow `Instant + Duration`
+/// inside `tokio::time::interval`.
+const MAX_TOKEN_CLEANUP_INTERVAL_SECS: u64 = 365 * 24 * 3600;
+
 /// Spawns a background task that periodically removes expired authentication tokens.
 ///
 /// Tokens that haven't been used for the specified TTL duration will be removed from the map.
@@ -796,14 +832,27 @@ async fn private_network_filter(
 /// # Arguments
 /// * `origin_contracts` - The shared map of authentication tokens
 /// * `token_ttl_seconds` - How long tokens remain valid without activity (in seconds)
-/// * `cleanup_interval_seconds` - How often to run the cleanup task (in seconds)
+/// * `cleanup_interval_seconds` - How often to run the cleanup task (in seconds; clamped to `1..=1 year`)
 fn spawn_token_cleanup_task(
     origin_contracts: OriginContractMap,
     token_ttl_seconds: u64,
     cleanup_interval_seconds: u64,
 ) -> tokio::task::AbortHandle {
     let token_ttl = Duration::from_secs(token_ttl_seconds);
-    let cleanup_interval = Duration::from_secs(cleanup_interval_seconds);
+    let effective_interval_secs = if cleanup_interval_seconds == 0 {
+        tracing::warn!("token_cleanup_interval_seconds was 0; clamping to 1 second");
+        1
+    } else if cleanup_interval_seconds > MAX_TOKEN_CLEANUP_INTERVAL_SECS {
+        tracing::warn!(
+            configured = cleanup_interval_seconds,
+            clamped = MAX_TOKEN_CLEANUP_INTERVAL_SECS,
+            "token_cleanup_interval_seconds exceeded maximum; clamping to 1 year"
+        );
+        MAX_TOKEN_CLEANUP_INTERVAL_SECS
+    } else {
+        cleanup_interval_seconds
+    };
+    let cleanup_interval = Duration::from_secs(effective_interval_secs);
 
     GlobalExecutor::spawn(async move {
         let mut interval = tokio::time::interval(cleanup_interval);
@@ -812,29 +861,8 @@ fn spawn_token_cleanup_task(
         loop {
             interval.tick().await;
 
-            // Clean up expired tokens
             let now = Instant::now();
-            let initial_count = origin_contracts.len();
-
-            // Remove tokens that haven't been accessed in token_ttl
-            origin_contracts.retain(|token, origin| {
-                let elapsed = now.duration_since(origin.last_accessed);
-                let should_keep = elapsed < token_ttl;
-
-                if !should_keep {
-                    tracing::info!(
-                        ?token,
-                        contract_id = ?origin.contract_id,
-                        client_id = ?origin.client_id,
-                        elapsed_hours = elapsed.as_secs() / 3600,
-                        "Removing expired authentication token"
-                    );
-                }
-
-                should_keep
-            });
-
-            let removed_count = initial_count - origin_contracts.len();
+            let removed_count = cleanup_expired_origin_contracts(&origin_contracts, token_ttl, now);
             if removed_count > 0 {
                 tracing::debug!(
                     removed_count,
@@ -1594,5 +1622,107 @@ mod tests {
             }
         }
         panic!("unterminated call to {call_prefix}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_expired_origin_contracts_handles_future_timestamps_and_exact_count() {
+        let map: OriginContractMap = Arc::new(DashMap::new());
+        let t0 = Instant::now();
+        let contract = ContractInstanceId::new([7u8; 32]);
+
+        let expired_tok = AuthToken::generate();
+        let mut expired = OriginContract::new(contract, ClientId::next());
+        expired.last_accessed = t0;
+        map.insert(expired_tok.clone(), expired);
+
+        let fresh_tok = AuthToken::generate();
+        let mut fresh = OriginContract::new(contract, ClientId::next());
+        fresh.last_accessed = t0 + Duration::from_secs(50);
+        map.insert(fresh_tok.clone(), fresh);
+
+        // Simulate a concurrent insert whose `last_accessed` is slightly ahead
+        // of the `now` captured at the start of the cleanup sweep.
+        let future_tok = AuthToken::generate();
+        let mut future = OriginContract::new(contract, ClientId::next());
+        future.last_accessed = t0 + Duration::from_secs(120);
+        map.insert(future_tok.clone(), future);
+
+        // Exact boundary `elapsed == token_ttl` must also expire.
+        let boundary_tok = AuthToken::generate();
+        let mut boundary = OriginContract::new(contract, ClientId::next());
+        boundary.last_accessed = t0 + Duration::from_secs(5);
+        map.insert(boundary_tok.clone(), boundary);
+
+        let removed = cleanup_expired_origin_contracts(
+            &map,
+            Duration::from_secs(60),
+            t0 + Duration::from_secs(65),
+        );
+        assert_eq!(removed, 2);
+        assert!(!map.contains_key(&expired_tok));
+        assert!(!map.contains_key(&boundary_tok));
+        assert!(map.contains_key(&fresh_tok));
+        assert!(map.contains_key(&future_tok));
+    }
+
+    /// Concurrent inserts during `cleanup_expired_origin_contracts` must never
+    /// underflow the removed count (the previous `initial_count - map.len()`
+    /// panicked in debug builds whenever concurrent inserts outpaced removals).
+    #[test]
+    fn cleanup_expired_origin_contracts_safe_under_concurrent_inserts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let map: OriginContractMap = Arc::new(DashMap::new());
+        let contract = ContractInstanceId::new([11u8; 32]);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let map = map.clone();
+                let stop = stop.clone();
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        map.insert(
+                            AuthToken::generate(),
+                            OriginContract::new(contract, ClientId::next()),
+                        );
+                    }
+                });
+            }
+
+            // Run many cleanup passes while inserters are actively growing `map`.
+            for _ in 0..200 {
+                let _ =
+                    cleanup_expired_origin_contracts(&map, Duration::from_secs(60), Instant::now());
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_token_cleanup_task_clamps_zero_and_extreme_intervals_without_panicking() {
+        let map: OriginContractMap = Arc::new(DashMap::new());
+        let contract = ContractInstanceId::new([9u8; 32]);
+        let tok = AuthToken::generate();
+        map.insert(tok.clone(), OriginContract::new(contract, ClientId::next()));
+
+        let handle = spawn_token_cleanup_task(map.clone(), 1, 0);
+        // Yield so the spawned task creates its interval and awaits the first tick;
+        // previously `Duration::from_secs(0)` panicked inside `tokio::time::interval`.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        handle.abort();
+
+        assert!(
+            !map.contains_key(&tok),
+            "clamped cleanup task should still run and expire old tokens"
+        );
+
+        // Extreme interval (`u64::MAX`) must also clamp instead of overflowing
+        // `Instant + Duration` inside `tokio::time::interval`.
+        let extreme_handle = spawn_token_cleanup_task(map, 60, u64::MAX);
+        tokio::task::yield_now().await;
+        extreme_handle.abort();
     }
 }
