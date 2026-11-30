@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "freenet"
-version = "0.2.168"
+version = "0.2.169"
 dependencies = [
  "aes-gcm",
  "ahash",
@@ -1816,6 +1816,7 @@ dependencies = [
  "xz2",
  "zeroize",
  "zip",
+ "zstd",
 ]
 
 [[package]]
