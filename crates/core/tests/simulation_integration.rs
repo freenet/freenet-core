@@ -7393,6 +7393,345 @@ fn test_late_joiner_receives_current_state() {
     );
 }
 
+/// A contract whose validation needs another contract's state, PUT from a node
+/// that does not hold the related contract: the node's own sub-operation GET
+/// fetches it over the network (stored before it answers), validation uses the
+/// STORED copy, and the PUT stores the contract. Across the other nodes the PUT
+/// reaches, none may hold the contract without also holding the related one:
+/// a hop that lacks it skips its store and forwards.
+///
+/// Uses `MockWasmRuntime` (the production executor path) with the contract's
+/// validation armed through `sim_related_state`.
+#[test_log::test]
+fn test_related_state_put_fetches_related_over_the_network() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, sim_related_state};
+
+    const SEED: u64 = 0x3151_0006_0001;
+    const NETWORK_NAME: &str = "related-fetch";
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new(NETWORK_NAME, 1, 4, 7, 3, 10, 2, SEED).await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+    sim.use_mock_wasm = true;
+
+    let related = SimOperation::create_test_contract(0xE1);
+    let gated = SimOperation::create_test_contract(0xE2);
+    let related_key = related.key();
+    let gated_key = gated.key();
+    sim_related_state::require(*gated_key.id(), *related_key.id());
+
+    let operations = vec![
+        // The related contract is hosted at the gateway only.
+        ScheduledOperation::new(
+            NodeLabel::gateway(NETWORK_NAME, 0),
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(0xE1),
+            },
+        ),
+        // A node that does not hold it PUTs the contract that needs it.
+        ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, 1),
+            SimOperation::Put {
+                contract: gated.clone(),
+                state: SimOperation::create_test_state(0xE2),
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(180),
+        Duration::from_secs(60),
+    );
+    sim_related_state::forget(*gated_key.id());
+
+    assert!(
+        result.turmoil_result.is_ok(),
+        "related-state simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let putter = result
+        .node_storages
+        .get(&NodeLabel::node(NETWORK_NAME, 1))
+        .expect("the putting node has a storage handle");
+    assert!(
+        putter.get_stored_state(&related_key).is_some(),
+        "the sub-operation GET must have stored the related contract at the putter"
+    );
+    assert!(
+        putter.get_stored_state(&gated_key).is_some(),
+        "the putter validated against the stored related state and stored the contract"
+    );
+
+    // The invariant on every node: the gated contract is only ever held with
+    // the related contract's state beside it.
+    for (label, storage) in &result.node_storages {
+        if storage.get_stored_state(&gated_key).is_some() {
+            assert!(
+                storage.get_stored_state(&related_key).is_some(),
+                "{label:?} holds the gated contract without the related contract's state"
+            );
+        }
+    }
+}
+
+/// A related-state PUT succeeds when no hop on its path holds the related
+/// contract.
+///
+/// The related contract is hosted at the putting node ONLY, so the putter
+/// validates from its own store and never runs the sub-operation GET whose
+/// return path would leave copies on other nodes. Nothing else spreads the
+/// related contract before the PUT: every node other than the putter lacks it
+/// when the PUT leaves. Each relay hop therefore skips its store and forwards,
+/// and the hop where the chain ends fetches the related contract itself and
+/// stores both. The test requires that this happened (skips counted, a
+/// terminus fetch counted), that a node other than the putter ends up holding
+/// the gated contract, and that it fetched the related contract (a store
+/// operation on that node) before storing the gated one.
+#[test_log::test]
+fn test_related_state_put_succeeds_when_no_path_hop_holds_it() {
+    related_state_put_when_no_path_hop_holds_it(
+        0x3151_0006_0002,
+        "related-multihop",
+        (0xE3, 0xE4),
+        None,
+    );
+}
+
+/// The same scenario with a state above the streaming threshold, so every hop
+/// runs the streaming relay driver: hops without the related contract pipe the
+/// stream on and wait for the downstream's answer, and the hop where the chain
+/// ends fetches the related contract and stores.
+#[test_log::test]
+fn test_related_state_streamed_put_succeeds_when_no_path_hop_holds_it() {
+    related_state_put_when_no_path_hop_holds_it(
+        0x3151_0006_0003,
+        "related-multihop-streamed",
+        (0xE5, 0xE6),
+        Some(128 * 1024),
+    );
+}
+
+fn related_state_put_when_no_path_hop_holds_it(
+    seed: u64,
+    network_name: &'static str,
+    // The related and gated contracts' seed bytes: distinct per test, because
+    // the related-state requirement is process-global.
+    (related_seed, gated_seed): (u8, u8),
+    large_state: Option<usize>,
+) {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, sim_related_state};
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(seed);
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new(network_name, 1, 8, 7, 3, 10, 2, seed).await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+    sim.use_mock_wasm = true;
+    // `Some(len)`: the gated contract's state is `len` bytes and the sim
+    // streams anything over the production threshold, so the PUT travels as a
+    // streamed PUT.
+    if large_state.is_some() {
+        sim.with_streaming_threshold(64 * 1024);
+    }
+
+    let related = SimOperation::create_test_contract(related_seed);
+    let gated = SimOperation::create_test_contract(gated_seed);
+    let related_key = related.key();
+    let gated_key = gated.key();
+    sim_related_state::require(*gated_key.id(), *related_key.id());
+    let skipped_before = sim_related_state::stores_skipped(*gated_key.id());
+    let fetches_before = sim_related_state::related_fetches(*gated_key.id());
+    let client_before = sim_related_state::client_put_results(*gated_key.id());
+
+    let operations = vec![
+        // Only the putting node holds the related contract.
+        ScheduledOperation::new(
+            NodeLabel::node(network_name, 1),
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(related_seed),
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(network_name, 1),
+            SimOperation::Put {
+                contract: gated.clone(),
+                state: match large_state {
+                    Some(len) => SimOperation::create_large_state(len, gated_seed),
+                    None => SimOperation::create_test_state(gated_seed),
+                },
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(240),
+        Duration::from_secs(90),
+    );
+    sim_related_state::forget(*gated_key.id());
+
+    assert!(
+        result.turmoil_result.is_ok(),
+        "related-state simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let putter_label = NodeLabel::node(network_name, 1);
+    assert!(
+        sim_related_state::stores_skipped(*gated_key.id()) > skipped_before,
+        "a hop without the related contract must have skipped its store"
+    );
+    assert!(
+        sim_related_state::related_fetches(*gated_key.id()) > fetches_before,
+        "a hop without the related contract must have fetched it"
+    );
+    // What the putting node told its own client (the harness discards the
+    // client's response, so the node's result is recorded per contract).
+    let client_after = sim_related_state::client_put_results(*gated_key.id());
+    assert_eq!(
+        (
+            client_after.0 - client_before.0,
+            client_after.1 - client_before.1
+        ),
+        (1, 0),
+        "the client's PUT must succeed (ok, failed), not fail while other nodes stored it"
+    );
+    let stored_elsewhere: Vec<_> = result
+        .node_storages
+        .iter()
+        .filter(|(label, storage)| {
+            **label != putter_label && storage.get_stored_state(&gated_key).is_some()
+        })
+        .map(|(label, _)| label.clone())
+        .collect();
+    assert!(
+        !stored_elsewhere.is_empty(),
+        "no node other than the putter stored the PUT: the chain end must fetch \
+         the related contract and store both"
+    );
+    for (label, storage) in &result.node_storages {
+        if storage.get_stored_state(&gated_key).is_some() {
+            assert!(
+                storage.get_stored_state(&related_key).is_some(),
+                "{label:?} holds the gated contract without the related contract's state"
+            );
+        }
+    }
+}
+
+/// A GET of a related-state contract at a node that lacks the related
+/// contract stores the contract through the GET cache path and hosts it.
+///
+/// The GET cache path validates the state it caches, validation asks for the
+/// related contract, and the deferred own-fetch (`maybe_defer_upsert`) fetches
+/// it; on success the node hosts the contract. This is the path a hop that
+/// skipped its store uses to host the contract after the PUT succeeds
+/// downstream, so it must work on its own.
+///
+/// FALSIFY: refuse the deferral of a GET cache write for missing related state
+/// (the node stores nothing), or skip host formation after the cache write.
+#[test_log::test]
+fn test_related_state_get_hosts_the_contract_at_a_node_without_the_related_one() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, sim_related_state};
+
+    const SEED: u64 = 0x3151_0006_00F1;
+    const NETWORK_NAME: &str = "related-get-hosts";
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new(NETWORK_NAME, 1, 8, 7, 3, 10, 2, SEED).await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+    sim.use_mock_wasm = true;
+
+    let related = SimOperation::create_test_contract(0xF1);
+    let gated = SimOperation::create_test_contract(0xF2);
+    let (related_key, gated_key) = (related.key(), gated.key());
+    sim_related_state::require(*gated_key.id(), *related_key.id());
+
+    let holder = NodeLabel::node(NETWORK_NAME, 1);
+    let second = NodeLabel::node(NETWORK_NAME, 2);
+    let getter = NodeLabel::node(NETWORK_NAME, 6);
+    let seed_related = |l: NodeLabel| {
+        ScheduledOperation::new(
+            l,
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(0xF1),
+            },
+        )
+    };
+    let operations = vec![
+        // Two nodes hold the related contract; only one holds the gated one.
+        seed_related(holder.clone()),
+        seed_related(second),
+        ScheduledOperation::new(
+            holder,
+            SimOperation::SeedHostedContract {
+                contract: gated.clone(),
+                state: SimOperation::create_test_state(0xF2),
+            },
+        ),
+        ScheduledOperation::new(
+            getter.clone(),
+            SimOperation::Get {
+                contract_id: *gated_key.id(),
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(180),
+        Duration::from_secs(90),
+    );
+    sim_related_state::forget(*gated_key.id());
+    assert!(
+        result.turmoil_result.is_ok(),
+        "related-state simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let storage = result
+        .node_storages
+        .get(&getter)
+        .expect("the getter's storage is captured");
+    assert!(
+        storage.get_stored_state(&gated_key).is_some(),
+        "the GET cache path must store the contract at the getter"
+    );
+    assert!(
+        storage.get_stored_state(&related_key).is_some(),
+        "validation at the getter must have fetched the related contract itself"
+    );
+    assert!(
+        result.is_node_hosting(&getter, &gated_key),
+        "the getter must host the contract it cached"
+    );
+}
+
 /// Long-running subscription renewal test — verifies subscriptions survive
 /// multiple TTL renewal cycles.
 ///
@@ -26257,6 +26596,835 @@ fn run_get_at_htl_zero_sim(ring_max_htl: usize, demandless: bool) -> GetAtHtlZer
             .count(),
         successful_attempts: freenet::tracing::summarize_get_outcomes_per_tx(&logs).successes
             as usize,
+    }
+}
+
+// =============================================================================
+// Related-state mesh measurements (measurement only; no production change).
+//
+// D1: does a later UPDATE still reach the node where a related-state PUT chain
+//     ended, when a hop that lacked the related contract skipped its store?
+// D2: is the contract still findable by GET across many sources?
+// Each run prints one `RSM-*` line; run with `--nocapture --test-threads=1`
+// (the requirement and the counters are keyed by contract id, and the runs of
+// one test reuse the same ids).
+// The harness discards the client's HostResponse (`_cli_response_sender`), so
+// the "client PUT result" is read from wire PutSuccess/PutFailure events per tx.
+// =============================================================================
+
+/// (txs with a PutSuccess, txs with a PutFailure) for PUT events on `key`.
+fn rsm_put_tally(
+    logs: &[freenet::tracing::NetLogMessage],
+    key: &freenet_stdlib::prelude::ContractKey,
+) -> (usize, usize) {
+    let mut per_tx: HashMap<String, (bool, bool)> = HashMap::new();
+    for l in logs {
+        if l.kind.variant_name() != "Put" || l.kind.contract_key().as_ref() != Some(key) {
+            continue;
+        }
+        let d = format!("{:?}", l.kind);
+        let e = per_tx.entry(format!("{:?}", l.tx)).or_default();
+        if d.contains("PutSuccess") {
+            e.0 = true;
+        }
+        if d.contains("PutFailure") {
+            e.1 = true;
+        }
+    }
+    (
+        per_tx.values().filter(|v| v.0).count(),
+        per_tx.values().filter(|v| v.1).count(),
+    )
+}
+
+/// Deterministic pick helper (splitmix-style), independent of mode/variant.
+fn rsm_mix(a: u64, b: u64) -> u64 {
+    let mut z = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// What one D1 run found.
+struct RsmD1 {
+    /// The `RSM-D1` report line.
+    line: String,
+    /// At least one node other than the putter holds the contract and every
+    /// such node ended on the new state.
+    converged: bool,
+    /// PUT transactions that ended in a failure on the wire.
+    put_fail: usize,
+    put_ok: usize,
+    /// Nodes holding the gated contract without the related one.
+    gated_without_related: usize,
+    /// Holders other than the putter.
+    others_stored: usize,
+    /// `(requested, ended hosting, ended not hosting)` post-success GETs.
+    post_gets: (u64, u64, u64),
+    /// Virtual time each post-success GET ran.
+    windows: Vec<Duration>,
+    /// Nodes holding the gated contract at the end.
+    holders_total: usize,
+    /// `(nodes that skipped their store of the gated contract, of those the
+    /// nodes hosting it at the end)`.
+    skipped_hosting: (usize, usize),
+}
+
+/// One D1 run. `post_wait` is the virtual time the sim keeps running after the
+/// UPDATE is issued (the convergence window). Returns the report line and
+/// whether every holder other than the putter ended on the new state.
+fn rsm_d1_run(
+    tag: &str,
+    seed: u64,
+    mode: u8, // 0 = skip, 1 = control (related everywhere), 2 = plain (no related-state at all)
+    via_subscriber: bool,
+    post_wait: Duration,
+) -> RsmD1 {
+    rsm_d1_run_with(tag, seed, mode, via_subscriber, post_wait, None, true)
+}
+
+/// [`rsm_d1_run`] with the gap between scheduled operations (`None`: the
+/// default 3 s) and whether the related contract is also seeded at the node
+/// closest to its own key (`false`: only the putter holds it).
+///
+/// `tag` names the calling test in the network name. Node labels, and through
+/// them each node's config directory, derive from the network name, so two
+/// tests that ran the same mode in one process (plain `cargo test`) would
+/// otherwise share directories and delete each other's.
+fn rsm_d1_run_with(
+    tag: &str,
+    seed: u64,
+    mode: u8,
+    via_subscriber: bool,
+    post_wait: Duration,
+    op_interval: Option<Duration>,
+    seed_related_near_its_key: bool,
+) -> RsmD1 {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimOperation, sim_related_state,
+    };
+    const N: usize = 7;
+    // Distinct contracts per calling test: the related-state hooks and the
+    // skip/fetch counters are process-global and keyed by contract id, so
+    // two tests sharing a contract in one process (plain `cargo test`) would
+    // clear each other's requirement and add to each other's counts.
+    let (gated_b, related_b) = match tag {
+        "probe" => (0xC2u8, 0xC1u8),
+        "mesh" => (0xC6, 0xC5),
+        "hosting" => (0xC8, 0xC7),
+        "window" => (0xCA, 0xC9),
+        "putter" => (0xCC, 0xCB),
+        other => panic!("rsm_d1_run: no contract bytes assigned to tag {other:?}"),
+    };
+    let net = format!(
+        "rsmd1-{tag}-{}-{}",
+        ["s", "c", "p"][mode as usize],
+        if via_subscriber { "sub" } else { "put" }
+    );
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(seed);
+
+    let related = SimOperation::create_test_contract(related_b);
+    let gated = SimOperation::create_test_contract(gated_b);
+    let (related_key, gated_key) = (related.key(), gated.key());
+    let key_loc = Location::from(&gated_key).as_f64();
+    let jitter = (seed % 97) as f64 / 97.0 / N as f64;
+    let node_locations: Vec<f64> = (0..N)
+        .map(|i| (key_loc + jitter + (i as f64 + 0.37) / N as f64).rem_euclid(1.0))
+        .collect();
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let mut sim =
+            SimNetwork::new_with_node_locations(&net, 1, N, 10, 7, 3, 2, seed, &node_locations)
+                .await;
+        sim.use_mock_wasm = true;
+        let h = sim.event_logs_handle();
+        (sim, h)
+    });
+    if let Some(interval) = op_interval {
+        sim.with_controlled_op_interval(interval);
+    }
+    let locs = sim.get_peer_locations();
+    let ranked = nodes_by_distance_to_key(&locs, N, key_loc);
+    let a_no = ranked[N - 1]; // putter: farthest from the key
+    let d_no = ranked[N - 2]; // subscriber-updater
+    let a = NodeLabel::node(&net, a_no);
+    let d = NodeLabel::node(&net, d_no);
+
+    if mode != 2 {
+        sim_related_state::require(*gated_key.id(), *related_key.id());
+    }
+    let skipped0 = sim_related_state::stores_skipped(*gated_key.id());
+    let fetch0 = sim_related_state::related_fetches(*gated_key.id());
+    let client0 = sim_related_state::client_put_results(*gated_key.id());
+    sim_related_state::forget_skipping_nodes(*gated_key.id());
+    let pg0 = sim_related_state::post_success_gets(*gated_key.id());
+    let windows0 = sim_related_state::post_success_get_windows(*gated_key.id()).len();
+
+    let v1 = SimOperation::create_test_state(gated_b);
+    let v2 = SimOperation::create_test_state(gated_b ^ 0x55);
+    let mut ops = Vec::new();
+    let seed_related = |ops: &mut Vec<ScheduledOperation>, l: NodeLabel| {
+        ops.push(ScheduledOperation::new(
+            l,
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(related_b),
+            },
+        ));
+    };
+    if mode == 2 {
+        // plain: no related contract exists
+    } else if mode == 1 {
+        seed_related(&mut ops, NodeLabel::gateway(&net, 0));
+        for i in 1..=N {
+            seed_related(&mut ops, NodeLabel::node(&net, i));
+        }
+    } else {
+        seed_related(&mut ops, a.clone());
+        if via_subscriber {
+            seed_related(&mut ops, d.clone());
+        }
+        // The related contract also sits where its own key places it, at the
+        // node closest to that key, as its publisher's PUT would leave it. With
+        // the only copy at the putter (which is the node farthest from the
+        // gated key), no GET routed toward the related key can find it, so no
+        // fetch could succeed anywhere and the run would measure the harness.
+        if seed_related_near_its_key {
+            let related_loc = Location::from(&related_key).as_f64();
+            let r_no = nodes_by_distance_to_key(&locs, N, related_loc)
+                .into_iter()
+                .find(|n| *n != a_no && !(via_subscriber && *n == d_no))
+                .expect("a node other than the putter and the subscriber");
+            seed_related(&mut ops, NodeLabel::node(&net, r_no));
+        }
+    }
+    ops.push(ScheduledOperation::new(
+        a.clone(),
+        SimOperation::Put {
+            contract: gated.clone(),
+            state: v1.clone(),
+            subscribe: true,
+        },
+    ));
+    if via_subscriber {
+        ops.push(ScheduledOperation::new(
+            d.clone(),
+            SimOperation::Get {
+                contract_id: *gated_key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ));
+    }
+    let updater = if via_subscriber { d.clone() } else { a.clone() };
+    ops.push(ScheduledOperation::new(
+        updater.clone(),
+        SimOperation::Update {
+            key: gated_key,
+            data: v2.clone(),
+        },
+    ));
+
+    let result = sim.run_controlled_simulation(seed, ops, Duration::from_secs(400), post_wait);
+    sim_related_state::forget(*gated_key.id());
+    let sim_ok = result.turmoil_result.is_ok();
+
+    let mut holders = Vec::new();
+    let mut related_violations = 0usize;
+    for (label, st) in &result.node_storages {
+        if let Some(s) = st.get_stored_state(&gated_key) {
+            let is_v2 = s.as_ref() == v2.as_slice();
+            holders.push((format!("{label:?}"), is_v2, *label == a));
+            if st.get_stored_state(&related_key).is_none() {
+                related_violations += 1;
+            }
+        }
+    }
+    holders.sort();
+    let others: Vec<_> = holders.iter().filter(|h| !h.2).collect();
+    let others_at_v2 = others.iter().filter(|h| h.1).count();
+    let direct_to_a = result
+        .node_storages
+        .keys()
+        .filter(|l| **l != a && result.node_is_connected_to(&a, l))
+        .count();
+    // The client's own result for its PUT, as the putting node recorded it.
+    let client1 = sim_related_state::client_put_results(*gated_key.id());
+    let (put_ok, put_fail) = (
+        (client1.0 - client0.0) as usize,
+        (client1.1 - client0.1) as usize,
+    );
+    let converged = sim_ok && !others.is_empty() && others_at_v2 == others.len();
+    let line = format!(
+        "RSM-D1 seed={seed:#x} mode={} updater={} post_wait={}s sim_ok={sim_ok} putter=n{a_no} \
+         holders_total={} holders_other_than_putter={} others_at_v2={others_at_v2} putter_at_v2={} \
+         converged={converged} stores_skipped={} related_fetches={} client_put_ok={put_ok} \
+         client_put_failed={put_fail} putter_direct_links={direct_to_a} \
+         gated_without_related={related_violations} holders={:?}",
+        ["skip", "control", "plain"][mode as usize],
+        if via_subscriber {
+            "subscriber"
+        } else {
+            "putter"
+        },
+        post_wait.as_secs(),
+        holders.len(),
+        others.len(),
+        holders.iter().any(|h| h.2 && h.1),
+        sim_related_state::stores_skipped(*gated_key.id()) - skipped0,
+        sim_related_state::related_fetches(*gated_key.id()) - fetch0,
+        holders,
+    );
+    RsmD1 {
+        line,
+        converged,
+        put_fail,
+        put_ok,
+        gated_without_related: related_violations,
+        others_stored: others.len(),
+        post_gets: {
+            let pg1 = sim_related_state::post_success_gets(*gated_key.id());
+            (pg1.0 - pg0.0, pg1.1 - pg0.1, pg1.2 - pg0.2)
+        },
+        windows: sim_related_state::post_success_get_windows(*gated_key.id()).split_off(windows0),
+        holders_total: holders.len(),
+        skipped_hosting: sim_related_state::skipping_nodes_hosting(&gated_key),
+    }
+}
+
+#[test_log::test]
+#[ignore = "measurement: run explicitly with --ignored --nocapture --test-threads=1"]
+fn rsm_measure_d1_update_reaches_terminus() {
+    let seeds: Vec<u64> = (0..10).map(|i| 0x5253_4D00 + i).collect();
+    let waits = [Duration::from_secs(5), Duration::from_secs(90)];
+    for via_subscriber in [false, true] {
+        for &seed in &seeds {
+            for mode in [0u8, 1, 2] {
+                for &w in &waits {
+                    println!(
+                        "{}",
+                        rsm_d1_run("probe", seed, mode, via_subscriber, w).line
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A related-state PUT whose path hops lack the related contract leaves a
+/// connected update mesh and a PUT the client sees succeed.
+///
+/// Every hop that skipped its store asks for the contract with an ordinary GET
+/// once the downstream has stored the PUT, and the GET cache path stores and
+/// hosts it, so a later UPDATE, issued by the putter or by a subscriber,
+/// reaches every holder. Seeds `0x52534d00`, `03` and `06` are the
+/// ones that failed before: the chain's end alone held a copy, or no node but
+/// the putter did, and the client's PUT ended in a failure. The 10-seed
+/// measurement stays in `rsm_measure_d1_update_reaches_terminus`.
+///
+/// Sequential in one test: the related-state requirement is keyed by contract
+/// id, and every run here uses the same two ids.
+///
+/// NOTE: this does not discriminate the post-success GET. With the related
+/// contract also seeded near its own key, the chain's end fetches it and the
+/// replica forward connects the mesh, so every holder converges whether or not
+/// the hops that skipped their store later host the contract (measured: all
+/// seeds converge with the GET disabled, at post waits from 2 s to 90 s). The
+/// test stays as a regression test of the whole PUT-then-UPDATE path;
+/// `test_related_state_every_node_that_skipped_its_store_ends_up_hosting_it`
+/// is the test of the GET.
+///
+/// FALSIFY: answer a failed fetch at the chain's
+/// end with a plain error instead of `PUT_RELATED_UNAVAILABLE_CAUSE` (a PUT
+/// transaction fails).
+#[test_log::test]
+fn test_related_state_update_reaches_every_holder_after_a_skipped_hop() {
+    for seed in [0x5253_4D00u64, 0x5253_4D03, 0x5253_4D06] {
+        for via_subscriber in [false, true] {
+            let run = rsm_d1_run("mesh", seed, 0, via_subscriber, Duration::from_secs(90));
+            println!("{}", run.line);
+            assert!(
+                run.converged,
+                "a later UPDATE must reach every holder (seed {seed:#x}, via_subscriber \
+                 {via_subscriber}): {}",
+                run.line
+            );
+            assert!(
+                run.others_stored > 0,
+                "a node other than the putter must hold the contract: {}",
+                run.line
+            );
+            assert_eq!(
+                run.put_fail, 0,
+                "no PUT transaction may fail while the contract was stored (seed {seed:#x}): {}",
+                run.line
+            );
+            assert!(
+                run.put_ok > 0,
+                "some PUT transaction must succeed (seed {seed:#x}): {}",
+                run.line
+            );
+            assert_eq!(
+                run.gated_without_related, 0,
+                "no node holds the contract without the related one (seed {seed:#x}): {}",
+                run.line
+            );
+        }
+    }
+}
+
+/// Every node that skipped its store of a related-state PUT ends up hosting
+/// the contract (hosting invariants 2 and 4: every hop on the route hosts).
+/// This is the assertion that depends on the post-success GET; the UPDATE
+/// convergence tests above do not (see their note). The nodes are recorded at
+/// the skip, and `is_hosting_contract` is read from their live rings after the
+/// run.
+///
+/// FALSIFY: remove `terminus.get_after_success();` (the skipping nodes do not
+/// host).
+#[test_log::test]
+fn test_related_state_every_node_that_skipped_its_store_ends_up_hosting_it() {
+    for seed in [0x5253_4D00u64, 0x5253_4D03, 0x5253_4D06] {
+        let run = rsm_d1_run("hosting", seed, 0, false, Duration::from_secs(90));
+        println!(
+            "RSM-SKIPPED-HOSTING seed={seed:#x} skipped_nodes={} hosting={} post_gets={:?}: {}",
+            run.skipped_hosting.0, run.skipped_hosting.1, run.post_gets, run.line
+        );
+        assert!(
+            run.skipped_hosting.0 > 0,
+            "a hop must have skipped its store: {}",
+            run.line
+        );
+        assert_eq!(
+            run.skipped_hosting.0, run.skipped_hosting.1,
+            "every node that skipped its store must end up hosting the contract (seed {seed:#x}): {}",
+            run.line
+        );
+    }
+}
+
+/// An UPDATE issued right after the PUT, while the hops that skipped their
+/// store have not yet hosted the contract, still reaches every holder. The
+/// operations run 1 ms or 50 ms apart (the default is 3 s), so the UPDATE is
+/// issued before or inside the window between the PUT's success downstream
+/// and the skipped hop's host formation. The window is measured: each
+/// post-success GET's virtual-time duration is printed and bounded (a few
+/// milliseconds in the runs recorded).
+///
+/// Like `test_related_state_update_reaches_every_holder_after_a_skipped_hop`,
+/// it does not discriminate the post-success GET; it measures the window.
+#[test_log::test]
+fn test_related_state_update_inside_the_hosting_window_still_converges() {
+    let mut longest = Duration::ZERO;
+    for (seed, interval) in [
+        (0x5253_4D00u64, Duration::from_millis(1)),
+        (0x5253_4D00, Duration::from_millis(50)),
+        (0x5253_4D03, Duration::from_millis(1)),
+        (0x5253_4D06, Duration::from_millis(1)),
+    ] {
+        for via_subscriber in [false, true] {
+            // At 1 ms the subscriber's GET has not returned when its UPDATE
+            // is issued, so the UPDATE has nothing to apply to: that run
+            // measures the harness order, not the window.
+            if via_subscriber && interval < Duration::from_millis(10) {
+                continue;
+            }
+            let run = rsm_d1_run_with(
+                "window",
+                seed,
+                0,
+                via_subscriber,
+                Duration::from_secs(90),
+                Some(interval),
+                true,
+            );
+            println!("{}", run.line);
+            let max = run.windows.iter().copied().max().unwrap_or_default();
+            println!(
+                "RSM-WINDOW seed={seed:#x} via_subscriber={via_subscriber} gets={} hosting={} not_hosting={} window_virtual_max={max:?} windows={:?}",
+                run.post_gets.0, run.post_gets.1, run.post_gets.2, run.windows
+            );
+            assert!(
+                run.converged,
+                "an UPDATE in the hosting window must reach every holder (seed {seed:#x}, via_subscriber {via_subscriber}): {}",
+                run.line
+            );
+            assert!(
+                !run.windows.is_empty(),
+                "a post-success GET ran, so the window is measured: {}",
+                run.line
+            );
+            assert!(
+                max < Duration::from_secs(60),
+                "the hosting window is bounded by the GET's own timeout: {max:?}"
+            );
+            longest = longest.max(max);
+        }
+    }
+    println!("RSM-WINDOW longest={longest:?}");
+}
+
+/// With the related contract held only by the putter (nothing near its own
+/// key serves it), no hop can fetch it. The client is told success only when
+/// a copy exists: the result and the holder count are printed, and a success
+/// without a holder fails the test.
+///
+/// The putter's own copy is not counted: only a holder other than the putter
+/// shows a hop stored the PUT.
+///
+/// FALSIFY: report success to the client for a PUT that no node stored (a hop
+/// that skipped its store answers success from `RelayPutTerminusStore::finish`).
+#[test_log::test]
+fn test_related_state_put_with_only_the_putter_holding_it_reports_honestly() {
+    for seed in [0x5253_4D00u64, 0x5253_4D03] {
+        let run = rsm_d1_run_with(
+            "putter",
+            seed,
+            0,
+            false,
+            Duration::from_secs(90),
+            None,
+            false,
+        );
+        println!(
+            "RSM-PUTTER-ONLY seed={seed:#x} client_put_ok={} client_put_failed={} holders_total={} others_stored={}: {}",
+            run.put_ok, run.put_fail, run.holders_total, run.others_stored, run.line
+        );
+        assert!(
+            run.put_ok == 0 || run.others_stored > 0,
+            "the client was told success with no copy at any node but the putter: {}",
+            run.line
+        );
+    }
+}
+
+/// The client's PUT does not fail when the hop where the chain ends cannot get
+/// the related contract but hops before it stored the PUT.
+///
+/// Every node holds the related contract except the one closest to the gated
+/// key, which is where a PUT chain ends; fetching it fails, as when no peer can
+/// serve it. Upstream hops hold the related contract and store. The chain's end
+/// answers with the retryable cause and the hop that stored answers with its own
+/// success, so the client is told the PUT succeeded. Answered with a plain
+/// error it is passed up to the client as a terminal failure although copies
+/// exist.
+///
+/// FALSIFY: drop the `is_missing_related` arm of `relay_put_error_cause` (the
+/// chain's end sends a plain error and the client's PUT fails).
+#[test_log::test]
+fn test_related_state_client_put_succeeds_when_the_chain_end_cannot_fetch() {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimOperation, sim_related_state,
+    };
+    const N: usize = 7;
+    const SEED: u64 = 0x5253_4D40;
+    let (gated_b, related_b) = (0xC4u8, 0xC3u8);
+    let net = "rsm-client-chain-end";
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let related = SimOperation::create_test_contract(related_b);
+    let gated = SimOperation::create_test_contract(gated_b);
+    let (related_key, gated_key) = (related.key(), gated.key());
+    let key_loc = Location::from(&gated_key).as_f64();
+    let node_locations: Vec<f64> = (0..N)
+        .map(|i| (key_loc + (i as f64 + 0.37) / N as f64).rem_euclid(1.0))
+        .collect();
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new_with_node_locations(net, 1, N, 10, 7, 3, 2, SEED, &node_locations).await
+    });
+    sim.use_mock_wasm = true;
+    // One operation per second, so every node holds the related contract
+    // before the PUT is issued.
+    sim.with_controlled_op_interval(Duration::from_millis(1000));
+    let locs = sim.get_peer_locations();
+    let ranked = nodes_by_distance_to_key(&locs, N, key_loc);
+    // Not the farthest node: that one's only link is to the chain's end here,
+    // so no hop that stored could answer for it. This one's first hop holds the
+    // related contract.
+    let putter_no = ranked[N - 2];
+
+    sim_related_state::require(*gated_key.id(), *related_key.id());
+    sim_related_state::fail_fetches(*related_key.id());
+    let skipped0 = sim_related_state::stores_skipped(*gated_key.id());
+    let fetches0 = sim_related_state::related_fetches(*gated_key.id());
+    let client0 = sim_related_state::client_put_results(*gated_key.id());
+
+    let mut ops = Vec::new();
+    // The node closest to the key, where the chain ends, lacks the related
+    // contract.
+    for n in 1..=N {
+        if n == ranked[0] {
+            continue;
+        }
+        ops.push(ScheduledOperation::new(
+            NodeLabel::node(net, n),
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(related_b),
+            },
+        ));
+    }
+    ops.push(ScheduledOperation::new(
+        NodeLabel::node(net, putter_no),
+        SimOperation::Put {
+            contract: gated.clone(),
+            state: SimOperation::create_test_state(gated_b),
+            subscribe: false,
+        },
+    ));
+    let result =
+        sim.run_controlled_simulation(SEED, ops, Duration::from_secs(300), Duration::from_secs(60));
+    sim_related_state::forget(*gated_key.id());
+    sim_related_state::allow_fetches(*related_key.id());
+    assert!(
+        result.turmoil_result.is_ok(),
+        "{:?}",
+        result.turmoil_result.err()
+    );
+
+    let stored: Vec<_> = result
+        .node_storages
+        .iter()
+        .filter(|(_, st)| st.get_stored_state(&gated_key).is_some())
+        .map(|(l, _)| l.clone())
+        .collect();
+    let client1 = sim_related_state::client_put_results(*gated_key.id());
+    let skipped = sim_related_state::stores_skipped(*gated_key.id()) - skipped0;
+    let fetches = sim_related_state::related_fetches(*gated_key.id()) - fetches0;
+    assert!(
+        skipped > 0 && fetches > 0,
+        "a hop near the key skipped and tried to fetch (skipped {skipped}, fetches {fetches})"
+    );
+    assert!(
+        stored.len() >= 2,
+        "hops before the chain's end stored the contract: {stored:?}"
+    );
+    assert_eq!(
+        (client1.0 - client0.0, client1.1 - client0.1),
+        (1, 0),
+        "the client's PUT must succeed although the chain's end could not fetch (stored at {stored:?}; related held at {:?}; putter n{putter_no}; ranked {ranked:?})",
+        result
+            .node_storages
+            .iter()
+            .filter(|(_, st)| st.get_stored_state(&related_key).is_some())
+            .map(|(l, _)| l.clone())
+            .collect::<Vec<_>>()
+    );
+    for (label, st) in &result.node_storages {
+        if st.get_stored_state(&gated_key).is_some() {
+            assert!(
+                st.get_stored_state(&related_key).is_some(),
+                "{label:?} holds the gated contract without the related one"
+            );
+        }
+    }
+}
+
+/// One D2 run. variant 0 = skip (related contract only at each putter),
+/// 1 = skip + related also at every requester, 2 = control (related everywhere),
+/// 3 = skip + related also at the node closest to its own key (where its own PUT
+/// would leave it: the placement under which a fetch from a hop can find it).
+fn rsm_d2_run(seed: u64, variant: u8) -> String {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimOperation, sim_related_state,
+    };
+    const N: usize = 40;
+    const CONTRACTS: usize = 5;
+    const REQUESTERS: usize = 12;
+    let net = format!("rsmd2-{variant}");
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(seed);
+
+    let rt = create_runtime();
+    let (sim, logs_handle) = rt.block_on(async {
+        let mut sim = SimNetwork::new(&net, 1, N, 10, 7, 8, 3, seed).await;
+        sim.use_mock_wasm = true;
+        sim.wait_for_join_convergence_before_ops(0.95, Duration::from_secs(900));
+        sim.with_controlled_op_interval(Duration::from_millis(1000));
+        let h = sim.event_logs_handle();
+        (sim, h)
+    });
+
+    // Roles depend only on (seed, contract index), never on the variant.
+    let mut putters = Vec::new();
+    let mut requesters: Vec<Vec<usize>> = Vec::new();
+    for c in 0..CONTRACTS {
+        let p = 1 + (rsm_mix(seed, c as u64) % N as u64) as usize;
+        putters.push(p);
+        let mut rs = Vec::new();
+        let mut k = 0u64;
+        while rs.len() < REQUESTERS {
+            let r = 1 + (rsm_mix(seed ^ 0xABCD, (c as u64) * 1000 + k) % N as u64) as usize;
+            k += 1;
+            if r != p && !rs.contains(&r) {
+                rs.push(r);
+            }
+        }
+        requesters.push(rs);
+    }
+
+    let mut ops = Vec::new();
+    let mut gated_keys = Vec::new();
+    for c in 0..CONTRACTS {
+        let related = SimOperation::create_test_contract(0x70 + c as u8);
+        let gated = SimOperation::create_test_contract(0x60 + c as u8);
+        sim_related_state::require(*gated.key().id(), *related.key().id());
+        gated_keys.push(gated.key());
+        let mut hold = vec![putters[c]];
+        match variant {
+            1 => hold.extend(requesters[c].iter().copied()),
+            2 => hold = (1..=N).collect(),
+            3 => {
+                let locs = sim.get_peer_locations();
+                let near_related =
+                    nodes_by_distance_to_key(&locs, N, Location::from(&related.key()).as_f64())[0];
+                if !hold.contains(&near_related) {
+                    hold.push(near_related);
+                }
+            }
+            _ => {}
+        }
+        for h in hold {
+            ops.push(ScheduledOperation::new(
+                NodeLabel::node(&net, h),
+                SimOperation::SeedHostedContract {
+                    contract: related.clone(),
+                    state: SimOperation::create_test_state(0x70 + c as u8),
+                },
+            ));
+        }
+    }
+    for (c, &putter) in putters.iter().enumerate() {
+        ops.push(ScheduledOperation::new(
+            NodeLabel::node(&net, putter),
+            SimOperation::Put {
+                contract: SimOperation::create_test_contract(0x60 + c as u8),
+                state: SimOperation::create_test_state(0x60 + c as u8),
+                subscribe: false,
+            },
+        ));
+    }
+    let skipped0: u64 = gated_keys
+        .iter()
+        .map(|k| sim_related_state::stores_skipped(*k.id()))
+        .sum();
+    let fetch0: u64 = gated_keys
+        .iter()
+        .map(|k| sim_related_state::related_fetches(*k.id()))
+        .sum();
+    for c in 0..CONTRACTS {
+        for &r in &requesters[c] {
+            ops.push(ScheduledOperation::new(
+                NodeLabel::node(&net, r),
+                SimOperation::Get {
+                    contract_id: *gated_keys[c].id(),
+                    return_contract_code: true,
+                    subscribe: false,
+                },
+            ));
+        }
+    }
+    let result = sim.run_controlled_simulation(
+        seed,
+        ops,
+        Duration::from_secs(2400),
+        Duration::from_secs(120),
+    );
+    for k in &gated_keys {
+        sim_related_state::forget(*k.id());
+    }
+    let sim_ok = result.turmoil_result.is_ok();
+    let logs = rt.block_on(async { logs_handle.lock().await.clone() });
+    let cs = freenet::tracing::summarize_client_get_outcomes(&logs);
+
+    let mut stored_counts = Vec::new();
+    let (mut put_ok, mut put_fail) = (0, 0);
+    let mut requesters_with_state = 0usize;
+    let mut violations = 0usize;
+    for c in 0..CONTRACTS {
+        let n = result
+            .node_storages
+            .values()
+            .filter(|s| s.get_stored_state(&gated_keys[c]).is_some())
+            .count();
+        stored_counts.push(n);
+        let (o, f) = rsm_put_tally(&logs, &gated_keys[c]);
+        put_ok += o;
+        put_fail += f;
+        for &r in &requesters[c] {
+            if result
+                .node_storages
+                .get(&NodeLabel::node(&net, r))
+                .is_some_and(|s| s.get_stored_state(&gated_keys[c]).is_some())
+            {
+                requesters_with_state += 1;
+            }
+        }
+        let rel = SimOperation::create_test_contract(0x70 + c as u8).key();
+        violations += result
+            .node_storages
+            .values()
+            .filter(|s| {
+                s.get_stored_state(&gated_keys[c]).is_some() && s.get_stored_state(&rel).is_none()
+            })
+            .count();
+    }
+    let total = cs.total();
+    let network_n = total.saturating_sub(cs.local_successes);
+    format!(
+        "RSM-D2 seed={seed:#x} variant={} sim_ok={sim_ok} client_gets_n={total} successes={} \
+         local_successes={} network_successes={} not_found={} timeout_exhausted={} \
+         end_state_requesters_with_gated={requesters_with_state}/{} \
+         stored_nodes_per_contract={stored_counts:?} put_tx_success={put_ok} put_tx_failure={put_fail} \
+         stores_skipped={} terminus_fetches={} gated_without_related={violations} \
+         network_attempts_n={network_n}",
+        [
+            "skip",
+            "skip+requesters_hold_related",
+            "control",
+            "skip+related_near_its_key"
+        ][variant as usize],
+        cs.successes,
+        cs.local_successes,
+        cs.network_successes,
+        cs.not_found,
+        cs.timeout_exhausted,
+        CONTRACTS * REQUESTERS,
+        gated_keys
+            .iter()
+            .map(|k| sim_related_state::stores_skipped(*k.id()))
+            .sum::<u64>()
+            - skipped0,
+        gated_keys
+            .iter()
+            .map(|k| sim_related_state::related_fetches(*k.id()))
+            .sum::<u64>()
+            - fetch0,
+    )
+}
+
+#[test_log::test]
+#[ignore = "measurement: run explicitly with --ignored --nocapture --test-threads=1"]
+fn rsm_measure_d2_get_findability() {
+    // RSM_D2_VARIANT (0|1|2, default all) and RSM_D2_SEEDS (default 6) let the
+    // long runs be split across processes; every run is independent.
+    let n_seeds: u64 = std::env::var("RSM_D2_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let only: Option<u8> = std::env::var("RSM_D2_VARIANT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    for seed in (0..n_seeds).map(|i| 0x5253_4D80 + i) {
+        for variant in [0u8, 1, 2, 3] {
+            if only.is_none_or(|v| v == variant) {
+                println!("{}", rsm_d2_run(seed, variant));
+            }
+        }
     }
 }
 

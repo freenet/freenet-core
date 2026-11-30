@@ -364,6 +364,11 @@ pub(crate) struct OpManager {
     /// Rejects duplicate inbound `PutMsg::Request` for a tx that
     /// already has a live driver.
     pub(crate) active_relay_put_txs: Arc<DashSet<Transaction>>,
+    /// Related-contract fetches this node has in flight on behalf of other
+    /// work (deferred PUT/UPDATE upserts and the last hop of a relayed PUT),
+    /// bounded by one node-wide cap with a per-source share and a reserve for
+    /// the node's own client. See [`crate::contract::related_fetch`].
+    pub(crate) related_fetches: Arc<crate::contract::related_fetch::RelatedFetches>,
     /// Same role as `active_relay_get_txs` but for SUBSCRIBE relay.
     /// SUBSCRIBE relay forwards once — no per-hop retry — because
     /// the client driver owns cross-peer retry. Rejects duplicate
@@ -455,6 +460,7 @@ impl Clone for OpManager {
             relay_put_stream_admission: self.relay_put_stream_admission.clone(),
             relay_driver_admission: self.relay_driver_admission.clone(),
             active_relay_put_txs: self.active_relay_put_txs.clone(),
+            related_fetches: self.related_fetches.clone(),
             active_relay_subscribe_txs: self.active_relay_subscribe_txs.clone(),
             active_relay_connect_txs: self.active_relay_connect_txs.clone(),
             inflight_client_ops: self.inflight_client_ops.clone(),
@@ -930,6 +936,7 @@ impl OpManager {
                 crate::operations::relay_admission::RelayDriverAdmission::new(),
             ),
             active_relay_put_txs,
+            related_fetches: Arc::new(crate::contract::related_fetch::RelatedFetches::default()),
             active_relay_subscribe_txs,
             active_relay_connect_txs,
             inflight_client_ops: Arc::new(AtomicUsize::new(0)),

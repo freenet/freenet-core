@@ -1107,16 +1107,23 @@ async fn v1_put_defer_related_rolls_back_wasm_and_init_tracker_and_allows_resume
         "DeferRelated must not leave an orphan params row"
     );
 
-    // Resuming with the fetched related state must now succeed cleanly.
-    let related = RelatedContracts::from(std::collections::HashMap::from([(
-        missing_related_id,
-        Some(State::from(vec![0xAAu8; 4])),
-    )]));
+    // The deferred fetch stores the related contract in this node's own
+    // store; validation reads related state from there, never from a map
+    // supplied with the request. Resuming after that must succeed cleanly.
+    executor
+        .upsert_contract_state(
+            test_contract(b"missing_related_contract").key(),
+            Either::Left(WrappedState::new(vec![0xAAu8; 4])),
+            RelatedContracts::default(),
+            Some(test_contract(b"missing_related_contract")),
+        )
+        .await
+        .expect("the fetched related contract is stored locally");
     let resumed = executor
         .upsert_contract_state_deferrable(
             key,
             Either::Left(WrappedState::new(vec![6u8; 16])),
-            related,
+            RelatedContracts::default(),
             Some(contract),
         )
         .await

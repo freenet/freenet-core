@@ -1355,6 +1355,22 @@ impl std::fmt::Debug for ImportBundle {
     }
 }
 
+/// Where a [`ContractHandlerEvent::PutQuery`] came from.
+///
+/// Carried on the event itself, never inferred from its scheduling priority:
+/// the priority is a lane choice that other senders share. Only
+/// [`PutOrigin::RelayedPutStore`] is refused (rather than deferred for a fetch)
+/// when the contract needs related state this node does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutOrigin {
+    /// This node's own client's PUT (or a store made on its behalf).
+    LocalClient,
+    /// Caching the result of a GET this node ran.
+    GetCacheWrite,
+    /// The local store of a PUT relayed by another peer.
+    RelayedPutStore,
+}
+
 #[derive(Debug)]
 pub(crate) enum ContractHandlerEvent {
     DelegateRequest {
@@ -1435,6 +1451,7 @@ pub(crate) enum ContractHandlerEvent {
         state: WrappedState,
         related_contracts: RelatedContracts<'static>,
         contract: Option<ContractContainer>,
+        origin: PutOrigin,
     },
     /// The response to a push query
     PutResponse {
@@ -2185,6 +2202,7 @@ pub mod test {
                     state: vec![6, 7, 8].into(),
                     related_contracts: RelatedContracts::default(),
                     contract: Some(contract),
+                    origin: crate::contract::PutOrigin::LocalClient,
                 })
                 .await
         });
@@ -2249,6 +2267,7 @@ pub mod test {
                         state: vec![6, 7, 8].into(),
                         related_contracts: RelatedContracts::default(),
                         contract: None,
+                        origin: crate::contract::PutOrigin::LocalClient,
                     })
                     .await
             }
@@ -2434,6 +2453,7 @@ pub mod test {
                     state: vec![20, 21].into(),
                     related_contracts: RelatedContracts::default(),
                     contract: None,
+                    origin: crate::contract::PutOrigin::LocalClient,
                 })
                 .await
         });

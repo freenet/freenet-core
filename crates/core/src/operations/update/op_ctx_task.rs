@@ -1224,7 +1224,9 @@ async fn drive_relay_request_update(
             op_manager,
             key,
             UpdateData::State(State::from(value.clone())),
-            related_contracts.clone(),
+            // A related-contract map received from a peer is forwarded onward
+            // unchanged but not applied here.
+            RelatedContracts::default(),
             crate::contract::Priority::NetworkRelay,
             crate::node::ApplyOrigin::NetworkRelay,
             // #5147: a `RequestUpdate` names no delivery targets (it is a
@@ -2956,7 +2958,8 @@ async fn drive_relay_request_update_streaming(
         op_manager,
         key,
         UpdateData::State(State::from(value.clone())),
-        related_contracts,
+        // See the non-streaming relay apply: a peer's map is not applied here.
+        RelatedContracts::default(),
         crate::contract::Priority::NetworkRelay,
         crate::node::ApplyOrigin::NetworkRelay,
         // A streaming `RequestUpdateStreaming` names no delivery targets; see
@@ -5310,6 +5313,7 @@ mod tests {
                 state: WrappedState::new(b"initial".to_vec()),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract),
+                origin: crate::contract::PutOrigin::LocalClient,
             })
             .await
             .expect("install");

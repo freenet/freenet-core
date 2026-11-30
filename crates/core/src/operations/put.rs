@@ -183,6 +183,7 @@ pub(super) async fn put_contract(
     related_contracts: RelatedContracts<'static>,
     contract: &ContractContainer,
     priority: crate::contract::Priority,
+    origin: crate::contract::PutOrigin,
 ) -> Result<(WrappedState, bool), OpError> {
     // Reject debug-compiled contracts before storing (#2257). This is the
     // shared storage chokepoint for the network/relay PUT path
@@ -208,6 +209,7 @@ pub(super) async fn put_contract(
         state,
         related_contracts,
         contract: Some(contract.clone()),
+        origin,
     };
     // A relay hop waits no longer than its upstream does (ANT-2026-K0YQ8CG4).
     let response = if priority == crate::contract::Priority::NetworkRelay {

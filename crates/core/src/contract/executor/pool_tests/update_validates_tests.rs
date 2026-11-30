@@ -291,14 +291,27 @@ async fn an_invalid_incoming_state_is_rejected_when_the_stored_state_changed() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stored_state_needing_related_contracts_is_not_trusted() {
     let (mut executor, key) = executor_with_stored_state("uv_related_gate", true).await;
-    let needed = ContractInstanceId::new([5; 32]);
+    // The related contract is held in this node's own store, so the full path
+    // can resolve it from there.
+    let related = container("uv_related_gate_dep");
+    let related_key = related.key();
+    executor
+        .upsert_contract_state(
+            related_key,
+            Either::Left(WrappedState::new(vec![1])),
+            RelatedContracts::default(),
+            Some(related),
+        )
+        .await
+        .expect("the related contract is stored");
+    let needed = *related_key.id();
     executor
         .runtime
         .validate_overrides
         .insert(*key.id(), ValidateOverride::RequestRelated(vec![needed]));
 
-    // The caller supplies the related state. Were it passed to the check, the
-    // stored state would validate and be trusted.
+    // The caller supplies related state as well. Were it passed to the check,
+    // the stored state would validate and be trusted.
     let supplied = RelatedContracts::from(std::collections::HashMap::from([(
         needed,
         Some(State::from(vec![1])),
@@ -547,7 +560,7 @@ fn the_skips_are_wired_to_the_trust_check() {
         "post-update validate skip and the verdict record"
     );
     assert!(
-        body.contains("let local_valid = trusted_stored || self .runtime .validate_state(&key, &params, &current_state"),
+        body.contains("let verdict = if trusted_stored { LocalVerdict::Valid } else { self.classify_local_for_recovery(&key, &params, &current_state)"),
         "merge-error path must not validate a trusted stored state"
     );
     assert_eq!(

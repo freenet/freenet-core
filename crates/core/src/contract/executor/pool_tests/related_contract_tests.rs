@@ -706,6 +706,9 @@ async fn test_update_missing_related_escalates_to_network_when_stubbed() {
             br#"{"network_fetched":true}"#.to_vec(),
         ))
     })));
+    // The sub-op GET stores the contract before it answers; validation reads
+    // the store, so the stub must model that store write.
+    crate::contract::executor::runtime::set_test_fetch_cache(vec![related_contract.clone()]);
 
     let delta = StateDelta::from(br#"{"v":1}"#.to_vec());
     let result = executor
@@ -1107,15 +1110,11 @@ async fn test_update_state_requires_related_self_reference_rejected() {
 }
 
 // =========================================================================
-// Test (#4391 round-3.1 P2): in DEFERRABLE mode, a contract that re-requests
-// an already-SUPPLIED related contract MUST NOT trigger an inline network
-// fetch on the serial loop. The supplied state must resolve locally; a
-// misbehaving re-request hits the depth>1 cap — never `fetch_related_via_network`.
-//
-// Regression for the gap where the deferrable local-only check counted a
-// caller-supplied (but not state_store-persisted) related as "local" and fell
-// through to the join_all/network path, which checks ONLY state_store and so
-// escalated to an inline network GET — bypassing the one-deferral cap.
+// Test (#4391 round-3.1 P2): in DEFERRABLE mode a related contract that is not
+// in the local store is DEFERRED, never inline-fetched, even when the caller
+// supplied bytes for it. Related state given to `validate_state` comes only
+// from this node's store or its own fetch (the deferral resume re-reads the
+// store), so a supplied-but-unstored state is simply "not held".
 // =========================================================================
 
 #[tokio::test(flavor = "current_thread")]
@@ -1125,7 +1124,6 @@ async fn deferrable_supplied_related_never_inline_fetches() {
 
     let mut executor = create_executor().await;
 
-    // PUT the main contract A with an initial state.
     let contract_a = make_contract(b"defer_supplied_a");
     let key_a = contract_a.key();
     executor
@@ -1138,30 +1136,27 @@ async fn deferrable_supplied_related_never_inline_fetches() {
         .await
         .expect("initial PUT for A");
 
-    // A ALWAYS re-requests related B, even after B is supplied — this drives the
-    // re-request-on-resume path. B is NOT in the state_store (never PUT).
+    // A requests related B. B is NOT in the state_store (never PUT).
     let id_b = *make_contract(b"defer_supplied_b").key().id();
     executor.runtime.validate_overrides.insert(
         *key_a.id(),
         ValidateOverride::AlwaysRequestRelated(vec![id_b]),
     );
 
-    // Supply B's state via the caller-provided related map (NOT persisted).
+    // Caller-supplied bytes for B (not persisted).
     let mut supplied: std::collections::HashMap<ContractInstanceId, Option<State<'static>>> =
         std::collections::HashMap::new();
     supplied.insert(id_b, Some(State::from(br#"{"b":"supplied"}"#.to_vec())));
     let related_with_b = RelatedContracts::from(supplied);
 
-    // PANIC if the inline network fetch ever fires for the supplied id — the
-    // whole point is that deferrable mode resolves B locally and never escalates.
+    // PANIC if the inline network fetch ever fires: deferrable mode never escalates.
     let calls: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
     let calls_inner = calls.clone();
     crate::contract::executor::runtime::set_test_network_fetch_override(Some(Rc::new(move |id| {
         *calls_inner.borrow_mut() += 1;
-        panic!("deferrable mode must NOT inline-fetch a supplied related (id={id})");
+        panic!("deferrable mode must NOT inline-fetch a related (id={id})");
     })));
 
-    // Drive the DEFERRABLE path (the serial-loop entry point).
     let result = executor
         .upsert_contract_state_deferrable(
             key_a,
@@ -1173,27 +1168,14 @@ async fn deferrable_supplied_related_never_inline_fetches() {
 
     crate::contract::executor::runtime::set_test_network_fetch_override(None);
 
-    // The network override must NEVER have fired.
     assert_eq!(
         *calls.borrow(),
         0,
-        "deferrable mode must resolve a supplied related locally, never inline-fetch"
+        "deferrable mode must never inline-fetch a related contract"
     );
-
-    // B was supplied (resolved locally), so the second validate runs and
-    // AlwaysRequestRelated returns RequestRelated again → depth>1 reject, which
-    // surfaces as a plain executor `Err` (NOT a DeferRelated — the supplied
-    // related was resolved, so it must not be deferred again; and NOT a network
-    // result, since no inline fetch ran). The critical assertion is the calls==0
-    // above; this just confirms the outcome shape.
     match result {
-        Err(_) => {} // depth>1 rejection — expected, no inline fetch
-        Ok(UpsertOutcome::DeferRelated(missing)) => {
-            panic!("a SUPPLIED related must NOT be deferred again; got DeferRelated({missing:?})")
-        }
-        Ok(UpsertOutcome::Completed(r)) => {
-            panic!("AlwaysRequestRelated must surface a depth>1 error, got Completed({r:?})")
-        }
+        Ok(UpsertOutcome::DeferRelated(missing)) => assert_eq!(missing, vec![id_b]),
+        other => panic!("an unstored related must be deferred, got {other:?}"),
     }
 }
 
@@ -1349,6 +1331,982 @@ mod capture_e2e {
             bundle.related.iter().any(|(id, _)| *id == *gate_key.id()),
             "the bundle carries related state, but not the gate's: {:?}",
             bundle.related.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+    }
+}
+
+// =========================================================================
+// Related-contract state is resolved only from this node's store or its own
+// fetch; caller-supplied states are never given to `validate_state`, and a
+// corrupted-state recovery needs a definite verdict on the stored state.
+// =========================================================================
+#[cfg(test)]
+mod related_state_resolution {
+    use super::*;
+    use crate::contract::executor::mock_wasm_runtime::UpdateOverride;
+    use crate::contract::executor::runtime::LocalVerdict;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    fn open(b: &[u8]) -> bool {
+        b == b"open"
+    }
+
+    fn related_with(id: ContractInstanceId, bytes: &[u8]) -> RelatedContracts<'static> {
+        let mut m: HashMap<ContractInstanceId, Option<State<'static>>> = HashMap::new();
+        m.insert(id, Some(State::from(bytes.to_vec())));
+        RelatedContracts::from(m)
+    }
+
+    /// PUT a contract with no overrides and return its container and key.
+    async fn put(
+        executor: &mut Executor<MockWasmRuntime, MockStateStorage>,
+        code: &[u8],
+        state: &[u8],
+    ) -> (ContractContainer, ContractKey) {
+        let c = make_contract(code);
+        let k = c.key();
+        executor
+            .upsert_contract_state(
+                k,
+                Either::Left(WrappedState::new(state.to_vec())),
+                RelatedContracts::default(),
+                Some(c.clone()),
+            )
+            .await
+            .expect("setup PUT");
+        (c, k)
+    }
+
+    async fn stored(
+        executor: &mut Executor<MockWasmRuntime, MockStateStorage>,
+        key: ContractKey,
+    ) -> Option<Vec<u8>> {
+        match executor.fetch_contract(key, false).await {
+            Ok((Some(s), _)) => Some(s.as_ref().to_vec()),
+            _ => None,
+        }
+    }
+
+    /// An error from a rejected upsert says the state was judged invalid, not
+    /// that related state was missing or that anything else went wrong.
+    fn is_invalid_outcome(err: &crate::contract::ExecutorError) -> bool {
+        let m = err.to_string();
+        (m.contains("invalid put") || m.contains("invalid outcome"))
+            && !m.to_lowercase().contains("related")
+    }
+
+    /// T1a/T1b: R is stored as "closed". A supplied "open" must not decide the
+    /// outcome, inline or deferrable: the stored state is used, and the result
+    /// is the specific "judged invalid" outcome.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t1_supplied_related_is_not_used_when_store_holds_the_state() {
+        for deferrable in [false, true] {
+            let mut ex = create_executor().await;
+            let (_c, r_key) = put(&mut ex, b"t1_r", b"closed").await;
+            let k = make_contract(b"t1_k");
+            let k_key = k.key();
+            ex.runtime.validate_overrides.insert(
+                *k_key.id(),
+                ValidateOverride::ValidWhenRelated {
+                    ids: vec![*r_key.id()],
+                    valid: open,
+                },
+            );
+            let supplied = related_with(*r_key.id(), b"open");
+            let state = Either::Left(WrappedState::new(b"k_state".to_vec()));
+            let err = if deferrable {
+                match ex
+                    .upsert_contract_state_deferrable(k_key, state, supplied, Some(k))
+                    .await
+                {
+                    Err(e) => e,
+                    other => panic!("deferrable={deferrable}: expected rejection, got {other:?}"),
+                }
+            } else {
+                ex.upsert_contract_state(k_key, state, supplied, Some(k))
+                    .await
+                    .expect_err("the stored 'closed' state decides")
+            };
+            assert!(
+                is_invalid_outcome(&err),
+                "deferrable={deferrable}: judged invalid against the STORED state: {err}"
+            );
+            assert_eq!(stored(&mut ex, k_key).await, None, "nothing may be stored");
+        }
+    }
+
+    /// T-a positive half: R is stored as "open" and the caller supplies nothing
+    /// (or a "closed" map): the contract validates, and the only place the
+    /// "open" can have come from is the store. A resolver that never reads the
+    /// store has no related state to give and could not pass this.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t1b_related_state_is_read_from_the_store() {
+        for deferrable in [false, true] {
+            let mut ex = create_executor().await;
+            let (_c, r_key) = put(&mut ex, b"t1b_r", b"open").await;
+            let k = make_contract(b"t1b_k");
+            let k_key = k.key();
+            ex.runtime.validate_overrides.insert(
+                *k_key.id(),
+                ValidateOverride::ValidWhenRelated {
+                    ids: vec![*r_key.id()],
+                    valid: open,
+                },
+            );
+            let supplied = related_with(*r_key.id(), b"closed");
+            let state = Either::Left(WrappedState::new(b"k_state".to_vec()));
+            if deferrable {
+                match ex
+                    .upsert_contract_state_deferrable(k_key, state, supplied, Some(k))
+                    .await
+                {
+                    Ok(UpsertOutcome::Completed(_)) => {}
+                    other => panic!("deferrable: expected completion, got {other:?}"),
+                }
+            } else {
+                ex.upsert_contract_state(k_key, state, supplied, Some(k))
+                    .await
+                    .expect("valid against the stored 'open' state");
+            }
+            assert_eq!(
+                stored(&mut ex, k_key).await,
+                Some(b"k_state".to_vec()),
+                "deferrable={deferrable}"
+            );
+        }
+    }
+
+    /// T2a: R not held, supplied "open", own fetch says "closed" and stores it:
+    /// the fetched (stored) state decides.
+    /// T2b: the deferrable path defers instead.
+    /// T2c: the fetch answers "open" but stores nothing: the answer is not
+    /// trusted, and the upsert fails as missing-related.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t2_unheld_related_comes_from_own_fetch_or_deferral() {
+        let r = make_contract(b"t2_r");
+        let r_id = *r.key().id();
+        for deferrable in [false, true] {
+            let mut ex = create_executor().await;
+            let k = make_contract(b"t2_k");
+            let k_key = k.key();
+            ex.runtime.validate_overrides.insert(
+                *k_key.id(),
+                ValidateOverride::ValidWhenRelated {
+                    ids: vec![r_id],
+                    valid: open,
+                },
+            );
+            let calls = Rc::new(RefCell::new(0usize));
+            let inner = calls.clone();
+            crate::contract::executor::runtime::set_test_network_fetch_override(Some(Rc::new(
+                move |_| {
+                    *inner.borrow_mut() += 1;
+                    Ok(WrappedState::new(b"closed".to_vec()))
+                },
+            )));
+            crate::contract::executor::runtime::set_test_fetch_cache(vec![r.clone()]);
+            let supplied = related_with(r_id, b"open");
+            let state = Either::Left(WrappedState::new(b"k_state".to_vec()));
+            if deferrable {
+                let out = ex
+                    .upsert_contract_state_deferrable(k_key, state, supplied, Some(k))
+                    .await;
+                match out {
+                    Ok(UpsertOutcome::DeferRelated(m)) => assert_eq!(m, vec![r_id]),
+                    other => panic!("expected DeferRelated, got {other:?}"),
+                }
+                assert_eq!(*calls.borrow(), 0, "deferrable mode never fetches inline");
+            } else {
+                let err = ex
+                    .upsert_contract_state(k_key, state, supplied, Some(k))
+                    .await
+                    .expect_err("own fetch stored 'closed'");
+                assert!(is_invalid_outcome(&err), "{err}");
+                assert_eq!(*calls.borrow(), 1, "the own fetch ran exactly once");
+            }
+            crate::contract::executor::runtime::set_test_network_fetch_override(None);
+        }
+
+        // T2c: answered but not stored.
+        let mut ex = create_executor().await;
+        let k = make_contract(b"t2c_k");
+        let k_key = k.key();
+        ex.runtime.validate_overrides.insert(
+            *k_key.id(),
+            ValidateOverride::ValidWhenRelated {
+                ids: vec![r_id],
+                valid: open,
+            },
+        );
+        crate::contract::executor::runtime::set_test_network_fetch_override(Some(Rc::new(|_| {
+            Ok(WrappedState::new(b"open".to_vec()))
+        })));
+        let err = ex
+            .upsert_contract_state(
+                k_key,
+                Either::Left(WrappedState::new(b"k_state".to_vec())),
+                RelatedContracts::default(),
+                Some(k),
+            )
+            .await
+            .expect_err("an unstored answer is not related state");
+        crate::contract::executor::runtime::set_test_network_fetch_override(None);
+        assert!(
+            err.to_string().to_lowercase().contains("related") && !is_invalid_outcome(&err),
+            "must be missing-related, not a verdict: {err}"
+        );
+        assert_eq!(stored(&mut ex, k_key).await, None);
+    }
+
+    /// T4: the first `validate_state` call is given no related state; the second
+    /// gets the store-resolved one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t4_first_validate_sees_no_caller_bytes() {
+        let mut ex = create_executor().await;
+        let (_c, r_key) = put(&mut ex, b"t4_r", b"open").await;
+        let k = make_contract(b"t4_k");
+        let k_key = k.key();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        ex.runtime.validate_overrides.insert(
+            *k_key.id(),
+            ValidateOverride::RequestRelatedRecording {
+                ids: vec![*r_key.id()],
+                seen: seen.clone(),
+            },
+        );
+        ex.upsert_contract_state(
+            k_key,
+            Either::Left(WrappedState::new(b"k".to_vec())),
+            related_with(*r_key.id(), b"open"),
+            Some(k),
+        )
+        .await
+        .expect("valid via the stored state");
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1]);
+    }
+
+    /// K holding S2 (stored under the default always-valid behavior), with an
+    /// `update_state` that always refuses, so a full-state upsert of S1 fails to
+    /// merge. The caller then installs the `validate_state` behavior to test.
+    async fn holding_s2(code: &[u8]) -> (Executor<MockWasmRuntime, MockStateStorage>, ContractKey) {
+        let mut ex = create_executor().await;
+        let (_c, k) = put(&mut ex, code, b"S2").await;
+        ex.runtime.update_overrides.insert(
+            *k.id(),
+            UpdateOverride::RejectInvalidUpdate {
+                reason: "version not newer".into(),
+            },
+        );
+        (ex, k)
+    }
+
+    async fn push_s1(
+        ex: &mut Executor<MockWasmRuntime, MockStateStorage>,
+        k: ContractKey,
+        related: RelatedContracts<'static>,
+    ) -> Result<UpsertResult, crate::contract::ExecutorError> {
+        ex.upsert_contract_state(
+            k,
+            Either::Left(WrappedState::new(b"S1".to_vec())),
+            related,
+            None,
+        )
+        .await
+    }
+
+    /// T6: K needs R to judge its stored state; R is held and the state is
+    /// valid. The merge rejection is legitimate: S2 stays.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t6_request_related_local_state_is_judged_with_stored_related() {
+        let (mut ex, k) = holding_s2(b"t6_k").await;
+        let (_c, r) = put(&mut ex, b"t6_r", b"open").await;
+        ex.runtime
+            .validate_overrides
+            .insert(*k.id(), ValidateOverride::RequestRelated(vec![*r.id()]));
+        assert_eq!(
+            verdict(&mut ex, &k, b"S2").await,
+            LocalVerdict::Valid,
+            "judged against the stored R, S2 is valid (not merely 'unknown')"
+        );
+        let err = push_s1(&mut ex, k, RelatedContracts::default())
+            .await
+            .expect_err("merge rejection stands");
+        assert!(err.is_invalid_update_rejection(), "{err}");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S2".to_vec()));
+    }
+
+    /// T7: a supplied "closed" must not make the stored state look invalid.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t7_supplied_related_does_not_condemn_the_stored_state() {
+        let (mut ex, k) = holding_s2(b"t7_k").await;
+        let (_c, r) = put(&mut ex, b"t7_r", b"open").await;
+        ex.runtime.validate_overrides.insert(
+            *k.id(),
+            ValidateOverride::ValidWhenRelated {
+                ids: vec![*r.id()],
+                valid: open,
+            },
+        );
+        assert_eq!(verdict(&mut ex, &k, b"S2").await, LocalVerdict::Valid);
+        let err = push_s1(&mut ex, k, related_with(*r.id(), b"closed"))
+            .await
+            .expect_err("merge rejection stands");
+        assert!(err.is_invalid_update_rejection(), "{err}");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S2".to_vec()));
+    }
+
+    fn is_s2(b: &[u8]) -> bool {
+        b == b"S2"
+    }
+
+    /// T8: a host timeout while judging the stored state is "cannot tell".
+    #[tokio::test(flavor = "current_thread")]
+    async fn t8_host_timeout_blocks_recovery() {
+        let (mut ex, k) = holding_s2(b"t8_k").await;
+        ex.runtime
+            .validate_overrides
+            .insert(*k.id(), ValidateOverride::HostTimeoutWhen(is_s2));
+        let r = push_s1(&mut ex, k, RelatedContracts::default()).await;
+        assert!(r.is_err(), "a timeout is not a verdict: {r:?}");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S2".to_vec()));
+    }
+
+    /// G2: a guest-side error on the stored bytes is a definite verdict.
+    #[tokio::test(flavor = "current_thread")]
+    async fn g2_guest_error_on_stored_state_still_recovers() {
+        let (mut ex, k) = holding_s2(b"g2_k").await;
+        ex.runtime
+            .validate_overrides
+            .insert(*k.id(), ValidateOverride::GuestErrorWhen(is_s2));
+        push_s1(&mut ex, k, RelatedContracts::default())
+            .await
+            .expect("recovery replaces the unreadable state");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S1".to_vec()));
+    }
+
+    /// G1: a stored state that is definitely invalid is still replaced.
+    #[tokio::test(flavor = "current_thread")]
+    async fn g1_definitely_invalid_stored_state_still_recovers() {
+        let (mut ex, k) = holding_s2(b"g1_k").await;
+        ex.runtime
+            .validate_overrides
+            .insert(*k.id(), ValidateOverride::ValidWhen(|s| s != b"S2"));
+        push_s1(&mut ex, k, RelatedContracts::default())
+            .await
+            .expect("recovery replaces the invalid state");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S1".to_vec()));
+    }
+
+    /// T9: R is not held when the merge fails: the recovery check does not
+    /// fetch it, and S2 stays. (The single fetch is the incoming state's own
+    /// validation, which runs before the merge.)
+    #[tokio::test(flavor = "current_thread")]
+    async fn t9_unresolved_related_blocks_recovery_without_fetching() {
+        let (mut ex, k) = holding_s2(b"t9_k").await;
+        let r = make_contract(b"t9_r");
+        let r_id = *r.key().id();
+        ex.runtime.validate_overrides.insert(
+            *k.id(),
+            ValidateOverride::ValidWhenRelated {
+                ids: vec![r_id],
+                valid: open,
+            },
+        );
+        let calls = Rc::new(RefCell::new(0usize));
+        let inner = calls.clone();
+        crate::contract::executor::runtime::set_test_network_fetch_override(Some(Rc::new(
+            move |_| {
+                *inner.borrow_mut() += 1;
+                Ok(WrappedState::new(b"open".to_vec()))
+            },
+        )));
+        crate::contract::executor::runtime::set_test_fetch_cache(vec![r]);
+        let r = push_s1(&mut ex, k, RelatedContracts::default()).await;
+        crate::contract::executor::runtime::set_test_network_fetch_override(None);
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(*calls.borrow(), 1, "only the incoming validation fetches");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S2".to_vec()));
+    }
+
+    /// An unresolved related contract is "cannot tell", never a verdict: the
+    /// incoming state is refused as missing-related, not as invalid.
+    #[tokio::test(flavor = "current_thread")]
+    async fn missing_related_is_never_an_invalid_verdict() {
+        let mut ex = create_executor().await;
+        let r_id = *make_contract(b"mr_r").key().id();
+        let k = make_contract(b"mr_k");
+        let k_key = k.key();
+        ex.runtime.validate_overrides.insert(
+            *k_key.id(),
+            ValidateOverride::ValidWhenRelated {
+                ids: vec![r_id],
+                valid: open,
+            },
+        );
+        let err = ex
+            .upsert_contract_state(
+                k_key,
+                Either::Left(WrappedState::new(b"k".to_vec())),
+                RelatedContracts::default(),
+                Some(k),
+            )
+            .await
+            .expect_err("related state is unavailable");
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("related") && !msg.contains("invalid outcome"),
+            "must surface as missing-related, not Invalid: {msg}"
+        );
+    }
+
+    /// The classifier's verdict on `state` as K's stored state.
+    async fn verdict(
+        ex: &mut Executor<MockWasmRuntime, MockStateStorage>,
+        k: &ContractKey,
+        state: &[u8],
+    ) -> LocalVerdict {
+        ex.classify_local_for_recovery(
+            k,
+            &Parameters::from(vec![]),
+            &WrappedState::new(state.to_vec()),
+        )
+        .await
+    }
+
+    fn always(_: &[u8]) -> bool {
+        true
+    }
+
+    /// T-b: R is stored; the stored state is judged invalid against it, so
+    /// recovery fires and replaces it. Together with t6/t7 (Valid) this shows
+    /// the verdict follows the stored related state.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t_b_stored_state_invalid_against_stored_related_recovers() {
+        let (mut ex, k) = holding_s2(b"tb_k").await;
+        let (_c, r) = put(&mut ex, b"tb_r", b"r").await;
+        ex.runtime.validate_overrides.insert(
+            *k.id(),
+            ValidateOverride::ValidWhenStateAndRelated {
+                ids: vec![*r.id()],
+                valid: |state, _related| state != b"S2",
+            },
+        );
+        assert_eq!(verdict(&mut ex, &k, b"S2").await, LocalVerdict::Invalid);
+        push_s1(&mut ex, k, RelatedContracts::default())
+            .await
+            .expect("recovery replaces the state judged invalid against R");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S1".to_vec()));
+    }
+
+    /// T-c / F1: every class of failure the HOST can produce while judging the
+    /// stored state is `Unknown`; only what the guest itself produced about
+    /// those bytes is `Invalid`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t_c_classifier_verdict_per_error_class() {
+        use crate::wasm_runtime::engine::WasmError;
+        use crate::wasm_runtime::{ContractError, ContractExecError, RuntimeInnerError};
+        type Mk = fn() -> ContractError;
+        let cases: Vec<(&str, Mk, LocalVerdict)> = vec![
+            (
+                "guest error",
+                || {
+                    ContractError::from(ContractExecError::ContractError(
+                        freenet_stdlib::prelude::ContractError::Deser("x".into()),
+                    ))
+                },
+                LocalVerdict::Invalid,
+            ),
+            (
+                "guest trap",
+                || {
+                    ContractError::from(RuntimeInnerError::WasmError(WasmError::Runtime(
+                        "trap".into(),
+                    )))
+                },
+                LocalVerdict::Invalid,
+            ),
+            (
+                "compute deadline",
+                || ContractError::from(ContractExecError::MaxComputeTimeExceeded),
+                LocalVerdict::Unknown,
+            ),
+            (
+                "scheduler overload",
+                || ContractError::from(ContractExecError::SchedulerOverloaded),
+                LocalVerdict::Unknown,
+            ),
+            (
+                "out of gas",
+                || ContractError::from(ContractExecError::OutOfGas),
+                LocalVerdict::Unknown,
+            ),
+            (
+                "engine out of gas",
+                || ContractError::from(RuntimeInnerError::WasmError(WasmError::OutOfGas)),
+                LocalVerdict::Unknown,
+            ),
+            (
+                "instantiation",
+                || {
+                    ContractError::from(RuntimeInnerError::WasmError(WasmError::Instantiation(
+                        "x".into(),
+                    )))
+                },
+                LocalVerdict::Unknown,
+            ),
+            (
+                "compile",
+                || {
+                    ContractError::from(RuntimeInnerError::WasmError(WasmError::Compile(
+                        "x".into(),
+                    )))
+                },
+                LocalVerdict::Unknown,
+            ),
+            (
+                "memory",
+                || ContractError::from(RuntimeInnerError::WasmError(WasmError::Memory("x".into()))),
+                LocalVerdict::Unknown,
+            ),
+            (
+                "io",
+                || ContractError::from(RuntimeInnerError::IOError(std::io::Error::other("x"))),
+                LocalVerdict::Unknown,
+            ),
+            (
+                "unexpected result",
+                || ContractError::from(ContractExecError::UnexpectedResult),
+                LocalVerdict::Unknown,
+            ),
+            (
+                "other engine error",
+                || {
+                    ContractError::from(RuntimeInnerError::WasmError(WasmError::Other(
+                        anyhow::anyhow!("x"),
+                    )))
+                },
+                LocalVerdict::Unknown,
+            ),
+        ];
+        for (name, error, expected) in cases {
+            let mut ex = create_executor().await;
+            let (_c, k) = put(&mut ex, name.as_bytes(), b"S").await;
+            ex.runtime.validate_overrides.insert(
+                *k.id(),
+                ValidateOverride::ErrorWhen {
+                    when: always,
+                    error,
+                },
+            );
+            assert_eq!(verdict(&mut ex, &k, b"S").await, expected, "{name}");
+        }
+    }
+
+    /// T-c: the related-state branches of the classifier. Everything the
+    /// resolver cannot resolve, every request past depth 1, and a host failure
+    /// on the second validation is `Unknown`; the fetch is never run.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t_c_classifier_related_branches() {
+        use crate::wasm_runtime::{ContractError, ContractExecError};
+        let r_missing = *make_contract(b"tc_missing").key().id();
+        crate::contract::executor::runtime::set_test_network_fetch_override(Some(Rc::new(|id| {
+            panic!("the recovery check must never fetch (id={id})")
+        })));
+        let self_and_many = |k: ContractKey| {
+            let mut ids: Vec<ContractInstanceId> = (0..11u8)
+                .map(|i| *make_contract(&[b'm', i]).key().id())
+                .collect();
+            ids.push(*k.id());
+            ids
+        };
+        for case in [
+            "empty",
+            "self",
+            "too_many",
+            "missing",
+            "depth_two",
+            "second_validate_host_error",
+        ] {
+            let mut ex = create_executor().await;
+            let (_c, k) = put(&mut ex, case.as_bytes(), b"S").await;
+            let (_rc, r) = put(&mut ex, b"tc_r_stored", b"open").await;
+            let ov = match case {
+                "empty" => ValidateOverride::EmptyRequestRelated,
+                "self" => ValidateOverride::AlwaysRequestRelated(vec![*k.id()]),
+                "too_many" => {
+                    ValidateOverride::AlwaysRequestRelated(self_and_many(k)[..11].to_vec())
+                }
+                "missing" => ValidateOverride::RequestRelated(vec![r_missing]),
+                "depth_two" => ValidateOverride::AlwaysRequestRelated(vec![*r.id()]),
+                _ => ValidateOverride::RequestRelatedThenError {
+                    ids: vec![*r.id()],
+                    error: || ContractError::from(ContractExecError::MaxComputeTimeExceeded),
+                },
+            };
+            ex.runtime.validate_overrides.insert(*k.id(), ov);
+            assert_eq!(
+                verdict(&mut ex, &k, b"S").await,
+                LocalVerdict::Unknown,
+                "{case}"
+            );
+        }
+        crate::contract::executor::runtime::set_test_network_fetch_override(None);
+    }
+
+    fn queued(
+        update: &[u8],
+        related: RelatedContracts<'static>,
+    ) -> crate::contract::executor::init_tracker::QueuedOperation {
+        crate::contract::executor::init_tracker::QueuedOperation {
+            update: Either::Left(WrappedState::new(update.to_vec())),
+            related_contracts: related,
+            queued_at_nanos: 0,
+        }
+    }
+
+    /// T-h / F5: a queued operation whose related state this node does not hold
+    /// is dropped, never fetched or parked, and the log says that (not "invalid
+    /// state"). One whose related state IS held commits; a definitely invalid
+    /// one is reported as invalid.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t_h_queued_replay_outcomes() {
+        let params = Parameters::from(vec![]);
+        crate::contract::executor::runtime::set_test_network_fetch_override(Some(Rc::new(|id| {
+            panic!("queued replay must never fetch (id={id})")
+        })));
+
+        // Related state not held: dropped, with the dedicated message.
+        let mut ex = create_executor().await;
+        let (_c, k) = put(&mut ex, b"th_k", b"S0").await;
+        let r_id = *make_contract(b"th_r").key().id();
+        ex.runtime.validate_overrides.insert(
+            *k.id(),
+            ValidateOverride::ValidWhenRelated {
+                ids: vec![r_id],
+                valid: open,
+            },
+        );
+        let mut installed = WrappedState::new(b"S0".to_vec());
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let committed = ex
+            .replay_queued_ops(
+                k,
+                &params,
+                &mut installed,
+                vec![queued(b"S1", related_with(r_id, b"open"))],
+                0,
+            )
+            .await;
+        drop(guard);
+        let logs = logs.lock().unwrap().clone();
+        assert!(!committed);
+        assert_eq!(installed.as_ref(), b"S0");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S0".to_vec()));
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains("related state not held locally")),
+            "{logs:?}"
+        );
+        assert!(
+            !logs.iter().any(|l| l.contains("produced invalid state")),
+            "{logs:?}"
+        );
+
+        // Related state held (stored "open"): the replay commits, using the
+        // stored state although the op carried a "closed" map.
+        let mut ex = create_executor().await;
+        let (_c, k) = put(&mut ex, b"th2_k", b"S0").await;
+        let (_rc, r) = put(&mut ex, b"th2_r", b"open").await;
+        ex.runtime.validate_overrides.insert(
+            *k.id(),
+            ValidateOverride::ValidWhenRelated {
+                ids: vec![*r.id()],
+                valid: open,
+            },
+        );
+        let mut installed = WrappedState::new(b"S0".to_vec());
+        let committed = ex
+            .replay_queued_ops(
+                k,
+                &params,
+                &mut installed,
+                vec![queued(b"S1", related_with(*r.id(), b"closed"))],
+                0,
+            )
+            .await;
+        assert!(committed, "valid against the stored related state");
+        assert_eq!(stored(&mut ex, k).await, Some(b"S1".to_vec()));
+
+        // Definitely invalid: the original message.
+        let mut ex = create_executor().await;
+        let (_c, k) = put(&mut ex, b"th3_k", b"S0").await;
+        ex.runtime
+            .validate_overrides
+            .insert(*k.id(), ValidateOverride::ValidWhen(|s| s == b"S0"));
+        let mut installed = WrappedState::new(b"S0".to_vec());
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let committed = ex
+            .replay_queued_ops(
+                k,
+                &params,
+                &mut installed,
+                vec![queued(b"S1", RelatedContracts::default())],
+                0,
+            )
+            .await;
+        drop(guard);
+        let logs = logs.lock().unwrap().clone();
+        assert!(!committed);
+        assert!(
+            logs.iter().any(|l| l.contains("produced invalid state")),
+            "{logs:?}"
+        );
+        crate::contract::executor::runtime::set_test_network_fetch_override(None);
+    }
+
+    // ---- source pins (T5, T10) -------------------------------------------
+
+    /// Body of the fn whose signature starts with `prefix`, by brace depth.
+    ///
+    /// Braces inside `//` comments and "string literals" are skipped, so only
+    /// code braces count. Raw strings, byte strings and `'{'` char literals are
+    /// not handled, so the region is checked: one that ran into a test module
+    /// (where the pins' anchors exist as literals) or that is not a block
+    /// fails loudly instead of letting a pin pass vacuously.
+    fn fn_body<'a>(src: &'a str, prefix: &str) -> &'a str {
+        let start = src
+            .find(prefix)
+            .unwrap_or_else(|| panic!("could not find {prefix}"));
+        let open = start + src[start..].find('{').expect("fn body");
+        let mut depth = 0i32;
+        let mut chars = src[open..].char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            match ch {
+                '/' if matches!(chars.peek(), Some((_, '/'))) => {
+                    for (_, c) in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '"' => {
+                    while let Some((_, c)) = chars.next() {
+                        match c {
+                            '\\' => {
+                                chars.next();
+                            }
+                            '"' => break,
+                            _ => {}
+                        }
+                    }
+                }
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let region = &src[open..open + i + 1];
+                        for forbidden in ["#[test]", "mod related_state_resolution"] {
+                            assert!(
+                                !region.contains(forbidden),
+                                "{prefix}: region ran into a test module (contains `{forbidden}`)"
+                            );
+                        }
+                        return region;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated body for {prefix}");
+    }
+
+    /// Strip `//` comment text so commented-out code cannot satisfy or defeat a pin.
+    fn code_only(body: &str) -> String {
+        body.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const EXECUTOR_SRC: &str = include_str!("../runtime/executor_impl.rs");
+    const PUT_SRC: &str = include_str!("../../../operations/put/op_ctx_task.rs");
+    const UPDATE_SRC: &str = include_str!("../../../operations/update/op_ctx_task.rs");
+
+    /// T5: the queued-operation replay validates through the store-resolved path
+    /// and never with the queued op's own map; the recovery check never reads a
+    /// caller map or fetches.
+    #[test]
+    fn t5_executor_never_validates_with_a_caller_map() {
+        let upsert = code_only(fn_body(
+            EXECUTOR_SRC,
+            "pub(in crate::contract::executor) async fn bridged_upsert_contract_state_inner(",
+        ));
+        assert!(
+            !upsert.contains("&op.related_contracts"),
+            "queued replay must not hand the op's related map to validate_state"
+        );
+        assert!(
+            !upsert.contains(".validate_state("),
+            "the upsert body validates only through fetch_related_for_validation \
+             or classify_local_for_recovery"
+        );
+        assert!(upsert.contains("classify_local_for_recovery("));
+        assert!(
+            upsert.contains("replay_queued_ops("),
+            "the upsert replays queued operations through replay_queued_ops"
+        );
+        let replay = code_only(fn_body(EXECUTOR_SRC, "async fn replay_queued_ops("));
+        assert!(
+            !replay.contains("&op.related_contracts"),
+            "queued replay must not hand the op's related map to validate_state"
+        );
+        assert!(!replay.contains(".validate_state("));
+        assert!(
+            squash(&replay).contains("fetch_related_for_validation(&key,params,&new_state,true"),
+            "queued replay validates through the store-resolved, deferring path"
+        );
+        let validate = code_only(fn_body(
+            EXECUTOR_SRC,
+            "async fn fetch_related_for_validation(",
+        ));
+        assert!(!validate.contains("initial_related"));
+        assert!(validate.contains("RelatedContracts::default()"));
+        let classify = code_only(fn_body(
+            EXECUTOR_SRC,
+            "async fn classify_local_for_recovery(",
+        ));
+        assert!(classify.contains("RelatedResolveMode::LocalOnly"));
+        assert!(!classify.contains("Network"));
+        assert!(!classify.contains("fetch_related_via_network"));
+        let resolve = code_only(fn_body(EXECUTOR_SRC, "async fn resolve_related_verified("));
+        assert!(
+            !resolve.contains("RelatedContracts<"),
+            "the resolver never reads a caller map"
+        );
+    }
+
+    /// Whitespace-free form of `src`, so a rustfmt reflow cannot defeat a match.
+    fn squash(src: &str) -> String {
+        src.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// T10: relay drivers do not apply a peer's related map; they still forward it.
+    ///
+    /// The applied map is chosen by `if apply_related_map { <map> } else {
+    /// RelatedContracts::default() }`, so swapping the branches (which would
+    /// apply a peer's map and drop a local client's) fails here. The map the
+    /// driver FORWARDS stays the one that arrived.
+    #[test]
+    fn t10_relay_drivers_do_not_apply_peer_related_maps() {
+        let put = code_only(PUT_SRC);
+        let squashed = squash(&put);
+        let guarded_clone =
+            "ifapply_related_map{related_contracts.clone()}else{RelatedContracts::default()}";
+        let guarded_move =
+            "ifapply_related_map{related_contracts}else{RelatedContracts::default()}";
+        // The three scatter-disabled test stores of the plain relay.
+        assert_eq!(
+            squashed.matches(guarded_clone).count(),
+            3,
+            "the three scatter-disabled stores"
+        );
+        // The executor store both relay drivers share (`relay_put_store_or_skip`).
+        assert_eq!(
+            squashed.matches(guarded_move).count(),
+            1,
+            "the shared relay store"
+        );
+        // Each store takes the guarded expression and nothing else.
+        let mut sites = 0;
+        let mut rest = put.as_str();
+        while let Some(i) =
+            rest.find("relay_put_store_locally(\n        op_manager,\n        incoming_tx")
+        {
+            let call = squash(&rest[i..(i + 700).min(rest.len())]);
+            assert!(
+                call.contains(guarded_clone) || call.contains(guarded_move),
+                "relay store must apply the map only through the guard: {call}"
+            );
+            sites += 1;
+            rest = &rest[i + 10..];
+        }
+        assert_eq!(
+            sites, 1,
+            "the one store both relay PUT drivers (plain and streaming) share"
+        );
+
+        // The guard is the node's own client attempt, not an address match alone.
+        let helper = squash(fn_body(&put, "fn put_applies_related_map("));
+        assert!(
+            helper
+                .contains("originator_loopback&&op_manager.attempt_hop_registry().is_registered("),
+            "{helper}"
+        );
+
+        // What is forwarded on the wire is still the map that arrived.
+        let driver = squash(fn_body(&put, "async fn drive_relay_put<"));
+        assert!(
+            driver.contains("related_contracts:related_contracts.clone(),"),
+            "the forwarded streaming payload must carry the arriving map"
+        );
+        assert!(
+            driver.contains("relay_put_replicate_forward(op_manager,next_addr,key,contract.clone(),related_contracts.clone(),"),
+            "the terminus replication must forward the arriving map"
+        );
+
+        let update = code_only(UPDATE_SRC);
+        for sig in [
+            "async fn drive_relay_request_update(",
+            "async fn drive_relay_request_update_streaming(",
+        ] {
+            let body = fn_body(&update, sig);
+            let at = body.find("super::update_contract(").expect("apply call");
+            let call = &body[at..(at + 400).min(body.len())];
+            assert!(
+                call.contains("RelatedContracts::default()"),
+                "{sig}: {call}"
+            );
+        }
+    }
+
+    const GET_SRC: &str = include_str!("../../../operations/get/op_ctx_task.rs");
+
+    /// F3: the related state handed to validation after an own fetch is a STORE
+    /// re-read, and that holds only if the sub-op GET answers from the store
+    /// after caching. Pins both halves: the resolver re-reads the store for every
+    /// id after the fetch, and `drive_sub_op_get` builds `Found` from a store
+    /// query issued after `cache_contract_locally`.
+    #[test]
+    fn f3_own_fetch_results_are_store_backed() {
+        let resolve = code_only(fn_body(EXECUTOR_SRC, "async fn resolve_related_verified("));
+        let fetch_at = resolve.find("fetch_related_via_network(").expect("fetch");
+        let reread_at = resolve
+            .find("self.state_store.get(&full_key).await.ok()")
+            .expect("the resolver must re-read the store after the fetch");
+        assert!(fetch_at < reread_at, "re-read must come after the fetch");
+        assert!(
+            resolve.contains("missing_related(*id)"),
+            "a fetched id absent from the store is missing-related"
+        );
+        // The fetch's own answer is never inserted into the map.
+        assert!(
+            !resolve.contains("related_map.insert(id, Some(res"),
+            "the fetch answer must not be used as related state"
+        );
+
+        let sub_op = code_only(fn_body(GET_SRC, "async fn drive_sub_op_get("));
+        let cache_at = sub_op.find("cache_contract_locally(").expect("cache");
+        let query_at = sub_op
+            .find("ContractHandlerEvent::GetQuery")
+            .expect("the answer is a store query");
+        let found_at = sub_op
+            .find("SubOpGetOutcome::Found(")
+            .expect("found outcome");
+        assert!(
+            cache_at < query_at && query_at < found_at,
+            "drive_sub_op_get must cache, then query the store, then answer Found from it"
         );
     }
 }
