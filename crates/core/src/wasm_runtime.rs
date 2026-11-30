@@ -34,7 +34,7 @@ pub(crate) use contract::{
     ContractRuntimeBridge, ContractRuntimeInterface, ContractStoreBridge, classify_compile_result,
     classify_result,
 };
-pub use contract_store::{ContractStore, SharedCodeCache, SharedContractIndex};
+pub use contract_store::{ContractStore, SharedCodeCache, SharedContractIndex, new_code_cache};
 #[cfg(test)]
 pub(crate) use delegate::DelegateExecError;
 pub(crate) use delegate::DelegateRuntimeInterface;
@@ -67,10 +67,24 @@ pub struct SharedStores {
 
 impl SharedStores {
     /// Build one set of shared handles, each byte cache bounded by `max_size`.
+    #[allow(dead_code)]
     pub fn new(max_size: u64) -> Self {
         Self {
             contract_index: SharedContractIndex::default(),
             contract_code: contract_store::new_code_cache(max_size),
+            delegate_index: SharedDelegateIndex::default(),
+            delegate_code: delegate_store::new_code_cache(max_size),
+            clean_delegate_tmp_records: false,
+        }
+    }
+
+    /// Build one set of shared handles reusing an existing contract-code cache
+    /// (shared with `OpManager` for #5707 code-hash-first lookups so the node
+    /// keeps a single `SOURCE_CODE_CACHE_MAX_BYTES` contract-code cache).
+    pub fn with_contract_code(max_size: u64, contract_code: SharedCodeCache) -> Self {
+        Self {
+            contract_index: SharedContractIndex::default(),
+            contract_code,
             delegate_index: SharedDelegateIndex::default(),
             delegate_code: delegate_store::new_code_cache(max_size),
             clean_delegate_tmp_records: false,

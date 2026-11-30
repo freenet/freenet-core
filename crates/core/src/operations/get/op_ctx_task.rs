@@ -65,8 +65,9 @@ use crate::tracing::{GetTerminalOutcome, StreamAbortCause};
 use crate::transport::StreamId;
 use crate::transport::peer_connection::streaming::StreamError;
 
-use super::{GetMsg, GetMsgResult, GetStreamingPayload};
+use super::{GetCodeHashStreamingPayload, GetMsg, GetMsgResult, GetStreamingPayload};
 use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
+use crate::operations::put::reconstruct_and_verify_container;
 
 /// Test-only counter that increments every time `start_client_get` is
 /// called. Used by integration tests to verify that a GET actually
@@ -586,6 +587,12 @@ async fn drive_client_get_inner(
                         None => synthetic_key(&instance_id),
                     }
                 }
+                Terminal::InlineCodeHash { key, .. } | Terminal::StreamingCodeHash { key, .. } => {
+                    // `drive_get_with_assembly_retry` resolves code-hash
+                    // terminals into `InlineFound` or `Streaming` before
+                    // returning.
+                    *key
+                }
             };
 
             let host_result = build_host_response(
@@ -717,7 +724,10 @@ async fn drive_client_get_inner(
             let streamed = matches!(terminal, Terminal::Streaming { .. });
             let hop_count = match &terminal {
                 Terminal::InlineFound { hop_count, .. } => Some(*hop_count),
-                Terminal::Streaming { .. } | Terminal::LocalCompletion => None,
+                Terminal::Streaming { .. }
+                | Terminal::LocalCompletion
+                | Terminal::InlineCodeHash { .. }
+                | Terminal::StreamingCodeHash { .. } => None,
             };
             let outcome = done_terminal_outcome(host_result.is_ok());
             let is_sub_op = client_tx.is_sub_operation();
@@ -1021,6 +1031,24 @@ enum Terminal {
     /// local-cache shortcut), so no new PutQuery is needed. The
     /// driver just resolves the key from the store.
     LocalCompletion,
+    /// Inline code-hash-first GET response (#5707): state + params arrived
+    /// inline without WASM bytes. Resolved locally via `ContractStore` or via
+    /// a single-hop `GetMsg::FetchCode` before caching/forwarding.
+    InlineCodeHash {
+        key: ContractKey,
+        state: WrappedState,
+        params: Parameters<'static>,
+        hop_count: usize,
+    },
+    /// Streaming code-hash-first GET response (#5707): state + params exceed
+    /// `streaming_threshold` and arrive as `GetCodeHashStreamingPayload` without
+    /// WASM bytes.
+    StreamingCodeHash {
+        key: ContractKey,
+        stream_id: StreamId,
+        total_size: u64,
+        hop_count: usize,
+    },
 }
 
 /// Classify a reply into a driver outcome. Extracted from the
@@ -1042,7 +1070,9 @@ fn classify_checked(
                 result: GetMsgResult::Found { key, .. },
                 ..
             }
-            | GetMsg::ResponseStreaming { key, .. },
+            | GetMsg::ResponseStreaming { key, .. }
+            | GetMsg::ResponseCodeHash { key, .. }
+            | GetMsg::ResponseCodeHashStreaming { key, .. },
         )) if !reply_key_matches_request(requested, &key) => {
             tracing::warn!(
                 requested = %requested,
@@ -1098,6 +1128,30 @@ fn classify_matching_key(reply: NetMessage) -> AttemptOutcome<Terminal> {
             includes_contract,
             total_size,
         }),
+        NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHash {
+            key,
+            state,
+            params,
+            hop_count,
+            ..
+        })) => AttemptOutcome::Terminal(Terminal::InlineCodeHash {
+            key,
+            state,
+            params,
+            hop_count,
+        }),
+        NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+            key,
+            stream_id,
+            total_size,
+            hop_count,
+            ..
+        })) => AttemptOutcome::Terminal(Terminal::StreamingCodeHash {
+            key,
+            stream_id,
+            total_size,
+            hop_count,
+        }),
         NetMessage::V1(NetMessageV1::Get(GetMsg::Request { .. })) => {
             AttemptOutcome::Terminal(Terminal::LocalCompletion)
         }
@@ -1107,7 +1161,11 @@ fn classify_matching_key(reply: NetMessage) -> AttemptOutcome<Terminal> {
         // on terminal variants only — so their arrival here
         // indicates a bug in the bypass gate.
         NetMessage::V1(NetMessageV1::Get(
-            GetMsg::ForwardingAck { .. } | GetMsg::ResponseStreamingAck { .. },
+            GetMsg::ForwardingAck { .. }
+            | GetMsg::ResponseStreamingAck { .. }
+            | GetMsg::FetchCode { .. }
+            | GetMsg::CodeResponse { .. }
+            | GetMsg::CodeResponseStreaming { .. },
         )) => AttemptOutcome::Unexpected,
         // Non-GET NetMessage variants (or any future `GetMsg` variant
         // added without updating this match) fall through to
@@ -1442,6 +1500,7 @@ struct StreamProgress {
 /// human-readable cause kept for the existing client-error synthesis
 /// (`synthesized_get_error_cause`); `cause` + fragment counts feed the terminal
 /// telemetry event so analysts can see WHERE a large fetch died.
+#[derive(Debug)]
 struct AssemblyFailure {
     message: String,
     cause: StreamAbortCause,
@@ -1548,6 +1607,195 @@ pub(crate) fn stream_failure_is_peer_caused(failure: &StreamFailure) -> bool {
 /// `Done(Streaming)` outcome, and a wire exhaustion on a re-entered
 /// loop (every remaining candidate NotFound / timeout) is converted
 /// back to the remembered `Done(Streaming)` header. Either way the
+/// Originator post-loop step for `Terminal::InlineCodeHash` and
+/// `Terminal::StreamingCodeHash` (#5707).
+enum CodeHashOriginatorStep {
+    Done(RetryLoopOutcome<Terminal>),
+    Retry,
+}
+
+/// Resolve a code-hash-first GET terminal (`InlineCodeHash` or
+/// `StreamingCodeHash`) on the originator path, preserving the exact #4345
+/// retry-advance, peer-penalization, and `failed_header` invariants.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_originator_code_hash(
+    op_manager: &OpManager,
+    driver: &mut GetRetryDriver<'_>,
+    assembly: &mut AssemblyOutcome,
+    failed_header: &mut Option<(ContractKey, StreamId, bool, u64)>,
+    attempt_tx: &mut Transaction,
+    emit_route_failure_on_retry: bool,
+    cause: crate::ring::HostingCause,
+    terminal: Terminal,
+) -> CodeHashOriginatorStep {
+    let (key, fallback_stream_id, fallback_total_size) = match &terminal {
+        Terminal::InlineCodeHash { key, state, .. } => {
+            (*key, StreamId::next(), state.size() as u64)
+        }
+        Terminal::StreamingCodeHash {
+            key,
+            stream_id,
+            total_size,
+            ..
+        } => (*key, *stream_id, *total_size),
+        Terminal::InlineFound { .. } | Terminal::Streaming { .. } | Terminal::LocalCompletion => {
+            unreachable!("resolve_originator_code_hash called with non-code-hash terminal")
+        }
+    };
+
+    let claim_from = driver
+        .terminal_hop
+        .as_ref()
+        .and_then(|hop| hop.socket_addr())
+        .or_else(|| driver.current_target.socket_addr());
+    let Some(peer_addr) = claim_from else {
+        tracing::warn!(
+            %key,
+            "get: no socket address for the responder; cannot resolve code-hash response"
+        );
+        *assembly = AssemblyOutcome {
+            error: Some(
+                "selected target has no socket address; cannot resolve code-hash response"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        return CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming {
+            key,
+            stream_id: fallback_stream_id,
+            includes_contract: true,
+            total_size: fallback_total_size,
+        }));
+    };
+
+    let stream_start = tokio::time::Instant::now();
+    let resolved: Result<RetryLoopOutcome<Terminal>, AssemblyFailure> = match terminal {
+        Terminal::InlineCodeHash {
+            key,
+            state,
+            params,
+            hop_count,
+        } => resolve_code_hash_contract(op_manager, peer_addr, key, params)
+            .await
+            .map(|contract| {
+                *assembly = AssemblyOutcome::default();
+                RetryLoopOutcome::Done(Terminal::InlineFound {
+                    key,
+                    state,
+                    contract: Some(contract),
+                    hop_count,
+                })
+            }),
+        Terminal::StreamingCodeHash {
+            key,
+            stream_id,
+            total_size,
+            ..
+        } => {
+            async {
+                let (payload, mut progress) = assemble_code_hash_stream_payload(
+                    op_manager,
+                    peer_addr,
+                    stream_id,
+                    key,
+                    &driver.instance_id,
+                )
+                .await?;
+                let contract =
+                    resolve_code_hash_contract(op_manager, peer_addr, key, payload.params).await?;
+                let is_client_requester = matches!(cause, crate::ring::HostingCause::ClientGet);
+                let cached = cache_contract_locally(
+                    op_manager,
+                    &driver.instance_id,
+                    key,
+                    payload.state,
+                    Some(contract),
+                    is_client_requester,
+                    cause,
+                )
+                .await;
+                progress.state_stored = cached.accepted_remote;
+                driver.note_stored_state(&key, progress.state_stored);
+                assembly.transfer_duration = Some(stream_start.elapsed());
+                assembly.error = None;
+                assembly.fragments_received = progress.fragments_received;
+                assembly.total_fragments = progress.total_fragments;
+                assembly.abort_cause = None;
+                Ok(RetryLoopOutcome::Done(Terminal::Streaming {
+                    key,
+                    stream_id,
+                    includes_contract: true,
+                    total_size,
+                }))
+            }
+            .await
+        }
+        Terminal::InlineFound { .. } | Terminal::Streaming { .. } | Terminal::LocalCompletion => {
+            unreachable!("resolve_originator_code_hash called with non-code-hash terminal")
+        }
+    };
+
+    match resolved {
+        Ok(done) => CodeHashOriginatorStep::Done(done),
+        Err(e) => {
+            let failed_target = driver.current_target.clone();
+            let failed_hop = driver
+                .terminal_hop
+                .clone()
+                .filter(|hop| hop.socket_addr() == Some(peer_addr));
+            driver.recorder.record_attempt(
+                failed_hop.as_ref(),
+                AttemptFailure::SendFailure,
+                e.peer_caused,
+            );
+            assembly.fragments_received = e.fragments_received;
+            assembly.total_fragments = e.total_fragments;
+            assembly.abort_cause = Some(e.cause);
+            match driver.advance() {
+                AdvanceOutcome::Next => {
+                    tracing::warn!(
+                        %key,
+                        error = %e.message,
+                        retries = driver.retries,
+                        "get: code-hash resolution failed; retrying the GET (#5707)"
+                    );
+                    if emit_route_failure_on_retry {
+                        emit_get_route_failure(
+                            op_manager,
+                            *attempt_tx,
+                            &failed_target,
+                            &key,
+                            driver.recorder.mode(),
+                        )
+                        .await;
+                    }
+                    #[cfg(any(test, feature = "testing"))]
+                    assembly_fault_injection::ASSEMBLY_RETRY_COUNT
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assembly.error = Some(e.message);
+                    *failed_header = Some((key, fallback_stream_id, true, fallback_total_size));
+                    *attempt_tx = driver.new_attempt_tx();
+                    CodeHashOriginatorStep::Retry
+                }
+                AdvanceOutcome::Exhausted => {
+                    tracing::warn!(
+                        %key,
+                        error = %e.message,
+                        "get: code-hash resolution failed and retry budget exhausted; state will not be cached locally"
+                    );
+                    assembly.error = Some(e.message);
+                    CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming {
+                        key,
+                        stream_id: fallback_stream_id,
+                        includes_contract: true,
+                        total_size: fallback_total_size,
+                    }))
+                }
+            }
+        }
+    }
+}
+
 /// client sees an operation error carrying the assembly cause.
 async fn drive_get_with_assembly_retry(
     op_manager: &OpManager,
@@ -1576,19 +1824,33 @@ async fn drive_get_with_assembly_retry(
     let outcome = loop {
         let result = drive_retry_loop(op_manager, attempt_tx, op_label, driver).await;
 
-        // Only a streaming terminal has a post-loop assembly step;
-        // everything else passes through unchanged. Match by reference
-        // (the fields are all Copy) so `result` stays whole — every
-        // give-up exit below is then `break result`, returning the
-        // original `Done(Streaming)` outcome without rebuilding it.
-        let (key, stream_id, includes_contract, total_size) = match &result {
+        let (key, stream_id, includes_contract, total_size) = match result {
             RetryLoopOutcome::Done(Terminal::Streaming {
                 key,
                 stream_id,
                 includes_contract,
                 total_size,
-            }) => (*key, *stream_id, *includes_contract, *total_size),
-            RetryLoopOutcome::Done(Terminal::InlineFound { .. } | Terminal::LocalCompletion) => {
+            }) => (key, stream_id, includes_contract, total_size),
+            RetryLoopOutcome::Done(
+                terminal @ (Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. }),
+            ) => match resolve_originator_code_hash(
+                op_manager,
+                driver,
+                &mut assembly,
+                &mut failed_header,
+                &mut attempt_tx,
+                emit_route_failure_on_retry,
+                cause,
+                terminal,
+            )
+            .await
+            {
+                CodeHashOriginatorStep::Done(done) => break done,
+                CodeHashOriginatorStep::Retry => continue,
+            },
+            other @ RetryLoopOutcome::Done(
+                Terminal::InlineFound { .. } | Terminal::LocalCompletion,
+            ) => {
                 // A non-streaming terminal delivered the state inline,
                 // so any earlier assembly failure is moot — clear the
                 // remembered error or an unrelated store-lookup miss
@@ -1600,7 +1862,7 @@ async fn drive_get_with_assembly_retry(
                 // another attempt's fragment counts + abort cause. Reset the
                 // whole outcome so no stale stream field survives.
                 assembly = AssemblyOutcome::default();
-                break result;
+                break other;
             }
             RetryLoopOutcome::Exhausted(cause) => {
                 if let Some((key, stream_id, includes_contract, total_size)) = failed_header {
@@ -1625,10 +1887,18 @@ async fn drive_get_with_assembly_retry(
                         total_size,
                     });
                 }
-                break result;
+                break RetryLoopOutcome::Exhausted(cause);
             }
-            RetryLoopOutcome::Unexpected | RetryLoopOutcome::InfraError(_) => break result,
+            other @ (RetryLoopOutcome::Unexpected | RetryLoopOutcome::InfraError(_)) => {
+                break other;
+            }
         };
+        let result = RetryLoopOutcome::Done(Terminal::Streaming {
+            key,
+            stream_id,
+            includes_contract,
+            total_size,
+        });
 
         // Claim from the hop this attempt was actually forwarded to: relays
         // pipe the stream hop-by-hop, so the fragments arrive from that
@@ -1646,15 +1916,10 @@ async fn drive_get_with_assembly_retry(
         let Some(peer_addr) = claim_from else {
             tracing::warn!(
                 %key,
-                "get: no socket address for the streaming responder; \
-                 cannot claim orphan stream"
+                %stream_id,
+                "get: no socket address for the responder; \
+                 cannot claim the response stream"
             );
-            // Reset the whole assembly outcome (not just `error`): a prior
-            // failed streaming attempt may have left `fragments_received` /
-            // `total_fragments` / `abort_cause` set, and those belong to that
-            // attempt, not to this routing failure. Keep only the error string
-            // so the terminal event does not report another attempt's fragment
-            // progress or stream-abort cause.
             assembly = AssemblyOutcome {
                 error: Some(
                     "selected target has no socket address; \
@@ -1663,7 +1928,12 @@ async fn drive_get_with_assembly_retry(
                 ),
                 ..Default::default()
             };
-            break result;
+            break RetryLoopOutcome::Done(Terminal::Streaming {
+                key,
+                stream_id,
+                includes_contract,
+                total_size,
+            });
         };
 
         let stream_start = tokio::time::Instant::now();
@@ -1685,34 +1955,26 @@ async fn drive_get_with_assembly_retry(
                 assembly.fragments_received = progress.fragments_received;
                 assembly.total_fragments = progress.total_fragments;
                 assembly.abort_cause = None;
-                break result;
+                break RetryLoopOutcome::Done(Terminal::Streaming {
+                    key,
+                    stream_id,
+                    includes_contract,
+                    total_size,
+                });
             }
             Err(e) => {
-                // Penalize the candidate whose header never became a stream —
-                // capture it BEFORE advance() replaces `current_target`. This is
-                // the pre-#5657 telemetry / peer_health / topology input.
+                // Penalize the candidate whose header never became a valid
+                // stream; capture it BEFORE advance() replaces `current_target`.
                 let failed_target = driver.current_target.clone();
-                // Router label (#5657): the hop this attempt was actually
-                // forwarded to, and only when the stream was claimed from that
-                // hop (a claim from any other address says nothing about it).
-                // Router only, and at most once per peer per operation (the
-                // recorder deduplicates), so a header re-surfaced after a later
-                // wire exhaustion cannot count it twice.
                 let failed_hop = driver
                     .terminal_hop
                     .clone()
                     .filter(|hop| hop.socket_addr() == Some(peer_addr));
-                // Labelled only when attributed to the peer
-                // (`stream_failure_is_peer_caused`).
                 driver.recorder.record_attempt(
                     failed_hop.as_ref(),
                     AttemptFailure::SendFailure,
                     e.peer_caused,
                 );
-                // Capture the structured progress/cause for the terminal
-                // telemetry event BEFORE `e.message` is moved into
-                // `assembly.error`, so the emitted `get_terminal` carries WHERE
-                // this attempt died even after the string is consumed.
                 assembly.fragments_received = e.fragments_received;
                 assembly.total_fragments = e.total_fragments;
                 assembly.abort_cause = Some(e.cause);
@@ -1720,22 +1982,12 @@ async fn drive_get_with_assembly_retry(
                     AdvanceOutcome::Next => {
                         tracing::warn!(
                             %key,
+                            %stream_id,
                             error = %e.message,
                             retries = driver.retries,
                             "get: stream assembly failed; \
                              retrying the GET (#4345)"
                         );
-                        // Penalize the failed candidate so the router
-                        // learns (mirrors the relay driver's
-                        // claim-failure handling). Only on the
-                        // advancing path: when the budget is
-                        // exhausted, the caller's final route event
-                        // (driven by the failed host_result) already
-                        // records the Failure for the last target —
-                        // emitting here too would double-count it.
-                        // Since #5657 the router half goes through the
-                        // recorder above unless the legacy switch is on;
-                        // telemetry, peer_health and topology are unchanged.
                         if emit_route_failure_on_retry {
                             emit_get_route_failure(
                                 op_manager,
@@ -1750,9 +2002,6 @@ async fn drive_get_with_assembly_retry(
                         assembly_fault_injection::ASSEMBLY_RETRY_COUNT
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         assembly.error = Some(e.message);
-                        // Remember the header so a later wire
-                        // exhaustion converts back to Done(Streaming)
-                        // instead of surfacing a false NotFound.
                         failed_header = Some((key, stream_id, includes_contract, total_size));
                         attempt_tx = driver.new_attempt_tx();
                         continue;
@@ -1760,6 +2009,7 @@ async fn drive_get_with_assembly_retry(
                     AdvanceOutcome::Exhausted => {
                         tracing::warn!(
                             %key,
+                            %stream_id,
                             error = %e.message,
                             "get: stream assembly failed and retry budget \
                              exhausted — state will not be cached locally"
@@ -3200,18 +3450,25 @@ async fn drive_sub_op_get(
                 // returns NotFound with the assembly cause attached.
                 Terminal::Streaming { .. } => {}
                 Terminal::LocalCompletion => {}
+                Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. } => {}
             }
 
             // Capture telemetry fields from the terminal before the store
             // re-query consumes ownership below.
             let terminal_key = match &terminal {
-                Terminal::InlineFound { key, .. } | Terminal::Streaming { key, .. } => Some(*key),
+                Terminal::InlineFound { key, .. }
+                | Terminal::Streaming { key, .. }
+                | Terminal::InlineCodeHash { key, .. }
+                | Terminal::StreamingCodeHash { key, .. } => Some(*key),
                 Terminal::LocalCompletion => None,
             };
             let streamed = matches!(terminal, Terminal::Streaming { .. });
             let hop_count = match &terminal {
                 Terminal::InlineFound { hop_count, .. } => Some(*hop_count),
-                Terminal::Streaming { .. } | Terminal::LocalCompletion => None,
+                Terminal::Streaming { .. }
+                | Terminal::LocalCompletion
+                | Terminal::InlineCodeHash { .. }
+                | Terminal::StreamingCodeHash { .. } => None,
             };
 
             // Resolve a GetResult by re-querying the local store. Mirrors
@@ -4045,6 +4302,586 @@ async fn relay_send_not_found(
 /// `hop_count` is the forward-path hop count to embed in the Response. For
 /// the storer's own initial Found, this is `max_htl - incoming_htl`. For a
 /// relay bubbling up a downstream Found, this is the downstream Response's
+/// Extract the underlying WASM code `Arc` and owned `Parameters` from a V1
+/// `ContractContainer` (#5707).
+fn extract_code_and_params(
+    contract: &ContractContainer,
+) -> Option<(Arc<ContractCode<'static>>, Parameters<'static>)> {
+    match contract {
+        ContractContainer::Wasm(ContractWasmAPIVersion::V1(v1)) => {
+            Some((v1.code().clone(), v1.params().clone()))
+        }
+        ContractContainer::Wasm(_) | _ => None,
+    }
+}
+
+/// Pull verified raw WASM bytes for `code_hash` from a single hop via
+/// `GetMsg::FetchCode` -> `CodeResponse` / `CodeResponseStreaming` (#5707).
+async fn fetch_remote_code_once(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    code_hash: CodeHash,
+) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
+    let code_tx = Transaction::new::<GetMsg>();
+    let mut ctx = op_manager.op_ctx(code_tx);
+    let req = NetMessage::from(GetMsg::FetchCode {
+        id: code_tx,
+        code_hash,
+    });
+    let reply = tokio::time::timeout(OPERATION_TTL, ctx.send_to_and_await(peer_addr, req)).await;
+    op_manager.release_pending_op_slot(code_tx).await;
+
+    let reply = match reply {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(err)) => {
+            return Err(AssemblyFailure {
+                message: format!("FetchCode({code_hash}) to {peer_addr} failed: {err}"),
+                cause: StreamAbortCause::ClaimTimeout,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            });
+        }
+        Err(_elapsed) => {
+            return Err(AssemblyFailure {
+                message: format!("FetchCode({code_hash}) to {peer_addr} timed out"),
+                cause: StreamAbortCause::ClaimTimeout,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            });
+        }
+    };
+
+    let raw_bytes = match reply {
+        NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+            code_hash: reply_hash,
+            code: Some(bytes),
+            ..
+        })) => {
+            if reply_hash != code_hash {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponse hash mismatch: expected {code_hash}, got {reply_hash}"
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
+            bytes
+        }
+        NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+            code_hash: reply_hash,
+            code: None,
+            ..
+        })) => {
+            return Err(AssemblyFailure {
+                message: format!("peer {peer_addr} does not hold code {reply_hash}"),
+                cause: StreamAbortCause::PayloadInvalid,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            });
+        }
+        NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
+            code_hash: reply_hash,
+            stream_id,
+            ..
+        })) => {
+            if reply_hash != code_hash {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming hash mismatch: expected {code_hash}, got {reply_hash}"
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
+            let handle =
+                match claim_noting_progress(op_manager.orphan_stream_registry().claim_or_wait(
+                    peer_addr,
+                    stream_id,
+                    STREAM_CLAIM_TIMEOUT,
+                ))
+                .await
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        return Err(AssemblyFailure::from_failure(
+                            &StreamFailure::Claim(e),
+                            None,
+                            None,
+                        ));
+                    }
+                };
+            match assemble_noting_progress(
+                handle.assemble(),
+                || handle.received_fragments(),
+                handle.fragment_gap_limit(),
+            )
+            .await
+            {
+                Ok(b) => b.to_vec(),
+                Err(e) => {
+                    let fragments_received = Some(handle.received_fragments() as u32);
+                    let total_fragments = Some(handle.total_fragments() as u32);
+                    return Err(AssemblyFailure::from_failure(
+                        &StreamFailure::Assembly(e),
+                        fragments_received,
+                        total_fragments,
+                    ));
+                }
+            }
+        }
+        other => {
+            return Err(AssemblyFailure {
+                message: format!("unexpected reply to FetchCode({code_hash}): {other}"),
+                cause: StreamAbortCause::PayloadInvalid,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            });
+        }
+    };
+
+    let actual_hash = CodeHash::from_code(&raw_bytes);
+    if actual_hash != code_hash {
+        return Err(AssemblyFailure {
+            message: format!(
+                "fetched WASM bytes hash {actual_hash} != expected {code_hash} from {peer_addr}"
+            ),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
+    Ok(Arc::new(ContractCode::from(raw_bytes)))
+}
+
+/// Resolve and cryptographically verify a `ContractContainer` from `(key, params)`
+/// using local code first, falling back to a single-hop `GetMsg::FetchCode` pull
+/// from `peer_addr` on a cache/disk miss (#5707).
+async fn resolve_code_hash_contract(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    key: ContractKey,
+    params: Parameters<'static>,
+) -> Result<ContractContainer, AssemblyFailure> {
+    let code_hash = *key.code_hash();
+    if let Some(local_code) = op_manager.lookup_local_code(code_hash).await {
+        return reconstruct_and_verify_container(&key, params, local_code).map_err(|reason| {
+            AssemblyFailure {
+                message: format!("code-hash GET verification failed for {key}: {reason}"),
+                cause: StreamAbortCause::PayloadInvalid,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            }
+        });
+    }
+
+    let fetched = fetch_remote_code_once(op_manager, peer_addr, code_hash).await?;
+    let container =
+        reconstruct_and_verify_container(&key, params, fetched.clone()).map_err(|reason| {
+            AssemblyFailure {
+                message: format!("fetched code verification failed for {key}: {reason}"),
+                cause: StreamAbortCause::PayloadInvalid,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            }
+        })?;
+    op_manager.cache_recent_code(fetched);
+    Ok(container)
+}
+
+/// Claim and assemble a `GetMsg::ResponseCodeHashStreaming` payload (#5707).
+async fn assemble_code_hash_stream_payload(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    stream_id: StreamId,
+    expected_key: ContractKey,
+    requested: &ContractInstanceId,
+) -> Result<(GetCodeHashStreamingPayload, StreamProgress), AssemblyFailure> {
+    if expected_key.id() != requested {
+        note_reply_not_for_request();
+        return Err(AssemblyFailure {
+            message: format!(
+                "code-hash stream header is for {expected_key}, not requested {requested}"
+            ),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
+    let handle = match claim_noting_progress(op_manager.orphan_stream_registry().claim_or_wait(
+        peer_addr,
+        stream_id,
+        STREAM_CLAIM_TIMEOUT,
+    ))
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            crate::node::network_status::record_stream_recv_abort_claim_timeout();
+            return Err(AssemblyFailure::from_failure(
+                &StreamFailure::Claim(e),
+                None,
+                None,
+            ));
+        }
+    };
+    let bytes = match assemble_noting_progress(
+        handle.assemble(),
+        || handle.received_fragments(),
+        handle.fragment_gap_limit(),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let fragments_received = Some(handle.received_fragments() as u32);
+            let total_fragments = Some(handle.total_fragments() as u32);
+            return Err(AssemblyFailure::from_failure(
+                &StreamFailure::Assembly(e),
+                fragments_received,
+                total_fragments,
+            ));
+        }
+    };
+    let fragments_received = Some(handle.received_fragments() as u32);
+    let total_fragments = Some(handle.total_fragments() as u32);
+    let payload: GetCodeHashStreamingPayload = match bincode::deserialize(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            crate::node::network_status::record_stream_recv_abort_deserialize(
+                fragments_received,
+                total_fragments,
+            );
+            return Err(AssemblyFailure {
+                message: format!("deserialize GetCodeHashStreamingPayload: {e}"),
+                cause: StreamAbortCause::Deserialize,
+                peer_caused: true,
+                fragments_received,
+                total_fragments,
+            });
+        }
+    };
+    if payload.key != expected_key || payload.key.id() != requested {
+        crate::node::network_status::record_stream_recv_abort_deserialize(
+            fragments_received,
+            total_fragments,
+        );
+        return Err(AssemblyFailure {
+            message: format!(
+                "code-hash stream key mismatch: expected {expected_key}, got {}",
+                payload.key
+            ),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received,
+            total_fragments,
+        });
+    }
+    Ok((
+        payload,
+        StreamProgress {
+            fragments_received,
+            total_fragments,
+            state_stored: false,
+        },
+    ))
+}
+
+/// Send a code-hash-first GET Found response (`ResponseCodeHash` or
+/// `ResponseCodeHashStreaming`) to a remote peer at or above
+/// `CODE_HASH_FIRST_MIN_VERSION` (#5707).
+#[allow(clippy::too_many_arguments)]
+async fn relay_send_found_code_hash<CB>(
+    op_manager: &OpManager,
+    conn_manager: &CB,
+    ctx: &mut crate::operations::op_ctx::OpCtx,
+    tx: Transaction,
+    instance_id: ContractInstanceId,
+    upstream_addr: SocketAddr,
+    key: ContractKey,
+    state: WrappedState,
+    code: Arc<ContractCode<'static>>,
+    params: Parameters<'static>,
+    hop_count: usize,
+) -> Result<(), OpError>
+where
+    CB: NetworkBridge + Clone + Send + 'static,
+{
+    // Populate `contract_code_cache` BEFORE sending upstream so an immediate
+    // single-hop `GetMsg::FetchCode` from `upstream_addr` hits O(1) without
+    // racing `cache_contract_locally` or eviction.
+    op_manager.cache_recent_code(code);
+
+    let payload = GetCodeHashStreamingPayload { key, state, params };
+    let payload_len = match bincode::serialized_size(&payload) {
+        Ok(len) => len,
+        Err(e) => {
+            return Err(OpError::NotificationChannelError(format!(
+                "Failed to size GET code-hash relay payload: {e}"
+            )));
+        }
+    };
+
+    if crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_len as usize)
+    {
+        if let Err(refusal) =
+            op_manager
+                .outbound_payload_budget
+                .precheck(upstream_addr, key, false, payload_len)
+        {
+            tracing::debug!(
+                tx = %tx,
+                contract = %key,
+                target = %upstream_addr,
+                total_size = payload_len,
+                reason = %refusal,
+                "GET relay (code-hash): response refused by outbound payload budget"
+            );
+            return Err(OpError::NotificationChannelError(format!(
+                "GET code-hash response of {payload_len} bytes for {key} to {upstream_addr} refused: {refusal}"
+            )));
+        }
+        let state_hash: [u8; 32] = blake3::hash(payload.state.as_ref()).into();
+        let shared_key = crate::node::outbound_budget::SharedPayloadKey {
+            contract: key,
+            state_hash,
+            includes_contract: false,
+        };
+        let payload_bytes = match op_manager.outbound_payload_budget.try_reserve_shared(
+            upstream_addr,
+            shared_key,
+            payload_len,
+            || bincode::serialize(&payload),
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Err(OpError::NotificationChannelError(format!(
+                    "GET code-hash response budget/serialize error for {key}: {err:?}"
+                )));
+            }
+        };
+        let sid = StreamId::next();
+        let header = NetMessage::from(GetMsg::ResponseCodeHashStreaming {
+            id: tx,
+            instance_id,
+            stream_id: sid,
+            key,
+            total_size: payload_bytes.len() as u64,
+            hop_count,
+        });
+        let embedded = bincode::serialize(&header).ok().map(bytes::Bytes::from);
+        ctx.send_fire_and_forget(upstream_addr, header)
+            .await
+            .map_err(|_| OpError::NotificationError)?;
+        conn_manager
+            .send_stream(upstream_addr, sid, payload_bytes, embedded)
+            .await
+            .map_err(|e| {
+                OpError::NotificationChannelError(format!(
+                    "get code-hash relay send_stream failed: {e}"
+                ))
+            })?;
+        Ok(())
+    } else {
+        let msg = NetMessage::from(GetMsg::ResponseCodeHash {
+            id: tx,
+            instance_id,
+            key: payload.key,
+            state: payload.state,
+            params: payload.params,
+            hop_count,
+        });
+        ctx.send_fire_and_forget(upstream_addr, msg)
+            .await
+            .map_err(|_| OpError::NotificationError)
+    }
+}
+
+/// Handle a single-hop inbound `GetMsg::FetchCode` request (#5707), bounded by
+/// `relay_driver_admission`. Replies with inline `CodeResponse` (or `None` if
+/// absent) or `CodeResponseStreaming` + raw WASM stream when the blob exceeds
+/// `streaming_threshold`.
+pub(crate) async fn start_code_fetch_responder<CB>(
+    op_manager: Arc<OpManager>,
+    conn_manager: CB,
+    incoming_tx: Transaction,
+    code_hash: CodeHash,
+    upstream_addr: SocketAddr,
+) -> Result<(), OpError>
+where
+    CB: NetworkBridge + Clone + Send + 'static,
+{
+    let permit = match op_manager
+        .relay_driver_admission
+        .try_admit_logged(upstream_addr, "get_fetch_code")
+    {
+        Ok(permit) => permit,
+        Err(_refusal) => {
+            let mut ctx = op_manager.op_ctx(incoming_tx);
+            let msg = NetMessage::from(GetMsg::CodeResponse {
+                id: incoming_tx,
+                code_hash,
+                code: None,
+            });
+            if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %code_hash,
+                    target = %upstream_addr,
+                    error = %err,
+                    "FetchCode responder: failed to send overload None reply"
+                );
+            }
+            tokio::task::yield_now().await;
+            op_manager.release_pending_op_slot(incoming_tx).await;
+            return Ok(());
+        }
+    };
+
+    GlobalExecutor::spawn(async move {
+        let _permit = permit;
+        let mut ctx = op_manager.op_ctx(incoming_tx);
+        let code = op_manager.lookup_local_code(code_hash).await;
+        match code {
+            None => {
+                let msg = NetMessage::from(GetMsg::CodeResponse {
+                    id: incoming_tx,
+                    code_hash,
+                    code: None,
+                });
+                if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        %code_hash,
+                        target = %upstream_addr,
+                        error = %err,
+                        "FetchCode responder: failed to send None reply"
+                    );
+                }
+            }
+            Some(code) => {
+                let raw_len = code.data().len();
+                if crate::operations::should_use_streaming(op_manager.streaming_threshold, raw_len)
+                {
+                    let synthetic_key =
+                        ContractKey::from_id_and_code(ContractInstanceId::new([0; 32]), code_hash);
+                    let raw_len_u64 = raw_len as u64;
+                    if op_manager
+                        .outbound_payload_budget
+                        .precheck(upstream_addr, synthetic_key, true, raw_len_u64)
+                        .is_err()
+                    {
+                        let msg = NetMessage::from(GetMsg::CodeResponse {
+                            id: incoming_tx,
+                            code_hash,
+                            code: None,
+                        });
+                        if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await {
+                            tracing::debug!(
+                                tx = %incoming_tx,
+                                %code_hash,
+                                target = %upstream_addr,
+                                error = %err,
+                                "FetchCode responder: failed to send budget-refused None reply"
+                            );
+                        }
+                    } else {
+                        let state_hash: [u8; 32] = *code_hash;
+                        let shared_key = crate::node::outbound_budget::SharedPayloadKey {
+                            contract: synthetic_key,
+                            state_hash,
+                            includes_contract: true,
+                        };
+                        match op_manager.outbound_payload_budget.try_reserve_shared(
+                            upstream_addr,
+                            shared_key,
+                            raw_len_u64,
+                            || Ok::<Vec<u8>, std::convert::Infallible>(code.data().to_vec()),
+                        ) {
+                            Ok(payload_bytes) => {
+                                let sid = StreamId::next();
+                                let header = NetMessage::from(GetMsg::CodeResponseStreaming {
+                                    id: incoming_tx,
+                                    code_hash,
+                                    stream_id: sid,
+                                    total_size: payload_bytes.len() as u64,
+                                });
+                                let embedded =
+                                    bincode::serialize(&header).ok().map(bytes::Bytes::from);
+                                if ctx
+                                    .send_fire_and_forget(upstream_addr, header)
+                                    .await
+                                    .is_ok()
+                                {
+                                    if let Err(err) = conn_manager
+                                        .send_stream(upstream_addr, sid, payload_bytes, embedded)
+                                        .await
+                                    {
+                                        tracing::debug!(
+                                            tx = %incoming_tx,
+                                            %code_hash,
+                                            target = %upstream_addr,
+                                            error = %err,
+                                            "FetchCode responder: send_stream failed"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let msg = NetMessage::from(GetMsg::CodeResponse {
+                                    id: incoming_tx,
+                                    code_hash,
+                                    code: None,
+                                });
+                                if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await
+                                {
+                                    tracing::debug!(
+                                        tx = %incoming_tx,
+                                        %code_hash,
+                                        target = %upstream_addr,
+                                        error = %err,
+                                        "FetchCode responder: failed to send reserve-failed None reply"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let msg = NetMessage::from(GetMsg::CodeResponse {
+                        id: incoming_tx,
+                        code_hash,
+                        code: Some(code.data().to_vec()),
+                    });
+                    if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await {
+                        tracing::debug!(
+                            tx = %incoming_tx,
+                            %code_hash,
+                            target = %upstream_addr,
+                            error = %err,
+                            "FetchCode responder: failed to send inline CodeResponse"
+                        );
+                    }
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+        op_manager.release_pending_op_slot(incoming_tx).await;
+    });
+    Ok(())
+}
+
 /// `hop_count` (preserved through the bubble-up chain).
 #[allow(clippy::too_many_arguments)]
 async fn relay_send_found<CB>(
@@ -4084,6 +4921,34 @@ where
             .send_local_loopback(msg)
             .await
             .map_err(|_| OpError::NotificationError);
+    }
+
+    // Code-hash-first GET (#5707): when sending a Found response with contract
+    // code to a remote peer at or above `CODE_HASH_FIRST_MIN_VERSION`, omit the
+    // WASM binary and send `ResponseCodeHash` / `ResponseCodeHashStreaming`.
+    if op_manager
+        .ring
+        .connection_manager
+        .supports_code_hash_first(upstream_addr)
+        && let Some(ref c) = contract
+        && let Some((code, params)) = extract_code_and_params(c)
+        && CodeHash::from_code(code.data()) == *key.code_hash()
+        && *code.hash() == *key.code_hash()
+    {
+        return relay_send_found_code_hash(
+            op_manager,
+            conn_manager,
+            &mut ctx,
+            tx,
+            instance_id,
+            upstream_addr,
+            key,
+            state,
+            code,
+            params,
+            hop_count,
+        )
+        .await;
     }
 
     // Remote upstream: stream large payloads instead of falling back to
@@ -4279,6 +5144,95 @@ fn relay_get_hosting_cause(originator_loopback: bool) -> crate::ring::HostingCau
         crate::ring::HostingCause::ClientGet
     } else {
         crate::ring::HostingCause::TransitGet
+    }
+}
+
+/// Resolve code-hash-first GET replies (`InlineCodeHash` / `StreamingCodeHash`)
+/// into `Terminal::InlineFound` before `drive_relay_get_inner`'s main outcome
+/// match (#5707), so forwarding-before-caching, existence proofs, and
+/// downstream subscriber registration stay centralized in the single
+/// `InlineFound` arm.
+async fn resolve_relay_code_hash_outcome(
+    op_manager: &OpManager,
+    incoming_tx: Transaction,
+    instance_id: &ContractInstanceId,
+    peer_addr: SocketAddr,
+    outcome: AttemptOutcome<Terminal>,
+) -> Result<AttemptOutcome<Terminal>, AssemblyFailure> {
+    match outcome {
+        AttemptOutcome::Terminal(Terminal::InlineCodeHash {
+            key,
+            state,
+            params,
+            hop_count,
+        }) => {
+            let contract = resolve_code_hash_contract(op_manager, peer_addr, key, params)
+                .await
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        %instance_id,
+                        contract = %key,
+                        target = %peer_addr,
+                        error = %err.message,
+                        "GET relay: failed to resolve code-hash response, trying next peer"
+                    );
+                })?;
+            Ok(AttemptOutcome::Terminal(Terminal::InlineFound {
+                key,
+                state,
+                contract: Some(contract),
+                hop_count,
+            }))
+        }
+        AttemptOutcome::Terminal(Terminal::StreamingCodeHash {
+            key,
+            stream_id,
+            hop_count,
+            ..
+        }) => {
+            let (payload, _) = assemble_code_hash_stream_payload(
+                op_manager,
+                peer_addr,
+                stream_id,
+                key,
+                instance_id,
+            )
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    %instance_id,
+                    contract = %key,
+                    target = %peer_addr,
+                    error = %err.message,
+                    "GET relay: failed to assemble code-hash stream, trying next peer"
+                );
+            })?;
+            let contract = resolve_code_hash_contract(op_manager, peer_addr, key, payload.params)
+                .await
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        %instance_id,
+                        contract = %key,
+                        target = %peer_addr,
+                        error = %err.message,
+                        "GET relay: failed to resolve code for streamed code-hash response, trying next peer"
+                    );
+                })?;
+            Ok(AttemptOutcome::Terminal(Terminal::InlineFound {
+                key,
+                state: payload.state,
+                contract: Some(contract),
+                hop_count,
+            }))
+        }
+        other @ (AttemptOutcome::Terminal(
+            Terminal::InlineFound { .. } | Terminal::Streaming { .. } | Terminal::LocalCompletion,
+        )
+        | AttemptOutcome::Retry
+        | AttemptOutcome::Unexpected) => Ok(other),
     }
 }
 
@@ -5098,7 +6052,10 @@ where
         // The reply envelope's instance id, for the existence-proof check
         // below (#5657).
         let reply_instance_id = if let NetMessage::V1(NetMessageV1::Get(
-            GetMsg::Response { instance_id, .. } | GetMsg::ResponseStreaming { instance_id, .. },
+            GetMsg::Response { instance_id, .. }
+            | GetMsg::ResponseStreaming { instance_id, .. }
+            | GetMsg::ResponseCodeHash { instance_id, .. }
+            | GetMsg::ResponseCodeHashStreaming { instance_id, .. },
         )) = &reply
         {
             Some(*instance_id)
@@ -5108,6 +6065,22 @@ where
 
         // Classify the reply.
         let (attempt_outcome, reply_for_another_key) = classify_checked(&instance_id, reply);
+        let attempt_outcome = match resolve_relay_code_hash_outcome(
+            op_manager,
+            incoming_tx,
+            &instance_id,
+            peer_addr,
+            attempt_outcome,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                recorder.record_attempt(Some(&peer), AttemptFailure::SendFailure, err.peer_caused);
+                new_visited.mark_visited(peer_addr);
+                continue;
+            }
+        };
         // Terminal-consult telemetry is NOT recorded here: attributing a Found
         // reply from a consulted host at classify time would be premature,
         // because delivery of that Found can still fail by a fallible
@@ -5578,6 +6551,9 @@ where
 
                 return Ok(());
             }
+            AttemptOutcome::Terminal(
+                Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. },
+            ) => unreachable!("code-hash terminals are normalized before this match"),
             AttemptOutcome::Terminal(Terminal::LocalCompletion) => {
                 // A relay driver should never receive a Request-echo because
                 // `send_to_and_await` targets a specific remote peer (not
@@ -14954,5 +15930,198 @@ mod reply_hosting_gate_tests {
             failure.message
         );
         assert!(!op_manager.ring.is_hosting_contract(&header_key));
+    }
+}
+
+#[cfg(test)]
+mod code_hash_first_get_tests {
+    use super::*;
+    use crate::node::CODE_HASH_FIRST_MIN_VERSION;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+    use crate::operations::test_utils::MockNetworkBridge;
+
+    fn clean_contract(
+        param_seed: u8,
+    ) -> (ContractContainer, ContractKey, Arc<ContractCode<'static>>) {
+        let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB];
+        let code = Arc::new(ContractCode::from(wasm));
+        let params = Parameters::from(vec![param_seed]);
+        let container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            code.clone(),
+            params,
+        )));
+        let key = container.key();
+        (container, key, code)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_send_found_emits_code_hash_for_capable_peer_and_legacy_for_pre_floor() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-get-gate", 2).await;
+        let capable_addr = peers[0].socket_addr().unwrap();
+        let legacy_addr = peers[1].socket_addr().unwrap();
+
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(capable_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(legacy_addr, Some((0, 2, 168)));
+
+        let (container, key, code) = clean_contract(1);
+        let tx_new = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &MockNetworkBridge::new(),
+            tx_new,
+            *key.id(),
+            capable_addr,
+            false,
+            key,
+            WrappedState::new(vec![1, 2, 3]),
+            Some(container.clone()),
+            2,
+        )
+        .await
+        .expect("capable peer send succeeds");
+
+        assert!(
+            op_manager
+                .contract_code_cache
+                .get(key.code_hash())
+                .is_some(),
+            "sending ResponseCodeHash must populate contract_code_cache for immediate FetchCode"
+        );
+
+        let (_cb, sent_new, target_new) = rx.recv().await.expect("capable msg");
+        match (sent_new, target_new) {
+            (
+                NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHash {
+                    id,
+                    key: sent_key,
+                    params,
+                    hop_count,
+                    ..
+                })),
+                Some(t),
+            ) => {
+                assert_eq!(id, tx_new);
+                assert_eq!(t, capable_addr);
+                assert_eq!(sent_key, key);
+                assert_eq!(params.as_ref(), &[1]);
+                assert_eq!(hop_count, 2);
+            }
+            other => panic!("expected ResponseCodeHash for >= 0.2.169 peer, got {other:?}"),
+        }
+
+        // Pre-floor (0.2.168) peer must receive legacy GetMsg::Response with full contract.
+        let tx_old = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &MockNetworkBridge::new(),
+            tx_old,
+            *key.id(),
+            legacy_addr,
+            false,
+            key,
+            WrappedState::new(vec![1, 2, 3]),
+            Some(container),
+            2,
+        )
+        .await
+        .expect("legacy peer send succeeds");
+
+        let (_cb, sent_old, target_old) = rx.recv().await.expect("legacy msg");
+        match (sent_old, target_old) {
+            (
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    id,
+                    result:
+                        GetMsgResult::Found {
+                            key: sent_key,
+                            value,
+                        },
+                    ..
+                })),
+                Some(t),
+            ) => {
+                assert_eq!(id, tx_old);
+                assert_eq!(t, legacy_addr);
+                assert_eq!(sent_key, key);
+                assert_eq!(
+                    value
+                        .contract
+                        .expect("legacy peer must get full WASM")
+                        .data(),
+                    code.data()
+                );
+            }
+            other => panic!("expected legacy GetMsg::Response for 0.2.168 peer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn resolve_code_hash_contract_hits_locally_and_fetches_remotely_on_miss() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-get-resolve", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+
+        // 1. Local cache hit: resolves without sending any FetchCode over the wire.
+        let (_c1, key1, code) = clean_contract(10);
+        let (_c2, key2, _) = clean_contract(20);
+        op_manager.cache_recent_code(code.clone());
+        let resolved =
+            resolve_code_hash_contract(&op_manager, peer_addr, key2, Parameters::from(vec![20]))
+                .await
+                .expect("shared code hash must hit locally for brand-new instance");
+        assert_eq!(resolved.key(), key2);
+        assert!(
+            rx.try_recv().is_err(),
+            "local code hit must send zero network FetchCode messages"
+        );
+
+        // 2. Forged params with valid local code hash must be rejected with zero FetchCode.
+        let forged_err =
+            resolve_code_hash_contract(&op_manager, peer_addr, key1, Parameters::from(vec![99]))
+                .await
+                .unwrap_err();
+        assert!(forged_err.peer_caused);
+        assert!(rx.try_recv().is_err());
+
+        // 3. Cache miss triggers single-hop FetchCode -> CodeResponse and caches verified code.
+        op_manager.contract_code_cache.invalidate(key2.code_hash());
+        let code_bytes = code.data().to_vec();
+        let responder = tokio::spawn(async move {
+            while let Some((cb, msg, _target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg
+                {
+                    let reply = NetMessage::from(GetMsg::CodeResponse {
+                        id,
+                        code_hash,
+                        code: Some(code_bytes),
+                    });
+                    cb.send(crate::node::WaiterReply::Reply(reply))
+                        .await
+                        .expect("deliver CodeResponse");
+                    break;
+                }
+            }
+        });
+
+        let fetched =
+            resolve_code_hash_contract(&op_manager, peer_addr, key2, Parameters::from(vec![20]))
+                .await
+                .expect("remote FetchCode must reconstruct and verify contract");
+        responder.await.unwrap();
+        assert_eq!(fetched.key(), key2);
+        assert!(
+            op_manager
+                .contract_code_cache
+                .get(key2.code_hash())
+                .is_some(),
+            "verified fetched code must be cached in contract_code_cache"
+        );
     }
 }

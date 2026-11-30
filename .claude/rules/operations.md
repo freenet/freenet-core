@@ -156,14 +156,18 @@ for every inbound wire message. Pattern per op:
 
 1. **Reply bypass.** If a terminal reply variant arrives and a
    `pending_op_results` callback is registered, forward it via
-   `try_forward_driver_reply` and return. For GET/PUT/SUBSCRIBE the
-   gate is `Response | ResponseStreaming` only. PUT additionally
-   accepts `PutMsg::Error` so the originator-loopback failure path
-   (issue #4111) delivers the contract-side cause via the same bypass
-   instead of timing out the retry loop on a closed reply channel.
+   `try_forward_driver_reply` and return. For SUBSCRIBE the gate is
+   `Response | ResponseStreaming` only. For GET it additionally accepts
+   `ResponseCodeHash | ResponseCodeHashStreaming | CodeResponse |
+   CodeResponseStreaming` (#5707). For PUT it additionally accepts
+   `PutMsg::Error` (so the originator-loopback failure path, issue #4111,
+   delivers the contract-side cause instead of timing out the retry loop on
+   a closed reply channel) and `PutMsg::NeedCode` (#5707).
    CONNECT forwards
    all four non-`Request` variants (multi-reply fan-in).
-2. **Relay dispatch.** Spawn the matching `start_relay_*` driver.
+2. **Relay dispatch.** Spawn the matching `start_relay_*` driver (including
+   `PutMsg::RequestCodeHash` -> `start_relay_put_code_hash` and
+   `GetMsg::FetchCode` -> `start_code_fetch_responder` for #5707).
    Originator-loopback (`originator_loopback = source_addr.is_none()`) is
    passed explicitly to the GET/PUT/SUBSCRIBE relay drivers alongside
    `upstream_addr = source_addr.or_else(|| get_own_addr())` so the same

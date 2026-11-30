@@ -750,7 +750,9 @@ fn extract_contract_id(event: &ContractHandlerEvent) -> Option<ContractInstanceI
         | ContractHandlerEvent::GetSummaryResponse { .. }
         | ContractHandlerEvent::GetDeltaResponse { .. }
         | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
-        | ContractHandlerEvent::ClientDisconnect { .. } => None,
+        | ContractHandlerEvent::ClientDisconnect { .. }
+        | ContractHandlerEvent::FetchCodeByHash { .. }
+        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => None,
     }
 }
 

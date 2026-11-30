@@ -5342,6 +5342,9 @@ pub(crate) fn queue_full_response_for(
         ContractHandlerEvent::DelegateRequest { .. } => {
             ContractHandlerEvent::DelegateResponse(Err(make_err()))
         }
+        ContractHandlerEvent::FetchCodeByHash { .. } => {
+            ContractHandlerEvent::FetchCodeByHashResponse { code: None }
+        }
         // Events without error response variants: drop the oneshot sender to
         // unblock the caller. The caller's receiver will get a RecvError, which
         // maps to ContractError::NoEvHandlerResponse. This prevents leaking
@@ -5361,7 +5364,8 @@ pub(crate) fn queue_full_response_for(
         | ContractHandlerEvent::GetDeltaResponse { .. }
         | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
         | ContractHandlerEvent::ClientDisconnect { .. }
-        | ContractHandlerEvent::EvictContract { .. } => return None,
+        | ContractHandlerEvent::EvictContract { .. }
+        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => return None,
     };
     Some(response)
 }
@@ -8017,6 +8021,20 @@ where
             }
             contract_handler.channel().drop_waiting_response(id);
         }
+        ContractHandlerEvent::FetchCodeByHash { code_hash } => {
+            let code = contract_handler.executor().fetch_code_by_hash(&code_hash);
+            if let Err(error) = contract_handler
+                .channel()
+                .send_to_sender(id, ContractHandlerEvent::FetchCodeByHashResponse { code })
+                .await
+            {
+                tracing::debug!(
+                    error = %error,
+                    code_hash = %code_hash,
+                    "Failed to send FetchCodeByHashResponse (caller disconnected)"
+                );
+            }
+        }
         ContractHandlerEvent::DelegateResponse(_)
         | ContractHandlerEvent::ExportUserSecretsResponse(_)
         | ContractHandlerEvent::ImportSecretsResponse(_)
@@ -8028,7 +8046,8 @@ where
         | ContractHandlerEvent::QuerySubscriptionsResponse
         | ContractHandlerEvent::GetSummaryResponse { .. }
         | ContractHandlerEvent::GetDeltaResponse { .. }
-        | ContractHandlerEvent::GetStateAndSummaryResponse { .. } => {
+        | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
+        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => {
             unreachable!("response events should not be received by the handler")
         }
     }

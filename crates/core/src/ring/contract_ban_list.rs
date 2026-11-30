@@ -1055,7 +1055,11 @@ mod tests {
         // Both inbound request variants must be matched so a flooder
         // can't bypass by switching to streaming (mirrors the Phase 2
         // four-variant pin).
-        for variant in ["PutMsg::Request {", "PutMsg::RequestStreaming {"] {
+        for variant in [
+            "PutMsg::Request {",
+            "PutMsg::RequestStreaming {",
+            "PutMsg::RequestCodeHash {",
+        ] {
             assert!(
                 block.contains(variant),
                 "PUT dispatch block is missing wire variant `{variant}`"

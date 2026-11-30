@@ -63,10 +63,11 @@ pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIEN
 // `BROADCAST_STREAM_METRICS` above.
 pub(crate) use network_bridge::p2p_protoc::{
     ANTI_ENTROPY_DIGEST_MIN_VERSION, BROADCAST_TARGET_LIST_MIN_VERSION,
-    HASH_BEFORE_STREAM_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION, QUIC_NATIVE_MIN_VERSION,
-    SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_anti_entropy_digests,
-    version_supports_broadcast_target_list, version_supports_hash_before_stream,
-    version_supports_hash_first_summaries, version_supports_summary_first_put,
+    CODE_HASH_FIRST_MIN_VERSION, HASH_BEFORE_STREAM_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION,
+    QUIC_NATIVE_MIN_VERSION, SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_anti_entropy_digests,
+    version_supports_broadcast_target_list, version_supports_code_hash_first,
+    version_supports_hash_before_stream, version_supports_hash_first_summaries,
+    version_supports_summary_first_put,
 };
 // The visited-peers bloom gates its index check on the handshake floor (#5994).
 pub(crate) use network_bridge::p2p_protoc::parse_crate_version;
@@ -81,6 +82,9 @@ pub(crate) use network_bridge::p2p_protoc::ANTI_ENTROPY_DIGEST_SHIPPED_IN;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use network_bridge::p2p_protoc::BROADCAST_TARGET_LIST_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::CODE_HASH_FIRST_SHIPPED_IN;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use network_bridge::p2p_protoc::HASH_BEFORE_STREAM_SHIPPED_IN;
@@ -546,6 +550,10 @@ pub struct NodeConfig {
     /// ([`HASH_BEFORE_STREAM_MIN_VERSION`]). `None` in production.
     #[serde(skip)]
     pub(crate) hash_before_stream_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the code-hash-first GET/PUT version floor
+    /// ([`CODE_HASH_FIRST_MIN_VERSION`], #5707). `None` in production.
+    #[serde(skip)]
+    pub(crate) code_hash_first_floor_override: Option<(u8, u8, u16)>,
     /// Simulation-only: the protocol version this node advertises in its
     /// transport handshakes instead of the real one, so a simulation can
     /// emulate an older peer (`SimNetwork::with_node_advertised_version`).
@@ -992,6 +1000,7 @@ impl NodeConfig {
             broadcast_target_list_floor_override: None,
             anti_entropy_digest_floor_override: None,
             hash_before_stream_floor_override: None,
+            code_hash_first_floor_override: None,
             advertised_version_override: None,
             quic_native_floor_override: None,
             native_connect_override: None,
@@ -1688,6 +1697,7 @@ where
                     | put::PutMsg::ResponseStreaming { .. }
                     | put::PutMsg::Error { .. }
                     | put::PutMsg::ProbeResponse { .. }
+                    | put::PutMsg::NeedCode { .. }
             ) && try_forward_driver_reply(
                 pending_op_result.as_ref(),
                 NetMessage::V1(NetMessageV1::Put((*op).clone())),
@@ -1706,6 +1716,7 @@ where
                 put::PutMsg::RequestStreaming { contract_key, .. } => Some(*contract_key),
                 put::PutMsg::ProbeRequest { contract_key, .. } => Some(*contract_key),
                 put::PutMsg::ProbeReconcile { key, .. } => Some(*key),
+                put::PutMsg::RequestCodeHash { key, .. } => Some(*key),
                 _ => None,
             };
             if let Some(key) = banned_key {
@@ -1766,6 +1777,37 @@ where
                                 contract = %contract.key(),
                                 error = %err,
                                 "PUT relay dispatch: start_relay_put failed"
+                            );
+                        }
+                    }
+                    put::PutMsg::RequestCodeHash {
+                        id,
+                        key,
+                        params,
+                        related_contracts,
+                        value,
+                        htl,
+                        skip_list,
+                    } => {
+                        if let Err(err) = put::op_ctx_task::start_relay_put_code_hash(
+                            op_manager.clone(),
+                            conn_manager.clone(),
+                            *id,
+                            *key,
+                            params.clone(),
+                            related_contracts.clone(),
+                            value.clone(),
+                            *htl,
+                            skip_list.clone(),
+                            upstream_addr,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                tx = %id,
+                                contract = %key,
+                                error = %err,
+                                "PUT relay dispatch: start_relay_put_code_hash failed"
                             );
                         }
                     }
@@ -1918,7 +1960,12 @@ where
             // capacity-1 reply channel.
             if matches!(
                 op,
-                get::GetMsg::Response { .. } | get::GetMsg::ResponseStreaming { .. }
+                get::GetMsg::Response { .. }
+                    | get::GetMsg::ResponseStreaming { .. }
+                    | get::GetMsg::ResponseCodeHash { .. }
+                    | get::GetMsg::ResponseCodeHashStreaming { .. }
+                    | get::GetMsg::CodeResponse { .. }
+                    | get::GetMsg::CodeResponseStreaming { .. }
             ) && try_forward_driver_reply(
                 pending_op_result.as_ref(),
                 NetMessage::V1(NetMessageV1::Get((*op).clone())),
@@ -1978,6 +2025,24 @@ where
                                 %instance_id,
                                 error = %err,
                                 "GET relay dispatch: start_relay_get failed"
+                            );
+                        }
+                    }
+                    get::GetMsg::FetchCode { id, code_hash } if !originator_loopback => {
+                        if let Err(err) = get::op_ctx_task::start_code_fetch_responder(
+                            op_manager.clone(),
+                            conn_manager.clone(),
+                            *id,
+                            *code_hash,
+                            upstream_addr,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                tx = %id,
+                                %code_hash,
+                                error = %err,
+                                "GET dispatch: start_code_fetch_responder failed"
                             );
                         }
                     }

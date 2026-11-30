@@ -17,7 +17,9 @@ use crate::{
     ring::Location,
 };
 
-pub(crate) use self::messages::{GetMsg, GetMsgResult, GetStreamingPayload};
+pub(crate) use self::messages::{
+    GetCodeHashStreamingPayload, GetMsg, GetMsgResult, GetStreamingPayload,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct GetResult {
@@ -48,6 +50,19 @@ mod messages {
     pub(crate) struct GetStreamingPayload {
         pub key: ContractKey,
         pub value: StoreResponse,
+    }
+
+    /// Payload for streaming code-hash-first GET responses (#5707).
+    /// Carries the full `ContractKey` (including `CodeHash`), state, and
+    /// parameters without the WASM binary; the receiver reconstructs the
+    /// `ContractContainer` from local code or pulls the WASM once via
+    /// [`GetMsg::FetchCode`].
+    #[derive(Debug, Serialize, Deserialize)]
+    pub(crate) struct GetCodeHashStreamingPayload {
+        pub key: ContractKey,
+        pub state: WrappedState,
+        #[serde(deserialize_with = "Parameters::deser_params")]
+        pub params: Parameters<'static>,
     }
 
     /// Result of a GET operation - either the contract was found or it wasn't.
@@ -146,6 +161,59 @@ mod messages {
             id: Transaction,
             instance_id: ContractInstanceId,
         },
+
+        /// Code-hash-first GET inline response (#5707, tag 5).
+        /// Carries state, parameters, and full `ContractKey` (including `CodeHash`)
+        /// while omitting the WASM bytes. Emitted only to peers at or above
+        /// [`crate::node::CODE_HASH_FIRST_MIN_VERSION`].
+        ResponseCodeHash {
+            id: Transaction,
+            instance_id: ContractInstanceId,
+            key: ContractKey,
+            state: WrappedState,
+            #[serde(deserialize_with = "Parameters::deser_params")]
+            params: Parameters<'static>,
+            hop_count: usize,
+        },
+
+        /// Code-hash-first GET streaming response (#5707, tag 6).
+        /// Used when `(key, state, params)` exceeds `streaming_threshold`.
+        /// The stream carries a bincode-serialized [`GetCodeHashStreamingPayload`].
+        /// Emitted only to peers at or above [`crate::node::CODE_HASH_FIRST_MIN_VERSION`].
+        ResponseCodeHashStreaming {
+            id: Transaction,
+            instance_id: ContractInstanceId,
+            stream_id: StreamId,
+            key: ContractKey,
+            total_size: u64,
+            hop_count: usize,
+        },
+
+        /// Single-hop on-demand WASM code pull (#5707, tag 7).
+        /// Sent by a receiver of `ResponseCodeHash` / `ResponseCodeHashStreaming`
+        /// that does not hold the WASM blob for `code_hash` locally.
+        FetchCode {
+            id: Transaction,
+            code_hash: CodeHash,
+        },
+
+        /// Single-hop inline reply to [`FetchCode`](Self::FetchCode) (#5707, tag 8).
+        /// `code` is `None` when the responder no longer holds the WASM blob.
+        CodeResponse {
+            id: Transaction,
+            code_hash: CodeHash,
+            code: Option<Vec<u8>>,
+        },
+
+        /// Single-hop streaming reply to [`FetchCode`](Self::FetchCode) (#5707, tag 9).
+        /// Used when the WASM blob exceeds `streaming_threshold`; the stream
+        /// carries raw WASM bytes whose BLAKE3 digest must equal `code_hash`.
+        CodeResponseStreaming {
+            id: Transaction,
+            code_hash: CodeHash,
+            stream_id: StreamId,
+            total_size: u64,
+        },
     }
 
     impl InnerMessage for GetMsg {
@@ -155,7 +223,12 @@ mod messages {
                 | Self::Response { id, .. }
                 | Self::ResponseStreaming { id, .. }
                 | Self::ResponseStreamingAck { id, .. }
-                | Self::ForwardingAck { id, .. } => id,
+                | Self::ForwardingAck { id, .. }
+                | Self::ResponseCodeHash { id, .. }
+                | Self::ResponseCodeHashStreaming { id, .. }
+                | Self::FetchCode { id, .. }
+                | Self::CodeResponse { id, .. }
+                | Self::CodeResponseStreaming { id, .. } => id,
             }
         }
 
@@ -164,11 +237,15 @@ mod messages {
                 Self::Request { instance_id, .. }
                 | Self::Response { instance_id, .. }
                 | Self::ResponseStreaming { instance_id, .. }
-                | Self::ForwardingAck { instance_id, .. } => Some(Location::from(instance_id)),
-                Self::ResponseStreamingAck { .. } => {
-                    // Ack doesn't carry location info - routed via stream_id
-                    None
+                | Self::ForwardingAck { instance_id, .. }
+                | Self::ResponseCodeHash { instance_id, .. }
+                | Self::ResponseCodeHashStreaming { instance_id, .. } => {
+                    Some(Location::from(instance_id))
                 }
+                Self::ResponseStreamingAck { .. }
+                | Self::FetchCode { .. }
+                | Self::CodeResponse { .. }
+                | Self::CodeResponseStreaming { .. } => None,
             }
         }
     }
@@ -221,6 +298,53 @@ mod messages {
                     write!(
                         f,
                         "Get::ForwardingAck(id: {id}, instance_id: {instance_id})"
+                    )
+                }
+                Self::ResponseCodeHash {
+                    instance_id,
+                    key,
+                    hop_count,
+                    ..
+                } => {
+                    write!(
+                        f,
+                        "Get::ResponseCodeHash(id: {id}, instance_id: {instance_id}, key: {key}, hops: {hop_count})"
+                    )
+                }
+                Self::ResponseCodeHashStreaming {
+                    instance_id,
+                    stream_id,
+                    key,
+                    total_size,
+                    hop_count,
+                    ..
+                } => {
+                    write!(
+                        f,
+                        "Get::ResponseCodeHashStreaming(id: {id}, instance_id: {instance_id}, key: {key}, stream: {stream_id}, size: {total_size}, hops: {hop_count})"
+                    )
+                }
+                Self::FetchCode { code_hash, .. } => {
+                    write!(f, "Get::FetchCode(id: {id}, code_hash: {code_hash})")
+                }
+                Self::CodeResponse {
+                    code_hash, code, ..
+                } => {
+                    write!(
+                        f,
+                        "Get::CodeResponse(id: {id}, code_hash: {code_hash}, bytes: {:?})",
+                        code.as_ref().map(Vec::len)
+                    )
+                }
+                Self::CodeResponseStreaming {
+                    code_hash,
+                    stream_id,
+                    total_size,
+                    ..
+                } => {
+                    write!(
+                        f,
+                        "Get::CodeResponseStreaming(id: {id}, code_hash: {code_hash}, stream: {stream_id}, size: {total_size})"
                     )
                 }
             }
@@ -417,7 +541,12 @@ mod tests {
             other @ GetMsg::Request { .. }
             | other @ GetMsg::Response { .. }
             | other @ GetMsg::ResponseStreaming { .. }
-            | other @ GetMsg::ResponseStreamingAck { .. } => {
+            | other @ GetMsg::ResponseStreamingAck { .. }
+            | other @ GetMsg::ResponseCodeHash { .. }
+            | other @ GetMsg::ResponseCodeHashStreaming { .. }
+            | other @ GetMsg::FetchCode { .. }
+            | other @ GetMsg::CodeResponse { .. }
+            | other @ GetMsg::CodeResponseStreaming { .. } => {
                 panic!("Expected ForwardingAck, got {other}")
             }
         }
@@ -523,5 +652,121 @@ mod tests {
             GetMsg::Request { subscribe, .. } => assert!(!subscribe),
             _ => panic!("expected Request"),
         }
+    }
+
+    #[test]
+    fn code_hash_first_get_variants_roundtrip_and_preserve_legacy_discriminants() {
+        let tx = Transaction::new::<GetMsg>();
+        let key = make_contract_key(42);
+        let iid = *key.id();
+        let code_hash = *key.code_hash();
+        let sid = crate::transport::StreamId::next();
+
+        let variants: Vec<(u32, GetMsg)> = vec![
+            (
+                0,
+                GetMsg::Request {
+                    id: tx,
+                    instance_id: iid,
+                    fetch_contract: true,
+                    htl: 5,
+                    visited: VisitedPeers::default(),
+                    subscribe: false,
+                },
+            ),
+            (
+                1,
+                GetMsg::Response {
+                    id: tx,
+                    instance_id: iid,
+                    result: GetMsgResult::NotFound,
+                    hop_count: 1,
+                },
+            ),
+            (
+                2,
+                GetMsg::ResponseStreaming {
+                    id: tx,
+                    instance_id: iid,
+                    stream_id: sid,
+                    key,
+                    total_size: 128,
+                    includes_contract: true,
+                },
+            ),
+            (
+                3,
+                GetMsg::ResponseStreamingAck {
+                    id: tx,
+                    stream_id: sid,
+                },
+            ),
+            (
+                4,
+                GetMsg::ForwardingAck {
+                    id: tx,
+                    instance_id: iid,
+                },
+            ),
+            (
+                5,
+                GetMsg::ResponseCodeHash {
+                    id: tx,
+                    instance_id: iid,
+                    key,
+                    state: WrappedState::new(vec![1, 2, 3]),
+                    params: Parameters::from(vec![9, 8, 7]),
+                    hop_count: 3,
+                },
+            ),
+            (
+                6,
+                GetMsg::ResponseCodeHashStreaming {
+                    id: tx,
+                    instance_id: iid,
+                    stream_id: sid,
+                    key,
+                    total_size: 80_000,
+                    hop_count: 2,
+                },
+            ),
+            (7, GetMsg::FetchCode { id: tx, code_hash }),
+            (
+                8,
+                GetMsg::CodeResponse {
+                    id: tx,
+                    code_hash,
+                    code: Some(vec![0, 0x61, 0x73, 0x6d]),
+                },
+            ),
+            (
+                9,
+                GetMsg::CodeResponseStreaming {
+                    id: tx,
+                    code_hash,
+                    stream_id: sid,
+                    total_size: 120_000,
+                },
+            ),
+        ];
+
+        for (expected_tag, msg) in variants {
+            let bytes = bincode::serialize(&msg).expect("serialize GetMsg");
+            let tag = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            assert_eq!(tag, expected_tag, "bincode discriminant shifted for {msg}");
+            let restored: GetMsg = bincode::deserialize(&bytes).expect("deserialize GetMsg");
+            assert_eq!(*restored.id(), tx);
+        }
+
+        let stream_payload = GetCodeHashStreamingPayload {
+            key,
+            state: WrappedState::new(vec![4, 5, 6]),
+            params: Parameters::from(vec![10, 20]),
+        };
+        let encoded = bincode::serialize(&stream_payload).unwrap();
+        let decoded: GetCodeHashStreamingPayload = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(decoded.key, key);
+        assert_eq!(decoded.state.as_ref(), &[4, 5, 6]);
+        assert_eq!(decoded.params.as_ref(), &[10, 20]);
     }
 }

@@ -501,6 +501,13 @@ where
         Some(ContractKey::from_id_and_code(*instance_id, code_hash))
     }
 
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        self.runtime.contract_store.fetch_code_by_hash(code_hash)
+    }
+
     async fn fetch_contract(
         &mut self,
         key: ContractKey,

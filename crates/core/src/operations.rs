@@ -931,7 +931,9 @@ pub(crate) async fn has_contract(
         | crate::contract::ContractHandlerEvent::GetStateAndSummaryQuery { .. }
         | crate::contract::ContractHandlerEvent::GetStateAndSummaryResponse { .. }
         | crate::contract::ContractHandlerEvent::ClientDisconnect { .. }
-        | crate::contract::ContractHandlerEvent::EvictContract { .. } => Ok(None),
+        | crate::contract::ContractHandlerEvent::EvictContract { .. }
+        | crate::contract::ContractHandlerEvent::FetchCodeByHash { .. }
+        | crate::contract::ContractHandlerEvent::FetchCodeByHashResponse { .. } => Ok(None),
     }
 }
 

@@ -1075,7 +1075,9 @@ pub(crate) async fn update_contract(
                         | ContractHandlerEvent::GetStateAndSummaryQuery { .. }
                         | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
                         | ContractHandlerEvent::ClientDisconnect { .. }
-                        | ContractHandlerEvent::EvictContract { .. } => None,
+                        | ContractHandlerEvent::EvictContract { .. }
+                        | ContractHandlerEvent::FetchCodeByHash { .. }
+                        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => None,
                     });
 
                     match fetched_state {

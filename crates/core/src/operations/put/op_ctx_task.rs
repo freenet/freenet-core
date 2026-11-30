@@ -46,7 +46,10 @@ use crate::router::{RouteEvent, RouteOutcome};
 use crate::tracing::{NetEventLog, OperationFailure, state_hash_full};
 use crate::transport::StreamId;
 
-use super::{PutFinalizationData, PutMsg, PutStreamingPayload, PutTerminalError, bound_cause};
+use super::{
+    PutFinalizationData, PutMsg, PutStreamingPayload, PutTerminalError, bound_cause,
+    reconstruct_and_verify_container,
+};
 
 /// Start a client-initiated PUT, returning as soon as the task has been
 /// spawned (mirrors legacy `request_put` timing).
@@ -2182,6 +2185,328 @@ where
     Ok(())
 }
 
+/// Handle an inbound code-hash-first PUT request (`PutMsg::RequestCodeHash`,
+/// #5707).
+///
+/// Looks up `*key.code_hash()` locally before entering `run_relay_put`:
+/// - On a code miss, replies statelessly with `PutMsg::NeedCode` and releases
+///   its slot immediately so the sender falls back to full `PutMsg::Request` /
+///   `PutMsg::RequestStreaming`.
+/// - On a code hit, verifies `(key, params, code)` via
+///   `reconstruct_and_verify_container` (rejecting forged params with
+///   `PutMsg::Error` rather than `NeedCode`) and hands the reconstructed
+///   `ContractContainer` straight into `run_relay_put`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_relay_put_code_hash<CB>(
+    op_manager: Arc<OpManager>,
+    conn_manager: CB,
+    incoming_tx: Transaction,
+    key: ContractKey,
+    params: Parameters<'static>,
+    related_contracts: RelatedContracts<'static>,
+    value: WrappedState,
+    htl: usize,
+    skip_list: HashSet<SocketAddr>,
+    upstream_addr: SocketAddr,
+) -> Result<(), OpError>
+where
+    CB: NetworkBridge + Clone + Send + 'static,
+{
+    if !op_manager.active_relay_put_txs.insert(incoming_tx) {
+        RELAY_PUT_DEDUP_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+
+    let driver_permit = match op_manager
+        .relay_driver_admission
+        .try_admit_logged(upstream_addr, "put_code_hash")
+    {
+        Ok(permit) => Some(permit),
+        Err(_refusal) => {
+            op_manager.active_relay_put_txs.remove(&incoming_tx);
+            if let Err(err) = relay_put_send_error(
+                &op_manager,
+                incoming_tx,
+                crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE.to_string(),
+                upstream_addr,
+                false,
+            )
+            .await
+            {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %upstream_addr,
+                    error = %err,
+                    "PUT code-hash relay: could not report overload refusal upstream"
+                );
+            }
+            tokio::task::yield_now().await;
+            op_manager.release_pending_op_slot(incoming_tx).await;
+            return Ok(());
+        }
+    };
+
+    RELAY_PUT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    RELAY_PUT_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let guard = RelayPutInflightGuard {
+        op_manager: op_manager.clone(),
+        incoming_tx,
+    };
+
+    GlobalExecutor::spawn(async move {
+        let code_hash = *key.code_hash();
+        let Some(code) = op_manager.lookup_local_code(code_hash).await else {
+            let mut ctx = op_manager.op_ctx(incoming_tx);
+            let need = NetMessage::from(PutMsg::NeedCode {
+                id: incoming_tx,
+                code_hash,
+            });
+            if let Err(err) = ctx.send_fire_and_forget(upstream_addr, need).await {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %key,
+                    %upstream_addr,
+                    error = %err,
+                    "PUT code-hash relay: failed to send NeedCode"
+                );
+            }
+            tokio::task::yield_now().await;
+            op_manager.release_pending_op_slot(incoming_tx).await;
+            drop(driver_permit);
+            drop(guard);
+            return;
+        };
+
+        let contract = match reconstruct_and_verify_container(&key, params, code) {
+            Ok(c) => c,
+            Err(reason) => {
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    %key,
+                    %upstream_addr,
+                    reason,
+                    "PUT code-hash relay: rejecting request with invalid identity or debug WASM"
+                );
+                if let Err(err) = relay_put_send_error(
+                    &op_manager,
+                    incoming_tx,
+                    bound_cause(reason.to_string()),
+                    upstream_addr,
+                    false,
+                )
+                .await
+                {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        %key,
+                        error = %err,
+                        "PUT code-hash relay: failed to send identity mismatch error"
+                    );
+                }
+                tokio::task::yield_now().await;
+                op_manager.release_pending_op_slot(incoming_tx).await;
+                drop(driver_permit);
+                drop(guard);
+                return;
+            }
+        };
+
+        crate::node::network_status::record_relayed_put();
+        run_relay_put(
+            guard,
+            driver_permit,
+            op_manager,
+            conn_manager,
+            incoming_tx,
+            contract,
+            related_contracts,
+            value,
+            htl,
+            skip_list,
+            upstream_addr,
+            false,
+        )
+        .await;
+    });
+    Ok(())
+}
+
+enum CodeHashForwardOutcome {
+    /// Target is pre-floor, payload exceeds streaming threshold, or target
+    /// replied `PutMsg::NeedCode`: fall back to full `PutMsg::Request` /
+    /// `RequestStreaming` on `incoming_tx`.
+    FallbackToFull,
+    /// Originator-loopback attempt completed (Response or Error forwarded to
+    /// `PutRetryDriver` over loopback under `incoming_tx`).
+    LoopbackDone(Result<(), OpError>),
+    /// Remote-relay round-trip finished with a non-`NeedCode` reply, error,
+    /// or timeout; feed straight into `drive_relay_put`'s Step 4 handler.
+    RelayRoundTrip(Result<Result<NetMessage, OpError>, tokio::time::error::Elapsed>),
+}
+
+/// Try forwarding a PUT hop as code-hash-first (`PutMsg::RequestCodeHash`) on
+/// an isolated single-hop transaction (`hop_tx != incoming_tx`) (#5707).
+///
+/// Using a fresh `hop_tx` avoids overwriting `PutRetryDriver`'s
+/// `pending_op_results[incoming_tx]` waiter on originator loopback AND avoids
+/// `active_relay_put_txs` dedup collisions when `NeedCode` falls back to full
+/// `PutMsg::Request` / `RequestStreaming` under `incoming_tx`.
+#[allow(clippy::too_many_arguments)]
+async fn try_forward_put_code_hash(
+    op_manager: &OpManager,
+    incoming_tx: Transaction,
+    key: ContractKey,
+    contract: &ContractContainer,
+    related_contracts: &RelatedContracts<'static>,
+    merged_value: &WrappedState,
+    new_htl: usize,
+    new_skip_list: &HashSet<SocketAddr>,
+    next_peer: &PeerKeyLocation,
+    next_addr: SocketAddr,
+    upstream_addr: SocketAddr,
+    originator_loopback: bool,
+) -> CodeHashForwardOutcome {
+    if !op_manager
+        .ring
+        .connection_manager
+        .supports_code_hash_first(next_addr)
+    {
+        return CodeHashForwardOutcome::FallbackToFull;
+    }
+
+    let hop_tx = Transaction::new::<PutMsg>();
+    let forward = NetMessage::from(PutMsg::RequestCodeHash {
+        id: hop_tx,
+        key,
+        params: contract.params(),
+        related_contracts: related_contracts.clone(),
+        value: merged_value.clone(),
+        htl: new_htl,
+        skip_list: new_skip_list.clone(),
+    });
+    let encoded_len = match bincode::serialized_size(&forward) {
+        Ok(len) => len as usize,
+        Err(_) => return CodeHashForwardOutcome::FallbackToFull,
+    };
+    if crate::operations::should_use_streaming(op_manager.streaming_threshold, encoded_len) {
+        return CodeHashForwardOutcome::FallbackToFull;
+    }
+
+    if originator_loopback {
+        op_manager
+            .attempt_hop_registry()
+            .record_hop(&incoming_tx, next_peer);
+    }
+
+    let mut hop_ctx = op_manager.op_ctx(hop_tx);
+    let round_trip =
+        tokio::time::timeout(OPERATION_TTL, hop_ctx.send_to_and_await(next_addr, forward)).await;
+    op_manager.release_pending_op_slot(hop_tx).await;
+
+    if matches!(
+        round_trip,
+        Ok(Ok(NetMessage::V1(NetMessageV1::Put(
+            PutMsg::NeedCode { .. }
+        ))))
+    ) {
+        tracing::debug!(
+            tx = %incoming_tx,
+            hop_tx = %hop_tx,
+            contract = %key,
+            target = %next_addr,
+            "PUT code-hash: next hop needs WASM code; falling back to full payload"
+        );
+        return CodeHashForwardOutcome::FallbackToFull;
+    }
+
+    if !originator_loopback {
+        return CodeHashForwardOutcome::RelayRoundTrip(round_trip);
+    }
+
+    // Originator-loopback: forward the terminal reply (Response / Error) back
+    // to `PutRetryDriver`'s `incoming_tx` waiter over loopback.
+    match round_trip {
+        Ok(Ok(NetMessage::V1(NetMessageV1::Put(PutMsg::Response {
+            key: reply_key,
+            hop_count,
+            ..
+        }))))
+        | Ok(Ok(NetMessage::V1(NetMessageV1::Put(PutMsg::ResponseStreaming {
+            key: reply_key,
+            hop_count,
+            ..
+        })))) => {
+            op_manager.attempt_hop_registry().touch_hop(&incoming_tx);
+            let res = relay_put_send_response(
+                op_manager,
+                incoming_tx,
+                reply_key,
+                upstream_addr,
+                true,
+                hop_count,
+            )
+            .await;
+            CodeHashForwardOutcome::LoopbackDone(res)
+        }
+        Ok(Ok(NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. })))) => {
+            op_manager.attempt_hop_registry().touch_hop(&incoming_tx);
+            let res =
+                relay_put_send_error(op_manager, incoming_tx, cause, upstream_addr, true).await;
+            CodeHashForwardOutcome::LoopbackDone(res)
+        }
+        Ok(Ok(other)) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                hop_tx = %hop_tx,
+                contract = %key,
+                target = %next_addr,
+                reply = %other,
+                "PUT code-hash (loopback): unexpected reply; falling back to full payload"
+            );
+            CodeHashForwardOutcome::FallbackToFull
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                hop_tx = %hop_tx,
+                contract = %key,
+                target = %next_addr,
+                error = %err,
+                "PUT code-hash (loopback): send failed; reporting undelivered"
+            );
+            op_manager.attempt_hop_registry().clear_hop(&incoming_tx);
+            let res = relay_put_send_error(
+                op_manager,
+                incoming_tx,
+                PUT_FORWARD_UNDELIVERED_CAUSE.to_string(),
+                upstream_addr,
+                true,
+            )
+            .await;
+            CodeHashForwardOutcome::LoopbackDone(res)
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                hop_tx = %hop_tx,
+                contract = %key,
+                target = %next_addr,
+                "PUT code-hash (loopback): timed out; reporting undelivered so retry loop advances"
+            );
+            op_manager.attempt_hop_registry().touch_hop(&incoming_tx);
+            let res = relay_put_send_error(
+                op_manager,
+                incoming_tx,
+                PUT_FORWARD_UNDELIVERED_CAUSE.to_string(),
+                upstream_addr,
+                true,
+            )
+            .await;
+            CodeHashForwardOutcome::LoopbackDone(res)
+        }
+    }
+}
+
 /// The `PutMsg::Error` cause for a relay PUT driver that failed with `err`.
 /// An overload refusal gets the cause the originator retries on
 /// ([`PUT_RELAY_OVERLOADED_CAUSE`]), so a busy peer costs the PUT one attempt
@@ -3131,6 +3456,31 @@ where
 
     let mut ctx = op_manager.op_ctx(incoming_tx);
 
+    // Code-hash-first PUT (#5707): when the next hop supports code-hash-first
+    // and the non-WASM payload fits inline, try `PutMsg::RequestCodeHash` on a
+    // fresh single-hop tx first. On `NeedCode`, fall straight through to the
+    // full `PutMsg::Request` / `RequestStreaming` path below.
+    let code_hash_round_trip = match try_forward_put_code_hash(
+        op_manager,
+        incoming_tx,
+        key,
+        &contract,
+        &related_contracts,
+        &merged_value,
+        new_htl,
+        &new_skip_list,
+        &next_peer,
+        next_addr,
+        upstream_addr,
+        originator_loopback,
+    )
+    .await
+    {
+        CodeHashForwardOutcome::LoopbackDone(res) => return res,
+        CodeHashForwardOutcome::RelayRoundTrip(rt) => Some(rt),
+        CodeHashForwardOutcome::FallbackToFull => None,
+    };
+
     if originator_loopback {
         // Issue #3465 — a locally-applied PUT must not be reported to the
         // client as a hard failure just because *propagation* toward the
@@ -3283,133 +3633,144 @@ where
     // `RelayPutTerminusStore`).
     terminus.note_forwarded(&store_skipped);
 
+    let used_code_hash_round_trip = code_hash_round_trip.is_some();
     let round_trip = if upgrade_to_streaming {
-        let stream_id = StreamId::next();
-        tracing::info!(
-            tx = %incoming_tx,
-            contract = %key,
-            target = %next_addr,
-            payload_size,
-            %stream_id,
-            phase = "relay_put_forward_upgrade",
-            "PUT relay: payload exceeds threshold, upgrading to streaming"
-        );
-        let metadata_msg = NetMessage::from(PutMsg::RequestStreaming {
-            id: incoming_tx,
-            stream_id,
-            contract_key: key,
-            total_size: payload_size as u64,
-            htl: new_htl,
-            skip_list: new_skip_list.clone(),
-            // Relay path never carries client subscribe intent; only the
-            // originator's `start_client_put` triggers post-PUT
-            // subscription.
-            subscribe: false,
-        });
-
-        // Install the reply waiter BEFORE dispatching stream fragments.
-        // A fast downstream Response could otherwise race the
-        // `pending_op_results` insertion and be dropped as
-        // OpNotPresent. Mirrors the metadata-first ordering used by
-        // `start_relay_put_streaming`.
-        let mut reply_rx = match ctx
-            .send_to_and_register_waiter(next_addr, metadata_msg)
-            .await
-        {
-            Ok(rx) => rx,
-            Err(err) => {
-                tracing::warn!(
+        match code_hash_round_trip {
+            Some(rt) => rt,
+            None => {
+                let stream_id = StreamId::next();
+                tracing::info!(
                     tx = %incoming_tx,
                     contract = %key,
                     target = %next_addr,
-                    error = %err,
-                    "PUT relay: streaming-upgrade send_to_and_register_waiter failed"
+                    payload_size,
+                    %stream_id,
+                    phase = "relay_put_forward_upgrade",
+                    "PUT relay: payload exceeds threshold, upgrading to streaming"
                 );
-                if put_forward_failure_finalizes_locally(
-                    may_store_here,
-                    hop_overridden,
-                    PutForwardFailure::Lost,
-                ) {
-                    op_manager.release_pending_op_slot(incoming_tx).await;
-                    // A hop that skipped its store fetches and stores first, or
-                    // answers the skip (retryable) instead of success.
-                    let merged_value = terminus.finish(merged_value, store_skipped).await?;
-                    return relay_put_finalize_after_forward_failure(
-                        op_manager,
-                        incoming_tx,
-                        key,
-                        merged_value,
-                        upstream_addr,
-                        false,
-                        local_finalize_hop_count,
+                let metadata_msg = NetMessage::from(PutMsg::RequestStreaming {
+                    id: incoming_tx,
+                    stream_id,
+                    contract_key: key,
+                    total_size: payload_size as u64,
+                    htl: new_htl,
+                    skip_list: new_skip_list.clone(),
+                    // Relay path never carries client subscribe intent; only the
+                    // originator's `start_client_put` triggers post-PUT
+                    // subscription.
+                    subscribe: false,
+                });
+
+                // Install the reply waiter BEFORE dispatching stream fragments.
+                // A fast downstream Response could otherwise race the
+                // `pending_op_results` insertion and be dropped as
+                // OpNotPresent. Mirrors the metadata-first ordering used by
+                // `start_relay_put_streaming`.
+                let mut reply_rx = match ctx
+                    .send_to_and_register_waiter(next_addr, metadata_msg)
+                    .await
+                {
+                    Ok(rx) => rx,
+                    Err(err) => {
+                        tracing::warn!(
+                            tx = %incoming_tx,
+                            contract = %key,
+                            target = %next_addr,
+                            error = %err,
+                            "PUT relay: streaming-upgrade send_to_and_register_waiter failed"
+                        );
+                        if put_forward_failure_finalizes_locally(
+                            may_store_here,
+                            hop_overridden,
+                            PutForwardFailure::Lost,
+                        ) {
+                            op_manager.release_pending_op_slot(incoming_tx).await;
+                            // A hop that skipped its store fetches and stores first, or
+                            // answers the skip (retryable) instead of success.
+                            let merged_value = terminus.finish(merged_value, store_skipped).await?;
+                            return relay_put_finalize_after_forward_failure(
+                                op_manager,
+                                incoming_tx,
+                                key,
+                                merged_value,
+                                upstream_addr,
+                                false,
+                                local_finalize_hop_count,
+                            )
+                            .await;
+                        }
+                        op_manager.release_pending_op_slot(incoming_tx).await;
+                        return Err(err);
+                    }
+                };
+
+                if let Err(err) = conn_manager
+                    .send_stream(
+                        next_addr,
+                        stream_id,
+                        bytes::Bytes::from(payload_bytes),
+                        None,
                     )
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        contract = %key,
+                        target = %next_addr,
+                        %stream_id,
+                        error = %err,
+                        "PUT relay: send_stream failed during streaming upgrade"
+                    );
+                    if put_forward_failure_finalizes_locally(
+                        may_store_here,
+                        hop_overridden,
+                        PutForwardFailure::Lost,
+                    ) {
+                        op_manager.release_pending_op_slot(incoming_tx).await;
+                        // A hop that skipped its store fetches and stores first, or
+                        // answers the skip (retryable) instead of success.
+                        let merged_value = terminus.finish(merged_value, store_skipped).await?;
+                        return relay_put_finalize_after_forward_failure(
+                            op_manager,
+                            incoming_tx,
+                            key,
+                            merged_value,
+                            upstream_addr,
+                            false,
+                            local_finalize_hop_count,
+                        )
+                        .await;
+                    }
+                    op_manager.release_pending_op_slot(incoming_tx).await;
+                    return Err(OpError::NotificationChannelError(format!(
+                        "send_stream failed: {err}"
+                    )));
                 }
-                op_manager.release_pending_op_slot(incoming_tx).await;
-                return Err(err);
-            }
-        };
 
-        if let Err(err) = conn_manager
-            .send_stream(
-                next_addr,
-                stream_id,
-                bytes::Bytes::from(payload_bytes),
-                None,
-            )
-            .await
-        {
-            tracing::warn!(
-                tx = %incoming_tx,
-                contract = %key,
-                target = %next_addr,
-                %stream_id,
-                error = %err,
-                "PUT relay: send_stream failed during streaming upgrade"
-            );
-            if put_forward_failure_finalizes_locally(
-                may_store_here,
-                hop_overridden,
-                PutForwardFailure::Lost,
-            ) {
-                op_manager.release_pending_op_slot(incoming_tx).await;
-                // A hop that skipped its store fetches and stores first, or
-                // answers the skip (retryable) instead of success.
-                let merged_value = terminus.finish(merged_value, store_skipped).await?;
-                return relay_put_finalize_after_forward_failure(
-                    op_manager,
-                    incoming_tx,
-                    key,
-                    merged_value,
-                    upstream_addr,
-                    false,
-                    local_finalize_hop_count,
-                )
-                .await;
+                tokio::time::timeout(OPERATION_TTL, async move {
+                    // Route through `recv_waiter_reply` so a `PeerDisconnected`
+                    // signal on the waiter channel surfaces as the matching
+                    // `OpError` instead of a bare close (#4313).
+                    ctx.recv_waiter_reply(&mut reply_rx).await
+                })
+                .await
             }
-            op_manager.release_pending_op_slot(incoming_tx).await;
-            return Err(OpError::NotificationChannelError(format!(
-                "send_stream failed: {err}"
-            )));
         }
-
-        tokio::time::timeout(OPERATION_TTL, async move {
-            // Route through `recv_waiter_reply` so a `PeerDisconnected`
-            // signal on the waiter channel surfaces as the matching
-            // `OpError` instead of a bare close (#4313).
-            ctx.recv_waiter_reply(&mut reply_rx).await
-        })
-        .await
     } else {
-        let forward = NetMessage::from(PutMsg::Request {
-            id: incoming_tx,
-            contract: contract.clone(),
-            related_contracts,
-            value: merged_value.clone(),
-            htl: new_htl,
-            skip_list: new_skip_list,
-        });
-        tokio::time::timeout(OPERATION_TTL, ctx.send_to_and_await(next_addr, forward)).await
+        match code_hash_round_trip {
+            Some(rt) => rt,
+            None => {
+                let forward = NetMessage::from(PutMsg::Request {
+                    id: incoming_tx,
+                    contract: contract.clone(),
+                    related_contracts,
+                    value: merged_value.clone(),
+                    htl: new_htl,
+                    skip_list: new_skip_list,
+                });
+                tokio::time::timeout(OPERATION_TTL, ctx.send_to_and_await(next_addr, forward)).await
+            }
+        }
     };
 
     // Release the pending_op_results slot that send_to_and_await
@@ -3421,7 +3782,9 @@ where
     // driver run (reproduced by test_pending_op_results_bounded at
     // 74/461 on the PR branch before this release call was added).
     // Mirrors GET relay's post-send_to_and_await release.
-    op_manager.release_pending_op_slot(incoming_tx).await;
+    if !used_code_hash_round_trip {
+        op_manager.release_pending_op_slot(incoming_tx).await;
+    }
 
     let reply = match round_trip {
         Ok(Ok(reply)) => reply,
@@ -16927,6 +17290,217 @@ mod relay_probe_admission_tests {
             "admitted non-loopback PUT matching own_addr must reply with PUT_RELAY_OVERLOADED_CAUSE \
              to Some(own_addr) (not loopback ContractQueueFull): {:?}",
             *msgs
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_put_hits_for_capable_peer_falls_back_on_need_code_and_skips_pre_floor() {
+        use crate::node::CODE_HASH_FIRST_MIN_VERSION;
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+        use crate::operations::test_utils::MockNetworkBridge;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-put-flow", 2).await;
+        let capable_peer = peers[0].clone();
+        let capable_addr = capable_peer.socket_addr().unwrap();
+        let legacy_peer = peers[1].clone();
+        let legacy_addr = legacy_peer.socket_addr().unwrap();
+
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(capable_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(legacy_addr, Some((0, 2, 168)));
+
+        let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 5, 6, 7];
+        let code = Arc::new(ContractCode::from(wasm));
+        let params = Parameters::from(vec![33]);
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            code.clone(),
+            params.clone(),
+        )));
+        let key = contract.key();
+        let state = WrappedState::new(vec![1, 2, 3, 4]);
+        let own_addr = op_manager.ring.connection_manager.get_own_addr().unwrap();
+
+        // 1. Pre-floor (0.2.168) peer: immediately falls back with zero messages sent.
+        let tx_legacy = Transaction::new::<PutMsg>();
+        let out = try_forward_put_code_hash(
+            &op_manager,
+            tx_legacy,
+            key,
+            &contract,
+            &RelatedContracts::new(),
+            &state,
+            5,
+            &HashSet::new(),
+            &legacy_peer,
+            legacy_addr,
+            own_addr,
+            false,
+        )
+        .await;
+        assert!(matches!(out, CodeHashForwardOutcome::FallbackToFull));
+        assert!(rx.try_recv().is_err());
+
+        // 2. Capable peer replying NeedCode -> FallbackToFull on isolated hop_tx != incoming_tx.
+        let tx_miss = Transaction::new::<PutMsg>();
+        let responder_miss = tokio::spawn(async move {
+            let mut saw_hop_tx = None;
+            while let Some((cb, msg, _target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Put(PutMsg::RequestCodeHash {
+                    id,
+                    key: k,
+                    ..
+                })) = msg
+                {
+                    assert_ne!(id, tx_miss, "RequestCodeHash must use isolated hop_tx");
+                    saw_hop_tx = Some(id);
+                    let need = NetMessage::from(PutMsg::NeedCode {
+                        id,
+                        code_hash: *k.code_hash(),
+                    });
+                    cb.send(crate::node::WaiterReply::Reply(need))
+                        .await
+                        .expect("deliver NeedCode");
+                    break;
+                }
+            }
+            (rx, saw_hop_tx)
+        });
+
+        let out_miss = try_forward_put_code_hash(
+            &op_manager,
+            tx_miss,
+            key,
+            &contract,
+            &RelatedContracts::new(),
+            &state,
+            5,
+            &HashSet::new(),
+            &capable_peer,
+            capable_addr,
+            own_addr,
+            false,
+        )
+        .await;
+        let (mut rx, saw_hop_tx) = responder_miss.await.unwrap();
+        assert!(saw_hop_tx.is_some(), "must have sent RequestCodeHash");
+        assert!(matches!(out_miss, CodeHashForwardOutcome::FallbackToFull));
+
+        // 3. Capable peer replying Response -> RelayRoundTrip(Ok(Ok(PutMsg::Response))).
+        let tx_hit = Transaction::new::<PutMsg>();
+        let responder_hit = tokio::spawn(async move {
+            while let Some((cb, msg, _target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Put(PutMsg::RequestCodeHash {
+                    id,
+                    key: k,
+                    ..
+                })) = msg
+                {
+                    let resp = NetMessage::from(PutMsg::Response {
+                        id,
+                        key: k,
+                        hop_count: 1,
+                    });
+                    cb.send(crate::node::WaiterReply::Reply(resp))
+                        .await
+                        .expect("deliver Response");
+                    break;
+                }
+            }
+            rx
+        });
+
+        let out_hit = try_forward_put_code_hash(
+            &op_manager,
+            tx_hit,
+            key,
+            &contract,
+            &RelatedContracts::new(),
+            &state,
+            5,
+            &HashSet::new(),
+            &capable_peer,
+            capable_addr,
+            own_addr,
+            false,
+        )
+        .await;
+        let mut rx = responder_hit.await.unwrap();
+        assert!(matches!(
+            out_hit,
+            CodeHashForwardOutcome::RelayRoundTrip(Ok(Ok(NetMessage::V1(NetMessageV1::Put(
+                PutMsg::Response { .. }
+            )))))
+        ));
+
+        // 4. Receiver side (`start_relay_put_code_hash`): code miss replies NeedCode.
+        let tx_recv_miss = Transaction::new::<PutMsg>();
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_recv_miss,
+            key,
+            params.clone(),
+            RelatedContracts::new(),
+            state.clone(),
+            5,
+            HashSet::new(),
+            capable_addr,
+        )
+        .await
+        .expect("start_relay_put_code_hash succeeds");
+        let mut saw_need_code = false;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Ok((_cb, msg, target)) = rx.try_recv() {
+            if let (
+                NetMessage::V1(NetMessageV1::Put(PutMsg::NeedCode { id, code_hash: ch })),
+                Some(t),
+            ) = (msg, target)
+            {
+                assert_eq!(id, tx_recv_miss);
+                assert_eq!(ch, *key.code_hash());
+                assert_eq!(t, capable_addr);
+                saw_need_code = true;
+            }
+        }
+        assert!(saw_need_code, "receiver without code must reply NeedCode");
+
+        // 5. Receiver side with cached code + forged params replies PutMsg::Error (not NeedCode).
+        op_manager.cache_recent_code(code);
+        let tx_recv_forged = Transaction::new::<PutMsg>();
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_recv_forged,
+            key,
+            Parameters::from(vec![99]),
+            RelatedContracts::new(),
+            state,
+            5,
+            HashSet::new(),
+            capable_addr,
+        )
+        .await
+        .expect("start_relay_put_code_hash forged returns Ok");
+        let mut saw_error = false;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Ok((_cb, msg, target)) = rx.try_recv() {
+            if let (NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, .. })), Some(t)) =
+                (msg, target)
+            {
+                assert_eq!(id, tx_recv_forged);
+                assert_eq!(t, capable_addr);
+                saw_error = true;
+            }
+        }
+        assert!(
+            saw_error,
+            "forged params with held code must reply PutMsg::Error"
         );
     }
 }

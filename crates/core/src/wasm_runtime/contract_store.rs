@@ -240,6 +240,61 @@ impl ContractStore {
         )))
     }
 
+    /// Look up raw verified WASM bytes directly by `CodeHash`, independent of
+    /// whether any specific `ContractInstanceId` is already indexed (#5707).
+    ///
+    /// Verifies `CodeHash::from_code(code.data()) == *code_hash` before
+    /// returning or caching. If an on-disk `.wasm` blob is corrupted, logs a
+    /// warning, invalidates the cache entry, and returns `None` so callers fall
+    /// back to fetching fresh WASM over the wire.
+    pub fn fetch_code_by_hash_from(
+        contract_cache: &SharedCodeCache,
+        contracts_dir: &std::path::Path,
+        code_hash: &CodeHash,
+    ) -> Option<Arc<ContractCode<'static>>> {
+        if let Some(cached) = contract_cache.get(code_hash) {
+            if CodeHash::from_code(cached.data()) == *code_hash && cached.hash() == code_hash {
+                return Some(cached);
+            }
+            tracing::warn!(
+                code_hash = %code_hash,
+                "Evicting corrupted contract code entry from in-memory code cache"
+            );
+            contract_cache.invalidate(code_hash);
+        }
+
+        let key_path = contracts_dir
+            .join(code_hash.encode())
+            .with_extension("wasm");
+        let (code, _ver) = ContractCode::load_versioned_from_path(&key_path)
+            .map_err(|err| {
+                tracing::debug!(code_hash = %code_hash, "contract code blob not found: {err}");
+                err
+            })
+            .ok()?;
+
+        let actual_hash = CodeHash::from_code(code.data());
+        if actual_hash != *code_hash || code.hash() != code_hash {
+            tracing::warn!(
+                expected = %code_hash,
+                actual = %actual_hash,
+                path = %key_path.display(),
+                "Corrupted contract .wasm blob on disk failed BLAKE3 integrity check"
+            );
+            contract_cache.invalidate(code_hash);
+            return None;
+        }
+
+        let arc = Arc::new(code);
+        contract_cache.insert(*code_hash, arc.clone());
+        Some(arc)
+    }
+
+    /// Fetch verified WASM code by `CodeHash` from this store's cache or disk.
+    pub fn fetch_code_by_hash(&self, code_hash: &CodeHash) -> Option<Arc<ContractCode<'static>>> {
+        Self::fetch_code_by_hash_from(&self.contract_cache, &self.contracts_dir, code_hash)
+    }
+
     /// Check that a contract's key is actually derived from the bytes it ships
     /// with, and refuse it otherwise.
     ///
@@ -2311,6 +2366,68 @@ mod test {
              old dedup probe would have double-charged the shared blob"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_code_by_hash_returns_shared_code_for_unindexed_instance_and_rejects_corrupt_disk_blob()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let shared_index: SharedContractIndex = Arc::new(DashMap::new());
+
+        let mut store = ContractStore::new_with_shared_index(
+            contract_dir.path().into(),
+            1024 * 1024,
+            db,
+            shared_index,
+        )?;
+
+        let shared_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 1, 2, 3, 4];
+        let params1 = Parameters::from(vec![1]);
+        let params2 = Parameters::from(vec![2]);
+        let c1 = WrappedContract::new(Arc::new(ContractCode::from(shared_wasm.clone())), params1);
+        let c2 = WrappedContract::new(
+            Arc::new(ContractCode::from(shared_wasm.clone())),
+            params2.clone(),
+        );
+        let code_hash = *c1.key().code_hash();
+        let key2 = *c2.key();
+
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(c1)))?;
+
+        // Instance 2 is not indexed yet, so fetch_contract returns None, but
+        // fetch_code_by_hash succeeds directly from the shared code blob.
+        assert!(store.fetch_contract(&key2, &params2).is_none());
+        let fetched = store
+            .fetch_code_by_hash(&code_hash)
+            .expect("fetch_code_by_hash must return shared WASM for unindexed instance");
+        assert_eq!(fetched.data(), shared_wasm.as_slice());
+
+        // Cold-cache disk load also works and verifies BLAKE3.
+        store.contract_cache.invalidate(&code_hash);
+        let from_disk = store
+            .fetch_code_by_hash(&code_hash)
+            .expect("disk load must verify BLAKE3 and succeed");
+        assert_eq!(from_disk.data(), shared_wasm.as_slice());
+
+        // Corrupt the on-disk .wasm file and invalidate memory cache:
+        // fetch_code_by_hash must reject the corrupted bytes and return None.
+        let blob_path = contract_dir
+            .path()
+            .join(code_hash.encode())
+            .with_extension("wasm");
+        let mut raw = std::fs::read(&blob_path)?;
+        let last = raw.last_mut().expect("non-empty wasm file");
+        *last ^= 0xFF;
+        std::fs::write(&blob_path, &raw)?;
+        store.contract_cache.invalidate(&code_hash);
+
+        assert!(
+            store.fetch_code_by_hash(&code_hash).is_none(),
+            "corrupted .wasm blob on disk must be rejected by BLAKE3 check"
+        );
         Ok(())
     }
 }

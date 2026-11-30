@@ -19,7 +19,9 @@ use std::{
 
 use dashmap::{DashMap, DashSet};
 use either::Either;
-use freenet_stdlib::prelude::{ContractInstanceId, ContractKey, WrappedState};
+use freenet_stdlib::prelude::{
+    CodeHash, ContractCode, ContractInstanceId, ContractKey, WrappedState,
+};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
@@ -203,6 +205,13 @@ pub(crate) struct OpManager {
     /// Bounded pending-offer registry for hash-before-stream (`OfferState` /
     /// `OfferResponse`) negotiation on large full-state broadcasts (`> 64 KiB`).
     pub stream_offers: Arc<crate::operations::update::stream_offer::StreamOfferRegistry>,
+    /// Shared byte-bounded cache of verified WASM code blobs keyed by `CodeHash`
+    /// (#5707), shared with `RuntimePool`'s `SharedStores::contract_code` so the
+    /// node keeps a single `SOURCE_CODE_CACHE_MAX_BYTES` cache with zero extra
+    /// memory budget. Populated before sending `GetMsg::ResponseCodeHash*`
+    /// upstream and after verifying fetched WASM so immediate single-hop
+    /// `GetMsg::FetchCode` and `PutMsg::RequestCodeHash` lookups hit O(1).
+    pub(crate) contract_code_cache: crate::wasm_runtime::SharedCodeCache,
     /// Originator target lists awaiting the fan-out they belong to (#5147).
     ///
     /// Written by `update_contract` immediately before the apply enters the
@@ -437,6 +446,7 @@ impl Clone for OpManager {
             interest_manager: self.interest_manager.clone(),
             broadcast_dedup_cache: self.broadcast_dedup_cache.clone(),
             stream_offers: self.stream_offers.clone(),
+            contract_code_cache: self.contract_code_cache.clone(),
             broadcast_coverage: self.broadcast_coverage.clone(),
             broadcast_spacing: self.broadcast_spacing.clone(),
             verify_soon: self.verify_soon.clone(),
@@ -880,6 +890,9 @@ impl OpManager {
             broadcast_dedup_cache: Arc::new(crate::operations::update::BroadcastDedupCache::new()),
             stream_offers: Arc::new(
                 crate::operations::update::stream_offer::StreamOfferRegistry::new(),
+            ),
+            contract_code_cache: crate::wasm_runtime::new_code_cache(
+                crate::contract::executor::SOURCE_CODE_CACHE_MAX_BYTES,
             ),
             broadcast_coverage: Arc::new(
                 crate::ring::broadcast_coverage::BroadcastCoverageStore::new(),
@@ -1931,6 +1944,67 @@ impl OpManager {
             .send_to_handler_fire_and_forget_prioritized(ev, priority)
         {
             tracing::warn!(error = %e, "failed to send fire-and-forget event to contract handler");
+        }
+    }
+
+    /// Cache a verified `ContractCode` blob in the shared `contract_code_cache`
+    /// keyed by its BLAKE3 `CodeHash` (#5707).
+    ///
+    /// Callers must only pass verified code whose bytes hash to `*code.hash()`.
+    pub(crate) fn cache_recent_code(&self, code: Arc<ContractCode<'static>>) {
+        let code_hash = *code.hash();
+        debug_assert_eq!(
+            CodeHash::from_code(code.data()),
+            code_hash,
+            "cache_recent_code called with unverified ContractCode"
+        );
+        self.contract_code_cache.insert(code_hash, code);
+    }
+
+    /// Look up verified WASM bytes for `code_hash` locally (#5707): checks
+    /// `contract_code_cache` first (O(1), lock-free, shared with `ContractStore`),
+    /// then falls back to `ContractHandlerEvent::FetchCodeByHash` at
+    /// `Priority::NetworkRelay`.
+    pub(crate) async fn lookup_local_code(
+        &self,
+        code_hash: CodeHash,
+    ) -> Option<Arc<ContractCode<'static>>> {
+        if let Some(cached) = self.contract_code_cache.get(&code_hash) {
+            if CodeHash::from_code(cached.data()) == code_hash && *cached.hash() == code_hash {
+                return Some(cached);
+            }
+            self.contract_code_cache.invalidate(&code_hash);
+        }
+        match self
+            .notify_contract_handler_relay(ContractHandlerEvent::FetchCodeByHash { code_hash })
+            .await
+        {
+            Ok(ContractHandlerEvent::FetchCodeByHashResponse { code }) => {
+                if let Some(ref c) = code
+                    && CodeHash::from_code(c.data()) == code_hash
+                    && *c.hash() == code_hash
+                {
+                    self.contract_code_cache.insert(code_hash, c.clone());
+                    return code;
+                }
+                None
+            }
+            Ok(other) => {
+                tracing::warn!(
+                    code_hash = %code_hash,
+                    response = %other,
+                    "Unexpected response to FetchCodeByHash"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::debug!(
+                    code_hash = %code_hash,
+                    error = %error,
+                    "FetchCodeByHash query failed"
+                );
+                None
+            }
         }
     }
 

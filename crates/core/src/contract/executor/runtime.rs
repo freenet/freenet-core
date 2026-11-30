@@ -294,6 +294,14 @@ impl ContractExecutor for Executor<Runtime> {
         self.runtime.registered_delegate_params(key)
     }
 
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        use crate::wasm_runtime::ContractStoreBridge;
+        self.runtime.fetch_code_by_hash(code_hash)
+    }
+
     async fn fetch_contract(
         &mut self,
         key: ContractKey,
