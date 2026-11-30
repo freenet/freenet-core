@@ -2509,9 +2509,16 @@ mod routing_dataset_call_site_pins {
         // through the decision function with the stored-here and override
         // inputs: four lost-forward sites (waiter registration, stream send,
         // send/recv error, timeout), the overload arm and the other-error arm.
+        // The stored-here input is `may_store_here`: this hop stored, or it
+        // skipped its store for missing related state and stores before it
+        // answers as the storer (`terminus.finish`).
+        assert!(
+            relay.contains("letmay_store_here=stored_here||store_skipped.is_some();"),
+            "may_store_here must be derived from stored_here"
+        );
         assert_eq!(
             relay
-                .matches("put_forward_failure_finalizes_locally(stored_here,hop_overridden,")
+                .matches("put_forward_failure_finalizes_locally(may_store_here,hop_overridden,")
                 .count(),
             6,
             "each forward-failure arm and both downstream-error arms of drive_relay_put \
