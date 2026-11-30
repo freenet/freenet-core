@@ -3784,8 +3784,13 @@ mod tests {
         let mut node = build_simple_node("pt-mixed-version").await;
         let key = make_contract_key(11);
         host_locally(&node.op_manager, &key);
+        let pre_floor_version = (
+            crate::node::PLUMTREE_MIN_VERSION.0,
+            crate::node::PLUMTREE_MIN_VERSION.1,
+            crate::node::PLUMTREE_MIN_VERSION.2 - 1,
+        );
         let (pk_old, addr_old, pkl_old) =
-            add_connected_peer(&node.op_manager, 28191, 0.1, Some((0, 2, 168)));
+            add_connected_peer(&node.op_manager, 28191, 0.1, Some(pre_floor_version));
         let (pk_new, addr_new, pkl_new) = add_connected_peer(
             &node.op_manager,
             28192,
@@ -4122,8 +4127,13 @@ mod tests {
             0.1,
             Some(crate::node::PLUMTREE_MIN_VERSION),
         );
+        let pre_floor_version = (
+            crate::node::PLUMTREE_MIN_VERSION.0,
+            crate::node::PLUMTREE_MIN_VERSION.1,
+            crate::node::PLUMTREE_MIN_VERSION.2 - 1,
+        );
         let (pk_old, addr_old, _) =
-            add_connected_peer(&node.op_manager, 28402, 0.2, Some((0, 2, 168)));
+            add_connected_peer(&node.op_manager, 28402, 0.2, Some(pre_floor_version));
         advertise_cohost(&node.op_manager, &pk_a, &key_low);
         advertise_cohost(&node.op_manager, &pk_a, &key_high);
         advertise_cohost(&node.op_manager, &pk_old, &key_low);

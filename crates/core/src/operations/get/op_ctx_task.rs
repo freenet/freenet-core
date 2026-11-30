@@ -16177,6 +16177,11 @@ mod code_hash_first_get_tests {
         let capable_addr = peers[0].socket_addr().unwrap();
         let legacy_addr = peers[1].socket_addr().unwrap();
 
+        let pre_floor_version = (
+            CODE_HASH_FIRST_MIN_VERSION.0,
+            CODE_HASH_FIRST_MIN_VERSION.1,
+            CODE_HASH_FIRST_MIN_VERSION.2 - 1,
+        );
         op_manager
             .ring
             .connection_manager
@@ -16184,7 +16189,7 @@ mod code_hash_first_get_tests {
         op_manager
             .ring
             .connection_manager
-            .record_remote_version(legacy_addr, Some((0, 2, 168)));
+            .record_remote_version(legacy_addr, Some(pre_floor_version));
 
         let (container, key, code) = clean_contract(1);
         let tx_new = Transaction::new::<GetMsg>();
@@ -16229,11 +16234,13 @@ mod code_hash_first_get_tests {
                 assert_eq!(params.as_ref(), &[1]);
                 assert_eq!(hop_count, 2);
             }
-            other => panic!("expected ResponseCodeHash for >= 0.2.169 peer, got {other:?}"),
+            other => panic!(
+                "expected ResponseCodeHash for >= CODE_HASH_FIRST_MIN_VERSION peer, got {other:?}"
+            ),
         }
 
         // Non-WASM synthetic contract must fall back to legacy GetMsg::Response even
-        // for a >= 0.2.169-capable peer so relays never send uncacheable ResponseCodeHash.
+        // for a CODE_HASH_FIRST_MIN_VERSION-capable peer so relays never send uncacheable ResponseCodeHash.
         let non_wasm_code = Arc::new(ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]));
         let non_wasm_container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(
             WrappedContract::new(non_wasm_code, Parameters::from(vec![2])),
@@ -16265,7 +16272,7 @@ mod code_hash_first_get_tests {
             "non-WASM contract must emit legacy GetMsg::Response, got {sent_non_wasm:?}"
         );
 
-        // Pre-floor (0.2.168) peer must receive legacy GetMsg::Response with full contract.
+        // Pre-floor peer must receive legacy GetMsg::Response with full contract.
         let tx_old = Transaction::new::<GetMsg>();
         relay_send_found(
             &op_manager,
@@ -16307,7 +16314,7 @@ mod code_hash_first_get_tests {
                     code.data()
                 );
             }
-            other => panic!("expected legacy GetMsg::Response for 0.2.168 peer, got {other:?}"),
+            other => panic!("expected legacy GetMsg::Response for pre-floor peer, got {other:?}"),
         }
     }
 

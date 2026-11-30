@@ -418,18 +418,18 @@ Current wire-gated floors:
   `FetchCode`, `CodeResponse`, `CodeResponseStreaming`, `PutMsg::RequestCodeHash`,
   and `PutMsg::NeedCode`).
 
-  Set to **`(0, 2, 169)`**, the release intended to first ship the appended
+  Set to **`(0, 2, 170)`**, the release intended to first ship the appended
   `GetMsg` (indices 5..=9) and `PutMsg` (indices 9..=10) variants and their
-  handlers.
+  handlers (`v0.2.169` shipped from `023ddfb50` prior to `#6468`).
 
   Guarded by the marker `CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)>`
   (currently `None`), checked by
   `connection_manager.rs::code_hash_first_floor_tracks_the_shipping_release`.
-  When a release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails
+  When a release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails
   until the releaser explicitly chooses:
 
   - **this release carries code-hash-first** -> set
-    `CODE_HASH_FIRST_SHIPPED_IN = Some((0, 2, 169))` and freeze both; or
+    `CODE_HASH_FIRST_SHIPPED_IN = Some((0, 2, 170))` and freeze both; or
   - **it does not** -> raise `CODE_HASH_FIRST_MIN_VERSION` to the release that
     will.
 
@@ -441,16 +441,17 @@ Current wire-gated floors:
   broadcast tree pruning via `UpdateMsg::BroadcastPrune` and
   `UpdateMsg::BroadcastGraft`, indices 8 and 9).
 
-  Set to **`(0, 2, 169)`**, the release intended to first ship the variants.
+  Set to **`(0, 2, 170)`**, the release intended to first ship the variants
+  (`v0.2.169` shipped from `023ddfb50` prior to `#6471`).
 
   Guarded by the marker `PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)>`
   (currently `None`), checked by
   `connection_manager.rs::plumtree_floor_tracks_the_shipping_release`. When a
-  release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails until the
+  release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails until the
   releaser explicitly chooses:
 
   - **this release carries Plumtree** -> set
-    `PLUMTREE_SHIPPED_IN = Some((0, 2, 169))` and freeze both; or
+    `PLUMTREE_SHIPPED_IN = Some((0, 2, 170))` and freeze both; or
   - **it does not** -> raise `PLUMTREE_MIN_VERSION` to the release that will.
 
   `plumtree_floor_stays_above_every_release_without_the_variants` is the

@@ -5361,7 +5361,7 @@ mod tests {
 
     #[test]
     fn code_hash_first_floor_stays_above_every_release_without_the_variants() {
-        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 168);
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 169);
         assert!(
             crate::node::CODE_HASH_FIRST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
             "CODE_HASH_FIRST_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
@@ -5380,10 +5380,10 @@ mod tests {
         );
 
         let pre_floor = make_addr(9422);
-        cm.record_remote_version(pre_floor, Some((0, 2, 168)));
+        cm.record_remote_version(pre_floor, Some((0, 2, 169)));
         assert!(
             !cm.supports_plumtree(pre_floor),
-            "0.2.168 does not carry BroadcastPrune/BroadcastGraft and must fail closed"
+            "0.2.169 does not carry BroadcastPrune/BroadcastGraft and must fail closed"
         );
 
         let at_floor = make_addr(9423);
@@ -5400,16 +5400,18 @@ mod tests {
             "versions above floor must be accepted"
         );
 
+        let floor = crate::node::PLUMTREE_MIN_VERSION;
+        let override_floor = (floor.0, floor.1, floor.2 + 1);
         let mut cm_override = make_connection_manager(Some(make_addr(9430)), 1, 10, false);
-        cm_override.plumtree_floor_override = Some((0, 2, 171));
+        cm_override.plumtree_floor_override = Some(override_floor);
         let below_override = make_addr(9431);
-        cm_override.record_remote_version(below_override, Some((0, 2, 170)));
+        cm_override.record_remote_version(below_override, Some(floor));
         assert!(
             !cm_override.supports_plumtree(below_override),
             "version below floor override must fail closed"
         );
         let at_override = make_addr(9432);
-        cm_override.record_remote_version(at_override, Some((0, 2, 171)));
+        cm_override.record_remote_version(at_override, Some(override_floor));
         assert!(
             cm_override.supports_plumtree(at_override),
             "version at floor override must be accepted"
@@ -5473,7 +5475,7 @@ mod tests {
 
     #[test]
     fn plumtree_floor_stays_above_every_release_without_the_variants() {
-        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 168);
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 169);
         assert!(
             crate::node::PLUMTREE_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
             "PLUMTREE_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",

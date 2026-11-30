@@ -1288,7 +1288,7 @@ pub(crate) const CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)> = None;
 /// decode failure. Fail-closed on unknown or pre-floor versions; fallback is
 /// legacy full-contract `GetMsg::Response`/`ResponseStreaming` and
 /// `PutMsg::Request`/`RequestStreaming`.
-pub(crate) const CODE_HASH_FIRST_MIN_VERSION: (u8, u8, u16) = (0, 2, 169);
+pub(crate) const CODE_HASH_FIRST_MIN_VERSION: (u8, u8, u16) = (0, 2, 170);
 
 /// Pure version gate for code-hash-first GET/PUT: `true` iff `remote` is known
 /// (`Some`) and at least `floor`. Fail-closed on `None`.
@@ -1315,7 +1315,7 @@ pub(crate) const PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)> = None;
 /// Below this floor, a peer has no variant indices 8 and 9 on `UpdateMsg` and
 /// would close the connection on bincode decode failure. Fail-closed on unknown
 /// or pre-floor versions; fallback is eager mesh broadcast.
-pub(crate) const PLUMTREE_MIN_VERSION: (u8, u8, u16) = (0, 2, 169);
+pub(crate) const PLUMTREE_MIN_VERSION: (u8, u8, u16) = (0, 2, 170);
 
 /// Pure version gate for Plumtree: `true` iff `remote` is known (`Some`) and
 /// at least `floor`. Fail-closed on `None`.
