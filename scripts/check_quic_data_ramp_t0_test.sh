@@ -403,21 +403,26 @@ VALIDATE_STEP="Check the QUIC data ramp start is near now"
 validate_job="$(job_block "$RELEASE_YML" validate)"
 validate_step="$(printf '%s\n' "$validate_job" | step_block "$VALIDATE_STEP")"
 expect "release.yml's validate job has the check step" "$(nonempty "$validate_step")"
-exact "the validate step runs the check on the resolved version and run mode, and nothing else" \
+exact "the validate step runs the check on the resolved version, run mode, and ship commit files, and nothing else" \
     "$(printf '%s\n' "$validate_step" | code_lines)" \
     '      - name: Check the QUIC data ramp start is near now
         env:
           RELEASE_VERSION: ${{ steps.validate.outputs.version }}
           RELEASE_LIVE: ${{ steps.mode.outputs.live }}
+          SHIP_POLICY: ${{ steps.ship.outputs.ship_policy }}
+          SHIP_CARGO_TOML: ${{ steps.ship.outputs.ship_cargo_toml }}
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/check_quic_data_ramp_t0.sh --version "$RELEASE_VERSION" --live "$RELEASE_LIVE"'
+        run: bash scripts/check_quic_data_ramp_t0.sh --version "$RELEASE_VERSION" --live "$RELEASE_LIVE" --policy "$SHIP_POLICY" --cargo-toml "$SHIP_CARGO_TOML"'
 no_continue_on_error "release.yml's validate job" "$validate_job"
-order="$(printf '%s\n' "$validate_job" | grep -nxE '        id: (mode|validate)|      - name: '"$VALIDATE_STEP" | cut -d: -f1 | tr '\n' ' ')"
-read -r first second third <<< "$order"
-if [[ -n "${third:-}" && "$third" -gt "$first" && "$third" -gt "$second" ]]; then
-    expect "the check runs after the mode and version are resolved" yes
+mode_line="$(printf '%s\n' "$validate_job" | grep -nxF '        id: mode' | cut -d: -f1 | head -1)"
+validate_line="$(printf '%s\n' "$validate_job" | grep -nxF '        id: validate' | cut -d: -f1 | head -1)"
+ship_line="$(printf '%s\n' "$validate_job" | grep -nxF '        id: ship' | cut -d: -f1 | head -1)"
+check_line="$(printf '%s\n' "$validate_job" | grep -nxF "      - name: $VALIDATE_STEP" | cut -d: -f1 | head -1)"
+if [[ -n "$mode_line" && -n "$validate_line" && -n "$ship_line" && -n "$check_line" \
+    && "$check_line" -gt "$mode_line" && "$check_line" -gt "$validate_line" && "$check_line" -gt "$ship_line" ]]; then
+    expect "the check runs after the mode, version, and ship commit are resolved" yes
 else
-    expect "the check runs after the mode and version are resolved (lines: $order)" no
+    expect "the check runs after the mode, version, and ship commit are resolved (mode=$mode_line validate=$validate_line ship=$ship_line check=$check_line)" no
 fi
 
 # cross-compile.yml's attach-to-release job checks again, live on the tag's
