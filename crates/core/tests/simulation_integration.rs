@@ -20238,6 +20238,11 @@ fn run_5147_arm_with(
         } else {
             sim.disable_broadcast_target_list();
         }
+        // Keep Plumtree (#6471) off in both arms so this A/B test isolates
+        // #5147 target-list suppression against a flat-fanout control arm;
+        // otherwise Plumtree prunes redundant clique legs in control and breaks
+        // the 5% leg-accounting conservation check.
+        sim.disable_plumtree();
         // Applied to BOTH arms when set, so it is not a difference between
         // them: the control arm's sender exclusion stays off regardless,
         // because it is gated with the target list.
