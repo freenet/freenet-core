@@ -98,6 +98,29 @@ pub(super) const RABBIT_SVG_PATH: &str = concat!(
     "C336.189 206.817 360.536 207.763 375.000 209.596",
 );
 
+/// Wrap a dashboard HTML page with anti-framing and MIME-sniffing headers so
+/// the local/hosted status UI (including the secret import modal) cannot be
+/// embedded in a cross-origin iframe.
+fn dashboard_html_response(body: String) -> impl IntoResponse {
+    (
+        [
+            (
+                axum::http::header::X_FRAME_OPTIONS,
+                axum::http::HeaderValue::from_static("DENY"),
+            ),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Html(body),
+    )
+}
+
 /// Handler for `GET /` — returns a self-contained HTML dashboard.
 ///
 /// The hosted-mode flag is read tolerantly: a composition without it is not a
@@ -107,24 +130,24 @@ pub(super) async fn homepage(
     hosted_mode: Option<axum::Extension<crate::server::HostedMode>>,
 ) -> impl IntoResponse {
     let hosted = hosted_mode.is_some_and(|axum::Extension(h)| h.0);
-    Html(homepage_html_for(network_status::get_snapshot(), hosted))
+    dashboard_html_response(homepage_html_for(network_status::get_snapshot(), hosted))
 }
 
 /// Handler for `GET /peer/{address}` — returns a detail page for a single peer.
 pub(super) async fn peer_detail(Path(address): Path<String>) -> impl IntoResponse {
-    Html(peer_detail_html(&address))
+    dashboard_html_response(peer_detail_html(&address))
 }
 
 /// Handler for `GET /routing` — the network-wide routing model page.
 pub(super) async fn routing() -> impl IntoResponse {
-    Html(routing_html())
+    dashboard_html_response(routing_html())
 }
 
 /// Per-contract detail page (#5369). Accepts either the full `ContractKey`
 /// encoding or the `ContractInstanceId`, because the dashboard's own cards key
 /// on different ones and an operator pasting either should land somewhere.
 pub(super) async fn contract_detail(Path(key): Path<String>) -> impl IntoResponse {
-    Html(contract_detail_html(&key))
+    dashboard_html_response(contract_detail_html(&key))
 }
 
 #[cfg(test)]
@@ -6192,5 +6215,64 @@ mod tests {
     fn ban_list_card_omits_when_snap_is_none() {
         let html = build_ban_list_card(&None);
         assert!(html.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dashboard_html_routes_set_anti_framing_headers() {
+        use axum::http::header::{
+            CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+        };
+
+        let responses = [
+            ("/", homepage(None).await.into_response()),
+            (
+                "/peer/127.0.0.1:31337",
+                peer_detail(Path("127.0.0.1:31337".into()))
+                    .await
+                    .into_response(),
+            ),
+            ("/routing", routing().await.into_response()),
+            (
+                "/contract/test-key",
+                contract_detail(Path("test-key".into()))
+                    .await
+                    .into_response(),
+            ),
+        ];
+
+        for (route, resp) in responses {
+            assert_eq!(
+                resp.headers()
+                    .get(X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY"),
+                "{route} must set X-Frame-Options: DENY"
+            );
+            let csp = resp
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                csp.contains("frame-ancestors 'none'"),
+                "{route} must set CSP frame-ancestors 'none' (got {csp:?})"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "{route} must set X-Content-Type-Options: nosniff"
+            );
+            let ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ct.starts_with("text/html"),
+                "{route} must preserve text/html content-type (got {ct:?})"
+            );
+        }
     }
 }

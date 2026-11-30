@@ -1189,6 +1189,12 @@ impl Drop for DisconnectOnDrop {
     }
 }
 
+/// Capacity for one-shot internal HTTP helper callback channels
+/// (`is_locally_known` and `ensure_contract_cached`). Each helper performs a
+/// single `NewId` handshake followed by one `Result`, so 4 slots give ample
+/// headroom while keeping the channel bounded.
+const ONE_SHOT_CALLBACK_CAPACITY: usize = 4;
+
 /// Whether the local node already has `instance_id` in its contract store /
 /// hosting cache, or holds an active subscription to it.
 ///
@@ -1241,11 +1247,12 @@ pub(super) async fn is_locally_known(
 ) -> bool {
     use freenet_stdlib::client_api::{NodeDiagnosticsConfig, NodeQuery, QueryResponse};
 
-    let (response_sender, mut response_recv) = mpsc::unbounded_channel();
+    let (response_sender, mut response_recv) = mpsc::channel(ONE_SHOT_CALLBACK_CAPACITY);
     if request_sender
         .send(ClientConnection::NewConnection {
             callbacks: response_sender,
             assigned_token: None,
+            evict: None,
         })
         .await
         .is_err()
@@ -1615,11 +1622,12 @@ pub(super) async fn ensure_contract_cached(
     assigned_token: Option<(AuthToken, ContractInstanceId)>,
     cache: &WebappCache,
 ) -> Result<(), WebSocketApiError> {
-    let (response_sender, mut response_recv) = mpsc::unbounded_channel();
+    let (response_sender, mut response_recv) = mpsc::channel(ONE_SHOT_CALLBACK_CAPACITY);
     request_sender
         .send(ClientConnection::NewConnection {
             callbacks: response_sender,
             assigned_token,
+            evict: None,
         })
         .await
         .map_err(|err| WebSocketApiError::NodeError {
@@ -4303,7 +4311,7 @@ mod tests {
         let _callbacks = match new_conn {
             ClientConnection::NewConnection { callbacks, .. } => {
                 callbacks
-                    .send(HostCallbackResult::NewId {
+                    .try_send(HostCallbackResult::NewId {
                         id: crate::client_events::ClientId::next(),
                     })
                     .expect("callback receiver live for query NewId");
@@ -4695,7 +4703,7 @@ mod tests {
         };
         let callbacks = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
@@ -4775,7 +4783,7 @@ mod tests {
         };
         let callbacks = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {
@@ -4882,7 +4890,7 @@ mod tests {
              request must issue its own GET",
         );
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
@@ -5812,7 +5820,7 @@ mod tests {
         };
         let callbacks = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {
@@ -6705,7 +6713,7 @@ mod tests {
             other => panic!("local-known query must open with NewConnection, got: {other:?}"),
         };
         callbacks
-            .send(HostCallbackResult::NewId {
+            .try_send(HostCallbackResult::NewId {
                 id: crate::client_events::ClientId::next(),
             })
             .expect("callback receiver live for query NewId");
@@ -6744,7 +6752,7 @@ mod tests {
         let query_id = client_id;
         // The reply rides the SAME `callbacks` sender the handler reads.
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: query_id,
                 result: Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(
                     build_reply(query_id),
@@ -6822,7 +6830,7 @@ mod tests {
     async fn expect_fetch_pair_holding_callbacks(
         rx: &mut tokio::sync::mpsc::Receiver<ClientConnection>,
         instance_id: ContractInstanceId,
-    ) -> tokio::sync::mpsc::UnboundedSender<HostCallbackResult> {
+    ) -> tokio::sync::mpsc::Sender<HostCallbackResult> {
         let new_conn = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
             .expect("handler must send NewConnection when a refresh is due")
@@ -6832,7 +6840,7 @@ mod tests {
             other => panic!("first message must be NewConnection, got: {other:?}"),
         };
         callbacks
-            .send(HostCallbackResult::NewId {
+            .try_send(HostCallbackResult::NewId {
                 id: crate::client_events::ClientId::next(),
             })
             .expect("callback receiver must be live while handler awaits NewId");
@@ -7020,7 +7028,7 @@ mod tests {
             other => panic!("expected NewConnection, got: {other:?}"),
         };
         callbacks
-            .send(HostCallbackResult::NewId {
+            .try_send(HostCallbackResult::NewId {
                 id: crate::client_events::ClientId::next(),
             })
             .expect("callback receiver live");
@@ -7036,7 +7044,7 @@ mod tests {
             other => panic!("expected Get request, got: {other:?}"),
         }
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {
@@ -7163,13 +7171,13 @@ mod tests {
             other => panic!("expected NewConnection, got: {other:?}"),
         };
         callbacks
-            .send(HostCallbackResult::NewId {
+            .try_send(HostCallbackResult::NewId {
                 id: crate::client_events::ClientId::next(),
             })
             .expect("callback receiver live");
         let _get = rx.recv().await.expect("Get must follow NewConnection");
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {

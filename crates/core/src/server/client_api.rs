@@ -42,7 +42,7 @@ use super::{
 /// and notifications can never show on mobile (where the page-level
 /// `Notification` constructor is unsupported). `worker-src 'self'` is the
 /// minimal directive that permits the same-origin worker.
-const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'";
+const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
 
 /// The notification service worker, served at `/freenet-notify-sw.js`. See the
 /// file header for why a service worker is required: mobile browsers reject the
@@ -290,7 +290,7 @@ fn insert_origin_contract_with_cap(
 pub struct HttpClientApi {
     pub(crate) origin_contracts: OriginContractMap,
     proxy_server_request: mpsc::Receiver<ClientConnection>,
-    response_channels: HashMap<ClientId, mpsc::UnboundedSender<HostCallbackResult>>,
+    response_channels: HashMap<ClientId, mpsc::Sender<HostCallbackResult>>,
     /// Per-node route to the executor for the hosted-mode export endpoint
     /// (P3-live of #4381). Shared (same `Arc`) with the router's `Extension`;
     /// the node fills it at startup via `set_op_manager`.
@@ -1288,11 +1288,26 @@ impl ClientEventsProxy for HttpClientApi {
                     ClientConnection::NewConnection {
                         callbacks,
                         assigned_token,
+                        evict,
                     } => {
                         let cli_id = ClientId::next();
-                        callbacks
-                            .send(HostCallbackResult::NewId { id: cli_id })
-                            .map_err(|_e| ErrorKind::NodeUnavailable)?;
+                        if callbacks
+                            .try_send(HostCallbackResult::NewId { id: cli_id })
+                            .is_err()
+                        {
+                            // HTTP client aborted before ID assignment. Skip registration
+                            // and continue rather than returning an error, so transient
+                            // aborts cannot trip `MAX_CONSECUTIVE_TRANSIENT_ERRORS` and
+                            // terminate the HTTP proxy slot (#3479).
+                            if let Some(tok) = evict {
+                                tok.cancel();
+                            }
+                            tracing::debug!(
+                                %cli_id,
+                                "NewConnection callback closed or full -- HTTP client disconnected before ID assignment"
+                            );
+                            continue;
+                        }
                         if let Some((assigned_token, contract)) = assigned_token {
                             let origin = OriginContract::new(contract, cli_id);
                             insert_origin_contract(
@@ -1361,11 +1376,23 @@ impl ClientEventsProxy for HttpClientApi {
                     .map_err(|err| matches!(err.kind(), ErrorKind::Disconnect))
                     .err()
                     .unwrap_or(false);
-                if ch.send(HostCallbackResult::Result { id, result }).is_ok() && !should_rm {
-                    // still alive connection, keep it
-                    self.response_channels.insert(id, ch);
-                } else {
-                    tracing::info!("dropped connection to client #{id}");
+                match ch.try_send(HostCallbackResult::Result { id, result }) {
+                    Ok(()) if !should_rm => {
+                        // still alive connection, keep it
+                        self.response_channels.insert(id, ch);
+                    }
+                    Ok(()) => {
+                        tracing::info!("dropped connection to client #{id}");
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(
+                            client_id = %id,
+                            "Dropping slow HTTP client whose response queue is full"
+                        );
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::info!("dropped connection to client #{id}");
+                    }
                 }
             } else {
                 tracing::warn!("client: {id} not found");
@@ -1464,10 +1491,11 @@ mod tests {
         const N: usize = 25;
         let mut keep_open = vec![];
         for _ in 0..N {
-            let (cb_tx, mut cb_rx) = mpsc::unbounded_channel();
+            let (cb_tx, mut cb_rx) = mpsc::channel(4);
             tx.send(ClientConnection::NewConnection {
                 callbacks: cb_tx,
                 assigned_token: None,
+                evict: None,
             })
             .await
             .unwrap();
@@ -2542,7 +2570,7 @@ mod tests {
                         ClientConnection::NewConnection { callbacks, .. } => {
                             new_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let id = ClientId::next();
-                            if callbacks.send(HostCallbackResult::NewId { id }).is_ok() {
+                            if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
                                 clients.insert(id, callbacks);
                             }
                         }
@@ -2552,7 +2580,7 @@ mod tests {
                             };
                             if let ClientRequest::ContractOp(ContractRequest::Get { .. }) = *req {
                                 let _sent = callbacks
-                                    .send(HostCallbackResult::Result {
+                                    .try_send(HostCallbackResult::Result {
                                         id: client_id,
                                         result: Ok(HostResponse::ContractResponse(
                                             ContractResponse::GetResponse {
@@ -3366,7 +3394,7 @@ mod tests {
                 match msg {
                     ClientConnection::NewConnection { callbacks, .. } => {
                         let id = ClientId::next();
-                        if callbacks.send(HostCallbackResult::NewId { id }).is_ok() {
+                        if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
                             clients.insert(id, callbacks);
                         }
                     }
@@ -3376,7 +3404,7 @@ mod tests {
                         };
                         if let ClientRequest::ContractOp(ContractRequest::Get { .. }) = *req {
                             let _sent = callbacks
-                                .send(HostCallbackResult::Result {
+                                .try_send(HostCallbackResult::Result {
                                     id: client_id,
                                     result: Ok(HostResponse::ContractResponse(
                                         ContractResponse::GetResponse {
@@ -3670,6 +3698,7 @@ mod tests {
                     ClientConnection::NewConnection {
                         callbacks,
                         assigned_token,
+                        ..
                     } => {
                         let id = ClientId::next();
                         if let Some((tok, contract)) = assigned_token {
@@ -3679,7 +3708,7 @@ mod tests {
                                 OriginContract::new(contract, id),
                             );
                         }
-                        if callbacks.send(HostCallbackResult::NewId { id }).is_ok() {
+                        if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
                             clients.insert(id, callbacks);
                         }
                     }
@@ -3689,7 +3718,7 @@ mod tests {
                         {
                             gets_seen_node.fetch_add(1, Ordering::SeqCst);
                             let _sent = callbacks
-                                .send(HostCallbackResult::Result {
+                                .try_send(HostCallbackResult::Result {
                                     id: client_id,
                                     result: Ok(HostResponse::ContractResponse(
                                         ContractResponse::NotFound { instance_id: key },
@@ -3790,7 +3819,7 @@ mod tests {
                 match msg {
                     ClientConnection::NewConnection { callbacks, .. } => {
                         let id = ClientId::next();
-                        if callbacks.send(HostCallbackResult::NewId { id }).is_ok() {
+                        if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
                             clients.insert(id, callbacks);
                         }
                     }
@@ -3799,7 +3828,7 @@ mod tests {
                             && let Some(callbacks) = clients.get(&client_id)
                         {
                             let _sent = callbacks
-                                .send(HostCallbackResult::Result {
+                                .try_send(HostCallbackResult::Result {
                                     id: client_id,
                                     result: Ok(HostResponse::ContractResponse(
                                         ContractResponse::GetResponse {
@@ -3934,6 +3963,203 @@ mod tests {
             map.len() <= CAP,
             "origin_contracts exceeded hard cap {CAP}: {}",
             map.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_routes_in_router_set_anti_framing_headers() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let origin_contracts: OriginContractMap = Arc::new(DashMap::new());
+        let cache_root = tempfile::tempdir().unwrap();
+        let (_api, router) = HttpClientApi::as_router_with_origin_contracts(
+            &"127.0.0.1:0".parse().unwrap(),
+            origin_contracts,
+            crate::contract::user_input::pending_prompts(),
+            cache_root.path().to_path_buf(),
+        );
+
+        for uri in [
+            "/",
+            "/peer/127.0.0.1:31337",
+            "/routing",
+            "/contract/4k8g1kL2bK3jH5mN7pQ9rS2tU4vW6xY8zA1bC3dE5fG7",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "localhost:7509")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "dashboard {uri} must render");
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY"),
+                "dashboard {uri} must set X-Frame-Options: DENY"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("frame-ancestors 'none'"),
+                "dashboard {uri} must set CSP frame-ancestors 'none'"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "dashboard {uri} must set X-Content-Type-Options: nosniff"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_page_csp_forbids_framing() {
+        assert!(
+            SHELL_PAGE_CSP.contains("frame-ancestors 'none'"),
+            "SHELL_PAGE_CSP must set frame-ancestors 'none': {SHELL_PAGE_CSP}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_api_send_drops_slow_reader_without_blocking() {
+        use crate::client_events::ClientEventsProxy;
+        use std::time::Duration;
+
+        let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+
+        // 1. Slow reader whose bounded response queue fills up.
+        let slow_id = ClientId::next();
+        let (cb_tx, mut cb_rx) = mpsc::channel::<HostCallbackResult>(2);
+        api.response_channels.insert(slow_id, cb_tx);
+
+        for _ in 0..2 {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                api.send(slow_id, Ok(HostResponse::Ok)),
+            )
+            .await
+            .expect("send within capacity must not block")
+            .expect("send must succeed");
+            assert!(api.response_channels.contains_key(&slow_id));
+        }
+
+        // 3rd send hits a full queue: returns promptly without blocking and evicts client.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            api.send(slow_id, Ok(HostResponse::Ok)),
+        )
+        .await
+        .expect("full HTTP response queue must not block proxy send")
+        .expect("evicting slow reader must not error proxy");
+        assert!(
+            !api.response_channels.contains_key(&slow_id),
+            "slow HTTP client must be removed from response_channels on Full"
+        );
+        assert!(cb_rx.recv().await.is_some());
+        assert!(cb_rx.recv().await.is_some());
+        assert!(
+            cb_rx.recv().await.is_none(),
+            "evicted HTTP client receiver must observe closure after draining"
+        );
+
+        // 2. Closed receiver drops entry cleanly without erroring proxy.
+        let closed_id = ClientId::next();
+        let (closed_tx, closed_rx) = mpsc::channel::<HostCallbackResult>(2);
+        drop(closed_rx);
+        api.response_channels.insert(closed_id, closed_tx);
+        api.send(closed_id, Ok(HostResponse::Ok))
+            .await
+            .expect("closed receiver must not error proxy");
+        assert!(!api.response_channels.contains_key(&closed_id));
+
+        // 3. Disconnect error removes the entry after delivering it.
+        let disc_id = ClientId::next();
+        let (disc_tx, mut disc_rx) = mpsc::channel::<HostCallbackResult>(2);
+        api.response_channels.insert(disc_id, disc_tx);
+        api.send(disc_id, Err(ErrorKind::Disconnect.into()))
+            .await
+            .expect("disconnect send must succeed");
+        assert!(!api.response_channels.contains_key(&disc_id));
+        assert!(disc_rx.recv().await.is_some());
+        assert!(disc_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_client_api_recv_ignores_aborted_new_connection_without_error() {
+        use crate::client_events::ClientEventsProxy;
+        use std::time::Duration;
+
+        let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        let (tx, rx) = mpsc::channel(8);
+        api.proxy_server_request = rx;
+
+        // Send an aborted NewConnection whose receiver is already dropped.
+        let (dead_tx, dead_rx) = mpsc::channel(4);
+        drop(dead_rx);
+        let evict_tok = tokio_util::sync::CancellationToken::new();
+        tx.send(ClientConnection::NewConnection {
+            callbacks: dead_tx,
+            assigned_token: None,
+            evict: Some(evict_tok.clone()),
+        })
+        .await
+        .unwrap();
+
+        // Followed by a valid connection + Disconnect request.
+        let (live_tx, mut live_rx) = mpsc::channel(4);
+        tx.send(ClientConnection::NewConnection {
+            callbacks: live_tx,
+            assigned_token: None,
+            evict: None,
+        })
+        .await
+        .unwrap();
+
+        let client = async {
+            let Some(HostCallbackResult::NewId { id }) = live_rx.recv().await else {
+                panic!("live NewConnection must receive NewId");
+            };
+            tx.send(ClientConnection::Request {
+                client_id: id,
+                req: Box::new(ClientRequest::Disconnect { cause: None }),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: crate::client_events::ConnectionScope::Local,
+                user_context: None,
+                api_version: Default::default(),
+            })
+            .await
+            .unwrap();
+        };
+
+        let (res, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), api.recv()),
+            client
+        );
+        let open_req = res
+            .expect("recv must not hang after aborted NewConnection")
+            .expect("aborted NewConnection must not return Err(NodeUnavailable)");
+        assert!(matches!(
+            *open_req.request,
+            ClientRequest::Disconnect { .. }
+        ));
+        assert!(
+            evict_tok.is_cancelled(),
+            "aborted NewConnection must cancel its evict token"
+        );
+        assert!(
+            api.response_channels.is_empty(),
+            "neither aborted nor disconnected client should remain registered"
         );
     }
 }

@@ -2191,20 +2191,16 @@ async fn process_open_request(
             ClientRequest::Close => {
                 return Err(Error::Disconnected);
             }
-            // `Authenticate` DOES reach this dispatch in production (unlike
-            // `Disconnect`, which the websocket layer intercepts and returns
-            // early on) — `websocket.rs` captures the token into
-            // `auth_token` at the connection level and then forwards the
-            // request through to here (see `websocket.rs` around the
-            // `if let ClientRequest::Authenticate { token } = &req` check,
-            // just before `request_sender.send(...)`). Its effect already
-            // happened; no dispatch response is expected or awaited by the
-            // client. An earlier version of this catch-all folded
-            // `Authenticate` into the "unsupported" error path below,
-            // which meant every authentication returned an error to the
-            // client — and against a stdlib client older than the fix in
-            // freenet-stdlib#94, any `Err` response rejects ALL of that
-            // connection's in-flight requests. Keep this arm silent.
+            // `Authenticate` can still reach this dispatch from legacy/stdlib
+            // clients (unlike `Disconnect`, which the websocket layer
+            // intercepts and returns early on). Connection `auth_token` and
+            // `origin_contract` are bound once at WebSocket upgrade (never
+            // overwritten by an unverified in-band `Authenticate` frame), and
+            // no dispatch response is expected or awaited by the client. An
+            // earlier version of this catch-all folded `Authenticate` into the
+            // "unsupported" error path below, which broke stdlib clients older
+            // than freenet-stdlib#94 (any `Err` response rejects all in-flight
+            // requests on that connection). Keep this arm silent.
             ClientRequest::Authenticate { .. } => {
                 return Ok(None);
             }
@@ -2529,12 +2525,12 @@ mod unsupported_request_tests {
     /// of this fix: `ClientRequest::Authenticate` MUST stay silent
     /// (`Ok(None)`), not become an error. `Authenticate` DOES reach
     /// `process_open_request` in production (`websocket.rs` forwards it
-    /// through after capturing the token — see the comment on the
+    /// through without mutating connection identity; see the comment on the
     /// `ClientRequest::Authenticate` arm above), so an earlier revision that
     /// folded it into the "unsupported operation" catch-all made every
     /// client authentication return an error. Against a stdlib client older
     /// than the fix in freenet-stdlib#94, any `Err` response rejects ALL of
-    /// that connection's in-flight requests — so this one arm being wrong
+    /// that connection's in-flight requests -- so this one arm being wrong
     /// broke every hosted-mode connection, not just Authenticate itself.
     #[tokio::test(flavor = "current_thread")]
     async fn authenticate_returns_ok_none_not_error() {
@@ -2551,9 +2547,9 @@ mod unsupported_request_tests {
 
         assert!(
             matches!(result, Ok(None)),
-            "Authenticate's effect already happened at the websocket layer; \
-             process_open_request must return Ok(None) (no dispatch \
-             response expected), not an error. Got: {result:?}"
+            "in-band Authenticate is a compatibility no-op (connection identity \
+             is bound at WebSocket upgrade); process_open_request must return \
+             Ok(None), not an error. Got: {result:?}"
         );
     }
 
