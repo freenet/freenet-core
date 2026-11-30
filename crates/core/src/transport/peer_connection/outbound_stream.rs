@@ -170,31 +170,6 @@ enum CappedAttempt<'a> {
     Abandon { gap: Duration, refused: bool },
 }
 
-/// One admission attempt under the node-wide cap, right after the cwnd
-/// check. The fragment pays its connection's bucket once, with `reserve`,
-/// and sleeps for the deficit: the connection's fragments are admitted in
-/// order, as without a cap. A reservation whose wait would reach the
-/// stream's deadline is not made and the stream fails at once, blamed on
-/// what took most of the gap with the would-be wait counted as connection
-/// time, and counted as refused (`egress_streams_refused_*`), apart from
-/// deadline deaths: waiting would fail it anyway, and its place would delay
-/// every fragment behind it, so a refused reservation takes no place. (A
-/// reservation made and later refunded, on cancel or a later failure, does
-/// not move its followers up: their waits are not recomputed.) A newcomer
-/// that is admitted can still delay streams already in
-/// progress, as on the uncapped path and in 0.2.147. Only the connection
-/// wait is checked: a fragment can still fail on the node cap at the
-/// deadline. If it had to sleep, the attempt ends (`Retry`),
-/// so the cwnd check and the node-wide take of the next attempt are back to
-/// back. Then it waits in the node-wide cap's admission queue, the one the
-/// QUIC endpoint waits in (`StreamPacing::wait_for_admission`), racing the
-/// stream's deadline; if it had to wait the attempt ends (`Retry`) so the
-/// cwnd check comes again right before the take. Then it takes with
-/// `try_take`; a take that still fails (another sender took the refill
-/// first) retries, keeping the connection payment and its place in the
-/// queue. Nothing is reserved on the node-wide cap while the fragment waits:
-/// the queue holds a waker and a place, not bytes. Once admitted, the fragment
-/// holds one datagram until its take, at most `ADMISSION_PASS` (1 ms).
 /// Reserve connection-bucket tokens on the uncapped path (or when the node-wide
 /// cap was disabled mid-attempt). If `capped_attempt` already paid the
 /// connection bucket before the cap was disabled, consume that existing payment
@@ -224,6 +199,31 @@ async fn reserve_when_uncapped<T: TimeSource>(
     }
 }
 
+/// One admission attempt under the node-wide cap, right after the cwnd
+/// check. The fragment pays its connection's bucket once, with `reserve`,
+/// and sleeps for the deficit: the connection's fragments are admitted in
+/// order, as without a cap. A reservation whose wait would reach the
+/// stream's deadline is not made and the stream fails at once, blamed on
+/// what took most of the gap with the would-be wait counted as connection
+/// time, and counted as refused (`egress_streams_refused_*`), apart from
+/// deadline deaths: waiting would fail it anyway, and its place would delay
+/// every fragment behind it, so a refused reservation takes no place. (A
+/// reservation made and later refunded, on cancel or a later failure, does
+/// not move its followers up: their waits are not recomputed.) A newcomer
+/// that is admitted can still delay streams already in
+/// progress, as on the uncapped path and in 0.2.147. Only the connection
+/// wait is checked: a fragment can still fail on the node cap at the
+/// deadline. If it had to sleep, the attempt ends (`Retry`),
+/// so the cwnd check and the node-wide take of the next attempt are back to
+/// back. Then it waits in the node-wide cap's admission queue, the one the
+/// QUIC endpoint waits in (`StreamPacing::wait_for_admission`), racing the
+/// stream's deadline; if it had to wait the attempt ends (`Retry`) so the
+/// cwnd check comes again right before the take. Then it takes with
+/// `try_take`; a take that still fails (another sender took the refill
+/// first) retries, keeping the connection payment and its place in the
+/// queue. Nothing is reserved on the node-wide cap while the fragment waits:
+/// the queue holds a waker and a place, not bytes. Once admitted, the fragment
+/// holds one datagram until its take, at most `ADMISSION_PASS` (1 ms).
 async fn capped_attempt<'a, S: super::super::Socket, T: TimeSource>(
     socket: &'a S,
     cap: &'a super::super::egress_cap::EgressCap,
@@ -6030,31 +6030,48 @@ mod egress_cap_tests {
             payment.is_some(),
             "capped_attempt must hold the connection payment across Retry"
         );
-        let debt_after_first_pay = bucket.reserve(0);
+
+        // Put the connection bucket into observable 100 ms debt (-1 000 bytes
+        // at 10 KB/s) so both bugs become immediately detectable:
+        // - double-reserving 1 000 bytes would push debt from 100 ms to 200 ms;
+        // - dropping `payment` without `paid.spent()` would refund 1 000 bytes
+        //   and drop debt from 100 ms down to 0 ms.
+        let debt_before = bucket.reserve(2_000);
+        assert_eq!(debt_before, Duration::from_millis(100));
+        assert_eq!(bucket.reserve(0), Duration::from_millis(100));
 
         // Live-disable the cap while `payment` is still pending, then execute
         // the uncapped branch that `send_stream` and `pipe_stream` take.
         cap_handle.set_rate(0);
         assert!(socket.egress_cap().is_none(), "cap disabled live");
 
+        let t_paid = time.now();
         reserve_when_uncapped(&bucket, &time, &mut payment, 1_000, None).await;
         assert!(payment.is_none(), "existing payment must be consumed");
         assert_eq!(
+            time.now(),
+            t_paid,
+            "spending an already-paid reservation must not sleep"
+        );
+        assert_eq!(
             bucket.reserve(0),
-            debt_after_first_pay,
+            Duration::from_millis(100),
             "connection bucket must be charged once, neither double-reserved nor refunded"
         );
 
-        // Without a carried payment, `reserve_when_uncapped` reserves normally.
-        let before_fresh = bucket.reserve(0);
+        // Without a carried payment, `reserve_when_uncapped` reserves 1 000
+        // bytes on top of the 100 ms debt and sleeps the exact 200 ms wait.
+        let t_before = time.now();
         run_virtual(
             &time,
             reserve_when_uncapped(&bucket, &time, &mut payment, 1_000, None),
         )
         .await;
-        assert!(
-            time.now() > before_fresh || bucket.reserve(0) == Duration::ZERO,
-            "fresh uncapped reserve advances time or consumes bucket normally"
+        assert_eq!(
+            time.now(),
+            t_before + Duration::from_millis(200),
+            "fresh uncapped reserve must wait exact deficit (100 ms existing debt + 100 ms for 1 000 B)"
         );
+        assert_eq!(bucket.reserve(0), Duration::ZERO);
     }
 }

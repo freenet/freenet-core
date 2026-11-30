@@ -2432,7 +2432,9 @@ fn disabling_cap_while_quic_poller_is_held_wakes_and_releases_hold() {
     let time = VirtualTime::new();
     let net = crate::transport::test_net::subnet();
     let local: SocketAddr = net.addr(1);
-    let rate = 100_000;
+    // 10 KB/s: refilling one 1 200-byte datagram takes 120 ms, well past the
+    // 25 ms advance below so the wakeup MUST come from `set_rate(0)`, not timer expiry.
+    let rate = 10_000;
     let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((rate, &time)));
     let cap = demux.egress_cap_handle().expect("cap handle").clone();
     cap.charge_unpaced(cap.burst_bytes() as usize);
@@ -2445,10 +2447,19 @@ fn disabling_cap_while_quic_poller_is_held_wakes_and_releases_hold() {
     let mut cx = Context::from_waker(&waker);
 
     assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
-    assert!(holds.read().held_now, "poller must be recorded as held");
+    let held_before = holds.read();
+    assert!(held_before.held_now, "poller must be recorded as held");
+    assert!(
+        held_before.validity > Duration::ZERO,
+        "enabled cap must report non-zero hold validity"
+    );
     assert!(!flag.0.load(Ordering::Acquire));
 
     time.advance(Duration::from_millis(25));
+    assert!(
+        !flag.0.load(Ordering::Acquire),
+        "25 ms is well below the 120 ms refill timer, so poller must still be asleep"
+    );
     cap.set_rate(0);
     assert!(
         flag.0.load(Ordering::Acquire),
@@ -2472,7 +2483,9 @@ fn disabling_cap_while_quic_poller_is_held_wakes_and_releases_hold() {
         poller.as_mut().poll_writable(&mut cx).is_pending(),
         "re-enabled drained cap must hold the poller cleanly"
     );
-    assert!(holds.read().held_now);
+    let held_after = holds.read();
+    assert!(held_after.held_now);
+    assert!(held_after.validity > Duration::ZERO);
 }
 
 /// Recycle guard 2 per connection: while the egress cap holds one
