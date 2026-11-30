@@ -3834,15 +3834,13 @@ where
                     }
                 };
 
-                if let Err(err) = conn_manager
-                    .send_stream(
-                        next_addr,
-                        stream_id,
-                        bytes::Bytes::from(payload_bytes),
-                        None,
-                    )
-                    .await
-                {
+                let stream_fut = conn_manager.send_stream(
+                    next_addr,
+                    stream_id,
+                    bytes::Bytes::from(payload_bytes),
+                    None,
+                );
+                if let Err(err) = stream_fut.await {
                     tracing::warn!(
                         tx = %incoming_tx,
                         contract = %key,
