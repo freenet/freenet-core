@@ -1269,6 +1269,36 @@ pub(crate) fn version_supports_hash_before_stream(
     remote.is_some_and(|v| v >= floor)
 }
 
+/// Has code-hash-first GET and PUT (#5707) actually shipped, and in which release?
+///
+/// Guarded by `code_hash_first_floor_tracks_the_shipping_release`: `None`
+/// means [`CODE_HASH_FIRST_MIN_VERSION`] is a prediction that must stay
+/// strictly above the current crate version; `Some(v)` means it shipped in `v`,
+/// which must equal the floor. Write the literal release tuple when shipping.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+
+/// Version floor for code-hash-first GET (`GetMsg::ResponseCodeHash`,
+/// `ResponseCodeHashStreaming`, `FetchCode`, `CodeResponse`,
+/// `CodeResponseStreaming`) and PUT (`PutMsg::RequestCodeHash`, `NeedCode`)
+/// (#5707).
+///
+/// Below this floor, a peer lacks these appended `GetMsg` (indices 5..=9) and
+/// `PutMsg` (indices 9..=10) variants and would close the connection on bincode
+/// decode failure. Fail-closed on unknown or pre-floor versions; fallback is
+/// legacy full-contract `GetMsg::Response`/`ResponseStreaming` and
+/// `PutMsg::Request`/`RequestStreaming`.
+pub(crate) const CODE_HASH_FIRST_MIN_VERSION: (u8, u8, u16) = (0, 2, 169);
+
+/// Pure version gate for code-hash-first GET/PUT: `true` iff `remote` is known
+/// (`Some`) and at least `floor`. Fail-closed on `None`.
+pub(crate) fn version_supports_code_hash_first(
+    remote: Option<(u8, u8, u16)>,
+    floor: (u8, u8, u16),
+) -> bool {
+    remote.is_some_and(|v| v >= floor)
+}
+
 use crate::operations::connect::native::NativeWire;
 
 /// Version floor for the QUIC-native fields of `ConnectMsg` (#5940): the

@@ -126,6 +126,25 @@ pub(crate) mod sim_overload {
         saturated().insert(addr);
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) struct SaturateGuard(SocketAddr);
+
+    #[cfg(test)]
+    impl Drop for SaturateGuard {
+        fn drop(&mut self) {
+            saturated().remove(&self.0);
+        }
+    }
+
+    /// Saturate `addr` until the returned guard is dropped so panicking tests
+    /// cannot leak global saturation state to sibling tests.
+    #[cfg(test)]
+    pub(crate) fn saturate_guard(addr: SocketAddr) -> SaturateGuard {
+        saturated().insert(addr);
+        SaturateGuard(addr)
+    }
+
     pub(crate) fn clear() {
         saturated().clear();
     }

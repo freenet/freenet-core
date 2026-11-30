@@ -412,16 +412,40 @@ Current wire-gated floors:
   `wire_zstd_floor_stays_above_every_release_without_the_variants` is the
   companion catching the floor being lowered onto a pre-variant release.
 
+- `CODE_HASH_FIRST_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (code-hash-first GET and
+  PUT, #5707: `GetMsg::ResponseCodeHash`, `ResponseCodeHashStreaming`,
+  `FetchCode`, `CodeResponse`, `CodeResponseStreaming`, `PutMsg::RequestCodeHash`,
+  and `PutMsg::NeedCode`).
+
+  Set to **`(0, 2, 169)`**, the release intended to first ship the appended
+  `GetMsg` (indices 5..=9) and `PutMsg` (indices 9..=10) variants and their
+  handlers.
+
+  Guarded by the marker `CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (currently `None`), checked by
+  `connection_manager.rs::code_hash_first_floor_tracks_the_shipping_release`.
+  When a release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails
+  until the releaser explicitly chooses:
+
+  - **this release carries code-hash-first** -> set
+    `CODE_HASH_FIRST_SHIPPED_IN = Some((0, 2, 169))` and freeze both; or
+  - **it does not** -> raise `CODE_HASH_FIRST_MIN_VERSION` to the release that
+    will.
+
+  `code_hash_first_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
-  file and a different layer from the six above** (version-carrying connection
+  file and a different layer from the seven above** (version-carrying connection
   ack, #5161).
 
   Set to **`(0, 2, 120)`**, the release intended to first ship the
   `SymmetricMessagePayload::AckConnectionV2` variant.
 
   **Its failure mode is more severe than the others', so bias high if in
-  doubt.** The five floors above gate application messages: a peer that cannot
+  doubt.** The seven floors above gate application messages: a peer that cannot
   decode one drops the connection. This one gates the connection ACK itself, so
   a peer that cannot decode it never completes the handshake at all — a floor
   set too low means every pre-floor node fails to connect to any upgraded

@@ -185,9 +185,9 @@ pub(super) fn link_use_exemption_key(addr: SocketAddr) -> (IpAddr, u16) {
 /// keeps a transport that was never promoted to the ring alive (#5654).
 ///
 /// Only request-initiating operation messages count: CONNECT `Request`, GET
-/// `Request`, SUBSCRIBE `Request`, PUT `Request`/`RequestStreaming`/
-/// `ProbeRequest`/`ProbeReconcile`, and UPDATE `RequestUpdate`/
-/// `RequestUpdateStreaming`. Everything else is excluded:
+/// `Request`/`FetchCode`, SUBSCRIBE `Request`, PUT `Request`/`RequestStreaming`/
+/// `RequestCodeHash`/`ProbeRequest`/`ProbeReconcile`, and UPDATE
+/// `RequestUpdate`/`RequestUpdateStreaming`. Everything else is excluded:
 ///
 /// - Responses, acks, errors and rejections answer something this node sent,
 ///   so they are not the remote starting new work over this link.
@@ -231,19 +231,25 @@ pub(super) fn is_link_use_request(msg: &NetMessage) -> bool {
                 PutMsg::Request { .. }
                 | PutMsg::RequestStreaming { .. }
                 | PutMsg::ProbeRequest { .. }
-                | PutMsg::ProbeReconcile { .. } => true,
+                | PutMsg::ProbeReconcile { .. }
+                | PutMsg::RequestCodeHash { .. } => true,
                 PutMsg::Response { .. }
                 | PutMsg::ResponseStreaming { .. }
                 | PutMsg::ForwardingAck { .. }
                 | PutMsg::Error { .. }
-                | PutMsg::ProbeResponse { .. } => false,
+                | PutMsg::ProbeResponse { .. }
+                | PutMsg::NeedCode { .. } => false,
             },
             NetMessageV1::Get(m) => match m {
-                GetMsg::Request { .. } => true,
+                GetMsg::Request { .. } | GetMsg::FetchCode { .. } => true,
                 GetMsg::Response { .. }
                 | GetMsg::ResponseStreaming { .. }
                 | GetMsg::ResponseStreamingAck { .. }
-                | GetMsg::ForwardingAck { .. } => false,
+                | GetMsg::ForwardingAck { .. }
+                | GetMsg::ResponseCodeHash { .. }
+                | GetMsg::ResponseCodeHashStreaming { .. }
+                | GetMsg::CodeResponse { .. }
+                | GetMsg::CodeResponseStreaming { .. } => false,
             },
             NetMessageV1::Subscribe(m) => match m {
                 SubscribeMsg::Request { .. } => true,
@@ -2514,9 +2520,30 @@ mod tests {
                     key,
                     delta: StateDelta::from(vec![1]),
                     htl: 3,
+                    skip_list: skip.clone(),
+                })),
+                true,
+            ),
+            (
+                "Put::RequestCodeHash",
+                v1(NetMessageV1::Put(PutMsg::RequestCodeHash {
+                    id: tx,
+                    key,
+                    params: freenet_stdlib::prelude::Parameters::from(vec![]),
+                    related_contracts: RelatedContracts::new(),
+                    value: WrappedState::new(vec![1]),
+                    htl: 3,
                     skip_list: skip,
                 })),
                 true,
+            ),
+            (
+                "Put::NeedCode",
+                v1(NetMessageV1::Put(PutMsg::NeedCode {
+                    id: tx,
+                    code_hash: *key.code_hash(),
+                })),
+                false,
             ),
             (
                 "Get::Request",
@@ -2565,6 +2592,57 @@ mod tests {
                 v1(NetMessageV1::Get(GetMsg::ForwardingAck {
                     id: tx,
                     instance_id: id,
+                })),
+                false,
+            ),
+            (
+                "Get::ResponseCodeHash",
+                v1(NetMessageV1::Get(GetMsg::ResponseCodeHash {
+                    id: tx,
+                    instance_id: id,
+                    key,
+                    state: WrappedState::new(vec![1]),
+                    params: freenet_stdlib::prelude::Parameters::from(vec![]),
+                    hop_count: 0,
+                })),
+                false,
+            ),
+            (
+                "Get::ResponseCodeHashStreaming",
+                v1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+                    id: tx,
+                    instance_id: id,
+                    stream_id,
+                    key,
+                    total_size: 1,
+                    hop_count: 0,
+                })),
+                false,
+            ),
+            (
+                "Get::FetchCode",
+                v1(NetMessageV1::Get(GetMsg::FetchCode {
+                    id: tx,
+                    code_hash: *key.code_hash(),
+                })),
+                true,
+            ),
+            (
+                "Get::CodeResponse",
+                v1(NetMessageV1::Get(GetMsg::CodeResponse {
+                    id: tx,
+                    code_hash: *key.code_hash(),
+                    code: None,
+                })),
+                false,
+            ),
+            (
+                "Get::CodeResponseStreaming",
+                v1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
+                    id: tx,
+                    code_hash: *key.code_hash(),
+                    stream_id,
+                    total_size: 1,
                 })),
                 false,
             ),
@@ -2748,8 +2826,8 @@ mod tests {
     #[test]
     fn classifies_every_wire_variant() {
         let table = every_variant();
-        // 5 Connect + 9 Put + 5 Get + 4 Subscribe + 8 Update + 5 non-op.
-        assert_eq!(table.len(), 36, "table must list every wire variant");
+        // 5 Connect + 11 Put + 10 Get + 4 Subscribe + 8 Update + 5 non-op.
+        assert_eq!(table.len(), 43, "table must list every wire variant");
         for (name, msg, expected) in &table {
             assert_eq!(
                 is_link_use_request(msg),

@@ -19,7 +19,9 @@ use std::{
 
 use dashmap::{DashMap, DashSet};
 use either::Either;
-use freenet_stdlib::prelude::{ContractInstanceId, ContractKey, WrappedState};
+use freenet_stdlib::prelude::{
+    CodeHash, ContractCode, ContractInstanceId, ContractKey, WrappedState,
+};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
@@ -203,6 +205,18 @@ pub(crate) struct OpManager {
     /// Bounded pending-offer registry for hash-before-stream (`OfferState` /
     /// `OfferResponse`) negotiation on large full-state broadcasts (`> 64 KiB`).
     pub stream_offers: Arc<crate::operations::update::stream_offer::StreamOfferRegistry>,
+    /// Shared byte-bounded cache of verified WASM code blobs keyed by `CodeHash`
+    /// (#5707), shared with `RuntimePool`'s `SharedStores::contract_code` so the
+    /// node keeps a single `SOURCE_CODE_CACHE_MAX_BYTES` cache with zero extra
+    /// memory budget. Populated before sending `GetMsg::ResponseCodeHash*`
+    /// upstream and after verifying fetched WASM so immediate single-hop
+    /// `GetMsg::FetchCode` and `PutMsg::RequestCodeHash` lookups hit O(1).
+    pub(crate) contract_code_cache: crate::wasm_runtime::SharedCodeCache,
+    /// On-disk `contracts/` directory populated by `RuntimePool::new` (#5707).
+    /// When set, `lookup_local_code` offloads disk reads + BLAKE3 checks via
+    /// `tokio::task::spawn_blocking` instead of blocking the single-threaded
+    /// `contract_handling` event loop.
+    contract_code_dir: Arc<OnceLock<std::path::PathBuf>>,
     /// Originator target lists awaiting the fan-out they belong to (#5147).
     ///
     /// Written by `update_contract` immediately before the apply enters the
@@ -437,6 +451,8 @@ impl Clone for OpManager {
             interest_manager: self.interest_manager.clone(),
             broadcast_dedup_cache: self.broadcast_dedup_cache.clone(),
             stream_offers: self.stream_offers.clone(),
+            contract_code_cache: self.contract_code_cache.clone(),
+            contract_code_dir: self.contract_code_dir.clone(),
             broadcast_coverage: self.broadcast_coverage.clone(),
             broadcast_spacing: self.broadcast_spacing.clone(),
             verify_soon: self.verify_soon.clone(),
@@ -712,6 +728,18 @@ impl Drop for ClientOpGuard {
     }
 }
 
+/// Result of looking up locally held verified WASM bytes by `CodeHash` (#5707).
+#[derive(Debug)]
+pub(crate) enum LocalCodeLookup {
+    /// Verified WASM bytes are present locally.
+    Hit(Arc<ContractCode<'static>>),
+    /// This node does not hold WASM bytes for `code_hash`.
+    Miss,
+    /// Contract handler queue was saturated; caller should surface overload
+    /// rather than reporting a false miss (`NeedCode`).
+    Overloaded,
+}
+
 impl OpManager {
     // `pub(crate)` (widened from `pub(super)`) so in-crate unit tests outside
     // `crate::node` can stand up a real `OpManager` — specifically the
@@ -881,6 +909,10 @@ impl OpManager {
             stream_offers: Arc::new(
                 crate::operations::update::stream_offer::StreamOfferRegistry::new(),
             ),
+            contract_code_cache: crate::wasm_runtime::new_code_cache(
+                crate::contract::executor::SOURCE_CODE_CACHE_MAX_BYTES,
+            ),
+            contract_code_dir: Arc::new(OnceLock::new()),
             broadcast_coverage: Arc::new(
                 crate::ring::broadcast_coverage::BroadcastCoverageStore::new(),
             ),
@@ -1931,6 +1963,133 @@ impl OpManager {
             .send_to_handler_fire_and_forget_prioritized(ev, priority)
         {
             tracing::warn!(error = %e, "failed to send fire-and-forget event to contract handler");
+        }
+    }
+
+    /// Record the on-disk `contracts/` directory owned by `RuntimePool` so
+    /// `lookup_local_code` can offload cold `.wasm` reads + BLAKE3 verification
+    /// to `tokio::task::spawn_blocking` instead of blocking `contract_handling`
+    /// (#5707).
+    pub(crate) fn set_contract_code_dir(&self, dir: std::path::PathBuf) {
+        if self.contract_code_dir.set(dir).is_err() {
+            tracing::debug!("contract_code_dir was already initialized");
+        }
+    }
+
+    /// Cache a verified `ContractCode` blob in the shared `contract_code_cache`
+    /// keyed by its BLAKE3 `CodeHash` (#5707).
+    ///
+    /// Enforces `len <= MAX_MODULE_BYTES`, `CodeHash::from_code(data) == hash`,
+    /// and structural WASM validity without `.debug_*` sections at runtime so
+    /// unverified, oversized, or non-WASM blobs can never poison or evict the
+    /// shared `ContractStore` cache.
+    pub(crate) fn cache_recent_code(&self, code: Arc<ContractCode<'static>>) {
+        let code_hash = *code.hash();
+        if crate::contract::wasm_is_valid_without_debug_sections(code.data()).is_err()
+            || CodeHash::from_code(code.data()) != code_hash
+        {
+            tracing::debug!(
+                code_hash = %code_hash,
+                size_bytes = code.data().len(),
+                "Skipping contract_code_cache insert for unverified, oversized, or non-WASM blob"
+            );
+            return;
+        }
+        self.contract_code_cache.insert(code_hash, code);
+    }
+
+    /// Look up verified WASM bytes for `code_hash` locally (#5707):
+    /// 1. Check `contract_code_cache` first (O(1), lock-free, shared with
+    ///    `ContractStore`; entries are verified at insertion time).
+    /// 2. If `contract_code_dir` is set (production `RuntimePool`), offload the
+    ///    disk read + BLAKE3 check via `tokio::task::spawn_blocking` so the
+    ///    single-threaded `contract_handling` loop is never blocked by multi-MB
+    ///    file I/O.
+    /// 3. Otherwise (in-memory/mock simulation runtimes), query the contract
+    ///    handler with `FetchCodeByHash` at the caller's `priority`.
+    pub(crate) async fn lookup_local_code(
+        &self,
+        code_hash: CodeHash,
+        priority: crate::contract::Priority,
+    ) -> LocalCodeLookup {
+        if let Some(cached) = self.contract_code_cache.get(&code_hash) {
+            if *cached.hash() == code_hash
+                && cached.data().len() <= crate::wasm_runtime::MAX_MODULE_BYTES
+            {
+                return LocalCodeLookup::Hit(cached);
+            }
+            self.contract_code_cache.invalidate(&code_hash);
+        }
+
+        if let Some(dir) = self.contract_code_dir.get().cloned() {
+            let cache = self.contract_code_cache.clone();
+            return match tokio::task::spawn_blocking(move || {
+                crate::wasm_runtime::ContractStore::fetch_code_by_hash_from(
+                    &cache, &dir, &code_hash,
+                )
+            })
+            .await
+            {
+                Ok(Some(code)) => LocalCodeLookup::Hit(code),
+                Ok(None) => LocalCodeLookup::Miss,
+                Err(err) => {
+                    tracing::warn!(
+                        code_hash = %code_hash,
+                        error = %err,
+                        "spawn_blocking failed during local code lookup"
+                    );
+                    LocalCodeLookup::Miss
+                }
+            };
+        }
+
+        let res = match priority {
+            crate::contract::Priority::NetworkRelay => {
+                self.notify_contract_handler_relay(ContractHandlerEvent::FetchCodeByHash {
+                    code_hash,
+                })
+                .await
+            }
+            other @ (crate::contract::Priority::ClientLocal
+            | crate::contract::Priority::Background) => {
+                self.notify_contract_handler_prioritized(
+                    ContractHandlerEvent::FetchCodeByHash { code_hash },
+                    other,
+                )
+                .await
+            }
+        };
+        match res {
+            Ok(ContractHandlerEvent::FetchCodeByHashResponse { code: Some(c) }) => {
+                if c.data().len() <= crate::wasm_runtime::MAX_MODULE_BYTES
+                    && CodeHash::from_code(c.data()) == code_hash
+                    && *c.hash() == code_hash
+                {
+                    self.contract_code_cache.insert(code_hash, c.clone());
+                    return LocalCodeLookup::Hit(c);
+                }
+                LocalCodeLookup::Miss
+            }
+            Ok(ContractHandlerEvent::FetchCodeByHashResponse { code: None }) => {
+                LocalCodeLookup::Miss
+            }
+            Ok(other) => {
+                tracing::warn!(
+                    code_hash = %code_hash,
+                    response = %other,
+                    "Unexpected response to FetchCodeByHash"
+                );
+                LocalCodeLookup::Miss
+            }
+            Err(crate::contract::ContractError::NoEvHandlerResponse) => LocalCodeLookup::Overloaded,
+            Err(error) => {
+                tracing::debug!(
+                    code_hash = %code_hash,
+                    error = %error,
+                    "FetchCodeByHash query failed"
+                );
+                LocalCodeLookup::Miss
+            }
         }
     }
 
@@ -6748,6 +6907,97 @@ mod tests {
              after load_hosting_cache so restored hosted contracts serve locally and \
              rejoin anti-entropy (#4780)",
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_local_code_covers_cache_invalidation_disk_offload_and_overload() {
+        use freenet_stdlib::prelude::{
+            APIVersion, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        };
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "lookup-local-code-unit",
+                1,
+            )
+            .await;
+
+        // 1. Without contract_code_dir: handler Miss, and handler Overloaded
+        // when relay lane is saturated (exercising `queue_full_response_for`).
+        // Use a dedicated per-test own_addr (not the default 127.0.0.1:12000)
+        // + RAII SaturateGuard so parallel tests never interfere.
+        let own_addr: SocketAddr = ([127, 0, 0, 1], 29701).into();
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
+        let absent_hash = CodeHash::new([0xEE; 32]);
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                .await,
+            LocalCodeLookup::Miss
+        ));
+        {
+            let _sat = crate::operations::relay_admission::sim_overload::saturate_guard(own_addr);
+            assert!(matches!(
+                op_manager
+                    .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                    .await,
+                LocalCodeLookup::Overloaded
+            ));
+        }
+
+        // 2. Cache entry with mismatched stored hash is invalidated on lookup.
+        let valid_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let valid_code = Arc::new(ContractCode::from(valid_wasm));
+        let valid_hash = *valid_code.hash();
+        let bogus_key = CodeHash::new([0x11; 32]);
+        op_manager
+            .contract_code_cache
+            .insert(bogus_key, valid_code.clone());
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(bogus_key, crate::contract::Priority::ClientLocal)
+                .await,
+            LocalCodeLookup::Miss
+        ));
+        assert!(
+            op_manager.contract_code_cache.get(&bogus_key).is_none(),
+            "mismatched cache entry must be invalidated"
+        );
+
+        // 3. With contract_code_dir set (production RuntimePool shape): cold disk hit
+        // via spawn_blocking succeeds, populates cache, and absent hash returns Miss.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(valid_hash.encode()).with_extension("wasm");
+        let version = APIVersion::from(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            WrappedContract::new(valid_code.clone(), Parameters::from(vec![])),
+        )));
+        let versioned = valid_code
+            .to_bytes_versioned(version)
+            .expect("serialize versioned wasm");
+        std::fs::write(&path, versioned).expect("write versioned wasm");
+        op_manager.set_contract_code_dir(tmp.path().to_path_buf());
+
+        match op_manager
+            .lookup_local_code(valid_hash, crate::contract::Priority::ClientLocal)
+            .await
+        {
+            LocalCodeLookup::Hit(loaded) => assert_eq!(loaded.data(), valid_code.data()),
+            other @ (LocalCodeLookup::Miss | LocalCodeLookup::Overloaded) => {
+                panic!("expected Hit from disk offload, got {other:?}")
+            }
+        }
+        assert!(
+            op_manager.contract_code_cache.get(&valid_hash).is_some(),
+            "disk offload hit must warm contract_code_cache"
+        );
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                .await,
+            LocalCodeLookup::Miss
+        ));
     }
 }
 

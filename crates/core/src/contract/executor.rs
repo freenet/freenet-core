@@ -1036,6 +1036,15 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// Returns None if the contract is not known to this node.
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey>;
 
+    /// Look up verified WASM bytes directly by `CodeHash` across any stored
+    /// contract instance (#5707).
+    fn fetch_code_by_hash(
+        &self,
+        _code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        None
+    }
+
     fn fetch_contract(
         &mut self,
         key: ContractKey,

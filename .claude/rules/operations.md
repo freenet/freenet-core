@@ -156,14 +156,18 @@ for every inbound wire message. Pattern per op:
 
 1. **Reply bypass.** If a terminal reply variant arrives and a
    `pending_op_results` callback is registered, forward it via
-   `try_forward_driver_reply` and return. For GET/PUT/SUBSCRIBE the
-   gate is `Response | ResponseStreaming` only. PUT additionally
-   accepts `PutMsg::Error` so the originator-loopback failure path
-   (issue #4111) delivers the contract-side cause via the same bypass
-   instead of timing out the retry loop on a closed reply channel.
+   `try_forward_driver_reply` and return. For SUBSCRIBE the gate is
+   `Response | ResponseStreaming` only. For GET it additionally accepts
+   `ResponseCodeHash | ResponseCodeHashStreaming | CodeResponse |
+   CodeResponseStreaming` (#5707). For PUT it additionally accepts
+   `PutMsg::Error` (so the originator-loopback failure path, issue #4111,
+   delivers the contract-side cause instead of timing out the retry loop on
+   a closed reply channel) and `PutMsg::NeedCode` (#5707).
    CONNECT forwards
    all four non-`Request` variants (multi-reply fan-in).
-2. **Relay dispatch.** Spawn the matching `start_relay_*` driver.
+2. **Relay dispatch.** Spawn the matching `start_relay_*` driver (including
+   `PutMsg::RequestCodeHash` -> `start_relay_put_code_hash` and
+   `GetMsg::FetchCode` -> `start_code_fetch_responder` for #5707).
    Originator-loopback (`originator_loopback = source_addr.is_none()`) is
    passed explicitly to the GET/PUT/SUBSCRIBE relay drivers alongside
    `upstream_addr = source_addr.or_else(|| get_own_addr())` so the same
@@ -233,15 +237,20 @@ tier remote peers feed) from indefinitely starving Background. Both are
 backstops only: tag each send site with the class it belongs to.
 ```
 
-**Outbound GET response budget.** A streamed GET response is charged to
-`node::outbound_budget::OutboundPayloadBudget` (node-wide G, per-source P = G/4,
-a reserve for idle sources, one oversize slot) BEFORE its `ResponseStreaming`
-header is sent, so a refusal returns `Err` and the driver answers NotFound with
-no header outstanding. The charge is owned by the bytes handed to `send_stream`
-and released when the transport drops them, so the memory bound holds whatever
-the peer does. How long one response is held is bounded on QUIC paths only
-(`QuicPath::stream_deadlines`). A response at or below the streaming threshold, and every other
-outbound send, is not budgeted.
+**Outbound GET response budget.** A streamed GET response
+(`ResponseStreaming`, `ResponseCodeHashStreaming`, and `CodeResponseStreaming`)
+is charged to `node::outbound_budget::OutboundPayloadBudget` (node-wide G,
+per-source P = G/4, a reserve for idle sources, one oversize slot) BEFORE its
+streaming header is sent, so a refusal returns `Err` (or `CodeResponse { code:
+None }` for `FetchCode`) with no header outstanding. The charge is owned by the
+bytes handed to `send_stream` and released when the transport drops them, so the
+memory bound holds whatever the peer does. How long one response is held is
+bounded on QUIC paths only (`QuicPath::stream_deadlines`). A response at or
+below the streaming threshold, and every other outbound send, is not budgeted.
+On production `RuntimePool` nodes, `OpManager::lookup_local_code` checks the
+shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
+`tokio::task::spawn_blocking`, keeping code-hash resolution off the serial
+`contract_handling` loop.
 
 **Admission lanes in front of the fair queue (ANT-2026-K0YQ8CG4).** Events
 reach `contract_handling` over four channels, chosen by `handler::Lane::of`:

@@ -1110,6 +1110,14 @@ pub(crate) mod driver_test_support {
                     continue;
                 }
                 match event {
+                    ContractHandlerEvent::FetchCodeByHash { .. } => {
+                        let _answered = ch_channel
+                            .send_to_sender(
+                                id,
+                                ContractHandlerEvent::FetchCodeByHashResponse { code: None },
+                            )
+                            .await;
+                    }
                     ContractHandlerEvent::GetQuery { instance_id, .. } => {
                         let stored = handler_store
                             .lock()

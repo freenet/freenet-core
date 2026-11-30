@@ -1562,6 +1562,15 @@ pub(crate) enum ContractHandlerEvent {
         key: ContractKey,
         expected_generation: u64,
     },
+    /// Look up raw verified WASM bytes directly by `CodeHash` (#5707),
+    /// independent of whether any specific `ContractInstanceId` is indexed.
+    FetchCodeByHash {
+        code_hash: CodeHash,
+    },
+    /// Reply to [`FetchCodeByHash`](Self::FetchCodeByHash).
+    FetchCodeByHashResponse {
+        code: Option<std::sync::Arc<ContractCode<'static>>>,
+    },
 }
 
 impl std::fmt::Display for ContractHandlerEvent {
@@ -1733,6 +1742,16 @@ impl std::fmt::Display for ContractHandlerEvent {
                 ),
                 Err(e) => write!(f, "import secrets failed {{ {e} }}"),
             },
+            ContractHandlerEvent::FetchCodeByHash { code_hash } => {
+                write!(f, "fetch code by hash {{ {code_hash} }}")
+            }
+            ContractHandlerEvent::FetchCodeByHashResponse { code } => {
+                write!(
+                    f,
+                    "fetch code by hash response {{ found: {} }}",
+                    code.is_some()
+                )
+            }
         }
     }
 }

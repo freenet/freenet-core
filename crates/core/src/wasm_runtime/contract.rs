@@ -7,9 +7,9 @@ use super::{ContractExecError, RuntimeResult};
 use bincode::Options;
 use freenet_stdlib::memory::WasmLinearMem;
 use freenet_stdlib::prelude::{
-    CodeHash, ContractContainer, ContractError as StdContractError, ContractInstanceId,
-    ContractKey, Parameters, RelatedContracts, StateDelta, StateSummary, UpdateData,
-    UpdateModification, ValidateResult, WrappedState,
+    CodeHash, ContractCode, ContractContainer, ContractError as StdContractError,
+    ContractInstanceId, ContractKey, Parameters, RelatedContracts, StateDelta, StateSummary,
+    UpdateData, UpdateModification, ValidateResult, WrappedState,
 };
 use serde::Deserialize;
 
@@ -94,6 +94,12 @@ pub(crate) trait ContractStoreBridge {
     /// code is correctly reported as "stored" and not double-charged against the
     /// disk budget. See [`super::ContractStore::code_blob_stored`] (#4218).
     fn code_blob_stored(&self, code_hash: &CodeHash) -> bool;
+
+    /// Look up verified WASM bytes by `CodeHash` across any stored instance (#5707).
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>>;
 
     /// The store's ONE ingress for the durable instance→code index.
     ///
