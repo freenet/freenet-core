@@ -959,13 +959,15 @@ mod process {
         assert_eq!(i.backoff_len_for_tests(), 0);
     }
 
-    /// A refusal for memory is only valid at the cap it was made at.
+    /// A memory refusal covers the granted cap, smaller caps, and routine
+    /// 4 KiB RSS jitter, while a genuinely larger cap triggers a fresh judgement.
     #[test]
     fn a_memory_refusal_is_remembered_per_granted_cap() {
-        let rss = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rss = Arc::new(std::sync::atomic::AtomicU64::new(600 * MIB));
         let rss2 = rss.clone();
         let mut p = small_policy();
         p.data_floor = 200 * MIB;
+        p.data_ceiling = 512 * MIB;
         let (i, m) = iso_on(
             CompileIsolationMode::Enforce,
             false,
@@ -989,10 +991,12 @@ mod process {
                 "expected OverMemory"
             );
         };
+        // First refusal at node_rss = 600 MiB (~321 MiB cap).
         over(
             i.admit(&hash(&code), &code, CodeKind::Contract, &v)
                 .map(drop),
         );
+        // Same cap hits the cache.
         over(
             i.admit(&hash(&code), &code, CodeKind::Contract, &v)
                 .map(drop),
@@ -1002,7 +1006,20 @@ mod process {
             1,
             "same cap: from the cache"
         );
-        // The node's memory moves, so the grant is smaller: a fresh judgement.
+        assert_eq!(count(&m, Outcome::CachedOverMemory), 1);
+        // Routine 4 KiB RSS drop (cap +4 KiB) still hits the cache.
+        rss.store(600 * MIB - 4096, std::sync::atomic::Ordering::SeqCst);
+        over(
+            i.admit(&hash(&code), &code, CodeKind::Contract, &v)
+                .map(drop),
+        );
+        assert_eq!(
+            count(&m, Outcome::OverMemory),
+            1,
+            "4 KiB RSS jitter must still hit the verdict cache"
+        );
+        assert_eq!(count(&m, Outcome::CachedOverMemory), 2);
+        // Higher RSS (smaller cap, ~221 MiB) still hits the cache.
         rss.store(700 * MIB, std::sync::atomic::Ordering::SeqCst);
         over(
             i.admit(&hash(&code), &code, CodeKind::Contract, &v)
@@ -1010,9 +1027,29 @@ mod process {
         );
         assert_eq!(
             count(&m, Outcome::OverMemory),
-            2,
-            "another cap: asked again"
+            1,
+            "smaller cap cannot fix OverMemory and must hit the cache"
         );
+        assert_eq!(count(&m, Outcome::CachedOverMemory), 3);
+        // Genuinely lower RSS (cap rises to data_ceiling = 512 MiB) triggers a fresh judgement.
+        rss.store(0, std::sync::atomic::Ordering::SeqCst);
+        over(
+            i.admit(&hash(&code), &code, CodeKind::Contract, &v)
+                .map(drop),
+        );
+        assert_eq!(count(&m, Outcome::OverMemory), 2, "larger cap: asked again");
+        assert_eq!(count(&m, Outcome::CachedOverMemory), 3);
+        // Once OverMemory is cached at data_ceiling (512 MiB), even if host
+        // headroom drops below data_floor (peek_worker_cap() == None), the
+        // cached refusal is served immediately without tripping the breaker.
+        rss.store(GIB, std::sync::atomic::Ordering::SeqCst);
+        over(
+            i.admit(&hash(&code), &code, CodeKind::Contract, &v)
+                .map(drop),
+        );
+        assert_eq!(count(&m, Outcome::OverMemory), 2);
+        assert_eq!(count(&m, Outcome::CachedOverMemory), 4);
+        assert_eq!(count(&m, Outcome::Busy), 0);
     }
 
     /// A worker that cannot install a limit it was asked for (here a hard limit

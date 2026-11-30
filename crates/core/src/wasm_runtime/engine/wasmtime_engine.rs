@@ -194,6 +194,51 @@ use super::{DEFAULT_MAX_MEMORY_PAGES, WASM_PAGE_SIZE};
 ///
 /// Keyed by blake3 hash of the raw WASM bytes. Entries are removed after
 /// compilation when no other thread is waiting, preventing unbounded growth.
+/// RAII guard that removes a per-hash entry from `compile_coalesce_map()` when
+/// the last thread referencing it finishes compiling (whether compilation
+/// succeeds, is refused, or unwinds).
+///
+/// Must be declared BEFORE the `MutexGuard` so Rust unlocks the mutex FIRST and
+/// drops this guard SECOND. In `Drop`, we downgrade to a `Weak` (preventing ABA
+/// pointer reuse), drop our own `Arc` first, and then atomically remove the map
+/// entry under DashMap's shard write lock iff `strong_count == 1` (only the map
+/// still holds it). Whichever contending thread performs the final `2 -> 1`
+/// drop is guaranteed to run `remove_if` afterward and observe `strong_count == 1`.
+struct CoalesceEntryGuard<'a> {
+    map: &'a DashMap<[u8; 32], Arc<Mutex<()>>>,
+    hash: [u8; 32],
+    mutex: Option<Arc<Mutex<()>>>,
+}
+
+impl<'a> CoalesceEntryGuard<'a> {
+    fn acquire(map: &'a DashMap<[u8; 32], Arc<Mutex<()>>>, hash: [u8; 32]) -> Self {
+        let mutex = map.entry(hash).or_default().clone();
+        Self {
+            map,
+            hash,
+            mutex: Some(mutex),
+        }
+    }
+
+    fn mutex(&self) -> &Mutex<()> {
+        self.mutex
+            .as_deref()
+            .expect("CoalesceEntryGuard mutex is present until Drop")
+    }
+}
+
+impl Drop for CoalesceEntryGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mutex) = self.mutex.take() {
+            let weak = Arc::downgrade(&mutex);
+            drop(mutex);
+            self.map.remove_if(&self.hash, |_, v| {
+                std::sync::Weak::as_ptr(&weak) == Arc::as_ptr(v) && Arc::strong_count(v) == 1
+            });
+        }
+    }
+}
+
 fn compile_coalesce_map() -> &'static DashMap<[u8; 32], Arc<Mutex<()>>> {
     static MAP: OnceLock<DashMap<[u8; 32], Arc<Mutex<()>>>> = OnceLock::new();
     MAP.get_or_init(DashMap::new)
@@ -503,8 +548,8 @@ fn compile_coalesced_with(
     // verdict cache and the coalescing map.
     let hash = input_hash;
     let map = compile_coalesce_map();
-    let mutex = map.entry(hash).or_default().clone();
-    let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let coalesce = CoalesceEntryGuard::acquire(map, hash);
+    let _guard = coalesce.mutex().lock().unwrap_or_else(|e| e.into_inner());
     // At most `compile_concurrency()` compiles run at once on this node, so they
     // cannot take every core. The permit is
     // taken after the per-hash mutex: a thread waiting on a sibling compile of
@@ -515,15 +560,7 @@ fn compile_coalesced_with(
     // holds its own slot (taken before this one, always in this order) until the
     // node's compile below has ended. It never changes what is compiled: a module
     // it accepts is compiled here exactly as without it.
-    let ticket = match isolation.admit(&hash, code, kind, verdicts) {
-        Ok(ticket) => ticket,
-        Err(refusal) => {
-            if Arc::strong_count(&mutex) == 1 {
-                map.remove(&hash);
-            }
-            return Err(refusal);
-        }
-    };
+    let ticket = isolation.admit(&hash, code, kind, verdicts)?;
     let _permit = compile_gate().acquire();
 
     let result = match new_module(engine, code) {
@@ -542,13 +579,6 @@ fn compile_coalesced_with(
     };
 
     ticket.finish(result.is_ok());
-
-    // Clean up when no other thread holds or is waiting on this entry.
-    // If another thread grabbed a clone between our entry() and lock(),
-    // strong_count > 1 and we leave the entry for them to clean up.
-    if Arc::strong_count(&mutex) == 1 {
-        map.remove(&hash);
-    }
 
     result
 }
@@ -9009,6 +9039,95 @@ mod tests {
         assert!(
             other_fns >= 4,
             "found only {other_fns} other host functions"
+        );
+    }
+
+    #[test]
+    fn compile_coalesce_map_removes_entry_when_last_holder_exits() {
+        // 1. Real compile_coalesced path: valid module (with a test-unique
+        // export so its blake3 hash never collides with sibling tests) and
+        // invalid module both clean up their entry from the process-global map.
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let valid_wasm =
+            wat::parse_str("(module (func (export \"coalesce_cleanup_unique_test\")))").unwrap();
+        let valid_hash = *blake3::hash(&valid_wasm).as_bytes();
+        engine
+            .compile(&valid_wasm)
+            .expect("valid module must compile");
+        assert!(
+            !compile_coalesce_map().contains_key(&valid_hash),
+            "compile_coalesce_map leaked entry after successful compile"
+        );
+
+        let bad_wasm = b"\x00asm\x01\x00\x00\x00\xfe\xed\xfa\xce";
+        let bad_hash = *blake3::hash(bad_wasm).as_bytes();
+        assert!(engine.compile(bad_wasm).is_err());
+        assert!(
+            !compile_coalesce_map().contains_key(&bad_hash),
+            "compile_coalesce_map leaked entry after failed compile"
+        );
+
+        // 2. Panic/unwind inside compile_coalesced_with still cleans up the entry.
+        let panic_wasm =
+            wat::parse_str("(module (func (export \"coalesce_unwind_unique_test\")))").unwrap();
+        let panic_hash = *blake3::hash(&panic_wasm).as_bytes();
+        let panicking = |_: &Engine, _: &[u8]| -> wasmtime::Result<Module> {
+            panic!("simulated compile panic");
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compile_coalesced_with(
+                &engine.engine,
+                &engine.verdicts,
+                &engine.isolation,
+                CodeKind::Contract,
+                &panic_wasm,
+                &panicking,
+            )
+        }));
+        assert!(res.is_err(), "closure must panic");
+        assert!(
+            !compile_coalesce_map().contains_key(&panic_hash),
+            "compile_coalesce_map leaked entry after unwind"
+        );
+
+        // 3. Contention race: holder1 unlocks BEFORE waiter finishes, while
+        // holder1's CoalesceEntryGuard is still alive (not yet dropped).
+        // Waiter drops first (seeing strong_count == 2), then holder1 drops
+        // second (seeing strong_count == 1) and MUST remove the entry.
+        let local_map: DashMap<[u8; 32], Arc<Mutex<()>>> = DashMap::new();
+        let h = [0x5Au8; 32];
+        let holder1 = CoalesceEntryGuard::acquire(&local_map, h);
+        let waiter = CoalesceEntryGuard::acquire(&local_map, h);
+        {
+            let _lock1 = holder1.mutex().lock().unwrap();
+        }
+        // holder1 unlocked, but holder1 itself has NOT dropped yet while waiter
+        // runs and drops completely.
+        {
+            let _lock2 = waiter.mutex().lock().unwrap();
+        }
+        drop(waiter);
+        assert!(
+            local_map.contains_key(&h),
+            "entry must stay in map while holder1 still owns its Arc"
+        );
+        drop(holder1);
+        assert!(
+            !local_map.contains_key(&h),
+            "final dropper must remove entry even when unlock happened out of order"
+        );
+
+        // 4. Pointer identity check: if another Arc replaced the hash entry,
+        // dropping an older guard must NOT remove the newer entry.
+        let h2 = [0x6Bu8; 32];
+        let stale_guard = CoalesceEntryGuard::acquire(&local_map, h2);
+        let replacement = Arc::new(Mutex::new(()));
+        local_map.insert(h2, Arc::clone(&replacement));
+        drop(stale_guard);
+        assert!(
+            local_map.contains_key(&h2)
+                && Arc::ptr_eq(local_map.get(&h2).unwrap().value(), &replacement),
+            "stale guard must not remove a replaced Arc entry"
         );
     }
 }
