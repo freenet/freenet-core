@@ -122,7 +122,7 @@ impl SubProcess {
         args
     }
 
-    async fn start(cmd_args: &[String], label: &NodeLabel) -> anyhow::Result<Self, Error> {
+    fn build_child_command(cmd_args: &[String], peer_id: &str) -> Command {
         let mut command = if cfg!(debug_assertions) {
             Command::new("cargo")
         } else {
@@ -140,14 +140,20 @@ impl SubProcess {
             let args = cmd_args;
             command.args(args);
         }
-        let child = command
+        command
             .kill_on_drop(true)
-            .env("FREENET_PEER_ID", label.to_string())
+            .env("FREENET_PEER_ID", peer_id)
             .arg("--id")
-            .arg(label.to_string())
+            .arg(peer_id)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        command
+    }
+
+    async fn start(cmd_args: &[String], label: &NodeLabel) -> anyhow::Result<Self, Error> {
+        let peer_id = label.to_string();
+        let child = Self::build_child_command(cmd_args, &peer_id)
             .spawn()
             .map_err(|e| {
                 NetworkSimulationError::SubProcessStartFailure(format!(
@@ -629,5 +635,44 @@ impl Runnable for NetworkPeer {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn subprocess_passes_freenet_peer_id_via_child_env_without_set_var() {
+        let cmd_args = vec!["test".to_owned(), "network".to_owned()];
+        let cmd = SubProcess::build_child_command(&cmd_args, "peer-42");
+        let std_cmd = cmd.as_std();
+
+        let env_val = std_cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("FREENET_PEER_ID"))
+            .and_then(|(_, v)| v);
+        assert_eq!(
+            env_val,
+            Some(OsStr::new("peer-42")),
+            "child Command must receive FREENET_PEER_ID in its environment"
+        );
+
+        let args: Vec<_> = std_cmd.get_args().collect();
+        let id_pos = args
+            .iter()
+            .position(|a| *a == OsStr::new("--id"))
+            .expect("--id flag must be passed to child");
+        assert_eq!(args.get(id_pos + 1), Some(&OsStr::new("peer-42")));
+
+        // Pin: production code must not call std::env::set_var inside the
+        // multi-threaded Tokio runtime.
+        let src = include_str!("network.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]").expect("test module")];
+        assert!(
+            !prod.contains("set_var("),
+            "production code in testing/network.rs must not call env::set_var"
+        );
     }
 }

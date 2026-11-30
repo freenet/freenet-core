@@ -705,6 +705,8 @@ pub(crate) async fn execute_command(
     }
 }
 
+/// Resolve optional `--related-contracts` input for contract publishing/put,
+/// returning an explicit error until related-contract loading is implemented.
 fn resolve_related_contracts(
     related_contracts: Option<&std::path::Path>,
 ) -> anyhow::Result<freenet_stdlib::prelude::RelatedContracts<'static>> {
