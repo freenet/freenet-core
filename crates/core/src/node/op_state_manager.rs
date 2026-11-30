@@ -6229,6 +6229,10 @@ mod tests {
             "node/network_bridge/p2p_protoc/broadcast.rs",
             include_str!("network_bridge/p2p_protoc/broadcast.rs"),
         ),
+        (
+            "operations/update/broadcast_tree.rs",
+            include_str!("../operations/update/broadcast_tree.rs"),
+        ),
     ];
 
     /// Returns true if `forward_window` names a best-effort gossip event
