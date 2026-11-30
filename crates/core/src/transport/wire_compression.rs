@@ -44,12 +44,12 @@ use crate::util::blocking::offload_blocking;
 /// is set.
 pub(crate) const WIRE_ZSTD_MIN_VERSION: (u8, u8, u16) = (0, 2, 169);
 
-/// Release that first shipped wire zstd decoding (`None` until cut).
+/// Release that first shipped wire zstd decoding: 0.2.169. The floor above is
+/// frozen.
 ///
-/// Checked by `wire_zstd_floor_tracks_the_shipping_release`. Write the literal
-/// tuple when shipping.
+/// Checked by `wire_zstd_floor_tracks_the_shipping_release`.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const WIRE_ZSTD_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+pub(crate) const WIRE_ZSTD_SHIPPED_IN: Option<(u8, u8, u16)> = Some((0, 2, 169));
 
 /// 4-byte wire prefix identifying a zstd-compressed `NetMessage::V1` frame.
 ///

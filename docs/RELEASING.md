@@ -395,12 +395,12 @@ Current wire-gated floors:
   compression for `NetMessage` envelopes `>= 1200` bytes and QUIC
   `FrameKind::StreamZstd` caller-named streams).
 
-  Set to **`(0, 2, 169)`**, the release intended to first ship `[1, 0, 0, 0]`
+  Set to **`(0, 2, 169)`**, the release that first shipped `[1, 0, 0, 0]`
   zstd-compressed `NetMessage` decoding and QUIC `FrameKind::StreamZstd`
   decoding.
 
   Guarded by the marker `WIRE_ZSTD_SHIPPED_IN: Option<(u8, u8, u16)>`
-  (currently `None`), checked by
+  (set to `Some((0, 2, 169))`: 0.2.169 shipped wire zstd), checked by
   `wire_compression.rs::wire_zstd_floor_tracks_the_shipping_release`. When a
   release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails until the
   releaser explicitly chooses:
