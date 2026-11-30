@@ -97,6 +97,12 @@ pub struct NeighborHostingResult {
     /// Contracts that both we and the neighbor are hosting.
     /// Used to trigger proactive state sync via `BroadcastStateChange`.
     pub overlapping_contracts: Vec<ContractInstanceId>,
+    /// Exact deduplicated contract IDs newly inserted into this neighbor's
+    /// view by this message (capped by `MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR`).
+    pub newly_added: Vec<ContractInstanceId>,
+    /// Exact deduplicated contract IDs actually removed from this neighbor's
+    /// view by this message (retraction or full-snapshot replacement).
+    pub actually_removed: Vec<ContractInstanceId>,
 }
 
 impl NeighborHostingResult {
@@ -105,6 +111,8 @@ impl NeighborHostingResult {
         Self {
             response: Some(response),
             overlapping_contracts: vec![],
+            newly_added: vec![],
+            actually_removed: vec![],
         }
     }
 
@@ -113,6 +121,8 @@ impl NeighborHostingResult {
         Self {
             response: None,
             overlapping_contracts: vec![],
+            newly_added: vec![],
+            actually_removed: vec![],
         }
     }
 }
@@ -583,13 +593,16 @@ impl NeighborHostingManager {
                 // both lists stays removed, as it did when removals ran last,
                 // and is not reported as new.
                 let mut newly_added: Vec<ContractInstanceId> = Vec::new();
+                let mut actually_removed: Vec<ContractInstanceId> = Vec::new();
                 let mut over_cap = 0usize;
                 {
                     let removed_set: HashSet<ContractInstanceId> =
                         removed.iter().copied().collect();
                     let mut apply = |view: &mut NeighborView| {
                         for id in &removed_set {
-                            view.remove(id);
+                            if view.remove(id) {
+                                actually_removed.push(*id);
+                            }
                         }
                         for id in &added {
                             if removed_set.contains(id) || view.contracts.contains(id) {
@@ -642,7 +655,12 @@ impl NeighborHostingManager {
                 // BroadcastStateChange back — so stale state self-corrects within
                 // one round-trip.
                 if is_response {
-                    return NeighborHostingResult::empty();
+                    return NeighborHostingResult {
+                        response: None,
+                        overlapping_contracts: vec![],
+                        newly_added,
+                        actually_removed,
+                    };
                 }
 
                 // Find contracts that are:
@@ -650,7 +668,8 @@ impl NeighborHostingManager {
                 // 2. Also in our local cache
                 // We respond so they can include us in their UPDATE targets.
                 let overlapping: Vec<ContractInstanceId> = newly_added
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .filter(|id| self.my_contracts.contains_key(id)) // That we also have
                     .collect();
 
@@ -672,6 +691,8 @@ impl NeighborHostingManager {
                 NeighborHostingResult {
                     response,
                     overlapping_contracts: overlapping,
+                    newly_added,
+                    actually_removed,
                 }
             }
 
@@ -750,6 +771,7 @@ impl NeighborHostingManager {
                     truncated: false,
                 };
                 let mut shared: Vec<ContractInstanceId> = Vec::new();
+                let mut inserted_ids: Vec<ContractInstanceId> = Vec::new();
                 let mut over_cap = 0usize;
                 for id in &contracts {
                     if view.contracts.contains(id) {
@@ -761,6 +783,7 @@ impl NeighborHostingManager {
                         continue;
                     }
                     view.insert(*id);
+                    inserted_ids.push(*id);
                     if self.my_contracts.contains_key(id) {
                         shared.push(*id);
                     }
@@ -777,6 +800,22 @@ impl NeighborHostingManager {
                     .map(|old| old.contracts)
                     .unwrap_or_default();
                 crate::config::GlobalTestMetrics::record_neighbor_hosting_update();
+
+                let newly_added: Vec<ContractInstanceId> = inserted_ids
+                    .into_iter()
+                    .filter(|id| !previously_known.contains(id))
+                    .collect();
+                let actually_removed: Vec<ContractInstanceId> = if previously_known.is_empty() {
+                    Vec::new()
+                } else if let Some(current) = self.neighbor_contracts.get(from) {
+                    previously_known
+                        .iter()
+                        .copied()
+                        .filter(|id| !current.contracts.contains(id))
+                        .collect()
+                } else {
+                    previously_known.iter().copied().collect()
+                };
 
                 // Announce back only the NEWLY-learned overlaps so the peer can
                 // include us in its UPDATE targets for shared contracts it did not
@@ -818,6 +857,8 @@ impl NeighborHostingManager {
                 NeighborHostingResult {
                     response,
                     overlapping_contracts: overlapping,
+                    newly_added,
+                    actually_removed,
                 }
             }
         }
@@ -873,6 +914,18 @@ impl NeighborHostingManager {
             self.on_peer_disconnected(from);
             None
         }
+    }
+
+    /// O(1) membership check: whether `pub_key` currently advertises hosting
+    /// `contract_id`.
+    pub(crate) fn peer_hosts_contract(
+        &self,
+        pub_key: &TransportPublicKey,
+        contract_id: &ContractInstanceId,
+    ) -> bool {
+        self.neighbor_contracts
+            .get(pub_key)
+            .is_some_and(|entry| entry.value().contracts.contains(contract_id))
     }
 
     /// Get the list of neighbors who are hosting a specific contract.

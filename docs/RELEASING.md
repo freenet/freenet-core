@@ -436,16 +436,36 @@ Current wire-gated floors:
   `code_hash_first_floor_stays_above_every_release_without_the_variants` is the
   companion catching the floor being lowered onto a pre-variant release.
 
+- `PLUMTREE_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (Plumtree eager/lazy
+  broadcast tree pruning via `UpdateMsg::BroadcastPrune` and
+  `UpdateMsg::BroadcastGraft`, indices 8 and 9).
+
+  Set to **`(0, 2, 169)`**, the release intended to first ship the variants.
+
+  Guarded by the marker `PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (currently `None`), checked by
+  `connection_manager.rs::plumtree_floor_tracks_the_shipping_release`. When a
+  release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries Plumtree** -> set
+    `PLUMTREE_SHIPPED_IN = Some((0, 2, 169))` and freeze both; or
+  - **it does not** -> raise `PLUMTREE_MIN_VERSION` to the release that will.
+
+  `plumtree_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
-  file and a different layer from the seven above** (version-carrying connection
+  file and a different layer from the eight above** (version-carrying connection
   ack, #5161).
 
   Set to **`(0, 2, 120)`**, the release intended to first ship the
   `SymmetricMessagePayload::AckConnectionV2` variant.
 
   **Its failure mode is more severe than the others', so bias high if in
-  doubt.** The seven floors above gate application messages: a peer that cannot
+  doubt.** The eight floors above gate application messages: a peer that cannot
   decode one drops the connection. This one gates the connection ACK itself, so
   a peer that cannot decode it never completes the handshake at all — a floor
   set too low means every pre-floor node fails to connect to any upgraded

@@ -9,6 +9,7 @@
 //! the post-merge propagation helpers survive here because the
 //! drivers consume them.
 
+pub(crate) mod broadcast_tree;
 pub(crate) mod inline_leg_fault_injection;
 pub(crate) mod op_ctx_task;
 pub(crate) mod pending_broadcast;
@@ -588,7 +589,10 @@ impl OpManager {
                 // per-miss log to DEBUG (mirroring the interest arm below); the
                 // aggregate counter (proximity_resolve_failed) still feeds the
                 // summary log.
+                let dropped_contracts = self.neighbor_hosting.contracts_for_peer(&pub_key);
                 self.neighbor_hosting.on_peer_disconnected(&pub_key);
+                self.broadcast_tree
+                    .on_peer_disconnected(self, &pub_key, &dropped_contracts);
                 tracing::debug!(
                     contract = %format!("{:.8}", key),
                     proximity_neighbor = %pub_key,
@@ -1825,6 +1829,17 @@ mod messages {
             key: ContractKey,
             decision: crate::operations::update::stream_offer::OfferDecision,
         },
+
+        /// Plumtree receiver-initiated edge demotion (`PRUNE`): asks the sender
+        /// to move this receiver from eager push to delayed `OfferState` lazy
+        /// offers for `key`. Gated by [`crate::node::PLUMTREE_MIN_VERSION`].
+        BroadcastPrune { id: Transaction, key: ContractKey },
+
+        /// Plumtree receiver-initiated edge promotion (`GRAFT`): asks the
+        /// sender to move this receiver back to eager push for `key` (e.g.
+        /// after losing its remaining eager parent on disconnect or
+        /// retraction). Gated by [`crate::node::PLUMTREE_MIN_VERSION`].
+        BroadcastGraft { id: Transaction, key: ContractKey },
     }
 
     impl InnerMessage for UpdateMsg {
@@ -1837,7 +1852,9 @@ mod messages {
                 | UpdateMsg::BroadcastToV2 { id, .. }
                 | UpdateMsg::BroadcastToStreamingV2 { id, .. }
                 | UpdateMsg::OfferState { id, .. }
-                | UpdateMsg::OfferResponse { id, .. } => id,
+                | UpdateMsg::OfferResponse { id, .. }
+                | UpdateMsg::BroadcastPrune { id, .. }
+                | UpdateMsg::BroadcastGraft { id, .. } => id,
             }
         }
 
@@ -1850,7 +1867,9 @@ mod messages {
                 | UpdateMsg::BroadcastToV2 { key, .. }
                 | UpdateMsg::BroadcastToStreamingV2 { key, .. }
                 | UpdateMsg::OfferState { key, .. }
-                | UpdateMsg::OfferResponse { key, .. } => Some(Location::from(key.id())),
+                | UpdateMsg::OfferResponse { key, .. }
+                | UpdateMsg::BroadcastPrune { key, .. }
+                | UpdateMsg::BroadcastGraft { key, .. } => Some(Location::from(key.id())),
             }
         }
     }
@@ -1887,6 +1906,8 @@ mod messages {
                 UpdateMsg::OfferResponse { id, decision, .. } => {
                     write!(f, "OfferResponse(id: {id}, decision: {decision:?})")
                 }
+                UpdateMsg::BroadcastPrune { id, .. } => write!(f, "BroadcastPrune(id: {id})"),
+                UpdateMsg::BroadcastGraft { id, .. } => write!(f, "BroadcastGraft(id: {id})"),
             }
         }
     }
@@ -1963,10 +1984,12 @@ mod tests {
                 UpdateMsg::BroadcastToStreamingV2 { .. } => 5,
                 UpdateMsg::OfferState { .. } => 6,
                 UpdateMsg::OfferResponse { .. } => 7,
+                UpdateMsg::BroadcastPrune { .. } => 8,
+                UpdateMsg::BroadcastGraft { .. } => 9,
             }
         }
 
-        use crate::message::DeltaOrFullState;
+        use crate::message::{DeltaOrFullState, InnerMessage};
         use crate::operations::update::stream_offer::OfferDecision;
         use crate::ring::broadcast_coverage::CoveredPeers;
         use crate::transport::StreamId;
@@ -1978,7 +2001,7 @@ mod tests {
 
         let id = Transaction::new::<UpdateMsg>();
         let key = make_contract_key(1);
-        let expected: [(u32, UpdateMsg); 8] = [
+        let expected: [(u32, UpdateMsg); 10] = [
             (
                 0,
                 UpdateMsg::RequestUpdate {
@@ -2052,15 +2075,26 @@ mod tests {
                     decision: OfferDecision::AlreadyHave,
                 },
             ),
+            (8, UpdateMsg::BroadcastPrune { id, key }),
+            (9, UpdateMsg::BroadcastGraft { id, key }),
         ];
 
         for (index, msg) in &expected {
+            let bytes = bincode::serialize(msg).expect("serialize UpdateMsg");
             assert_eq!(
-                variant_index(msg),
+                u32::from_le_bytes(bytes[..4].try_into().expect("variant index prefix")),
                 *index,
                 "UpdateMsg variant indices are wire-visible and MUST NOT move; \
                  the V2 variants have to stay appended at the end"
             );
+            let decoded: UpdateMsg = bincode::deserialize(&bytes).expect("deserialize UpdateMsg");
+            assert_eq!(
+                variant_index(&decoded),
+                *index,
+                "round-tripped UpdateMsg must preserve discriminant {index}"
+            );
+            assert_eq!(decoded.id(), msg.id());
+            assert_eq!(decoded.requested_location(), msg.requested_location());
         }
     }
 

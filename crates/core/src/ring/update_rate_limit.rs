@@ -1970,7 +1970,12 @@ mod tests {
         // before `update_rate_limiter` by `StreamOfferRegistry`'s dedicated
         // admission guards so they never self-throttle the follow-up stream
         // within the 20 ms broadcast window or emit spurious `ResyncRequest`s.
-        for opcode in ["UpdateMsg::OfferState{..}", "UpdateMsg::OfferResponse{..}"] {
+        for opcode in [
+            "UpdateMsg::OfferState{..}",
+            "UpdateMsg::OfferResponse{..}",
+            "UpdateMsg::BroadcastPrune{..}",
+            "UpdateMsg::BroadcastGraft{..}",
+        ] {
             assert!(
                 body.contains(opcode),
                 "classifier must explicitly match `{opcode}` as unreachable after early dispatch"
@@ -1992,8 +1997,8 @@ mod tests {
 
         let variants = body.matches("UpdateMsg::").count();
         assert_eq!(
-            variants, 8,
-            "the classifier must name all eight UpdateMsg variants explicitly, found \
+            variants, 10,
+            "the classifier must name all ten UpdateMsg variants explicitly, found \
              {variants}. Fewer means a variant is being matched by something other \
              than its own name — which is a catch-all however it is spelled"
         );
@@ -3368,6 +3373,8 @@ mod tests {
             "UpdateMsg::BroadcastToStreamingV2 {",
             "UpdateMsg::OfferState {",
             "UpdateMsg::OfferResponse {",
+            "UpdateMsg::BroadcastPrune {",
+            "UpdateMsg::BroadcastGraft {",
         ] {
             assert!(
                 block.contains(variant),

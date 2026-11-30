@@ -64,9 +64,10 @@ pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIEN
 pub(crate) use network_bridge::p2p_protoc::{
     ANTI_ENTROPY_DIGEST_MIN_VERSION, BROADCAST_TARGET_LIST_MIN_VERSION,
     CODE_HASH_FIRST_MIN_VERSION, HASH_BEFORE_STREAM_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION,
-    QUIC_NATIVE_MIN_VERSION, SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_anti_entropy_digests,
-    version_supports_broadcast_target_list, version_supports_code_hash_first,
-    version_supports_hash_before_stream, version_supports_hash_first_summaries,
+    PLUMTREE_MIN_VERSION, QUIC_NATIVE_MIN_VERSION, SUMMARY_FIRST_PUT_MIN_VERSION,
+    version_supports_anti_entropy_digests, version_supports_broadcast_target_list,
+    version_supports_code_hash_first, version_supports_hash_before_stream,
+    version_supports_hash_first_summaries, version_supports_plumtree,
     version_supports_summary_first_put,
 };
 // The visited-peers bloom gates its index check on the handshake floor (#5994).
@@ -90,6 +91,9 @@ pub(crate) use network_bridge::p2p_protoc::CODE_HASH_FIRST_SHIPPED_IN;
 pub(crate) use network_bridge::p2p_protoc::HASH_BEFORE_STREAM_SHIPPED_IN;
 #[cfg(test)]
 pub(crate) use network_bridge::p2p_protoc::HASH_FIRST_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::PLUMTREE_SHIPPED_IN;
 #[cfg(test)]
 pub(crate) use network_bridge::{EventLoopNotificationsReceiver, event_loop_notification_channel};
 // Source-walk helpers for crate-wide source pins outside `network_bridge`.
@@ -555,6 +559,10 @@ pub struct NodeConfig {
     /// ([`CODE_HASH_FIRST_MIN_VERSION`], #5707). `None` in production.
     #[serde(skip)]
     pub(crate) code_hash_first_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the Plumtree broadcast-tree version floor
+    /// ([`PLUMTREE_MIN_VERSION`]). `None` in production.
+    #[serde(skip)]
+    pub(crate) plumtree_floor_override: Option<(u8, u8, u16)>,
     /// Simulation-only: the protocol version this node advertises in its
     /// transport handshakes instead of the real one, so a simulation can
     /// emulate an older peer (`SimNetwork::with_node_advertised_version`).
@@ -1002,6 +1010,7 @@ impl NodeConfig {
             anti_entropy_digest_floor_override: None,
             hash_before_stream_floor_override: None,
             code_hash_first_floor_override: None,
+            plumtree_floor_override: None,
             advertised_version_override: None,
             quic_native_floor_override: None,
             native_connect_override: None,
@@ -2104,7 +2113,9 @@ where
                     | update::UpdateMsg::BroadcastToV2 { key, .. }
                     | update::UpdateMsg::BroadcastToStreamingV2 { key, .. }
                     | update::UpdateMsg::OfferState { key, .. }
-                    | update::UpdateMsg::OfferResponse { key, .. } => *key,
+                    | update::UpdateMsg::OfferResponse { key, .. }
+                    | update::UpdateMsg::BroadcastPrune { key, .. }
+                    | update::UpdateMsg::BroadcastGraft { key, .. } => *key,
                 };
 
                 // Phase 7 ban-list gate. Runs BEFORE offer control handling and
@@ -2151,10 +2162,34 @@ where
                         return Ok(());
                     }
                     update::UpdateMsg::OfferResponse { id, key, decision } => {
-                        let _ =
-                            op_manager
-                                .stream_offers
-                                .resolve_ref(*id, sender_addr, *key, decision);
+                        if !op_manager
+                            .stream_offers
+                            .resolve_ref(*id, sender_addr, *key, decision)
+                        {
+                            update::broadcast_tree::handle_inbound_lazy_offer_response(
+                                op_manager.clone(),
+                                *id,
+                                *key,
+                                sender_addr,
+                                decision,
+                            );
+                        }
+                        return Ok(());
+                    }
+                    update::UpdateMsg::BroadcastPrune { key, .. } => {
+                        op_manager.broadcast_tree.handle_inbound_broadcast_prune(
+                            &op_manager,
+                            *key,
+                            sender_addr,
+                        );
+                        return Ok(());
+                    }
+                    update::UpdateMsg::BroadcastGraft { key, .. } => {
+                        op_manager.broadcast_tree.handle_inbound_broadcast_graft(
+                            &op_manager,
+                            *key,
+                            sender_addr,
+                        );
                         return Ok(());
                     }
                     update::UpdateMsg::RequestUpdate { .. }
@@ -2191,11 +2226,13 @@ where
                         crate::ring::update_rate_limit::UpdateClass::Broadcast
                     }
                     update::UpdateMsg::OfferState { .. }
-                    | update::UpdateMsg::OfferResponse { .. } => {
+                    | update::UpdateMsg::OfferResponse { .. }
+                    | update::UpdateMsg::BroadcastPrune { .. }
+                    | update::UpdateMsg::BroadcastGraft { .. } => {
                         tracing::warn!(
                             tx = %op.id(),
                             %sender_addr,
-                            "unexpected offer control message reached rate limiter; ignoring"
+                            "unexpected control message reached rate limiter; ignoring"
                         );
                         return Ok(());
                     }
@@ -2638,11 +2675,13 @@ where
                         return Ok(());
                     }
                     update::UpdateMsg::OfferState { .. }
-                    | update::UpdateMsg::OfferResponse { .. } => {
+                    | update::UpdateMsg::OfferResponse { .. }
+                    | update::UpdateMsg::BroadcastPrune { .. }
+                    | update::UpdateMsg::BroadcastGraft { .. } => {
                         tracing::warn!(
                             tx = %op.id(),
                             %sender_addr,
-                            "unexpected offer control message reached relay dispatch; ignoring"
+                            "unexpected control message reached relay dispatch; ignoring"
                         );
                         return Ok(());
                     }
@@ -2814,8 +2853,24 @@ where
                     peer = %source_pub_key,
                     "NeighborHosting: sender left the ring while its message was applied, discarded"
                 );
+                // Reconcile tracked Plumtree contracts in case `handle_message_at`
+                // removed a contract from `neighbor_hosting` right before
+                // `on_ring_connection_lost` captured `contracts_for_peer`.
+                op_manager
+                    .broadcast_tree
+                    .on_peer_disconnected_reconcile_tracked(&op_manager, &source_pub_key);
                 return Ok(());
             };
+            // Keep Plumtree's lazy-peer delta synchronized with the exact
+            // deduplicated additions/retractions applied to NeighborView.
+            if !result.newly_added.is_empty() || !result.actually_removed.is_empty() {
+                op_manager.broadcast_tree.on_peer_hosting_changes(
+                    &op_manager,
+                    &source_pub_key,
+                    &result.newly_added,
+                    &result.actually_removed,
+                );
+            }
             if let Some(response) = result.response {
                 // Send response back to sender
                 let response_msg =

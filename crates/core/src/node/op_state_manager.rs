@@ -217,6 +217,9 @@ pub(crate) struct OpManager {
     /// `tokio::task::spawn_blocking` instead of blocking the single-threaded
     /// `contract_handling` event loop.
     contract_code_dir: Arc<OnceLock<std::path::PathBuf>>,
+    /// Plumtree-style `(eager_peers, lazy_peers)` overlay on top of
+    /// `NeighborHostingManager` for pruning redundant broadcast mesh edges.
+    pub(crate) broadcast_tree: Arc<crate::operations::update::broadcast_tree::BroadcastTreeManager>,
     /// Originator target lists awaiting the fan-out they belong to (#5147).
     ///
     /// Written by `update_contract` immediately before the apply enters the
@@ -453,6 +456,7 @@ impl Clone for OpManager {
             stream_offers: self.stream_offers.clone(),
             contract_code_cache: self.contract_code_cache.clone(),
             contract_code_dir: self.contract_code_dir.clone(),
+            broadcast_tree: self.broadcast_tree.clone(),
             broadcast_coverage: self.broadcast_coverage.clone(),
             broadcast_spacing: self.broadcast_spacing.clone(),
             verify_soon: self.verify_soon.clone(),
@@ -801,6 +805,12 @@ impl OpManager {
                 ring.clone(),
             )),
         );
+        task_monitor.register(
+            "broadcast_tree_lazy_offers",
+            GlobalExecutor::spawn(
+                crate::operations::update::broadcast_tree::run_lazy_offer_flusher(ring.clone()),
+            ),
+        );
 
         task_monitor.register(
             "garbage_cleanup",
@@ -913,6 +923,9 @@ impl OpManager {
                 crate::contract::executor::SOURCE_CODE_CACHE_MAX_BYTES,
             ),
             contract_code_dir: Arc::new(OnceLock::new()),
+            broadcast_tree: Arc::new(
+                crate::operations::update::broadcast_tree::BroadcastTreeManager::new(),
+            ),
             broadcast_coverage: Arc::new(
                 crate::ring::broadcast_coverage::BroadcastCoverageStore::new(),
             ),
@@ -2347,6 +2360,8 @@ impl OpManager {
         // Production disconnect bookkeeping (unchanged).
         let peer_key = PeerKey::from(pub_key.clone());
         self.neighbor_hosting.on_peer_disconnected(pub_key);
+        self.broadcast_tree
+            .on_peer_disconnected(self, pub_key, &dropped_contracts);
         // Evict cached interest-hash digest view and per-peer digest/request
         // throttles immediately on disconnect (#5157): reconnects always send
         // fresh `Interests`, so retaining this cache for the 90s grace period
@@ -6213,6 +6228,10 @@ mod tests {
         (
             "node/network_bridge/p2p_protoc/broadcast.rs",
             include_str!("network_bridge/p2p_protoc/broadcast.rs"),
+        ),
+        (
+            "operations/update/broadcast_tree.rs",
+            include_str!("../operations/update/broadcast_tree.rs"),
         ),
     ];
 

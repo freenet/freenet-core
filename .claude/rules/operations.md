@@ -796,6 +796,45 @@ The INFO summary's per-contract lines are the top 8 by update activity, so a
 contract can fall into the "...and N others" rollup behind busier ones; the
 node-wide line and the `prop_*` telemetry fields still count it.
 
+## Plumtree broadcast-tree pruning (`operations/update/broadcast_tree.rs`)
+
+Co-hosts discovered through `NeighborHostingManager` start eager. When a
+receiver sees redundant duplicate deliveries of the same payload (`RxDedup` or
+`RxAlreadyApplied`) from a peer that was not the first sender of that payload
+(streak >= 2 for inline broadcasts, >= 1 for streaming), it emits
+`UpdateMsg::BroadcastPrune` (wire index 8, gated by `PLUMTREE_MIN_VERSION`).
+The sender records that peer in its bounded `lazy_peers` delta overlay without
+modifying `NeighborHostingManager` or `advertised_cohost_pub_keys`.
+
+Key invariants:
+- `CoveredPeers` (#5147) in `handle_broadcast_state_change` is built from
+  `eager_targets` only; lazy targets are excluded because they only receive a
+  delayed `OfferState` (`IHAVE`) rather than the payload.
+- Do not auto-promote a lazy peer inside `partition_targets` when
+  `eager_targets` is empty (normal for a leaf in a cycle once the inbound
+  sender is excluded). Enforce `MIN_EAGER_PEERS = 1` over the full connected
+  co-host set at `BroadcastPrune` acceptance, disconnect, and hosting
+  retraction.
+- Lazy `OfferState` transactions live in `BroadcastTreeManager::pending_lazy_offers`
+  (capped at 16 per peer / 1024 global, paced at 16/s per peer below
+  `StreamOfferRegistry`'s 32/s inbound reply cap, drained oldest-`due_at` first,
+  failing open to eager on 5s expiry), strictly separate from
+  `StreamOfferRegistry`, so lazy offers never park `BroadcastQueue` workers. On
+  `OfferResponse::WantState`, run the metered CRDT convergence guard
+  (`peer_summary == our_summary` or empty `compute_delta`) before grafting and
+  emitting targeted `NodeEvent::SyncStateToPeer`; excess concurrent heals queue
+  in `deferred_graft_heals` rather than dropping.
+- `UpdateMsg::BroadcastPrune` (8) and `UpdateMsg::BroadcastGraft` (9) run after
+  `contract_ban_list.is_banned` and before `update_rate_limiter`, gated by
+  `supports_plumtree`, per-peer control rate limiting (64/s, checked before any
+  DashMap scan), local hosting (`should_summarize_or_broadcast` or
+  `is_hosted_locally`), and `neighbor_hosting.peer_hosts_contract`.
+- `run_lazy_offer_flusher` is registered with `BackgroundTaskMonitor` beside
+  `run_verify_soon`, parks on shutdown/detach, drives lazy offer pacing,
+  `pending_repair_contracts` continuation past 64 grafts per disconnect, and
+  `deferred_graft_heals`, uses `ring.time_source.now()`, and makes zero
+  `GlobalRng` draws.
+
 ## Event emission review (targeted vs fan-out)
 
 **When reviewing (or writing) ANY code that emits a `NodeEvent`, you MUST
