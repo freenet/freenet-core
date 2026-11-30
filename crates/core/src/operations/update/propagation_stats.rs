@@ -105,13 +105,13 @@ const TOP_K: usize = 8;
 /// `a_tracked_contract_stays_within_its_memory_bound`), about 1.9 MB of
 /// entries at the cap. A hash table holds 4096 entries in 8192 buckets
 /// (hashbrown's 7/8 load factor rounds up to the next power of two), so the
-/// map is about 3.8 MB at the cap.
+/// map is about 3.9 MB at the cap.
 const MAX_TRACKED_CONTRACTS: usize = 4096;
 
 /// Upper bound on `size_of::<ContractCounters>()` and
 /// `size_of::<ContractSummary>()`, for the memory estimate above.
 #[cfg(test)]
-const MAX_COUNTERS_SIZE: usize = 432;
+const MAX_COUNTERS_SIZE: usize = 440;
 
 /// One countable thing that happened to an UPDATE's propagation for a
 /// contract, other than the fan-out target resolution `record_broadcast`
@@ -262,12 +262,15 @@ pub(crate) enum PropagationEvent {
     /// peer's last forced stream failed and it is barred from the forced
     /// slot. Not retried.
     VerifyNotForcedPeerFailed,
+    /// Plumtree: broadcast leg was deferred to a delayed lazy `OfferState`
+    /// (`IHAVE`) announcement instead of an eager push.
+    SkipLazyOffered,
 }
 
 impl PropagationEvent {
     /// Every event, in reporting order. Kept in lockstep with
     /// [`Self::index`] by `propagation_events_are_densely_indexed`.
-    pub(crate) const ALL: [PropagationEvent; 45] = [
+    pub(crate) const ALL: [PropagationEvent; 46] = [
         PropagationEvent::ClientOriginated,
         PropagationEvent::SentDelta,
         PropagationEvent::SentFull,
@@ -313,6 +316,7 @@ impl PropagationEvent {
         PropagationEvent::VerifyNotForcedSlot,
         PropagationEvent::VerifyForcedDelivered,
         PropagationEvent::VerifyNotForcedPeerFailed,
+        PropagationEvent::SkipLazyOffered,
     ];
 
     pub(crate) const COUNT: usize = Self::ALL.len();
@@ -364,6 +368,7 @@ impl PropagationEvent {
             PropagationEvent::VerifyNotForcedSlot => 42,
             PropagationEvent::VerifyForcedDelivered => 43,
             PropagationEvent::VerifyNotForcedPeerFailed => 44,
+            PropagationEvent::SkipLazyOffered => 45,
         }
     }
 
@@ -443,6 +448,7 @@ impl PropagationEvent {
             PropagationEvent::VerifyNotForcedSlot => "verify_not_forced_slot",
             PropagationEvent::VerifyForcedDelivered => "verify_forced_delivered",
             PropagationEvent::VerifyNotForcedPeerFailed => "verify_not_forced_peer_failed",
+            PropagationEvent::SkipLazyOffered => "skip_lazy_offered",
         }
     }
 }
@@ -981,6 +987,16 @@ impl UpdatePropagationStats {
                 window_s = SUMMARY_WINDOW.as_secs(),
                 phase = "summary_verify",
                 "update_propagation_summary verify"
+            );
+        }
+
+        let skip_lazy_offered = e.get(PropagationEvent::SkipLazyOffered);
+        if skip_lazy_offered > 0 {
+            tracing::info!(
+                skip_lazy_offered,
+                window_s = SUMMARY_WINDOW.as_secs(),
+                phase = "summary_plumtree",
+                "update_propagation_summary plumtree"
             );
         }
 
@@ -2138,6 +2154,7 @@ mod tests {
         let sources = [
             include_str!("../../node/network_bridge/broadcast_queue.rs"),
             include_str!("../../node/network_bridge/p2p_protoc.rs"),
+            include_str!("../../node/network_bridge/p2p_protoc/broadcast.rs"),
             include_str!("../../node/op_state_manager.rs"),
             include_str!("../update.rs"),
             include_str!("op_ctx_task.rs"),

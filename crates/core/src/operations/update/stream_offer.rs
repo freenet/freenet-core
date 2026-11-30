@@ -126,7 +126,7 @@ pub(crate) fn should_offer_state(streaming_threshold: usize, payload_size: usize
 /// Buffer length threshold above which `blake3` hashing is offloaded via
 /// `crate::util::blocking::offload_blocking` so large states never stall async
 /// workers while staying DST-deterministic.
-const ASYNC_HASH_OFFLOAD_THRESHOLD: usize = 64 * 1024;
+pub(crate) const ASYNC_HASH_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
 /// Maximum time the sender waits for `OfferResponse` before falling back to
 /// streaming the full state.
@@ -637,7 +637,7 @@ pub(crate) fn state_blake3_hash(state_bytes: &[u8]) -> [u8; 32] {
 /// Compute `blake3(state)` without stalling Tokio async worker threads on large
 /// buffers (`> ASYNC_HASH_OFFLOAD_THRESHOLD`). Returns `None` if the blocking
 /// worker task fails to join rather than fabricating a sentinel digest.
-async fn hash_wrapped_state_async(state: WrappedState) -> Option<[u8; 32]> {
+pub(crate) async fn hash_wrapped_state_async(state: WrappedState) -> Option<[u8; 32]> {
     if state.as_ref().len() <= ASYNC_HASH_OFFLOAD_THRESHOLD {
         return Some(state_blake3_hash(state.as_ref()));
     }

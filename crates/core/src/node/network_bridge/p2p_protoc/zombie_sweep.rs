@@ -264,7 +264,9 @@ pub(super) fn is_link_use_request(msg: &NetMessage) -> bool {
                 | UpdateMsg::BroadcastToV2 { .. }
                 | UpdateMsg::BroadcastToStreamingV2 { .. }
                 | UpdateMsg::OfferState { .. }
-                | UpdateMsg::OfferResponse { .. } => false,
+                | UpdateMsg::OfferResponse { .. }
+                | UpdateMsg::BroadcastPrune { .. }
+                | UpdateMsg::BroadcastGraft { .. } => false,
             },
             NetMessageV1::Aborted(_)
             | NetMessageV1::NeighborHosting { .. }
@@ -2764,6 +2766,22 @@ mod tests {
                 })),
                 false,
             ),
+            (
+                "Update::BroadcastPrune",
+                v1(NetMessageV1::Update(UpdateMsg::BroadcastPrune {
+                    id: tx,
+                    key,
+                })),
+                false,
+            ),
+            (
+                "Update::BroadcastGraft",
+                v1(NetMessageV1::Update(UpdateMsg::BroadcastGraft {
+                    id: tx,
+                    key,
+                })),
+                false,
+            ),
             ("Aborted", v1(NetMessageV1::Aborted(tx)), false),
             (
                 "NeighborHosting",
@@ -2826,8 +2844,8 @@ mod tests {
     #[test]
     fn classifies_every_wire_variant() {
         let table = every_variant();
-        // 5 Connect + 11 Put + 10 Get + 4 Subscribe + 8 Update + 5 non-op.
-        assert_eq!(table.len(), 43, "table must list every wire variant");
+        // 5 Connect + 11 Put + 10 Get + 4 Subscribe + 10 Update + 5 non-op.
+        assert_eq!(table.len(), 45, "table must list every wire variant");
         for (name, msg, expected) in &table {
             assert_eq!(
                 is_link_use_request(msg),

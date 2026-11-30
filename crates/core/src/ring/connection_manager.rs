@@ -621,6 +621,9 @@ pub(crate) struct ConnectionManager {
     /// Test-only override for the code-hash-first GET/PUT version floor. `None`
     /// in production (`CODE_HASH_FIRST_MIN_VERSION`).
     code_hash_first_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the Plumtree broadcast-tree version floor. `None`
+    /// in production (`PLUMTREE_MIN_VERSION`).
+    plumtree_floor_override: Option<(u8, u8, u16)>,
     /// Rotating start offset for the per-new-peer migration scan. The scan
     /// examines at most `MIGRATION_SCAN_CAP_PER_NEW_PEER` hosted contracts per
     /// event; advancing this cursor each event makes successive events cover
@@ -840,6 +843,7 @@ impl ConnectionManager {
         cm.anti_entropy_digest_floor_override = config.anti_entropy_digest_floor_override;
         cm.hash_before_stream_floor_override = config.hash_before_stream_floor_override;
         cm.code_hash_first_floor_override = config.code_hash_first_floor_override;
+        cm.plumtree_floor_override = config.plumtree_floor_override;
         cm
     }
 
@@ -891,6 +895,7 @@ impl ConnectionManager {
             anti_entropy_digest_floor_override: None,
             hash_before_stream_floor_override: None,
             code_hash_first_floor_override: None,
+            plumtree_floor_override: None,
             migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
             transient_connections: Arc::new(DashMap::new()),
             open_transports: Arc::new(dashmap::DashSet::new()),
@@ -2011,6 +2016,18 @@ impl ConnectionManager {
             .code_hash_first_floor_override
             .unwrap_or(crate::node::CODE_HASH_FIRST_MIN_VERSION);
         crate::node::version_supports_code_hash_first(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports Plumtree broadcast-tree pruning
+    /// (`BroadcastPrune` / `BroadcastGraft`) AND `OfferState` / `OfferResponse`
+    /// lazy offers. Fail-closed on unknown or pre-floor versions; fallback is
+    /// eager mesh broadcast.
+    pub(crate) fn supports_plumtree(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .plumtree_floor_override
+            .unwrap_or(crate::node::PLUMTREE_MIN_VERSION);
+        crate::node::version_supports_plumtree(self.remote_version(addr), floor)
+            && self.supports_hash_before_stream(addr)
     }
 
     /// Reserve the next `window`-sized slice of the hosting set for a migration
@@ -5349,6 +5366,118 @@ mod tests {
             crate::node::CODE_HASH_FIRST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
             "CODE_HASH_FIRST_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
             crate::node::CODE_HASH_FIRST_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_plumtree_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9420)), 1, 10, false);
+
+        let unknown = make_addr(9421);
+        assert!(
+            !cm.supports_plumtree(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9422);
+        cm.record_remote_version(pre_floor, Some((0, 2, 168)));
+        assert!(
+            !cm.supports_plumtree(pre_floor),
+            "0.2.168 does not carry BroadcastPrune/BroadcastGraft and must fail closed"
+        );
+
+        let at_floor = make_addr(9423);
+        cm.record_remote_version(at_floor, Some(crate::node::PLUMTREE_MIN_VERSION));
+        assert!(
+            cm.supports_plumtree(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9424);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_plumtree(newer),
+            "versions above floor must be accepted"
+        );
+
+        let mut cm_override = make_connection_manager(Some(make_addr(9430)), 1, 10, false);
+        cm_override.plumtree_floor_override = Some((0, 2, 171));
+        let below_override = make_addr(9431);
+        cm_override.record_remote_version(below_override, Some((0, 2, 170)));
+        assert!(
+            !cm_override.supports_plumtree(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9432);
+        cm_override.record_remote_version(at_override, Some((0, 2, 171)));
+        assert!(
+            cm_override.supports_plumtree(at_override),
+            "version at floor override must be accepted"
+        );
+
+        // Even if plumtree_floor_override is lowered, supports_plumtree must still
+        // require supports_hash_before_stream so lazy OfferState is never sent to
+        // a peer that cannot decode OfferState.
+        let mut cm_low_override = make_connection_manager(Some(make_addr(9435)), 1, 10, false);
+        cm_low_override.plumtree_floor_override = Some((0, 2, 165));
+        let pre_offer = make_addr(9436);
+        cm_low_override.record_remote_version(pre_offer, Some((0, 2, 167)));
+        assert!(
+            !cm_low_override.supports_plumtree(pre_offer),
+            "peer below HASH_BEFORE_STREAM_MIN_VERSION must fail closed even with low plumtree override"
+        );
+    }
+
+    #[test]
+    fn plumtree_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::PLUMTREE_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::PLUMTREE_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "PLUMTREE_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and PLUMTREE_SHIPPED_IN is None. Set PLUMTREE_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "PLUMTREE_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     PLUMTREE_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "PLUMTREE_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plumtree_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 168);
+        assert!(
+            crate::node::PLUMTREE_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "PLUMTREE_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::PLUMTREE_MIN_VERSION,
         );
     }
 

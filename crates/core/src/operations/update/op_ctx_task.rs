@@ -2117,6 +2117,17 @@ async fn drive_relay_broadcast_to(
             &key,
             super::propagation_stats::PropagationEvent::RxDedup,
         );
+        let dup_hash = op_manager
+            .ring
+            .applied_payloads
+            .payload_hash(is_delta, &payload_bytes);
+        op_manager.broadcast_tree.maybe_send_prune_on_duplicate(
+            op_manager,
+            key,
+            sender_addr,
+            dup_hash,
+            false,
+        );
         tracing::debug!(
             tx = %incoming_tx,
             %key,
@@ -2149,6 +2160,17 @@ async fn drive_relay_broadcast_to(
             &key,
             super::propagation_stats::PropagationEvent::RxAlreadyApplied,
         );
+        let applied_dup_hash = op_manager
+            .ring
+            .applied_payloads
+            .payload_hash(is_delta, &payload_bytes);
+        op_manager.broadcast_tree.maybe_send_prune_on_duplicate(
+            op_manager,
+            key,
+            sender_addr,
+            applied_dup_hash,
+            false,
+        );
         tracing::debug!(
             tx = %incoming_tx,
             %key,
@@ -2156,6 +2178,20 @@ async fn drive_relay_broadcast_to(
         );
         return Ok(());
     }
+
+    // Record first arrival immediately after dedup + applied_payloads pass and
+    // BEFORE merge_backoff so a self-resend during merge or backoff never
+    // triggers a spurious BroadcastPrune against the original sender.
+    let applied_payload_hash = op_manager
+        .ring
+        .applied_payloads
+        .payload_hash(is_delta, &payload_bytes);
+    op_manager.broadcast_tree.record_first_arrival(
+        key.id(),
+        applied_payload_hash,
+        sender_addr,
+        op_manager.ring.time_source.now(),
+    );
 
     // ── Step 3b: merge-failure backoff gate (#4861) ───────────────────────
     //
@@ -2495,6 +2531,10 @@ async fn drive_relay_broadcast_to(
         );
         return Ok(());
     }
+
+    op_manager
+        .broadcast_tree
+        .record_fresh_delivery(op_manager, key.id(), sender_addr);
 
     // Dashboard `updates_received` counter (issue #4828). Mirrors the
     // streaming twin `drive_relay_broadcast_to_streaming`, and must stay
@@ -3166,6 +3206,17 @@ async fn apply_streaming_broadcast(
             &key,
             super::propagation_stats::PropagationEvent::RxDedup,
         );
+        let dup_hash = op_manager
+            .ring
+            .applied_payloads
+            .payload_hash(false, &state_bytes);
+        op_manager.broadcast_tree.maybe_send_prune_on_duplicate(
+            op_manager,
+            key,
+            sender_addr,
+            dup_hash,
+            true,
+        );
         tracing::debug!(
             tx = %incoming_tx,
             %key,
@@ -3189,6 +3240,17 @@ async fn apply_streaming_broadcast(
             &key,
             super::propagation_stats::PropagationEvent::RxAlreadyApplied,
         );
+        let stream_dup_hash = op_manager
+            .ring
+            .applied_payloads
+            .payload_hash(false, &state_bytes);
+        op_manager.broadcast_tree.maybe_send_prune_on_duplicate(
+            op_manager,
+            key,
+            sender_addr,
+            stream_dup_hash,
+            true,
+        );
         tracing::debug!(
             tx = %incoming_tx,
             %key,
@@ -3196,6 +3258,17 @@ async fn apply_streaming_broadcast(
         );
         return Ok(());
     }
+
+    let stream_applied_hash = op_manager
+        .ring
+        .applied_payloads
+        .payload_hash(false, &state_bytes);
+    op_manager.broadcast_tree.record_first_arrival(
+        key.id(),
+        stream_applied_hash,
+        sender_addr,
+        op_manager.ring.time_source.now(),
+    );
 
     // Step 5b: merge-failure backoff gate (#4861). Streaming broadcasts are
     // always full state (`is_delta = false`) and never emit a ResyncRequest, so
@@ -3388,6 +3461,10 @@ async fn apply_streaming_broadcast(
         );
         return Ok(());
     }
+
+    op_manager
+        .broadcast_tree
+        .record_fresh_delivery(op_manager, key.id(), sender_addr);
 
     crate::node::network_status::record_update_received();
     tracing::debug!(

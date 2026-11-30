@@ -598,13 +598,161 @@ impl P2pConnManager {
         // delta/full-state choice is made. Deadlock-safe:
         // `report_contract_resource_usage` takes a brief sync lock, no
         // channels (see its rustdoc).
-        op_manager.ring.report_contract_resource_usage(
-            *key.id(),
-            crate::topology::meter::ResourceType::BroadcastMessagesSent,
-            target_result.targets.len() as f64,
+        // Plumtree `(eager_peers, lazy_peers)` partition: push eagerly to eager
+        // targets (and all pre-floor peers) and schedule delayed `OfferState`
+        // (`IHAVE`) announcements for lazy co-hosts. Runs above the production
+        // vs simulation split so both builds share the same tree semantics.
+        let now = op_manager.ring.time_source.now();
+        let (mut eager_targets, lazy_targets) = op_manager.broadcast_tree.partition_targets(
+            key.id(),
+            &target_result.targets,
+            &op_manager.ring.connection_manager,
+            now,
         );
+        if !lazy_targets.is_empty() {
+            let total_size = new_state.as_ref().len() as u64;
+            let write_gen = op_manager.broadcast_tree.alloc_write_gen();
+            let scheduled_lazy_count = if new_state.as_ref().len()
+                <= crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD
+            {
+                let state_hash =
+                    crate::operations::update::stream_offer::state_blake3_hash(new_state.as_ref());
+                let overflow = op_manager.broadcast_tree.schedule_lazy_offers(
+                    key,
+                    state_hash,
+                    total_size,
+                    write_gen,
+                    &lazy_targets,
+                    now,
+                );
+                let scheduled = lazy_targets.len().saturating_sub(overflow.len());
+                eager_targets.extend(overflow);
+                scheduled
+            } else {
+                #[cfg(feature = "simulation_tests")]
+                {
+                    let state_hash = crate::operations::update::stream_offer::state_blake3_hash(
+                        new_state.as_ref(),
+                    );
+                    let overflow = op_manager.broadcast_tree.schedule_lazy_offers(
+                        key,
+                        state_hash,
+                        total_size,
+                        write_gen,
+                        &lazy_targets,
+                        now,
+                    );
+                    let scheduled = lazy_targets.len().saturating_sub(overflow.len());
+                    eager_targets.extend(overflow);
+                    scheduled
+                }
+                #[cfg(not(feature = "simulation_tests"))]
+                {
+                    if op_manager
+                        .broadcast_tree
+                        .can_schedule_lazy_offers(key.id(), &lazy_targets)
+                        && let Some(hash_permit) =
+                            op_manager.broadcast_tree.try_acquire_hash_permit()
+                    {
+                        let op_mgr = op_manager.clone();
+                        let state_for_hash = new_state.clone();
+                        drop(crate::config::GlobalExecutor::spawn(async move {
+                            let _permit = hash_permit;
+                            let hash_opt =
+                                crate::operations::update::stream_offer::hash_wrapped_state_async(
+                                    state_for_hash.clone(),
+                                )
+                                .await;
+                            let now = op_mgr.ring.time_source.now();
+                            let fallback_targets = match hash_opt {
+                                Some(state_hash) => {
+                                    let overflow = op_mgr.broadcast_tree.schedule_lazy_offers(
+                                        key,
+                                        state_hash,
+                                        total_size,
+                                        write_gen,
+                                        &lazy_targets,
+                                        now,
+                                    );
+                                    let scheduled =
+                                        lazy_targets.len().saturating_sub(overflow.len());
+                                    for _ in 0..scheduled {
+                                        crate::operations::update::propagation_stats::record_propagation_event(
+                                            &op_mgr,
+                                            key.id(),
+                                            crate::operations::update::propagation_stats::PropagationEvent::SkipLazyOffered,
+                                        );
+                                    }
+                                    overflow
+                                }
+                                None => lazy_targets,
+                            };
+                            // Fail open for any targets that hit scheduler cap
+                            // or failed hashing: promote to eager and emit
+                            // targeted SyncStateToPeer (re-checking ban and
+                            // peer identity) so updates are never dropped.
+                            if !fallback_targets.is_empty()
+                                && !op_mgr.ring.contract_ban_list.is_banned(key.id())
+                            {
+                                for target in fallback_targets {
+                                    op_mgr.broadcast_tree.promote_to_eager_with_heal(
+                                        key.id(),
+                                        target.pub_key(),
+                                        now,
+                                    );
+                                    if let Some(addr) = target.socket_addr()
+                                        && op_mgr
+                                            .ring
+                                            .connection_manager
+                                            .get_peer_by_addr(addr)
+                                            .is_some_and(|pkl| pkl.pub_key() == target.pub_key())
+                                        && let Err(err) = op_mgr.try_notify_node_event(
+                                            crate::message::NodeEvent::SyncStateToPeer {
+                                                key,
+                                                new_state: state_for_hash.clone(),
+                                                target: addr,
+                                            },
+                                        )
+                                    {
+                                        tracing::debug!(
+                                            contract = %key,
+                                            peer = %addr,
+                                            error = %err,
+                                            "Plumtree async-hash fallback SyncStateToPeer dropped: event channel full or closed"
+                                        );
+                                    }
+                                }
+                            }
+                        }));
+                    } else {
+                        // Fail-safe under scheduler/hash saturation: deliver
+                        // eagerly through the normal BroadcastQueue path.
+                        eager_targets.extend(lazy_targets);
+                    }
+                    0
+                }
+            };
+            for _ in 0..scheduled_lazy_count {
+                crate::operations::update::propagation_stats::record_propagation_event(
+                    op_manager,
+                    key.id(),
+                    crate::operations::update::propagation_stats::PropagationEvent::SkipLazyOffered,
+                );
+            }
+        }
 
-        // In production, enqueue each target into the broadcast queue.
+        // Cost telemetry (cost-aware eviction, #4861): attribute eager fan-out
+        // message COUNT here; lazy OfferState messages are attributed when
+        // actually flushed by `broadcast_tree::flush_due_lazy_offers_once`.
+        if !eager_targets.is_empty() {
+            op_manager.ring.report_contract_resource_usage(
+                *key.id(),
+                crate::topology::meter::ResourceType::BroadcastMessagesSent,
+                eager_targets.len() as f64,
+            );
+        }
+
+        // In production, enqueue each eager target into the broadcast queue.
         // The queue worker handles delta computation and streaming with bounded
         // concurrency (default: 2 concurrent streams) to prevent uplink saturation.
         //
@@ -614,18 +762,16 @@ impl P2pConnManager {
         #[cfg(not(feature = "simulation_tests"))]
         {
             // #5147: the originator target list, computed ONCE for the whole
-            // fan-out and shared by `Arc` across its legs. It has to be built
-            // here because this loop is where the full target set stops
-            // existing — each iteration becomes an independent queue entry, and
-            // the send site downstream sees only its own peer.
+            // eager fan-out and shared by `Arc` across its legs. Lazy targets
+            // are excluded because they only receive a delayed `OfferState`,
+            // not the payload itself.
             let fanout: super::super::broadcast_queue::FanoutTargets = std::sync::Arc::new(
-                target_result
-                    .targets
+                eager_targets
                     .iter()
                     .map(|target| target.pub_key().clone())
                     .collect(),
             );
-            for target in &target_result.targets {
+            for target in &eager_targets {
                 self.broadcast_queue
                     .enqueue(
                         op_manager,
@@ -647,33 +793,39 @@ impl P2pConnManager {
             // - `broadcast_to` is empty to avoid cloning up to 512 PeerKeyLocations
             //   purely for telemetry. The peer list can be reconstructed from
             //   BroadcastReceived events on the receiving end.
-            let update_tx =
-                crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
-            let enqueued_count = target_result.targets.len();
-            if let Some(log) = NetEventLog::update_broadcast_emitted(
-                &update_tx,
-                &op_manager.ring,
-                key,
-                Vec::new(),
-                enqueued_count,
-                new_state,
-            ) {
-                self.bridge
-                    .log_register
-                    .register_events(Either::Left(log))
-                    .await;
+            if !eager_targets.is_empty() {
+                let update_tx =
+                    crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
+                let enqueued_count = eager_targets.len();
+                if let Some(log) = NetEventLog::update_broadcast_emitted(
+                    &update_tx,
+                    &op_manager.ring,
+                    key,
+                    Vec::new(),
+                    enqueued_count,
+                    new_state,
+                ) {
+                    self.bridge
+                        .log_register
+                        .register_events(Either::Left(log))
+                        .await;
+                }
             }
         }
         #[cfg(feature = "simulation_tests")]
         {
-            Self::broadcast_state_to_peers(
-                self.bridge.clone(),
-                op_manager,
-                key,
-                new_state,
-                target_result,
-            )
-            .await;
+            if !eager_targets.is_empty() {
+                let mut eager_result = target_result;
+                eager_result.targets = eager_targets;
+                Self::broadcast_state_to_peers(
+                    self.bridge.clone(),
+                    op_manager,
+                    key,
+                    new_state,
+                    eager_result,
+                )
+                .await;
+            }
         }
     }
 

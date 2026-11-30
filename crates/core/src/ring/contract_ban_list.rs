@@ -1109,6 +1109,22 @@ mod tests {
              the rate limiter (offset {rate_limit_pos}) so banned \
              traffic doesn't consume the rate-limit budget"
         );
+        for early_handler in [
+            "handle_inbound_offer_state(",
+            "handle_inbound_lazy_offer_response(",
+            "handle_inbound_broadcast_prune(",
+            "handle_inbound_broadcast_graft(",
+        ] {
+            let pos = block.find(early_handler).unwrap_or_else(|| {
+                panic!("UPDATE dispatch missing early handler `{early_handler}`")
+            });
+            assert!(
+                gate_pos < pos && pos < rate_limit_pos,
+                "early control handler `{early_handler}` (offset {pos}) must run AFTER \
+                 contract_ban_list.is_banned (offset {gate_pos}) and BEFORE \
+                 update_rate_limiter (offset {rate_limit_pos})"
+            );
+        }
         // EVERY UPDATE wire variant must remain matched; if a new one is
         // added it must be gated through both the ban list and the rate
         // limiter, and named here. The list was left at four when #5147
@@ -1131,6 +1147,8 @@ mod tests {
             "UpdateMsg::BroadcastToStreamingV2 {",
             "UpdateMsg::OfferState {",
             "UpdateMsg::OfferResponse {",
+            "UpdateMsg::BroadcastPrune {",
+            "UpdateMsg::BroadcastGraft {",
         ] {
             assert!(
                 block.contains(variant),
