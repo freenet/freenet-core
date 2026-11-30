@@ -17435,6 +17435,11 @@ mod relay_probe_admission_tests {
         let legacy_peer = peers[1].clone();
         let legacy_addr = legacy_peer.socket_addr().unwrap();
 
+        let pre_floor_version = (
+            CODE_HASH_FIRST_MIN_VERSION.0,
+            CODE_HASH_FIRST_MIN_VERSION.1,
+            CODE_HASH_FIRST_MIN_VERSION.2 - 1,
+        );
         op_manager
             .ring
             .connection_manager
@@ -17442,7 +17447,7 @@ mod relay_probe_admission_tests {
         op_manager
             .ring
             .connection_manager
-            .record_remote_version(legacy_addr, Some((0, 2, 168)));
+            .record_remote_version(legacy_addr, Some(pre_floor_version));
 
         let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
         let code = Arc::new(ContractCode::from(wasm));
@@ -17455,7 +17460,7 @@ mod relay_probe_admission_tests {
         let state = WrappedState::new(vec![1, 2, 3, 4]);
         let own_addr = op_manager.ring.connection_manager.get_own_addr().unwrap();
 
-        // 1. Pre-floor (0.2.168) peer: immediately falls back with zero messages sent.
+        // 1. Pre-floor peer: immediately falls back with zero messages sent.
         let tx_legacy = Transaction::new::<PutMsg>();
         let out = try_forward_put_code_hash(
             &op_manager,
@@ -17820,7 +17825,7 @@ mod relay_probe_admission_tests {
             "streaming-threshold fallback must send zero RequestCodeHash"
         );
 
-        // 1b. Non-WASM synthetic contract falls back to full PUT even for a 0.2.169-capable peer.
+        // 1b. Non-WASM synthetic contract falls back to full PUT even for a code-hash-first-capable peer.
         let non_wasm_code = Arc::new(ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]));
         let non_wasm_contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(
             WrappedContract::new(non_wasm_code, params.clone()),
