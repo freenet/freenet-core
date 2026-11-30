@@ -1577,41 +1577,27 @@ pub(crate) fn stream_failure_is_peer_caused(failure: &StreamFailure) -> bool {
     }
 }
 
-/// Drive the shared GET retry loop, treating stream-assembly failure
-/// as a retryable attempt failure (#4345).
-///
-/// The shared loop classifies the `ResponseStreaming` *header* as
-/// terminal (`op_ctx.rs` pins the Terminal arm to return
-/// synchronously), so stream assembly necessarily runs after the loop
-/// returns. Before this wrapper existed, an assembly failure —
-/// fragments lost on a lossy path, the sender aborting on cwnd-wait
-/// timeout, a relay's pipe dying after the header was forwarded —
-/// burned the whole GET: the driver logged a WARN, fell through to
-/// the store re-query, and synthesized a client error with the
-/// `MAX_RETRIES` budget untouched. One transport hiccup failed the op
-/// even though other candidates could serve it. The relay driver
-/// already treats header-without-stream as a retryable routing
-/// failure (`drive_relay_get_inner`'s claim-failure `continue`); this
-/// gives the originator the same semantics.
-///
-/// On assembly failure the wrapper advances the driver to the next
-/// candidate (consuming the shared retry budget) and re-enters the
-/// loop with a fresh attempt transaction — reusing the previous tx
-/// would collide with the relay dedup gates (`active_relay_get_txs`)
-/// while the failed attempt's relay chain is still draining.
-///
-/// Once a streaming header has been seen, exhaustion can never surface
-/// as `Exhausted` (which callers map to a false `NotFound` for a
-/// contract that provably exists). Both exhaustion shapes are covered:
-/// the assembly-time `advance()` exhaustion keeps the original
-/// `Done(Streaming)` outcome, and a wire exhaustion on a re-entered
-/// loop (every remaining candidate NotFound / timeout) is converted
-/// back to the remembered `Done(Streaming)` header. Either way the
 /// Originator post-loop step for `Terminal::InlineCodeHash` and
 /// `Terminal::StreamingCodeHash` (#5707).
 enum CodeHashOriginatorStep {
     Done(RetryLoopOutcome<Terminal>),
     Retry,
+}
+
+/// Code-hash-first GET terminal passed to [`resolve_originator_code_hash`] so
+/// the helper handles only the two code-hash variants without `unreachable!()`.
+enum CodeHashTerminal {
+    Inline {
+        key: ContractKey,
+        state: WrappedState,
+        params: Parameters<'static>,
+        hop_count: usize,
+    },
+    Streaming {
+        key: ContractKey,
+        stream_id: StreamId,
+        total_size: u64,
+    },
 }
 
 /// Resolve a code-hash-first GET terminal (`InlineCodeHash` or
@@ -1626,21 +1612,17 @@ async fn resolve_originator_code_hash(
     attempt_tx: &mut Transaction,
     emit_route_failure_on_retry: bool,
     cause: crate::ring::HostingCause,
-    terminal: Terminal,
+    terminal: CodeHashTerminal,
 ) -> CodeHashOriginatorStep {
     let (key, fallback_stream_id, fallback_total_size) = match &terminal {
-        Terminal::InlineCodeHash { key, state, .. } => {
+        CodeHashTerminal::Inline { key, state, .. } => {
             (*key, StreamId::next(), state.size() as u64)
         }
-        Terminal::StreamingCodeHash {
+        CodeHashTerminal::Streaming {
             key,
             stream_id,
             total_size,
-            ..
         } => (*key, *stream_id, *total_size),
-        Terminal::InlineFound { .. } | Terminal::Streaming { .. } | Terminal::LocalCompletion => {
-            unreachable!("resolve_originator_code_hash called with non-code-hash terminal")
-        }
     };
 
     let claim_from = driver
@@ -1675,7 +1657,7 @@ async fn resolve_originator_code_hash(
     };
     let stream_start = tokio::time::Instant::now();
     let resolved: Result<RetryLoopOutcome<Terminal>, AssemblyFailure> = match terminal {
-        Terminal::InlineCodeHash {
+        CodeHashTerminal::Inline {
             key,
             state,
             params,
@@ -1691,11 +1673,10 @@ async fn resolve_originator_code_hash(
                     hop_count,
                 })
             }),
-        Terminal::StreamingCodeHash {
+        CodeHashTerminal::Streaming {
             key,
             stream_id,
             total_size,
-            ..
         } => {
             async {
                 let (payload, mut progress) = assemble_code_hash_stream_payload(
@@ -1741,14 +1722,13 @@ async fn resolve_originator_code_hash(
             }
             .await
         }
-        Terminal::InlineFound { .. } | Terminal::Streaming { .. } | Terminal::LocalCompletion => {
-            unreachable!("resolve_originator_code_hash called with non-code-hash terminal")
-        }
     };
 
     match resolved {
         Ok(done) => CodeHashOriginatorStep::Done(done),
         Err(e) => {
+            // Capture the failing candidate and hop BEFORE `driver.advance()`
+            // replaces `current_target` (#5657 / #4345).
             let failed_target = driver.current_target.clone();
             let failed_hop = driver
                 .terminal_hop
@@ -1807,6 +1787,36 @@ async fn resolve_originator_code_hash(
     }
 }
 
+/// Drive the shared GET retry loop, treating stream-assembly failure
+/// as a retryable attempt failure (#4345).
+///
+/// The shared loop classifies the `ResponseStreaming` *header* as
+/// terminal (`op_ctx.rs` pins the Terminal arm to return
+/// synchronously), so stream assembly necessarily runs after the loop
+/// returns. Before this wrapper existed, an assembly failure —
+/// fragments lost on a lossy path, the sender aborting on cwnd-wait
+/// timeout, a relay's pipe dying after the header was forwarded —
+/// burned the whole GET: the driver logged a WARN, fell through to
+/// the store re-query, and synthesized a client error with the
+/// `MAX_RETRIES` budget untouched. One transport hiccup failed the op
+/// even though other candidates could serve it. The relay driver
+/// already treats header-without-stream as a retryable routing
+/// failure (`drive_relay_get_inner`'s claim-failure `continue`); this
+/// gives the originator the same semantics.
+///
+/// On assembly failure the wrapper advances the driver to the next
+/// candidate (consuming the shared retry budget) and re-enters the
+/// loop with a fresh attempt transaction — reusing the previous tx
+/// would collide with the relay dedup gates (`active_relay_get_txs`)
+/// while the failed attempt's relay chain is still draining.
+///
+/// Once a streaming header has been seen, exhaustion can never surface
+/// as `Exhausted` (which callers map to a false `NotFound` for a
+/// contract that provably exists). Both exhaustion shapes are covered:
+/// the assembly-time `advance()` exhaustion keeps the original
+/// `Done(Streaming)` outcome, and a wire exhaustion on a re-entered
+/// loop (every remaining candidate NotFound / timeout) is converted
+/// back to the remembered `Done(Streaming)` header. Either way the
 /// client sees an operation error carrying the assembly cause.
 async fn drive_get_with_assembly_retry(
     op_manager: &OpManager,
@@ -1842,9 +1852,12 @@ async fn drive_get_with_assembly_retry(
                 includes_contract,
                 total_size,
             }) => (key, stream_id, includes_contract, total_size),
-            RetryLoopOutcome::Done(
-                terminal @ (Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. }),
-            ) => match resolve_originator_code_hash(
+            RetryLoopOutcome::Done(Terminal::InlineCodeHash {
+                key,
+                state,
+                params,
+                hop_count,
+            }) => match resolve_originator_code_hash(
                 op_manager,
                 driver,
                 &mut assembly,
@@ -1852,7 +1865,36 @@ async fn drive_get_with_assembly_retry(
                 &mut attempt_tx,
                 emit_route_failure_on_retry,
                 cause,
-                terminal,
+                CodeHashTerminal::Inline {
+                    key,
+                    state,
+                    params,
+                    hop_count,
+                },
+            )
+            .await
+            {
+                CodeHashOriginatorStep::Done(done) => break done,
+                CodeHashOriginatorStep::Retry => continue,
+            },
+            RetryLoopOutcome::Done(Terminal::StreamingCodeHash {
+                key,
+                stream_id,
+                total_size,
+                ..
+            }) => match resolve_originator_code_hash(
+                op_manager,
+                driver,
+                &mut assembly,
+                &mut failed_header,
+                &mut attempt_tx,
+                emit_route_failure_on_retry,
+                cause,
+                CodeHashTerminal::Streaming {
+                    key,
+                    stream_id,
+                    total_size,
+                },
             )
             .await
             {
@@ -4316,6 +4358,8 @@ fn extract_code_and_params(
         ContractContainer::Wasm(ContractWasmAPIVersion::V1(v1)) => {
             Some((v1.code().clone(), v1.params().clone()))
         }
+        // `ContractContainer` / `ContractWasmAPIVersion` are `#[non_exhaustive]`
+        // in `freenet-stdlib`; future container versions fall back to legacy send.
         ContractContainer::Wasm(_) | _ => None,
     }
 }
@@ -4456,6 +4500,25 @@ async fn fetch_remote_code_once(
                         ));
                     }
                 };
+            // Verify transport-level stream length BEFORE awaiting assembly so a
+            // peer cannot advertise a small `total_size` in the control header
+            // while streaming up to MAX_STREAM_SIZE (~158 MiB) on `stream_id`.
+            let handle_bytes = handle.total_bytes();
+            if handle_bytes > crate::wasm_runtime::MAX_MODULE_BYTES as u64
+                || handle_bytes != total_size
+            {
+                handle.cancel();
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming stream length {handle_bytes} mismatches advertised {total_size} or exceeds MAX_MODULE_BYTES ({}) from {peer_addr}",
+                        crate::wasm_runtime::MAX_MODULE_BYTES
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
             let assembled = match assemble_noting_progress(
                 handle.assemble(),
                 || handle.received_fragments(),
@@ -5063,6 +5126,7 @@ where
         && let Some((code, params)) = extract_code_and_params(c)
         && CodeHash::from_code(code.data()) == *key.code_hash()
         && *code.hash() == *key.code_hash()
+        && crate::contract::wasm_is_valid_without_debug_sections(code.data()).is_ok()
     {
         return relay_send_found_code_hash(
             op_manager,
@@ -6694,7 +6758,17 @@ where
             }
             AttemptOutcome::Terminal(
                 Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. },
-            ) => unreachable!("code-hash terminals are normalized before this match"),
+            ) => {
+                // Defensive: `resolve_relay_code_hash_outcome` normalizes both
+                // variants before this match; log and advance rather than panic.
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    %instance_id,
+                    "GET relay: unnormalized code-hash terminal reached outcome match; trying next peer"
+                );
+                new_visited.mark_visited(peer_addr);
+                continue;
+            }
             AttemptOutcome::Terminal(Terminal::LocalCompletion) => {
                 // A relay driver should never receive a Request-echo because
                 // `send_to_and_await` targets a specific remote peer (not
@@ -16064,8 +16138,7 @@ mod reply_hosting_gate_tests {
             crate::ring::HostingCause::ClientGet,
         )
         .await
-        .err()
-        .expect("a header for another contract must be refused");
+        .expect_err("a header for another contract must be refused");
         assert!(failure.peer_caused);
         assert!(
             failure.message.contains("not the requested contract"),
@@ -16405,14 +16478,16 @@ mod code_hash_first_get_tests {
         let garbage = ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]);
         let garbage_params = Parameters::from(vec![7]);
         let garbage_key = ContractKey::from_params_and_code(&garbage_params, &garbage);
-        let _ = resolve_code_hash_contract(
+        let err5 = resolve_code_hash_contract(
             &op_manager,
             peer_addr,
             garbage_key,
             garbage_params,
             crate::contract::Priority::NetworkRelay,
         )
-        .await;
+        .await
+        .unwrap_err();
+        assert!(err5.peer_caused);
         assert!(
             op_manager
                 .contract_code_cache
@@ -16613,5 +16688,434 @@ mod code_hash_first_get_tests {
             "mismatched code_hash must be rejected despite ContractKey::Eq ignoring it: {}",
             err.message
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_send_found_code_hash_streaming_and_budget_refusal() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-stream-send", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
+        let (container, key, _code) = clean_contract(61);
+        let big_state = WrappedState::new(vec![0x42u8; op_manager.streaming_threshold + 2048]);
+        let bridge = MockNetworkBridge::new();
+
+        // 1. Streaming code-hash response (> streaming_threshold) emits header + payload.
+        let tx = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &bridge,
+            tx,
+            *key.id(),
+            peer_addr,
+            false,
+            key,
+            big_state.clone(),
+            Some(container.clone()),
+            3,
+        )
+        .await
+        .expect("streaming code-hash send succeeds");
+
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("header timeout")
+            .expect("header");
+        assert_eq!(target, Some(peer_addr));
+        let (sid, total_size) = match msg {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+                id,
+                key: sent_key,
+                stream_id,
+                total_size,
+                hop_count,
+                ..
+            })) => {
+                assert_eq!(id, tx);
+                assert_eq!(sent_key, key);
+                assert_eq!(hop_count, 3);
+                (stream_id, total_size)
+            }
+            other => panic!("expected ResponseCodeHashStreaming, got {other:?}"),
+        };
+        let streams = bridge.sent_streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].1, sid);
+        assert_eq!(streams[0].2.len() as u64, total_size);
+        let decoded: GetCodeHashStreamingPayload =
+            bincode::deserialize(&streams[0].2).expect("decode code-hash stream payload");
+        assert_eq!(decoded.key, key);
+        assert_eq!(decoded.state.as_ref(), big_state.as_ref());
+        assert_eq!(decoded.params.as_ref(), &[61]);
+        drop(streams);
+        bridge.clear();
+
+        // 2. Budget precheck refusal returns Err and emits ZERO header and ZERO stream.
+        op_manager
+            .outbound_payload_budget
+            .set_caps_for_test(1024, 256);
+        let _busy = op_manager
+            .outbound_payload_budget
+            .try_reserve_shared(
+                peer_addr,
+                crate::node::outbound_budget::SharedPayloadKey::for_test(91),
+                128,
+                || Ok::<_, std::convert::Infallible>(vec![0u8; 128]),
+            )
+            .expect("mark peer_addr busy");
+        let tx_refused = Transaction::new::<GetMsg>();
+        let err = relay_send_found(
+            &op_manager,
+            &bridge,
+            tx_refused,
+            *key.id(),
+            peer_addr,
+            false,
+            key,
+            big_state,
+            Some(container),
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err}").contains("refused"),
+            "budget refusal must return Err: {err}"
+        );
+        assert!(rx.try_recv().is_err(), "budget refusal must send no header");
+        assert!(
+            bridge.sent_streams().is_empty(),
+            "budget refusal must send no stream"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fetch_remote_code_streaming_rejects_mismatched_handle_total_bytes_before_assembly() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-stream-len", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(62);
+        let expected_hash = *key.code_hash();
+        let sid = StreamId::next();
+        // Register an incomplete stream whose transport-level total_bytes (4096)
+        // disagrees with the control header's advertised total_size (100).
+        // Because no fragments are pushed, calling handle.assemble() would hang
+        // until stream timeout; early rejection must return immediately.
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle);
+
+        let responder = tokio::spawn(async move {
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponseStreaming {
+                    id,
+                    code_hash,
+                    stream_id: sid,
+                    total_size: 100,
+                },
+            )))
+            .await
+            .unwrap();
+            rx
+        });
+
+        let err = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(err.peer_caused);
+        assert!(
+            err.message.contains("mismatches advertised"),
+            "got: {}",
+            err.message
+        );
+        let _rx = responder.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn resolve_originator_and_relay_code_hash_streaming_retry_and_exhaustion() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-resolve-steps", 2).await;
+        let peer0_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, code) = clean_contract(63);
+        let state = WrappedState::new(vec![7, 8, 9]);
+        op_manager.cache_recent_code(code.clone());
+
+        // 1. `resolve_relay_code_hash_outcome` on `StreamingCodeHash` normalizes
+        // to `InlineFound` with preserved `hop_count`.
+        let payload = GetCodeHashStreamingPayload {
+            key,
+            state: state.clone(),
+            params: Parameters::from(vec![63]),
+        };
+        let bytes = bincode::serialize(&payload).unwrap();
+        let total = bytes.len() as u64;
+        let sid_relay = StreamId::next();
+        let h_relay =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_relay, total);
+        h_relay
+            .push_fragment(1, bytes::Bytes::from(bytes.clone()))
+            .unwrap();
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer0_addr, sid_relay, h_relay);
+
+        let normalized = resolve_relay_code_hash_outcome(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            key.id(),
+            peer0_addr,
+            AttemptOutcome::Terminal(Terminal::StreamingCodeHash {
+                key,
+                stream_id: sid_relay,
+                total_size: total,
+                hop_count: 4,
+            }),
+        )
+        .await
+        .expect("relay StreamingCodeHash must normalize to InlineFound");
+        match normalized {
+            AttemptOutcome::Terminal(Terminal::InlineFound {
+                key: out_key,
+                state: out_state,
+                contract: Some(out_c),
+                hop_count,
+            }) => {
+                assert_eq!(out_key, key);
+                assert_eq!(out_state.as_ref(), state.as_ref());
+                assert_eq!(out_c.key(), key);
+                assert_eq!(hop_count, 4);
+            }
+            _ => panic!("expected InlineFound"),
+        }
+
+        // 2. `resolve_originator_code_hash`: StreamingCodeHash happy path caches locally.
+        let sid_orig = StreamId::next();
+        let h_orig =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_orig, total);
+        h_orig.push_fragment(1, bytes::Bytes::from(bytes)).unwrap();
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer0_addr, sid_orig, h_orig);
+
+        let mut attempt_tx = Transaction::new::<GetMsg>();
+        let mut driver = GetRetryDriver {
+            op_manager: &op_manager,
+            instance_id: *key.id(),
+            htl: 5,
+            tried: vec![peer0_addr],
+            retries: 0,
+            current_target: peers[0].clone(),
+            attempt_visited: VisitedPeers::new(&attempt_tx),
+            request_sent_at: None,
+            response_received_at: None,
+            saw_not_found: false,
+            requests_sent: 1,
+            exhaustion_reason: None,
+            recorder: RouteAttemptRecorder::new(
+                op_manager.ring.clone(),
+                *key.id(),
+                crate::node::network_status::OpType::Get,
+                AttemptOrigin::Originator,
+            ),
+            terminal_hop: Some(peers[0].clone()),
+            not_found_hops: Vec::new(),
+            last_reply_wrong_key: false,
+            asked_hops: Vec::new(),
+            guesses_exhausted: false,
+            first_hop_pin: None,
+            pinned_only: false,
+            first_hops: Default::default(),
+        };
+        let mut assembly = AssemblyOutcome::default();
+        let mut failed_header = None;
+        let step = resolve_originator_code_hash(
+            &op_manager,
+            &mut driver,
+            &mut assembly,
+            &mut failed_header,
+            &mut attempt_tx,
+            false,
+            crate::ring::HostingCause::ClientGet,
+            CodeHashTerminal::Streaming {
+                key,
+                stream_id: sid_orig,
+                total_size: total,
+            },
+        )
+        .await;
+        assert!(matches!(
+            step,
+            CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming { .. }))
+        ));
+        assert!(assembly.error.is_none());
+
+        // 3. Failure with retry budget remaining -> Retry, sets `failed_header`, mints fresh tx.
+        let prev_tx = attempt_tx;
+        let retry_step = resolve_originator_code_hash(
+            &op_manager,
+            &mut driver,
+            &mut assembly,
+            &mut failed_header,
+            &mut attempt_tx,
+            false,
+            crate::ring::HostingCause::ClientGet,
+            CodeHashTerminal::Inline {
+                key,
+                state: state.clone(),
+                params: Parameters::from(vec![99]), // forged params -> failure
+                hop_count: 1,
+            },
+        )
+        .await;
+        assert!(matches!(retry_step, CodeHashOriginatorStep::Retry));
+        assert!(failed_header.is_some(), "retry must record failed_header");
+        assert_ne!(attempt_tx, prev_tx, "retry must mint a fresh attempt_tx");
+
+        // 4. Failure with retry budget exhausted -> Done(Terminal::Streaming) with error set.
+        driver.retries = MAX_RETRIES;
+        let exhausted_step = resolve_originator_code_hash(
+            &op_manager,
+            &mut driver,
+            &mut assembly,
+            &mut failed_header,
+            &mut attempt_tx,
+            false,
+            crate::ring::HostingCause::ClientGet,
+            CodeHashTerminal::Inline {
+                key,
+                state,
+                params: Parameters::from(vec![99]),
+                hop_count: 1,
+            },
+        )
+        .await;
+        assert!(matches!(
+            exhausted_step,
+            CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming { .. }))
+        ));
+        assert!(
+            assembly.error.is_some(),
+            "exhausted code-hash failure must carry error message"
+        );
+        drop(rx);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_code_fetch_responder_budget_refusal_and_overload_return_none() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-resp-edge", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let bridge = MockNetworkBridge::new();
+
+        // Build a valid WASM module larger than streaming_threshold.
+        let mut big_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let pad_len = op_manager.streaming_threshold + 1024;
+        let section_body_len = 1 + 3 + pad_len;
+        big_wasm.push(0x00);
+        let mut n = section_body_len;
+        loop {
+            let mut byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            big_wasm.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        big_wasm.push(3);
+        big_wasm.extend_from_slice(b"pad");
+        big_wasm.resize(big_wasm.len() + pad_len, 0u8);
+        let big_code = Arc::new(ContractCode::from(big_wasm));
+        let big_hash = *big_code.hash();
+        op_manager.cache_recent_code(big_code);
+
+        // Exhaust outbound payload budget so precheck refuses.
+        op_manager
+            .outbound_payload_budget
+            .set_caps_for_test(1024, 256);
+        let _busy = op_manager
+            .outbound_payload_budget
+            .try_reserve_shared(
+                peer_addr,
+                crate::node::outbound_budget::SharedPayloadKey::for_test(92),
+                128,
+                || Ok::<_, std::convert::Infallible>(vec![0u8; 128]),
+            )
+            .expect("mark peer_addr busy");
+        let tx_budget = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_budget,
+            big_hash,
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("budget refusal reply timeout")
+            .expect("budget refusal reply");
+        assert_eq!(target, Some(peer_addr));
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+                id,
+                code: None,
+                ..
+            })) if id == tx_budget
+        ));
+        assert!(bridge.sent_streams().is_empty());
+
+        // Overloaded contract handler (sim_overload -> LocalCodeLookup::Overloaded)
+        // also replies CodeResponse { code: None }.
+        let (op_overloaded, mut rx_ov, peers_ov, _guards_ov) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "code-hash-resp-overload",
+                1,
+            )
+            .await;
+        let ov_own = op_overloaded
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .unwrap();
+        let ov_peer = peers_ov[0].socket_addr().unwrap();
+        crate::operations::relay_admission::sim_overload::saturate(ov_own);
+        let tx_ov = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_overloaded,
+            MockNetworkBridge::new(),
+            tx_ov,
+            CodeHash::new([0xCC; 32]),
+            ov_peer,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), rx_ov.recv())
+                .await
+                .expect("overload reply timeout")
+                .expect("overload reply");
+        crate::operations::relay_admission::sim_overload::unsaturate(ov_own);
+        assert_eq!(target, Some(ov_peer));
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+                id,
+                code: None,
+                ..
+            })) if id == tx_ov
+        ));
     }
 }

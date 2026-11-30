@@ -247,6 +247,10 @@ bytes handed to `send_stream` and released when the transport drops them, so the
 memory bound holds whatever the peer does. How long one response is held is
 bounded on QUIC paths only (`QuicPath::stream_deadlines`). A response at or
 below the streaming threshold, and every other outbound send, is not budgeted.
+On production `RuntimePool` nodes, `OpManager::lookup_local_code` checks the
+shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
+`tokio::task::spawn_blocking`, keeping code-hash resolution off the serial
+`contract_handling` loop.
 
 **Admission lanes in front of the fair queue (ANT-2026-K0YQ8CG4).** Events
 reach `contract_handling` over four channels, chosen by `handler::Lane::of`:

@@ -253,7 +253,10 @@ impl ContractStore {
         code_hash: &CodeHash,
     ) -> Option<Arc<ContractCode<'static>>> {
         if let Some(cached) = contract_cache.get(code_hash) {
-            if CodeHash::from_code(cached.data()) == *code_hash && cached.hash() == code_hash {
+            if cached.data().len() <= crate::wasm_runtime::MAX_MODULE_BYTES
+                && CodeHash::from_code(cached.data()) == *code_hash
+                && cached.hash() == code_hash
+            {
                 return Some(cached);
             }
             tracing::warn!(

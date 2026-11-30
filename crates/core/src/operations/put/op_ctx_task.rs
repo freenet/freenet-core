@@ -2432,6 +2432,9 @@ async fn try_forward_put_code_hash(
     {
         return CodeHashForwardOutcome::FallbackToFull;
     }
+    if crate::contract::wasm_is_valid_without_debug_sections(contract.data()).is_err() {
+        return CodeHashForwardOutcome::FallbackToFull;
+    }
 
     let hop_tx = Transaction::new::<PutMsg>();
     let forward = NetMessage::from(PutMsg::RequestCodeHash {
@@ -17763,5 +17766,137 @@ mod relay_probe_admission_tests {
             saw_hit_response,
             "local-hit start_relay_put_code_hash must deliver PutMsg::Response"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_put_streaming_fallback_loopback_disconnect_and_handler_overload() {
+        use crate::node::CODE_HASH_FIRST_MIN_VERSION;
+        use crate::operations::route_attempt::driver_test_support::{
+            op_manager_with_peers, op_manager_with_peers_and_store,
+        };
+        use crate::operations::test_utils::MockNetworkBridge;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-put-edge", 1).await;
+        let capable_peer = peers[0].clone();
+        let capable_addr = capable_peer.socket_addr().unwrap();
+        let own_addr = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(capable_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
+
+        let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let code = Arc::new(ContractCode::from(wasm));
+        let params = Parameters::from(vec![77]);
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            code,
+            params.clone(),
+        )));
+        let key = contract.key();
+
+        // 1. State exceeding streaming_threshold falls back to full PUT with zero RequestCodeHash.
+        let big_state = WrappedState::new(vec![0x11u8; op_manager.streaming_threshold + 2048]);
+        let out_big = try_forward_put_code_hash(
+            &op_manager,
+            Transaction::new::<PutMsg>(),
+            key,
+            &contract,
+            &RelatedContracts::new(),
+            &big_state,
+            5,
+            &HashSet::new(),
+            &capable_peer,
+            capable_addr,
+            own_addr,
+            false,
+        )
+        .await;
+        assert!(matches!(out_big, CodeHashForwardOutcome::FallbackToFull));
+        assert!(
+            rx.try_recv().is_err(),
+            "streaming-threshold fallback must send zero RequestCodeHash"
+        );
+
+        // 2. Originator loopback receiving PeerDisconnected keeps stamped hop intact
+        // and does NOT emit PUT_FORWARD_UNDELIVERED_CAUSE.
+        let small_state = WrappedState::new(vec![1, 2, 3]);
+        let tx_disc = Transaction::new::<PutMsg>();
+        let hop_guard = op_manager.attempt_hop_registry().register(tx_disc);
+        let responder_disc = tokio::spawn(async move {
+            let (cb, msg, _) = rx.recv().await.expect("RequestCodeHash");
+            assert!(matches!(
+                msg,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::RequestCodeHash { .. }))
+            ));
+            cb.send(crate::node::WaiterReply::PeerDisconnected { peer: capable_addr })
+                .await
+                .unwrap();
+            rx
+        });
+        let out_disc = try_forward_put_code_hash(
+            &op_manager,
+            tx_disc,
+            key,
+            &contract,
+            &RelatedContracts::new(),
+            &small_state,
+            5,
+            &HashSet::new(),
+            &capable_peer,
+            capable_addr,
+            own_addr,
+            true,
+        )
+        .await;
+        let mut rx = responder_disc.await.unwrap();
+        assert!(matches!(
+            out_disc,
+            CodeHashForwardOutcome::LoopbackDone(Ok(()))
+        ));
+        let snap = hop_guard
+            .hop_record()
+            .expect("PeerDisconnected must NOT clear_hop on originator loopback");
+        assert!(snap.1.is_some(), "hop must remain stamped");
+        assert!(
+            rx.try_recv().is_err(),
+            "PeerDisconnected must orphan via NodeEvent, NOT send PUT_FORWARD_UNDELIVERED_CAUSE"
+        );
+
+        // 3. Handler overload (`LocalCodeLookup::Overloaded`) in `start_relay_put_code_hash`
+        // replies `PUT_RELAY_OVERLOADED_CAUSE` (NOT `NeedCode`), exercising
+        // `queue_full_response_for(&FetchCodeByHash)` -> `NoEvHandlerResponse`.
+        let (op_ov, mut rx_ov, peers_ov, _guards_ov) =
+            op_manager_with_peers("code-hash-put-overload", 1).await;
+        let ov_own = op_ov.ring.connection_manager.get_own_addr().unwrap();
+        let ov_addr = peers_ov[0].socket_addr().unwrap();
+        crate::operations::relay_admission::sim_overload::saturate(ov_own);
+        let tx_ov = Transaction::new::<PutMsg>();
+        start_relay_put_code_hash(
+            op_ov,
+            MockNetworkBridge::new(),
+            tx_ov,
+            key,
+            params,
+            RelatedContracts::new(),
+            small_state,
+            5,
+            HashSet::new(),
+            ov_addr,
+        )
+        .await
+        .expect("start_relay_put_code_hash returns Ok on overload");
+        let (_cb, msg, target) = tokio::time::timeout(Duration::from_secs(1), rx_ov.recv())
+            .await
+            .expect("overload reply timeout")
+            .expect("overload reply");
+        crate::operations::relay_admission::sim_overload::unsaturate(ov_own);
+        assert_eq!(target, Some(ov_addr));
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause }))
+                if id == tx_ov
+                    && cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
+        ));
     }
 }

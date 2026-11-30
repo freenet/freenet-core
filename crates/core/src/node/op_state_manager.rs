@@ -6908,6 +6908,88 @@ mod tests {
              rejoin anti-entropy (#4780)",
         );
     }
+
+    #[tokio::test]
+    async fn lookup_local_code_covers_cache_invalidation_disk_offload_and_overload() {
+        use freenet_stdlib::prelude::{
+            APIVersion, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        };
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "lookup-local-code-unit",
+                1,
+            )
+            .await;
+
+        // 1. Without contract_code_dir: handler Miss, and handler Overloaded
+        // when relay lane is saturated (exercising `queue_full_response_for`).
+        let own_addr = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        let absent_hash = CodeHash::new([0xEE; 32]);
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                .await,
+            LocalCodeLookup::Miss
+        ));
+        crate::operations::relay_admission::sim_overload::saturate(own_addr);
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                .await,
+            LocalCodeLookup::Overloaded
+        ));
+        crate::operations::relay_admission::sim_overload::unsaturate(own_addr);
+
+        // 2. Cache entry with mismatched stored hash is invalidated on lookup.
+        let valid_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let valid_code = Arc::new(ContractCode::from(valid_wasm));
+        let valid_hash = *valid_code.hash();
+        let bogus_key = CodeHash::new([0x11; 32]);
+        op_manager
+            .contract_code_cache
+            .insert(bogus_key, valid_code.clone());
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(bogus_key, crate::contract::Priority::ClientLocal)
+                .await,
+            LocalCodeLookup::Miss
+        ));
+        assert!(
+            op_manager.contract_code_cache.get(&bogus_key).is_none(),
+            "mismatched cache entry must be invalidated"
+        );
+
+        // 3. With contract_code_dir set (production RuntimePool shape): cold disk hit
+        // via spawn_blocking succeeds, populates cache, and absent hash returns Miss.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(valid_hash.encode()).with_extension("wasm");
+        let version = APIVersion::from(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            WrappedContract::new(valid_code.clone(), Parameters::from(vec![])),
+        )));
+        let versioned = valid_code
+            .to_bytes_versioned(version)
+            .expect("serialize versioned wasm");
+        std::fs::write(&path, versioned).expect("write versioned wasm");
+        op_manager.set_contract_code_dir(tmp.path().to_path_buf());
+
+        match op_manager
+            .lookup_local_code(valid_hash, crate::contract::Priority::ClientLocal)
+            .await
+        {
+            LocalCodeLookup::Hit(loaded) => assert_eq!(loaded.data(), valid_code.data()),
+            other => panic!("expected Hit from disk offload, got {other:?}"),
+        }
+        assert!(
+            op_manager.contract_code_cache.get(&valid_hash).is_some(),
+            "disk offload hit must warm contract_code_cache"
+        );
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                .await,
+            LocalCodeLookup::Miss
+        ));
+    }
 }
 
 /// Test-only access to real `ClientOpGuard`s from outside `crate::node`.

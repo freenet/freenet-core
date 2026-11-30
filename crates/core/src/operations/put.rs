@@ -64,9 +64,7 @@ pub(crate) fn reconstruct_and_verify_container(
     if derived_id != *expected_key.id() {
         return Err("contract instance id does not match code hash and parameters");
     }
-    if crate::contract::contains_debug_sections(code.data()) {
-        return Err("contract wasm contains disallowed debug sections");
-    }
+    crate::contract::wasm_is_valid_without_debug_sections(code.data())?;
     Ok(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
         WrappedContract::new(code, params),
     )))
@@ -1768,10 +1766,21 @@ mod tests {
         let err = reconstruct_and_verify_container(&key, forged_params, code).unwrap_err();
         assert!(err.contains("instance id"), "got: {err}");
 
-        // Non-WASM garbage bytes are rejected by `wasm_is_valid_without_debug_sections`
-        // (which guards the shared `contract_code_cache` from non-WASM eviction).
-        let garbage = vec![0xDE, 0xAD, 0xBE, 0xEF];
-        let err = crate::contract::wasm_is_valid_without_debug_sections(&garbage).unwrap_err();
+        // Empty input and truncated header are rejected by `wasm_is_valid_without_debug_sections`.
+        let empty_err = crate::contract::wasm_is_valid_without_debug_sections(&[]).unwrap_err();
+        assert!(
+            empty_err.contains("structural parse") || empty_err.contains("empty"),
+            "got: {empty_err}"
+        );
+        let trunc_err =
+            crate::contract::wasm_is_valid_without_debug_sections(&[0x00, 0x61]).unwrap_err();
+        assert!(trunc_err.contains("structural parse"), "got: {trunc_err}");
+
+        // Non-WASM garbage bytes with matching key/params are rejected by structural parse.
+        let garbage = std::sync::Arc::new(ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        let garbage_key = ContractKey::from_params_and_code(&params, &*garbage);
+        let err =
+            reconstruct_and_verify_container(&garbage_key, params.clone(), garbage).unwrap_err();
         assert!(err.contains("structural parse"), "got: {err}");
 
         // Oversized (> MAX_MODULE_BYTES) bytes are rejected before hashing.

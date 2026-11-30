@@ -126,6 +126,11 @@ pub(crate) mod sim_overload {
         saturated().insert(addr);
     }
 
+    #[cfg(test)]
+    pub(crate) fn unsaturate(addr: SocketAddr) {
+        saturated().remove(&addr);
+    }
+
     pub(crate) fn clear() {
         saturated().clear();
     }
