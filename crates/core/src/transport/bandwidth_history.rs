@@ -204,12 +204,16 @@ impl SharedBandwidthHistory {
     /// newer one, which looks like a backward clock or a decreasing counter
     /// and would clear the series.
     fn sample(&self) {
+        let mut reading = (0u64, 0u64);
         self.sample_with(|| {
-            (
+            let pair = (
                 TRANSPORT_METRICS.cumulative_bytes_sent(),
                 TRANSPORT_METRICS.cumulative_bytes_received(),
-            )
+            );
+            reading = pair;
+            pair
         });
+        super::transfer_totals::TRANSFER_TOTALS.record_sample(reading.0, reading.1);
     }
 
     /// [`Self::sample`] with the `(sent, received)` reading supplied, so a

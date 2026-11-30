@@ -852,6 +852,9 @@ svg.mchart text {
 .bw-swatch-down {
   border-top: 2px dashed var(--text-secondary);
 }
+.bw-swatch-cap {
+  border-top: 2px dotted var(--warning-color, #d97706);
+}
 svg.mchart .bw-line-up {
   pointer-events: none;
   fill: none;
@@ -865,6 +868,13 @@ svg.mchart .bw-line-down {
   stroke-width: 2;
   stroke-dasharray: 5 3;
 }
+svg.mchart .bw-line-cap {
+  pointer-events: none;
+  fill: none;
+  stroke: var(--warning-color, #d97706);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 3;
+}
 svg.mchart .bw-hit {
   fill: transparent;
 }
@@ -876,6 +886,92 @@ svg.mchart .bw-hit:hover {
   margin: 0.3rem 0 0;
   font-size: 0.7rem;
   color: var(--text-muted);
+}
+/* Live upload bandwidth limit control (#6375) */
+.bw-control {
+  margin: 0.7rem 0;
+  padding: 0.55rem 0.65rem;
+  background: var(--bg-secondary);
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+}
+.bw-control-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+}
+.bw-control-title {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+  text-transform: uppercase;
+  font-family: var(--font-mono);
+}
+.bw-cap-status {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+.bw-cap-status.error {
+  color: var(--error-color, #dc2626);
+}
+.bw-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.bw-preset {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 0.35rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-family: inherit;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+.bw-preset:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+}
+.bw-preset:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.bw-preset-active {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 14%, var(--bg-tertiary));
+}
+.bw-preset-name {
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+.bw-preset-sub {
+  font-size: 0.7rem;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  line-height: 1.2;
+}
+.bw-cap-warn {
+  margin: 0.45rem 0 0;
+  font-size: 0.75rem;
+  color: var(--warning-color, #d97706);
+}
+.bw-custom-row {
+  display: flex;
+  gap: 0.6rem;
+}
+.bw-custom-num-field {
+  flex: 1 1 auto;
+}
+.bw-custom-unit-field {
+  flex: 0 0 6.5rem;
 }
 /* ── Transfer stats ── */
 .transfer-stat {

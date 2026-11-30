@@ -2482,3 +2482,70 @@ fn a_probe_taken_does_not_restart_the_deferral_run() {
         RetxAdmit::Uncapped
     ));
 }
+
+#[test]
+fn live_rate_toggle_wakes_waiters_and_clears_queue_on_disable() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingWaker(Arc<AtomicUsize>);
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let time = VirtualTime::new();
+    let cap = EgressCap::new_live(0, time.clone());
+    assert!(!cap.is_enabled());
+    assert_eq!(cap.rate_bytes_per_sec(), 0);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let waker = std::task::Waker::from(Arc::new(CountingWaker(Arc::clone(&wakes))));
+    let mut cx = Context::from_waker(&waker);
+    let mut waiter = AdmissionWaiter::default();
+
+    // Uncapped: poll_admit succeeds immediately without queueing.
+    assert!(cap.poll_admit(PACKET, &mut waiter, &mut cx).is_ready());
+    assert_eq!(cap.admission_queue_len(), 0);
+
+    // Enable a low cap (50 KB/s) and drain the burst completely.
+    cap.set_rate(50_000);
+    assert!(cap.is_enabled());
+    while let Ok(take) = cap.try_take(PACKET, Duration::ZERO) {
+        take.sent(PACKET);
+    }
+
+    // Next waiter parks Pending and holds a waker.
+    assert!(cap.poll_admit(PACKET, &mut waiter, &mut cx).is_pending());
+    assert_eq!(cap.admission_queue_len(), 1);
+    assert_eq!(cap.admission_waker_count(), 1);
+
+    // Raising the cap wakes the sleeping waiter so it can re-poll immediately.
+    let wakes_before = wakes.load(Ordering::Acquire);
+    cap.set_rate(500_000);
+    assert!(
+        wakes.load(Ordering::Acquire) > wakes_before,
+        "raising rate must wake sleeping waiters"
+    );
+
+    // Drain again at the new rate, park again, then disable live.
+    while let Ok(take) = cap.try_take(PACKET, Duration::ZERO) {
+        take.sent(PACKET);
+    }
+    let mut waiter2 = AdmissionWaiter::default();
+    assert!(cap.poll_admit(PACKET, &mut waiter2, &mut cx).is_pending());
+    assert_eq!(cap.admission_waker_count(), 1);
+
+    let wakes_before_disable = wakes.load(Ordering::Acquire);
+    cap.set_rate(0);
+    assert!(!cap.is_enabled());
+    assert!(
+        wakes.load(Ordering::Acquire) > wakes_before_disable,
+        "disabling cap must wake sleeping waiters"
+    );
+
+    // Re-polling after disable immediately returns Ready and clears the queue.
+    assert!(cap.poll_admit(PACKET, &mut waiter, &mut cx).is_ready());
+    assert!(cap.poll_admit(PACKET, &mut waiter2, &mut cx).is_ready());
+    assert_eq!(cap.admission_queue_len(), 0);
+}

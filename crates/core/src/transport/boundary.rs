@@ -322,6 +322,9 @@ pub(crate) struct TransportHandle {
     /// This node's QUIC endpoint, as it goes up and down: what decides
     /// whether the node can set up a QUIC-native connection now.
     pub(crate) quic_availability: super::quic::QuicAvailabilityWatch,
+    /// Shared live-reconfigurable egress cap attached to this transport's
+    /// socket, if any.
+    pub(crate) egress_cap: Option<Arc<super::EgressCap>>,
 }
 
 /// Registers peers the node expects to connect in, so the transport accepts

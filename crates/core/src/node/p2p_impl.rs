@@ -630,6 +630,21 @@ impl NodeP2P {
         // Wire live ring stats for the dashboard: connection count +
         // hosted contracts + own public key, read on every homepage
         // request.
+        let bw_op_manager = self.op_manager.clone();
+        super::network_status::set_bandwidth_control_provider(std::sync::Arc::new(move || {
+            bw_op_manager
+                .live_bandwidth()
+                .map(|ctrl| {
+                    let state = ctrl.snapshot();
+                    super::network_status::BandwidthControlSnapshot {
+                        upload_cap_bytes_per_sec: state.upload_cap_bytes_per_sec,
+                        recommended_min_bytes_per_sec: state.recommended_min_bytes_per_sec,
+                        configurable: true,
+                    }
+                })
+                .unwrap_or_default()
+        }));
+
         let ring_stats = self.op_manager.ring.clone();
         super::network_status::set_ring_stats_provider(std::sync::Arc::new(move || {
             let (peer_id, own_pub_key) = {
@@ -878,6 +893,9 @@ impl NodeP2P {
         // clones drop when the runtime next polls it to completion.
         drop(teardown);
 
+        // Flush any unsaved daily/monthly transfer totals on shutdown (#6375).
+        crate::transport::transfer_totals::TRANSFER_TOTALS.flush_now();
+
         // Emit peer shutdown event
         let (graceful, reason) = match &result {
             Ok(_) => (true, None),
@@ -1014,6 +1032,13 @@ impl NodeP2P {
         crate::transport::rolling_rtt_stats::spawn_aggregator(
             local_peer_id.clone(),
             &background_task_monitor,
+        );
+        // Load persisted daily/monthly transfer totals before starting the
+        // 1 Hz bandwidth sampler that feeds them (#6375).
+        crate::transport::transfer_totals::TRANSFER_TOTALS.init(
+            config.config.data_dir().join("transfer_totals.json"),
+            crate::transport::TRANSPORT_METRICS.cumulative_bytes_sent(),
+            crate::transport::TRANSPORT_METRICS.cumulative_bytes_received(),
         );
         // Feeds the dashboard's bandwidth chart (#5152): two atomic loads
         // under an uncontended lock per second, into a fixed-size buffer.

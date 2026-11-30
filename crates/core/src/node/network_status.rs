@@ -415,6 +415,29 @@ pub fn set_ban_list_provider(provider: BanListProvider) {
     *BAN_LIST_PROVIDER.write() = Some(provider);
 }
 
+/// Snapshot of the live upload cap configuration for the local dashboard (#6375).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BandwidthControlSnapshot {
+    /// Active upload cap in bytes/sec, or `None` when unlimited.
+    pub upload_cap_bytes_per_sec: Option<u64>,
+    /// Recommended minimum cap in bytes/sec for this node's `max_connections`.
+    pub recommended_min_bytes_per_sec: usize,
+    /// True when the node has a live bandwidth controller wired.
+    pub configurable: bool,
+}
+
+/// Closure returning the live upload cap state for the dashboard.
+pub type BandwidthControlProvider =
+    std::sync::Arc<dyn Fn() -> BandwidthControlSnapshot + Send + Sync>;
+
+static BANDWIDTH_CONTROL_PROVIDER: parking_lot::RwLock<Option<BandwidthControlProvider>> =
+    parking_lot::RwLock::new(None);
+
+/// Register the dashboard's live upload cap data source (#6375).
+pub fn set_bandwidth_control_provider(provider: BandwidthControlProvider) {
+    *BANDWIDTH_CONTROL_PROVIDER.write() = Some(provider);
+}
+
 static HOSTING_PROVIDER: parking_lot::RwLock<Option<HostingProvider>> =
     parking_lot::RwLock::new(None);
 
@@ -2191,6 +2214,10 @@ pub struct NetworkStatusSnapshot {
     pub bytes_uploaded: u64,
     /// Cumulative bytes downloaded (lifetime, never reset).
     pub bytes_downloaded: u64,
+    /// Persisted calendar-day and calendar-month transfer totals (#6375).
+    pub transfer_totals: crate::transport::transfer_totals::TransferTotalsSnapshot,
+    /// Live upload bandwidth cap state for the local dashboard (#6375).
+    pub bandwidth_control: BandwidthControlSnapshot,
     /// Upload and download rates over the last minute, oldest first, from
     /// the 1 Hz sampler of the two counters above. At most
     /// `bandwidth_history::MAX_SAMPLES` entries.
@@ -2867,6 +2894,12 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         gateway_only_persisting,
         bytes_uploaded,
         bytes_downloaded,
+        transfer_totals: crate::transport::transfer_totals::TRANSFER_TOTALS.snapshot(),
+        bandwidth_control: BANDWIDTH_CONTROL_PROVIDER
+            .read()
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or_default(),
         // Aged against the sampler's own clock, not `now`: the history is
         // timestamped by that clock, so a test passing a future `now` still
         // sees ages as of the present.

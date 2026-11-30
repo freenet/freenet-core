@@ -1922,6 +1922,59 @@ impl ConfigArgs {
     }
 }
 
+static LIVE_CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically patch only `total_bandwidth_limit` in `config.toml` without
+/// touching unrelated settings.
+///
+/// Removes both `"total_bandwidth_limit"` and its alias
+/// `"total-bandwidth-limit"` so a hand-edited kebab-case key can never collide
+/// with or shadow the updated value on restart. When `limit` is `None` (or
+/// `Some(0)`), both keys are omitted (unlimited). Writes to a PID+sequence
+/// temp file (`*.toml.tmp`), fsyncs, and atomically renames into place.
+pub(crate) fn persist_total_bandwidth_limit(
+    config_path: &std::path::Path,
+    limit: Option<u64>,
+) -> std::io::Result<()> {
+    let mut table: toml::Table = match std::fs::read_to_string(config_path) {
+        Ok(content) => toml::from_str(&content)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(e) => return Err(e),
+    };
+
+    table.remove("total_bandwidth_limit");
+    table.remove("total-bandwidth-limit");
+
+    if let Some(bytes) = limit.filter(|&b| b > 0) {
+        let signed = i64::try_from(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bandwidth limit exceeds TOML integer range",
+            )
+        })?;
+        table.insert(
+            "total_bandwidth_limit".to_string(),
+            toml::Value::Integer(signed),
+        );
+    }
+
+    let rendered = toml::to_string(&table)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = LIVE_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = config_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
+    let mut file = File::create(&tmp_path)?;
+    file.write_all(rendered.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, config_path)?;
+    Ok(())
+}
+
 mod serde_log_level_filter {
     use serde::{Deserialize, Deserializer, Serializer};
     use tracing::log::LevelFilter;
@@ -15093,5 +15146,39 @@ shutdown-drain-secs = 42
         let cfg = boot_network_address(dir.path(), OperationMode::Network, None, false).await;
         assert_eq!(cfg.network_api.address, mapped);
         assert_eq!(cfg.network_api.dropped_persisted_loopback, None);
+    }
+
+    #[tokio::test]
+    async fn persist_total_bandwidth_limit_round_trips_through_config_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.total_bandwidth_limit = Some(2_000_000);
+        let initial = args
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("initial config build");
+        assert_eq!(initial.network_api.total_bandwidth_limit, Some(2_000_000));
+
+        let config_path = initial.config_dir().join("config.toml");
+
+        // Patch to 500 KB/s and verify a fresh boot reads 500 KB/s while
+        // preserving unrelated config keys (mode, ws_api port, etc.).
+        persist_total_bandwidth_limit(&config_path, Some(500_000)).unwrap();
+        let reboot1 = ws_api_test_args(OperationMode::Network, dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("reboot after cap update");
+        assert_eq!(reboot1.network_api.total_bandwidth_limit, Some(500_000));
+        assert_eq!(reboot1.ws_api.port, initial.ws_api.port);
+
+        // Patch to Unlimited (None) and verify a fresh boot reads None.
+        persist_total_bandwidth_limit(&config_path, None).unwrap();
+        let reboot2 = ws_api_test_args(OperationMode::Network, dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("reboot after removing cap");
+        assert_eq!(reboot2.network_api.total_bandwidth_limit, None);
+        assert_eq!(reboot2.ws_api.port, initial.ws_api.port);
     }
 }

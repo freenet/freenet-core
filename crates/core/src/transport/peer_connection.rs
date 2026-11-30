@@ -1228,7 +1228,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             self.remote_conn.bandwidth_limit,
             self.remote_conn.global_bandwidth.clone(),
         );
-        limit.rate().is_some().then_some(limit)
+        limit.has_pacer_source().then_some(limit)
     }
 
     /// What sends one tracked packet on the UDP session from outside the
@@ -2618,7 +2618,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             .remote_conn
                             .global_bandwidth
                             .as_ref()
-                            .map(|global| global.current_per_connection_rate());
+                            .and_then(|global| global.effective_per_connection_rate());
                         let new_rate =
                             paced_rate(cc_rate, global_limit, self.remote_conn.bandwidth_limit);
 

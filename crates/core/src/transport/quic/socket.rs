@@ -80,6 +80,30 @@ use crate::transport::{Socket, normalize_mapped_addr};
 /// ([`cap_hold_validity`]), and every poll that still waits counts as a new
 /// hold event (`holds`); the watch ignores a hold that has gone that long
 /// with no new event.
+#[derive(Debug, Clone)]
+enum CapHoldsSource {
+    Static(Option<u64>),
+    Dynamic(Arc<crate::transport::egress_cap::EgressCap>),
+}
+
+impl Default for CapHoldsSource {
+    fn default() -> Self {
+        Self::Static(None)
+    }
+}
+
+impl CapHoldsSource {
+    fn rate(&self) -> Option<u64> {
+        match self {
+            Self::Static(rate) => *rate,
+            Self::Dynamic(cap) => {
+                let rate = cap.rate_bytes_per_sec();
+                (rate > 0).then_some(rate)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CapHolds {
     /// Pollers the cap holds right now.
@@ -90,10 +114,10 @@ pub(crate) struct CapHolds {
     /// Time pollers spent held, in nanoseconds on the cap's clock, added
     /// when each hold ends ([`Self::held_time`]).
     held_nanos: AtomicU64,
-    /// [`cap_hold_validity`] of the cap's rate; zero without a cap.
-    validity: Duration,
-    /// [`cap_transmit_wait`] of the cap's rate; zero without a cap.
-    longest_wait: Duration,
+    /// Rate source for [`cap_hold_validity`] and [`cap_transmit_wait`]:
+    /// dynamic on live sockets so runtime cap changes take effect immediately,
+    /// or static in unit tests.
+    source: CapHoldsSource,
     /// Pollers built with no record of their own (outside
     /// [`with_poller_holds`]). Counted only on the socket's empty template
     /// record, which every connection's record is made from, so it is per
@@ -151,12 +175,26 @@ pub(crate) fn cap_hold_validity(rate_bytes_per_sec: u64) -> Duration {
 }
 
 impl CapHolds {
-    /// Records for an egress cap of `cap_rate` bytes per second, or for no
-    /// cap.
+    /// Records for a static egress cap of `cap_rate` bytes per second, or for
+    /// no cap.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(cap_rate: Option<u64>) -> Self {
         Self {
-            validity: cap_rate.map(cap_hold_validity).unwrap_or_default(),
-            longest_wait: cap_rate.map(cap_transmit_wait).unwrap_or_default(),
+            source: CapHoldsSource::Static(cap_rate),
+            ..Self::default()
+        }
+    }
+
+    /// Records backed by a live egress cap handle, so `validity` and
+    /// `longest_wait` track runtime cap changes automatically.
+    pub(crate) fn from_egress_cap(
+        cap: Option<Arc<crate::transport::egress_cap::EgressCap>>,
+    ) -> Self {
+        Self {
+            source: match cap {
+                Some(cap) => CapHoldsSource::Dynamic(cap),
+                None => CapHoldsSource::Static(None),
+            },
             ..Self::default()
         }
     }
@@ -164,8 +202,7 @@ impl CapHolds {
     /// Empty records for the same cap: another connection's.
     pub(crate) fn like(&self) -> Self {
         Self {
-            validity: self.validity,
-            longest_wait: self.longest_wait,
+            source: self.source.clone(),
             ..Self::default()
         }
     }
@@ -232,11 +269,12 @@ impl CapHolds {
         // ever grows, so a stale value reads as "no new hold yet", which the
         // next reading corrects.
         let holds = self.holds.load(Ordering::Relaxed);
+        let rate = self.source.rate();
         CapHoldReading {
             holds,
             held_now: self.held_now.load(Ordering::Acquire) > 0,
-            validity: self.validity,
-            longest_wait: self.longest_wait,
+            validity: rate.map(cap_hold_validity).unwrap_or_default(),
+            longest_wait: rate.map(cap_transmit_wait).unwrap_or_default(),
         }
     }
 }
@@ -451,9 +489,7 @@ impl<S: Socket> QuicSocket<S> {
         local_addr: SocketAddr,
         health: Arc<EndpointHealth>,
     ) -> Self {
-        let cap_holds = Arc::new(CapHolds::new(
-            socket.egress_cap().map(|cap| cap.rate_bytes_per_sec()),
-        ));
+        let cap_holds = Arc::new(CapHolds::from_egress_cap(socket.egress_cap_handle()));
         Self {
             socket,
             cap_holds,
@@ -932,6 +968,17 @@ impl<S: Socket> QuicPoller<S> {
             Poll::Ready(_) => {}
         }
         let Some(cap) = demux.egress_cap() else {
+            let waiter = match this.waiter.get_mut() {
+                Ok(waiter) => waiter,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            waiter.clear();
+            if this.held {
+                let now = demux
+                    .egress_cap_handle()
+                    .map_or(this.held_since, |cap| cap.now_nanos());
+                this.record_admission(false, now);
+            }
             return Poll::Ready(Ok(()));
         };
         // A poisoned lock still holds a usable waiter: it is only a timer.

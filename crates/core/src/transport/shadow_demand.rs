@@ -291,15 +291,18 @@ struct DemandSample {
 /// gauges. Reads atomics + the (weak) bandwidth handle only — safe on any task.
 fn demand_sample(sent_bytes: u64) -> DemandSample {
     let gbm = global_bandwidth();
+    let active_gbm = gbm.as_ref().and_then(|m| {
+        let total = m.effective_total_limit()?;
+        let per_conn = m.effective_per_connection_rate()?;
+        Some((total as u64, per_conn as u64, m.connection_count() as u64))
+    });
     DemandSample {
         sent_bytes,
         active_connections: active_connections() as u64,
         broadcast_queue_depth: BROADCAST_QUEUE_DEPTH.load(Ordering::Relaxed) as u64,
-        global_total_limit_bytes: gbm.as_ref().map(|m| m.total_limit() as u64),
-        global_per_connection_rate_bytes: gbm
-            .as_ref()
-            .map(|m| m.current_per_connection_rate() as u64),
-        global_active_connections: gbm.as_ref().map(|m| m.connection_count() as u64),
+        global_total_limit_bytes: active_gbm.map(|(total, _, _)| total),
+        global_per_connection_rate_bytes: active_gbm.map(|(_, per_conn, _)| per_conn),
+        global_active_connections: active_gbm.map(|(_, _, conns)| conns),
     }
 }
 

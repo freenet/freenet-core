@@ -543,8 +543,8 @@ impl WarnWindow {
 /// It is `pub` only because [`Socket::egress_cap`] returns it; everything on
 /// it is crate-private.
 pub struct EgressCap {
-    rate_bytes_per_sec: u64,
-    burst_ns: i64,
+    /// Current rate in bytes per second. Zero disables the cap (uncapped).
+    rate_bytes_per_sec: AtomicU64,
     debt_limit_ns: i64,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     /// A sleep until the given time on the same time source as `clock`, for
@@ -590,7 +590,7 @@ pub struct EgressCap {
 impl fmt::Debug for EgressCap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EgressCap")
-            .field("rate_bytes_per_sec", &self.rate_bytes_per_sec)
+            .field("rate_bytes_per_sec", &self.rate_bytes_per_sec())
             .field("burst_bytes", &self.burst_bytes())
             .finish_non_exhaustive()
     }
@@ -928,6 +928,22 @@ impl AdmissionQueue {
         }
         woken
     }
+
+    /// Wake every waiter currently holding a waker (e.g. after the cap rate
+    /// increased or the cap was disabled live). Wakes happen after dropping the
+    /// lock. Waiters keep their places until they re-poll or leave.
+    fn wake_all(&self) {
+        if self.waiting.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let wakers: Vec<std::task::Waker> = {
+            let mut queue = self.inner.lock();
+            std::mem::take(&mut queue.wakers).into_values().collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
 }
 
 /// The wakeup a sender polling [`EgressCap::poll_admit`] keeps between
@@ -989,6 +1005,33 @@ impl AdmissionWaiter {
         self.admission
     }
 
+    /// Release any queued ticket, pending admission, and armed timer.
+    ///
+    /// Fast no-op when the waiter holds nothing (the uncapped hot path).
+    pub(crate) fn clear(&mut self) {
+        if self.queue.is_none()
+            && self.ticket.is_none()
+            && self.admission.is_none()
+            && self.timer.is_none()
+            && self.held_place.is_none()
+        {
+            return;
+        }
+        self.timer = None;
+        self.held_place = None;
+        if let Some(queue) = self.queue.take().and_then(|q| q.upgrade()) {
+            if let Some(ticket) = self.ticket.take() {
+                queue.leave(ticket);
+            }
+            if let Some(id) = self.admission.take() {
+                queue.withdraw(id);
+            }
+        } else {
+            self.ticket = None;
+            self.admission = None;
+        }
+    }
+
     /// When the armed timer fires (ns on the cap's clock), if one is armed.
     #[cfg(test)]
     pub(crate) fn wake_at_ns(&self) -> Option<u64> {
@@ -1026,12 +1069,13 @@ impl EgressCap {
     /// A cap of `rate_bytes_per_sec`, starting with a full bucket.
     pub(crate) fn new<T: TimeSource>(rate_bytes_per_sec: u64, time_source: T) -> Self {
         // A rate of 0 cannot be met by anything, and the node never builds a
-        // cap for it (no pool is built for a total of 0). Treat it as 1 B/s
-        // rather than dividing by zero.
-        let rate = rate_bytes_per_sec.max(1);
-        let burst_bytes = (rate as u128 * BURST_WINDOW.as_nanos() / NANOS_PER_SEC) as u64;
-        let burst_bytes = burst_bytes.max(MIN_BURST_PACKETS * MAX_PACKET_SIZE as u64);
-        let burst_ns = Self::nanos_for(rate, burst_bytes);
+        // static cap for it. Treat it as 1 B/s rather than dividing by zero.
+        Self::new_live(rate_bytes_per_sec.max(1), time_source)
+    }
+
+    /// A live-reconfigurable cap whose initial rate may be `0` (disabled/uncapped)
+    /// or a positive byte-per-second limit.
+    pub(crate) fn new_live<T: TimeSource>(initial_rate_bytes_per_sec: u64, time_source: T) -> Self {
         let debt_limit_ns = i64::try_from(DEBT_LIMIT.as_nanos()).unwrap_or(i64::MAX);
         let sleeper = time_source.clone();
         let sleep_until = Box::new(move |deadline_ns: u64| {
@@ -1041,13 +1085,17 @@ impl EgressCap {
         });
         let clock = Box::new(move || time_source.now_nanos());
         let now = i64::try_from(clock()).unwrap_or(i64::MAX);
+        let initial_empty_at = if initial_rate_bytes_per_sec > 0 {
+            now.saturating_sub(Self::burst_ns_for(initial_rate_bytes_per_sec))
+        } else {
+            now
+        };
         Self {
-            rate_bytes_per_sec: rate,
-            burst_ns,
+            rate_bytes_per_sec: AtomicU64::new(initial_rate_bytes_per_sec),
             debt_limit_ns,
             clock,
             sleep_until,
-            empty_at_ns: AtomicI64::new(now.saturating_sub(burst_ns)),
+            empty_at_ns: AtomicI64::new(initial_empty_at),
             // Long empty: the share starts full, whatever its window.
             retx_meter_empty_at_ns: AtomicI64::new(i64::MIN / 2),
             retx_bucket_next_ns: AtomicI64::new(i64::MIN / 2),
@@ -1069,6 +1117,7 @@ impl EgressCap {
     /// which cannot be a cap. The node never passes 0 (it builds no pool for
     /// it, and warns at startup, `P2pConnManager::build`), so this is only a
     /// guard.
+    #[cfg(test)]
     pub(crate) fn from_total_limit<T: TimeSource>(
         total_bytes_per_sec: usize,
         time_source: T,
@@ -1079,18 +1128,105 @@ impl EgressCap {
         Some(Self::new(total_bytes_per_sec as u64, time_source))
     }
 
+    /// Whether the cap is currently enforcing a positive rate.
+    ///
+    /// Costs one relaxed atomic load on the uncapped hot path.
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.rate_bytes_per_sec.load(Ordering::Relaxed) > 0
+    }
+
     /// The cap's clock, in nanoseconds.
     pub(crate) fn now_nanos(&self) -> u64 {
         (self.clock)()
     }
 
-    /// The cap's rate, in bytes per second.
+    /// The cap's current rate in bytes per second (`0` when disabled).
+    #[inline]
     pub(crate) fn rate_bytes_per_sec(&self) -> u64 {
-        self.rate_bytes_per_sec
+        self.rate_bytes_per_sec.load(Ordering::Relaxed)
+    }
+
+    /// Update the cap's rate live (`0` disables capping; positive enables or
+    /// changes the cap).
+    ///
+    /// When enabling from uncapped, the bucket starts with a full burst at the
+    /// new rate. When changing between two positive rates, the current bucket
+    /// credit or debt in bytes is preserved (clamped to the new burst and debt
+    /// limits). When disabling or raising the rate, all queued admission
+    /// waiters are woken so none stay asleep on a stale lower-rate timer.
+    pub(crate) fn set_rate(&self, new_rate: u64) {
+        let old_rate = self.rate_bytes_per_sec.swap(new_rate, Ordering::AcqRel);
+        if new_rate == old_rate {
+            return;
+        }
+        let now = self.now();
+        if new_rate == 0 {
+            self.empty_at_ns.store(now, Ordering::Release);
+            self.retx_meter_empty_at_ns
+                .store(i64::MIN / 2, Ordering::Release);
+            self.retx_bucket_next_ns
+                .store(i64::MIN / 2, Ordering::Release);
+            self.admission.wake_all();
+            return;
+        }
+        let new_burst_ns = Self::burst_ns_for(new_rate);
+        if old_rate == 0 {
+            self.empty_at_ns
+                .store(now.saturating_sub(new_burst_ns), Ordering::Release);
+            self.retx_meter_empty_at_ns
+                .store(i64::MIN / 2, Ordering::Release);
+            self.retx_bucket_next_ns
+                .store(i64::MIN / 2, Ordering::Release);
+            return;
+        }
+        // Rescale existing credit/debt from `old_rate` into `new_rate` time units.
+        let old_burst_ns = Self::burst_ns_for(old_rate);
+        let mut old_empty = self.empty_at_ns.load(Ordering::Acquire);
+        loop {
+            let refilled_old = old_empty.max(now.saturating_sub(old_burst_ns));
+            let delta = refilled_old.saturating_sub(now);
+            let rescaled = if delta < 0 {
+                let credit_bytes = Self::bytes_for_rate(old_rate, delta.saturating_abs());
+                let credit_ns = Self::nanos_for(new_rate, credit_bytes).min(new_burst_ns);
+                now.saturating_sub(credit_ns)
+            } else if delta > 0 {
+                let debt_bytes = Self::bytes_for_rate(old_rate, delta);
+                let debt_ns = Self::nanos_for(new_rate, debt_bytes).min(self.debt_limit_ns);
+                now.saturating_add(debt_ns)
+            } else {
+                now
+            };
+            match self.empty_at_ns.compare_exchange_weak(
+                old_empty,
+                rescaled,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => old_empty = current,
+            }
+        }
+        self.retx_bucket_next_ns
+            .store(i64::MIN / 2, Ordering::Release);
+        if new_rate > old_rate {
+            self.admission.wake_all();
+        }
+    }
+
+    fn burst_ns_for(rate: u64) -> i64 {
+        let rate = rate.max(1);
+        let burst_bytes = (rate as u128 * BURST_WINDOW.as_nanos() / NANOS_PER_SEC) as u64;
+        let burst_bytes = burst_bytes.max(MIN_BURST_PACKETS * MAX_PACKET_SIZE as u64);
+        Self::nanos_for(rate, burst_bytes)
     }
 
     pub(crate) fn burst_bytes(&self) -> u64 {
-        self.bytes_for(self.burst_ns)
+        let rate = self.rate_bytes_per_sec();
+        if rate == 0 {
+            return MIN_BURST_PACKETS * MAX_PACKET_SIZE as u64;
+        }
+        Self::bytes_for_rate(rate, Self::burst_ns_for(rate))
     }
 
     /// Time the rate needs for `bytes`, rounded up, so rounding never
@@ -1100,16 +1236,11 @@ impl EgressCap {
         i64::try_from(ns).unwrap_or(i64::MAX)
     }
 
-    fn cost_ns(&self, bytes: u64) -> i64 {
-        Self::nanos_for(self.rate_bytes_per_sec, bytes)
-    }
-
-    fn bytes_for(&self, ns: i64) -> u64 {
-        if ns <= 0 {
+    fn bytes_for_rate(rate: u64, ns: i64) -> u64 {
+        if ns <= 0 || rate == 0 {
             return 0;
         }
-        u64::try_from(ns as u128 * self.rate_bytes_per_sec as u128 / NANOS_PER_SEC)
-            .unwrap_or(u64::MAX)
+        u64::try_from(ns as u128 * rate as u128 / NANOS_PER_SEC).unwrap_or(u64::MAX)
     }
 
     fn now(&self) -> i64 {
@@ -1118,16 +1249,16 @@ impl EgressCap {
 
     /// `empty_at_ns` refilled to `now`: the bucket never holds more than the
     /// burst.
-    fn refilled(&self, empty_at: i64, now: i64) -> i64 {
-        empty_at.max(now.saturating_sub(self.burst_ns))
+    fn refilled_with(burst_ns: i64, empty_at: i64, now: i64) -> i64 {
+        empty_at.max(now.saturating_sub(burst_ns))
     }
 
     /// The admission predicate shared by [`Self::try_take_handed`] and
     /// [`Self::poll_admit`]: a take of `cost` at `now` is admitted when the
     /// bucket holds the whole amount. `Ok` is `empty_at_ns` after the take;
     /// `Err` is the deficit in nanoseconds at the rate.
-    fn admits(&self, empty_at: i64, now: i64, cost: i64) -> Result<i64, i64> {
-        let after = self.refilled(empty_at, now).saturating_add(cost);
+    fn admits_with(burst_ns: i64, empty_at: i64, now: i64, cost: i64) -> Result<i64, i64> {
+        let after = Self::refilled_with(burst_ns, empty_at, now).saturating_add(cost);
         if after <= now {
             Ok(after)
         } else {
@@ -1183,9 +1314,9 @@ impl EgressCap {
         self.take_retx(bytes, None).map_err(RetxRefused::wait)
     }
 
-    /// The share's cost of a `bytes` retransmit and the share's window.
-    fn retx_share_cost(&self, bytes: usize) -> (i64, i64) {
-        let meter_cost = self.cost_ns(bytes as u64).saturating_mul(100)
+    /// The share's cost of a `bytes` retransmit and the share's window at `rate`.
+    fn retx_share_cost_for(rate: u64, bytes: usize) -> (i64, i64) {
+        let meter_cost = Self::nanos_for(rate, bytes as u64).saturating_mul(100)
             / i64::try_from(retx_share_percent()).unwrap_or(100);
         let window = i64::try_from(RETX_SHARE_WINDOW.as_nanos())
             .unwrap_or(i64::MAX)
@@ -1193,10 +1324,20 @@ impl EgressCap {
         (meter_cost, window)
     }
 
+    #[cfg(test)]
+    fn retx_share_cost(&self, bytes: usize) -> (i64, i64) {
+        Self::retx_share_cost_for(self.rate_bytes_per_sec(), bytes)
+    }
+
+    #[cfg(test)]
+    fn book_retx_share(&self, bytes: usize) -> RetxBooking {
+        self.book_retx_share_for(self.rate_bytes_per_sec(), bytes)
+    }
+
     /// Book the next free slot in the share for a `bytes` retransmit: pay
     /// for it now, whenever it comes ([`RetxDeferral`]).
-    fn book_retx_share(&self, bytes: usize) -> RetxBooking {
-        let (meter_cost, window) = self.retx_share_cost(bytes);
+    fn book_retx_share_for(&self, rate: u64, bytes: usize) -> RetxBooking {
+        let (meter_cost, window) = Self::retx_share_cost_for(rate, bytes);
         let now = self.now();
         let earliest = now.saturating_sub(window);
         let mut meter = self.retx_meter_empty_at_ns.load(Ordering::Acquire);
@@ -1225,7 +1366,13 @@ impl EgressCap {
     /// most half the deferral limit (`rto`, [`RETX_DEFER_LIMIT_RTOS`]) after
     /// `wait`. A
     /// timing hint only: nothing is paid, so nothing can leak.
-    fn space_retx_bucket_wait(&self, bytes: usize, wait: Duration, rto: Duration) -> Duration {
+    fn space_retx_bucket_wait(
+        &self,
+        rate: u64,
+        bytes: usize,
+        wait: Duration,
+        rto: Duration,
+    ) -> Duration {
         // In tests `FREENET_RETX_BUCKET_SPACING_DIV` overrides it, to sweep.
         #[cfg(test)]
         let div = std::env::var("FREENET_RETX_BUCKET_SPACING_DIV")
@@ -1234,7 +1381,7 @@ impl EgressCap {
             .map_or(RETX_BUCKET_SPACING_DIV, |d| d.max(1));
         #[cfg(not(test))]
         let div = RETX_BUCKET_SPACING_DIV;
-        let cost = self.cost_ns(bytes as u64) / div;
+        let cost = Self::nanos_for(rate, bytes as u64) / div;
         let now = self.now();
         let at = now.saturating_add(i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX));
         // The lead is bounded: slots more than half the deferral limit past
@@ -1281,7 +1428,18 @@ impl EgressCap {
     /// share. With `prepaid` (a booking whose slot has come) the share is
     /// already paid, and a bucket refusal keeps it for the retry.
     fn take_retx(&self, bytes: usize, prepaid: Option<i64>) -> Result<EgressTake<'_>, RetxRefused> {
-        let cost = self.cost_ns(bytes as u64);
+        let rate = self.rate_bytes_per_sec();
+        if rate == 0 {
+            return Ok(EgressTake {
+                cap: self,
+                taken_bytes: 0,
+                waited: Duration::ZERO,
+                unpaced: true,
+                retx_share_ns: 0,
+            });
+        }
+        let burst_ns = Self::burst_ns_for(rate);
+        let cost = Self::nanos_for(rate, bytes as u64);
         // The retransmit share: a leaky bucket refilled at the share of the
         // rate, so this datagram costs `100 / share` times its cost at the
         // full rate. It holds RETX_SHARE_WINDOW, or one datagram if that is
@@ -1289,7 +1447,7 @@ impl EgressCap {
         // (under about 2400 B/s) still admits retransmits at its share.
         let (meter_cost, window) = match prepaid {
             Some(paid) => (paid, 0),
-            None => self.retx_share_cost(bytes),
+            None => Self::retx_share_cost_for(rate, bytes),
         };
         let now = self.now();
         let mut meter = self.retx_meter_empty_at_ns.load(Ordering::Acquire);
@@ -1314,7 +1472,7 @@ impl EgressCap {
         }
         let limit = i64::try_from(retx_debt_limit().as_nanos()).unwrap_or(i64::MAX);
         let fits = |empty_at: i64, now: i64| {
-            let after = self.refilled(empty_at, now).saturating_add(cost);
+            let after = Self::refilled_with(burst_ns, empty_at, now).saturating_add(cost);
             let over = after.saturating_sub(now.saturating_add(limit));
             if over <= 0 { Ok(after) } else { Err(over) }
         };
@@ -1326,7 +1484,7 @@ impl EgressCap {
             }
             return Err(RetxRefused::Bucket(Duration::from_nanos(over as u64)));
         }
-        let debt = self.bytes_for(new.saturating_sub(now));
+        let debt = Self::bytes_for_rate(rate, new.saturating_sub(now));
         if debt > 0 {
             #[cfg(test)]
             self.stats.debt_hwm_bytes.fetch_max(debt, Ordering::Relaxed);
@@ -1369,6 +1527,11 @@ impl EgressCap {
         rto: Duration,
         booking: &mut Option<RetxBooking>,
     ) -> RetxAdmit<'_> {
+        let rate = self.rate_bytes_per_sec();
+        if rate == 0 {
+            *booking = None;
+            return RetxAdmit::Uncapped;
+        }
         let booked = booking.filter(|_| kind == ResendKind::Rto);
         let attempt = match booked {
             Some(b) if self.now() < b.slot_ns => Err(RetxRefused::Slot(Duration::from_nanos(
@@ -1410,11 +1573,13 @@ impl EgressCap {
                 let wait = match refused {
                     RetxRefused::Slot(wait) => wait,
                     RetxRefused::Share(_) => {
-                        let b = self.book_retx_share(bytes);
+                        let b = self.book_retx_share_for(rate, bytes);
                         *booking = Some(b);
                         Duration::from_nanos((b.slot_ns - self.now()).max(0) as u64)
                     }
-                    RetxRefused::Bucket(wait) => self.space_retx_bucket_wait(bytes, wait, rto),
+                    RetxRefused::Bucket(wait) => {
+                        self.space_retx_bucket_wait(rate, bytes, wait, rto)
+                    }
                 };
                 RetxAdmit::Defer(
                     wait.max(retx_defer_min(rto))
@@ -1438,18 +1603,23 @@ impl EgressCap {
     /// at most [`DEBT_LIMIT`] of the rate; the part of the charge beyond that
     /// is forgiven (sent, not charged) and counted.
     pub(crate) fn charge_unpaced(&self, bytes: usize) {
-        let cost = self.cost_ns(bytes as u64);
+        let rate = self.rate_bytes_per_sec();
+        if rate == 0 {
+            return;
+        }
+        let burst_ns = Self::burst_ns_for(rate);
+        let cost = Self::nanos_for(rate, bytes as u64);
         let (old, new, now) = self.update(|empty_at, now| {
             Some(
-                self.refilled(empty_at, now)
+                Self::refilled_with(burst_ns, empty_at, now)
                     .saturating_add(cost)
                     .min(now.saturating_add(self.debt_limit_ns)),
             )
         });
         // Recomputed from the value the committed update started from, since
         // the closure may run more than once.
-        let unclamped = self.refilled(old, now).saturating_add(cost);
-        let forgiven = self.bytes_for(unclamped.saturating_sub(new));
+        let unclamped = Self::refilled_with(burst_ns, old, now).saturating_add(cost);
+        let forgiven = Self::bytes_for_rate(rate, unclamped.saturating_sub(new));
         if forgiven > 0 {
             #[cfg(test)]
             self.stats
@@ -1458,7 +1628,7 @@ impl EgressCap {
             TRANSPORT_METRICS.record_egress_forgiven(forgiven);
         }
         self.record_sent(EgressDecision::Unpaced, bytes as u64, Duration::ZERO);
-        let debt = self.bytes_for(new.saturating_sub(now));
+        let debt = Self::bytes_for_rate(rate, new.saturating_sub(now));
         if debt > 0 {
             #[cfg(test)]
             self.stats.debt_hwm_bytes.fetch_max(debt, Ordering::Relaxed);
@@ -1547,7 +1717,25 @@ impl EgressCap {
         waited: Duration,
         admission: Option<u64>,
     ) -> Result<(EgressTake<'_>, bool), Duration> {
-        let cost = self.cost_ns(bytes as u64);
+        let rate = self.rate_bytes_per_sec();
+        if rate == 0 {
+            if let Some(id) = admission {
+                self.admission.withdraw(id);
+            }
+            return Ok((
+                EgressTake {
+                    cap: self,
+                    taken_bytes: 0,
+                    waited,
+                    unpaced: false,
+                    retx_share_ns: 0,
+                },
+                admission.is_some(),
+            ));
+        }
+        let burst_ns = Self::burst_ns_for(rate);
+        let cost = Self::nanos_for(rate, bytes as u64);
+        let wake_cost = Self::nanos_for(rate, WAKE_DATAGRAM_BYTES as u64);
         let mut queue = self.admission.inner.lock();
         queue.lapse(self.now());
         let own = queue.admission_of(admission);
@@ -1555,17 +1743,17 @@ impl EgressCap {
         let need = cost.saturating_add(
             i64::try_from(others)
                 .unwrap_or(i64::MAX)
-                .saturating_mul(self.cost_ns(WAKE_DATAGRAM_BYTES as u64)),
+                .saturating_mul(wake_cost),
         );
         // Checks for `need` and takes `cost`: the datagrams owed to the
         // other admissions stay in the bucket.
         let (old, _, now) = self.update(|empty_at, now| {
-            self.admits(empty_at, now, need)
+            Self::admits_with(burst_ns, empty_at, now, need)
                 .ok()
-                .map(|_| self.refilled(empty_at, now).saturating_add(cost))
+                .map(|_| Self::refilled_with(burst_ns, empty_at, now).saturating_add(cost))
         });
         // The same predicate on the value the last attempt saw.
-        if let Err(deficit) = self.admits(old, now, need) {
+        if let Err(deficit) = Self::admits_with(burst_ns, old, now, need) {
             queue.sync(&self.admission.waiting);
             drop(queue);
             #[cfg(test)]
@@ -1640,16 +1828,23 @@ impl EgressCap {
             bytes as u64 <= self.burst_bytes(),
             "an admission of {bytes} bytes is larger than the burst and could never be Ready"
         );
-        let cost = self.cost_ns(bytes as u64);
-        // What the waiters ahead are owed: one datagram each, clamped so
-        // `quic::socket::cap_hold_validity` bounds the time to a QUIC
-        // transmit's next poll however long the queue is.
-        let owed = |ahead: usize| {
-            i64::try_from(ahead.min(MAX_ADMISSION_WAKERS))
-                .unwrap_or(i64::MAX)
-                .saturating_mul(self.cost_ns(WAKE_DATAGRAM_BYTES as u64))
-        };
         loop {
+            let rate = self.rate_bytes_per_sec();
+            if rate == 0 {
+                waiter.clear();
+                return Poll::Ready(());
+            }
+            let burst_ns = Self::burst_ns_for(rate);
+            let cost = Self::nanos_for(rate, bytes as u64);
+            let wake_cost = Self::nanos_for(rate, WAKE_DATAGRAM_BYTES as u64);
+            // What the waiters ahead are owed: one datagram each, clamped so
+            // `quic::socket::cap_hold_validity` bounds the time to a QUIC
+            // transmit's next poll however long the queue is.
+            let owed = |ahead: usize| {
+                i64::try_from(ahead.min(MAX_ADMISSION_WAKERS))
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(wake_cost)
+            };
             // Admitted only when the bucket also holds a datagram for every
             // waiter ahead and every admission not yet taken, so a waiter
             // that polls first, on any thread, cannot take a datagram that
@@ -1666,13 +1861,13 @@ impl EgressCap {
                 || self.now(),
                 |ahead, now| {
                     ahead <= MAX_ADMISSION_WAKERS
-                        && self
-                            .admits(
-                                self.empty_at_ns.load(Ordering::Acquire),
-                                now,
-                                cost.saturating_add(owed(ahead)),
-                            )
-                            .is_ok()
+                        && Self::admits_with(
+                            burst_ns,
+                            self.empty_at_ns.load(Ordering::Acquire),
+                            now,
+                            cost.saturating_add(owed(ahead)),
+                        )
+                        .is_ok()
                 },
             );
             let Err((ahead, now)) = refused else {
@@ -1682,31 +1877,49 @@ impl EgressCap {
                 return Poll::Ready(());
             };
             let need = cost.saturating_add(owed(ahead));
-            let deficit = self
-                .admits(self.empty_at_ns.load(Ordering::Acquire), now, need)
-                .err()
-                // Too far back: its timer is clamped, so it is early.
-                .unwrap_or_else(|| self.cost_ns(WAKE_DATAGRAM_BYTES as u64));
+            let deficit = Self::admits_with(
+                burst_ns,
+                self.empty_at_ns.load(Ordering::Acquire),
+                now,
+                need,
+            )
+            .err()
+            // Too far back: its timer is clamped, so it is early.
+            .unwrap_or(wake_cost);
             #[cfg(test)]
             self.stats.refusals.fetch_add(1, Ordering::Relaxed);
             let (ahead, lapses_at) = self.admission.register(&mut waiter.ticket, cx.waker());
             waiter.queue = Some(Arc::downgrade(&self.admission));
+            // Re-check if the cap was disabled between try_admit and register.
+            if self.rate_bytes_per_sec() == 0 {
+                waiter.clear();
+                return Poll::Ready(());
+            }
             let need = cost.saturating_add(owed(ahead));
             // Bytes given back between the check above and the registration
             // woke nobody; check once more so they are not missed.
             if ahead <= MAX_ADMISSION_WAKERS
-                && self
-                    .admits(self.empty_at_ns.load(Ordering::Acquire), self.now(), need)
-                    .is_ok()
+                && Self::admits_with(
+                    burst_ns,
+                    self.empty_at_ns.load(Ordering::Acquire),
+                    self.now(),
+                    need,
+                )
+                .is_ok()
             {
                 continue;
             }
             // When the bucket will hold this waiter's datagram and one for
             // each waiter ahead: the stagger, from the level now.
             let deficit = deficit.max(
-                self.admits(self.empty_at_ns.load(Ordering::Acquire), now, need)
-                    .err()
-                    .unwrap_or(0),
+                Self::admits_with(
+                    burst_ns,
+                    self.empty_at_ns.load(Ordering::Acquire),
+                    now,
+                    need,
+                )
+                .err()
+                .unwrap_or(0),
             );
             // No later than the oldest outstanding admission lapses: the deficit
             // counted its datagram, and nothing else wakes this waiter then.
@@ -1738,10 +1951,20 @@ impl EgressCap {
         if self.admission.waiting.load(Ordering::Acquire) == 0 {
             return;
         }
+        let rate = self.rate_bytes_per_sec();
+        if rate == 0 {
+            self.admission.wake_all();
+            return;
+        }
+        let burst_ns = Self::burst_ns_for(rate);
         let now = self.now();
-        let level_ns =
-            now.saturating_sub(self.refilled(self.empty_at_ns.load(Ordering::Acquire), now));
-        let datagrams = (self.bytes_for(level_ns) / WAKE_DATAGRAM_BYTES as u64) as usize;
+        let level_ns = now.saturating_sub(Self::refilled_with(
+            burst_ns,
+            self.empty_at_ns.load(Ordering::Acquire),
+            now,
+        ));
+        let datagrams =
+            (Self::bytes_for_rate(rate, level_ns) / WAKE_DATAGRAM_BYTES as u64) as usize;
         if datagrams == 0 {
             return;
         }
@@ -1768,8 +1991,19 @@ impl EgressCap {
         if bytes == 0 {
             return;
         }
-        let cost = self.cost_ns(bytes);
-        self.update(|empty_at, now| Some(self.refilled(empty_at.saturating_sub(cost), now)));
+        let rate = self.rate_bytes_per_sec();
+        if rate == 0 {
+            return;
+        }
+        let burst_ns = Self::burst_ns_for(rate);
+        let cost = Self::nanos_for(rate, bytes);
+        self.update(|empty_at, now| {
+            Some(Self::refilled_with(
+                burst_ns,
+                empty_at.saturating_sub(cost),
+                now,
+            ))
+        });
         self.wake_admission_waiters();
     }
 
@@ -1812,7 +2046,7 @@ impl EgressCap {
                     long_waits,
                     longest_gap_ms,
                     cause = cause.label(),
-                    total_bandwidth_limit = self.rate_bytes_per_sec,
+                    total_bandwidth_limit = self.rate_bytes_per_sec(),
                     stream_inactivity_timeout_ms = STREAM_INACTIVITY_TIMEOUT.as_millis() as u64,
                     remedy = remedy(cause),
                     "Stream fragments have waited this long since the stream's previous \
@@ -1843,7 +2077,7 @@ impl EgressCap {
                     streams_abandoned,
                     longest_gap_ms,
                     cause = cause.label(),
-                    total_bandwidth_limit = self.rate_bytes_per_sec,
+                    total_bandwidth_limit = self.rate_bytes_per_sec(),
                     remedy = remedy(cause),
                     "Outbound streams failed: a fragment could not be sent within the \
                      receiver's stream inactivity timeout"
@@ -1874,7 +2108,7 @@ impl EgressCap {
                     streams_refused,
                     longest_gap_ms,
                     cause = cause.label(),
-                    total_bandwidth_limit = self.rate_bytes_per_sec,
+                    total_bandwidth_limit = self.rate_bytes_per_sec(),
                     remedy = refusal_remedy(cause),
                     "Outbound streams refused: a fragment's turn on its connection \
                      would have come after the egress deadline, so the stream \
@@ -1912,10 +2146,15 @@ impl EgressCap {
     /// The bucket level in bytes now; negative while in debt.
     #[cfg(test)]
     pub(crate) fn level_bytes(&self) -> i64 {
+        let rate = self.rate_bytes_per_sec();
+        if rate == 0 {
+            return 0;
+        }
+        let burst_ns = Self::burst_ns_for(rate);
         let now = self.now();
-        let empty_at = self.refilled(self.empty_at_ns.load(Ordering::Acquire), now);
+        let empty_at = Self::refilled_with(burst_ns, self.empty_at_ns.load(Ordering::Acquire), now);
         let ns = now.saturating_sub(empty_at);
-        let magnitude = self.bytes_for(ns.saturating_abs()) as i64;
+        let magnitude = Self::bytes_for_rate(rate, ns.saturating_abs()) as i64;
         if ns < 0 { -magnitude } else { magnitude }
     }
 
@@ -1945,6 +2184,9 @@ impl EgressTake<'_> {
     /// a successful send.
     pub(crate) fn sent(self, sent_bytes: usize) {
         let this = ManuallyDrop::new(self);
+        if this.taken_bytes == 0 {
+            return;
+        }
         let sent = (sent_bytes as u64).min(this.taken_bytes);
         this.cap.give_back(this.taken_bytes - sent);
         if sent == 0 {

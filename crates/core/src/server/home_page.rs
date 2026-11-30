@@ -23,7 +23,7 @@ pub(super) use std::fmt::Write;
 use assets::{CSS, JS};
 use cards::{
     build_ban_list_card, build_contracts_card, build_governance_card, build_hosting_card,
-    build_ops_card, build_peers_card, build_status_card, build_transfer_card,
+    build_ops_card, build_peers_card, build_status_card,
 };
 use contract_detail::contract_detail_html;
 use favicon::{build_dashboard_title, build_favicon_data_uri};
@@ -175,7 +175,7 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
     let ban_list_card = build_ban_list_card(&snap);
     let contracts_card = build_contracts_card(&snap);
     let ops_card = build_ops_card(&snap);
-    let transfer_card = build_transfer_card(&snap);
+    let transfer_card = cards::build_transfer_card_for(&snap, hosted);
 
     let peer_id = snap
         .as_ref()
@@ -394,6 +394,8 @@ mod tests {
             gateway_only_persisting: false,
             bytes_uploaded: 0,
             bytes_downloaded: 0,
+            transfer_totals: Default::default(),
+            bandwidth_control: Default::default(),
             bandwidth_history: Vec::new(),
             health: HealthLevel::Connecting,
             ring_stats: RingStatsSnapshot::default(),
@@ -1166,6 +1168,72 @@ mod tests {
         assert!(!fresh.contains("bw-stale"), "{fresh}");
         assert!(card(4).contains("as of 4 s ago"));
         assert!(card(40).contains("as of 40 s ago"));
+    }
+
+    #[test]
+    fn transfer_card_renders_live_bandwidth_presets_totals_and_hides_on_hosted() {
+        let make_snap = |cap: Option<u64>| {
+            let mut snap = base_snapshot();
+            snap.bytes_uploaded = 5_000_000;
+            snap.bytes_downloaded = 12_000_000;
+            snap.transfer_totals = crate::transport::transfer_totals::TransferTotalsSnapshot {
+                today_uploaded: 1_500_000,
+                today_downloaded: 2_500_000,
+                month_uploaded: 50_000_000,
+                month_downloaded: 120_000_000,
+            };
+            snap.bandwidth_control = network_status::BandwidthControlSnapshot {
+                upload_cap_bytes_per_sec: cap,
+                recommended_min_bytes_per_sec: 416_000,
+                configurable: true,
+            };
+            snap.bandwidth_history =
+                vec![rate(2, 200_000.0, 100_000.0), rate(1, 240_000.0, 120_000.0)];
+            snap
+        };
+
+        // Local node renders presets, active Mobile / Metered button, low-cap warning,
+        // Today / This month rows, and cap reference line on the SVG chart.
+        let local_html = cards::build_transfer_card_for(&Some(make_snap(Some(250_000))), false);
+        assert!(local_html.contains("bw-presets"), "{local_html}");
+        assert!(local_html.contains("Unlimited"));
+        assert!(local_html.contains("Home"));
+        assert!(local_html.contains("Shared / Slow"));
+        assert!(local_html.contains("Mobile / Metered"));
+        assert!(local_html.contains(r#"class="bw-preset bw-preset-active" data-bw-cap="250000""#));
+        assert!(
+            local_html.contains("bw-cap-warn"),
+            "low cap warning should render"
+        );
+        assert!(local_html.contains("Today"));
+        assert!(local_html.contains("This month"));
+        assert!(
+            local_html.contains("bw-line-cap"),
+            "cap line should draw near traffic"
+        );
+
+        // Very high cap relative to quiet traffic omits the chart line (to avoid
+        // flattening traffic) while keeping the legend badge.
+        let high_html = cards::build_transfer_card_for(&Some(make_snap(Some(50_000_000))), false);
+        assert!(
+            !high_html.contains("bw-line-cap"),
+            "high cap must not flatten chart"
+        );
+        assert!(
+            high_html.contains("bw-swatch-cap"),
+            "cap legend should still appear"
+        );
+        assert!(
+            !high_html.contains("bw-cap-warn"),
+            "no warning above recommended min"
+        );
+
+        // Hosted node hides the bandwidth control presets entirely.
+        let hosted_html = cards::build_transfer_card_for(&Some(make_snap(Some(250_000))), true);
+        assert!(
+            !hosted_html.contains("bw-presets"),
+            "hosted dashboard must not expose local upload limit controls"
+        );
     }
 
     /// The y axis tops out at or above the largest rate in either direction,

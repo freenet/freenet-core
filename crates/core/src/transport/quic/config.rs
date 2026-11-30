@@ -610,19 +610,26 @@ impl QuicRateLimit {
         self.global.as_ref()
     }
 
+    /// Whether this rate limit has a pacing source attached (either a positive
+    /// per-connection `bandwidth_limit` or a live-reconfigurable
+    /// `GlobalBandwidthManager`). When `true`, `LimitPacer::new` attaches a
+    /// pacer that skips its bucket mutex while `rate()` is `None` and activates
+    /// immediately if a cap is turned on live.
+    pub(crate) fn has_pacer_source(&self) -> bool {
+        self.global.is_some() || self.bandwidth_limit.is_some_and(|limit| limit > 0)
+    }
+
     /// The cap in bytes per second now, or `None` for no cap. The fair
-    /// share is read on each call, so it follows the connection count.
+    /// share is read on each call, so it follows both connection count and
+    /// live cap changes.
     pub(crate) fn rate(&self) -> Option<u64> {
         // `paced_rate` lowers a controller's rate to the cap; given no
         // controller rate (`usize::MAX`) it returns the cap itself, or
         // `usize::MAX` when there is none.
-        // The node builds no manager for a `total-bandwidth-limit` of 0
-        // (`NetworkApiConfig::global_bandwidth_manager`), for UDP and QUIC
-        // alike.
         let global = self
             .global
             .as_ref()
-            .map(|global| global.current_per_connection_rate());
+            .and_then(|global| global.effective_per_connection_rate());
         match crate::transport::peer_connection::paced_rate(
             usize::MAX,
             global,

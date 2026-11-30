@@ -128,9 +128,16 @@ pub(in crate::transport) struct LimitPacer<T: TimeSource> {
 }
 
 impl<T: TimeSource> LimitPacer<T> {
-    /// A pacer at `limit`, or `None` when no limit is set.
+    /// A pacer for `limit`, or `None` when neither a per-connection limit nor a
+    /// live global bandwidth manager is attached.
     pub(in crate::transport) fn new(limit: QuicRateLimit, time: T) -> Option<Self> {
-        let rate = bucket_rate(limit.rate()?);
+        if !limit.has_pacer_source() {
+            return None;
+        }
+        let rate = limit
+            .rate()
+            .map(bucket_rate)
+            .unwrap_or(crate::transport::global_bandwidth::DEFAULT_MIN_PER_CONNECTION);
         Some(Self {
             bucket: TokenBucket::new_with_time_source(capacity_for(rate), rate, time.clone()),
             limit,
@@ -153,26 +160,36 @@ impl<T: TimeSource> LimitPacer<T> {
 
 impl<T: TimeSource> SendPacer for LimitPacer<T> {
     fn reserve_within(&self, bytes: usize, limit: Duration) -> Result<Duration, Duration> {
-        // The share moves with the number of connections; the limit is never
-        // unset once set, since the settings do not change while running.
-        if let Some(rate) = self.limit.rate() {
-            let rate = bucket_rate(rate);
-            if rate != self.bucket.rate() {
-                self.bucket.set_rate(rate);
-                // The burst stays a tenth of the rate: a share that fell keeps
-                // no burst of the old share, and one that grew gets its own.
-                self.bucket.set_capacity(capacity_for(rate));
-            }
+        // Fast path when uncapped: a single relaxed load skips the bucket mutex.
+        let Some(rate) = self.limit.rate() else {
+            return Ok(Duration::ZERO);
+        };
+        let rate = bucket_rate(rate);
+        if rate != self.bucket.rate() {
+            self.bucket.set_rate(rate);
+            // The burst stays a tenth of the rate: a share that fell keeps
+            // no burst of the old share, and one that grew gets its own.
+            self.bucket.set_capacity(capacity_for(rate));
         }
         self.bucket.reserve_within(bytes, limit)
     }
 
     fn give_back(&self, bytes: usize) {
+        if self.limit.rate().is_none() {
+            return;
+        }
         self.bucket.give_back(bytes);
     }
 
     fn charge(&self, bytes: usize) -> usize {
-        let rate = self.bucket.rate();
+        let Some(rate) = self.limit.rate() else {
+            return 0;
+        };
+        let rate = bucket_rate(rate);
+        if rate != self.bucket.rate() {
+            self.bucket.set_rate(rate);
+            self.bucket.set_capacity(capacity_for(rate));
+        }
         let max_debt = usize::try_from(
             (rate as u128).saturating_mul(FALLBACK_DEBT.as_nanos()) / 1_000_000_000,
         )

@@ -50,15 +50,15 @@ pub const DEFAULT_TOTAL_LIMIT: usize = 50_000_000;
 /// ```
 #[derive(Debug)]
 pub struct GlobalBandwidthManager {
-    /// Total bandwidth cap (bytes/sec)
-    total_limit: usize,
+    /// Total bandwidth cap (bytes/sec). Zero means uncapped.
+    total_limit: AtomicUsize,
 
     /// Active connection count (lock-free)
     connection_count: AtomicUsize,
 
-    /// Minimum rate per connection (prevents starvation). Never above
-    /// `total_limit` when that is non-zero (see [`Self::new`]).
-    min_per_connection: usize,
+    /// Configured minimum rate per connection (prevents starvation).
+    /// Clamped dynamically to `total_limit` when `total_limit > 0`.
+    configured_min_per_connection: usize,
 }
 
 impl GlobalBandwidthManager {
@@ -69,24 +69,25 @@ impl GlobalBandwidthManager {
     /// * `total_limit` - Total bandwidth in bytes/sec to distribute across connections
     /// * `min_per_connection` - Optional minimum rate per connection to prevent starvation
     ///
-    /// The minimum is clamped to `total_limit`. `total_limit` is a node-wide
-    /// cap on everything the node sends (`transport::egress_cap`), so a
-    /// minimum above it could never be delivered; above it, a connection's
-    /// pacing would only build a queue in front of the cap. A `total_limit`
-    /// of 0 is not a cap (the transport builds none for it) and leaves the
+    /// The minimum is clamped to `total_limit` whenever `total_limit > 0`.
+    /// `total_limit` is a node-wide cap on everything the node sends
+    /// (`transport::egress_cap`), so a minimum above it could never be
+    /// delivered; above it, a connection's pacing would only build a queue in
+    /// front of the cap. A `total_limit` of 0 is uncapped and leaves the
     /// minimum as configured.
     pub fn new(total_limit: usize, min_per_connection: Option<usize>) -> Self {
-        let min_per_connection = min_per_connection.unwrap_or(DEFAULT_MIN_PER_CONNECTION);
-        let min_per_connection = if total_limit > 0 {
-            min_per_connection.min(total_limit)
-        } else {
-            min_per_connection
-        };
+        let configured_min_per_connection =
+            min_per_connection.unwrap_or(DEFAULT_MIN_PER_CONNECTION);
         Self {
-            total_limit,
+            total_limit: AtomicUsize::new(total_limit),
             connection_count: AtomicUsize::new(0),
-            min_per_connection,
+            configured_min_per_connection,
         }
+    }
+
+    /// Update the total bandwidth cap live (bytes/sec). Zero disables capping.
+    pub fn set_total_limit(&self, total_limit: usize) {
+        self.total_limit.store(total_limit, Ordering::Release);
     }
 
     /// Register a new connection and return its initial per-connection rate.
@@ -95,6 +96,16 @@ impl GlobalBandwidthManager {
     pub fn register_connection(&self) -> usize {
         let count = self.connection_count.fetch_add(1, Ordering::AcqRel) + 1;
         self.compute_per_connection_rate(count)
+    }
+
+    /// Register a new connection and return its effective per-connection cap,
+    /// or `None` when the node is currently uncapped (`total_limit == 0`).
+    ///
+    /// Connections are always counted even when uncapped so enabling a cap live
+    /// immediately divides the cap across all existing connections.
+    pub fn register_connection_effective(&self) -> Option<usize> {
+        let count = self.connection_count.fetch_add(1, Ordering::AcqRel) + 1;
+        self.effective_per_connection_rate_for(count)
     }
 
     /// Unregister a closed connection and return the new per-connection rate.
@@ -135,27 +146,74 @@ impl GlobalBandwidthManager {
         self.compute_per_connection_rate(count)
     }
 
+    /// Get the effective per-connection cap, or `None` when uncapped (`total_limit == 0`).
+    ///
+    /// Costs a single relaxed atomic load on the uncapped fast path.
+    pub fn effective_per_connection_rate(&self) -> Option<usize> {
+        let total = self.total_limit.load(Ordering::Relaxed);
+        if total == 0 {
+            return None;
+        }
+        let count = self.connection_count.load(Ordering::Relaxed).max(1);
+        Some(Self::compute_rate(
+            total,
+            count,
+            self.configured_min_per_connection,
+        ))
+    }
+
     /// Get the current number of active connections.
     pub fn connection_count(&self) -> usize {
         self.connection_count.load(Ordering::Acquire)
     }
 
-    /// Get the total bandwidth limit.
+    /// Get the total bandwidth limit (0 means uncapped).
     pub fn total_limit(&self) -> usize {
-        self.total_limit
+        self.total_limit.load(Ordering::Acquire)
     }
 
-    /// Get the minimum per-connection rate.
+    /// Get the effective total bandwidth limit, or `None` when uncapped (`0`).
+    pub fn effective_total_limit(&self) -> Option<usize> {
+        let total = self.total_limit.load(Ordering::Acquire);
+        (total > 0).then_some(total)
+    }
+
+    /// Get the minimum per-connection rate (clamped to `total_limit` when non-zero).
     pub fn min_per_connection(&self) -> usize {
-        self.min_per_connection
+        let total = self.total_limit.load(Ordering::Acquire);
+        if total > 0 {
+            self.configured_min_per_connection.min(total)
+        } else {
+            self.configured_min_per_connection
+        }
+    }
+
+    fn effective_per_connection_rate_for(&self, count: usize) -> Option<usize> {
+        let total = self.total_limit.load(Ordering::Acquire);
+        if total == 0 {
+            return None;
+        }
+        Some(Self::compute_rate(
+            total,
+            count,
+            self.configured_min_per_connection,
+        ))
+    }
+
+    fn compute_rate(total: usize, count: usize, configured_min: usize) -> usize {
+        let min = if total > 0 {
+            configured_min.min(total)
+        } else {
+            configured_min
+        };
+        let fair_share = total / count.max(1);
+        fair_share.max(min)
     }
 
     /// Compute fair share per connection.
     fn compute_per_connection_rate(&self, count: usize) -> usize {
-        let fair_share = self.total_limit / count.max(1);
-
-        // Honor minimum to prevent starvation
-        fair_share.max(self.min_per_connection)
+        let total = self.total_limit.load(Ordering::Acquire);
+        Self::compute_rate(total, count, self.configured_min_per_connection)
     }
 }
 

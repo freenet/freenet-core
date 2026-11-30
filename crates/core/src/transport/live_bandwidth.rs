@@ -1,0 +1,281 @@
+//! Live upload bandwidth cap controller (#6375).
+//!
+//! Coordinates atomic runtime updates across:
+//! 1. Persistent `config.toml` (`total_bandwidth_limit`, patched atomically first
+//!    so disk and live transport state stay consistent on I/O failure).
+//! 2. `GlobalBandwidthManager` (lock-free `AtomicUsize` for per-connection UDP
+//!    and QUIC pacing).
+//! 3. `EgressCap` (lock-free `AtomicU64` node-wide egress bucket on the bound
+//!    `DemuxSocket`, waking any sleeping admission waiters when disabling or
+//!    raising the rate).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use parking_lot::{Mutex, RwLock};
+
+use super::egress_cap::{EgressCap, MIN_CAP_PER_CONNECTION, cap_below_floor};
+use super::global_bandwidth::GlobalBandwidthManager;
+
+/// Lowest allowed live upload cap (10 KB/s). Below this, control traffic
+/// (keepalives, ACKs, handshakes) starves connections.
+pub(crate) const MIN_LIVE_CAP_BYTES_PER_SEC: u64 = 10_000;
+
+/// Highest allowed live upload cap (10 GB/s).
+pub(crate) const MAX_LIVE_CAP_BYTES_PER_SEC: u64 = 10_000_000_000;
+
+/// Snapshot of the node's live upload cap configuration for the dashboard and
+/// HTTP API responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveBandwidthState {
+    /// Current upload cap in bytes/sec, or `None` when unlimited.
+    pub upload_cap_bytes_per_sec: Option<u64>,
+    /// Recommended minimum cap in bytes/sec for this node's `max_connections`
+    /// (`MIN_CAP_PER_CONNECTION * max_connections`).
+    pub recommended_min_bytes_per_sec: usize,
+}
+
+/// Errors returned when validating or persisting a live upload cap change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveBandwidthError {
+    OutOfBounds { requested: u64, min: u64, max: u64 },
+    PersistFailed(String),
+}
+
+impl std::fmt::Display for LiveBandwidthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfBounds {
+                requested,
+                min,
+                max,
+            } => write!(
+                f,
+                "upload cap {requested} bytes/sec is out of allowed range ({min}..={max} bytes/sec)"
+            ),
+            Self::PersistFailed(msg) => {
+                write!(
+                    f,
+                    "failed to persist bandwidth setting to config.toml: {msg}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for LiveBandwidthError {}
+
+/// Per-node controller for reading and updating the upload bandwidth cap live.
+pub(crate) struct LiveBandwidthControl {
+    global_bandwidth: Arc<GlobalBandwidthManager>,
+    egress_cap: RwLock<Option<Arc<EgressCap>>>,
+    config_path: Option<PathBuf>,
+    max_connections: usize,
+    min_per_connection: usize,
+    /// Serializes `config.toml` writes and in-memory updates so concurrent
+    /// requests cannot leave disk and transport out of sync.
+    write_lock: Mutex<()>,
+}
+
+impl LiveBandwidthControl {
+    pub(crate) fn new(
+        global_bandwidth: Arc<GlobalBandwidthManager>,
+        config_path: Option<PathBuf>,
+        max_connections: usize,
+        min_per_connection: usize,
+    ) -> Self {
+        Self {
+            global_bandwidth,
+            egress_cap: RwLock::new(None),
+            config_path,
+            max_connections,
+            min_per_connection,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Attach the socket's shared `EgressCap` once the UDP listener binds,
+    /// syncing its rate to the current `GlobalBandwidthManager` limit under
+    /// `write_lock` so no concurrent update can be lost between bind and attach.
+    pub(crate) fn attach_egress_cap(&self, cap: Arc<EgressCap>) {
+        let _guard = self.write_lock.lock();
+        let current = self.global_bandwidth.total_limit() as u64;
+        cap.set_rate(current);
+        *self.egress_cap.write() = Some(cap);
+    }
+
+    /// Current live bandwidth state for dashboard rendering and API replies.
+    pub(crate) fn snapshot(&self) -> LiveBandwidthState {
+        LiveBandwidthState {
+            upload_cap_bytes_per_sec: self
+                .global_bandwidth
+                .effective_total_limit()
+                .map(|v| v as u64),
+            recommended_min_bytes_per_sec: MIN_CAP_PER_CONNECTION
+                .saturating_mul(self.max_connections),
+        }
+    }
+
+    /// Validate, persist to `config.toml`, and apply a new upload cap live.
+    ///
+    /// `None` or `Some(0)` removes the cap (unlimited). Callers on async tasks
+    /// should run this via `tokio::task::spawn_blocking` because persisting
+    /// `config.toml` performs blocking fsync + rename I/O.
+    pub(crate) fn set_limit(
+        &self,
+        requested: Option<u64>,
+    ) -> Result<LiveBandwidthState, LiveBandwidthError> {
+        let normalized = requested.filter(|&bytes| bytes > 0);
+        if let Some(bytes) = normalized {
+            let max_allowed = MAX_LIVE_CAP_BYTES_PER_SEC.min(usize::MAX as u64);
+            if bytes < MIN_LIVE_CAP_BYTES_PER_SEC || bytes > max_allowed {
+                return Err(LiveBandwidthError::OutOfBounds {
+                    requested: bytes,
+                    min: MIN_LIVE_CAP_BYTES_PER_SEC,
+                    max: max_allowed,
+                });
+            }
+        }
+
+        let _guard = self.write_lock.lock();
+
+        if let Some(path) = &self.config_path {
+            crate::config::persist_total_bandwidth_limit(path, normalized)
+                .map_err(|e| LiveBandwidthError::PersistFailed(e.to_string()))?;
+        }
+
+        let raw_u64 = normalized.unwrap_or(0);
+        let raw_usize = raw_u64 as usize;
+        self.global_bandwidth.set_total_limit(raw_usize);
+        if let Some(cap) = self.egress_cap.read().as_ref() {
+            cap.set_rate(raw_u64);
+        }
+
+        if raw_usize == 0 {
+            tracing::info!("Live upload bandwidth cap disabled (unlimited)");
+        } else {
+            tracing::info!(
+                total_bandwidth_limit = raw_usize,
+                min_bandwidth_per_connection = self.min_per_connection.min(raw_usize),
+                "Live upload bandwidth cap updated"
+            );
+            if let Some(floor) = cap_below_floor(raw_usize, self.max_connections) {
+                tracing::warn!(
+                    total_bandwidth_limit = raw_usize,
+                    max_connections = self.max_connections,
+                    recommended_minimum = floor,
+                    "Live upload cap is low for max_connections; control traffic may use most of it"
+                );
+            }
+        }
+
+        Ok(self.snapshot())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simulation::VirtualTime;
+
+    #[test]
+    fn set_limit_updates_manager_egress_cap_and_config_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "mode = \"network\"\nmax_connections = 64\ntotal-bandwidth-limit = 999999\n",
+        )
+        .unwrap();
+
+        let vt = VirtualTime::new();
+        let gbm = Arc::new(GlobalBandwidthManager::new(0, Some(1_000_000)));
+        let cap = Arc::new(EgressCap::new_live(0, vt));
+        let ctrl = LiveBandwidthControl::new(gbm.clone(), Some(config_path.clone()), 64, 1_000_000);
+        ctrl.attach_egress_cap(cap.clone());
+
+        assert_eq!(ctrl.snapshot().upload_cap_bytes_per_sec, None);
+        assert!(!cap.is_enabled());
+
+        // Enable a 500 KB/s cap.
+        let state = ctrl.set_limit(Some(500_000)).unwrap();
+        assert_eq!(state.upload_cap_bytes_per_sec, Some(500_000));
+        assert_eq!(gbm.total_limit(), 500_000);
+        assert_eq!(gbm.min_per_connection(), 500_000);
+        assert!(cap.is_enabled());
+        assert_eq!(cap.rate_bytes_per_sec(), 500_000);
+
+        let disk = std::fs::read_to_string(&config_path).unwrap();
+        let parsed: toml::Table = toml::from_str(&disk).unwrap();
+        assert_eq!(parsed["mode"].as_str(), Some("network"));
+        assert_eq!(parsed["max_connections"].as_integer(), Some(64));
+        assert_eq!(parsed["total_bandwidth_limit"].as_integer(), Some(500_000));
+        assert!(!parsed.contains_key("total-bandwidth-limit"));
+
+        // Disable cap (Some(0) normalizes to None).
+        let state = ctrl.set_limit(Some(0)).unwrap();
+        assert_eq!(state.upload_cap_bytes_per_sec, None);
+        assert_eq!(gbm.total_limit(), 0);
+        assert_eq!(gbm.effective_total_limit(), None);
+        assert_eq!(gbm.min_per_connection(), 1_000_000);
+        assert!(!cap.is_enabled());
+
+        let disk = std::fs::read_to_string(&config_path).unwrap();
+        let parsed: toml::Table = toml::from_str(&disk).unwrap();
+        assert!(!parsed.contains_key("total_bandwidth_limit"));
+        assert!(!parsed.contains_key("total-bandwidth-limit"));
+        assert_eq!(parsed["max_connections"].as_integer(), Some(64));
+    }
+
+    #[test]
+    fn set_limit_rejects_out_of_bounds_without_mutating() {
+        let vt = VirtualTime::new();
+        let gbm = Arc::new(GlobalBandwidthManager::new(1_000_000, Some(1_000_000)));
+        let cap = Arc::new(EgressCap::new_live(1_000_000, vt));
+        let ctrl = LiveBandwidthControl::new(gbm.clone(), None, 64, 1_000_000);
+        ctrl.attach_egress_cap(cap.clone());
+
+        assert!(matches!(
+            ctrl.set_limit(Some(9_999)),
+            Err(LiveBandwidthError::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            ctrl.set_limit(Some(MAX_LIVE_CAP_BYTES_PER_SEC + 1)),
+            Err(LiveBandwidthError::OutOfBounds { .. })
+        ));
+        assert_eq!(gbm.total_limit(), 1_000_000);
+        assert_eq!(cap.rate_bytes_per_sec(), 1_000_000);
+    }
+
+    #[test]
+    fn attach_egress_cap_syncs_limit_changed_before_attach() {
+        let vt = VirtualTime::new();
+        let gbm = Arc::new(GlobalBandwidthManager::new(0, Some(1_000_000)));
+        let ctrl = LiveBandwidthControl::new(gbm.clone(), None, 64, 1_000_000);
+        ctrl.set_limit(Some(250_000)).unwrap();
+
+        let cap = Arc::new(EgressCap::new_live(0, vt));
+        ctrl.attach_egress_cap(cap.clone());
+        assert!(cap.is_enabled());
+        assert_eq!(cap.rate_bytes_per_sec(), 250_000);
+    }
+
+    #[test]
+    fn persist_failure_leaves_live_transport_state_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        // Point config_path at a directory so reading/renaming fails.
+        let bad_path = dir.path().to_path_buf();
+        let vt = VirtualTime::new();
+        let gbm = Arc::new(GlobalBandwidthManager::new(1_000_000, Some(1_000_000)));
+        let cap = Arc::new(EgressCap::new_live(1_000_000, vt));
+        let ctrl = LiveBandwidthControl::new(gbm.clone(), Some(bad_path), 64, 1_000_000);
+        ctrl.attach_egress_cap(cap.clone());
+
+        assert!(matches!(
+            ctrl.set_limit(Some(250_000)),
+            Err(LiveBandwidthError::PersistFailed(_))
+        ));
+        assert_eq!(gbm.total_limit(), 1_000_000);
+        assert_eq!(cap.rate_bytes_per_sec(), 1_000_000);
+    }
+}

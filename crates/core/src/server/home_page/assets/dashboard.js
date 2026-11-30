@@ -1080,10 +1080,165 @@ document.addEventListener('DOMContentLoaded', function () {
       }
     });
   }
+  var bwUpdateInFlight = false;
+
+  function setBwInlineStatus(text, isError) {
+    var el = document.getElementById('bw-cap-status');
+    if (!el) return;
+    el.textContent = text || '';
+    if (isError) {
+      el.classList.add('error');
+    } else {
+      el.classList.remove('error');
+    }
+  }
+
+  function setBwModalStatus(text, isError) {
+    var el = document.getElementById('bw-custom-status');
+    if (!el) return;
+    el.textContent = text || '';
+    if (isError) {
+      el.classList.add('error');
+    } else {
+      el.classList.remove('error');
+    }
+  }
+
+  function setBwPresetsDisabled(disabled) {
+    document.querySelectorAll('.bw-preset').forEach(function (btn) {
+      btn.disabled = disabled;
+    });
+  }
+
+  function postBandwidthLimit(bytesPerSec) {
+    return fetch('/v1/config/bandwidth-limit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        upload_cap_bytes_per_sec: bytesPerSec === 0 ? null : bytesPerSec,
+      }),
+    }).then(function (resp) {
+      if (resp.ok) return resp.json();
+      return resp.text().then(function (msg) {
+        throw new Error(msg || 'Failed to update upload limit');
+      });
+    });
+  }
+
+  function applyBandwidthPreset(bytesPerSec) {
+    if (bwUpdateInFlight) return;
+    bwUpdateInFlight = true;
+    setBwPresetsDisabled(true);
+    setBwInlineStatus('Saving...', false);
+    postBandwidthLimit(bytesPerSec)
+      .then(function () {
+        showToast(
+          bytesPerSec === 0 ? 'Upload limit removed' : 'Upload limit updated',
+        );
+        return fetchAndSwapDashboard();
+      })
+      .catch(function (err) {
+        setBwInlineStatus(err.message || 'Update failed', true);
+        showToast(err.message || 'Failed to update upload limit', {
+          error: true,
+        });
+      })
+      .finally(function () {
+        bwUpdateInFlight = false;
+        setBwPresetsDisabled(false);
+      });
+  }
+
+  function openBwCustomModal(currentBytes) {
+    var modal = document.getElementById('bw-custom-modal');
+    var input = document.getElementById('bw-custom-value');
+    var unit = document.getElementById('bw-custom-unit');
+    if (!modal || !input || !unit) return;
+    setBwModalStatus('', false);
+    if (currentBytes && currentBytes >= 1000000) {
+      unit.value = '1000000';
+      input.value = String(Number((currentBytes / 1000000).toFixed(2)));
+    } else if (currentBytes && currentBytes > 0) {
+      unit.value = '1000';
+      input.value = String(Math.round(currentBytes / 1000));
+    } else {
+      unit.value = '1000000';
+      input.value = '';
+    }
+    modal.hidden = false;
+    input.focus();
+  }
+
+  function closeBwCustomModal() {
+    var modal = document.getElementById('bw-custom-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  function submitBwCustomModal() {
+    if (bwUpdateInFlight) return;
+    var input = document.getElementById('bw-custom-value');
+    var unit = document.getElementById('bw-custom-unit');
+    var submitBtn = document.getElementById('bw-custom-submit');
+    if (!input || !unit) return;
+    var raw = Number(input.value);
+    var mult = Number(unit.value);
+    if (!Number.isFinite(raw) || raw <= 0 || !Number.isFinite(mult)) {
+      setBwModalStatus('Enter a positive speed.', true);
+      return;
+    }
+    var bytesPerSec = Math.round(raw * mult);
+    if (bytesPerSec < 10000 || bytesPerSec > 10000000000) {
+      setBwModalStatus('Speed must be between 10 KB/s and 10 GB/s.', true);
+      return;
+    }
+    bwUpdateInFlight = true;
+    if (submitBtn) submitBtn.disabled = true;
+    setBwModalStatus('Saving...', false);
+    postBandwidthLimit(bytesPerSec)
+      .then(function () {
+        closeBwCustomModal();
+        showToast('Upload limit updated');
+        return fetchAndSwapDashboard();
+      })
+      .catch(function (err) {
+        setBwModalStatus(err.message || 'Update failed', true);
+      })
+      .finally(function () {
+        bwUpdateInFlight = false;
+        if (submitBtn) submitBtn.disabled = false;
+      });
+  }
+
+  var bwCustomCancel = document.getElementById('bw-custom-cancel');
+  if (bwCustomCancel) {
+    bwCustomCancel.addEventListener('click', closeBwCustomModal);
+  }
+  var bwCustomSubmit = document.getElementById('bw-custom-submit');
+  if (bwCustomSubmit) {
+    bwCustomSubmit.addEventListener('click', submitBwCustomModal);
+  }
+  var bwCustomOverlay = document.getElementById('bw-custom-modal');
+  if (bwCustomOverlay) {
+    bwCustomOverlay.addEventListener('click', function (ev) {
+      if (ev.target === bwCustomOverlay) closeBwCustomModal();
+    });
+  }
+  var bwCustomInput = document.getElementById('bw-custom-value');
+  if (bwCustomInput) {
+    bwCustomInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitBwCustomModal();
+      }
+    });
+  }
+
   document.addEventListener('keydown', function (ev) {
     if (ev.key !== 'Escape') return;
     var modal = document.getElementById('import-modal');
     if (modal && !modal.hidden) closeImportModal();
+    var bwModal = document.getElementById('bw-custom-modal');
+    if (bwModal && !bwModal.hidden) closeBwCustomModal();
   });
 
   /* Delegated click handler \u2014 survives <main> innerHTML swaps from auto-refresh,
@@ -1100,6 +1255,24 @@ document.addEventListener('DOMContentLoaded', function () {
     if (importOpen) {
       ev.preventDefault();
       openImportModal();
+      return;
+    }
+    var bwCustomOpen =
+      ev.target.closest && ev.target.closest('.bw-custom-open-btn');
+    if (bwCustomOpen) {
+      ev.preventDefault();
+      var currentAttr = Number(bwCustomOpen.getAttribute('data-bw-current'));
+      openBwCustomModal(Number.isFinite(currentAttr) ? currentAttr : 0);
+      return;
+    }
+    var bwPreset =
+      ev.target.closest && ev.target.closest('.bw-preset[data-bw-cap]');
+    if (bwPreset) {
+      ev.preventDefault();
+      var capAttr = Number(bwPreset.getAttribute('data-bw-cap'));
+      if (Number.isFinite(capAttr) && capAttr >= 0) {
+        applyBandwidthPreset(capAttr);
+      }
       return;
     }
     /* Same reason as the import button: the filter controls live inside
