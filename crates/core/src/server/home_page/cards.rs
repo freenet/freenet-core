@@ -567,6 +567,7 @@ const BANDWIDTH_PRESETS: &[(&str, &str, Option<u64>)] = &[
     ("Mobile / Metered", "250 KB/s", Some(250_000)),
 ];
 
+#[cfg(test)]
 pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     build_transfer_card_for(snap, false)
 }
@@ -722,7 +723,9 @@ pub(super) fn build_transfer_card_for(
         </div>"#,
         bandwidth = bandwidth_section(
             &snap.bandwidth_history,
-            snap.bandwidth_control.upload_cap_bytes_per_sec,
+            snap.bandwidth_control
+                .upload_cap_bytes_per_sec
+                .filter(|&c| c > 0),
         ),
         cap_control = cap_control,
         totals_rows = totals_rows,
@@ -741,7 +744,7 @@ pub(super) fn build_transfer_card_for(
 fn bandwidth_control_section(bw: &network_status::BandwidthControlSnapshot) -> String {
     use std::fmt::Write;
 
-    let current = bw.upload_cap_bytes_per_sec;
+    let current = bw.upload_cap_bytes_per_sec.filter(|&c| c > 0);
     let is_custom =
         current.is_some() && !BANDWIDTH_PRESETS.iter().any(|&(_, _, val)| val == current);
 
@@ -768,14 +771,14 @@ fn bandwidth_control_section(bw: &network_status::BandwidthControlSnapshot) -> S
     let current_attr = current.unwrap_or(0);
     write!(
         buttons,
-        r#"<button type="button" class="bw-preset bw-custom-open-btn{custom_active_cls}" data-bw-current="{current_attr}" aria-pressed="{custom_pressed}"><span class="bw-preset-name">Custom&hellip;</span><span class="bw-preset-sub">{custom_sub}</span></button>"#
+        r#"<button type="button" class="bw-preset bw-custom-open-btn{custom_active_cls}" data-bw-current="{current_attr}" aria-pressed="{custom_pressed}" aria-haspopup="dialog"><span class="bw-preset-name">Custom&hellip;</span><span class="bw-preset-sub">{custom_sub}</span></button>"#
     )
     .ok();
 
     let low_cap_warn = match current {
         Some(cap)
             if bw.recommended_min_bytes_per_sec > 0
-                && (cap as usize) < bw.recommended_min_bytes_per_sec =>
+                && cap < bw.recommended_min_bytes_per_sec as u64 =>
         {
             format!(
                 r#"<p class="bw-cap-warn">Below recommended {} for this node's connection limit; transfers may be slow.</p>"#,

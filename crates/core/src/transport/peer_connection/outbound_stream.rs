@@ -455,7 +455,7 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
         // `CWND_WAIT_TIMEOUT` counts only time spent waiting for cwnd, summed
         // over the attempts.
         let mut cwnd_waited = Duration::ZERO;
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let egress_take = loop {
             // BBR congestion control - wait until cwnd has space for this packet.
             // This enforces the congestion window calculated by BBR's state machine.
@@ -600,6 +600,14 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
 
             // Token bucket rate limiting - reserve tokens and wait if needed
             let Some(cap) = socket.egress_cap() else {
+                pacing = None;
+                // If the cap was disabled mid-attempt after `capped_attempt`
+                // already paid the connection bucket, consume that payment
+                // instead of reserving a second time.
+                if let Some(paid) = payment.take() {
+                    paid.spent();
+                    break None;
+                }
                 let wait_time = token_bucket.reserve(packet_size);
                 if !wait_time.is_zero() {
                     tracing::trace!(
@@ -1168,7 +1176,7 @@ where
 
         // Admission as in `send_stream`; see there.
         let mut cwnd_waited = Duration::ZERO;
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let egress_take = loop {
             // BBR congestion control - wait until cwnd has space for this packet.
             //
@@ -1284,6 +1292,11 @@ where
 
             // Token bucket rate limiting
             let Some(cap) = socket.egress_cap() else {
+                pacing = None;
+                if let Some(paid) = payment.take() {
+                    paid.spent();
+                    break None;
+                }
                 let wait_time = token_bucket.reserve(packet_size);
                 if !wait_time.is_zero() {
                     time_source.sleep(wait_time).await;
@@ -5758,7 +5771,7 @@ mod egress_cap_tests {
         for cwnd_wait in [Duration::ZERO, Duration::from_millis(5)] {
             let (time, socket, bucket, mut pacing) = capped_fixture(100_000);
             let cap = socket.egress_cap().expect("cap");
-            let mut payment = None;
+            let mut payment: Option<ConnectionPayment<'_, _>> = None;
             let first = run_virtual(
                 &time,
                 capped_attempt(
@@ -5810,7 +5823,7 @@ mod egress_cap_tests {
         use futures::FutureExt;
         let (time, socket, bucket, mut pacing) = capped_fixture(100_000);
         let cap = socket.egress_cap().expect("cap");
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let first = run_virtual(
             &time,
             capped_attempt(
@@ -5887,7 +5900,7 @@ mod egress_cap_tests {
         let cap = socket.egress_cap().expect("cap");
         time.advance(Duration::from_millis(4_500));
         cap.charge_unpaced(cap.level_bytes().max(0) as usize);
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let attempt = run_virtual(
             &time,
             capped_attempt(
@@ -5931,7 +5944,7 @@ mod egress_cap_tests {
             // waits (1 000 + owed) / 1 000 s.
             bucket.reserve(1_000 + owed_bytes);
             let owed = bucket.reserve(0);
-            let mut payment = None;
+            let mut payment: Option<ConnectionPayment<'_, _>> = None;
             let attempt = capped_attempt(
                 &socket,
                 cap,

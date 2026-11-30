@@ -79,7 +79,7 @@ Global pool mode:
 
 ### Node-wide egress cap (#5940 decision 3)
 
-- `DemuxSocket` owns one `EgressCap` only when `total-bandwidth-limit` is set; no setting, no cap. Only stream fragment tasks WAIT for it (`outbound_stream.rs::capped_attempt`); all else is charged once sent, into debt.
+- `DemuxSocket` holds a shared `EgressCap` whenever `global_bandwidth` is present, starting disabled (`rate == 0`) when uncapped so the local dashboard can toggle a cap live (#6375); when disabled, `egress_cap()` returns `None` after one relaxed atomic load. Only stream fragment tasks WAIT for it (`outbound_stream.rs::capped_attempt`); all else is charged once sent, into debt.
 - NEVER add a wait to the listener loop, handshake tasks, keepalive, `outbound_short_message`, or anything in `PeerConnection::recv`: recv is a cancellable `select!` that changes state before it sends.
 - NEVER put a reservation on the NODE cap (leaked capacity); nothing is reserved there while a sender waits, it is charged only at send. Random-race waiters starve (#6112), so waiters queue.
 - Per-connection admission is IN ORDER: pay the bucket ONCE via `TokenBucket::reserve`; a reservation that would reach the stream deadline is not made (`reserve_within`). A send error after the take does NOT refund.

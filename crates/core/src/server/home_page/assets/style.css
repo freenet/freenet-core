@@ -853,7 +853,7 @@ svg.mchart text {
   border-top: 2px dashed var(--text-secondary);
 }
 .bw-swatch-cap {
-  border-top: 2px dotted var(--warning-color, #d97706);
+  border-top: 2px dotted var(--warn);
 }
 svg.mchart .bw-line-up {
   pointer-events: none;
@@ -871,7 +871,7 @@ svg.mchart .bw-line-down {
 svg.mchart .bw-line-cap {
   pointer-events: none;
   fill: none;
-  stroke: var(--warning-color, #d97706);
+  stroke: var(--warn);
   stroke-width: 1.5;
   stroke-dasharray: 3 3;
 }
@@ -914,7 +914,7 @@ svg.mchart .bw-hit:hover {
   color: var(--text-secondary);
 }
 .bw-cap-status.error {
-  color: var(--error-color, #dc2626);
+  color: var(--danger);
 }
 .bw-presets {
   display: flex;
@@ -961,7 +961,7 @@ svg.mchart .bw-hit:hover {
 .bw-cap-warn {
   margin: 0.45rem 0 0;
   font-size: 0.75rem;
-  color: var(--warning-color, #d97706);
+  color: var(--warn);
 }
 .bw-custom-row {
   display: flex;
@@ -1883,6 +1883,7 @@ table.sortable thead th.sort-desc::after {
 }
 .modal-field input[type='file'],
 .modal-field input[type='password'],
+.modal-field input[type='number'],
 .modal-field select {
   font-family: var(--font-sans);
   font-size: 0.85rem;
@@ -1912,8 +1913,9 @@ table.sortable thead th.sort-desc::after {
   font-size: 0.8rem;
   color: var(--text-secondary);
 }
-.modal-status.import-status-error {
-  color: #f87171;
+.modal-status.import-status-error,
+.modal-status.error {
+  color: var(--danger);
 }
 .modal-actions {
   display: flex;

@@ -2400,6 +2400,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             let retx_deferral = &mut self.retx_deferral;
                             tracker.get_resend_admitted(|kind, len| {
                                 let Some(cap) = cap else {
+                                    retx_deferral.end_run(None);
                                     return Ok(());
                                 };
                                 match retx_deferral.admit(cap, kind, len, rto, now) {
@@ -2628,6 +2629,10 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             .unwrap_or(0);
 
                         self.remote_conn.token_bucket.set_rate(new_rate);
+                        self.remote_conn.token_bucket.set_capacity(
+                            (new_rate / 10)
+                                .max(crate::transport::connection_handler::MIN_BUCKET_CAPACITY_BYTES),
+                        );
                         self.last_rate_update_nanos = Some(now_nanos);
 
                         tracing::debug!(

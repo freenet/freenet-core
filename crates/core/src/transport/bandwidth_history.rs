@@ -204,16 +204,12 @@ impl SharedBandwidthHistory {
     /// newer one, which looks like a backward clock or a decreasing counter
     /// and would clear the series.
     fn sample(&self) {
-        let mut reading = (0u64, 0u64);
         self.sample_with(|| {
-            let pair = (
+            (
                 TRANSPORT_METRICS.cumulative_bytes_sent(),
                 TRANSPORT_METRICS.cumulative_bytes_received(),
-            );
-            reading = pair;
-            pair
+            )
         });
-        super::transfer_totals::TRANSFER_TOTALS.record_sample(reading.0, reading.1);
     }
 
     /// [`Self::sample`] with the `(sent, received)` reading supplied, so a
@@ -237,19 +233,29 @@ impl SharedBandwidthHistory {
 /// Each tick loads two atomics under an uncontended lock. Its exit would be
 /// fatal to the node (the monitor treats any exit so), and it has no exit or
 /// panic path.
-pub(crate) fn spawn_sampler(monitor: &BackgroundTaskMonitor) {
-    let handle = tokio::spawn(run_sampler(&BANDWIDTH_HISTORY));
+pub(crate) fn spawn_sampler(
+    monitor: &BackgroundTaskMonitor,
+    transfer_totals: Option<std::sync::Arc<super::transfer_totals::SharedTransferTotals>>,
+) {
+    let handle = tokio::spawn(run_sampler(&BANDWIDTH_HISTORY, transfer_totals));
     monitor.register("bandwidth_history_sampler", handle);
 }
 
-/// Sample the transfer counters into `history` once per [`SAMPLE_INTERVAL`],
-/// forever. Cancellation-safe: dropping it between ticks loses nothing.
-async fn run_sampler(history: &SharedBandwidthHistory) {
+/// Sample the transfer counters into `history` (and optional per-node
+/// `transfer_totals`) once per [`SAMPLE_INTERVAL`], forever. Cancellation-safe:
+/// dropping it between ticks loses nothing.
+async fn run_sampler(
+    history: &SharedBandwidthHistory,
+    transfer_totals: Option<std::sync::Arc<super::transfer_totals::SharedTransferTotals>>,
+) {
     let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
         history.sample();
+        if let Some(totals) = &transfer_totals {
+            totals.record_sample_from_metrics();
+        }
     }
 }
 
@@ -459,7 +465,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sampler_loop_fills_the_history() {
         let history = SharedBandwidthHistory::new();
-        let ran = tokio::time::timeout(Duration::from_millis(3_500), run_sampler(&history)).await;
+        let ran =
+            tokio::time::timeout(Duration::from_millis(3_500), run_sampler(&history, None)).await;
         assert!(ran.is_err(), "the sampler loop runs until cancelled");
         // Ticks at 0, 1, 2 and 3 s: one baseline, three samples.
         assert_eq!(history.recent().len(), 3);

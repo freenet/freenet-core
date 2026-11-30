@@ -389,10 +389,11 @@ pub(super) async fn bind_udp_listener<S: Socket>(
         .quic
         .as_ref()
         .and_then(|_| get_socket_virtual_time(&bind_addr));
-    // The node-wide egress cap exists only when `total-bandwidth-limit` is
-    // set and not 0 (`global_bandwidth` is set; the node builds no pool for a
-    // total of 0, `NetworkApiConfig::global_bandwidth_manager`), so a node
-    // without it pays nothing.
+    // The node-wide egress cap is built whenever `global_bandwidth` is present,
+    // starting disabled (`rate == 0`) on uncapped nodes so the local dashboard
+    // can toggle a cap live without restarting (#6375). When disabled,
+    // `DemuxSocket::egress_cap()` returns `None` after a single relaxed load so
+    // uncapped sends skip bucket accounting completely.
     //
     // The QUIC endpoint must run on the cap's clock: a hold's age is
     // measured on the path's clock against a bound in the cap's time (see

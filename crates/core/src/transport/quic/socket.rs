@@ -177,7 +177,7 @@ pub(crate) fn cap_hold_validity(rate_bytes_per_sec: u64) -> Duration {
 impl CapHolds {
     /// Records for a static egress cap of `cap_rate` bytes per second, or for
     /// no cap.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new(cap_rate: Option<u64>) -> Self {
         Self {
             source: CapHoldsSource::Static(cap_rate),

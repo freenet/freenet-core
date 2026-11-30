@@ -438,6 +438,19 @@ pub fn set_bandwidth_control_provider(provider: BandwidthControlProvider) {
     *BANDWIDTH_CONTROL_PROVIDER.write() = Some(provider);
 }
 
+/// Closure returning the persisted daily/monthly transfer totals for the dashboard.
+pub type TransferTotalsProvider = std::sync::Arc<
+    dyn Fn() -> crate::transport::transfer_totals::TransferTotalsSnapshot + Send + Sync,
+>;
+
+static TRANSFER_TOTALS_PROVIDER: parking_lot::RwLock<Option<TransferTotalsProvider>> =
+    parking_lot::RwLock::new(None);
+
+/// Register the dashboard's daily/monthly transfer totals data source (#6375).
+pub fn set_transfer_totals_provider(provider: TransferTotalsProvider) {
+    *TRANSFER_TOTALS_PROVIDER.write() = Some(provider);
+}
+
 static HOSTING_PROVIDER: parking_lot::RwLock<Option<HostingProvider>> =
     parking_lot::RwLock::new(None);
 
@@ -2894,7 +2907,11 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         gateway_only_persisting,
         bytes_uploaded,
         bytes_downloaded,
-        transfer_totals: crate::transport::transfer_totals::TRANSFER_TOTALS.snapshot(),
+        transfer_totals: TRANSFER_TOTALS_PROVIDER
+            .read()
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or_default(),
         bandwidth_control: BANDWIDTH_CONTROL_PROVIDER
             .read()
             .as_ref()

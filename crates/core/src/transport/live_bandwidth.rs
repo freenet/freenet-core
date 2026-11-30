@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
 use super::egress_cap::{EgressCap, MIN_CAP_PER_CONNECTION, cap_below_floor};
 use super::global_bandwidth::GlobalBandwidthManager;
@@ -68,13 +68,17 @@ impl std::error::Error for LiveBandwidthError {}
 /// Per-node controller for reading and updating the upload bandwidth cap live.
 pub(crate) struct LiveBandwidthControl {
     global_bandwidth: Arc<GlobalBandwidthManager>,
-    egress_cap: RwLock<Option<Arc<EgressCap>>>,
+    /// Lightweight lock guarding the attached `EgressCap` pointer and live
+    /// rate synchronization. Never held across disk I/O or waiter wakeups in
+    /// `set_limit`, so `attach_egress_cap` on an async startup task never
+    /// blocks on `config.toml` fsync.
+    egress_cap: Mutex<Option<Arc<EgressCap>>>,
     config_path: Option<PathBuf>,
     max_connections: usize,
     min_per_connection: usize,
     /// Serializes `config.toml` writes and in-memory updates so concurrent
     /// requests cannot leave disk and transport out of sync.
-    write_lock: Mutex<()>,
+    persist_lock: Mutex<()>,
 }
 
 impl LiveBandwidthControl {
@@ -86,22 +90,24 @@ impl LiveBandwidthControl {
     ) -> Self {
         Self {
             global_bandwidth,
-            egress_cap: RwLock::new(None),
+            egress_cap: Mutex::new(None),
             config_path,
             max_connections,
             min_per_connection,
-            write_lock: Mutex::new(()),
+            persist_lock: Mutex::new(()),
         }
     }
 
     /// Attach the socket's shared `EgressCap` once the UDP listener binds,
     /// syncing its rate to the current `GlobalBandwidthManager` limit under
-    /// `write_lock` so no concurrent update can be lost between bind and attach.
+    /// `egress_cap`'s short lock so no concurrent update can be lost between
+    /// bind and attach and startup never blocks on `config.toml` disk I/O.
     pub(crate) fn attach_egress_cap(&self, cap: Arc<EgressCap>) {
-        let _guard = self.write_lock.lock();
+        let mut slot = self.egress_cap.lock();
         let current = self.global_bandwidth.total_limit() as u64;
+        // Brand-new cap has zero waiters, so `set_rate` is lock-free / ns-scale.
         cap.set_rate(current);
-        *self.egress_cap.write() = Some(cap);
+        *slot = Some(cap);
     }
 
     /// Current live bandwidth state for dashboard rendering and API replies.
@@ -137,7 +143,7 @@ impl LiveBandwidthControl {
             }
         }
 
-        let _guard = self.write_lock.lock();
+        let _persist_guard = self.persist_lock.lock();
 
         if let Some(path) = &self.config_path {
             crate::config::persist_total_bandwidth_limit(path, normalized)
@@ -146,8 +152,14 @@ impl LiveBandwidthControl {
 
         let raw_u64 = normalized.unwrap_or(0);
         let raw_usize = raw_u64 as usize;
-        self.global_bandwidth.set_total_limit(raw_usize);
-        if let Some(cap) = self.egress_cap.read().as_ref() {
+        // Clone the cap handle under the short lock, then drop the lock before
+        // `cap.set_rate` (which may wake queued admission wakers).
+        let cap = {
+            let slot = self.egress_cap.lock();
+            self.global_bandwidth.set_total_limit(raw_usize);
+            slot.clone()
+        };
+        if let Some(cap) = cap {
             cap.set_rate(raw_u64);
         }
 

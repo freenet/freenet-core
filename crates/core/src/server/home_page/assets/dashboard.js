@@ -979,6 +979,7 @@ function createRefreshScheduler(deps) {
      (a no-op) and then kick off a second .finally(scheduleRefresh) chain,
      breaking the "one fetch at a time" invariant. */
   var refreshInFlight = false;
+  var refreshQueued = false;
 
   function currentRefreshInterval() {
     return deps.isHidden() ? HIDDEN_REFRESH_MS : VISIBLE_REFRESH_MS;
@@ -994,6 +995,10 @@ function createRefreshScheduler(deps) {
     refreshInFlight = true;
     return deps.refresh().finally(function () {
       refreshInFlight = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        refreshDashboard().finally(scheduleRefresh);
+      }
     });
   }
 
@@ -1006,6 +1011,21 @@ function createRefreshScheduler(deps) {
       refreshTimer = null;
       refreshDashboard().finally(scheduleRefresh);
     }, currentRefreshInterval());
+  }
+
+  /* Trigger an immediate refresh after a user mutation (e.g. changing the
+     upload limit). Coordinates with refreshInFlight so a stale pre-mutation
+     fetch already in progress queues a fresh follow-up instead of racing. */
+  function refreshNow() {
+    if (refreshTimer !== null) {
+      deps.clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return Promise.resolve();
+    }
+    return refreshDashboard().finally(scheduleRefresh);
   }
 
   /* When the tab regains visibility, refresh right away instead of waiting
@@ -1027,9 +1047,55 @@ function createRefreshScheduler(deps) {
   return {
     scheduleRefresh: scheduleRefresh,
     onVisibilityChange: onVisibilityChange,
+    refreshNow: refreshNow,
   };
 }
 /* refresh-scheduler:END */
+
+/* bandwidth-control:BEGIN */
+var BW_MIN_BYTES_PER_SEC = 10000;
+var BW_MAX_BYTES_PER_SEC = 10000000000;
+
+function formatCustomSpeedInput(currentBytes) {
+  if (!Number.isFinite(currentBytes) || currentBytes <= 0) {
+    return { value: '', unit: '1000000' };
+  }
+  if (currentBytes >= 1000000 && currentBytes % 10000 === 0) {
+    return {
+      value: String(Number((currentBytes / 1000000).toFixed(2))),
+      unit: '1000000',
+    };
+  }
+  return {
+    value: String(Number((currentBytes / 1000).toFixed(3))),
+    unit: '1000',
+  };
+}
+
+function parseCustomSpeedInput(rawValue, unitMultiplier) {
+  var raw = Number(rawValue);
+  var mult = Number(unitMultiplier);
+  if (
+    !Number.isFinite(raw) ||
+    raw <= 0 ||
+    !Number.isFinite(mult) ||
+    mult <= 0
+  ) {
+    return { ok: false, error: 'Enter a positive speed.' };
+  }
+  var bytesPerSec = Math.round(raw * mult);
+  if (
+    bytesPerSec < BW_MIN_BYTES_PER_SEC ||
+    bytesPerSec > BW_MAX_BYTES_PER_SEC
+  ) {
+    return {
+      ok: false,
+      error: 'Speed must be between 10 KB/s and 10 GB/s.',
+    };
+  }
+  return { ok: true, bytesPerSec: bytesPerSec };
+}
+/* bandwidth-control:END */
 
 document.addEventListener('DOMContentLoaded', function () {
   /* Reads the EFFECTIVE theme, not the attribute: with no explicit choice the
@@ -1135,7 +1201,7 @@ document.addEventListener('DOMContentLoaded', function () {
         showToast(
           bytesPerSec === 0 ? 'Upload limit removed' : 'Upload limit updated',
         );
-        return fetchAndSwapDashboard();
+        return refreshScheduler.refreshNow();
       })
       .catch(function (err) {
         setBwInlineStatus(err.message || 'Update failed', true);
@@ -1155,23 +1221,19 @@ document.addEventListener('DOMContentLoaded', function () {
     var unit = document.getElementById('bw-custom-unit');
     if (!modal || !input || !unit) return;
     setBwModalStatus('', false);
-    if (currentBytes && currentBytes >= 1000000) {
-      unit.value = '1000000';
-      input.value = String(Number((currentBytes / 1000000).toFixed(2)));
-    } else if (currentBytes && currentBytes > 0) {
-      unit.value = '1000';
-      input.value = String(Math.round(currentBytes / 1000));
-    } else {
-      unit.value = '1000000';
-      input.value = '';
-    }
+    var formatted = formatCustomSpeedInput(currentBytes);
+    unit.value = formatted.unit;
+    input.value = formatted.value;
     modal.hidden = false;
     input.focus();
   }
 
   function closeBwCustomModal() {
+    if (bwUpdateInFlight) return;
     var modal = document.getElementById('bw-custom-modal');
     if (modal) modal.hidden = true;
+    var trigger = document.querySelector('.bw-custom-open-btn');
+    if (trigger && typeof trigger.focus === 'function') trigger.focus();
   }
 
   function submitBwCustomModal() {
@@ -1179,26 +1241,23 @@ document.addEventListener('DOMContentLoaded', function () {
     var input = document.getElementById('bw-custom-value');
     var unit = document.getElementById('bw-custom-unit');
     var submitBtn = document.getElementById('bw-custom-submit');
+    var cancelBtn = document.getElementById('bw-custom-cancel');
     if (!input || !unit) return;
-    var raw = Number(input.value);
-    var mult = Number(unit.value);
-    if (!Number.isFinite(raw) || raw <= 0 || !Number.isFinite(mult)) {
-      setBwModalStatus('Enter a positive speed.', true);
-      return;
-    }
-    var bytesPerSec = Math.round(raw * mult);
-    if (bytesPerSec < 10000 || bytesPerSec > 10000000000) {
-      setBwModalStatus('Speed must be between 10 KB/s and 10 GB/s.', true);
+    var parsed = parseCustomSpeedInput(input.value, unit.value);
+    if (!parsed.ok) {
+      setBwModalStatus(parsed.error, true);
       return;
     }
     bwUpdateInFlight = true;
     if (submitBtn) submitBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
     setBwModalStatus('Saving...', false);
-    postBandwidthLimit(bytesPerSec)
+    postBandwidthLimit(parsed.bytesPerSec)
       .then(function () {
+        bwUpdateInFlight = false;
         closeBwCustomModal();
         showToast('Upload limit updated');
-        return fetchAndSwapDashboard();
+        return refreshScheduler.refreshNow();
       })
       .catch(function (err) {
         setBwModalStatus(err.message || 'Update failed', true);
@@ -1206,6 +1265,7 @@ document.addEventListener('DOMContentLoaded', function () {
       .finally(function () {
         bwUpdateInFlight = false;
         if (submitBtn) submitBtn.disabled = false;
+        if (cancelBtn) cancelBtn.disabled = false;
       });
   }
 
@@ -1398,6 +1458,10 @@ document.addEventListener('DOMContentLoaded', function () {
         restoreTab();
         restoreSort();
         restoreTableFilters(focusBeforeSwap);
+        if (bwUpdateInFlight) {
+          setBwPresetsDisabled(true);
+          setBwInlineStatus('Saving...', false);
+        }
         /* Re-check the live runtime version so the stale-assets banner
                  appears (or clears) if the serving process changes while the
                  page stays open. The banner's data-asset-version stays anchored

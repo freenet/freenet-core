@@ -141,9 +141,7 @@ use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -300,6 +298,8 @@ pub(crate) struct RetxBooking {
     share_ns: i64,
     /// When the slot comes (ns on the cap's clock).
     slot_ns: i64,
+    /// Rate epoch under which `share_ns` and `slot_ns` were computed.
+    epoch: u64,
 }
 
 impl RetxDeferral {
@@ -343,7 +343,7 @@ impl RetxDeferral {
     pub(in crate::transport) fn end_run(&mut self, cap: Option<&EgressCap>) {
         self.refused_since = None;
         if let (Some(booking), Some(cap)) = (self.booking.take(), cap) {
-            cap.refund_retx_share(booking.share_ns);
+            cap.refund_retx_share(booking.share_ns, booking.epoch);
         }
     }
 }
@@ -545,6 +545,11 @@ impl WarnWindow {
 pub struct EgressCap {
     /// Current rate in bytes per second. Zero disables the cap (uncapped).
     rate_bytes_per_sec: AtomicU64,
+    /// Monotonically incremented on every live rate change so stale-rate
+    /// retransmit bookings and refunds are discarded instead of mixing units.
+    rate_epoch: AtomicU64,
+    /// Serializes live `set_rate` transitions (never touched on packet send).
+    rate_change_lock: parking_lot::Mutex<()>,
     debt_limit_ns: i64,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     /// A sleep until the given time on the same time source as `clock`, for
@@ -930,12 +935,10 @@ impl AdmissionQueue {
     }
 
     /// Wake every waiter currently holding a waker (e.g. after the cap rate
-    /// increased or the cap was disabled live). Wakes happen after dropping the
-    /// lock. Waiters keep their places until they re-poll or leave.
+    /// increased or the cap was disabled live). Always locks `self.inner` to
+    /// establish happens-before with `register` across weak memory models;
+    /// wakes happen after dropping the lock.
     fn wake_all(&self) {
-        if self.waiting.load(Ordering::Acquire) == 0 {
-            return;
-        }
         let wakers: Vec<std::task::Waker> = {
             let mut queue = self.inner.lock();
             std::mem::take(&mut queue.wakers).into_values().collect()
@@ -1063,10 +1066,13 @@ pub struct EgressTake<'a> {
     /// The retransmit share this take holds (ns on the share's meter), handed
     /// back if the datagram is not sent; 0 for a paced take.
     retx_share_ns: i64,
+    /// Rate epoch under which `retx_share_ns` was computed.
+    rate_epoch: u64,
 }
 
 impl EgressCap {
     /// A cap of `rate_bytes_per_sec`, starting with a full bucket.
+    #[cfg(test)]
     pub(crate) fn new<T: TimeSource>(rate_bytes_per_sec: u64, time_source: T) -> Self {
         // A rate of 0 cannot be met by anything, and the node never builds a
         // static cap for it. Treat it as 1 B/s rather than dividing by zero.
@@ -1092,6 +1098,8 @@ impl EgressCap {
         };
         Self {
             rate_bytes_per_sec: AtomicU64::new(initial_rate_bytes_per_sec),
+            rate_epoch: AtomicU64::new(0),
+            rate_change_lock: parking_lot::Mutex::new(()),
             debt_limit_ns,
             clock,
             sleep_until,
@@ -1113,10 +1121,7 @@ impl EgressCap {
         }
     }
 
-    /// The cap for a configured `total-bandwidth-limit`, or `None` for 0,
-    /// which cannot be a cap. The node never passes 0 (it builds no pool for
-    /// it, and warns at startup, `P2pConnManager::build`), so this is only a
-    /// guard.
+    /// Test helper: builds a static cap for `total_bytes_per_sec`, or `None` for 0.
     #[cfg(test)]
     pub(crate) fn from_total_limit<T: TimeSource>(
         total_bytes_per_sec: usize,
@@ -1150,66 +1155,83 @@ impl EgressCap {
     /// Update the cap's rate live (`0` disables capping; positive enables or
     /// changes the cap).
     ///
-    /// When enabling from uncapped, the bucket starts with a full burst at the
-    /// new rate. When changing between two positive rates, the current bucket
-    /// credit or debt in bytes is preserved (clamped to the new burst and debt
-    /// limits). When disabling or raising the rate, all queued admission
-    /// waiters are woken so none stay asleep on a stale lower-rate timer.
+    /// Transitions are serialized by `rate_change_lock` (never acquired on the
+    /// packet hot path). `empty_at_ns` is initialized or rescaled BEFORE
+    /// publishing a new positive rate so concurrent sends cannot charge in
+    /// `new_rate` units and have those nanoseconds rescaled as `old_rate`.
+    /// `rate_epoch` is bumped and retransmit share state is reset on every
+    /// transition so stale bookings/refunds never mix units across rates.
     pub(crate) fn set_rate(&self, new_rate: u64) {
-        let old_rate = self.rate_bytes_per_sec.swap(new_rate, Ordering::AcqRel);
-        if new_rate == old_rate {
-            return;
-        }
-        let now = self.now();
-        if new_rate == 0 {
-            self.empty_at_ns.store(now, Ordering::Release);
-            self.retx_meter_empty_at_ns
-                .store(i64::MIN / 2, Ordering::Release);
-            self.retx_bucket_next_ns
-                .store(i64::MIN / 2, Ordering::Release);
-            self.admission.wake_all();
-            return;
-        }
-        let new_burst_ns = Self::burst_ns_for(new_rate);
-        if old_rate == 0 {
-            self.empty_at_ns
-                .store(now.saturating_sub(new_burst_ns), Ordering::Release);
-            self.retx_meter_empty_at_ns
-                .store(i64::MIN / 2, Ordering::Release);
-            self.retx_bucket_next_ns
-                .store(i64::MIN / 2, Ordering::Release);
-            return;
-        }
-        // Rescale existing credit/debt from `old_rate` into `new_rate` time units.
-        let old_burst_ns = Self::burst_ns_for(old_rate);
-        let mut old_empty = self.empty_at_ns.load(Ordering::Acquire);
-        loop {
-            let refilled_old = old_empty.max(now.saturating_sub(old_burst_ns));
-            let delta = refilled_old.saturating_sub(now);
-            let rescaled = if delta < 0 {
-                let credit_bytes = Self::bytes_for_rate(old_rate, delta.saturating_abs());
-                let credit_ns = Self::nanos_for(new_rate, credit_bytes).min(new_burst_ns);
-                now.saturating_sub(credit_ns)
-            } else if delta > 0 {
-                let debt_bytes = Self::bytes_for_rate(old_rate, delta);
-                let debt_ns = Self::nanos_for(new_rate, debt_bytes).min(self.debt_limit_ns);
-                now.saturating_add(debt_ns)
-            } else {
-                now
-            };
-            match self.empty_at_ns.compare_exchange_weak(
-                old_empty,
-                rescaled,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(current) => old_empty = current,
+        let wake_waiters = {
+            let _guard = self.rate_change_lock.lock();
+            let old_rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
+            if new_rate == old_rate {
+                return;
             }
-        }
-        self.retx_bucket_next_ns
-            .store(i64::MIN / 2, Ordering::Release);
-        if new_rate > old_rate {
+            let now = self.now();
+            if new_rate == 0 {
+                // Disable first so new sends stop touching the bucket immediately.
+                self.rate_bytes_per_sec.store(0, Ordering::Release);
+                self.rate_epoch.fetch_add(1, Ordering::AcqRel);
+                self.empty_at_ns.store(now, Ordering::Release);
+                self.retx_meter_empty_at_ns
+                    .store(i64::MIN / 2, Ordering::Release);
+                self.retx_bucket_next_ns
+                    .store(i64::MIN / 2, Ordering::Release);
+                true
+            } else if old_rate == 0 {
+                // Initialize bucket and retransmit meters BEFORE enabling rate.
+                let new_burst_ns = Self::burst_ns_for(new_rate);
+                self.empty_at_ns
+                    .store(now.saturating_sub(new_burst_ns), Ordering::Release);
+                self.retx_meter_empty_at_ns
+                    .store(i64::MIN / 2, Ordering::Release);
+                self.retx_bucket_next_ns
+                    .store(i64::MIN / 2, Ordering::Release);
+                self.rate_epoch.fetch_add(1, Ordering::AcqRel);
+                self.rate_bytes_per_sec.store(new_rate, Ordering::Release);
+                false
+            } else {
+                // Rescale existing credit/debt from `old_rate` into `new_rate`
+                // BEFORE publishing `new_rate`, so concurrent sends still charge
+                // in `old_rate` units during the CAS loop.
+                let old_burst_ns = Self::burst_ns_for(old_rate);
+                let new_burst_ns = Self::burst_ns_for(new_rate);
+                let mut old_empty = self.empty_at_ns.load(Ordering::Acquire);
+                loop {
+                    let refilled_old = old_empty.max(now.saturating_sub(old_burst_ns));
+                    let delta = refilled_old.saturating_sub(now);
+                    let rescaled = if delta < 0 {
+                        let credit_bytes = Self::bytes_for_rate(old_rate, delta.saturating_abs());
+                        let credit_ns = Self::nanos_for(new_rate, credit_bytes).min(new_burst_ns);
+                        now.saturating_sub(credit_ns)
+                    } else if delta > 0 {
+                        let debt_bytes = Self::bytes_for_rate(old_rate, delta);
+                        let debt_ns = Self::nanos_for(new_rate, debt_bytes).min(self.debt_limit_ns);
+                        now.saturating_add(debt_ns)
+                    } else {
+                        now
+                    };
+                    match self.empty_at_ns.compare_exchange_weak(
+                        old_empty,
+                        rescaled,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(current) => old_empty = current,
+                    }
+                }
+                self.retx_meter_empty_at_ns
+                    .store(i64::MIN / 2, Ordering::Release);
+                self.retx_bucket_next_ns
+                    .store(i64::MIN / 2, Ordering::Release);
+                self.rate_epoch.fetch_add(1, Ordering::AcqRel);
+                self.rate_bytes_per_sec.store(new_rate, Ordering::Release);
+                new_rate > old_rate
+            }
+        };
+        if wake_waiters {
             self.admission.wake_all();
         }
     }
@@ -1331,12 +1353,16 @@ impl EgressCap {
 
     #[cfg(test)]
     fn book_retx_share(&self, bytes: usize) -> RetxBooking {
-        self.book_retx_share_for(self.rate_bytes_per_sec(), bytes)
+        self.book_retx_share_for(
+            self.rate_bytes_per_sec(),
+            self.rate_epoch.load(Ordering::Acquire),
+            bytes,
+        )
     }
 
     /// Book the next free slot in the share for a `bytes` retransmit: pay
     /// for it now, whenever it comes ([`RetxDeferral`]).
-    fn book_retx_share_for(&self, rate: u64, bytes: usize) -> RetxBooking {
+    fn book_retx_share_for(&self, rate: u64, epoch: u64, bytes: usize) -> RetxBooking {
         let (meter_cost, window) = Self::retx_share_cost_for(rate, bytes);
         let now = self.now();
         let earliest = now.saturating_sub(window);
@@ -1353,6 +1379,7 @@ impl EgressCap {
                     return RetxBooking {
                         share_ns: meter_cost,
                         slot_ns: slot,
+                        epoch,
                     };
                 }
                 Err(current) => meter = current,
@@ -1428,7 +1455,8 @@ impl EgressCap {
     /// share. With `prepaid` (a booking whose slot has come) the share is
     /// already paid, and a bucket refusal keeps it for the retry.
     fn take_retx(&self, bytes: usize, prepaid: Option<i64>) -> Result<EgressTake<'_>, RetxRefused> {
-        let rate = self.rate_bytes_per_sec();
+        let rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
+        let epoch = self.rate_epoch.load(Ordering::Acquire);
         if rate == 0 {
             return Ok(EgressTake {
                 cap: self,
@@ -1436,6 +1464,7 @@ impl EgressCap {
                 waited: Duration::ZERO,
                 unpaced: true,
                 retx_share_ns: 0,
+                rate_epoch: epoch,
             });
         }
         let burst_ns = Self::burst_ns_for(rate);
@@ -1480,7 +1509,7 @@ impl EgressCap {
         if let Err(over) = fits(old, now) {
             // A booking is kept for the retry; a share just taken is handed back.
             if prepaid.is_none() {
-                self.refund_retx_share(meter_cost);
+                self.refund_retx_share(meter_cost, epoch);
             }
             return Err(RetxRefused::Bucket(Duration::from_nanos(over as u64)));
         }
@@ -1496,6 +1525,7 @@ impl EgressCap {
             waited: Duration::ZERO,
             unpaced: true,
             retx_share_ns: meter_cost,
+            rate_epoch: epoch,
         })
     }
 
@@ -1527,10 +1557,16 @@ impl EgressCap {
         rto: Duration,
         booking: &mut Option<RetxBooking>,
     ) -> RetxAdmit<'_> {
-        let rate = self.rate_bytes_per_sec();
+        let rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
+        let epoch = self.rate_epoch.load(Ordering::Acquire);
         if rate == 0 {
             *booking = None;
             return RetxAdmit::Uncapped;
+        }
+        // Discard any booking computed under a previous rate epoch so a rate
+        // change never blocks on stale old-rate slots or refunds wrong-rate ns.
+        if booking.is_some_and(|b| b.epoch != epoch) {
+            *booking = None;
         }
         let booked = booking.filter(|_| kind == ResendKind::Rto);
         let attempt = match booked {
@@ -1560,7 +1596,7 @@ impl EgressCap {
                 let limit = rto.saturating_mul(RETX_DEFER_LIMIT_RTOS);
                 if deferred_for >= limit {
                     if let Some(b) = booking.take() {
-                        self.refund_retx_share(b.share_ns);
+                        self.refund_retx_share(b.share_ns, b.epoch);
                     }
                     TRANSPORT_METRICS.record_egress_retransmit_uncapped(bytes as u64);
                     return RetxAdmit::Uncapped;
@@ -1573,7 +1609,7 @@ impl EgressCap {
                 let wait = match refused {
                     RetxRefused::Slot(wait) => wait,
                     RetxRefused::Share(_) => {
-                        let b = self.book_retx_share_for(rate, bytes);
+                        let b = self.book_retx_share_for(rate, epoch, bytes);
                         *booking = Some(b);
                         Duration::from_nanos((b.slot_ns - self.now()).max(0) as u64)
                     }
@@ -1589,11 +1625,10 @@ impl EgressCap {
         }
     }
 
-    /// Hand back a retransmit's share ([`Self::take_retx`], or a
-    /// booking) when
-    /// its datagram was not sent.
-    fn refund_retx_share(&self, meter_cost: i64) {
-        if meter_cost > 0 {
+    /// Hand back a retransmit's share ([`Self::take_retx`], or a booking) when
+    /// its datagram was not sent, ignoring refunds from a prior rate epoch.
+    fn refund_retx_share(&self, meter_cost: i64, epoch: u64) {
+        if meter_cost > 0 && self.rate_epoch.load(Ordering::Acquire) == epoch {
             self.retx_meter_empty_at_ns
                 .fetch_sub(meter_cost, Ordering::AcqRel);
         }
@@ -1729,6 +1764,7 @@ impl EgressCap {
                     waited,
                     unpaced: false,
                     retx_share_ns: 0,
+                    rate_epoch: 0,
                 },
                 admission.is_some(),
             ));
@@ -1772,6 +1808,7 @@ impl EgressCap {
                 waited,
                 unpaced: false,
                 retx_share_ns: 0,
+                rate_epoch: 0,
             },
             own.is_some(),
         ))
@@ -1890,10 +1927,12 @@ impl EgressCap {
             self.stats.refusals.fetch_add(1, Ordering::Relaxed);
             let (ahead, lapses_at) = self.admission.register(&mut waiter.ticket, cx.waker());
             waiter.queue = Some(Arc::downgrade(&self.admission));
-            // Re-check if the cap was disabled between try_admit and register.
-            if self.rate_bytes_per_sec() == 0 {
-                waiter.clear();
-                return Poll::Ready(());
+            // Re-check if the cap rate changed (disabled, raised, or lowered)
+            // between `try_admit` and `register`. Acquiring `self.inner` in
+            // `register` and `wake_all` plus this `Acquire` load establishes
+            // happens-before across weak memory models so no wakeup is lost.
+            if self.rate_bytes_per_sec.load(Ordering::Acquire) != rate {
+                continue;
             }
             let need = cost.saturating_add(owed(ahead));
             // Bytes given back between the check above and the registration
@@ -2190,7 +2229,8 @@ impl EgressTake<'_> {
         let sent = (sent_bytes as u64).min(this.taken_bytes);
         this.cap.give_back(this.taken_bytes - sent);
         if sent == 0 {
-            this.cap.refund_retx_share(this.retx_share_ns);
+            this.cap
+                .refund_retx_share(this.retx_share_ns, this.rate_epoch);
         }
         let decision = if this.unpaced {
             EgressDecision::Unpaced
@@ -2206,7 +2246,8 @@ impl EgressTake<'_> {
 impl Drop for EgressTake<'_> {
     fn drop(&mut self) {
         self.cap.give_back(self.taken_bytes);
-        self.cap.refund_retx_share(self.retx_share_ns);
+        self.cap
+            .refund_retx_share(self.retx_share_ns, self.rate_epoch);
     }
 }
 
@@ -2501,6 +2542,9 @@ impl StreamPacing {
             time_source.sleep(step).await;
             self.connection_slept +=
                 Duration::from_nanos(time_source.now_nanos().saturating_sub(now));
+            if !cap.is_enabled() {
+                return Ok(());
+            }
             self.check(time_source, cap)?;
         }
     }

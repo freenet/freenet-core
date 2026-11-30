@@ -76,6 +76,13 @@ use crate::transport::token_bucket::TokenBucket;
 
 /// What paces a path's data sends.
 pub(in crate::transport) trait SendPacer: Send + Sync {
+    /// Whether this pacer is currently enforcing a limit. Returning `false`
+    /// lets callers skip deadline clock reads, `Arc` clones, and `PacedBytes`
+    /// tracking on the uncapped hot path.
+    fn is_active(&self) -> bool {
+        true
+    }
+
     /// Take `bytes` if the wait for them is shorter than `limit`: `Ok(wait)`
     /// with the bytes taken, or `Err(wait)`, the wait it would have had, with
     /// nothing taken.
@@ -159,6 +166,10 @@ impl<T: TimeSource> LimitPacer<T> {
 }
 
 impl<T: TimeSource> SendPacer for LimitPacer<T> {
+    fn is_active(&self) -> bool {
+        self.limit.rate().is_some()
+    }
+
     fn reserve_within(&self, bytes: usize, limit: Duration) -> Result<Duration, Duration> {
         // Fast path when uncapped: a single relaxed load skips the bucket mutex.
         let Some(rate) = self.limit.rate() else {
@@ -232,6 +243,8 @@ impl Drop for PacedBytes {
 
 /// What [`Pacing::take`] decided.
 pub(super) enum Paced {
+    /// No cap is active right now: send without reserving or giving back.
+    Uncapped,
     /// The bytes are taken, after waiting `wait`.
     Taken { bytes: PacedBytes, wait: Duration },
     /// The wait would have reached `limit`: nothing taken.
@@ -239,10 +252,19 @@ pub(super) enum Paced {
 }
 
 impl Pacing {
+    /// Whether the underlying pacer is currently enforcing a limit.
+    #[inline]
+    pub(super) fn is_active(&self) -> bool {
+        self.pacer.is_active()
+    }
+
     /// Take `bytes` with at most `limit` to wait. The wait itself is the
     /// caller's, so it can race whatever the caller must not miss; this only
     /// reserves.
     pub(super) fn take(&self, bytes: usize, limit: Duration) -> Paced {
+        if !self.pacer.is_active() {
+            return Paced::Uncapped;
+        }
         match self.pacer.reserve_within(bytes, limit) {
             Ok(wait) => Paced::Taken {
                 bytes: PacedBytes {

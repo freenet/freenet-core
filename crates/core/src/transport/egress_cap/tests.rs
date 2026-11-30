@@ -2549,3 +2549,43 @@ fn live_rate_toggle_wakes_waiters_and_clears_queue_on_disable() {
     assert!(cap.poll_admit(PACKET, &mut waiter2, &mut cx).is_ready());
     assert_eq!(cap.admission_queue_len(), 0);
 }
+
+#[test]
+fn live_rate_change_rescales_bucket_bytes_and_invalidates_stale_retx_bookings() {
+    let time = VirtualTime::new();
+    let cap = EgressCap::new_live(1_000_000, time.clone());
+    // Burst at 1 MB/s is 25 KB. Charge 30 KB unpaced -> 5 KB debt.
+    cap.charge_unpaced(30_000);
+    let debt_before = cap.level_bytes();
+    assert!(
+        (-5_500..=-4_500).contains(&debt_before),
+        "expected ~-5000 B debt, got {debt_before}"
+    );
+
+    // Lower cap to 100 KB/s: debt in bytes stays ~5 KB (not 10x amplified or erased).
+    cap.set_rate(100_000);
+    let debt_after_lower = cap.level_bytes();
+    assert!(
+        (-5_500..=-4_500).contains(&debt_after_lower),
+        "expected ~-5000 B debt after lowering cap, got {debt_after_lower}"
+    );
+
+    // Book a retransmit share slot under 100 KB/s, then raise cap to 10 MB/s.
+    let mut booking = Some(cap.book_retx_share(PACKET));
+    cap.set_rate(10_000_000);
+    // Advance 1s so bucket debt is refilled; stale booking from 100 KB/s epoch
+    // must be discarded rather than deferring on old-rate slot_ns.
+    time.advance(Duration::from_secs(1));
+    let decision = cap.admit_retransmit(
+        ResendKind::Rto,
+        PACKET,
+        Duration::ZERO,
+        Duration::from_millis(500),
+        &mut booking,
+    );
+    assert!(
+        matches!(decision, RetxAdmit::Take(_)),
+        "stale-epoch booking must be discarded after rate increase"
+    );
+    assert!(booking.is_none());
+}

@@ -1234,6 +1234,22 @@ mod tests {
             !hosted_html.contains("bw-presets"),
             "hosted dashboard must not expose local upload limit controls"
         );
+
+        // Custom cap activates Custom button with formatted speed.
+        let custom_html = cards::build_transfer_card_for(&Some(make_snap(Some(750_000))), false);
+        assert!(custom_html.contains("bw-custom-open-btn bw-preset-active"));
+        assert!(custom_html.contains("750 KB/s"));
+
+        // Unlimited (None or defensive Some(0)) activates Unlimited and omits cap legend/line.
+        for cap in [None, Some(0)] {
+            let unl_html = cards::build_transfer_card_for(&Some(make_snap(cap)), false);
+            assert!(
+                unl_html.contains(r#"class="bw-preset bw-preset-active" data-bw-cap="0""#),
+                "cap {cap:?} should activate Unlimited"
+            );
+            assert!(!unl_html.contains("bw-swatch-cap"));
+            assert!(!unl_html.contains("bw-line-cap"));
+        }
     }
 
     /// The y axis tops out at or above the largest rate in either direction,
