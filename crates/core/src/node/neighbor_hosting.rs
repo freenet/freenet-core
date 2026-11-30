@@ -229,6 +229,33 @@ impl Default for NeighborHostingManager {
     }
 }
 
+/// Strict total order comparing whether connected neighbor `(peer_loc, peer_pk)`
+/// is strictly closer to `contract_loc` than `(own_loc, own_pub_key)`.
+///
+/// Uses `Distance::cmp` (exact `f64::total_cmp`) rather than `Distance::eq`
+/// (which has an `f64::EPSILON` tolerance) so `<` and `==` share identical
+/// semantics and two peers can never mutually classify each other as strictly
+/// closer (preventing simultaneous mutual eviction across wrap-around or 1-ULP
+/// rounding boundaries).
+pub(crate) fn is_strictly_closer_peer(
+    contract_loc: crate::ring::Location,
+    own_loc: crate::ring::Location,
+    own_pub_key: &TransportPublicKey,
+    peer_loc: crate::ring::Location,
+    peer_pk: &TransportPublicKey,
+) -> bool {
+    if peer_pk == own_pub_key {
+        return false;
+    }
+    let own_dist = own_loc.distance(contract_loc);
+    let peer_dist = peer_loc.distance(contract_loc);
+    match peer_dist.cmp(&own_dist) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => peer_pk.as_bytes() < own_pub_key.as_bytes(),
+        std::cmp::Ordering::Greater => false,
+    }
+}
+
 impl NeighborHostingManager {
     /// Create a new neighbor hosting manager.
     pub fn new() -> Self {
@@ -887,6 +914,68 @@ impl NeighborHostingManager {
         }
 
         neighbors
+    }
+
+    /// Filter `candidates` to those advertised by at least `min_quorum`
+    /// strictly closer connected peers in `connected_peers`.
+    ///
+    /// Iterates `connected_peers` in the outer loop (at most `P` brief DashMap
+    /// shard read locks total instead of `candidates.len() * P`) and compares
+    /// ring distance via exact `Distance::cmp` with `pub_key` bytes as a
+    /// strict-total-order tiebreak so two peers can never mutually count each
+    /// other as strictly closer.
+    pub(crate) fn contracts_with_closer_co_host_quorum(
+        &self,
+        candidates: &[ContractKey],
+        own_loc: crate::ring::Location,
+        own_pub_key: &TransportPublicKey,
+        connected_peers: &[(crate::ring::Location, TransportPublicKey)],
+        min_quorum: usize,
+    ) -> HashSet<ContractKey> {
+        if candidates.is_empty() || min_quorum == 0 || connected_peers.is_empty() {
+            return HashSet::new();
+        }
+        let candidate_info: Vec<(ContractKey, crate::ring::Location)> = candidates
+            .iter()
+            .map(|key| (*key, crate::ring::Location::from(key)))
+            .collect();
+        let mut counts = vec![0usize; candidate_info.len()];
+        let mut remaining = candidate_info.len();
+
+        for (peer_loc, peer_pk) in connected_peers {
+            if peer_pk == own_pub_key {
+                continue;
+            }
+            let Some(view) = self.neighbor_contracts.get(peer_pk) else {
+                continue;
+            };
+            for (idx, (key, contract_loc)) in candidate_info.iter().enumerate() {
+                if counts[idx] >= min_quorum {
+                    continue;
+                }
+                if is_strictly_closer_peer(*contract_loc, own_loc, own_pub_key, *peer_loc, peer_pk)
+                    && view.contracts.contains(key.id())
+                {
+                    counts[idx] += 1;
+                    if counts[idx] == min_quorum {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(view);
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        candidate_info
+            .into_iter()
+            .zip(counts)
+            .filter_map(|((key, _), count)| (count >= min_quorum).then_some(key))
+            .collect()
     }
 
     /// The set of contract instance-ids `pub_key` currently advertises hosting.

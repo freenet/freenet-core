@@ -56,6 +56,7 @@ pub(crate) use cache::LEGACY_FLAT_HOSTING_BUDGET_BYTES;
 /// under `-D warnings` in release.
 #[cfg(test)]
 pub(crate) use cache::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
+pub(crate) use cache::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION;
 /// The shared MIN budget floor (#4683 eviction floor uses it as the disk-budget
 /// clamp lower bound; the config round-trip test asserts the RAM default lands
 /// within [MIN, MAX]). `pub(crate)` so `ring` can re-export it for that test.
@@ -88,6 +89,8 @@ pub(crate) use cache::{
 /// definition next to the bucketing code.
 pub(crate) use cache::{GENUINE_ACCESS_RECENCY_BUCKETS, READ_COUNT_HIST_BUCKETS};
 use cache::{HostingCache, HostingCacheStats, ReasonRow};
+#[cfg(test)]
+pub(crate) use cache::{IDLE_CONTRACT_TTL, IDLE_QUORUM_CONFIRMATION_WINDOW};
 // Re-exported (not just used internally) so the wasmtime disk-cache sizing
 // tests (#5328 review) can verify headroom against the SAME aggregate
 // hosting-disk budget function this module uses, rather than duplicating its
@@ -651,6 +654,12 @@ impl ReceivingUpdatesSource {
         }
     }
 }
+
+/// Minimum interval between debounced redb `last_access_ms` metadata refreshes
+/// on hot local-cache reads (`touch_hosting`, `mark_local_client_access`).
+/// Keeps persisted idle age accurate across restarts without redb write
+/// amplification on high-frequency local reads.
+const METADATA_ACCESS_PERSIST_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Maximum number of per-contract `blake3` digests retained in
 /// [`HostingManager::state_blake3_cache`]. Each entry is ~64 bytes (under 1 MiB
@@ -2028,6 +2037,12 @@ impl HostingManager {
         // live snapshot of `local_client_count`, so a duplicate insert
         // into the set is a no-op and cannot inflate the count.
         let is_new_for_client = entry.clients.insert(client_id);
+        drop(entry);
+        if is_new_for_client {
+            self.hosting_cache
+                .write()
+                .clear_abandonment_by_instance_id(instance_id);
+        }
         debug!(
             contract = %instance_id,
             %client_id,
@@ -2091,11 +2106,15 @@ impl HostingManager {
     /// [`Self::remove_delegate_subscription`]. Not idempotent, deliberately: it
     /// counts holds, and a node holds at most one per `(contract, delegate)`.
     pub(crate) fn add_delegate_subscription(&self, contract: &ContractKey) {
-        let mut entry = self.client_subscriptions.entry(*contract.id()).or_default();
-        entry.delegates += 1;
+        let delegates = {
+            let mut entry = self.client_subscriptions.entry(*contract.id()).or_default();
+            entry.delegates += 1;
+            entry.delegates
+        };
+        self.hosting_cache.write().clear_abandonment(contract);
         debug!(
             contract = %contract,
-            delegates = entry.delegates,
+            delegates,
             "add_delegate_subscription: registered"
         );
     }
@@ -2168,7 +2187,16 @@ impl HostingManager {
                 .active_subscriptions
                 .iter()
                 .find(|entry| *entry.key().id() == instance_id)
-                .map(|entry| *entry.key());
+                .map(|entry| *entry.key())
+                .or_else(|| {
+                    // Fallback for contracts hosted locally without an active
+                    // upstream subscription entry (for example when this node
+                    // is the subscription root), so client disconnect still
+                    // starts a fresh post-abandonment idle TTL.
+                    self.hosting_cache
+                        .read()
+                        .find_key_by_instance_id(&instance_id)
+                });
             if let Some(contract) = contract {
                 // Client disconnect may have just transitioned the contract to
                 // no-longer-in-use. Record abandonment so over-budget eviction
@@ -2220,7 +2248,9 @@ impl HostingManager {
             return AddSubscriberOutcome::Rejected;
         }
         entry.insert(peer, self.time_source.now());
+        drop(entry);
         if is_new {
+            self.hosting_cache.write().clear_abandonment(contract);
             AddSubscriberOutcome::NewAdd
         } else {
             AddSubscriberOutcome::Renewal
@@ -2645,7 +2675,64 @@ impl HostingManager {
     /// not to read `contract_in_use`).
     fn maybe_record_abandonment(&self, contract: &ContractKey) {
         if !self.contract_in_use(contract) {
-            self.hosting_cache.write().record_abandonment(contract);
+            let was_recorded = {
+                let mut cache = self.hosting_cache.write();
+                let had_entry = cache
+                    .get(contract)
+                    .is_some_and(|e| e.abandoned_at.is_none());
+                cache.record_abandonment(contract);
+                if had_entry {
+                    cache.take_access_persist_due(contract, Duration::ZERO);
+                }
+                had_entry
+            };
+            if was_recorded {
+                // Persist fresh `last_access_ms` on abandonment so a restart
+                // shortly after the last subscriber leaves preserves the full
+                // post-abandonment IDLE_CONTRACT_TTL grace window.
+                self.persist_last_access_ms(contract, None, None);
+            }
+        }
+    }
+
+    /// Persist a refreshed `last_access_ms` (and optional `access_type` /
+    /// `local_client_access` flag) into redb `HOSTING_METADATA_TABLE` so
+    /// restarts preserve accurate idle age for local-cache reads, local-client
+    /// accesses, and subscription abandonments.
+    fn persist_last_access_ms(
+        &self,
+        key: &ContractKey,
+        access_type_override: Option<u8>,
+        local_client_access: Option<bool>,
+    ) {
+        if let Some(storage) = self.storage.read().as_ref() {
+            #[cfg(feature = "redb")]
+            {
+                if let Ok(Some(mut metadata)) = storage.get_hosting_metadata(key) {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    metadata.last_access_ms = now_ms;
+                    if let Some(at) = access_type_override {
+                        metadata.access_type = at;
+                    }
+                    if let Some(true) = local_client_access {
+                        metadata.local_client_access = true;
+                    }
+                    if let Err(e) = storage.store_hosting_metadata(key, metadata) {
+                        tracing::warn!(
+                            contract = %key,
+                            error = %e,
+                            "Failed to persist refreshed hosting metadata access timestamp"
+                        );
+                    }
+                }
+            }
+            #[cfg(all(feature = "sqlite", not(feature = "redb")))]
+            {
+                let _ = (key, access_type_override, local_client_access, storage);
+            }
         }
     }
 
@@ -3407,43 +3494,26 @@ impl HostingManager {
     /// Only contracts with this flag get subscription renewal and trusted
     /// local-cache serving. Persists to disk so it survives restarts.
     pub fn mark_local_client_access(&self, key: &ContractKey) {
-        let already_set = self.hosting_cache.read().has_local_client_access(key);
+        let (already_set, persist_due) = {
+            let mut cache = self.hosting_cache.write();
+            let already_set = cache.has_local_client_access(key);
+            cache.mark_local_client_access(key);
+            let persist_due = if !already_set {
+                cache.take_access_persist_due(key, Duration::ZERO);
+                true
+            } else {
+                cache.take_access_persist_due(key, METADATA_ACCESS_PERSIST_INTERVAL)
+            };
+            (already_set, persist_due)
+        };
 
-        // Always refresh the timestamp (keeps the age gate alive) even if
-        // the flag is already set. Only skip disk persistence for the flag.
-        self.hosting_cache.write().mark_local_client_access(key);
-
-        if already_set {
-            return;
+        if persist_due {
+            self.persist_last_access_ms(key, None, Some(true));
         }
 
-        // Persist the updated flag to disk
-        if let Some(storage) = self.storage.read().as_ref() {
-            #[cfg(feature = "redb")]
-            {
-                if let Ok(Some(mut metadata)) = storage.get_hosting_metadata(key) {
-                    metadata.local_client_access = true;
-                    if let Err(e) = storage.store_hosting_metadata(key, metadata) {
-                        tracing::warn!(
-                            contract = %key,
-                            error = %e,
-                            "Failed to persist local_client_access flag"
-                        );
-                    }
-                }
-            }
-            #[cfg(all(feature = "sqlite", not(feature = "redb")))]
-            {
-                // Sqlite persistence is deferred to the next state store call,
-                // which uses MAX() to preserve the flag (see store_hosting_metadata).
-                tracing::trace!(
-                    contract = %key,
-                    "Sqlite local_client_access persistence deferred to state store"
-                );
-            }
+        if !already_set {
+            debug!(%key, "Marked contract as locally accessed by client");
         }
-
-        debug!(%key, "Marked contract as locally accessed by client");
     }
 
     /// Check if a contract was accessed by a local client.
@@ -3488,13 +3558,20 @@ impl HostingManager {
         // takes for network refetches. Read guards are dropped before the cache
         // write lock (no nested lock order), matching `record_contract_access`.
         let (distance, predicted_demand) = self.distance_and_demand(key);
-        let observed_read_rate = self
-            .hosting_cache
-            .write()
-            .touch_with_demand(key, predicted_demand);
+        let (observed_read_rate, persist_due) = {
+            let mut cache = self.hosting_cache.write();
+            let rate = cache.touch_with_demand(key, predicted_demand);
+            let due = cache.take_access_persist_due(key, METADATA_ACCESS_PERSIST_INTERVAL);
+            (rate, due)
+        };
         // Cache lock dropped; train the prior from the observed local-serve rate.
         if let (Some(d), Some(rate)) = (distance, observed_read_rate) {
             self.demand_estimator.write().observe(d, rate);
+        }
+        // Debounced redb persistence of genuine local-cache GET timestamps so
+        // hot locally-read contracts keep accurate idle age across restarts.
+        if persist_due {
+            self.persist_last_access_ms(key, Some(0), None);
         }
     }
 
@@ -3548,18 +3625,46 @@ impl HostingManager {
         &self,
         cost_axes: &[cache::CostAxisPressure],
     ) -> HostingSweepResult {
-        // AtCapacity: the Overflow op-backstop-pierce trigger is intentionally
-        // unwired in production (see cache::MemoryPressure). AtCapacity itself
-        // CAN now shed a subscribed contract as a last resort — see below.
-        //
-        // `local_and_downstream_counts` reads only the subscription DashMaps —
-        // never `hosting_cache` — so calling it from inside the write guard
-        // does not re-enter the lock (same pattern as `record_contract_access`).
+        self.sweep_expired_hosting_with_cost_and_idle(cost_axes, |_| HashSet::new())
+    }
+
+    /// Full periodic hosting sweep:
+    /// 1. Brief read-lock scan of idle zero-subscriber candidates.
+    /// 2. Caller-provided `filter_closer_quorum` evaluated OUTSIDE `hosting_cache`
+    ///    locks (avoiding `O(C_idle * P)` DashMap probes under `hosting_cache.write()`).
+    /// 3. Single atomic `hosting_cache.write()` pass: refresh interest bytes,
+    ///    shed confirmed idle-TTL contracts first, then over-budget eviction,
+    ///    then cost-pressure eviction.
+    pub fn sweep_expired_hosting_with_cost_and_idle<F>(
+        &self,
+        cost_axes: &[cache::CostAxisPressure],
+        filter_closer_quorum: F,
+    ) -> HostingSweepResult
+    where
+        F: FnOnce(&[ContractKey]) -> HashSet<ContractKey>,
+    {
+        // Phase 1: brief read lock to collect idle zero-subscriber candidates.
+        let idle_candidates = {
+            let cache_guard = self.hosting_cache.read();
+            cache_guard
+                .idle_ttl_candidates(&|key: &ContractKey| self.local_and_downstream_counts(key))
+        };
+
+        // Phase 2: evaluate closer-co-host quorum outside `hosting_cache`.
+        let idle_quorum_met = if idle_candidates.is_empty() {
+            HashSet::new()
+        } else {
+            filter_closer_quorum(&idle_candidates)
+        };
+
+        // Phase 3: atomic write lock combining confirmed idle-TTL, over-budget,
+        // and cost-pressure eviction.
         let evicted = {
             let mut cache_guard = self.hosting_cache.write();
-            let mut evicted = cache_guard.sweep_expired(
+            let mut evicted = cache_guard.sweep_expired_with_idle_confirmed(
                 |key| self.local_and_downstream_counts(key),
                 cache::MemoryPressure::AtCapacity,
+                &idle_quorum_met,
             );
             if !cost_axes.is_empty() {
                 evicted.extend(cache_guard.evict_cost_pressure(
@@ -3588,10 +3693,14 @@ impl HostingManager {
             })
             .collect();
 
-        // Clean up persisted metadata for expired contracts
+        // Clean up persisted metadata for expired contracts, skipping any key
+        // concurrently re-hosted after `hosting_cache.write()` was dropped.
         if !expired.is_empty() {
             if let Some(storage) = self.storage.read().as_ref() {
                 for (expired_key, _generation) in &expired {
+                    if self.is_hosting_contract(expired_key) {
+                        continue;
+                    }
                     #[cfg(feature = "redb")]
                     {
                         if let Err(e) = storage.remove_hosting_metadata(expired_key) {
@@ -9799,6 +9908,146 @@ mod restore_code_hash_repair_tests {
             restored.code_hash(),
             &CodeHash::new(REAL_CODE_HASH),
             "an unresolvable instance must keep its persisted hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn touch_mark_local_and_abandonment_persist_refreshed_last_access_ms() {
+        let dir = crate::util::tests::get_temp_dir();
+        let storage = crate::contract::storages::Storage::new(dir.path())
+            .await
+            .expect("open storage");
+        let time = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(10_000_000, std::sync::Arc::new(time.clone()));
+        manager.set_storage(storage.clone());
+
+        let key = ContractKey::from_id_and_code(instance(), CodeHash::new(REAL_CODE_HASH));
+        // Seed an old persisted timestamp (>24h ago) and reload it.
+        let old_ms = 1_000u64;
+        storage
+            .store_hosting_metadata(
+                &key,
+                crate::contract::storages::HostingMetadata::new(
+                    old_ms,
+                    1,
+                    256,
+                    REAL_CODE_HASH,
+                    false,
+                ),
+            )
+            .expect("seed old metadata");
+        manager
+            .load_from_storage(&storage, |_| None)
+            .expect("load persisted entry");
+
+        // 1. Local-cache GET (`touch_hosting`) persists a fresh `last_access_ms`
+        //    and sets `access_type = 0` (Get).
+        manager.touch_hosting(&key);
+        let after_touch = storage
+            .get_hosting_metadata(&key)
+            .expect("read after touch")
+            .expect("row present");
+        assert!(
+            after_touch.last_access_ms > old_ms,
+            "touch_hosting must persist refreshed last_access_ms"
+        );
+        assert_eq!(after_touch.access_type, 0);
+
+        // 2. Re-seed an old timestamp, advance past METADATA_ACCESS_PERSIST_INTERVAL,
+        //    and verify `mark_local_client_access` refreshes `last_access_ms` even
+        //    on repeat calls after `local_client_access` is already true.
+        manager.mark_local_client_access(&key);
+        storage
+            .store_hosting_metadata(
+                &key,
+                crate::contract::storages::HostingMetadata::new(
+                    old_ms,
+                    0,
+                    256,
+                    REAL_CODE_HASH,
+                    true,
+                ),
+            )
+            .expect("re-seed old metadata");
+        time.advance_time(super::METADATA_ACCESS_PERSIST_INTERVAL);
+        manager.mark_local_client_access(&key);
+        let after_local = storage
+            .get_hosting_metadata(&key)
+            .expect("read after repeat mark_local_client_access")
+            .expect("row present");
+        assert!(
+            after_local.last_access_ms > old_ms,
+            "repeat mark_local_client_access after interval must refresh last_access_ms"
+        );
+        assert!(after_local.local_client_access);
+
+        // 3. Re-subscription clears `abandoned_at`, and root-hosted local-client
+        //    disconnect (no `active_subscriptions` row) records abandonment AND
+        //    persists refreshed `last_access_ms`.
+        let client_id = crate::client_events::ClientId::next();
+        manager.add_client_subscription(key.id(), client_id);
+        storage
+            .store_hosting_metadata(
+                &key,
+                crate::contract::storages::HostingMetadata::new(
+                    old_ms,
+                    0,
+                    256,
+                    REAL_CODE_HASH,
+                    true,
+                ),
+            )
+            .expect("re-seed old metadata before disconnect");
+        time.advance_time(std::time::Duration::from_secs(3600));
+        let disconnect = manager.remove_client_from_all_subscriptions(client_id);
+        assert_eq!(
+            disconnect.affected_contracts,
+            vec![key],
+            "root-hosted contract without active_subscriptions must still resolve via hosting_cache"
+        );
+        let first_abandoned = manager
+            .hosting_cache
+            .read()
+            .get(&key)
+            .expect("still hosted")
+            .abandoned_at;
+        assert!(first_abandoned.is_some());
+        let after_abandon = storage
+            .get_hosting_metadata(&key)
+            .expect("read after abandonment")
+            .expect("row present");
+        assert!(
+            after_abandon.last_access_ms > old_ms,
+            "abandonment must persist fresh last_access_ms"
+        );
+
+        // Re-subscribing via a downstream peer clears `abandoned_at`, so a later
+        // departure stamps a fresh `abandoned_at` instead of reusing the old one.
+        let peer =
+            crate::ring::PeerKey::from(crate::transport::TransportPublicKey::from_bytes([9u8; 32]));
+        let _ = manager.add_downstream_subscriber(&key, peer.clone());
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&key)
+                .expect("still hosted")
+                .abandoned_at
+                .is_none(),
+            "re-subscription must clear abandoned_at"
+        );
+        time.advance_time(std::time::Duration::from_secs(7200));
+        manager.remove_downstream_subscriber(&key, &peer);
+        let second_abandoned = manager
+            .hosting_cache
+            .read()
+            .get(&key)
+            .expect("still hosted")
+            .abandoned_at;
+        assert!(
+            second_abandoned > first_abandoned,
+            "subsequent abandonment must stamp a fresh abandoned_at"
         );
     }
 }
