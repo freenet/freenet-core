@@ -208,6 +208,14 @@ fn write_atomic_json(path: &Path, payload: &PersistedTransferTotals) -> std::io:
     write_res
 }
 
+#[derive(Default)]
+struct FlushSlot {
+    /// Set once graceful shutdown starts so no new periodic flush can spawn
+    /// after `flush_async` drains in-flight work.
+    closed: bool,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
 /// Per-node daily/monthly transfer totals store with serialized async disk persistence.
 pub(crate) struct SharedTransferTotals<T: TimeSource = RealTime> {
     clock: T,
@@ -215,14 +223,19 @@ pub(crate) struct SharedTransferTotals<T: TimeSource = RealTime> {
     /// Serializes disk writes so an older periodic flush can never rename over
     /// a newer shutdown flush.
     io_lock: Arc<Mutex<()>>,
-    /// Tracks the single in-flight background flush task, if any, so periodic
-    /// flushes never overlap and shutdown awaits completion before exiting.
-    in_flight_flush: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Tracks the single in-flight background flush task and shutdown state so
+    /// periodic flushes never overlap and none can spawn once shutdown begins.
+    in_flight_flush: Mutex<FlushSlot>,
 }
 
 impl SharedTransferTotals<RealTime> {
     /// Load persisted daily totals from `path` on a blocking thread and seed
     /// the counter baseline from the supplied cumulative counters.
+    ///
+    /// Calendar day/month boundaries use local wall-clock time (`Local::now()`)
+    /// because "Today" and "This month" are user-facing dashboard totals;
+    /// flush-interval throttling uses `TimeSource` so tests drive it
+    /// deterministically via `VirtualTime`.
     pub(crate) async fn load_async(
         path: PathBuf,
         initial_sent: u64,
@@ -252,7 +265,7 @@ impl SharedTransferTotals<RealTime> {
                 last_flush_at: Some(now),
             }),
             io_lock: Arc::new(Mutex::new(())),
-            in_flight_flush: Mutex::new(None),
+            in_flight_flush: Mutex::new(FlushSlot::default()),
         })
     }
 }
@@ -281,7 +294,7 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
                 last_flush_at: Some(now),
             }),
             io_lock: Arc::new(Mutex::new(())),
-            in_flight_flush: Mutex::new(None),
+            in_flight_flush: Mutex::new(FlushSlot::default()),
         })
     }
 
@@ -297,24 +310,30 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
     }
 
     fn record_sample_with(self: &Arc<Self>, read: impl FnOnce() -> (u64, u64)) {
+        // Wall-clock local date for user-facing calendar day/month rollovers;
+        // flush throttling below uses `self.clock` (`TimeSource`).
         let today = Local::now().date_naive();
+        let mut slot = self.in_flight_flush.lock();
+        if slot.closed {
+            return;
+        }
+        if slot.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            slot.handle = None;
+        }
         let flush = {
-            let mut in_flight = self.in_flight_flush.lock();
-            if in_flight.as_ref().is_some_and(|h| h.is_finished()) {
-                *in_flight = None;
-            }
-            let busy = in_flight.is_some();
-
             let mut inner = self.inner.lock();
             let (sent, received) = read();
             inner.record_at(today, sent, received);
-            if busy {
+            if slot.handle.is_some() {
                 None
             } else {
                 inner.take_flush_payload(self.clock.now(), false)
             }
         };
 
+        // Hold `slot` across `spawn_blocking` (after releasing `inner`) so
+        // `flush_async()` cannot miss a handle between `take_flush_payload`
+        // and storing the `JoinHandle`.
         if let Some((path, payload)) = flush {
             let this = Arc::clone(self);
             let io_lock = Arc::clone(&self.io_lock);
@@ -329,7 +348,7 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
                     this.mark_dirty();
                 }
             });
-            *self.in_flight_flush.lock() = Some(handle);
+            slot.handle = Some(handle);
         }
     }
 
@@ -337,10 +356,15 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
         self.inner.lock().dirty = true;
     }
 
-    /// Await any in-flight periodic flush, then force-flush any remaining dirty
-    /// totals via `spawn_blocking` (called on graceful node shutdown).
+    /// Close periodic flushing, await any in-flight periodic flush, then
+    /// force-flush any remaining dirty totals via `spawn_blocking` (called on
+    /// graceful node shutdown).
     pub(crate) async fn flush_async(self: &Arc<Self>) {
-        let pending = self.in_flight_flush.lock().take();
+        let pending = {
+            let mut slot = self.in_flight_flush.lock();
+            slot.closed = true;
+            slot.handle.take()
+        };
         if let Some(handle) = pending
             && let Err(join_err) = handle.await
         {

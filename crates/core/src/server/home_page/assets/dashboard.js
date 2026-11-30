@@ -993,13 +993,23 @@ function createRefreshScheduler(deps) {
       return Promise.resolve();
     }
     refreshInFlight = true;
-    return deps.refresh().finally(function () {
-      refreshInFlight = false;
-      if (refreshQueued) {
-        refreshQueued = false;
-        refreshDashboard().finally(scheduleRefresh);
-      }
-    });
+    return deps.refresh().then(
+      function () {
+        refreshInFlight = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          return refreshDashboard();
+        }
+      },
+      function (err) {
+        refreshInFlight = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          return refreshDashboard();
+        }
+        throw err;
+      },
+    );
   }
 
   function scheduleRefresh() {
@@ -1147,6 +1157,7 @@ document.addEventListener('DOMContentLoaded', function () {
     });
   }
   var bwUpdateInFlight = false;
+  var bwPostInFlight = false;
 
   function setBwInlineStatus(text, isError) {
     var el = document.getElementById('bw-cap-status');
@@ -1194,22 +1205,27 @@ document.addEventListener('DOMContentLoaded', function () {
   function applyBandwidthPreset(bytesPerSec) {
     if (bwUpdateInFlight) return;
     bwUpdateInFlight = true;
+    bwPostInFlight = true;
     setBwPresetsDisabled(true);
     setBwInlineStatus('Saving...', false);
     postBandwidthLimit(bytesPerSec)
       .then(function () {
+        bwPostInFlight = false;
+        setBwInlineStatus('', false);
         showToast(
           bytesPerSec === 0 ? 'Upload limit removed' : 'Upload limit updated',
         );
         return refreshScheduler.refreshNow();
       })
       .catch(function (err) {
+        bwPostInFlight = false;
         setBwInlineStatus(err.message || 'Update failed', true);
         showToast(err.message || 'Failed to update upload limit', {
           error: true,
         });
       })
       .finally(function () {
+        bwPostInFlight = false;
         bwUpdateInFlight = false;
         setBwPresetsDisabled(false);
       });
@@ -1458,7 +1474,7 @@ document.addEventListener('DOMContentLoaded', function () {
         restoreTab();
         restoreSort();
         restoreTableFilters(focusBeforeSwap);
-        if (bwUpdateInFlight) {
+        if (bwPostInFlight) {
           setBwPresetsDisabled(true);
           setBwInlineStatus('Saving...', false);
         }

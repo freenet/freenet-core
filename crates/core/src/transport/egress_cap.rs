@@ -1072,7 +1072,7 @@ pub struct EgressTake<'a> {
 
 impl EgressCap {
     /// A cap of `rate_bytes_per_sec`, starting with a full bucket.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench"))]
     pub(crate) fn new<T: TimeSource>(rate_bytes_per_sec: u64, time_source: T) -> Self {
         // A rate of 0 cannot be met by anything, and the node never builds a
         // static cap for it. Treat it as 1 B/s rather than dividing by zero.
@@ -1152,6 +1152,24 @@ impl EgressCap {
         self.rate_bytes_per_sec.load(Ordering::Relaxed)
     }
 
+    /// Read a coherent `(rate, epoch)` pair using the seqlock-style `rate_epoch`
+    /// (even = stable, odd = transition in progress), guaranteeing retransmit
+    /// costs computed under `old_rate` are never stamped with `new_epoch`.
+    fn load_rate_and_epoch(&self) -> (u64, u64) {
+        loop {
+            let epoch1 = self.rate_epoch.load(Ordering::Acquire);
+            if epoch1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
+            let epoch2 = self.rate_epoch.load(Ordering::Acquire);
+            if epoch1 == epoch2 {
+                return (rate, epoch1);
+            }
+        }
+    }
+
     /// Update the cap's rate live (`0` disables capping; positive enables or
     /// changes the cap).
     ///
@@ -1159,8 +1177,9 @@ impl EgressCap {
     /// packet hot path). `empty_at_ns` is initialized or rescaled BEFORE
     /// publishing a new positive rate so concurrent sends cannot charge in
     /// `new_rate` units and have those nanoseconds rescaled as `old_rate`.
-    /// `rate_epoch` is bumped and retransmit share state is reset on every
-    /// transition so stale bookings/refunds never mix units across rates.
+    /// `rate_epoch` brackets the store (odd during transition, even once
+    /// published) and retransmit share state is reset on every transition so
+    /// stale bookings/refunds never mix units across rates.
     pub(crate) fn set_rate(&self, new_rate: u64) {
         let wake_waiters = {
             let _guard = self.rate_change_lock.lock();
@@ -1170,31 +1189,28 @@ impl EgressCap {
             }
             let now = self.now();
             if new_rate == 0 {
-                // Disable first so new sends stop touching the bucket immediately.
-                self.rate_bytes_per_sec.store(0, Ordering::Release);
                 self.rate_epoch.fetch_add(1, Ordering::AcqRel);
+                self.rate_bytes_per_sec.store(0, Ordering::Release);
                 self.empty_at_ns.store(now, Ordering::Release);
                 self.retx_meter_empty_at_ns
                     .store(i64::MIN / 2, Ordering::Release);
                 self.retx_bucket_next_ns
                     .store(i64::MIN / 2, Ordering::Release);
+                self.rate_epoch.fetch_add(1, Ordering::Release);
                 true
             } else if old_rate == 0 {
-                // Initialize bucket and retransmit meters BEFORE enabling rate.
                 let new_burst_ns = Self::burst_ns_for(new_rate);
+                self.rate_epoch.fetch_add(1, Ordering::AcqRel);
                 self.empty_at_ns
                     .store(now.saturating_sub(new_burst_ns), Ordering::Release);
                 self.retx_meter_empty_at_ns
                     .store(i64::MIN / 2, Ordering::Release);
                 self.retx_bucket_next_ns
                     .store(i64::MIN / 2, Ordering::Release);
-                self.rate_epoch.fetch_add(1, Ordering::AcqRel);
                 self.rate_bytes_per_sec.store(new_rate, Ordering::Release);
+                self.rate_epoch.fetch_add(1, Ordering::Release);
                 false
             } else {
-                // Rescale existing credit/debt from `old_rate` into `new_rate`
-                // BEFORE publishing `new_rate`, so concurrent sends still charge
-                // in `old_rate` units during the CAS loop.
                 let old_burst_ns = Self::burst_ns_for(old_rate);
                 let new_burst_ns = Self::burst_ns_for(new_rate);
                 let mut old_empty = self.empty_at_ns.load(Ordering::Acquire);
@@ -1222,12 +1238,13 @@ impl EgressCap {
                         Err(current) => old_empty = current,
                     }
                 }
+                self.rate_epoch.fetch_add(1, Ordering::AcqRel);
                 self.retx_meter_empty_at_ns
                     .store(i64::MIN / 2, Ordering::Release);
                 self.retx_bucket_next_ns
                     .store(i64::MIN / 2, Ordering::Release);
-                self.rate_epoch.fetch_add(1, Ordering::AcqRel);
                 self.rate_bytes_per_sec.store(new_rate, Ordering::Release);
+                self.rate_epoch.fetch_add(1, Ordering::Release);
                 new_rate > old_rate
             }
         };
@@ -1333,7 +1350,9 @@ impl EgressCap {
     /// wait.
     #[cfg(test)]
     pub(crate) fn try_take_retransmit(&self, bytes: usize) -> Result<EgressTake<'_>, Duration> {
-        self.take_retx(bytes, None).map_err(RetxRefused::wait)
+        let (rate, epoch) = self.load_rate_and_epoch();
+        self.take_retx_at(rate, epoch, bytes, None)
+            .map_err(RetxRefused::wait)
     }
 
     /// The share's cost of a `bytes` retransmit and the share's window at `rate`.
@@ -1454,9 +1473,13 @@ impl EgressCap {
     /// it once; a take dropped unsent gives back both the bucket and the
     /// share. With `prepaid` (a booking whose slot has come) the share is
     /// already paid, and a bucket refusal keeps it for the retry.
-    fn take_retx(&self, bytes: usize, prepaid: Option<i64>) -> Result<EgressTake<'_>, RetxRefused> {
-        let rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
-        let epoch = self.rate_epoch.load(Ordering::Acquire);
+    fn take_retx_at(
+        &self,
+        rate: u64,
+        epoch: u64,
+        bytes: usize,
+        prepaid: Option<i64>,
+    ) -> Result<EgressTake<'_>, RetxRefused> {
         if rate == 0 {
             return Ok(EgressTake {
                 cap: self,
@@ -1557,8 +1580,7 @@ impl EgressCap {
         rto: Duration,
         booking: &mut Option<RetxBooking>,
     ) -> RetxAdmit<'_> {
-        let rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
-        let epoch = self.rate_epoch.load(Ordering::Acquire);
+        let (rate, epoch) = self.load_rate_and_epoch();
         if rate == 0 {
             *booking = None;
             return RetxAdmit::Uncapped;
@@ -1573,8 +1595,8 @@ impl EgressCap {
             Some(b) if self.now() < b.slot_ns => Err(RetxRefused::Slot(Duration::from_nanos(
                 (b.slot_ns - self.now()).max(0) as u64,
             ))),
-            Some(b) => self.take_retx(bytes, Some(b.share_ns)),
-            None => self.take_retx(bytes, None),
+            Some(b) => self.take_retx_at(rate, epoch, bytes, Some(b.share_ns)),
+            None => self.take_retx_at(rate, epoch, bytes, None),
         };
         let refused = match attempt {
             Ok(take) => {

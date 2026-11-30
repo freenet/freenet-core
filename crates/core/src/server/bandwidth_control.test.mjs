@@ -101,20 +101,29 @@ assert.equal(bwHelpers.parseCustomSpeedInput('NaN', '1000').ok, false);
   scheduler.refreshNow();
   assert.equal(resolvers.length, 1, 'must not overlap in-flight fetch');
 
+  const drain = async () => {
+    for (let i = 0; i < 4; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+
   // When stale fetch #1 finishes, queued follow-up fetch #2 starts immediately.
   resolvers.shift()();
-  await Promise.resolve();
-  await Promise.resolve();
+  await drain();
   assert.equal(
     resolvers.length,
     1,
     'queued post-POST follow-up fetch must run after in-flight fetch ends',
   );
+  assert.equal(
+    timers.size,
+    0,
+    'no spurious timer scheduled while queued follow-up is in flight',
+  );
 
   // Finish fetch #2 and confirm periodic timer is rescheduled.
   resolvers.shift()();
-  await Promise.resolve();
-  await Promise.resolve();
+  await drain();
   assert.equal(timers.size, 1, 'periodic timer rescheduled after follow-up');
 }
 

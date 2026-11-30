@@ -70,16 +70,19 @@ Per-connection mode (default):
   → Default: 10 Mbps (1,250,000 bytes/sec); see DEFAULT_RATE_BYTES_PER_SEC in fixed_rate/controller.rs
   → bandwidth-limit caps each connection's rate (unset by default)
 
-Global pool mode:
-  → total-bandwidth-limit enables this
+Global pool mode (can be toggled live via LiveBandwidthControl / POST /v{1,2}/config/bandwidth-limit):
+  → total-bandwidth-limit enables this (0 or unset = unlimited)
   → Formula: rate = max(total/connections, min_per_connection)
   → min_per_connection prevents starvation; clamped to the total
   → total-bandwidth-limit is ALSO a node-wide egress cap (egress_cap.rs)
+  → GlobalBandwidthManager is always constructed so live toggles can transition
+    between unlimited (total == 0) and capped (total > 0) without restarting
 ```
 
 ### Node-wide egress cap (#5940 decision 3)
 
-- `DemuxSocket` holds a shared `EgressCap` whenever `global_bandwidth` is present, starting disabled (`rate == 0`) when uncapped so the local dashboard can toggle a cap live (#6375); when disabled, `egress_cap()` returns `None` after one relaxed atomic load. Only stream fragment tasks WAIT for it (`outbound_stream.rs::capped_attempt`); all else is charged once sent, into debt.
+- `DemuxSocket` holds a shared `EgressCap` whenever `global_bandwidth` is present, starting disabled (`rate == 0`) when uncapped so the local dashboard can toggle a cap live (#6375); when disabled, `egress_cap()` returns `None` after one relaxed atomic load, and `SendPacer::is_active()` short-circuits the uncapped QUIC write path with a single relaxed atomic load. Only stream fragment tasks WAIT for it (`outbound_stream.rs::capped_attempt`); all else is charged once sent, into debt.
+- Live cap updates go through `LiveBandwidthControl` (`transport/live_bandwidth.rs`): `persist_lock` serializes `config.toml` writes outside the lightweight `egress_cap` lock; `EgressCap::set_rate` serializes rate changes with `rate_change_lock`, brackets `empty_at_ns` rescaling with an even/odd `rate_epoch` seqlock (`load_rate_and_epoch()`), updates `rate_bytes_per_sec` with `Release` ordering, and wakes queued waiters via `AdmissionQueue::wake_all()` when disabling or raising the cap. `POST /v{1,2}/config/bandwidth-limit` enforces loopback-only access, rejects hosted mode, requires `Content-Type: application/json`, and requires exact same-origin (`scheme`, `host`, `port`).
 - NEVER add a wait to the listener loop, handshake tasks, keepalive, `outbound_short_message`, or anything in `PeerConnection::recv`: recv is a cancellable `select!` that changes state before it sends.
 - NEVER put a reservation on the NODE cap (leaked capacity); nothing is reserved there while a sender waits, it is charged only at send. Random-race waiters starve (#6112), so waiters queue.
 - Per-connection admission is IN ORDER: pay the bucket ONCE via `TokenBucket::reserve`; a reservation that would reach the stream deadline is not made (`reserve_within`). A send error after the take does NOT refund.
@@ -176,12 +179,17 @@ Mechanism detail: docs/architecture/transport/rules-reference.md § Release cens
 (`bandwidth_history_sampler`), separate from the shadow telemetry
 above: it reads `TRANSPORT_METRICS.cumulative_bytes_sent/received` into
 a fixed-size, one-minute rate buffer that only the local dashboard's
-Data Transfer chart reads. It does not emit telemetry and nothing on the
-data path reads it. It is registered with `BackgroundTaskMonitor`, and the
-history (`BANDWIDTH_HISTORY`) is process-global like the counters, so
-several nodes in one test process share it: `MIN_SAMPLE_SPACING` and
-reading the counters under the history lock keep two samplers from
-double-counting or wiping the series.
+Data Transfer chart reads, and feeds per-node persisted daily/monthly
+totals (`transport/transfer_totals.rs`, `SharedTransferTotals`) via a
+`Weak` handle so node teardown drops the store cleanly. `SharedTransferTotals`
+flushes atomically to `transfer_totals.json` in the node's data directory via
+`spawn_blocking` serialized by `io_lock` and tracked under `FlushSlot` so
+shutdown drains any in-flight flush without blocking Tokio workers. Neither
+the sampler nor `SharedTransferTotals` emits telemetry or is read on the data
+path. The sampler is registered with `BackgroundTaskMonitor`, and the history
+(`BANDWIDTH_HISTORY`) is process-global like the counters, so several nodes in
+one test process share it: `MIN_SAMPLE_SPACING` and reading the counters under
+the history lock keep two samplers from double-counting or wiping the series.
 
 ### Shadow demand / queue / OS-counter / class telemetry (Phase 1.6)
 

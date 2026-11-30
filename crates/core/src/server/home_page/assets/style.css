@@ -969,6 +969,7 @@ svg.mchart .bw-hit:hover {
 }
 .bw-custom-num-field {
   flex: 1 1 auto;
+  min-width: 0;
 }
 .bw-custom-unit-field {
   flex: 0 0 6.5rem;

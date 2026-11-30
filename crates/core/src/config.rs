@@ -15210,5 +15210,9 @@ shutdown-drain-secs = 42
             std::fs::read_to_string(&broken).unwrap(),
             "not = [valid toml"
         );
+
+        // Values exceeding i64::MAX (TOML integer range) must return InvalidInput.
+        let err = persist_total_bandwidth_limit(&config_path, Some(u64::MAX)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

@@ -235,25 +235,26 @@ impl SharedBandwidthHistory {
 /// panic path.
 pub(crate) fn spawn_sampler(
     monitor: &BackgroundTaskMonitor,
-    transfer_totals: Option<std::sync::Arc<super::transfer_totals::SharedTransferTotals>>,
+    transfer_totals: Option<std::sync::Weak<super::transfer_totals::SharedTransferTotals>>,
 ) {
     let handle = tokio::spawn(run_sampler(&BANDWIDTH_HISTORY, transfer_totals));
     monitor.register("bandwidth_history_sampler", handle);
 }
 
 /// Sample the transfer counters into `history` (and optional per-node
-/// `transfer_totals`) once per [`SAMPLE_INTERVAL`], forever. Cancellation-safe:
-/// dropping it between ticks loses nothing.
+/// `transfer_totals`, held weakly so node teardown drops it cleanly) once per
+/// [`SAMPLE_INTERVAL`], forever. Cancellation-safe: dropping it between ticks
+/// loses nothing.
 async fn run_sampler(
     history: &SharedBandwidthHistory,
-    transfer_totals: Option<std::sync::Arc<super::transfer_totals::SharedTransferTotals>>,
+    transfer_totals: Option<std::sync::Weak<super::transfer_totals::SharedTransferTotals>>,
 ) {
     let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
         history.sample();
-        if let Some(totals) = &transfer_totals {
+        if let Some(totals) = transfer_totals.as_ref().and_then(std::sync::Weak::upgrade) {
             totals.record_sample_from_metrics();
         }
     }

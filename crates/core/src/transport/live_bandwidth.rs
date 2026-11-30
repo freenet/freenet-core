@@ -36,34 +36,13 @@ pub(crate) struct LiveBandwidthState {
 }
 
 /// Errors returned when validating or persisting a live upload cap change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum LiveBandwidthError {
+    #[error("upload cap {requested} bytes/sec is out of allowed range ({min}..={max} bytes/sec)")]
     OutOfBounds { requested: u64, min: u64, max: u64 },
+    #[error("failed to persist bandwidth setting to config.toml: {0}")]
     PersistFailed(String),
 }
-
-impl std::fmt::Display for LiveBandwidthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OutOfBounds {
-                requested,
-                min,
-                max,
-            } => write!(
-                f,
-                "upload cap {requested} bytes/sec is out of allowed range ({min}..={max} bytes/sec)"
-            ),
-            Self::PersistFailed(msg) => {
-                write!(
-                    f,
-                    "failed to persist bandwidth setting to config.toml: {msg}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for LiveBandwidthError {}
 
 /// Per-node controller for reading and updating the upload bandwidth cap live.
 pub(crate) struct LiveBandwidthControl {
@@ -289,5 +268,76 @@ mod tests {
         ));
         assert_eq!(gbm.total_limit(), 1_000_000);
         assert_eq!(cap.rate_bytes_per_sec(), 1_000_000);
+    }
+
+    #[test]
+    fn concurrent_set_limit_and_attach_keep_disk_and_live_state_in_sync() {
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "mode = \"network\"\nmax_connections = 64\n").unwrap();
+
+        let vt = VirtualTime::new();
+        let gbm = Arc::new(GlobalBandwidthManager::new(0, Some(1_000_000)));
+        let cap = Arc::new(EgressCap::new_live(0, vt));
+        let ctrl = Arc::new(LiveBandwidthControl::new(
+            Arc::clone(&gbm),
+            Some(config_path.clone()),
+            64,
+            1_000_000,
+        ));
+
+        let mut threads = Vec::new();
+        for tid in 0..4u64 {
+            let ctrl = Arc::clone(&ctrl);
+            threads.push(thread::spawn(move || {
+                let seq = [
+                    Some(250_000 + tid * 10_000),
+                    None,
+                    Some(500_000 + tid * 10_000),
+                ];
+                for i in 0..12 {
+                    ctrl.set_limit(seq[i % seq.len()])
+                        .expect("concurrent set_limit must succeed");
+                }
+            }));
+        }
+        // Race attach_egress_cap right alongside concurrent set_limit writes.
+        {
+            let ctrl = Arc::clone(&ctrl);
+            let cap = Arc::clone(&cap);
+            threads.push(thread::spawn(move || {
+                ctrl.attach_egress_cap(cap);
+            }));
+        }
+
+        for t in threads {
+            t.join().expect("thread must not panic");
+        }
+
+        // Disk, GlobalBandwidthManager, and EgressCap must all agree on the
+        // exact same final rate.
+        let disk = std::fs::read_to_string(&config_path).unwrap();
+        let parsed: toml::Table = toml::from_str(&disk).unwrap();
+        let disk_limit = parsed
+            .get("total_bandwidth_limit")
+            .and_then(|v| v.as_integer())
+            .map(|v| v as u64);
+        let live_limit = ctrl.snapshot().upload_cap_bytes_per_sec;
+        assert_eq!(
+            disk_limit, live_limit,
+            "config.toml must match live snapshot"
+        );
+        assert_eq!(
+            gbm.effective_total_limit().map(|v| v as u64),
+            live_limit,
+            "GlobalBandwidthManager must match live snapshot"
+        );
+        assert_eq!(
+            cap.is_enabled().then_some(cap.rate_bytes_per_sec()),
+            live_limit,
+            "EgressCap must match live snapshot"
+        );
     }
 }

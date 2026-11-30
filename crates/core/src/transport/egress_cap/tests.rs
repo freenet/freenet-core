@@ -2589,3 +2589,81 @@ fn live_rate_change_rescales_bucket_bytes_and_invalidates_stale_retx_bookings() 
     );
     assert!(booking.is_none());
 }
+
+#[test]
+fn concurrent_set_rate_and_hot_path_charges_stay_consistent() {
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    let time = VirtualTime::new();
+    let cap = Arc::new(EgressCap::new_live(250_000, time.clone()));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+
+    // Concurrent senders exercising unpaced charges, paced takes, and retransmit
+    // bookings while `set_rate` cycles across uncapped, low, and high limits.
+    for worker_id in 0..4 {
+        let cap = Arc::clone(&cap);
+        let done = Arc::clone(&done);
+        workers.push(thread::spawn(move || {
+            let mut booking = None;
+            let mut iters = 0u32;
+            while !done.load(Ordering::Acquire) || iters < 200 {
+                cap.charge_unpaced(PACKET);
+                if let Ok(take) = cap.try_take(PACKET, Duration::ZERO) {
+                    if (iters + worker_id) % 3 == 0 {
+                        drop(take);
+                    } else {
+                        take.sent(PACKET);
+                    }
+                }
+                match cap.admit_retransmit(
+                    ResendKind::Rto,
+                    PACKET,
+                    Duration::ZERO,
+                    Duration::from_millis(500),
+                    &mut booking,
+                ) {
+                    RetxAdmit::Take(take) => {
+                        if iters % 2 == 0 {
+                            drop(take);
+                        } else {
+                            take.sent(PACKET);
+                        }
+                    }
+                    RetxAdmit::Defer(_) | RetxAdmit::Uncapped | RetxAdmit::SkipProbe => {}
+                }
+                iters = iters.saturating_add(1);
+            }
+        }));
+    }
+
+    let rates = [
+        0u64, 50_000, 5_000_000, 200_000, 10_000, 1_000_000, 0, 500_000,
+    ];
+    for round in 0..100 {
+        cap.set_rate(rates[round % rates.len()]);
+        time.advance(Duration::from_millis(5));
+    }
+    cap.set_rate(500_000);
+    done.store(true, Ordering::Release);
+
+    for w in workers {
+        w.join().expect("worker thread must not panic");
+    }
+
+    // After workers stop, rate and epoch must be settled (even epoch) and
+    // bucket level must remain within [-DEBT_LIMIT_bytes, +burst_bytes].
+    assert_eq!(cap.rate_bytes_per_sec(), 500_000);
+    let (_, epoch) = cap.load_rate_and_epoch();
+    assert_eq!(epoch & 1, 0, "settled rate_epoch must be even");
+    let level = cap.level_bytes();
+    let max_debt = 500_000i64 + PACKET as i64 * 8;
+    let max_burst = cap.burst_bytes() as i64 + PACKET as i64;
+    assert!(
+        level >= -max_debt && level <= max_burst,
+        "bucket level {level} outside valid bounds [{}, {}]",
+        -max_debt,
+        max_burst
+    );
+}
