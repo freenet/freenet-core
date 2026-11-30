@@ -68,12 +68,28 @@ impl ApiVersion {
     }
 }
 
+/// Capacity of the bounded per-connection response channel carrying
+/// [`HostCallbackResult`]s from the node event loop to a client handler.
+///
+/// Sized at 1024 to absorb legitimate client startup bursts (for example,
+/// `DEFAULT_PER_USER_OP_BURST = 500` where each subscribed/delegate request
+/// enqueues both a `SubscriptionChannel` and a `Result`, totaling up to 1000
+/// messages) while staying bounded below `ClientEventsCombinator`'s 2048-slot
+/// channel. When full, the proxy evicts the stalled client via non-blocking
+/// `try_send` rather than blocking the event loop.
+pub(crate) const CLIENT_RESPONSE_CHANNEL_CAPACITY: usize = 1024;
+
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ClientConnection {
     NewConnection {
-        callbacks: tokio::sync::mpsc::UnboundedSender<HostCallbackResult>,
+        callbacks: tokio::sync::mpsc::Sender<HostCallbackResult>,
         assigned_token: Option<(AuthToken, ContractInstanceId)>,
+        /// Optional cancellation signal cancelled by the proxy if this client
+        /// is evicted (for example, a slow reader whose bounded response queue
+        /// filled), so the connection task terminates immediately rather than
+        /// waiting for buffered callbacks to drain.
+        evict: Option<tokio_util::sync::CancellationToken>,
     },
     Request {
         client_id: ClientId,
