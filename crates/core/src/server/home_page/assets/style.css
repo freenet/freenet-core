@@ -1894,6 +1894,10 @@ table.sortable thead th.sort-desc::after {
   border-radius: 6px;
   padding: 0.4rem 0.5rem;
 }
+.modal-field input[type='number'] {
+  width: 100%;
+  min-width: 0;
+}
 .modal-field input:focus,
 .modal-field select:focus {
   outline: none;

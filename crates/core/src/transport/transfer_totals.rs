@@ -504,8 +504,10 @@ mod tests {
     #[tokio::test]
     async fn failed_flush_keeps_self_dirty_and_cleans_up_temp_file() {
         let dir = tempfile::tempdir().unwrap();
-        // Pointing path at a directory causes rename to fail.
-        let bad_path = dir.path().to_path_buf();
+        // Pointing path at a subdirectory inside `dir` causes rename to fail
+        // while keeping the temp file strictly scoped to this test's TempDir.
+        let bad_path = dir.path().join("blocked");
+        std::fs::create_dir(&bad_path).unwrap();
         let vt = VirtualTime::new();
         let store = SharedTransferTotals::new_with_clock(Some(bad_path), vt.clone(), 0, 0);
         store.record_sample_with(|| (500, 600));
@@ -515,8 +517,8 @@ mod tests {
             store.inner.lock().dirty,
             "failed flush must re-mark this instance dirty for retry"
         );
-        // Verify no leftover *.json.tmp files remain in the parent dir.
-        let tmp_count = std::fs::read_dir(dir.path().parent().unwrap())
+        // Verify no leftover *.json.tmp files remain in `dir`.
+        let tmp_count = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".json.tmp"))

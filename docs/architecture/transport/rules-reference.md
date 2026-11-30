@@ -19,8 +19,10 @@ total-bandwidth-limit is unset so the local dashboard can toggle a cap live
 and QUIC's SendPacer::is_active() short-circuits before taking a clock reading.
 When enabled (rate > 0), DemuxSocket charges EVERY datagram it sends. Live rate
 updates serialize under LiveBandwidthControl::persist_lock and
-EgressCap::rate_change_lock, bracket empty_at_ns rescaling with an even/odd
-rate_epoch seqlock, and wake queued waiters when raising or disabling the cap.
+EgressCap::rate_change_lock, rescale empty_at_ns before publishing the new rate,
+bracket rate_bytes_per_sec publication and retransmit-state resets with an
+even/odd rate_epoch seqlock (read by load_rate_and_epoch() on retransmit
+admission), and wake queued waiters when raising or disabling the cap.
 
 Only stream fragment tasks WAIT for the bucket (send_stream, pipe_stream;
 outbound_stream.rs::capped_attempt). With a cap, a fragment pays its

@@ -1,12 +1,14 @@
 //! Node-wide egress cap: one token bucket that every datagram the UDP
 //! transport sends is charged against (#5940, decision 3).
 //!
-//! When `total-bandwidth-limit` is set, [`DemuxSocket`](super::DemuxSocket)
-//! owns one [`EgressCap`] and charges it for every datagram it sends:
-//! handshakes, ACKs, keepalives, retransmissions, short messages and stream
-//! fragments. It counts UDP payload bytes; IP and UDP headers are not
-//! counted. Without the setting there is no cap and no cost beyond one
-//! `Option` check per send.
+//! Whenever `global_bandwidth` is present, [`DemuxSocket`](super::DemuxSocket)
+//! holds one shared [`EgressCap`] starting disabled (`rate == 0`) when
+//! `total-bandwidth-limit` is unset so the local dashboard can toggle a cap
+//! live (#6375). When disabled, there is no cap and no cost beyond one
+//! `Option` check and one relaxed atomic load per send. When enabled
+//! (`rate > 0`), it charges every datagram it sends: handshakes, ACKs,
+//! keepalives, retransmissions, short messages and stream fragments. It counts
+//! UDP payload bytes; IP and UDP headers are not counted.
 //!
 //! # Who waits and who does not
 //!
@@ -1147,9 +1149,13 @@ impl EgressCap {
     }
 
     /// The cap's current rate in bytes per second (`0` when disabled).
+    ///
+    /// Uses `Acquire` ordering to synchronize with `set_rate`'s `Release`
+    /// publication after `empty_at_ns` rescaling/reset (uncapped fast paths
+    /// check [`Self::is_enabled`] with `Relaxed` first).
     #[inline]
     pub(crate) fn rate_bytes_per_sec(&self) -> u64 {
-        self.rate_bytes_per_sec.load(Ordering::Relaxed)
+        self.rate_bytes_per_sec.load(Ordering::Acquire)
     }
 
     /// Read a coherent `(rate, epoch)` pair using the seqlock-style `rate_epoch`
