@@ -913,7 +913,7 @@ pub(super) fn spawn_update_command_until(
     match wait_until(child, stop_now) {
         BoundedWait::Finished(result) => BoundedUpdate::Finished(result),
         BoundedWait::Stopped => {
-            restore_binary_after_stop(exe_path, log_dir);
+            restore_binary_after_stop(exe_path, log_dir, before);
             BoundedUpdate::Stopped {
                 replaced: binary_changed(before, binary_identity(exe_path)),
             }
@@ -985,26 +985,65 @@ pub(super) fn wait_until(
 }
 
 /// After stopping `freenet update` mid-run: if it was stopped between
-/// `replace_binary`'s two renames, there is no binary at `exe_path` and the
-/// replaced one sits at its backup path. Put it back.
-pub(super) fn restore_binary_after_stop(exe_path: &Path, log_dir: &Path) {
-    let backup = super::super::update::binary_backup_path(exe_path);
-    if exe_path.exists() || !backup.exists() {
+/// `replace_binary`'s two renames (Windows, or an older Unix binary), there is
+/// no binary at `exe_path` and the replaced one sits at a backup path
+/// (`freenet.old` or a rotated `freenet.old.<pid>`).
+///
+/// When `expected_before` is provided (the blake3 digest captured before
+/// spawning `freenet update`), candidates matching that digest are tried first
+/// so stale backups from earlier updates cannot shadow the just-moved binary.
+pub(super) fn restore_binary_after_stop(
+    exe_path: &Path,
+    log_dir: &Path,
+    expected_before: Option<blake3::Hash>,
+) {
+    if exe_path.exists() {
         return;
     }
-    match std::fs::rename(&backup, exe_path) {
-        Ok(()) => log_wrapper_event(
-            log_dir,
-            "Stopped update had moved the binary aside; restored it",
-        ),
-        Err(e) => log_wrapper_event(
+    let mut candidates = super::super::update::find_binary_backup_candidates(exe_path);
+    if candidates.is_empty() {
+        return;
+    }
+    if let Some(target_hash) = expected_before {
+        // Stable partition: hash-matching backups first, preserving mtime order.
+        let mut matched = Vec::new();
+        let mut rest = Vec::new();
+        for path in candidates {
+            if binary_identity(&path) == Some(target_hash) {
+                matched.push(path);
+            } else {
+                rest.push(path);
+            }
+        }
+        matched.extend(rest);
+        candidates = matched;
+    }
+    let mut first_err = None;
+    for backup in &candidates {
+        match std::fs::rename(backup, exe_path) {
+            Ok(()) => {
+                log_wrapper_event(
+                    log_dir,
+                    "Stopped update had moved the binary aside; restored it",
+                );
+                return;
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some((backup, e));
+                }
+            }
+        }
+    }
+    if let Some((backup, e)) = first_err {
+        log_wrapper_event(
             log_dir,
             &format!(
                 "CRITICAL: stopped update left no binary at {}; the previous one is at {}: {e}",
                 exe_path.display(),
                 backup.display()
             ),
-        ),
+        );
     }
 }
 
