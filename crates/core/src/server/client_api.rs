@@ -161,6 +161,7 @@ fn sandbox_origin_from_headers(headers: &axum::http::HeaderMap) -> String {
 }
 
 pub(crate) mod app_grants;
+pub(crate) mod bandwidth_limit;
 pub(crate) mod hosted_export;
 pub(crate) mod hosted_import;
 pub(crate) mod hosted_migrate;
@@ -358,6 +359,9 @@ impl HttpClientApi {
             // per-node `ExportOpManagerHandle`; the pull-token store below.
             .merge(hosted_migrate::routes(ApiVersion::V1))
             .merge(hosted_migrate::routes(ApiVersion::V2))
+            // Live upload bandwidth cap control from the local dashboard (#6375).
+            .merge(bandwidth_limit::routes(ApiVersion::V1))
+            .merge(bandwidth_limit::routes(ApiVersion::V2))
             .merge(permission_prompts::routes())
             // User-approved app grants for native clients (#5264).
             .merge(app_grants::routes())

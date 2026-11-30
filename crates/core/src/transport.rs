@@ -238,12 +238,14 @@ pub mod congestion_control;
 pub(crate) mod fixed_rate;
 pub mod global_bandwidth;
 pub(crate) mod ledbat;
+pub(crate) mod live_bandwidth;
 pub mod metrics;
 pub(crate) mod reference_ping;
 pub(crate) mod rolling_rtt_stats;
 pub(crate) mod shadow_demand;
 pub(crate) mod shadow_iface_tx;
 pub(crate) mod shadow_stats;
+pub(crate) mod transfer_totals;
 
 // Type alias for the in-crate concrete `Socket` impl so callers in
 // this crate can obtain a real UDP socket via a stable alias. The
@@ -795,11 +797,19 @@ pub trait Socket: Sized + Send + Sync + 'static {
     fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize>;
 
     /// The node-wide egress cap this socket charges, if any. Only
-    /// [`DemuxSocket`] can have one (when `total-bandwidth-limit` is set);
+    /// [`DemuxSocket`] can have one (when `total-bandwidth-limit` is active);
     /// every other socket returns `None`. Pacing points take from it through
     /// `egress_cap::try_take`.
     #[doc(hidden)]
     fn egress_cap(&self) -> Option<&EgressCap> {
+        None
+    }
+
+    /// The shared egress cap handle attached to this socket, even when its
+    /// rate is currently 0 (uncapped), so live control and QUIC hold tracking
+    /// can observe or update it.
+    #[doc(hidden)]
+    fn egress_cap_handle(&self) -> Option<std::sync::Arc<EgressCap>> {
         None
     }
 

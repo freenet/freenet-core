@@ -1228,7 +1228,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             self.remote_conn.bandwidth_limit,
             self.remote_conn.global_bandwidth.clone(),
         );
-        limit.rate().is_some().then_some(limit)
+        limit.has_pacer_source().then_some(limit)
     }
 
     /// What sends one tracked packet on the UDP session from outside the
@@ -2400,6 +2400,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             let retx_deferral = &mut self.retx_deferral;
                             tracker.get_resend_admitted(|kind, len| {
                                 let Some(cap) = cap else {
+                                    retx_deferral.end_run(None);
                                     return Ok(());
                                 };
                                 match retx_deferral.admit(cap, kind, len, rto, now) {
@@ -2618,7 +2619,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             .remote_conn
                             .global_bandwidth
                             .as_ref()
-                            .map(|global| global.current_per_connection_rate());
+                            .and_then(|global| global.effective_per_connection_rate());
                         let new_rate =
                             paced_rate(cc_rate, global_limit, self.remote_conn.bandwidth_limit);
 
@@ -2628,6 +2629,10 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             .unwrap_or(0);
 
                         self.remote_conn.token_bucket.set_rate(new_rate);
+                        self.remote_conn.token_bucket.set_capacity(
+                            (new_rate / 10)
+                                .max(crate::transport::connection_handler::MIN_BUCKET_CAPACITY_BYTES),
+                        );
                         self.last_rate_update_nanos = Some(now_nanos);
 
                         tracing::debug!(

@@ -393,6 +393,8 @@ pub(crate) struct NodeP2P {
     result_router_task: JoinHandle<()>,
     /// Monitor for background tasks spawned during node construction (Ring, OpManager, etc.)
     background_task_monitor: BackgroundTaskMonitor,
+    /// Per-node persisted daily and monthly transfer totals (#6375).
+    transfer_totals: Arc<crate::transport::transfer_totals::SharedTransferTotals>,
 }
 
 /// Fires the node's shutdown teardown on *every* `run_node` exit path — both the
@@ -627,9 +629,32 @@ impl NodeP2P {
             reason_ring.hosted_by_reason()
         }));
 
-        // Wire live ring stats for the dashboard: connection count +
-        // hosted contracts + own public key, read on every homepage
-        // request.
+        // Wire live upload cap + daily/monthly transfer totals providers using
+        // `Weak` references so shutdown teardown drops `OpManager` and
+        // `SharedTransferTotals` cleanly instead of pinning them in statics.
+        let bw_op_manager = Arc::downgrade(&self.op_manager);
+        super::network_status::set_bandwidth_control_provider(std::sync::Arc::new(move || {
+            bw_op_manager
+                .upgrade()
+                .and_then(|om| om.live_bandwidth())
+                .map(|ctrl| {
+                    let state = ctrl.snapshot();
+                    super::network_status::BandwidthControlSnapshot {
+                        upload_cap_bytes_per_sec: state.upload_cap_bytes_per_sec,
+                        recommended_min_bytes_per_sec: state.recommended_min_bytes_per_sec,
+                        configurable: true,
+                    }
+                })
+                .unwrap_or_default()
+        }));
+        let weak_totals = Arc::downgrade(&self.transfer_totals);
+        super::network_status::set_transfer_totals_provider(std::sync::Arc::new(move || {
+            weak_totals
+                .upgrade()
+                .map(|totals| totals.snapshot())
+                .unwrap_or_default()
+        }));
+
         let ring_stats = self.op_manager.ring.clone();
         super::network_status::set_ring_stats_provider(std::sync::Arc::new(move || {
             let (peer_id, own_pub_key) = {
@@ -878,6 +903,10 @@ impl NodeP2P {
         // clones drop when the runtime next polls it to completion.
         drop(teardown);
 
+        // Flush any unsaved daily/monthly transfer totals on shutdown (#6375)
+        // via `spawn_blocking` after awaiting any in-flight periodic flush.
+        self.transfer_totals.flush_async().await;
+
         // Emit peer shutdown event
         let (graceful, reason) = match &result {
             Ok(_) => (true, None),
@@ -1015,9 +1044,20 @@ impl NodeP2P {
             local_peer_id.clone(),
             &background_task_monitor,
         );
+        // Load per-node persisted daily/monthly transfer totals on a blocking
+        // thread before starting the 1 Hz bandwidth sampler that feeds them (#6375).
+        let transfer_totals = crate::transport::transfer_totals::SharedTransferTotals::load_async(
+            config.config.data_dir().join("transfer_totals.json"),
+            crate::transport::TRANSPORT_METRICS.cumulative_bytes_sent(),
+            crate::transport::TRANSPORT_METRICS.cumulative_bytes_received(),
+        )
+        .await;
         // Feeds the dashboard's bandwidth chart (#5152): two atomic loads
         // under an uncontended lock per second, into a fixed-size buffer.
-        crate::transport::bandwidth_history::spawn_sampler(&background_task_monitor);
+        crate::transport::bandwidth_history::spawn_sampler(
+            &background_task_monitor,
+            Some(Arc::downgrade(&transfer_totals)),
+        );
         // Phase 1.6 demand + outbound-class aggregators (#4074). Both are
         // always-on like the RTT aggregator: they only read atomics + the
         // bandwidth handle and emit one OTLP event per second each (no
@@ -1218,6 +1258,7 @@ impl NodeP2P {
                 session_actor_task,
                 result_router_task,
                 background_task_monitor,
+                transfer_totals,
             },
             shutdown_tx,
         ))

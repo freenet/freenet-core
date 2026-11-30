@@ -559,7 +559,23 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Presets offered in the local dashboard's upload limit control (#6375).
+const BANDWIDTH_PRESETS: &[(&str, &str, Option<u64>)] = &[
+    ("Unlimited", "No cap", None),
+    ("Home", "1 MB/s", Some(1_000_000)),
+    ("Shared / Slow", "500 KB/s", Some(500_000)),
+    ("Mobile / Metered", "250 KB/s", Some(250_000)),
+];
+
+#[cfg(test)]
 pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
+    build_transfer_card_for(snap, false)
+}
+
+pub(super) fn build_transfer_card_for(
+    snap: &Option<network_status::NetworkStatusSnapshot>,
+    hosted: bool,
+) -> String {
     let Some(snap) = snap else {
         return String::new();
     };
@@ -653,10 +669,45 @@ pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>)
         String::new()
     };
 
+    let totals_rows = {
+        let t = &snap.transfer_totals;
+        if t.today_uploaded > 0
+            || t.today_downloaded > 0
+            || t.month_uploaded > 0
+            || t.month_downloaded > 0
+            || snap.bandwidth_control.configurable
+        {
+            format!(
+                r#"<div class="transfer-stat">
+                <span class="transfer-label">Today</span>
+                <span class="transfer-value">{today_up} up / {today_down} down</span>
+            </div>
+            <div class="transfer-stat">
+                <span class="transfer-label">This month</span>
+                <span class="transfer-value">{month_up} up / {month_down} down</span>
+            </div>"#,
+                today_up = format_bytes(t.today_uploaded),
+                today_down = format_bytes(t.today_downloaded),
+                month_up = format_bytes(t.month_uploaded),
+                month_down = format_bytes(t.month_downloaded),
+            )
+        } else {
+            String::new()
+        }
+    };
+
+    let cap_control = if !hosted && snap.bandwidth_control.configurable {
+        bandwidth_control_section(&snap.bandwidth_control)
+    } else {
+        String::new()
+    };
+
     format!(
         r#"<div class="card">
             <h2>Data Transfer</h2>
             {bandwidth}
+            {cap_control}
+            {totals_rows}
             <div class="transfer-stat">
                 <span class="transfer-label">Uploaded</span>
                 <span class="transfer-value">{uploaded}{peak_tput}</span>
@@ -670,7 +721,14 @@ pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>)
             {cwnd_str}
             {slowdown_str}
         </div>"#,
-        bandwidth = bandwidth_section(&snap.bandwidth_history),
+        bandwidth = bandwidth_section(
+            &snap.bandwidth_history,
+            snap.bandwidth_control
+                .upload_cap_bytes_per_sec
+                .filter(|&c| c > 0),
+        ),
+        cap_control = cap_control,
+        totals_rows = totals_rows,
         uploaded = format_bytes(snap.bytes_uploaded),
         peak_tput = peak_tput,
         downloaded = format_bytes(snap.bytes_downloaded),
@@ -681,6 +739,67 @@ pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>)
     )
 }
 
+/// Simple preset selector for the live upload bandwidth cap (#6375).
+/// Rendered only on local (non-hosted) nodes with a wired controller.
+fn bandwidth_control_section(bw: &network_status::BandwidthControlSnapshot) -> String {
+    use std::fmt::Write;
+
+    let current = bw.upload_cap_bytes_per_sec.filter(|&c| c > 0);
+    let is_custom =
+        current.is_some() && !BANDWIDTH_PRESETS.iter().any(|&(_, _, val)| val == current);
+
+    let mut buttons = String::new();
+    for &(label, subtitle, value) in BANDWIDTH_PRESETS {
+        let active = current == value;
+        let active_cls = if active { " bw-preset-active" } else { "" };
+        let pressed = if active { "true" } else { "false" };
+        let data_val = value.unwrap_or(0);
+        write!(
+            buttons,
+            r#"<button type="button" class="bw-preset{active_cls}" data-bw-cap="{data_val}" aria-pressed="{pressed}"><span class="bw-preset-name">{label}</span><span class="bw-preset-sub">{subtitle}</span></button>"#
+        )
+        .ok();
+    }
+
+    let custom_active_cls = if is_custom { " bw-preset-active" } else { "" };
+    let custom_pressed = if is_custom { "true" } else { "false" };
+    let custom_sub = if is_custom {
+        super::charts::fmt_speed(current.unwrap_or(0) as f64)
+    } else {
+        "Set speed".to_string()
+    };
+    let current_attr = current.unwrap_or(0);
+    write!(
+        buttons,
+        r#"<button type="button" class="bw-preset bw-custom-open-btn{custom_active_cls}" data-bw-current="{current_attr}" aria-pressed="{custom_pressed}" aria-haspopup="dialog"><span class="bw-preset-name">Custom&hellip;</span><span class="bw-preset-sub">{custom_sub}</span></button>"#
+    )
+    .ok();
+
+    let low_cap_warn = match current {
+        Some(cap)
+            if bw.recommended_min_bytes_per_sec > 0
+                && cap < bw.recommended_min_bytes_per_sec as u64 =>
+        {
+            format!(
+                r#"<p class="bw-cap-warn">Below recommended {} for this node's connection limit; transfers may be slow.</p>"#,
+                super::charts::fmt_speed(bw.recommended_min_bytes_per_sec as f64),
+            )
+        }
+        _ => String::new(),
+    };
+
+    format!(
+        r#"<div class="bw-control">
+                <div class="bw-control-header">
+                    <span class="bw-control-title">Upload limit</span>
+                    <span class="bw-cap-status" id="bw-cap-status" role="status" aria-live="polite"></span>
+                </div>
+                <div class="bw-presets" role="group" aria-label="Upload bandwidth limit presets">{buttons}</div>
+                {low_cap_warn}
+            </div>"#
+    )
+}
+
 /// The sampler runs every second, so a newest sample older than this means it
 /// has stalled.
 const BANDWIDTH_STALE_AFTER_SECS: u64 = 3;
@@ -688,7 +807,14 @@ const BANDWIDTH_STALE_AFTER_SECS: u64 = 3;
 /// The last minute of upload and download rates (#5152), drawn from the
 /// node's 1 Hz bandwidth sampler. Ported from the browser-side chart in #5218
 /// by @Je3r.
-fn bandwidth_section(history: &[RateSample]) -> String {
+fn bandwidth_section(history: &[RateSample], upload_cap: Option<u64>) -> String {
+    let cap_legend = match upload_cap {
+        Some(cap) => format!(
+            r#"<span class="bw-key"><span class="bw-swatch bw-swatch-cap"></span>Cap <b>{}</b></span>"#,
+            super::charts::fmt_speed(cap as f64),
+        ),
+        None => String::new(),
+    };
     let body = match history.last() {
         // One sample is a dot, not a line; wait for the second.
         Some(latest) if history.len() >= 2 => {
@@ -701,12 +827,14 @@ fn bandwidth_section(history: &[RateSample]) -> String {
                 String::new()
             };
             format!(
-                r#"<p class="bw-now"><span>Latest:</span><span class="bw-key"><span class="bw-swatch bw-swatch-up"></span>Upload <b>{up}</b></span><span class="bw-key"><span class="bw-swatch bw-swatch-down"></span>Download <b>{down}</b></span>{stale}</p>{chart}"#,
+                r#"<p class="bw-now"><span>Latest:</span><span class="bw-key"><span class="bw-swatch bw-swatch-up"></span>Upload <b>{up}</b></span><span class="bw-key"><span class="bw-swatch bw-swatch-down"></span>Download <b>{down}</b></span>{cap_legend}{stale}</p>{chart}"#,
                 // Decimal units, like every speed chart on the dashboard; the
                 // card's lifetime totals above use binary units (format_bytes).
                 up = super::charts::fmt_speed(latest.up_bytes_per_sec),
                 down = super::charts::fmt_speed(latest.down_bytes_per_sec),
-                chart = super::charts::responsive(|width| bandwidth_chart(width, history)),
+                chart = super::charts::responsive(|width| {
+                    bandwidth_chart(width, history, upload_cap)
+                }),
             )
         }
         _ => r#"<p class="empty">Measuring transfer rates&hellip;</p>"#.to_string(),
@@ -738,7 +866,7 @@ pub(super) fn rate_axis(max: f64) -> (f64, f64) {
 /// The rate chart at one width. Upload is the solid line, download dashed;
 /// the x axis runs from one minute ago to now. At phone width the points
 /// carry no tooltips, which a touch screen cannot show anyway.
-fn bandwidth_chart(width: f64, history: &[RateSample]) -> String {
+fn bandwidth_chart(width: f64, history: &[RateSample], upload_cap: Option<u64>) -> String {
     use super::charts::{fmt_speed, tooltip};
     use std::fmt::Write;
 
@@ -751,7 +879,21 @@ fn bandwidth_chart(width: f64, history: &[RateSample]) -> String {
         .iter()
         .map(|s| s.up_bytes_per_sec.max(s.down_bytes_per_sec))
         .fold(0.0, f64::max);
-    let (y_max, step) = rate_axis(peak);
+    // Only stretch the y-axis to include the cap line when doing so will not
+    // flatten quiet traffic; otherwise the cap is still shown in the legend.
+    // Above 2x current peak traffic the curve would squash into the bottom
+    // strip; on an idle chart (peak == 0), cap lines up to 2 MB/s remain readable.
+    const CAP_LINE_PEAK_MULTIPLIER: f64 = 2.0;
+    const CAP_LINE_IDLE_MAX_BYTES_PER_SEC: f64 = 2_000_000.0;
+    let draw_cap_line = upload_cap.map(|cap| cap as f64).filter(|&cap_f| {
+        cap_f <= peak * CAP_LINE_PEAK_MULTIPLIER
+            || (peak == 0.0 && cap_f <= CAP_LINE_IDLE_MAX_BYTES_PER_SEC)
+    });
+    let axis_max = match draw_cap_line {
+        Some(cap_f) => peak.max(cap_f),
+        None => peak,
+    };
+    let (y_max, step) = rate_axis(axis_max);
     let x = |s: &RateSample| left + (1.0 - s.age.as_secs_f64() / window).clamp(0.0, 1.0) * plot_w;
     let y = |v: f64| top + (1.0 - (v / y_max).clamp(0.0, 1.0)) * plot_h;
 
@@ -855,6 +997,15 @@ fn bandwidth_chart(width: f64, history: &[RateSample]) -> String {
     }
     // Lines after the hover columns, so a highlighted column sits behind
     // them; the lines ignore the pointer so the column still gets the hover.
+    if let Some(cap_f) = draw_cap_line {
+        let cy = y(cap_f);
+        write!(
+            svg,
+            r#"<line x1="{left}" x2="{:.1}" y1="{cy:.1}" y2="{cy:.1}" class="bw-line-cap"/>"#,
+            width - right,
+        )
+        .ok();
+    }
     write!(
         svg,
         r#"<path d="{}" class="bw-line-down"/><path d="{}" class="bw-line-up"/>"#,

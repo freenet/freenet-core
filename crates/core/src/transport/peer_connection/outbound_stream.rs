@@ -170,6 +170,35 @@ enum CappedAttempt<'a> {
     Abandon { gap: Duration, refused: bool },
 }
 
+/// Reserve connection-bucket tokens on the uncapped path (or when the node-wide
+/// cap was disabled mid-attempt). If `capped_attempt` already paid the
+/// connection bucket before the cap was disabled, consume that existing payment
+/// (`paid.spent()`) so the connection bucket is charged exactly once.
+async fn reserve_when_uncapped<T: TimeSource>(
+    token_bucket: &super::super::token_bucket::TokenBucket<T>,
+    time_source: &T,
+    payment: &mut Option<ConnectionPayment<'_, T>>,
+    packet_size: usize,
+    stream_id: Option<StreamId>,
+) {
+    if let Some(paid) = payment.take() {
+        paid.spent();
+        return;
+    }
+    let wait_time = token_bucket.reserve(packet_size);
+    if !wait_time.is_zero() {
+        if let Some(stream_id) = stream_id {
+            tracing::trace!(
+                stream_id = %stream_id.0,
+                wait_time_ms = wait_time.as_millis(),
+                packet_size,
+                "Rate limiting stream transmission"
+            );
+        }
+        time_source.sleep(wait_time).await;
+    }
+}
+
 /// One admission attempt under the node-wide cap, right after the cwnd
 /// check. The fragment pays its connection's bucket once, with `reserve`,
 /// and sleeps for the deficit: the connection's fragments are admitted in
@@ -455,7 +484,7 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
         // `CWND_WAIT_TIMEOUT` counts only time spent waiting for cwnd, summed
         // over the attempts.
         let mut cwnd_waited = Duration::ZERO;
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let egress_take = loop {
             // BBR congestion control - wait until cwnd has space for this packet.
             // This enforces the congestion window calculated by BBR's state machine.
@@ -600,16 +629,15 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
 
             // Token bucket rate limiting - reserve tokens and wait if needed
             let Some(cap) = socket.egress_cap() else {
-                let wait_time = token_bucket.reserve(packet_size);
-                if !wait_time.is_zero() {
-                    tracing::trace!(
-                        stream_id = %stream_id.0,
-                        wait_time_ms = wait_time.as_millis(),
-                        packet_size,
-                        "Rate limiting stream transmission"
-                    );
-                    time_source.sleep(wait_time).await;
-                }
+                pacing = None;
+                reserve_when_uncapped(
+                    &token_bucket,
+                    &time_source,
+                    &mut payment,
+                    packet_size,
+                    Some(stream_id),
+                )
+                .await;
                 break None;
             };
 
@@ -1168,7 +1196,7 @@ where
 
         // Admission as in `send_stream`; see there.
         let mut cwnd_waited = Duration::ZERO;
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let egress_take = loop {
             // BBR congestion control - wait until cwnd has space for this packet.
             //
@@ -1284,10 +1312,9 @@ where
 
             // Token bucket rate limiting
             let Some(cap) = socket.egress_cap() else {
-                let wait_time = token_bucket.reserve(packet_size);
-                if !wait_time.is_zero() {
-                    time_source.sleep(wait_time).await;
-                }
+                pacing = None;
+                reserve_when_uncapped(&token_bucket, &time_source, &mut payment, packet_size, None)
+                    .await;
                 break None;
             };
 
@@ -5758,7 +5785,7 @@ mod egress_cap_tests {
         for cwnd_wait in [Duration::ZERO, Duration::from_millis(5)] {
             let (time, socket, bucket, mut pacing) = capped_fixture(100_000);
             let cap = socket.egress_cap().expect("cap");
-            let mut payment = None;
+            let mut payment: Option<ConnectionPayment<'_, _>> = None;
             let first = run_virtual(
                 &time,
                 capped_attempt(
@@ -5810,7 +5837,7 @@ mod egress_cap_tests {
         use futures::FutureExt;
         let (time, socket, bucket, mut pacing) = capped_fixture(100_000);
         let cap = socket.egress_cap().expect("cap");
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let first = run_virtual(
             &time,
             capped_attempt(
@@ -5887,7 +5914,7 @@ mod egress_cap_tests {
         let cap = socket.egress_cap().expect("cap");
         time.advance(Duration::from_millis(4_500));
         cap.charge_unpaced(cap.level_bytes().max(0) as usize);
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let attempt = run_virtual(
             &time,
             capped_attempt(
@@ -5931,7 +5958,7 @@ mod egress_cap_tests {
             // waits (1 000 + owed) / 1 000 s.
             bucket.reserve(1_000 + owed_bytes);
             let owed = bucket.reserve(0);
-            let mut payment = None;
+            let mut payment: Option<ConnectionPayment<'_, _>> = None;
             let attempt = capped_attempt(
                 &socket,
                 cap,
@@ -5961,5 +5988,90 @@ mod egress_cap_tests {
                 drop(payment);
             }
         }
+    }
+
+    /// Disabling the node-wide egress cap mid-attempt after `capped_attempt`
+    /// already paid the connection bucket must consume that payment without
+    /// reserving a second time (and without refunding it on drop).
+    #[tokio::test(flavor = "current_thread")]
+    async fn disabling_cap_mid_attempt_spends_existing_payment_without_double_reserve() {
+        let time = VirtualTime::new();
+        let socket = DemuxSocket::wrap(
+            RecordingSocket::new(&time, None),
+            Some(EgressCap::new(10_000, time.clone())),
+        );
+        let cap_handle = socket.egress_cap_handle().expect("cap handle").clone();
+        // Empty the node-wide cap so `capped_attempt` queues and returns Retry
+        // while keeping its `ConnectionPayment` alive across the retry loop.
+        cap_handle.charge_unpaced(cap_handle.level_bytes().max(0) as usize);
+
+        // Connection bucket at 10 KB/s with 1 KB capacity: a single 1 000-byte
+        // payment leaves 0 bytes; a second 1 000-byte reserve would add 100 ms debt.
+        let bucket = TokenBucket::new_with_time_source(1_000, 10_000, time.clone());
+        let mut pacing = crate::transport::egress_cap::StreamPacing::new(&time);
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
+
+        let cap = socket.egress_cap().expect("cap enabled");
+        let attempt = run_virtual(
+            &time,
+            capped_attempt(
+                &socket,
+                cap,
+                &bucket,
+                &time,
+                &mut pacing,
+                &mut payment,
+                1_000,
+            ),
+        )
+        .await;
+        assert!(matches!(attempt, CappedAttempt::Retry));
+        assert!(
+            payment.is_some(),
+            "capped_attempt must hold the connection payment across Retry"
+        );
+
+        // Put the connection bucket into observable 100 ms debt (-1 000 bytes
+        // at 10 KB/s) so both bugs become immediately detectable:
+        // - double-reserving 1 000 bytes would push debt from 100 ms to 200 ms;
+        // - dropping `payment` without `paid.spent()` would refund 1 000 bytes
+        //   and drop debt from 100 ms down to 0 ms.
+        let debt_before = bucket.reserve(2_000);
+        assert_eq!(debt_before, Duration::from_millis(100));
+        assert_eq!(bucket.reserve(0), Duration::from_millis(100));
+
+        // Live-disable the cap while `payment` is still pending, then execute
+        // the uncapped branch that `send_stream` and `pipe_stream` take.
+        cap_handle.set_rate(0);
+        assert!(socket.egress_cap().is_none(), "cap disabled live");
+
+        let t_paid = time.now();
+        reserve_when_uncapped(&bucket, &time, &mut payment, 1_000, None).await;
+        assert!(payment.is_none(), "existing payment must be consumed");
+        assert_eq!(
+            time.now(),
+            t_paid,
+            "spending an already-paid reservation must not sleep"
+        );
+        assert_eq!(
+            bucket.reserve(0),
+            Duration::from_millis(100),
+            "connection bucket must be charged once, neither double-reserved nor refunded"
+        );
+
+        // Without a carried payment, `reserve_when_uncapped` reserves 1 000
+        // bytes on top of the 100 ms debt and sleeps the exact 200 ms wait.
+        let t_before = time.now();
+        run_virtual(
+            &time,
+            reserve_when_uncapped(&bucket, &time, &mut payment, 1_000, None),
+        )
+        .await;
+        assert_eq!(
+            time.now(),
+            t_before + Duration::from_millis(200),
+            "fresh uncapped reserve must wait exact deficit (100 ms existing debt + 100 ms for 1 000 B)"
+        );
+        assert_eq!(bucket.reserve(0), Duration::ZERO);
     }
 }

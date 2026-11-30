@@ -1922,6 +1922,70 @@ impl ConfigArgs {
     }
 }
 
+static LIVE_CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically patch only `total_bandwidth_limit` in an existing `config.toml`
+/// without touching unrelated settings.
+///
+/// Refuses to synthesize a new partial `config.toml` if the file does not exist
+/// (a partial file missing required `Config` fields would fail to parse on the
+/// next boot). Removes both `"total_bandwidth_limit"` and its alias
+/// `"total-bandwidth-limit"` so a hand-edited kebab-case key can never collide
+/// with or shadow the updated value on restart. When `limit` is `None` (or
+/// `Some(0)`), both keys are omitted (unlimited). Writes to a PID+sequence
+/// temp file (`*.toml.tmp`), fsyncs, and atomically renames into place,
+/// removing the temp file if any step fails.
+pub(crate) fn persist_total_bandwidth_limit(
+    config_path: &std::path::Path,
+    limit: Option<u64>,
+) -> std::io::Result<()> {
+    let content = std::fs::read_to_string(config_path)?;
+    let mut table: toml::Table = toml::from_str(&content)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    table.remove("total_bandwidth_limit");
+    table.remove("total-bandwidth-limit");
+
+    if let Some(bytes) = limit.filter(|&b| b > 0) {
+        let signed = i64::try_from(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bandwidth limit exceeds TOML integer range",
+            )
+        })?;
+        table.insert(
+            "total_bandwidth_limit".to_string(),
+            toml::Value::Integer(signed),
+        );
+    }
+
+    let rendered = toml::to_string(&table)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = LIVE_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = config_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(rendered.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, config_path)?;
+        Ok(())
+    })();
+    if write_res.is_err()
+        && let Err(rm_err) = std::fs::remove_file(&tmp_path)
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(path = %tmp_path.display(), error = %rm_err, "Failed to clean up temp config file");
+    }
+    write_res
+}
+
 mod serde_log_level_filter {
     use serde::{Deserialize, Deserializer, Serializer};
     use tracing::log::LevelFilter;
@@ -3190,10 +3254,10 @@ impl NetworkApiConfig {
     /// paces UDP (`peer_connection::paced_rate`) and QUIC
     /// (`quic::config::QuicRateLimit`) alike.
     ///
-    /// The node's only builder of the pool, and so the only thing keeping a
-    /// total of 0 from pacing: `QuicRateLimit::rate` and UDP's `paced_rate`
-    /// take any pool they are given, so a second builder that skipped this
-    /// would bring back pacing at the 1 MB/s minimum.
+    /// Returns `None` when `total-bandwidth-limit` is unset or 0; for live
+    /// dashboard reconfiguration (#6375), `P2pConnManager::build` falls back to
+    /// a dormant `GlobalBandwidthManager::new(0, ...)` whose
+    /// `effective_per_connection_rate()` returns `None` while total is 0.
     pub(crate) fn global_bandwidth_manager(
         &self,
     ) -> Option<std::sync::Arc<crate::transport::global_bandwidth::GlobalBandwidthManager>> {
@@ -15093,5 +15157,62 @@ shutdown-drain-secs = 42
         let cfg = boot_network_address(dir.path(), OperationMode::Network, None, false).await;
         assert_eq!(cfg.network_api.address, mapped);
         assert_eq!(cfg.network_api.dropped_persisted_loopback, None);
+    }
+
+    #[tokio::test]
+    async fn persist_total_bandwidth_limit_round_trips_through_config_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.total_bandwidth_limit = Some(2_000_000);
+        let initial = args
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("initial config build");
+        assert_eq!(initial.network_api.total_bandwidth_limit, Some(2_000_000));
+
+        let config_path = initial.config_dir().join("config.toml");
+
+        // Patch to 500 KB/s and verify a fresh boot reads 500 KB/s while
+        // preserving unrelated config keys (mode, ws_api port, etc.).
+        persist_total_bandwidth_limit(&config_path, Some(500_000)).unwrap();
+        let reboot1 = ws_api_test_args(OperationMode::Network, dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("reboot after cap update");
+        assert_eq!(reboot1.network_api.total_bandwidth_limit, Some(500_000));
+        assert_eq!(reboot1.ws_api.port, initial.ws_api.port);
+
+        // Patch to Unlimited (None) and verify a fresh boot reads None.
+        persist_total_bandwidth_limit(&config_path, None).unwrap();
+        let reboot2 = ws_api_test_args(OperationMode::Network, dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("reboot after removing cap");
+        assert_eq!(reboot2.network_api.total_bandwidth_limit, None);
+        assert_eq!(reboot2.ws_api.port, initial.ws_api.port);
+
+        // Missing config.toml must error without synthesizing a partial file.
+        let missing = dir.path().join("nonexistent_config.toml");
+        let err = persist_total_bandwidth_limit(&missing, Some(500_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !missing.exists(),
+            "must never synthesize a partial config.toml"
+        );
+
+        // Invalid TOML must fail without clobbering the file.
+        let broken = dir.path().join("broken_config.toml");
+        std::fs::write(&broken, "not = [valid toml").unwrap();
+        let err = persist_total_bandwidth_limit(&broken, Some(500_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read_to_string(&broken).unwrap(),
+            "not = [valid toml"
+        );
+
+        // Values exceeding i64::MAX (TOML integer range) must return InvalidInput.
+        let err = persist_total_bandwidth_limit(&config_path, Some(u64::MAX)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

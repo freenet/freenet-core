@@ -1528,6 +1528,7 @@ impl P2pConnManager {
             .network_api
             .warn_if_total_bandwidth_limit_is_zero();
         let connections = ConnectionMap::new(bridge.op_manager.ring.connection_manager.clone());
+        let live_bw_op_manager = bridge.op_manager.clone();
         Ok(P2pConnManager {
             gateways,
             bridge,
@@ -1573,11 +1574,37 @@ impl P2pConnManager {
                             .max_number_conn
                             .unwrap_or(config.config.network_api.max_connections),
                     );
+                })
+                .or_else(|| {
+                    // Always construct a dormant manager (total_limit = 0) so
+                    // connections are tracked and the local dashboard can enable
+                    // an upload cap live without restarting (#6375).
+                    Some(Arc::new(GlobalBandwidthManager::new(
+                        0,
+                        config.config.network_api.min_bandwidth_per_connection,
+                    )))
+                })
+                .inspect(|manager| {
                     // Phase 1.6 shadow telemetry (#4074): expose the
                     // effective aggregate rate R to the demand aggregator.
-                    // Observation only — the manager is read, never written,
-                    // by the shadow side. See transport/shadow_demand.rs.
+                    // Observation only (reports None while total_limit == 0).
                     crate::transport::shadow_demand::register_global_bandwidth(manager);
+                    let max_connections = config
+                        .max_number_conn
+                        .unwrap_or(config.config.network_api.max_connections);
+                    let min_per_connection = config
+                        .config
+                        .network_api
+                        .min_bandwidth_per_connection
+                        .unwrap_or(crate::transport::global_bandwidth::DEFAULT_MIN_PER_CONNECTION);
+                    let control =
+                        Arc::new(crate::transport::live_bandwidth::LiveBandwidthControl::new(
+                            Arc::clone(manager),
+                            Some(config.config.config_dir().join("config.toml")),
+                            max_connections,
+                            min_per_connection,
+                        ));
+                    live_bw_op_manager.set_live_bandwidth(control);
                 }),
             ledbat_min_ssthresh: config.config.network_api.ledbat_min_ssthresh,
             congestion_config: config.config.network_api.build_congestion_config(),
@@ -1661,6 +1688,11 @@ impl P2pConnManager {
             },
         )
         .await?;
+        if let (Some(control), Some(egress_cap)) =
+            (op_manager.live_bandwidth(), transport.egress_cap.clone())
+        {
+            control.attach_egress_cap(egress_cap);
+        }
         self.run_event_listener_with_transport(
             transport,
             op_manager,
@@ -1723,6 +1755,7 @@ impl P2pConnManager {
             listener: mut listener_liveness,
             quic_endpoint: transport_has_quic,
             quic_availability,
+            egress_cap: _,
         } = transport;
         bridge
             .op_manager

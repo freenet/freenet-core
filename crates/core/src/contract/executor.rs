@@ -3548,6 +3548,12 @@ mod tests {
                  ZstdStreamDecompressor (transport::wire_compression), charged directly to \
                  InboundStreamBudget alongside the stream's uncompressed length",
             ),
+            (
+                "MAX_REQUEST_BYTES",
+                "4 KiB body limit on one local HTTP POST /v{1,2}/config/bandwidth-limit \
+                 request (server::client_api::bandwidth_limit), transient per-request bound, \
+                 not a node cache budget",
+            ),
         ];
 
         // WHAT THE SUM ACTUALLY CONSUMED, not what its source text mentions.

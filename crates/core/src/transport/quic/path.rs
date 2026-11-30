@@ -2190,11 +2190,11 @@ impl QuicPath {
             self.controls_opening.wait().await;
         }
         let paid = match &pacing {
-            Some(pacing) => {
+            Some(pacing) if pacing.is_active() => {
                 let bytes = super::framing::HEADER_LEN + metadata.len();
-                Some(pace(pacing, bytes, &progress).await?)
+                pace(pacing, bytes, &progress).await?
             }
-            None => None,
+            _ => None,
         };
         // Polled once by hand, to tell an open that had to wait for the peer's
         // stream credit from one that did not (`quic_open_uni_waited`).
@@ -2336,13 +2336,17 @@ async fn pace(
     pacing: &pacer::Pacing,
     bytes: usize,
     progress: &SendProgress,
-) -> Result<pacer::PacedBytes, QuicSendError> {
+) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
+    if !pacing.is_active() {
+        return Ok(None);
+    }
     match pacing.take(bytes, progress.time_left()) {
+        pacer::Paced::Uncapped => Ok(None),
         pacer::Paced::Taken { bytes, wait } => {
             if !wait.is_zero() {
                 pacing.pacer.sleep(wait).await;
             }
-            Ok(bytes)
+            Ok(Some(bytes))
         }
         pacer::Paced::Refused => {
             progress.refuse();
@@ -3102,10 +3106,11 @@ impl Outgoing {
     /// racing a stop from the peer as every wait on an open stream does. A
     /// refusal ends the send as at its current deadline ([`pace`]).
     async fn pace(&mut self, bytes: usize) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
-        let Some(pacing) = self.pacing.clone() else {
+        let Some(pacing) = self.pacing.as_ref().filter(|p| p.is_active()).cloned() else {
             return Ok(None);
         };
         match pacing.take(bytes, self.progress.time_left()) {
+            pacer::Paced::Uncapped => Ok(None),
             pacer::Paced::Taken { bytes, wait } => {
                 if !wait.is_zero() {
                     self.race(pacing.pacer.sleep(wait)).await?;

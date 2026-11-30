@@ -411,6 +411,11 @@ pub(crate) struct OpManager {
     /// as shutdown begins — any in-flight op already past the
     /// check at that moment is still covered by the drain wait.
     pub(crate) shutting_down: Arc<AtomicBool>,
+    /// Per-node live upload bandwidth cap controller (#6375), populated when
+    /// `P2pConnManager` builds and wired to the socket's `EgressCap` on bind.
+    live_bandwidth: Arc<
+        parking_lot::RwLock<Option<Arc<crate::transport::live_bandwidth::LiveBandwidthControl>>>,
+    >,
 }
 
 impl Clone for OpManager {
@@ -466,6 +471,7 @@ impl Clone for OpManager {
             inflight_client_ops: self.inflight_client_ops.clone(),
             inflight_client_op_deadlines: self.inflight_client_op_deadlines.clone(),
             shutting_down: self.shutting_down.clone(),
+            live_bandwidth: self.live_bandwidth.clone(),
         }
     }
 }
@@ -893,6 +899,7 @@ impl OpManager {
             ),
             request_router,
             delegate_capabilities: Arc::new(OnceLock::new()),
+            live_bandwidth: Arc::new(parking_lot::RwLock::new(None)),
             orphan_stream_registry,
             stream_progress_registry: Arc::new(StreamProgressRegistry::new()),
             attempt_hop_registry: Arc::new(
@@ -1142,6 +1149,21 @@ impl OpManager {
         self.delegate_capabilities
             .get()
             .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Wire this node's live upload bandwidth cap controller (#6375).
+    pub(crate) fn set_live_bandwidth(
+        &self,
+        control: Arc<crate::transport::live_bandwidth::LiveBandwidthControl>,
+    ) {
+        *self.live_bandwidth.write() = Some(control);
+    }
+
+    /// Return this node's live upload bandwidth cap controller, if wired.
+    pub(crate) fn live_bandwidth(
+        &self,
+    ) -> Option<Arc<crate::transport::live_bandwidth::LiveBandwidthControl>> {
+        self.live_bandwidth.read().clone()
     }
 
     /// Set the request router for cleaning up stale entries when operations complete.
