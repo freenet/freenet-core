@@ -22,8 +22,12 @@ const STREAMING_BUF_CAP: usize = 64 * 1024; // 64KB
 /// metadata and framing overhead.
 pub(crate) const MAX_CONTRACT_RESULT_BYTES: usize = MAX_STATE_SIZE + 1024 * 1024;
 
-/// Maximum number of related contracts a contract export may request in a
-/// single `ValidateResult::RequestRelated` or `UpdateModification::related`.
+/// Decode-time ceiling on the number of related contracts a contract export may
+/// request in a single `ValidateResult::RequestRelated` or
+/// `UpdateModification::related`. Intentionally higher than the executor's
+/// runtime `MAX_RELATED_CONTRACTS_PER_REQUEST` (10) so legitimate executor
+/// error handling still governs normal over-limit responses while forged guest
+/// counts are refused before host allocation.
 pub(crate) const MAX_RELATED_CONTRACTS_PER_CALL: usize = 256;
 
 pub(crate) trait ContractRuntimeInterface {

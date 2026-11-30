@@ -296,6 +296,19 @@ impl<'de> bincode::de::read::BincodeRead<'de> for CountingSliceReader<'_, 'de> {
 /// or map lengths (including plain `Vec<u8>` payloads, `RelatedContracts` maps,
 /// and `UserInputRequest::responses`) are rejected with `SizeLimit` BEFORE
 /// serde allocates.
+///
+/// `freenet-stdlib` wire-layout assumptions:
+/// - `PutContractRequest::related_contracts` (`RelatedContracts`) is the only
+///   `Map`-serialized type inside `OutboundDelegateMsg`, so `deserialize_map`
+///   applies `MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG` uniformly.
+/// - `UserInputRequest` uses serde struct name `"UserInputRequest"` and its
+///   only `Seq`-serialized field is `responses` (`NotificationMessage` and
+///   `ClientResponse` use `serde_with::Bytes` -> `deserialize_bytes`).
+///   `decode_delegate_result_rejects_forged_nested_lengths_and_oversized_collections`
+///   pins the `PutContractRequest::related_contracts` `deserialize_map`
+///   boundary, the `"UserInputRequest"` struct name match, the
+///   `deserialize_bytes` path for >256-byte `NotificationMessage`/`ClientResponse`
+///   payloads, and the exact-limit / limit+1 boundaries.
 struct BoundedDelegateDeserializer<'a, 'de, O: bincode::Options> {
     inner: bincode::Deserializer<CountingSliceReader<'a, 'de>, O>,
     remaining: &'a std::cell::Cell<usize>,
@@ -1799,7 +1812,38 @@ mod pins {
             "expected SizeLimit on forged ApplicationMessage payload, got: {err}"
         );
 
-        // 3. Oversized UserInputRequest.responses is rejected with SizeLimit.
+        // 3. Exact-limit UserInputRequest.responses decodes cleanly, while
+        // limit + 1 is rejected with SizeLimit (pins `name == "UserInputRequest"`,
+        // guards against off-by-one `>` vs `>=`, and uses >256-byte
+        // NotificationMessage and ClientResponse payloads to pin that both
+        // take `deserialize_bytes` rather than `deserialize_seq`).
+        let long_prompt = "x".repeat(MAX_USER_INPUT_RESPONSES_PER_MSG + 1);
+        let at_limit_ui = UserInputRequest {
+            request_id: 7,
+            message: NotificationMessage::try_from(&serde_json::json!({"message": long_prompt}))
+                .unwrap(),
+            responses: (0..MAX_USER_INPUT_RESPONSES_PER_MSG)
+                .map(|i| {
+                    if i == 0 {
+                        ClientResponse::new(vec![0x42; MAX_USER_INPUT_RESPONSES_PER_MSG + 1])
+                    } else {
+                        ClientResponse::new(vec![(i & 0xff) as u8])
+                    }
+                })
+                .collect(),
+        };
+        let raw_at_limit_ui = bincode::serialize(&Ok::<_, DelegateError>(vec![
+            OutboundDelegateMsg::RequestUserInput(at_limit_ui),
+        ]))
+        .unwrap();
+        let decoded_ui = decode_delegate_result(&raw_at_limit_ui)
+            .expect("exact-limit UserInputRequest.responses must decode");
+        assert!(matches!(
+            decoded_ui.as_slice(),
+            [OutboundDelegateMsg::RequestUserInput(req)]
+                if req.request_id == 7 && req.responses.len() == MAX_USER_INPUT_RESPONSES_PER_MSG
+        ));
+
         let oversized_ui = UserInputRequest {
             request_id: 1,
             message: NotificationMessage::try_from(&serde_json::json!({"message": "prompt"}))
@@ -1818,7 +1862,36 @@ mod pins {
             "expected SizeLimit on oversized UserInputRequest.responses, got: {err}"
         );
 
-        // 4. Oversized PutContractRequest.related_contracts map is rejected with SizeLimit.
+        // 4. Exact-limit PutContractRequest.related_contracts decodes cleanly,
+        // while limit + 1 is rejected with SizeLimit.
+        let mut at_limit_related = HashMap::new();
+        for i in 0u32..(MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG as u32) {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..4].copy_from_slice(&i.to_le_bytes());
+            at_limit_related.insert(ContractInstanceId::new(id_bytes), None);
+        }
+        let at_limit_put = PutContractRequest {
+            contract: ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                Arc::new(ContractCode::from(b"code".to_vec())),
+                Parameters::from(vec![]),
+            ))),
+            state: WrappedState::new(vec![1, 2, 3]),
+            related_contracts: RelatedContracts::from(at_limit_related),
+            context: Default::default(),
+            processed: false,
+        };
+        let raw_at_limit_put = bincode::serialize(&Ok::<_, DelegateError>(vec![
+            OutboundDelegateMsg::PutContractRequest(at_limit_put),
+        ]))
+        .unwrap();
+        let decoded_put = decode_delegate_result(&raw_at_limit_put)
+            .expect("exact-limit PutContractRequest.related_contracts must decode");
+        assert!(matches!(
+            decoded_put.as_slice(),
+            [OutboundDelegateMsg::PutContractRequest(req)]
+                if req.related_contracts.states().count() == MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG
+        ));
+
         let mut related_map = HashMap::new();
         for i in 0u32..=(MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG as u32) {
             let mut id_bytes = [0u8; 32];

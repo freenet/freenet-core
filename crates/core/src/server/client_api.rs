@@ -226,24 +226,8 @@ pub(crate) const MAX_ORIGIN_CONTRACTS: usize = 10_000;
 /// enforce [`MAX_ORIGIN_CONTRACTS`] without a `len()` TOCTOU overshoot, while
 /// independent nodes/tests do not contend on a single global mutex.
 const ORIGIN_CONTRACT_LOCK_STRIPES: usize = 16;
-static ORIGIN_CONTRACT_INSERT_LOCKS: [std::sync::Mutex<()>; ORIGIN_CONTRACT_LOCK_STRIPES] = [
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-    std::sync::Mutex::new(()),
-];
+static ORIGIN_CONTRACT_INSERT_LOCKS: [std::sync::Mutex<()>; ORIGIN_CONTRACT_LOCK_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; ORIGIN_CONTRACT_LOCK_STRIPES];
 
 fn origin_contract_stripe(map: &OriginContractMap) -> &'static std::sync::Mutex<()> {
     // Mix pointer bits (Arc allocations are aligned) to spread across stripes.
