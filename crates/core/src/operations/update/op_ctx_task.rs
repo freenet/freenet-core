@@ -652,10 +652,16 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
         );
     }
 
+    // Clean up request router dedup, completed set, and live tx tracker BEFORE
+    // publishing the client result. Publishing first opens a race where a client
+    // receives UpdateResponse and immediately sends another UPDATE that coalesces
+    // onto the already-finished transaction and hangs forever.
+    op_manager.completed(client_tx);
+
     match outcome {
         DriverOutcome::Publish(result) => {
             // send_client_result handles both result_router_tx.try_send AND
-            // NodeEvent::TransactionCompleted — fixing the legacy bug where
+            // NodeEvent::TransactionCompleted, fixing the legacy bug where
             // Path B (remote-target) skipped TransactionCompleted.
             op_manager.send_client_result(client_tx, result);
         }
@@ -672,8 +678,6 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
             op_manager.send_client_result(client_tx, synthesized);
         }
     }
-    // Clean up: request router dedup, completed set, live tx tracker.
-    op_manager.completed(client_tx);
 }
 
 // ── Relay UPDATE drivers (non-streaming) ─────────────────────────────────────
@@ -3627,15 +3631,42 @@ mod tests {
         );
     }
 
-    /// Guard: the driver must call `op_manager.completed(client_tx)` for
-    /// request router dedup cleanup.
+    /// Guard: `deliver_outcome` must call `op_manager.completed(client_tx)`
+    /// BEFORE every `op_manager.send_client_result(...)` call so a client
+    /// receiving its UPDATE response cannot coalesce its next UPDATE onto the
+    /// finished tx. Uses `production_source` + `extract_fn_body` + statement-
+    /// position line scanning so comments or test text cannot satisfy the pin.
     #[test]
     fn driver_calls_completed() {
-        let src = include_str!("op_ctx_task.rs");
+        let prod = production_source(include_str!("op_ctx_task.rs"));
+        let deliver_body = extract_fn_body(prod, "fn deliver_outcome(");
+        let mut completed_line = None;
+        let mut publish_lines = Vec::new();
+        for (idx, raw_line) in deliver_body.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.starts_with("//") {
+                continue;
+            }
+            if line.starts_with("op_manager.completed(") {
+                completed_line.get_or_insert(idx);
+            }
+            if line.starts_with("op_manager.send_client_result(") {
+                publish_lines.push(idx);
+            }
+        }
+        let completed_line =
+            completed_line.expect("deliver_outcome must call op_manager.completed()");
         assert!(
-            src.contains("op_manager.completed("),
-            "driver must call op_manager.completed() for cleanup"
+            !publish_lines.is_empty(),
+            "deliver_outcome must call op_manager.send_client_result()"
         );
+        for publish_line in publish_lines {
+            assert!(
+                completed_line < publish_line,
+                "deliver_outcome must call op_manager.completed() (line {completed_line}) \
+                 before every op_manager.send_client_result() (line {publish_line})"
+            );
+        }
     }
 
     /// Guard: the driver must call `update_contract` to preserve all side

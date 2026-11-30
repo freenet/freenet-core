@@ -133,6 +133,11 @@ pub(super) struct LogFile {
     num_recs: usize,
 }
 
+/// Upper bound for a single AOF event record payload (64 MiB). Prevents a
+/// corrupted 4-byte length header (up to `u32::MAX` = 4 GiB) from triggering
+/// an unbounded allocation before `read_exact` hits EOF.
+const MAX_AOF_RECORD_SIZE: u32 = 64 * 1024 * 1024;
+
 impl LogFile {
     pub async fn open<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
         let base_path = path.as_ref().to_path_buf();
@@ -325,16 +330,21 @@ impl LogFile {
                 Err(e) => return Err(e),
                 Ok(_) => {}
             }
-            let length = DefaultEndian::read_u32(&header[..4]) as u64;
-            let record_end = pos_before + EVENT_LOG_HEADER_SIZE as u64 + length;
-            if record_end > total_len {
+            let length = DefaultEndian::read_u32(&header[..4]);
+            let record_end = pos_before
+                .checked_add(EVENT_LOG_HEADER_SIZE as u64)
+                .and_then(|v| v.checked_add(u64::from(length)));
+            let Some(record_end) = record_end
+                .filter(|&end| length > 0 && length <= MAX_AOF_RECORD_SIZE && end <= total_len)
+            else {
                 tracing::warn!(
                     file = %segment_path.display(),
                     last_good = last_good_offset,
-                    "partial record detected at end of segment; truncating to last complete record"
+                    length,
+                    "corrupt or partial record detected at end of segment; truncating to last complete record"
                 );
                 break;
-            }
+            };
             reader.seek(io::SeekFrom::Start(record_end)).await?;
             last_good_offset = record_end;
             num_records += 1;
@@ -382,18 +392,16 @@ impl LogFile {
             }
             self.update_recs(self.num_writes);
             self.num_writes = 0;
-        }
 
-        // Rotate when the active segment is full. We trim the on-disk record
-        // window inside `rotate_segment`, after the new segment is opened, so
-        // the active file is always non-null when persist_log returns.
-        let active_full = self
-            .segments
-            .back()
-            .map(|s| s.record_count >= self.max_records_per_segment)
-            .unwrap_or(false);
-        if active_full {
-            if let Err(err) = self.rotate_segment().await {
+            // Rotate on batch-flush boundaries when the active segment is full.
+            // Gating rotation to batch flushes avoids a per-event sync_all +
+            // open retry storm if rotation fails persistently (e.g. disk full).
+            let active_full = self
+                .segments
+                .back()
+                .map(|s| s.record_count >= self.max_records_per_segment)
+                .unwrap_or(false);
+            if active_full && let Err(err) = self.rotate_segment().await {
                 tracing::error!("Failed rotating event log segment: {err}");
             }
         }
@@ -425,12 +433,15 @@ impl LogFile {
             None => 0,
         };
 
-        if let Some(reader) = self.file.take() {
-            let file = reader.into_inner();
-            if let Err(e) = file.sync_all().await {
+        // Sync the active segment without detaching `self.file`, then open the
+        // new segment BEFORE swapping `self.file`. If opening the next segment
+        // fails (disk full, permission error, etc.), `self.file` stays wired
+        // to the previous segment so subsequent writes return cleanly rather
+        // than panicking on `None`.
+        if let Some(reader) = self.file.as_ref() {
+            if let Err(e) = reader.get_ref().sync_all().await {
                 tracing::warn!(error = %e, "failed to fsync active segment before rotate");
             }
-            // Drop closes the file.
         }
 
         let next_path = Self::segment_path(&self.base_path, next_index);
@@ -476,14 +487,9 @@ impl LogFile {
     /// untouched legacy log) followed by every segment in age order.
     pub async fn read_all_events(event_log_path: &Path) -> anyhow::Result<Vec<NetLogMessage>> {
         let _guard = FILE_LOCK.lock().await;
-        let new_records_ts = NEW_RECORDS_TS
+        let new_records_ts: Option<i64> = NEW_RECORDS_TS
             .get()
-            .map(|ts| {
-                ts.duration_since(std::time::UNIX_EPOCH)
-                    .expect("should be older than unix epoch")
-                    .as_secs() as i64
-            })
-            .unwrap_or(0);
+            .map(|ts| chrono::DateTime::<chrono::Utc>::from(*ts).timestamp());
 
         let indices = Self::scan_segment_indices(event_log_path)?;
         let mut buffers: Vec<Vec<u8>> = Vec::new();
@@ -527,7 +533,7 @@ impl LogFile {
                 match bincode::deserialize::<NetLogMessage>(&buf) {
                     Ok(record) => {
                         let record_ts = record.datetime.timestamp();
-                        if record_ts >= new_records_ts {
+                        if new_records_ts.is_none_or(|cutoff| record_ts >= cutoff) {
                             events.push(record);
                         }
                     }
@@ -551,25 +557,52 @@ impl LogFile {
         out: &mut Vec<Vec<u8>>,
         limit: Option<usize>,
     ) -> anyhow::Result<()> {
+        let start_pos = file.stream_position().await?;
+        let file_len = file.seek(io::SeekFrom::End(0)).await?;
+        file.seek(io::SeekFrom::Start(start_pos)).await?;
+        let mut pos = start_pos;
+
         loop {
-            if let Some(l) = limit {
-                if out.len() >= l {
-                    return Ok(());
-                }
+            if let Some(l) = limit
+                && out.len() >= l
+            {
+                return Ok(());
+            }
+            if pos >= file_len {
+                return Ok(());
             }
             let mut header = [0u8; EVENT_LOG_HEADER_SIZE];
             match file.read_exact(&mut header).await {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => {
-                    let pos = file.stream_position().await;
-                    tracing::error!(%e, ?pos, "error while trying to read file");
+                    let cur_pos = file.stream_position().await;
+                    tracing::error!(%e, ?cur_pos, "error while trying to read file");
                     return Err(e.into());
                 }
                 Ok(_) => {}
             }
+            pos = pos.saturating_add(EVENT_LOG_HEADER_SIZE as u64);
             let length = DefaultEndian::read_u32(&header[..4]);
+            let remaining = file_len.saturating_sub(pos);
+            if length == 0 || length > MAX_AOF_RECORD_SIZE || u64::from(length) > remaining {
+                tracing::warn!(
+                    length,
+                    remaining,
+                    max = MAX_AOF_RECORD_SIZE,
+                    pos,
+                    "corrupt or truncated AOF record length header"
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid AOF record length {length} (remaining={remaining}, max={MAX_AOF_RECORD_SIZE})"
+                    ),
+                )
+                .into());
+            }
             let mut buf = vec![0u8; length as usize];
             file.read_exact(&mut buf).await?;
+            pos = pos.saturating_add(u64::from(length));
             out.push(buf);
         }
     }
@@ -605,7 +638,11 @@ impl LogFile {
     /// do NOT re-add a per-batch fsync here — see #4968.
     pub async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let _guard = FILE_LOCK.lock().await;
-        let file = self.file.as_mut().unwrap();
+        let Some(file) = self.file.as_mut() else {
+            return Err(io::Error::other(
+                "event log active segment file is not open",
+            ));
+        };
         if let Err(err) = file.get_mut().write_all(data).await {
             tracing::error!("Failed writting to event log: {err}");
             return Err(err);
@@ -1883,6 +1920,139 @@ mod tests {
             2,
             "the old-layout record is skipped, its neighbours are read"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rotate_segment_failure_keeps_active_file_open_and_write_all_never_panics()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base_path = dir.path().join("_EVENT_LOG");
+        let mut log = LogFile::open(&base_path).await?;
+
+        // Block creation of segment 1 by placing a directory at its exact path.
+        let next_path = LogFile::segment_path(&base_path, 1);
+        std::fs::create_dir(&next_path)?;
+
+        let err = log
+            .rotate_segment()
+            .await
+            .expect_err("rotate_segment must fail when next segment path is a directory");
+        assert!(
+            log.file.is_some(),
+            "failed rotate_segment must leave self.file open on the previous segment (err={err})"
+        );
+        assert_eq!(
+            log.segments.len(),
+            1,
+            "failed rotate_segment must not push a new segment entry"
+        );
+        // Subsequent write_all must succeed without panicking on None and land in segment 0.
+        log.write_all(b"still-writable").await?;
+        let seg0 = std::fs::read(LogFile::segment_path(&base_path, 0))?;
+        assert!(
+            seg0.ends_with(b"still-writable"),
+            "post-failure write must append to the surviving segment 0"
+        );
+
+        // Even if self.file were ever None, write_all must return Err rather than panic.
+        log.file = None;
+        assert!(log.write_all(b"no-panic").await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_record_buffers_and_count_and_repair_reject_corrupt_huge_length()
+    -> anyhow::Result<()> {
+        // 1. read_record_buffers rejects a u32::MAX length header immediately
+        // without trying to allocate 4 GiB.
+        let mut corrupt_header = [0u8; EVENT_LOG_HEADER_SIZE];
+        DefaultEndian::write_u32(&mut corrupt_header[..4], u32::MAX);
+        let mut cursor = std::io::Cursor::new(corrupt_header.to_vec());
+        let mut out = Vec::new();
+        let err = LogFile::read_record_buffers(&mut cursor, &mut out, None)
+            .await
+            .expect_err("corrupt u32::MAX header must be rejected");
+        assert!(
+            err.to_string().contains("invalid AOF record length"),
+            "unexpected error: {err}"
+        );
+        assert!(out.is_empty());
+
+        // 2. Rejects zero-length headers (e.g. power-loss zero-filled tails).
+        let zero_header = [0u8; EVENT_LOG_HEADER_SIZE];
+        let mut cursor_zero = std::io::Cursor::new(zero_header.to_vec());
+        let err_zero = LogFile::read_record_buffers(&mut cursor_zero, &mut out, None)
+            .await
+            .expect_err("zero-length header must be rejected");
+        assert!(err_zero.to_string().contains("invalid AOF record length"));
+
+        // 3. Rejects a length that exceeds remaining bytes in a small file.
+        let mut over_rem = [0u8; EVENT_LOG_HEADER_SIZE + 4];
+        DefaultEndian::write_u32(&mut over_rem[..4], 1024);
+        let mut cursor2 = std::io::Cursor::new(over_rem.to_vec());
+        let err2 = LogFile::read_record_buffers(&mut cursor2, &mut out, None)
+            .await
+            .expect_err("truncated record claiming more bytes than file must fail");
+        assert!(err2.to_string().contains("invalid AOF record length"));
+
+        // 4. Non-vacuous MAX_AOF_RECORD_SIZE check using a sparse file where
+        // remaining >= length so ONLY MAX_AOF_RECORD_SIZE rejects it (zero 64 MiB alloc).
+        let dir = tempfile::tempdir()?;
+        let sparse_path = dir.path().join("_EVENT_LOG.0000000001");
+        let over_max = MAX_AOF_RECORD_SIZE + 1;
+        {
+            let mut f = std::fs::File::create(&sparse_path)?;
+            let mut hdr = [0u8; EVENT_LOG_HEADER_SIZE];
+            DefaultEndian::write_u32(&mut hdr[..4], over_max);
+            std::io::Write::write_all(&mut f, &hdr)?;
+            f.set_len(EVENT_LOG_HEADER_SIZE as u64 + u64::from(over_max))?;
+        }
+        let tokio_file = OpenOptions::new().read(true).open(&sparse_path).await?;
+        let mut reader = BufReader::new(tokio_file);
+        let err_max = LogFile::read_record_buffers(&mut reader, &mut out, None)
+            .await
+            .expect_err("header exceeding MAX_AOF_RECORD_SIZE must be rejected even when file is long enough");
+        assert!(err_max.to_string().contains("invalid AOF record length"));
+        drop(reader);
+        // count_and_repair must also reject and truncate > MAX_AOF_RECORD_SIZE.
+        let sparse_count = LogFile::count_and_repair(&sparse_path).await?;
+        assert_eq!(sparse_count, 0);
+        assert_eq!(std::fs::metadata(&sparse_path)?.len(), 0);
+
+        // 5. count_and_repair preserves a preceding valid record when truncating
+        // a trailing corrupt zero-length or u32::MAX header.
+        let mut good_rec = Vec::new();
+        let mut good_hdr = [0u8; EVENT_LOG_HEADER_SIZE];
+        DefaultEndian::write_u32(&mut good_hdr[..4], 4);
+        good_rec.extend_from_slice(&good_hdr);
+        good_rec.extend_from_slice(b"abcd");
+        let good_len = good_rec.len() as u64;
+
+        let seg_path = dir.path().join("_EVENT_LOG.0000000000");
+        let mut with_zero_tail = good_rec.clone();
+        with_zero_tail.extend_from_slice(&zero_header);
+        std::fs::write(&seg_path, &with_zero_tail)?;
+        assert_eq!(LogFile::count_and_repair(&seg_path).await?, 1);
+        assert_eq!(std::fs::metadata(&seg_path)?.len(), good_len);
+
+        let mut with_huge_tail = good_rec.clone();
+        with_huge_tail.extend_from_slice(&corrupt_header);
+        std::fs::write(&seg_path, &with_huge_tail)?;
+        assert_eq!(LogFile::count_and_repair(&seg_path).await?, 1);
+        assert_eq!(std::fs::metadata(&seg_path)?.len(), good_len);
+
+        // 6. read_record_buffers respects a non-zero start_pos.
+        let mut two_recs = good_rec.clone();
+        let mut hdr2 = [0u8; EVENT_LOG_HEADER_SIZE];
+        DefaultEndian::write_u32(&mut hdr2[..4], 3);
+        two_recs.extend_from_slice(&hdr2);
+        two_recs.extend_from_slice(b"xyz");
+        let mut cursor_mid = std::io::Cursor::new(two_recs);
+        cursor_mid.seek(io::SeekFrom::Start(good_len)).await?;
+        let mut mid_out = Vec::new();
+        LogFile::read_record_buffers(&mut cursor_mid, &mut mid_out, None).await?;
+        assert_eq!(mid_out, vec![b"xyz".to_vec()]);
         Ok(())
     }
 }

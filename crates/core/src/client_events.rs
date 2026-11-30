@@ -364,6 +364,11 @@ async fn report_op_init_error(
         },
     };
 
+    // Clean up request router BEFORE sending the error response so a client
+    // retrying immediately on receipt cannot coalesce onto this failed
+    // transaction and receive stale errors or hang (diagnostic report 8TSMXY).
+    op_manager.completed(tx);
+
     let error_response = Err(error_kind.into());
 
     if let Err(e) = op_manager.result_router_tx.try_send((tx, error_response)) {
@@ -374,12 +379,61 @@ async fn report_op_init_error(
              (channel full or closed)"
         );
     }
+}
 
-    // Clean up request router so subsequent requests for the same resource
-    // create a fresh operation instead of reusing this failed transaction.
-    // Without this, the resource→transaction mapping persists and new clients
-    // get stale cached errors indefinitely (see diagnostic report 8TSMXY).
-    op_manager.completed(tx);
+/// RAII cleanup guard for a newly created `RequestRouter` entry.
+///
+/// Armed only when `route_request` returned `should_start_operation == true`
+/// (this caller owns the new transaction). If an intermediate fallible step
+/// such as `waiting_for_transaction_result` returns early with `?` or the task
+/// is dropped before the operation driver is spawned, dropping the guard calls
+/// `op_manager.completed(tx)` so the resource does not remain pinned in
+/// `RequestRouter::resource_to_transaction`.
+struct PendingRouteGuard<'a> {
+    op_manager: &'a OpManager,
+    tx: crate::message::Transaction,
+    armed: bool,
+}
+
+impl<'a> PendingRouteGuard<'a> {
+    fn new(op_manager: &'a OpManager, tx: crate::message::Transaction, armed: bool) -> Self {
+        Self {
+            op_manager,
+            tx,
+            armed,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRouteGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.op_manager.completed(self.tx);
+            // Also publish a terminal error for any concurrent waiter that may
+            // have coalesced onto `self.tx` while we were suspended in
+            // `waiting_for_transaction_result` or before spawning the driver.
+            // On the `?` error path from `waiting_for_transaction_result`, our
+            // own client was never registered in SessionActor, so this cannot
+            // double-deliver to the originating client.
+            let err: HostResult = Err(ErrorKind::OperationError {
+                cause: std::borrow::Cow::Borrowed(
+                    "operation aborted before starting; retry request",
+                ),
+            }
+            .into());
+            if let Err(send_err) = self.op_manager.result_router_tx.try_send((self.tx, err)) {
+                tracing::debug!(
+                    tx = %self.tx,
+                    error = %send_err,
+                    "Failed to publish aborted-route error to result router"
+                );
+            }
+        }
+    }
 }
 
 /// Process client events.
@@ -1070,6 +1124,16 @@ async fn process_open_request(
                                     Error::Node(format!("Request routing failed: {}", e))
                                 })?;
 
+                            // Guard the new dedup entry until start_client_update
+                            // takes ownership (or report_op_init_error cleans it up).
+                            // If waiting_for_transaction_result fails with `?` or this
+                            // future is cancelled, Drop removes the orphaned entry.
+                            let mut route_guard = PendingRouteGuard::new(
+                                &op_manager,
+                                transaction_id,
+                                should_start_operation,
+                            );
+
                             // Always register this client for the result
                             op_manager
                                 .ch_outbound
@@ -1114,8 +1178,19 @@ async fn process_open_request(
                                 )
                                 .await
                                 {
-                                    Ok(_) => {}
+                                    Ok(_) => {
+                                        // The spawned driver now owns calling
+                                        // `op_manager.completed(transaction_id)`.
+                                        route_guard.disarm();
+                                    }
                                     Err(err) => {
+                                        // `report_op_init_error` calls
+                                        // `op_manager.completed(transaction_id)`
+                                        // before publishing the error. Disarm
+                                        // after it completes so a future
+                                        // suspension point inside it still has
+                                        // guard protection (`completed` is
+                                        // idempotent).
                                         report_op_init_error(
                                             &op_manager,
                                             transaction_id,
@@ -1126,6 +1201,7 @@ async fn process_open_request(
                                             request_id,
                                         )
                                         .await;
+                                        route_guard.disarm();
                                     }
                                 }
                             } else {
@@ -3473,6 +3549,176 @@ mod disconnect_and_refusal_tests {
         assert!(
             listener < transaction,
             "a refused listener would return with the transaction registered"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_route_guard_cleans_up_router_only_when_armed() {
+        use super::{PendingRouteGuard, RequestId};
+
+        let h = harness("pending-route-guard", false, false, false).await;
+        let router = Arc::new(crate::node::RequestRouter::new());
+        h.op_manager.set_request_router(router.clone());
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x42; 32]),
+            CodeHash::new([0x24; 32]),
+        );
+
+        let make_req = || crate::node::DeduplicatedRequest::Update {
+            key,
+            update_data: UpdateData::Delta(StateDelta::from(vec![1, 2, 3])),
+            related_contracts: RelatedContracts::new(),
+            client_id: ClientId::next(),
+            request_id: RequestId::new(),
+        };
+
+        // 1. Armed guard dropped on early error cleans up the new dedup entry
+        // so the next request starts a fresh transaction instead of hanging.
+        let (tx1, started1) = router.route_request(make_req()).await.unwrap();
+        assert!(started1);
+        {
+            let _guard = PendingRouteGuard::new(&h.op_manager, tx1, started1);
+            // Simulated early `?` return without calling disarm().
+        }
+        let (tx2, started2) = router.route_request(make_req()).await.unwrap();
+        assert!(
+            started2,
+            "dropped armed PendingRouteGuard must clean up tx1 so tx2 starts fresh"
+        );
+        assert_ne!(tx1, tx2);
+
+        // 2. Unarmed guard (coalesced waiter with should_start_operation == false)
+        // dropped on early error must NOT remove the owner's active entry.
+        let (tx_coalesced, started_coalesced) = router.route_request(make_req()).await.unwrap();
+        assert_eq!(tx_coalesced, tx2);
+        assert!(!started_coalesced);
+        {
+            let _guard = PendingRouteGuard::new(&h.op_manager, tx_coalesced, started_coalesced);
+        }
+        let (tx_still_active, started_again) = router.route_request(make_req()).await.unwrap();
+        assert_eq!(
+            tx_still_active, tx2,
+            "dropping an unarmed guard must not evict the owner's active transaction"
+        );
+        assert!(!started_again);
+
+        // 3. Disarmed guard leaves the entry intact for the spawned driver.
+        {
+            let mut guard = PendingRouteGuard::new(&h.op_manager, tx2, true);
+            guard.disarm();
+        }
+        let (tx_after_disarm, started_after_disarm) =
+            router.route_request(make_req()).await.unwrap();
+        assert_eq!(tx_after_disarm, tx2);
+        assert!(!started_after_disarm);
+
+        h.op_manager.completed(tx2);
+    }
+
+    /// End-to-end test through `process_open_request` on `ContractRequest::Update`:
+    /// when `waiting_for_transaction_result` fails with `?` (wait_for_event
+    /// receiver dropped), `PendingRouteGuard` cleans up `RequestRouter` so a
+    /// subsequent UPDATE starts a fresh transaction instead of hanging.
+    #[tokio::test(flavor = "current_thread")]
+    async fn process_open_request_update_early_error_cleans_up_request_router() {
+        use super::RequestId;
+
+        let h = harness("update-early-error-router-cleanup", false, false, false).await;
+        let router = Arc::new(crate::node::RequestRouter::new());
+        h.op_manager.set_request_router(router.clone());
+
+        // Drop the event-loop side of wait_for_event so waiting_for_transaction_result
+        // fails immediately with Err(ContractError::NoEvHandlerResponse).
+        drop(h.wait_for_event);
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x77; 32]),
+            CodeHash::new([0x88; 32]),
+        );
+        let update_data = UpdateData::Delta(StateDelta::from(vec![9, 8, 7]));
+        let open_req = OpenRequest::new(
+            ClientId::next(),
+            Box::new(ClientRequest::ContractOp(ContractRequest::Update {
+                key,
+                data: update_data.clone(),
+            })),
+        );
+
+        let result = process_open_request(open_req, h.op_manager.clone(), Some(router.clone()))
+            .await
+            .await;
+        assert!(
+            result.is_err(),
+            "dropping wait_for_event must fail waiting_for_transaction_result"
+        );
+
+        // RequestRouter must NOT have a leaked dedup entry for `key`: a fresh
+        // route_request for the same UPDATE must return should_start_operation == true.
+        let (_fresh_tx, should_start) = router
+            .route_request(crate::node::DeduplicatedRequest::Update {
+                key,
+                update_data,
+                related_contracts: RelatedContracts::new(),
+                client_id: ClientId::next(),
+                request_id: RequestId::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            should_start,
+            "early ? error in process_open_request UPDATE must unpin RequestRouter"
+        );
+    }
+
+    /// Pin: `report_op_init_error` must call `op_manager.completed(tx)` before
+    /// publishing the error to `result_router_tx`, so a client retrying upon
+    /// error receipt cannot coalesce onto the failed transaction.
+    #[test]
+    fn report_op_init_error_completes_before_publishing() {
+        let full = include_str!("client_events.rs");
+        let prod = &full[..full
+            .find("\n#[cfg(test)]\nmod serve_during_gate_tests {")
+            .expect("inline test modules")];
+        let start = prod
+            .find("async fn report_op_init_error(")
+            .expect("report_op_init_error must exist");
+        let brace = prod[start..].find('{').expect("fn body");
+        let body_start = start + brace + 1;
+        let bytes = prod.as_bytes();
+        let mut depth: i32 = 1;
+        let mut i = body_start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        let body = &prod[body_start..i - 1];
+        let completed_line = body
+            .lines()
+            .enumerate()
+            .find(|(_, l)| {
+                let t = l.trim();
+                !t.starts_with("//") && t.starts_with("op_manager.completed(")
+            })
+            .map(|(idx, _)| idx)
+            .expect("report_op_init_error must call op_manager.completed()");
+        let send_line = body
+            .lines()
+            .enumerate()
+            .find(|(_, l)| {
+                let t = l.trim();
+                !t.starts_with("//") && t.contains("op_manager.result_router_tx.try_send(")
+            })
+            .map(|(idx, _)| idx)
+            .expect("report_op_init_error must publish to result_router_tx");
+        assert!(
+            completed_line < send_line,
+            "report_op_init_error must call op_manager.completed() (line {completed_line}) \
+             before result_router_tx.try_send() (line {send_line})"
         );
     }
 }

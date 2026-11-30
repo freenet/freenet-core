@@ -33,15 +33,30 @@ const EVICTION_DIVISOR: usize = 64;
 #[cfg(test)]
 pub(crate) const VERDICT_ENTRY_MAX_BYTES: usize = 32
     + std::mem::size_of::<Instant>()
-    + std::mem::size_of::<CompileRefusal>()
+    + std::mem::size_of::<CachedVerdict>()
     + super::compile_limits::MAX_DIAGNOSTIC_BYTES;
 /// Most bytes the cache holds at its entry capacity.
 #[cfg(test)]
 pub(crate) const VERDICT_CACHE_MAX_BYTES: usize = VERDICT_CAPACITY * VERDICT_ENTRY_MAX_BYTES;
 
+/// Tolerance (1 MiB) when matching a cached `OverMemory` verdict against the
+/// current worker memory cap. Prevents routine ~4 KiB `RssAnon` fluctuations
+/// from missing the cache and re-spawning a compile worker on every repeat.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const OVER_MEMORY_CAP_JITTER: u64 = 1 << 20;
+
+#[derive(Clone, Debug)]
+enum CachedVerdict {
+    Permanent(CompileRefusal),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    OverMemory {
+        max_cap_bytes: u64,
+    },
+}
+
 pub(crate) struct CompileVerdictCache {
     time: DynTimeSource,
-    entries: DashMap<[u8; 32], (CompileRefusal, Instant)>,
+    entries: DashMap<[u8; 32], (CachedVerdict, Instant)>,
     ttl: Duration,
     capacity: usize,
     /// Digest of the limits this cache's entries were recorded under; part of
@@ -96,31 +111,63 @@ impl CompileVerdictCache {
         self.reported.insert(key)
     }
 
-    /// The remembered refusal for `hash`, if one is held and not expired.
+    /// The remembered permanent refusal for `hash`, if one is held and not expired.
     pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<CompileRefusal> {
         let hash = &self.key(hash);
         let now = self.time.now();
-        let hit = self
-            .entries
-            .get(hash)
-            .map(|e| (e.0.clone(), e.1))
-            .filter(|(_, expires)| *expires > now);
-        match hit {
-            Some((refusal, _)) => Some(refusal),
-            None => {
+        let entry = self.entries.get(hash).map(|e| (e.0.clone(), e.1));
+        match entry {
+            Some((CachedVerdict::Permanent(refusal), expires)) if expires > now => Some(refusal),
+            Some((CachedVerdict::OverMemory { .. }, expires)) if expires > now => None,
+            Some(_) => {
                 // Drop an expired entry so it does not occupy capacity.
                 self.entries
                     .remove_if(hash, |_, (_, expires)| *expires <= now);
                 None
             }
+            None => None,
+        }
+    }
+
+    /// Whether `hash` has an unexpired `OverMemory` refusal covering `cap_bytes`.
+    ///
+    /// Monotone with jitter tolerance: a module that ran out of memory at
+    /// `max_cap_bytes` is also refused at any smaller cap and at any cap within
+    /// [`OVER_MEMORY_CAP_JITTER`] above `max_cap_bytes`. A genuinely larger cap
+    /// misses so the worker can re-judge under the extra headroom.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn get_over_memory(
+        &self,
+        hash: &[u8; 32],
+        cap_bytes: u64,
+    ) -> Option<CompileRefusal> {
+        let hash = &self.key(hash);
+        let now = self.time.now();
+        let entry = self.entries.get(hash).map(|e| (e.0.clone(), e.1));
+        match entry {
+            Some((CachedVerdict::OverMemory { max_cap_bytes }, expires)) if expires > now => {
+                (cap_bytes <= max_cap_bytes.saturating_add(OVER_MEMORY_CAP_JITTER))
+                    .then_some(CompileRefusal::OverMemory)
+            }
+            Some((CachedVerdict::Permanent(refusal), expires)) if expires > now => Some(refusal),
+            Some(_) => {
+                self.entries
+                    .remove_if(hash, |_, (_, expires)| *expires <= now);
+                None
+            }
+            None => None,
         }
     }
 
     /// Remember `refusal` for `hash`. Does not extend an existing live entry.
     pub(crate) fn insert(&self, hash: [u8; 32], refusal: CompileRefusal) {
+        debug_assert!(
+            !matches!(refusal, CompileRefusal::OverMemory),
+            "use insert_over_memory for cap-dependent OverMemory refusals"
+        );
         let hash = self.key(&hash);
         let now = self.time.now();
-        if self.entries.len() >= self.capacity {
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&hash) {
             self.evict_oldest(now);
         }
         let expires = now + self.ttl;
@@ -128,10 +175,49 @@ impl CompileVerdictCache {
             .entry(hash)
             .and_modify(|e| {
                 if e.1 <= now {
-                    *e = (refusal.clone(), expires);
+                    *e = (CachedVerdict::Permanent(refusal.clone()), expires);
+                } else if matches!(e.0, CachedVerdict::OverMemory { .. }) {
+                    // Upgrade cap-dependent OverMemory to permanent refusal
+                    // without extending expiry.
+                    e.0 = CachedVerdict::Permanent(refusal.clone());
                 }
             })
-            .or_insert((refusal, expires));
+            .or_insert((CachedVerdict::Permanent(refusal), expires));
+    }
+
+    /// Remember an `OverMemory` refusal observed at `cap_bytes`.
+    ///
+    /// If an unexpired `OverMemory` entry already exists, raises `max_cap_bytes`
+    /// to the larger cap without extending expiry. Never downgrades an existing
+    /// permanent refusal.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn insert_over_memory(&self, hash: [u8; 32], cap_bytes: u64) {
+        let hash = self.key(&hash);
+        let now = self.time.now();
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&hash) {
+            self.evict_oldest(now);
+        }
+        let expires = now + self.ttl;
+        self.entries
+            .entry(hash)
+            .and_modify(|e| {
+                if e.1 <= now {
+                    *e = (
+                        CachedVerdict::OverMemory {
+                            max_cap_bytes: cap_bytes,
+                        },
+                        expires,
+                    );
+                } else if let CachedVerdict::OverMemory { max_cap_bytes } = &mut e.0 {
+                    *max_cap_bytes = (*max_cap_bytes).max(cap_bytes);
+                }
+            })
+            .or_insert((
+                CachedVerdict::OverMemory {
+                    max_cap_bytes: cap_bytes,
+                },
+                expires,
+            ));
     }
 
     fn evict_oldest(&self, now: Instant) {
@@ -280,12 +366,123 @@ mod tests {
     fn the_largest_entry_fits_the_byte_bound() {
         let text = crate::wasm_runtime::engine::compile_limits::bounded_text(&"x".repeat(100_000));
         assert!(
-            32 + std::mem::size_of::<Instant>()
-                + std::mem::size_of::<CompileRefusal>()
-                + text.len()
+            32 + std::mem::size_of::<Instant>() + std::mem::size_of::<CachedVerdict>() + text.len()
                 <= VERDICT_ENTRY_MAX_BYTES,
         );
         const _: () = assert!(VERDICT_CACHE_MAX_BYTES < 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn over_memory_verdict_covers_smaller_caps_and_rss_jitter_but_not_larger_caps() {
+        let time = SharedMockTimeSource::new();
+        let cache = cache(&time, 1000, 16);
+        let h = [9u8; 32];
+        let cap = 500 << 20;
+
+        cache.insert_over_memory(h, cap);
+        // Permanent lookup does not return a cap-dependent OverMemory entry.
+        assert_eq!(cache.get(&h), None);
+        // Same cap hits.
+        assert_eq!(
+            cache.get_over_memory(&h, cap),
+            Some(CompileRefusal::OverMemory)
+        );
+        // Smaller cap hits (less memory cannot fix an OOM).
+        assert_eq!(
+            cache.get_over_memory(&h, 200 << 20),
+            Some(CompileRefusal::OverMemory)
+        );
+        // Routine 4 KiB RSS jitter above recorded cap still hits.
+        assert_eq!(
+            cache.get_over_memory(&h, cap + 4096),
+            Some(CompileRefusal::OverMemory)
+        );
+        // Exact jitter boundary hits; just past jitter boundary misses for re-judgement.
+        assert_eq!(
+            cache.get_over_memory(&h, cap + OVER_MEMORY_CAP_JITTER),
+            Some(CompileRefusal::OverMemory)
+        );
+        assert_eq!(
+            cache.get_over_memory(&h, cap + OVER_MEMORY_CAP_JITTER + 1),
+            None
+        );
+
+        // Recording a higher cap advances max_cap_bytes.
+        let higher = 700 << 20;
+        cache.insert_over_memory(h, higher);
+        assert_eq!(
+            cache.get_over_memory(&h, higher),
+            Some(CompileRefusal::OverMemory)
+        );
+        // Recording a lower cap later must not shrink max_cap_bytes.
+        cache.insert_over_memory(h, 300 << 20);
+        assert_eq!(
+            cache.get_over_memory(&h, higher),
+            Some(CompileRefusal::OverMemory)
+        );
+
+        // Raising max_cap_bytes must NOT extend expiry, and expiry removes the slot.
+        time.advance_time(Duration::from_secs(600));
+        cache.insert_over_memory(h, 800 << 20);
+        time.advance_time(Duration::from_secs(401));
+        assert_eq!(
+            cache.get_over_memory(&h, 800 << 20),
+            None,
+            "OverMemory entry must expire at original TTL"
+        );
+        assert_eq!(cache.len(), 0, "expired OverMemory entry must be removed");
+
+        // Re-inserting after expiry allows a smaller cap.
+        cache.insert_over_memory(h, 250 << 20);
+        assert_eq!(cache.get_over_memory(&h, 800 << 20), None);
+        assert_eq!(
+            cache.get_over_memory(&h, 250 << 20),
+            Some(CompileRefusal::OverMemory)
+        );
+
+        // Upgrading a live OverMemory entry to Permanent preserves expiry and
+        // returns Permanent even for caps well above max_cap_bytes.
+        time.advance_time(Duration::from_secs(500));
+        cache.insert(h, refused());
+        assert_eq!(cache.get(&h), Some(refused()));
+        assert_eq!(cache.get_over_memory(&h, u64::MAX), Some(refused()));
+        // insert_over_memory must never downgrade a live Permanent entry.
+        cache.insert_over_memory(h, 100 << 20);
+        assert_eq!(cache.get(&h), Some(refused()));
+        time.advance_time(Duration::from_secs(501));
+        assert_eq!(
+            cache.get(&h),
+            None,
+            "upgraded Permanent entry must expire at the original OverMemory TTL"
+        );
+
+        // u64::MAX saturation safety.
+        let h_max = [10u8; 32];
+        cache.insert_over_memory(h_max, u64::MAX - 10);
+        assert_eq!(
+            cache.get_over_memory(&h_max, u64::MAX),
+            Some(CompileRefusal::OverMemory)
+        );
+
+        // Full cache: updating an existing oldest entry in place must not
+        // self-evict, extend its expiry, or downgrade a Permanent refusal.
+        let small = self::cache(&time, 100, 4);
+        let oldest = [0u8; 32];
+        small.insert(oldest, refused());
+        for i in 1..4u8 {
+            time.advance_time(Duration::from_secs(10));
+            small.insert([i; 32], refused());
+        }
+        assert_eq!(small.len(), 4);
+        small.insert_over_memory(oldest, 128 << 20);
+        assert_eq!(
+            small.get(&oldest),
+            Some(refused()),
+            "in-place update on a full cache must not self-evict or downgrade Permanent"
+        );
+        // Must still expire at its original t = 100 (currently t = 30, advance 71s).
+        time.advance_time(Duration::from_secs(71));
+        assert_eq!(small.get(&oldest), None);
     }
 
     /// The cache never holds more than its entry capacity, however many

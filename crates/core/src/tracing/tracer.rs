@@ -250,6 +250,19 @@ fn parse_log_dir_max_bytes(raw: Option<&str>) -> u64 {
     }
 }
 
+/// Compute the age-retention cutoff safely even when the system clock is unset
+/// or near the platform's minimum `SystemTime` (for example, embedded devices
+/// or uninitialized Windows RTC before NTP sync). Returning `None` on
+/// underflow skips the age pass without panicking (and without clamping to a
+/// future timestamp like `UNIX_EPOCH` that would delete pre-epoch logs) while
+/// still letting the byte-cap pass bound log disk usage.
+fn retention_cutoff(
+    now: std::time::SystemTime,
+    retention: std::time::Duration,
+) -> Option<std::time::SystemTime> {
+    now.checked_sub(retention)
+}
+
 /// Prune the log directory. The single pruning authority for the two
 /// rolling appenders (see the `max_log_files` note in `init_tracer`).
 ///
@@ -259,7 +272,7 @@ fn cleanup_old_logs(log_dir: &std::path::Path) {
     use std::time::{Duration, SystemTime};
 
     let retention = Duration::from_secs(LOG_RETENTION_HOURS * 3600);
-    let cutoff = SystemTime::now() - retention;
+    let cutoff = retention_cutoff(SystemTime::now(), retention);
     let max_bytes = parse_log_dir_max_bytes(log_dir_max_bytes_env().as_deref());
 
     let Ok(entries) = std::fs::read_dir(log_dir) else {
@@ -393,7 +406,7 @@ fn live_file_indices(files: &[LogFile]) -> Vec<usize> {
 /// the GC gains nothing and the node loses the rest of that hour's logs.
 /// It would reintroduce precisely the bug this function exists to fix.
 /// Do not add one.
-fn prune_log_files(mut files: Vec<LogFile>, cutoff: std::time::SystemTime, max_bytes: u64) {
+fn prune_log_files(mut files: Vec<LogFile>, cutoff: Option<std::time::SystemTime>, max_bytes: u64) {
     // Sorting is load-bearing, not cosmetic: `live_file_indices` reads
     // the live file off the END of each family's run, and the size pass
     // walks this order to delete oldest-first. `cleanup_old_logs` feeds
@@ -416,11 +429,11 @@ fn prune_log_files(mut files: Vec<LogFile>, cutoff: std::time::SystemTime, max_b
     // Computed once, on the full set, and honoured by both passes below.
     let live = live_file_indices(&files);
 
-    // Pass 1 — age.
+    // Pass 1: age (skipped when `cutoff` is `None`, e.g. clock underflow).
     let mut retained: Vec<usize> = Vec::with_capacity(files.len());
     let mut retained_bytes: u64 = 0;
     for (idx, file) in files.iter().enumerate() {
-        if !live.contains(&idx) && file.modified < cutoff {
+        if !live.contains(&idx) && cutoff.is_some_and(|c| file.modified < c) {
             if let Err(e) = std::fs::remove_file(&file.path) {
                 eprintln!(
                     "Failed to remove old log file {}: {}",
@@ -1630,10 +1643,9 @@ mod cleanup_tests {
         }
     }
 
-    /// Run only the size pass, by giving the age pass a cutoff nothing
-    /// can be older than.
+    /// Run only the size pass, by skipping the age pass (`cutoff = None`).
     fn size_pass_only(files: Vec<LogFile>, max_bytes: u64) {
-        prune_log_files(files, SystemTime::UNIX_EPOCH, max_bytes);
+        prune_log_files(files, None, max_bytes);
     }
 
     /// Regression for issue #4251: when log volume blows past the
@@ -2452,5 +2464,68 @@ mod cleanup_tests {
         assert!(!oldest.exists(), "oldest file must be pruned by the loop");
         assert!(!middle.exists(), "middle file must be pruned by the loop");
         assert!(live.exists(), "live (newest) file must be preserved");
+    }
+
+    #[test]
+    fn retention_cutoff_does_not_panic_when_clock_is_near_unix_epoch() {
+        use super::{LOG_RETENTION_HOURS, retention_cutoff};
+
+        let retention = Duration::from_secs(LOG_RETENTION_HOURS * 3600);
+        let near_epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+
+        // Must not panic when now < UNIX_EPOCH + retention or when subtraction
+        // underflows SystemTime's minimum representable timestamp.
+        let cutoff = retention_cutoff(near_epoch, retention);
+        assert!(cutoff.is_none_or(|c| c <= SystemTime::UNIX_EPOCH));
+        assert_eq!(
+            retention_cutoff(near_epoch, Duration::MAX),
+            None,
+            "underflowing subtraction must return None without panicking"
+        );
+
+        // Normal clock subtracts retention accurately.
+        let normal = SystemTime::UNIX_EPOCH + retention + Duration::from_secs(1234);
+        assert_eq!(
+            retention_cutoff(normal, retention),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1234))
+        );
+
+        // Passing `None` (underflow) to prune_log_files skips the age pass
+        // even for pre-epoch files while still enforcing the byte cap.
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("freenet.1970-01-01-00.log");
+        let live = dir.path().join("freenet.1970-01-01-01.log");
+        let older_ts = SystemTime::UNIX_EPOCH
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        write_with_mtime(&older, 4096, older_ts);
+        write_with_mtime(&live, 4096, near_epoch);
+
+        let files = vec![
+            LogFile {
+                path: older.clone(),
+                modified: older_ts,
+                size: 4096,
+                family: LogFamily::Main,
+            },
+            LogFile {
+                path: live.clone(),
+                modified: near_epoch,
+                size: 4096,
+                family: LogFamily::Main,
+            },
+        ];
+        // Generous byte cap with `cutoff = None`: age pass must not delete even pre-epoch files.
+        prune_log_files(files.clone(), None, 1024 * 1024);
+        assert!(older.exists());
+        assert!(live.exists());
+
+        // Tight byte cap still prunes the older file when `cutoff = None`.
+        prune_log_files(files, None, 4096);
+        assert!(
+            !older.exists(),
+            "byte-cap pass must still enforce max_bytes"
+        );
+        assert!(live.exists(), "live file must still be spared");
     }
 }
