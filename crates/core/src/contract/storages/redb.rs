@@ -3433,12 +3433,25 @@ mod tests {
         let key = make_test_key();
         let code_hash: [u8; 32] = **key.code_hash();
 
-        // Seed existing metadata as a genuine GET from long ago with local_client_access = true.
+        // 1. Storing a brand-new key (`existing == None`) initializes metadata
+        //    with fresh `last_access_ms > 0`, `access_type == 1` (Put),
+        //    matching `size_bytes` and `code_hash`, and `local_client_access == false`.
+        db.store(key, WrappedState::new(vec![0x11u8; 32]))
+            .await
+            .unwrap();
+        let fresh = db.get_hosting_metadata(&key).unwrap().unwrap();
+        assert!(fresh.last_access_ms > 0);
+        assert_eq!(fresh.access_type, 1);
+        assert_eq!(fresh.size_bytes, 32);
+        assert_eq!(fresh.code_hash, code_hash);
+        assert!(!fresh.local_client_access);
+
+        // 2. Seed existing metadata as a genuine GET from long ago with local_client_access = true.
         let seeded = HostingMetadata::new(42_000, 0, 16, code_hash, true);
         db.store_hosting_metadata(&key, seeded).unwrap();
 
-        // A subsequent state write (e.g. UPDATE merge) updates size_bytes
-        // without clobbering last_access_ms, access_type, or local_client_access.
+        // 3. A subsequent state write (e.g. UPDATE merge) updates size_bytes
+        //    without clobbering last_access_ms, access_type, or local_client_access.
         db.store(key, WrappedState::new(vec![0xAAu8; 128]))
             .await
             .unwrap();

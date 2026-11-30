@@ -6311,28 +6311,33 @@ impl Ring {
         // broadcast capacity is shed even while UNDER the byte budget (the
         // byte-gated sweep alone never fires for a tiny-state storm contract).
         let cost_axes = self.hosting_cost_pressure_axes();
-        // Idle-TTL eviction: snapshot connected peer locations BEFORE acquiring
-        // `hosting_cache.write()` (strict lock ordering). Fail closed (0 closer
-        // co-hosts) if own location or OpManager is not yet available.
-        let own_loc = self.connection_manager.get_stored_location();
+        // Idle-TTL eviction: derive our own location from `own_location().location()`
+        // (address-derived, matching `is_subscription_root`, `PutHopCtx::new`, and
+        // what connected neighbors store for us via `Location::from_address`) so
+        // cross-peer proximity ordering agrees across configured-location or
+        // observed-address transitions. Fail closed (empty quorum set) if own
+        // address or OpManager is not yet available. The quorum callback runs
+        // OUTSIDE `hosting_cache.write()`, taking at most `P` brief DashMap reads.
+        let own_loc = self.connection_manager.own_location().location();
         let own_pub_key = self.connection_manager.pub_key.clone();
-        let idle_peer_ctx = own_loc.and_then(|my_loc| {
-            let op_manager = self.upgrade_op_manager()?;
-            let connected_peers = self.connection_manager.connected_peer_locations_and_keys();
-            Some((my_loc, op_manager, connected_peers))
-        });
         self.hosting_manager
-            .sweep_expired_hosting_with_cost_and_idle(&cost_axes, |key| {
-                let Some((my_loc, op_manager, connected_peers)) = idle_peer_ctx.as_ref() else {
-                    return 0;
+            .sweep_expired_hosting_with_cost_and_idle(&cost_axes, |candidates| {
+                let Some(my_loc) = own_loc else {
+                    return std::collections::HashSet::new();
                 };
-                count_closer_co_hosts(
-                    key,
-                    *my_loc,
-                    own_pub_key.as_ref(),
-                    connected_peers,
-                    |pk, id| op_manager.neighbor_hosting.neighbor_hosts_contract(pk, id),
-                )
+                let Some(op_manager) = self.upgrade_op_manager() else {
+                    return std::collections::HashSet::new();
+                };
+                let connected_peers = self.connection_manager.connected_peer_locations_and_keys();
+                op_manager
+                    .neighbor_hosting
+                    .contracts_with_closer_co_host_quorum(
+                        candidates,
+                        my_loc,
+                        own_pub_key.as_ref(),
+                        &connected_peers,
+                        hosting::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION,
+                    )
             })
     }
 
@@ -8069,43 +8074,6 @@ pub mod put_cost_pick_hook {
             .get(window.min(by_dist.len()).checked_sub(1)?)
             .copied()
     }
-}
-
-/// Count how many connected peers in `connected_peers` are strictly closer to
-/// `contract_key` than `(own_loc, own_pub_key)` under the strict total order
-/// `(distance, pub_key)` and currently advertise hosting `contract_key`.
-///
-/// Short-circuits once `hosting::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION` is
-/// reached, and filters by ring proximity before calling `neighbor_hosts` so
-/// farther peers never touch the `NeighborHostingManager` map.
-fn count_closer_co_hosts<F>(
-    contract_key: &ContractKey,
-    own_loc: Location,
-    own_pub_key: &TransportPublicKey,
-    connected_peers: &[(Location, TransportPublicKey)],
-    neighbor_hosts: F,
-) -> usize
-where
-    F: Fn(&TransportPublicKey, &ContractInstanceId) -> bool,
-{
-    let contract_loc = Location::from(contract_key);
-    let own_dist = own_loc.distance(contract_loc);
-    let mut count = 0usize;
-    for (peer_loc, peer_pk) in connected_peers {
-        if peer_pk == own_pub_key {
-            continue;
-        }
-        let peer_dist = peer_loc.distance(contract_loc);
-        let strictly_closer = peer_dist < own_dist
-            || (peer_dist == own_dist && peer_pk.as_bytes() < own_pub_key.as_bytes());
-        if strictly_closer && neighbor_hosts(peer_pk, contract_key.id()) {
-            count += 1;
-            if count >= hosting::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION {
-                return count;
-            }
-        }
-    }
-    count
 }
 
 #[cfg(test)]
@@ -11889,7 +11857,9 @@ mod cost_pressure_seam_tests {
     }
 
     #[test]
-    fn count_closer_co_hosts_enforces_strict_total_order_preventing_mutual_eviction() {
+    fn closer_co_host_quorum_enforces_strict_total_order_including_epsilon_and_wraparound() {
+        use crate::message::NeighborHostingMessage;
+        use crate::node::neighbor_hosting::{NeighborHostingManager, is_strictly_closer_peer};
         use crate::ring::Location;
         use crate::transport::TransportPublicKey;
 
@@ -11898,46 +11868,95 @@ mod cost_pressure_seam_tests {
         let loc_offset =
             |delta: f64| Location::new((contract_loc.as_f64() + delta).rem_euclid(1.0));
 
-        // 3 peers A < B < C ordered strictly by distance to contract_loc.
+        // 1. 3 peers A < B < C strictly ordered by distance; all advertise `key`.
         let pk_a = TransportPublicKey::from_bytes([1u8; 32]);
         let pk_b = TransportPublicKey::from_bytes([2u8; 32]);
         let pk_c = TransportPublicKey::from_bytes([3u8; 32]);
+        let nh = NeighborHostingManager::new();
+        for pk in [&pk_a, &pk_b, &pk_c] {
+            let _ = nh.handle_message(
+                pk,
+                NeighborHostingMessage::HostingStateResponse {
+                    contracts: vec![*key.id()],
+                },
+            );
+        }
         let peers = [
             (loc_offset(0.01), pk_a.clone()),
             (loc_offset(0.05), pk_b.clone()),
             (loc_offset(0.20), pk_c.clone()),
         ];
-
-        // All 3 peers advertise hosting `key`.
-        let hosts_all =
-            |_: &TransportPublicKey, _: &freenet_stdlib::prelude::ContractInstanceId| true;
-        assert_eq!(
-            super::count_closer_co_hosts(&key, peers[0].0, &pk_a, &peers, hosts_all),
-            0,
-            "closest anchor peer A must see 0 closer co-hosts and never idle-evict"
+        assert!(
+            nh.contracts_with_closer_co_host_quorum(&[key], peers[0].0, &pk_a, &peers, 2)
+                .is_empty(),
+            "closest anchor A must never reach quorum 2"
         );
+        assert!(
+            nh.contracts_with_closer_co_host_quorum(&[key], peers[1].0, &pk_b, &peers, 2)
+                .is_empty(),
+            "second-closest anchor B sees only 1 closer co-host"
+        );
+        assert!(
+            nh.contracts_with_closer_co_host_quorum(&[key], peers[2].0, &pk_c, &peers, 2)
+                .contains(&key),
+            "farther transit peer C sees 2 strictly closer co-hosts"
+        );
+
+        // Non-hosting closer peers must NOT count toward quorum.
+        let key_unadvertised = wiring_key(78);
+        assert!(
+            nh.contracts_with_closer_co_host_quorum(
+                &[key_unadvertised],
+                peers[2].0,
+                &pk_c,
+                &peers,
+                2
+            )
+            .is_empty()
+        );
+
+        // 2. Epsilon / 1-ULP distance regression (Distance::eq vs Distance::cmp):
+        //    3 peers within f64::EPSILON of each other, with reverse pubkey order
+        //    (pk_a < pk_b < pk_c while dist_c < dist_b < dist_a). Under the buggy
+        //    Distance::eq check, ALL 3 saw count == 2 and mutually evicted.
+        //    Under exact Distance::cmp, at most 1 peer may reach quorum 2!
+        let c_loc = Location::new(0.05);
+        let loc_c = Location::new(0.15);
+        let loc_b = Location::new(f64::from_bits(0.15_f64.to_bits() + 1));
+        let loc_a = Location::new(f64::from_bits(0.15_f64.to_bits() + 2));
+        // Confirm distances differ by < f64::EPSILON (triggering Distance::eq == true).
+        assert!(
+            (loc_a.distance(c_loc).as_f64() - loc_c.distance(c_loc).as_f64()).abs() < f64::EPSILON
+        );
+        let eps_peers = [
+            (loc_a, pk_a.clone()),
+            (loc_b, pk_b.clone()),
+            (loc_c, pk_c.clone()),
+        ];
+        let eps_counts: Vec<usize> = eps_peers
+            .iter()
+            .map(|(own_l, own_pk)| {
+                eps_peers
+                    .iter()
+                    .filter(|(pl, ppk)| is_strictly_closer_peer(c_loc, *own_l, own_pk, *pl, ppk))
+                    .count()
+            })
+            .collect();
         assert_eq!(
-            super::count_closer_co_hosts(&key, peers[1].0, &pk_b, &peers, hosts_all),
+            eps_counts.iter().filter(|&&c| c >= 2).count(),
             1,
-            "second-closest anchor peer B must see only 1 closer co-host (< quorum 2)"
-        );
-        assert_eq!(
-            super::count_closer_co_hosts(&key, peers[2].0, &pk_c, &peers, hosts_all),
-            2,
-            "farther transit peer C sees >= 2 strictly closer co-hosts and may idle-evict"
+            "strict total order within f64::EPSILON must allow at most 1 of 3 peers to see >= 2 closer peers: {eps_counts:?}"
         );
 
-        // Exact equal-distance tiebreak uses pubkey bytes asymmetrically:
-        // pk_a < pk_b => B sees A as closer (1), A sees B as NOT closer (0).
-        let eq_loc = loc_offset(0.10);
-        let eq_peers = [(eq_loc, pk_a.clone()), (eq_loc, pk_b.clone())];
-        assert_eq!(
-            super::count_closer_co_hosts(&key, eq_loc, &pk_a, &eq_peers, hosts_all),
-            0
-        );
-        assert_eq!(
-            super::count_closer_co_hosts(&key, eq_loc, &pk_b, &eq_peers, hosts_all),
-            1
+        // 3. 0.0 / 1.0 wrap-around symmetry (0.05 +/- 0.10 -> 0.15 vs 0.95):
+        //    exactly one of (A closer than B, B closer than A) must hold.
+        let wrap_a = Location::new(0.15);
+        let wrap_b = Location::new(0.95);
+        let a_sees_b = is_strictly_closer_peer(c_loc, wrap_a, &pk_a, wrap_b, &pk_b);
+        let b_sees_a = is_strictly_closer_peer(c_loc, wrap_b, &pk_b, wrap_a, &pk_a);
+        assert_ne!(
+            a_sees_b, b_sees_a,
+            "wrap-around pair must be strictly asymmetric (never mutual)"
         );
     }
 
@@ -11947,6 +11966,7 @@ mod cost_pressure_seam_tests {
         use std::time::Duration;
 
         use crate::message::NeighborHostingMessage;
+        use crate::node::neighbor_hosting::is_strictly_closer_peer;
         use crate::ring::Location;
         use crate::transport::TransportPublicKey;
 
@@ -11955,30 +11975,79 @@ mod cost_pressure_seam_tests {
         let key_farther_only = wiring_key(102);
         let key_one_closer = wiring_key(103);
 
-        // Place our node at distance 0.25 from key_shed's location, and pick
-        // explicit peer locations strictly closer or farther for each contract.
-        let loc_shed = Location::from(&key_shed);
-        let my_loc = Location::new((loc_shed.as_f64() + 0.25).rem_euclid(1.0));
+        // Own address determines own_location().location() (matching routing and
+        // what connected neighbors store for us).
+        let own_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_000);
         op_manager
             .ring
             .connection_manager
-            .update_location(Some(my_loc));
+            .set_own_addr_local_for_test(own_addr);
+        let my_loc = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own_addr sets address-derived location");
+        let own_pk = op_manager.ring.connection_manager.pub_key.clone();
 
-        let closer1_loc = Location::new((loc_shed.as_f64() + 0.01).rem_euclid(1.0));
-        let closer2_loc = Location::new((loc_shed.as_f64() + 0.02).rem_euclid(1.0));
-        let farther1_loc =
-            Location::new((Location::from(&key_farther_only).as_f64() + 0.49).rem_euclid(1.0));
-        let farther2_loc =
-            Location::new((Location::from(&key_farther_only).as_f64() + 0.48).rem_euclid(1.0));
+        // Pick peer locations explicitly relative to EACH contract's own location
+        // and verify exact closer-co-host counts (2, 1, 0) non-vacuously.
+        let loc_shed = Location::from(&key_shed);
+        let loc_farther = Location::from(&key_farther_only);
+        let loc_one = Location::from(&key_one_closer);
+
+        let closer1_shed_loc = Location::new((loc_shed.as_f64() + 0.001).rem_euclid(1.0));
+        let closer2_shed_loc = Location::new((loc_shed.as_f64() + 0.002).rem_euclid(1.0));
+        let closer_one_loc = Location::new((loc_one.as_f64() + 0.001).rem_euclid(1.0));
+        let farther1_loc = Location::new((loc_farther.as_f64() + 0.49).rem_euclid(1.0));
+        let farther2_loc = Location::new((loc_farther.as_f64() + 0.48).rem_euclid(1.0));
 
         let pk_c1 = TransportPublicKey::from_bytes([10u8; 32]);
         let pk_c2 = TransportPublicKey::from_bytes([11u8; 32]);
+        let pk_one = TransportPublicKey::from_bytes([14u8; 32]);
         let pk_f1 = TransportPublicKey::from_bytes([12u8; 32]);
         let pk_f2 = TransportPublicKey::from_bytes([13u8; 32]);
 
+        assert!(is_strictly_closer_peer(
+            loc_shed,
+            my_loc,
+            own_pk.as_ref(),
+            closer1_shed_loc,
+            &pk_c1
+        ));
+        assert!(is_strictly_closer_peer(
+            loc_shed,
+            my_loc,
+            own_pk.as_ref(),
+            closer2_shed_loc,
+            &pk_c2
+        ));
+        assert!(is_strictly_closer_peer(
+            loc_one,
+            my_loc,
+            own_pk.as_ref(),
+            closer_one_loc,
+            &pk_one
+        ));
+        assert!(!is_strictly_closer_peer(
+            loc_farther,
+            my_loc,
+            own_pk.as_ref(),
+            farther1_loc,
+            &pk_f1
+        ));
+        assert!(!is_strictly_closer_peer(
+            loc_farther,
+            my_loc,
+            own_pk.as_ref(),
+            farther2_loc,
+            &pk_f2
+        ));
+
         for (idx, (loc, pk)) in [
-            (closer1_loc, pk_c1.clone()),
-            (closer2_loc, pk_c2.clone()),
+            (closer1_shed_loc, pk_c1.clone()),
+            (closer2_shed_loc, pk_c2.clone()),
+            (closer_one_loc, pk_one.clone()),
             (farther1_loc, pk_f1.clone()),
             (farther2_loc, pk_f2.clone()),
         ]
@@ -11993,19 +12062,30 @@ mod cost_pressure_seam_tests {
                     .add_connection(loc, addr, pk, false)
             );
         }
+        // Verify connected_peer_locations_and_keys excludes self and deduplicates.
+        let snap = op_manager
+            .ring
+            .connection_manager
+            .connected_peer_locations_and_keys();
+        assert_eq!(snap.len(), 5);
+        assert!(snap.iter().all(|(_, pk)| pk != own_pk.as_ref()));
 
-        // closer1 & closer2 advertise key_shed; only closer1 advertises key_one_closer;
-        // only farther1 & farther2 advertise key_farther_only.
         let _ = op_manager.neighbor_hosting.handle_message(
             &pk_c1,
             NeighborHostingMessage::HostingStateResponse {
-                contracts: vec![*key_shed.id(), *key_one_closer.id()],
+                contracts: vec![*key_shed.id()],
             },
         );
         let _ = op_manager.neighbor_hosting.handle_message(
             &pk_c2,
             NeighborHostingMessage::HostingStateResponse {
                 contracts: vec![*key_shed.id()],
+            },
+        );
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_one,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_one_closer.id()],
             },
         );
         let _ = op_manager.neighbor_hosting.handle_message(
@@ -12029,17 +12109,37 @@ mod cost_pressure_seam_tests {
                 crate::ring::hosting::HostingCause::Other,
             );
         }
+        // Bump state_generation via production commit_state_write and verify the
+        // non-zero generation propagates through idle-TTL eviction!
+        op_manager.ring.commit_state_write(&key_shed, 1024);
+        let expected_gen = op_manager.ring.state_generation(&key_shed);
+        assert_eq!(expected_gen, 1);
 
-        // Advance past IDLE_CONTRACT_TTL (and startup grace) and run the real sweep.
+        // Advance past IDLE_CONTRACT_TTL (and startup grace).
         tokio::time::advance(crate::ring::hosting::IDLE_CONTRACT_TTL + Duration::from_secs(60))
             .await;
+
+        // Fail-closed when own_addr is unset: sweep arms nothing and evicts nothing.
+        op_manager.ring.connection_manager.clear_own_addr_for_test();
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
+
+        // Sweep 1 arms the quorum confirmation window without evicting yet.
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key_shed));
+
+        // Sweep 2 after IDLE_QUORUM_CONFIRMATION_WINDOW evicts ONLY `key_shed`
+        // with its exact non-zero write_generation.
+        tokio::time::advance(crate::ring::hosting::IDLE_QUORUM_CONFIRMATION_WINDOW).await;
         let sweep = op_manager.ring.sweep_expired_hosting();
 
-        let expired_keys: Vec<_> = sweep.expired.iter().map(|(k, _)| *k).collect();
         assert_eq!(
-            expired_keys,
-            vec![key_shed],
-            "only the idle contract with >= 2 strictly closer connected co-hosts may be evicted"
+            sweep.expired,
+            vec![(key_shed, expected_gen)],
+            "only the idle contract with >= 2 confirmed strictly closer co-hosts may be evicted, carrying its write_generation"
         );
         assert!(sweep.evicted_in_use_teardown.is_empty());
         assert!(!op_manager.ring.is_hosting_contract(&key_shed));
@@ -13324,7 +13424,7 @@ mod hosting_stats_mirror_source_tests {
         let norm = strip_comments_and_normalize(body);
 
         // The mirror reads every stat off one binding. Anchoring on it gives a
-        // directed failure if the read moves, instead of 19 confusing ones.
+        // directed failure if the read moves, instead of 20 confusing ones.
         assert!(
             norm.contains("let hosting = ring.hosting_manager.hosting_cache_stats();"),
             "emit_router_snapshot_telemetry must bind the hosting stats as \

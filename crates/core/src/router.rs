@@ -655,10 +655,6 @@ pub(crate) struct RouterSnapshotInfo {
     /// contracts. Populated by `Ring` on the snapshot cadence. `None` until the
     /// ring is built. Per-node aggregate scalar.
     pub hosting_cost_evictions_total: Option<u64>,
-    /// Idle-contract TTL eviction counter: monotonic count of zero-subscriber
-    /// idle contracts shed under closer co-host quorum independently of byte or
-    /// resident pressure. Populated by `Ring` on the snapshot cadence.
-    pub hosting_idle_ttl_evictions_total: Option<u64>,
     /// Resident-overhead pressure axis (#5325, #5647), populated by `Ring` from
     /// the `HostingManager` on the snapshot cadence. This is the SECOND,
     /// independent eviction pressure: `hosting_budget_bytes` /
@@ -1407,6 +1403,12 @@ pub(crate) struct RouterSnapshotInfo {
     pub relay_get_overload_not_found_total: Option<u64>,
     #[serde(default)]
     pub put_finalized_local_after_forward_failure_total: Option<u64>,
+    /// Idle-contract TTL eviction counter: monotonic count of zero-subscriber
+    /// idle contracts shed under closer co-host quorum independently of byte or
+    /// resident pressure. Appended last with `serde(default)` for wire and
+    /// snapshot compatibility. Populated by `Ring` on the snapshot cadence.
+    #[serde(default)]
+    pub hosting_idle_ttl_evictions_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
