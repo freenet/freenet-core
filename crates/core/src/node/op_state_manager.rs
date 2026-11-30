@@ -6923,7 +6923,13 @@ mod tests {
 
         // 1. Without contract_code_dir: handler Miss, and handler Overloaded
         // when relay lane is saturated (exercising `queue_full_response_for`).
-        let own_addr = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        // Use a dedicated per-test own_addr (not the default 127.0.0.1:12000)
+        // + RAII SaturateGuard so parallel tests never interfere.
+        let own_addr: SocketAddr = ([127, 0, 0, 1], 29701).into();
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
         let absent_hash = CodeHash::new([0xEE; 32]);
         assert!(matches!(
             op_manager
@@ -6931,14 +6937,15 @@ mod tests {
                 .await,
             LocalCodeLookup::Miss
         ));
-        crate::operations::relay_admission::sim_overload::saturate(own_addr);
-        assert!(matches!(
-            op_manager
-                .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
-                .await,
-            LocalCodeLookup::Overloaded
-        ));
-        crate::operations::relay_admission::sim_overload::unsaturate(own_addr);
+        {
+            let _sat = crate::operations::relay_admission::sim_overload::saturate_guard(own_addr);
+            assert!(matches!(
+                op_manager
+                    .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                    .await,
+                LocalCodeLookup::Overloaded
+            ));
+        }
 
         // 2. Cache entry with mismatched stored hash is invalidated on lookup.
         let valid_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -6977,7 +6984,9 @@ mod tests {
             .await
         {
             LocalCodeLookup::Hit(loaded) => assert_eq!(loaded.data(), valid_code.data()),
-            other => panic!("expected Hit from disk offload, got {other:?}"),
+            other @ (LocalCodeLookup::Miss | LocalCodeLookup::Overloaded) => {
+                panic!("expected Hit from disk offload, got {other:?}")
+            }
         }
         assert!(
             op_manager.contract_code_cache.get(&valid_hash).is_some(),

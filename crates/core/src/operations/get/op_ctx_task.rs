@@ -16232,6 +16232,39 @@ mod code_hash_first_get_tests {
             other => panic!("expected ResponseCodeHash for >= 0.2.169 peer, got {other:?}"),
         }
 
+        // Non-WASM synthetic contract must fall back to legacy GetMsg::Response even
+        // for a >= 0.2.169-capable peer so relays never send uncacheable ResponseCodeHash.
+        let non_wasm_code = Arc::new(ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        let non_wasm_container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            WrappedContract::new(non_wasm_code, Parameters::from(vec![2])),
+        ));
+        let non_wasm_key = non_wasm_container.key();
+        let tx_non_wasm = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &MockNetworkBridge::new(),
+            tx_non_wasm,
+            *non_wasm_key.id(),
+            capable_addr,
+            false,
+            non_wasm_key,
+            WrappedState::new(vec![4, 5, 6]),
+            Some(non_wasm_container),
+            2,
+        )
+        .await
+        .expect("non-wasm legacy fallback succeeds");
+        let (_cb, sent_non_wasm, target_non_wasm) = rx.recv().await.expect("non-wasm msg");
+        assert_eq!(target_non_wasm, Some(capable_addr));
+        assert!(
+            matches!(
+                sent_non_wasm,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response { id, .. }))
+                    if id == tx_non_wasm
+            ),
+            "non-WASM contract must emit legacy GetMsg::Response, got {sent_non_wasm:?}"
+        );
+
         // Pre-floor (0.2.168) peer must receive legacy GetMsg::Response with full contract.
         let tx_old = Transaction::new::<GetMsg>();
         relay_send_found(
@@ -16841,7 +16874,7 @@ mod code_hash_first_get_tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn resolve_originator_and_relay_code_hash_streaming_retry_and_exhaustion() {
-        let (op_manager, mut rx, peers, _guards, _store) =
+        let (op_manager, rx, peers, _guards, store) =
             op_manager_with_peers_and_store("code-hash-resolve-steps", 2).await;
         let peer0_addr = peers[0].socket_addr().unwrap();
         let (_c, key, code) = clean_contract(63);
@@ -16893,7 +16926,15 @@ mod code_hash_first_get_tests {
                 assert_eq!(out_c.key(), key);
                 assert_eq!(hop_count, 4);
             }
-            _ => panic!("expected InlineFound"),
+            AttemptOutcome::Terminal(
+                Terminal::InlineFound { contract: None, .. }
+                | Terminal::Streaming { .. }
+                | Terminal::InlineCodeHash { .. }
+                | Terminal::StreamingCodeHash { .. }
+                | Terminal::LocalCompletion,
+            )
+            | AttemptOutcome::Retry
+            | AttemptOutcome::Unexpected => panic!("expected InlineFound with contract"),
         }
 
         // 2. `resolve_originator_code_hash`: StreamingCodeHash happy path caches locally.
@@ -16956,6 +16997,10 @@ mod code_hash_first_get_tests {
             CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming { .. }))
         ));
         assert!(assembly.error.is_none());
+        assert!(
+            store.lock().is_some(),
+            "StreamingCodeHash happy path must store state in local store"
+        );
 
         // 3. Failure with retry budget remaining -> Retry, sets `failed_header`, mints fresh tx.
         let prev_tx = attempt_tx;
@@ -17077,38 +17122,34 @@ mod code_hash_first_get_tests {
         ));
         assert!(bridge.sent_streams().is_empty());
 
-        // Overloaded contract handler (sim_overload -> LocalCodeLookup::Overloaded)
-        // also replies CodeResponse { code: None }.
-        let (op_overloaded, mut rx_ov, peers_ov, _guards_ov) =
-            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
-                "code-hash-resp-overload",
-                1,
-            )
-            .await;
-        let ov_own = op_overloaded
-            .ring
-            .connection_manager
-            .get_own_addr()
-            .unwrap();
-        let ov_peer = peers_ov[0].socket_addr().unwrap();
-        crate::operations::relay_admission::sim_overload::saturate(ov_own);
+        // Non-vacuous relay_driver_admission overload refusal: even when the
+        // requested code IS cached locally, exhausting `peer_addr`'s per-source
+        // admission cap forces `CodeResponse { code: None }` without spawning.
+        let (_c, cached_key, cached_code) = clean_contract(88);
+        op_manager.cache_recent_code(cached_code);
+        let mut held_permits = Vec::new();
+        while let Ok(p) = op_manager
+            .relay_driver_admission
+            .try_admit_logged(peer_addr, "fill_test")
+        {
+            held_permits.push(p);
+        }
         let tx_ov = Transaction::new::<GetMsg>();
         start_code_fetch_responder(
-            op_overloaded,
+            op_manager.clone(),
             MockNetworkBridge::new(),
             tx_ov,
-            CodeHash::new([0xCC; 32]),
-            ov_peer,
+            *cached_key.code_hash(),
+            peer_addr,
         )
         .await
         .unwrap();
-        let (_cb, msg, target) =
-            tokio::time::timeout(std::time::Duration::from_secs(1), rx_ov.recv())
-                .await
-                .expect("overload reply timeout")
-                .expect("overload reply");
-        crate::operations::relay_admission::sim_overload::unsaturate(ov_own);
-        assert_eq!(target, Some(ov_peer));
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("admission overload reply timeout")
+            .expect("admission overload reply");
+        drop(held_permits);
+        assert_eq!(target, Some(peer_addr));
         assert!(matches!(
             msg,
             NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {

@@ -2432,7 +2432,11 @@ async fn try_forward_put_code_hash(
     {
         return CodeHashForwardOutcome::FallbackToFull;
     }
-    if crate::contract::wasm_is_valid_without_debug_sections(contract.data()).is_err() {
+    if !matches!(
+        contract,
+        ContractContainer::Wasm(ContractWasmAPIVersion::V1(_))
+    ) || crate::contract::wasm_is_valid_without_debug_sections(contract.data()).is_err()
+    {
         return CodeHashForwardOutcome::FallbackToFull;
     }
 
@@ -17818,6 +17822,35 @@ mod relay_probe_admission_tests {
             "streaming-threshold fallback must send zero RequestCodeHash"
         );
 
+        // 1b. Non-WASM synthetic contract falls back to full PUT even for a 0.2.169-capable peer.
+        let non_wasm_code = Arc::new(ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        let non_wasm_contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            WrappedContract::new(non_wasm_code, params.clone()),
+        ));
+        let out_non_wasm = try_forward_put_code_hash(
+            &op_manager,
+            Transaction::new::<PutMsg>(),
+            non_wasm_contract.key(),
+            &non_wasm_contract,
+            &RelatedContracts::new(),
+            &WrappedState::new(vec![1, 2, 3]),
+            5,
+            &HashSet::new(),
+            &capable_peer,
+            capable_addr,
+            own_addr,
+            false,
+        )
+        .await;
+        assert!(matches!(
+            out_non_wasm,
+            CodeHashForwardOutcome::FallbackToFull
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "non-WASM contract must fall back to legacy PUT without sending RequestCodeHash"
+        );
+
         // 2. Originator loopback receiving PeerDisconnected keeps stamped hop intact
         // and does NOT emit PUT_FORWARD_UNDELIVERED_CAUSE.
         let small_state = WrappedState::new(vec![1, 2, 3]);
@@ -17866,11 +17899,16 @@ mod relay_probe_admission_tests {
         // 3. Handler overload (`LocalCodeLookup::Overloaded`) in `start_relay_put_code_hash`
         // replies `PUT_RELAY_OVERLOADED_CAUSE` (NOT `NeedCode`), exercising
         // `queue_full_response_for(&FetchCodeByHash)` -> `NoEvHandlerResponse`.
+        // Use a dedicated per-test own_addr + RAII SaturateGuard for parallel-test isolation.
         let (op_ov, mut rx_ov, peers_ov, _guards_ov) =
             op_manager_with_peers("code-hash-put-overload", 1).await;
-        let ov_own = op_ov.ring.connection_manager.get_own_addr().unwrap();
+        let ov_own: SocketAddr = ([127, 0, 0, 1], 29702).into();
+        op_ov
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(ov_own);
         let ov_addr = peers_ov[0].socket_addr().unwrap();
-        crate::operations::relay_admission::sim_overload::saturate(ov_own);
+        let _sat = crate::operations::relay_admission::sim_overload::saturate_guard(ov_own);
         let tx_ov = Transaction::new::<PutMsg>();
         start_relay_put_code_hash(
             op_ov,
@@ -17890,7 +17928,7 @@ mod relay_probe_admission_tests {
             .await
             .expect("overload reply timeout")
             .expect("overload reply");
-        crate::operations::relay_admission::sim_overload::unsaturate(ov_own);
+        drop(_sat);
         assert_eq!(target, Some(ov_addr));
         assert!(matches!(
             msg,
