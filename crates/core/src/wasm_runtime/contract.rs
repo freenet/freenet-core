@@ -2,16 +2,33 @@ use super::engine::{WasmEngine, WasmError};
 use super::guest_mem::{ContractResultKind, contract_result_payload};
 use super::native_api::CONTRACT_IO;
 use super::runtime::RunningInstance;
+use super::state_store::MAX_STATE_SIZE;
 use super::{ContractExecError, RuntimeResult};
+use bincode::Options;
 use freenet_stdlib::memory::WasmLinearMem;
 use freenet_stdlib::prelude::{
     CodeHash, ContractContainer, ContractError as StdContractError, ContractInstanceId,
     ContractKey, Parameters, RelatedContracts, StateDelta, StateSummary, UpdateData,
     UpdateModification, ValidateResult, WrappedState,
 };
+use serde::Deserialize;
 
 /// Maximum buffer size for streaming refill pattern.
 const STREAMING_BUF_CAP: usize = 64 * 1024; // 64KB
+
+/// Maximum serialized byte length accepted from any single contract export
+/// return (`validate_state`, `update_state`, `summarize_state`, `get_state_delta`).
+/// Sized to fit a full `MAX_STATE_SIZE` (50 MiB) state plus related-contract
+/// metadata and framing overhead.
+pub(crate) const MAX_CONTRACT_RESULT_BYTES: usize = MAX_STATE_SIZE + 1024 * 1024;
+
+/// Decode-time ceiling on the number of related contracts a contract export may
+/// request in a single `ValidateResult::RequestRelated` or
+/// `UpdateModification::related`. Intentionally higher than the executor's
+/// runtime `MAX_RELATED_CONTRACTS_PER_REQUEST` (10) so legitimate executor
+/// error handling still governs normal over-limit responses while forged guest
+/// counts are refused before host allocation.
+pub(crate) const MAX_RELATED_CONTRACTS_PER_CALL: usize = 256;
 
 pub(crate) trait ContractRuntimeInterface {
     /// Verify that the state is valid, given the parameters.
@@ -147,6 +164,128 @@ fn decode_contract_result<T>(
     decode(payload).map_err(|e| ContractExecError::from(e).into())
 }
 
+/// Deserialize a guest-supplied bincode payload with a strict byte ceiling.
+///
+/// Uses `bincode::Deserializer::from_slice` directly rather than
+/// `Options::deserialize` because bincode 1.3's `internal::deserialize_seed`
+/// replaces the configured `SizeLimit` with `Infinite`. Using `from_slice` with
+/// `.with_limit(bytes.len() as u64)` (after rejecting `bytes.len() > max_bytes`)
+/// enforces the byte bound before allocation while supporting borrowed `'de`
+/// types such as `UpdateModification<'_>`, `StateSummary<'_>`, and `StateDelta<'_>`.
+fn bincode_deserialize_bounded<'de, T: Deserialize<'de>>(
+    bytes: &'de [u8],
+    max_bytes: usize,
+) -> Result<T, StdContractError> {
+    if bytes.len() > max_bytes {
+        return Err(StdContractError::Other(format!(
+            "contract result payload of {} bytes exceeds limit of {max_bytes} bytes",
+            bytes.len()
+        )));
+    }
+    let options = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(bytes.len() as u64);
+    let mut deserializer = bincode::Deserializer::from_slice(bytes, options);
+    T::deserialize(&mut deserializer).map_err(|e| StdContractError::Other(format!("{e}")))
+}
+
+fn check_related_count(count: u64, what: &str) -> Result<(), StdContractError> {
+    if count > MAX_RELATED_CONTRACTS_PER_CALL as u64 {
+        return Err(StdContractError::Other(format!(
+            "{what} requested {count} related contracts, exceeding limit of \
+             {MAX_RELATED_CONTRACTS_PER_CALL}"
+        )));
+    }
+    Ok(())
+}
+
+/// Decode a `validate_state` return payload with byte and related-count bounds.
+fn decode_validate_state_payload(bytes: &[u8]) -> Result<ValidateResult, StdContractError> {
+    if bytes.len() > MAX_CONTRACT_RESULT_BYTES {
+        return Err(StdContractError::Other(format!(
+            "validate_state result of {} bytes exceeds limit of {MAX_CONTRACT_RESULT_BYTES} bytes",
+            bytes.len()
+        )));
+    }
+    // Pre-decode guard for `Ok(ValidateResult::RequestRelated(vec))`:
+    // bincode fixint layout is u32 Ok tag (0), u32 RequestRelated tag (2), u64 len.
+    // Checking before bincode runs avoids serde's 1 MiB Vec preallocation on
+    // forged counts.
+    if bytes.len() >= 16 && bytes[..4] == 0u32.to_le_bytes() && bytes[4..8] == 2u32.to_le_bytes() {
+        let mut count_bytes = [0u8; 8];
+        count_bytes.copy_from_slice(&bytes[8..16]);
+        check_related_count(u64::from_le_bytes(count_bytes), "validate_state")?;
+    }
+    let decoded = bincode_deserialize_bounded::<Result<ValidateResult, StdContractError>>(
+        bytes,
+        MAX_CONTRACT_RESULT_BYTES,
+    )??;
+    if let ValidateResult::RequestRelated(ref related) = decoded {
+        check_related_count(related.len() as u64, "validate_state")?;
+    }
+    Ok(decoded)
+}
+
+/// Decode an `update_state` return payload with byte and related-count bounds.
+fn decode_update_state_payload(
+    bytes: &[u8],
+) -> Result<UpdateModification<'static>, StdContractError> {
+    if bytes.len() > MAX_CONTRACT_RESULT_BYTES {
+        return Err(StdContractError::Other(format!(
+            "update_state result of {} bytes exceeds limit of {MAX_CONTRACT_RESULT_BYTES} bytes",
+            bytes.len()
+        )));
+    }
+    // Pre-decode guard for `Ok(UpdateModification { new_state, related })`:
+    // u32 Ok tag (0), Option<State> tag (0 = None, 1 = Some(u64 len + bytes)),
+    // then u64 `related` count.
+    if bytes.len() >= 5 && bytes[..4] == 0u32.to_le_bytes() {
+        let related_len_offset = match bytes[4] {
+            0 => Some(5usize),
+            1 if bytes.len() >= 13 => {
+                let mut state_len_bytes = [0u8; 8];
+                state_len_bytes.copy_from_slice(&bytes[5..13]);
+                let state_len = u64::from_le_bytes(state_len_bytes);
+                usize::try_from(state_len)
+                    .ok()
+                    .and_then(|len| 13usize.checked_add(len))
+            }
+            _ => None,
+        };
+        if let Some(off) = related_len_offset
+            && let Some(end) = off.checked_add(8)
+            && end <= bytes.len()
+        {
+            let mut count_bytes = [0u8; 8];
+            count_bytes.copy_from_slice(&bytes[off..end]);
+            check_related_count(u64::from_le_bytes(count_bytes), "update_state")?;
+        }
+    }
+    let decoded = bincode_deserialize_bounded::<Result<UpdateModification<'_>, StdContractError>>(
+        bytes,
+        MAX_CONTRACT_RESULT_BYTES,
+    )??;
+    check_related_count(decoded.related.len() as u64, "update_state")?;
+    Ok(decoded.into_owned())
+}
+
+fn decode_summarize_state_payload(bytes: &[u8]) -> Result<StateSummary<'static>, StdContractError> {
+    let summary = bincode_deserialize_bounded::<Result<StateSummary<'_>, StdContractError>>(
+        bytes,
+        MAX_CONTRACT_RESULT_BYTES,
+    )??;
+    Ok(StateSummary::from(summary.into_bytes()))
+}
+
+fn decode_state_delta_payload(bytes: &[u8]) -> Result<StateDelta<'static>, StdContractError> {
+    let delta = bincode_deserialize_bounded::<Result<StateDelta<'_>, StdContractError>>(
+        bytes,
+        MAX_CONTRACT_RESULT_BYTES,
+    )??;
+    Ok(StateDelta::from(delta.into_bytes()))
+}
+
 impl super::Runtime {
     /// Shared body of `validate_state`, parameterized over the already-running
     /// WASM instance (obtained by the caller via either `prepare_contract_call`
@@ -185,10 +324,7 @@ impl super::Runtime {
                 &linear_mem,
                 result,
                 ContractResultKind::ValidateState,
-                |bytes| {
-                    bincode::deserialize::<Result<ValidateResult, StdContractError>>(bytes)
-                        .map_err(|e| StdContractError::Other(format!("{e}")))?
-                },
+                decode_validate_state_payload,
             )?;
             Ok(is_valid)
         })();
@@ -281,11 +417,7 @@ impl ContractRuntimeInterface for super::Runtime {
                 &linear_mem,
                 result,
                 ContractResultKind::UpdateState,
-                |bytes| {
-                    bincode::deserialize::<Result<UpdateModification<'_>, StdContractError>>(bytes)
-                        .map_err(|e| StdContractError::Other(format!("{e}")))?
-                        .map(|r| r.into_owned())
-                },
+                decode_update_state_payload,
             )?;
             Ok(update_res)
         })();
@@ -325,11 +457,7 @@ impl ContractRuntimeInterface for super::Runtime {
                 &linear_mem,
                 result,
                 ContractResultKind::SummarizeState,
-                |bytes| {
-                    bincode::deserialize::<Result<StateSummary<'_>, StdContractError>>(bytes)
-                        .map_err(|e| StdContractError::Other(format!("{e}")))?
-                        .map(|s| StateSummary::from(s.into_bytes()))
-                },
+                decode_summarize_state_payload,
             )?;
             Ok(summary)
         })();
@@ -373,11 +501,7 @@ impl ContractRuntimeInterface for super::Runtime {
                 &linear_mem,
                 result,
                 ContractResultKind::StateDelta,
-                |bytes| {
-                    bincode::deserialize::<Result<StateDelta<'_>, StdContractError>>(bytes)
-                        .map_err(|e| StdContractError::Other(format!("{e}")))?
-                        .map(|d| StateDelta::from(d.into_bytes()))
-                },
+                decode_state_delta_payload,
             )?;
             Ok(delta)
         })();
@@ -466,5 +590,187 @@ mod compile_classification_tests {
             class(WasmError::Timeout).deref(),
             RuntimeInnerError::ContractExecError(ContractExecError::MaxComputeTimeExceeded)
         ));
+    }
+}
+
+#[cfg(test)]
+mod decode_bounds_tests {
+    use super::*;
+    use freenet_stdlib::prelude::{RelatedContract, RelatedMode, State};
+
+    #[test]
+    fn validate_state_wire_layout_and_related_limit() {
+        let valid: Result<ValidateResult, StdContractError> = Ok(ValidateResult::Valid);
+        assert_eq!(
+            decode_validate_state_payload(&bincode::serialize(&valid).unwrap()).unwrap(),
+            ValidateResult::Valid
+        );
+
+        // Pin the exact bincode tag layout that the pre-decode guard relies on.
+        let empty_related: Result<ValidateResult, StdContractError> =
+            Ok(ValidateResult::RequestRelated(vec![]));
+        let raw_empty = bincode::serialize(&empty_related).unwrap();
+        assert_eq!(&raw_empty[..4], &0u32.to_le_bytes());
+        assert_eq!(&raw_empty[4..8], &2u32.to_le_bytes());
+        assert_eq!(&raw_empty[8..16], &0u64.to_le_bytes());
+
+        // Forged 16-byte payload claiming u64::MAX related contracts must be
+        // rejected before allocation.
+        let mut forged = Vec::with_capacity(16);
+        forged.extend_from_slice(&0u32.to_le_bytes());
+        forged.extend_from_slice(&2u32.to_le_bytes());
+        forged.extend_from_slice(&u64::MAX.to_le_bytes());
+        let err = decode_validate_state_payload(&forged).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeding limit"),
+            "expected related-count refusal, got: {err}"
+        );
+
+        // Actual list just above the limit must also be refused.
+        let too_many: Result<ValidateResult, StdContractError> =
+            Ok(ValidateResult::RequestRelated(vec![
+                ContractInstanceId::new(
+                    [1u8; 32]
+                );
+                MAX_RELATED_CONTRACTS_PER_CALL
+                    + 1
+            ]));
+        let raw_too_many = bincode::serialize(&too_many).unwrap();
+        assert!(decode_validate_state_payload(&raw_too_many).is_err());
+
+        // Exact limit succeeds.
+        let at_limit: Result<ValidateResult, StdContractError> =
+            Ok(ValidateResult::RequestRelated(vec![
+                ContractInstanceId::new([2u8; 32]);
+                MAX_RELATED_CONTRACTS_PER_CALL
+            ]));
+        let raw_at_limit = bincode::serialize(&at_limit).unwrap();
+        assert!(matches!(
+            decode_validate_state_payload(&raw_at_limit).unwrap(),
+            ValidateResult::RequestRelated(v) if v.len() == MAX_RELATED_CONTRACTS_PER_CALL
+        ));
+    }
+
+    #[test]
+    fn update_state_wire_layout_and_related_limit() {
+        // Pin wire layout for both None (via `requires` with 1 item; empty
+        // `requires` returns `Err`) and Some(State) `new_state`.
+        let one_related = vec![RelatedContract {
+            contract_instance_id: ContractInstanceId::new([7u8; 32]),
+            mode: RelatedMode::StateOnce,
+        }];
+        let mod_none: Result<UpdateModification<'static>, StdContractError> =
+            UpdateModification::requires(one_related);
+        assert!(mod_none.is_ok());
+        let raw_none = bincode::serialize(&mod_none).unwrap();
+        assert_eq!(&raw_none[..4], &0u32.to_le_bytes());
+        assert_eq!(raw_none[4], 0u8);
+        assert_eq!(&raw_none[5..13], &1u64.to_le_bytes());
+        let decoded_none = decode_update_state_payload(&raw_none).unwrap();
+        assert_eq!(decoded_none.related.len(), 1);
+
+        let mod_some: Result<UpdateModification<'static>, StdContractError> =
+            Ok(UpdateModification::valid(State::from(vec![10u8, 20, 30])));
+        let raw_some = bincode::serialize(&mod_some).unwrap();
+        assert_eq!(&raw_some[..4], &0u32.to_le_bytes());
+        assert_eq!(raw_some[4], 1u8);
+        assert_eq!(&raw_some[5..13], &3u64.to_le_bytes());
+        assert_eq!(&raw_some[13..16], &[10u8, 20, 30]);
+        assert_eq!(&raw_some[16..24], &0u64.to_le_bytes());
+        assert!(decode_update_state_payload(&raw_some).is_ok());
+
+        // Actual list just above the limit must be refused.
+        let too_many_list: Vec<RelatedContract> = (0..=MAX_RELATED_CONTRACTS_PER_CALL)
+            .map(|_| RelatedContract {
+                contract_instance_id: ContractInstanceId::new([1u8; 32]),
+                mode: RelatedMode::StateOnce,
+            })
+            .collect();
+        let too_many: Result<UpdateModification<'static>, StdContractError> =
+            UpdateModification::requires(too_many_list);
+        assert!(decode_update_state_payload(&bincode::serialize(&too_many).unwrap()).is_err());
+
+        // Exact limit succeeds.
+        let at_limit_list: Vec<RelatedContract> = (0..MAX_RELATED_CONTRACTS_PER_CALL)
+            .map(|_| RelatedContract {
+                contract_instance_id: ContractInstanceId::new([2u8; 32]),
+                mode: RelatedMode::StateOnce,
+            })
+            .collect();
+        let at_limit: Result<UpdateModification<'static>, StdContractError> =
+            UpdateModification::requires(at_limit_list);
+        assert_eq!(
+            decode_update_state_payload(&bincode::serialize(&at_limit).unwrap())
+                .unwrap()
+                .related
+                .len(),
+            MAX_RELATED_CONTRACTS_PER_CALL
+        );
+
+        // Forged huge related count after Some(State) must fail before decode.
+        let mut forged = raw_some.clone();
+        forged[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        let err = decode_update_state_payload(&forged).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeding limit"),
+            "expected related-count refusal, got: {err}"
+        );
+
+        // Forged huge State byte length prefix must fail with SizeLimit before
+        // allocating (not post-allocation UnexpectedEof).
+        let mut forged_state = Vec::new();
+        forged_state.extend_from_slice(&0u32.to_le_bytes());
+        forged_state.push(1u8); // Some(State)
+        forged_state.extend_from_slice(&(u64::MAX / 2).to_le_bytes());
+        let err = decode_update_state_payload(&forged_state).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("size limit"),
+            "expected SizeLimit before allocation, got: {err}"
+        );
+    }
+
+    #[test]
+    fn summarize_and_delta_reject_forged_length_prefixes_and_oversized_buffers() {
+        // Forged StateSummary/StateDelta declaring a massive byte length in 12
+        // bytes must fail with SizeLimit before allocating.
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&0u32.to_le_bytes()); // Ok
+        forged.extend_from_slice(&u64::MAX.to_le_bytes()); // claimed len
+        let sum_err = decode_summarize_state_payload(&forged).unwrap_err();
+        assert!(
+            sum_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("size limit"),
+            "expected SizeLimit on StateSummary, got: {sum_err}"
+        );
+        let delta_err = decode_state_delta_payload(&forged).unwrap_err();
+        assert!(
+            delta_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("size limit"),
+            "expected SizeLimit on StateDelta, got: {delta_err}"
+        );
+
+        // Bounded helper refuses buffers over max_bytes before reading.
+        let ok_bytes = bincode::serialize(&Ok::<_, StdContractError>(StateSummary::from(vec![
+            1u8;
+            64
+        ])))
+        .unwrap();
+        assert!(
+            bincode_deserialize_bounded::<Result<StateSummary<'_>, StdContractError>>(
+                &ok_bytes, 32
+            )
+            .is_err()
+        );
+        assert!(
+            bincode_deserialize_bounded::<Result<StateSummary<'_>, StdContractError>>(
+                &ok_bytes,
+                ok_bytes.len()
+            )
+            .is_ok()
+        );
     }
 }

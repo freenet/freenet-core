@@ -40,8 +40,11 @@
 //! refill `elapsed * rate` tokens (capped at `capacity`) on each acquire, then
 //! admit iff at least one whole token is available.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Duration;
 
+use dashmap::mapref::entry::Entry;
 use tokio::time::Instant;
 
 use crate::wasm_runtime::UserId;
@@ -104,11 +107,150 @@ const MAX_TRACKED_USERS: usize = 100_000;
 /// insert regardless of how fast fresh tokens churn.
 const EVICTION_HYSTERESIS_DIVISOR: usize = 10;
 
-/// Given a cap, the post-eviction target size (low-water-mark): `cap - cap/10`,
-/// floored at 1. A single sweep evicts down to this, leaving headroom so the
-/// next ≈cap/10 inserts skip the scan entirely.
+/// Minimum delay between unproductive eviction sweeps (sweeps that could not
+/// reclaim down to [`eviction_low_water_mark`]). Prevents an actor who fills
+/// the map with non-evictable entries from triggering an O(n) scan on every
+/// subsequent fresh token.
+const UNPRODUCTIVE_SWEEP_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Given a cap, the post-eviction target size (low-water-mark): `cap - max(1, cap/10)`.
+/// A single sweep evicts down to this, leaving headroom of at least 1 slot (and
+/// ~10% for large caps) so subsequent inserts skip the scan.
 fn eviction_low_water_mark(cap: usize) -> usize {
-    cap.saturating_sub(cap / EVICTION_HYSTERESIS_DIVISOR).max(1)
+    cap.saturating_sub((cap / EVICTION_HYSTERESIS_DIVISOR).max(1))
+}
+
+/// Shared fallback token bucket used when `op_buckets` is saturated at its hard
+/// cap and cannot evict idle entries. Lazily initializes its refill timestamp
+/// on first acquire so injected clocks in tests never skew against construction
+/// time.
+struct OverflowTokenBucket {
+    capacity: f64,
+    refill_per_sec: f64,
+    /// Set to `true` on the first overflow acquire so normal non-overflow
+    /// bucket creation skips locking `state`.
+    used: AtomicBool,
+    state: Mutex<Option<BucketState>>,
+}
+
+impl OverflowTokenBucket {
+    fn new(capacity: u64, refill_per_sec: u64) -> Self {
+        Self {
+            capacity: capacity as f64,
+            refill_per_sec: refill_per_sec as f64,
+            used: AtomicBool::new(false),
+            state: Mutex::new(None),
+        }
+    }
+
+    /// Read-only snapshot of tokens available in the overflow bucket at `now`.
+    /// Returns `capacity` when overflow has never been used or has refilled to
+    /// full, so newly promoted per-user buckets inherit any active overflow
+    /// depletion without affecting normal operation.
+    fn current_tokens(&self, now: Instant) -> f64 {
+        if !self.used.load(Ordering::Acquire) {
+            return self.capacity;
+        }
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = guard.as_ref() else {
+            return self.capacity;
+        };
+        let elapsed = now.saturating_duration_since(state.last_refill);
+        if self.refill_per_sec > 0.0 {
+            (state.tokens + elapsed.as_secs_f64() * self.refill_per_sec).min(self.capacity)
+        } else {
+            state.tokens
+        }
+    }
+
+    fn try_acquire(&self, now: Instant) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = guard.get_or_insert_with(|| BucketState {
+            tokens: self.capacity,
+            last_refill: now,
+            last_access: now,
+        });
+        let elapsed = now.saturating_duration_since(state.last_refill);
+        if now > state.last_refill {
+            state.last_refill = now;
+        }
+        if now > state.last_access {
+            state.last_access = now;
+        }
+        if self.refill_per_sec > 0.0 {
+            state.tokens =
+                (state.tokens + elapsed.as_secs_f64() * self.refill_per_sec).min(self.capacity);
+        }
+        let admitted = if state.tokens >= 1.0 {
+            state.tokens -= 1.0;
+            true
+        } else {
+            false
+        };
+        self.used.store(true, Ordering::Release);
+        admitted
+    }
+}
+
+/// Releases accumulated slot decrements on drop so sweep slot accounting stays
+/// unwind-safe while still avoiding mid-sweep refill interference.
+struct ReleaseSlotsOnDrop<'a> {
+    slots: &'a AtomicUsize,
+    removed: usize,
+}
+
+impl Drop for ReleaseSlotsOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.removed > 0 {
+            self.slots.fetch_sub(self.removed, Ordering::Release);
+        }
+    }
+}
+
+/// Per-map eviction sweep state, guarded by a mutex so concurrent new-user
+/// arrivals never stampede into parallel O(n) scans.
+#[derive(Default)]
+struct SweepState {
+    /// Timestamp of the last sweep that could not reclaim down to the low-water
+    /// mark. Suppresses further sweeps for [`UNPRODUCTIVE_SWEEP_COOLDOWN`].
+    last_unproductive: Option<Instant>,
+    /// One-shot warning flag per limiter instance when saturation routes new
+    /// users into the shared overflow limiter.
+    warned: bool,
+}
+
+/// RAII reservation of one entry slot in a hard-capped map. Automatically
+/// releases the slot on drop unless [`Self::commit`] is called after inserting
+/// into the map.
+struct SlotGuard<'a> {
+    slots: &'a AtomicUsize,
+    committed: bool,
+}
+
+impl<'a> SlotGuard<'a> {
+    fn try_reserve(slots: &'a AtomicUsize, cap: usize) -> Option<Self> {
+        slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < cap).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                slots,
+                committed: false,
+            })
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.slots.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 /// A single user's token bucket. The bucket `state` is guarded by a `Mutex` so
@@ -132,16 +274,24 @@ struct BucketState {
 }
 
 impl TokenBucket {
-    /// A fresh bucket starts FULL (`capacity` tokens) so a brand-new user can
-    /// immediately issue a burst — the limiter only ever slows a user down, it
-    /// never makes the first request wait.
-    fn new(capacity: u64, refill_per_sec: u64, now: Instant) -> Self {
+    /// Create a bucket with an explicit starting token balance (clamped to
+    /// `0.0..=capacity`). Under normal operation `initial_tokens == capacity`
+    /// so a brand-new user can immediately issue a full burst; during recovery
+    /// from saturation while `overflow_op_bucket` is still depleted, newly
+    /// promoted buckets inherit the overflow bucket's remaining balance so an
+    /// overflow user cannot reset their spent allowance by being promoted.
+    fn new_with_tokens(
+        capacity: u64,
+        refill_per_sec: u64,
+        now: Instant,
+        initial_tokens: f64,
+    ) -> Self {
         let capacity = capacity as f64;
         Self {
             capacity,
             refill_per_sec: refill_per_sec as f64,
             state: Mutex::new(BucketState {
-                tokens: capacity,
+                tokens: initial_tokens.clamp(0.0, capacity),
                 last_refill: now,
                 last_access: now,
             }),
@@ -153,14 +303,17 @@ impl TokenBucket {
     /// decision is atomic across concurrent callers.
     fn try_acquire(&self, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        // Refill based on elapsed time since the last refill. `saturating_*`
-        // isn't available on Instant arithmetic, but `now` is monotonic and
-        // `>= last_refill` for any single bucket (Instants only move forward),
-        // so `duration_since` is well-defined; guard anyway in case a paused
-        // test clock hands back an equal instant (elapsed = 0, no refill).
+        // Only advance `last_refill` and `last_access` monotonically: if a
+        // concurrent caller sampled an older `now` before another thread
+        // updated the bucket, overwriting `last_refill` backwards would grant
+        // unearned refill tokens on the next acquire.
         let elapsed = now.saturating_duration_since(state.last_refill);
-        state.last_refill = now;
-        state.last_access = now;
+        if now > state.last_refill {
+            state.last_refill = now;
+        }
+        if now > state.last_access {
+            state.last_access = now;
+        }
         if self.refill_per_sec > 0.0 {
             state.tokens =
                 (state.tokens + elapsed.as_secs_f64() * self.refill_per_sec).min(self.capacity);
@@ -173,32 +326,24 @@ impl TokenBucket {
         }
     }
 
-    /// A bucket is SAFE TO EVICT only when it is essentially full at `now` —
+    /// A bucket is SAFE TO EVICT only when it is essentially full at `now`:
     /// i.e. the user is NOT currently being throttled. Re-creating a full
     /// bucket yields an identical full bucket, so dropping it changes nothing.
     /// A depleted (actively-throttling) bucket must NEVER be evicted: dropping
     /// it would re-create a FULL bucket and hand the flooder a fresh burst.
     ///
-    /// Returns `(safe_to_evict, last_access)` computed under one lock, applying
-    /// the same time-based refill as `try_acquire` so "full" reflects `now`.
+    /// Computed read-only without mutating `state.last_refill` or `state.tokens`
+    /// so an eviction sweep carrying an older `now` snapshot can never rewind a
+    /// concurrently updated bucket's refill clock.
     fn evictability(&self, now: Instant) -> (bool, Instant) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let elapsed = now.saturating_duration_since(state.last_refill);
-        state.last_refill = now;
-        if self.refill_per_sec > 0.0 {
-            state.tokens =
-                (state.tokens + elapsed.as_secs_f64() * self.refill_per_sec).min(self.capacity);
-        }
-        // "Essentially full" AND holding at least one whole token. Within one
-        // token of capacity means re-creation is a no-op; the `>= 1.0` clause is
-        // what makes that true even at capacity == 1, where `capacity - 1.0 == 0`
-        // would otherwise classify a DEPLETED (tokens == 0), actively-throttling
-        // bucket as evictable — dropping it would re-create a FULL bucket and let
-        // a burst==1 flooder bypass the limit. `--per-user-op-burst` is operator-
-        // configurable (floored at 1), so burst==1 is a reachable config. For
-        // cap >= 2 the `>= 1.0` clause is already implied by `>= capacity - 1.0`,
-        // so this is a no-op there.
-        let safe = state.tokens >= self.capacity - 1.0 && state.tokens >= 1.0;
+        let effective_tokens = if self.refill_per_sec > 0.0 {
+            (state.tokens + elapsed.as_secs_f64() * self.refill_per_sec).min(self.capacity)
+        } else {
+            state.tokens
+        };
+        let safe = effective_tokens >= self.capacity - 1.0 && effective_tokens >= 1.0;
         (safe, state.last_access)
     }
 }
@@ -220,64 +365,66 @@ struct Inner {
     op_burst: u64,
     /// Per-user op token buckets, created lazily on first op from a user.
     op_buckets: crate::util::DecisionDashMap<UserId, TokenBucket>,
+    /// Reserved + occupied slots in `op_buckets` (hard ceiling `<= max_tracked_users`).
+    op_slots: AtomicUsize,
+    /// Serializes op-bucket eviction sweeps and tracks unproductive-sweep cooldown.
+    op_sweep: Mutex<SweepState>,
+    /// Shared fallback op bucket used when `op_buckets` is saturated.
+    overflow_op_bucket: OverflowTokenBucket,
     /// Minimum interval between exports per user; `0` disables export limiting.
     export_min_interval_secs: u64,
     /// Last successful-export instant per user. Created on first export.
     last_export: crate::util::DecisionDashMap<UserId, Instant>,
+    /// Reserved + occupied slots in `last_export` (hard ceiling `<= max_tracked_users`).
+    export_slots: AtomicUsize,
+    /// Serializes export-map eviction sweeps and tracks unproductive-sweep cooldown.
+    export_sweep: Mutex<SweepState>,
+    /// Shared fallback export record `(last_user, last_time)` used when
+    /// `last_export` is saturated. Recording `last_user` lets us carry that
+    /// user's cooldown forward if a dedicated slot opens before `min_interval`
+    /// elapses.
+    overflow_last_export: Mutex<Option<(UserId, Instant)>>,
     /// Hard cap on entries in EACH per-user map. Defaults to
     /// [`MAX_TRACKED_USERS`]; lowered in tests via [`UserOpRateLimiter::with_cap`]
     /// so eviction can be exercised without inserting 100k entries.
     max_tracked_users: usize,
     /// Count of FULL eviction sweeps actually performed (past the cheap
-    /// high-water early-return) across both maps. Used by the amortization test
-    /// to assert hysteresis bounds the number of O(n) sweeps under token churn.
-    /// Incremented on the rare sweep path only, so it's negligible in
-    /// production.
-    sweeps: std::sync::atomic::AtomicU64,
+    /// high-water and cooldown early-returns) across both maps.
+    sweeps: AtomicU64,
 }
 
 impl Inner {
-    /// Bound `op_buckets` to [`MAX_TRACKED_USERS`]. Called only when a NEW user
-    /// was just inserted (the map grew).
+    /// Reclaim idle entries from `op_buckets` down to [`eviction_low_water_mark`]
+    /// when the map is at its hard cap.
     ///
-    /// COST / AMORTIZATION: the trigger is the high-water-mark (`len > cap`), but
-    /// when it fires we evict down to the LOW-water-mark
-    /// ([`eviction_low_water_mark`], ≈90% of cap), not just back to cap. So a
-    /// single O(n) sweep frees ≈cap/10 slots and the next ≈cap/10 inserts all hit
-    /// the cheap `len <= cap` early-return below. Without this hysteresis a map
-    /// pinned at cap would run a full O(n) scan on EVERY new distinct token —
-    /// the rate-limiter would become a CPU-amplification DoS under unvalidated
-    /// `userToken` churn. Amortized cost is therefore O(1) per insert.
-    ///
-    /// SAFETY OF EVICTION (the load-bearing invariant): we only ever drop
-    /// buckets that are essentially FULL at `now` — i.e. users who are NOT
-    /// currently being throttled (see [`TokenBucket::evictability`]). Dropping a
-    /// full bucket and lazily re-creating it later yields an identical full
-    /// bucket, so eviction can never reset a depleted, actively-throttling
-    /// flooder's bucket and hand them a fresh burst. Among the safe-to-evict
-    /// (full) buckets we drop the LEAST-RECENTLY-USED first.
-    ///
-    /// If the map is over cap but too few buckets are safe to evict — i.e. most
-    /// tracked users are currently being throttled, a genuine mass flood — we
-    /// evict only what is safe and let the map sit over cap rather than weaken
-    /// active limiting. That state is self-correcting: as soon as those buckets
-    /// refill (the flood for that user pauses) they become evictable. A one-shot
-    /// warning makes the (rare) degraded mode visible to operators. (That
-    /// degraded state is also expensive for an attacker to MAINTAIN: a
-    /// brand-new token's bucket starts full, so to keep a bucket un-evictable
-    /// the attacker must spend its whole burst — all but the first of which are
-    /// themselves rate-limited-rejected.)
+    /// Only essentially full buckets are eligible for eviction (see
+    /// [`TokenBucket::evictability`]), so an actively-throttling user's bucket
+    /// is never reset. If too few buckets are idle to reach the low-water mark,
+    /// further sweeps are suppressed for [`UNPRODUCTIVE_SWEEP_COOLDOWN`] and
+    /// callers that cannot reserve a per-user slot fall back to the shared
+    /// `overflow_op_bucket` instead of growing the map past `max_tracked_users`.
     fn evict_op_buckets_if_needed(&self, now: Instant) {
-        let len = self.op_buckets.len();
-        if len <= self.max_tracked_users {
+        let mut sweep_state = match self.op_sweep.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        if self.op_slots.load(Ordering::Acquire) < self.max_tracked_users {
             return;
         }
-        self.sweeps
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Hysteresis: aim for the low-water-mark, not just back to cap.
-        let target_removals = len - eviction_low_water_mark(self.max_tracked_users);
-        // Collect (key, last_access) for buckets that are SAFE to evict (full).
-        // We never even consider a throttling bucket as a candidate.
+        if let Some(last) = sweep_state.last_unproductive
+            && now.saturating_duration_since(last) < UNPRODUCTIVE_SWEEP_COOLDOWN
+        {
+            return;
+        }
+        let lwm = eviction_low_water_mark(self.max_tracked_users);
+        let len = self.op_buckets.len();
+        if len <= lwm {
+            return;
+        }
+
+        self.sweeps.fetch_add(1, Ordering::Relaxed);
+        let target_removals = len - lwm;
         let mut candidates: Vec<(UserId, Instant)> = self
             .op_buckets
             .iter()
@@ -286,72 +433,72 @@ impl Inner {
                 safe.then(|| (*entry.key(), last_access))
             })
             .collect();
-        // LRU first.
         candidates.sort_by_key(|(_, last_access)| *last_access);
 
-        let mut removed = 0;
-        for (key, _) in candidates.into_iter().take(target_removals) {
-            // `remove_if` re-checks evictability under the shard write lock so a
-            // bucket that started throttling between the scan and the remove is
-            // NOT dropped (would otherwise reset it). This closes the
-            // scan-then-remove race.
+        let mut release_guard = ReleaseSlotsOnDrop {
+            slots: &self.op_slots,
+            removed: 0,
+        };
+        for (key, _) in candidates {
+            if release_guard.removed >= target_removals {
+                break;
+            }
             if self
                 .op_buckets
                 .remove_if(&key, |_, bucket| bucket.evictability(now).0)
                 .is_some()
             {
-                removed += 1;
+                release_guard.removed += 1;
             }
         }
-        // Warn only if we couldn't even get back under the HIGH-water-mark (cap)
-        // — i.e. too few idle buckets to drop. Not reaching the low-water-mark is
-        // expected and fine (it just means the next sweep comes sooner).
-        if self.op_buckets.len() > self.max_tracked_users && removed < target_removals {
-            // One-shot per process: this degraded mode (over cap, mostly active
-            // throttling) is a posture signal worth surfacing once, but re-warning
-            // on every subsequent over-cap sweep would itself be log spam under a
-            // sustained flood. Intentionally not re-armed for a later distinct
-            // episode — the metric to watch is the map size, not this line.
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if WARNED
-                .compare_exchange(
-                    false,
-                    true,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::Relaxed,
-                )
-                .is_ok()
-            {
+        let removed = release_guard.removed;
+        drop(release_guard);
+        if removed < target_removals {
+            sweep_state.last_unproductive = Some(now);
+            if !sweep_state.warned {
+                sweep_state.warned = true;
                 tracing::warn!(
                     tracked = self.op_buckets.len(),
                     cap = self.max_tracked_users,
-                    "per-user op-rate map over cap with too few idle entries to \
-                     evict (most tracked users are actively throttling). Holding \
-                     over cap rather than resetting an active limiter; self-corrects \
-                     as buckets refill. Possible distributed token flood."
+                    removed,
+                    target_removals,
+                    "per-user op-rate map at cap with too few idle entries to \
+                     evict; routing additional users through shared overflow \
+                     limiter until active buckets refill"
                 );
             }
+        } else {
+            sweep_state.last_unproductive = None;
         }
     }
 
-    /// Bound `last_export` to [`MAX_TRACKED_USERS`]. Same high-water-trigger /
-    /// low-water-target hysteresis as [`Self::evict_op_buckets_if_needed`] so the
-    /// sweep is amortized O(1) per insert under token churn. An entry is safe to
-    /// drop once it is older than `min_interval` (the next export would be
-    /// admitted anyway, so re-creating it changes nothing — the same way a full
-    /// op bucket is safe). We evict the OLDEST such stale entries first. If too
-    /// few are stale we hold over cap rather than dropping an entry that is still
-    /// actively throttling that user's next export.
+    /// Reclaim stale entries from `last_export` down to [`eviction_low_water_mark`]
+    /// when the map is at its hard cap. Entries older than `min_interval` are
+    /// safe to drop; if too few are stale, arms [`UNPRODUCTIVE_SWEEP_COOLDOWN`]
+    /// and additional users share `overflow_last_export`.
     fn evict_last_export_if_needed(&self, now: Instant, min_interval: u64) {
-        let len = self.last_export.len();
-        if len <= self.max_tracked_users {
+        let mut sweep_state = match self.export_sweep.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        if self.export_slots.load(Ordering::Acquire) < self.max_tracked_users {
             return;
         }
-        self.sweeps
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let target_removals = len - eviction_low_water_mark(self.max_tracked_users);
-        let min = std::time::Duration::from_secs(min_interval);
+        if let Some(last) = sweep_state.last_unproductive
+            && now.saturating_duration_since(last) < UNPRODUCTIVE_SWEEP_COOLDOWN
+        {
+            return;
+        }
+        let lwm = eviction_low_water_mark(self.max_tracked_users);
+        let len = self.last_export.len();
+        if len <= lwm {
+            return;
+        }
+
+        self.sweeps.fetch_add(1, Ordering::Relaxed);
+        let target_removals = len - lwm;
+        let min = Duration::from_secs(min_interval);
         let mut candidates: Vec<(UserId, Instant)> = self
             .last_export
             .iter()
@@ -361,11 +508,70 @@ impl Inner {
             })
             .collect();
         candidates.sort_by_key(|(_, last)| *last);
-        for (key, _) in candidates.into_iter().take(target_removals) {
-            // remove_if re-checks staleness under the write lock to avoid
-            // dropping an entry a concurrent export just refreshed.
-            self.last_export
-                .remove_if(&key, |_, last| now.saturating_duration_since(*last) >= min);
+
+        let mut release_guard = ReleaseSlotsOnDrop {
+            slots: &self.export_slots,
+            removed: 0,
+        };
+        for (key, _) in candidates {
+            if release_guard.removed >= target_removals {
+                break;
+            }
+            if self
+                .last_export
+                .remove_if(&key, |_, last| now.saturating_duration_since(*last) >= min)
+                .is_some()
+            {
+                release_guard.removed += 1;
+            }
+        }
+        let removed = release_guard.removed;
+        drop(release_guard);
+        if removed < target_removals {
+            sweep_state.last_unproductive = Some(now);
+            if !sweep_state.warned {
+                sweep_state.warned = true;
+                tracing::warn!(
+                    tracked = self.last_export.len(),
+                    cap = self.max_tracked_users,
+                    removed,
+                    target_removals,
+                    "per-user export-rate map at cap with too few stale entries \
+                     to evict; routing additional users through shared overflow \
+                     export limiter until intervals expire"
+                );
+            }
+        } else {
+            sweep_state.last_unproductive = None;
+        }
+    }
+
+    /// Coordinate overflow fallback admission with concurrent dedicated-slot
+    /// insertion by checking `last_export` while holding `overflow_last_export`
+    /// (lock order: `overflow_last_export` -> `last_export` shard).
+    fn try_acquire_overflow_export(&self, user: &UserId, now: Instant, min_interval: u64) -> bool {
+        let mut guard = self
+            .overflow_last_export
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(mut entry) = self.last_export.get_mut(user) {
+            drop(guard);
+            let elapsed = now.saturating_duration_since(*entry);
+            return if elapsed.as_secs() >= min_interval {
+                *entry = now;
+                true
+            } else {
+                false
+            };
+        }
+        match *guard {
+            Some((_, last)) if now.saturating_duration_since(last).as_secs() < min_interval => {
+                false
+            }
+            Some(_) | None => {
+                *guard = Some((*user, now));
+                true
+            }
         }
     }
 }
@@ -391,19 +597,25 @@ impl UserOpRateLimiter {
         export_min_interval_secs: u64,
         max_tracked_users: usize,
     ) -> Self {
+        // A 0 burst with a non-zero rate would reject everything (the bucket
+        // could never hold a whole token). Clamp burst up to at least 1 so an
+        // operator who sets only the rate still gets a working limiter.
+        let op_burst = op_burst.max(1);
         Self {
             inner: Arc::new(Inner {
                 op_rate,
-                // A 0 burst with a non-zero rate would reject everything (the
-                // bucket could never hold a whole token). Clamp burst up to at
-                // least 1 so an operator who sets only the rate still gets a
-                // working limiter rather than a deny-all.
-                op_burst: op_burst.max(1),
+                op_burst,
                 op_buckets: Default::default(),
+                op_slots: AtomicUsize::new(0),
+                op_sweep: Mutex::new(SweepState::default()),
+                overflow_op_bucket: OverflowTokenBucket::new(op_burst, op_rate),
                 export_min_interval_secs,
                 last_export: Default::default(),
+                export_slots: AtomicUsize::new(0),
+                export_sweep: Mutex::new(SweepState::default()),
+                overflow_last_export: Mutex::new(None),
                 max_tracked_users: max_tracked_users.max(1),
-                sweeps: std::sync::atomic::AtomicU64::new(0),
+                sweeps: AtomicU64::new(0),
             }),
         }
     }
@@ -427,29 +639,51 @@ impl UserOpRateLimiter {
         if self.inner.op_rate == 0 {
             return true;
         }
-        // `entry` so the lazy insert is atomic w.r.t. the map: two concurrent
-        // first-requests from the same user share one bucket rather than racing
-        // to create two. The created bucket starts full, then this same call
-        // immediately spends its first token below.
-        //
-        // `is_new` tells us whether THIS call created the bucket, so we only run
-        // the (relatively expensive) eviction scan when the map actually grew —
-        // not on every op of an existing user.
-        let mut is_new = false;
-        let admitted = {
-            let bucket = self.inner.op_buckets.entry(*user).or_insert_with(|| {
-                is_new = true;
-                TokenBucket::new(self.inner.op_burst, self.inner.op_rate, now)
-            });
-            // Hold the entry guard ONLY for the acquire; it is dropped at the end
-            // of this block, BEFORE eviction touches the map. Evicting while a
-            // shard guard is held could deadlock DashMap.
-            bucket.try_acquire(now)
-        };
-        if is_new {
-            self.inner.evict_op_buckets_if_needed(now);
+        // Fast path for already-tracked users: never touches eviction or
+        // overflow, so actively-throttled users always keep their own bucket.
+        if let Some(bucket) = self.inner.op_buckets.get(user) {
+            return bucket.try_acquire(now);
         }
-        admitted
+        let reservation =
+            match SlotGuard::try_reserve(&self.inner.op_slots, self.inner.max_tracked_users) {
+                Some(guard) => Some(guard),
+                None => {
+                    self.inner.evict_op_buckets_if_needed(now);
+                    SlotGuard::try_reserve(&self.inner.op_slots, self.inner.max_tracked_users)
+                }
+            };
+        let Some(reservation) = reservation else {
+            // Re-check in case a concurrent call for the same user won a slot
+            // while we were checking eviction.
+            if let Some(bucket) = self.inner.op_buckets.get(user) {
+                return bucket.try_acquire(now);
+            }
+            return self.inner.overflow_op_bucket.try_acquire(now);
+        };
+        match self.inner.op_buckets.entry(*user) {
+            Entry::Occupied(occ) => {
+                drop(reservation);
+                occ.get().try_acquire(now)
+            }
+            Entry::Vacant(vac) => {
+                let initial_tokens = self.inner.overflow_op_bucket.current_tokens(now);
+                // Do not allocate and pin a non-evictable dedicated slot for a
+                // request that would immediately be rejected while overflow is
+                // still depleted below 1 token.
+                if initial_tokens < 1.0 {
+                    drop(reservation);
+                    return false;
+                }
+                let bucket = vac.insert(TokenBucket::new_with_tokens(
+                    self.inner.op_burst,
+                    self.inner.op_rate,
+                    now,
+                    initial_tokens,
+                ));
+                reservation.commit();
+                bucket.try_acquire(now)
+            }
+        }
     }
 
     /// Try to admit one export for `user`. Returns `true` to allow (and records
@@ -465,30 +699,71 @@ impl UserOpRateLimiter {
         if min_interval == 0 {
             return true;
         }
-        // Atomic test-and-set on the map entry so two concurrent exports from
-        // one user can't both pass: whoever holds the entry guard decides, and
-        // only an admitted export advances `last_export`.
-        let mut is_new = false;
-        let admitted = {
-            let mut entry = self.inner.last_export.entry(*user).or_insert_with(|| {
-                is_new = true;
-                // Seed far enough in the past that the FIRST export is always
-                // admitted (now - min_interval), then overwritten below.
-                now - std::time::Duration::from_secs(min_interval)
-            });
+        if let Some(mut entry) = self.inner.last_export.get_mut(user) {
             let elapsed = now.saturating_duration_since(*entry);
-            if elapsed.as_secs() >= min_interval {
+            return if elapsed.as_secs() >= min_interval {
                 *entry = now;
                 true
             } else {
                 false
-            }
-            // entry guard dropped here, before eviction touches the map.
-        };
-        if is_new {
-            self.inner.evict_last_export_if_needed(now, min_interval);
+            };
         }
-        admitted
+        let reservation =
+            match SlotGuard::try_reserve(&self.inner.export_slots, self.inner.max_tracked_users) {
+                Some(guard) => Some(guard),
+                None => {
+                    self.inner.evict_last_export_if_needed(now, min_interval);
+                    SlotGuard::try_reserve(&self.inner.export_slots, self.inner.max_tracked_users)
+                }
+            };
+        let Some(reservation) = reservation else {
+            return self
+                .inner
+                .try_acquire_overflow_export(user, now, min_interval);
+        };
+        // Hold `overflow_last_export` before acquiring the `last_export` shard
+        // lock (same lock order as `try_acquire_overflow_export`) so concurrent
+        // overflow and dedicated-slot calls for the same user cannot both be
+        // admitted during saturation recovery.
+        let overflow_guard = self
+            .inner
+            .overflow_last_export
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match self.inner.last_export.entry(*user) {
+            Entry::Occupied(mut occ) => {
+                drop(overflow_guard);
+                drop(reservation);
+                let elapsed = now.saturating_duration_since(*occ.get());
+                if elapsed.as_secs() >= min_interval {
+                    *occ.get_mut() = now;
+                    true
+                } else {
+                    false
+                }
+            }
+            Entry::Vacant(vac) => {
+                let recent_overflow = match *overflow_guard {
+                    Some((last_user, last_time))
+                        if last_user == *user
+                            && now.saturating_duration_since(last_time).as_secs()
+                                < min_interval =>
+                    {
+                        Some(last_time)
+                    }
+                    Some(_) | None => None,
+                };
+                if let Some(last_overflow) = recent_overflow {
+                    vac.insert(last_overflow);
+                    reservation.commit();
+                    false
+                } else {
+                    vac.insert(now);
+                    reservation.commit();
+                    true
+                }
+            }
+        }
     }
 
     /// Number of distinct users currently tracked (op buckets). Test-only
@@ -502,6 +777,18 @@ impl UserOpRateLimiter {
     #[cfg(test)]
     pub(crate) fn tracked_export_users(&self) -> usize {
         self.inner.last_export.len()
+    }
+
+    /// Linearizable slot reservation counter for `op_buckets` (test-only).
+    #[cfg(test)]
+    pub(crate) fn reserved_op_slots(&self) -> usize {
+        self.inner.op_slots.load(Ordering::Acquire)
+    }
+
+    /// Linearizable slot reservation counter for `last_export` (test-only).
+    #[cfg(test)]
+    pub(crate) fn reserved_export_slots(&self) -> usize {
+        self.inner.export_slots.load(Ordering::Acquire)
     }
 
     /// Number of full eviction sweeps performed (past the cheap high-water
@@ -876,14 +1163,36 @@ mod tests {
             "burst==1 flooder is now depleted/throttled (tokens == 0.0)"
         );
 
-        // Parade of other users at the SAME instant t0 → zero refill, so the
-        // flooder stays at exactly tokens == 0.0 throughout the eviction sweeps.
+        // Parade of other users at the SAME instant t0 -> zero refill, so the
+        // flooder stays at exactly tokens == 0.0 throughout the eviction sweep.
+        // With cap=2 and burst=1, `other(0)` fills the second map slot (and
+        // depletes its own bucket to 0.0), `other(1)` triggers one unproductive
+        // sweep and spends the single overflow token, and `other(2..40)` are
+        // rejected by the exhausted overflow bucket without growing the map.
         for i in 0..40u8 {
             let other = uid(i); // never 200
-            assert!(limiter.try_acquire_op_at(&other, t0));
+            let admitted = limiter.try_acquire_op_at(&other, t0);
+            if i < 2 {
+                assert!(admitted, "user {i} should pass (slot 2 or overflow burst)");
+            } else {
+                assert!(
+                    !admitted,
+                    "user {i} should be throttled by exhausted overflow bucket"
+                );
+            }
+            assert!(
+                limiter.tracked_op_users() <= 2,
+                "map must stay within hard cap 2 (was {})",
+                limiter.tracked_op_users()
+            );
         }
+        assert!(
+            limiter.sweeps_performed() <= 1,
+            "unproductive sweep cooldown must prevent per-token rescanning (sweeps={})",
+            limiter.sweeps_performed()
+        );
 
-        // Still at t0 → no refill possible. If the depleted bucket had been
+        // Still at t0 -> no refill possible. If the depleted bucket had been
         // evicted+recreated it would now be FULL and admit. It must stay throttled.
         assert!(
             !limiter.try_acquire_op_at(&flooder, t0),
@@ -937,8 +1246,8 @@ mod tests {
             assert!(limiter.try_acquire_op_at(&user, now));
             now += std::time::Duration::from_millis(1);
             assert!(
-                limiter.tracked_op_users() <= cap + 1,
-                "map must stay bounded (≤ cap+1) during churn; was {} at insert {i}",
+                limiter.tracked_op_users() <= cap,
+                "map must stay bounded (<= cap) during churn; was {} at insert {i}",
                 limiter.tracked_op_users()
             );
         }
@@ -951,5 +1260,447 @@ mod tests {
             "hysteresis must bound sweeps far below per-insert ({sweeps} sweeps \
              over {inserts} inserts; per-insert would be ~1900)"
         );
+    }
+
+    /// Saturated op_buckets (all tracked users actively spending >= 2 ops so
+    /// none are evictable): fresh tokens must NOT grow the map past `cap` or
+    /// trigger an O(n) sweep per request. Additional users share the overflow
+    /// bucket while existing tracked users stay isolated.
+    #[tokio::test(start_paused = true)]
+    async fn saturated_op_buckets_stay_hard_capped_and_bound_sweeps() {
+        let cap = 16usize;
+        let burst = 10u64;
+        let limiter = UserOpRateLimiter::with_cap(10, burst, 0, cap);
+        let t0 = Instant::now();
+
+        // Fill all `cap` slots with non-evictable buckets (2 ops spent => 8 < 9).
+        for i in 0..cap as u32 {
+            let user = uid32(i);
+            assert!(limiter.try_acquire_op_at(&user, t0));
+            assert!(limiter.try_acquire_op_at(&user, t0));
+        }
+        assert_eq!(limiter.tracked_op_users(), cap);
+
+        // Churn 500 distinct fresh tokens at t0.
+        let mut overflow_admitted = 0u64;
+        for i in (cap as u32)..(cap as u32 + 500) {
+            let fresh = uid32(i);
+            if limiter.try_acquire_op_at(&fresh, t0) {
+                overflow_admitted += 1;
+            }
+            assert!(
+                limiter.tracked_op_users() <= cap,
+                "op_buckets exceeded hard cap: {} > {cap}",
+                limiter.tracked_op_users()
+            );
+        }
+
+        assert!(
+            limiter.sweeps_performed() <= 2,
+            "saturated op_buckets must not sweep on every fresh token (sweeps={})",
+            limiter.sweeps_performed()
+        );
+        assert_eq!(
+            overflow_admitted, burst,
+            "shared overflow op bucket must admit exactly `burst` ops at t0"
+        );
+    }
+
+    /// Saturated last_export (all tracked users exported within `min_interval`
+    /// so none are stale): fresh tokens must NOT grow `last_export` past `cap`
+    /// or sweep on every request, and overflow exports share one interval.
+    #[tokio::test(start_paused = true)]
+    async fn saturated_export_map_stays_hard_capped_and_bounds_sweeps() {
+        let cap = 16usize;
+        let limiter = UserOpRateLimiter::with_cap(10, 50, 10, cap);
+        let t0 = Instant::now();
+
+        for i in 0..cap as u32 {
+            let user = uid32(i);
+            assert!(limiter.try_acquire_export_at(&user, t0));
+        }
+        assert_eq!(limiter.tracked_export_users(), cap);
+
+        let mut overflow_admitted = 0u64;
+        for i in (cap as u32)..(cap as u32 + 500) {
+            let fresh = uid32(i);
+            if limiter.try_acquire_export_at(&fresh, t0) {
+                overflow_admitted += 1;
+            }
+            assert!(
+                limiter.tracked_export_users() <= cap,
+                "last_export exceeded hard cap: {} > {cap}",
+                limiter.tracked_export_users()
+            );
+        }
+
+        assert!(
+            limiter.sweeps_performed() <= 2,
+            "saturated last_export must not sweep on every fresh token (sweeps={})",
+            limiter.sweeps_performed()
+        );
+        assert_eq!(
+            overflow_admitted, 1,
+            "shared overflow export limiter must admit at most 1 export per interval at t0"
+        );
+    }
+
+    /// Near-saturated op_buckets (`cap - 1` non-evictable entries plus 1
+    /// rotating idle slot): an adversary rotating single-op tokens through the
+    /// remaining slot must NOT trigger a full O(n) scan on every request.
+    #[tokio::test(start_paused = true)]
+    async fn near_saturated_op_buckets_cannot_trigger_per_request_sweeps() {
+        let cap = 20usize; // LWM = 18
+        let limiter = UserOpRateLimiter::with_cap(10, 10, 0, cap);
+        let t0 = Instant::now();
+
+        // Pin cap - 1 entries as non-evictable (2 ops each).
+        for i in 0..(cap as u32 - 1) {
+            let user = uid32(i);
+            assert!(limiter.try_acquire_op_at(&user, t0));
+            assert!(limiter.try_acquire_op_at(&user, t0));
+        }
+
+        // Rotate 500 fresh single-op tokens through the last slot at t0.
+        for i in (cap as u32)..(cap as u32 + 500) {
+            let fresh = uid32(i);
+            let _ = limiter.try_acquire_op_at(&fresh, t0);
+            assert!(
+                limiter.tracked_op_users() <= cap,
+                "op_buckets exceeded hard cap: {} > {cap}",
+                limiter.tracked_op_users()
+            );
+        }
+
+        assert!(
+            limiter.sweeps_performed() <= 2,
+            "near-saturated op_buckets must arm cooldown instead of sweeping per token (sweeps={})",
+            limiter.sweeps_performed()
+        );
+    }
+
+    /// Saturated op_buckets recover once cooldown elapses and existing buckets
+    /// refill: idle entries are evicted and fresh users regain dedicated slots.
+    #[tokio::test(start_paused = true)]
+    async fn saturated_op_buckets_recover_after_cooldown_and_refill() {
+        let cap = 4usize;
+        let limiter = UserOpRateLimiter::with_cap(10, 5, 0, cap);
+        let t0 = Instant::now();
+
+        for i in 0..cap as u32 {
+            let user = uid32(i);
+            assert!(limiter.try_acquire_op_at(&user, t0));
+            assert!(limiter.try_acquire_op_at(&user, t0));
+        }
+
+        // Saturate overflow bucket at t0 (burst = 5).
+        for i in 100..105u32 {
+            assert!(limiter.try_acquire_op_at(&uid32(i), t0));
+        }
+        assert!(
+            !limiter.try_acquire_op_at(&uid32(106), t0),
+            "overflow bucket exhausted at t0"
+        );
+
+        // Existing tracked users remain isolated and still have their remaining
+        // 3 tokens at t0 even while overflow is exhausted.
+        let tracked0 = uid32(0);
+        for _ in 0..3 {
+            assert!(
+                limiter.try_acquire_op_at(&tracked0, t0),
+                "tracked user must keep its own bucket while overflow is exhausted"
+            );
+        }
+        assert!(!limiter.try_acquire_op_at(&tracked0, t0));
+
+        // Advance past UNPRODUCTIVE_SWEEP_COOLDOWN (1s) so all tracked buckets
+        // refill (1s * 10/s = 10 >= 5) and become evictable again. Verify two
+        // distinct fresh users EACH get a full 5-token burst at t1 (10 ops
+        // total, which a single 5-token overflow bucket cannot satisfy), and
+        // confirm a new sweep ran after cooldown elapsed.
+        let sweeps_before_recovery = limiter.sweeps_performed();
+        let t1 = t0 + UNPRODUCTIVE_SWEEP_COOLDOWN;
+        let recovered_a = uid32(500);
+        let recovered_b = uid32(501);
+        for _ in 0..5 {
+            assert!(
+                limiter.try_acquire_op_at(&recovered_a, t1),
+                "recovered user A must receive its own full 5-token burst"
+            );
+        }
+        assert!(!limiter.try_acquire_op_at(&recovered_a, t1));
+        for _ in 0..5 {
+            assert!(
+                limiter.try_acquire_op_at(&recovered_b, t1),
+                "recovered user B must also receive its own full 5-token burst"
+            );
+        }
+        assert!(!limiter.try_acquire_op_at(&recovered_b, t1));
+        assert!(
+            limiter.sweeps_performed() > sweeps_before_recovery,
+            "post-cooldown sweep must have executed to reclaim refilled entries"
+        );
+        assert_eq!(limiter.tracked_op_users(), cap);
+    }
+
+    /// Saturated export map recovers after cooldown and interval expiry.
+    #[tokio::test(start_paused = true)]
+    async fn saturated_export_map_recovers_after_cooldown_and_expiry() {
+        let cap = 4usize;
+        let limiter = UserOpRateLimiter::with_cap(10, 50, 10, cap);
+        let t0 = Instant::now();
+
+        for i in 0..cap as u32 {
+            assert!(limiter.try_acquire_export_at(&uid32(i), t0));
+        }
+        // First overflow user passes at t0; second is rejected.
+        assert!(limiter.try_acquire_export_at(&uid32(100), t0));
+        assert!(!limiter.try_acquire_export_at(&uid32(101), t0));
+
+        // Advance past the 10s export interval (which also clears the 1s sweep
+        // cooldown): tracked entries become stale and are evicted on demand,
+        // letting multiple distinct fresh users pass at t1 (impossible via a
+        // single overflow export slot).
+        let sweeps_before = limiter.sweeps_performed();
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(limiter.try_acquire_export_at(&uid32(200), t1));
+        assert!(limiter.try_acquire_export_at(&uid32(201), t1));
+        assert!(limiter.sweeps_performed() > sweeps_before);
+        assert!(limiter.tracked_export_users() <= cap);
+    }
+
+    /// Overflow-to-dedicated transition must preserve an export user's
+    /// remaining cooldown (Codex review finding): if user B exported via
+    /// overflow at t=9, and user A's slot becomes evictable at t=10, user B
+    /// moving into that dedicated slot must still be rejected until t=19.
+    #[tokio::test(start_paused = true)]
+    async fn overflow_export_cooldown_survives_promotion_to_dedicated_slot() {
+        let limiter = UserOpRateLimiter::with_cap(10, 50, 10, 1);
+        let user_a = uid32(1);
+        let user_b = uid32(2);
+        let t0 = Instant::now();
+
+        assert!(limiter.try_acquire_export_at(&user_a, t0));
+        // At t=9, user A is still within its 10s interval (un-evictable), so
+        // user B exports through the overflow limiter.
+        let t9 = t0 + Duration::from_secs(9);
+        assert!(limiter.try_acquire_export_at(&user_b, t9));
+
+        // At t=10, user A's entry is stale (10s elapsed) and sweep cooldown
+        // (1s since t9) has elapsed: user A is evicted and user B gets the
+        // dedicated slot, but B exported only 1s ago and must be rejected.
+        let t10 = t0 + Duration::from_secs(10);
+        assert!(
+            !limiter.try_acquire_export_at(&user_b, t10),
+            "user B exported at t=9 via overflow and must remain throttled at t=10"
+        );
+        // At t=19 (10s after t=9), user B is allowed again.
+        let t19 = t9 + Duration::from_secs(10);
+        assert!(
+            limiter.try_acquire_export_at(&user_b, t19),
+            "user B should be admitted once 10s have elapsed since its t=9 export"
+        );
+    }
+
+    /// Overflow-to-dedicated op promotion must preserve spent tokens while
+    /// `overflow_op_bucket` is still depleted (Codex R2 finding): with cap=1,
+    /// rate=1/s, burst=2, user A drains at t=0 and user B drains overflow at
+    /// t=0.9. At t=1.9, user A becomes evictable (1.9 >= 1.0) and cooldown
+    /// elapses, so user B is promoted to a dedicated slot; B must receive only
+    /// the 1 token earned since t=0.9, NOT a fresh 2-token burst.
+    #[tokio::test(start_paused = true)]
+    async fn overflow_op_promotion_preserves_spent_tokens() {
+        let limiter = UserOpRateLimiter::with_cap(1, 2, 0, 1);
+        let user_a = uid32(1);
+        let user_b = uid32(2);
+        let t0 = Instant::now();
+
+        // Drain incumbent A (burst = 2) at t=0.
+        assert!(limiter.try_acquire_op_at(&user_a, t0));
+        assert!(limiter.try_acquire_op_at(&user_a, t0));
+        assert!(!limiter.try_acquire_op_at(&user_a, t0));
+
+        // At t=0.9, A has 0.9 < 1.0 tokens (non-evictable), so B drains the
+        // shared overflow bucket (2 tokens).
+        let t09 = t0 + Duration::from_millis(900);
+        assert!(limiter.try_acquire_op_at(&user_b, t09));
+        assert!(limiter.try_acquire_op_at(&user_b, t09));
+        assert!(!limiter.try_acquire_op_at(&user_b, t09));
+
+        // At t=1.9, A has refilled 1.9 >= 1.0 (evictable) and sweep cooldown
+        // (1s since t09) has elapsed: B gets promoted, inheriting the 1.0
+        // refilled overflow token rather than a fresh 2-token burst.
+        let t19 = t09 + Duration::from_secs(1);
+        assert!(
+            limiter.try_acquire_op_at(&user_b, t19),
+            "promoted user B earned 1 token since t=0.9"
+        );
+        assert!(
+            !limiter.try_acquire_op_at(&user_b, t19),
+            "promotion must not grant user B a second burst token at t=1.9"
+        );
+    }
+
+    /// Promotion while `overflow_op_bucket` has `< 1.0` tokens must reject
+    /// WITHOUT inserting and pinning a depleted bucket in `op_buckets`.
+    #[tokio::test(start_paused = true)]
+    async fn rejected_promotion_while_overflow_depleted_does_not_pin_slot() {
+        let limiter = UserOpRateLimiter::with_cap(1, 10, 0, 1);
+        let user_a = uid32(1);
+        let user_b = uid32(2);
+        let user_c = uid32(3);
+        let t0 = Instant::now();
+
+        // A spends 3 ops -> tokens=7.0, needs 2.0s to reach 9.0 (evictable at t=2.0).
+        for _ in 0..3 {
+            assert!(limiter.try_acquire_op_at(&user_a, t0));
+        }
+        // At t=0.0, drain overflow (10 ops) -> unproductive sweep #1, cooldown until t=1.0.
+        for _ in 0..10 {
+            assert!(limiter.try_acquire_op_at(&user_b, t0));
+        }
+        // At t=1.5, A is still non-evictable (8.5 < 9.0) -> unproductive sweep #2,
+        // cooldown until t=2.5; overflow refills 1.5 tokens, spends 1 (0.5 left).
+        let t15 = t0 + Duration::from_millis(1500);
+        assert!(limiter.try_acquire_op_at(&user_b, t15));
+        // At t=2.4 (still in cooldown ending at t=2.5), overflow has 0.5 + 0.9 = 1.4
+        // tokens -> B spends 1 token, leaving 0.4 tokens.
+        let t24 = t0 + Duration::from_millis(2400);
+        assert!(limiter.try_acquire_op_at(&user_b, t24));
+        // At t=2.5, cooldown has elapsed, A is evictable (9.5 >= 9.0) and gets
+        // evicted, and overflow has only 0.4 + 0.1 = 0.5 < 1.0 tokens.
+        // C must be rejected WITHOUT pinning a slot in `op_buckets`.
+        let t25 = t0 + Duration::from_millis(2500);
+        assert!(
+            !limiter.try_acquire_op_at(&user_c, t25),
+            "C must be rejected while overflow has only 0.5 < 1.0 tokens"
+        );
+        assert_eq!(
+            limiter.tracked_op_users(),
+            0,
+            "rejected promotion must not insert and pin a depleted bucket in op_buckets"
+        );
+        assert_eq!(
+            limiter.reserved_op_slots(),
+            0,
+            "rejected promotion must release its slot reservation"
+        );
+    }
+
+    /// Stale `now` timestamps (e.g., a concurrent caller or eviction sweep
+    /// carrying an older `Instant::now()` snapshot) must never rewind
+    /// `last_refill` backwards and grant unearned tokens.
+    #[tokio::test(start_paused = true)]
+    async fn stale_timestamp_never_rewinds_last_refill() {
+        let limiter = UserOpRateLimiter::with_cap(10, 2, 0, 2);
+        let user = uid32(1);
+        let t0 = Instant::now();
+        let t10 = t0 + Duration::from_secs(10);
+
+        // Drain the bucket at t10.
+        assert!(limiter.try_acquire_op_at(&user, t10));
+        assert!(limiter.try_acquire_op_at(&user, t10));
+        assert!(!limiter.try_acquire_op_at(&user, t10));
+
+        // A stale call carrying t0 must be rejected AND must not rewind
+        // `last_refill` from t10 back to t0.
+        assert!(!limiter.try_acquire_op_at(&user, t0));
+
+        // Checking again at t10 + 10ms (0.1 tokens refilled < 1.0) must still
+        // reject; if `last_refill` had rewound to t0, 10s of phantom refill
+        // would have refilled the entire bucket.
+        assert!(
+            !limiter.try_acquire_op_at(&user, t10 + Duration::from_millis(10)),
+            "stale timestamp must not have rewound last_refill to grant phantom tokens"
+        );
+    }
+
+    /// Overflow op bucket refills over time and overflow export interval resets
+    /// after `min_interval` even while the primary maps remain saturated.
+    #[tokio::test(start_paused = true)]
+    async fn overflow_limiters_refill_and_reset_while_primary_maps_stay_saturated() {
+        // cap=0 is clamped to 1.
+        let limiter = UserOpRateLimiter::with_cap(10, 2, 10, 0);
+        let pinned = uid32(1);
+        let t0 = Instant::now();
+
+        // Keep slot 1 permanently depleted/fresh across t0 and t10.
+        assert!(limiter.try_acquire_op_at(&pinned, t0));
+        assert!(limiter.try_acquire_op_at(&pinned, t0));
+        assert!(limiter.try_acquire_export_at(&pinned, t0));
+        assert_eq!(limiter.tracked_op_users(), 1);
+        assert_eq!(limiter.tracked_export_users(), 1);
+
+        // Exhaust overflow op bucket (burst 2) and overflow export at t0.
+        assert!(limiter.try_acquire_op_at(&uid32(10), t0));
+        assert!(limiter.try_acquire_op_at(&uid32(11), t0));
+        assert!(!limiter.try_acquire_op_at(&uid32(12), t0));
+        assert!(limiter.try_acquire_export_at(&uid32(10), t0));
+        assert!(!limiter.try_acquire_export_at(&uid32(11), t0));
+
+        // At t0 + 100ms, pinned is still non-evictable (1 token < 2 - 1? At
+        // burst=2, tokens=1.0 == capacity-1.0, so spend 1 op on pinned first
+        // to keep it at 0.0) while overflow op bucket refills 1 token.
+        let t_op = t0 + Duration::from_millis(100);
+        assert!(limiter.try_acquire_op_at(&pinned, t_op)); // drains pinned back to 0.0
+        assert!(limiter.try_acquire_op_at(&uid32(20), t_op));
+        assert!(!limiter.try_acquire_op_at(&uid32(21), t_op));
+        assert_eq!(limiter.tracked_op_users(), 1);
+
+        // At t0 + 10s, refresh pinned's export FIRST so last_export remains
+        // saturated, then verify overflow_last_export admits 1 fresh export.
+        let t_exp = t0 + Duration::from_secs(10);
+        assert!(limiter.try_acquire_export_at(&pinned, t_exp));
+        assert!(limiter.try_acquire_export_at(&uid32(30), t_exp));
+        assert!(!limiter.try_acquire_export_at(&uid32(31), t_exp));
+        assert_eq!(limiter.tracked_export_users(), 1);
+    }
+
+    /// Concurrency: 32 threads flooding distinct fresh users simultaneously at
+    /// a tiny cap must never push either per-user map above `max_tracked_users`.
+    #[test]
+    fn concurrent_distinct_user_flood_respects_hard_cap() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 32;
+        const CAP: usize = 8;
+        const PER_THREAD: u32 = 64;
+
+        let limiter = UserOpRateLimiter::with_cap(10, 5, 10, CAP);
+        let now = Instant::now();
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        std::thread::scope(|scope| {
+            for t in 0..THREADS as u32 {
+                let limiter = limiter.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in 0..PER_THREAD {
+                        let user = uid32(t * 1000 + i);
+                        let _ = limiter.try_acquire_op_at(&user, now);
+                        let _ = limiter.try_acquire_op_at(&user, now);
+                        let _ = limiter.try_acquire_export_at(&user, now);
+                        // Assert linearizable atomic slot counters inside the
+                        // concurrent loop (`DashMap::len()` is non-linearizable
+                        // during concurrent cross-shard remove+insert); exact
+                        // map sizes are checked after all threads join below.
+                        assert!(
+                            limiter.reserved_op_slots() <= CAP,
+                            "op_slots exceeded cap under concurrency: {} > {CAP}",
+                            limiter.reserved_op_slots()
+                        );
+                        assert!(
+                            limiter.reserved_export_slots() <= CAP,
+                            "export_slots exceeded cap under concurrency: {} > {CAP}",
+                            limiter.reserved_export_slots()
+                        );
+                    }
+                });
+            }
+        });
+
+        assert!(limiter.tracked_op_users() <= CAP);
+        assert!(limiter.tracked_export_users() <= CAP);
     }
 }

@@ -1451,8 +1451,12 @@ async fn websocket_commands(
         let (auth_and_instance, token_check) = if let Some(token) = auth_token.as_ref() {
             // Tokens are credentials: never log them (`AuthToken`'s Debug is
             // redacted, and nothing here prints the raw value).
-            let grant = if let Some(entry) = origin_contracts.get(token) {
-                let origin = entry.value();
+            let grant = if let Some(mut entry) = origin_contracts.get_mut(token) {
+                let origin = entry.value_mut();
+                // Real-clock WebSocket/HTTP gateway boundary (matches
+                // `OriginContract::last_accessed: tokio::time::Instant` and
+                // `server.rs` token cleanup; outside DST simulation).
+                origin.last_accessed = tokio::time::Instant::now();
                 tracing::trace!(contract_id = ?origin.contract_id, "Found token in origin_contracts map");
                 Ok(origin.contract_id)
             } else {

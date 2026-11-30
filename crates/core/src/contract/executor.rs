@@ -3554,6 +3554,16 @@ mod tests {
                  request (server::client_api::bandwidth_limit), transient per-request bound, \
                  not a node cache budget",
             ),
+            (
+                "MAX_CONTRACT_RESULT_BYTES",
+                "per-call transient deserialization ceiling on a single contract WASM \
+                 export return (wasm_runtime::contract), not a resident cache",
+            ),
+            (
+                "MAX_BUNDLE_BYTES",
+                "per-file transient decode ceiling for offline conformance replay bundles \
+                 (conformance::bundle), not a resident node cache",
+            ),
         ];
 
         // WHAT THE SUM ACTUALLY CONSUMED, not what its source text mentions.
