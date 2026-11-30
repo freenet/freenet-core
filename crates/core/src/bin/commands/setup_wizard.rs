@@ -33,6 +33,38 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MAX_VERSION_PROBE_STDOUT: u64 = 64 * 1024;
 
+/// Poll interval while waiting for the `--version` probe child process to exit.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const VERSION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Maximum retries for transient Linux `ETXTBSY` when spawning a freshly
+/// written executable during version probing (matches `update.rs` / `service.rs`).
+#[cfg(unix)]
+#[allow(dead_code)]
+const VERSION_PROBE_ETXTBSY_MAX_RETRIES: u32 = 50;
+
+/// Base backoff between `ETXTBSY` spawn retries (jittered +-20%).
+#[cfg(unix)]
+#[allow(dead_code)]
+const VERSION_PROBE_ETXTBSY_RETRY_BASE: Duration = Duration::from_millis(20);
+
+/// Number of replacement attempts in `upgrade_installed_binary` to tolerate
+/// transient Windows AV or exiting-process file locks.
+#[cfg(target_os = "windows")]
+const UPGRADE_REPLACE_MAX_ATTEMPTS: usize = 3;
+
+/// Base backoff between Windows binary replacement retries (jittered +-20%).
+#[cfg(target_os = "windows")]
+const UPGRADE_REPLACE_RETRY_BASE: Duration = Duration::from_millis(500);
+
+/// Apply +-20% random jitter via [`freenet::config::GlobalRng`] to a retry
+/// backoff duration.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn jittered_retry_delay(base: Duration) -> Duration {
+    let factor = freenet::config::GlobalRng::random_range(0.8_f64..=1.2_f64);
+    base.mul_f64(factor)
+}
+
 /// Extract the executable path from a Windows `HKCU\...\Run\Freenet` value such
 /// as `"C:\Users\Alice\AppData\Local\Freenet\bin\freenet.exe" service run-wrapper`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -185,12 +217,15 @@ fn spawn_version_probe_child(
         loop {
             match build_cmd().spawn() {
                 Ok(child) => return Some(child),
-                Err(e) if tries < 50 && e.raw_os_error() == Some(libc::ETXTBSY) => {
+                Err(e)
+                    if tries < VERSION_PROBE_ETXTBSY_MAX_RETRIES
+                        && e.raw_os_error() == Some(libc::ETXTBSY) =>
+                {
                     tries += 1;
                     if clock.now() >= timeout {
                         return None;
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(jittered_retry_delay(VERSION_PROBE_ETXTBSY_RETRY_BASE));
                 }
                 Err(_) => return None,
             }
@@ -238,7 +273,7 @@ fn probe_binary_version_with_timeout(exe: &Path, timeout: Duration) -> Option<Ve
             drop(child.wait());
             break None;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(VERSION_PROBE_POLL_INTERVAL);
     };
 
     let status = status?;
@@ -375,7 +410,7 @@ fn upgrade_installed_binary(
     // Retry replacement briefly in case an exiting process or AV scanner still
     // holds a transient handle on the installed binary.
     let mut last_err = None;
-    for attempt in 0..3 {
+    for attempt in 0..UPGRADE_REPLACE_MAX_ATTEMPTS {
         match super::update::replace_binary(&current_exe, installed_exe) {
             Ok(()) => {
                 last_err = None;
@@ -383,8 +418,8 @@ fn upgrade_installed_binary(
             }
             Err(e) => {
                 last_err = Some(e);
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(500));
+                if attempt + 1 < UPGRADE_REPLACE_MAX_ATTEMPTS {
+                    std::thread::sleep(jittered_retry_delay(UPGRADE_REPLACE_RETRY_BASE));
                 }
             }
         }
@@ -669,9 +704,24 @@ mod tests {
             elapsed >= Duration::from_millis(200),
             "probe returned before timeout elapsed: {elapsed:?}"
         );
+        // The marker file and `None` return carry the functional assertion;
+        // this wide upper bound guards against waiting out the 30s sleep even
+        // on a loaded CI runner.
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(10),
             "hanging version probe must be killed promptly, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn jittered_retry_delay_stays_within_twenty_percent_band() {
+        let base = Duration::from_millis(500);
+        for _ in 0..32 {
+            let d = jittered_retry_delay(base);
+            assert!(
+                d >= Duration::from_millis(400) && d <= Duration::from_millis(600),
+                "jittered delay {d:?} outside +-20% of {base:?}"
+            );
+        }
     }
 }

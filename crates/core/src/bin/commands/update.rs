@@ -3392,6 +3392,19 @@ static REPLACE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// staging files from killed or AV-interrupted updates are swept.
 const STALE_STAGING_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Maximum `create_new(true)` staging-filename attempts before failing.
+const MAX_STAGE_TEMP_ATTEMPTS: usize = 64;
+
+/// Maximum numeric sequence suffix for rotated Windows backup paths
+/// (`freenet.old.<pid>.<seq>`).
+#[cfg_attr(unix, allow(dead_code))]
+const MAX_BACKUP_ROTATION_SEQUENCE: u32 = 1024;
+
+/// Maximum rotated backup targets tried if moving `dest` aside encounters
+/// concurrent collisions or delete-pending slots on Windows.
+#[cfg_attr(unix, allow(dead_code))]
+const MAX_BACKUP_RENAME_ATTEMPTS: usize = 8;
+
 /// Copy `new_binary` into a unique same-directory staging file, apply executable
 /// permissions on Unix, and `sync_all()` the file before returning its path.
 fn stage_binary_to_temp(new_binary: &Path, parent_dir: &Path, dest: &Path) -> Result<PathBuf> {
@@ -3402,7 +3415,7 @@ fn stage_binary_to_temp(new_binary: &Path, parent_dir: &Path, dest: &Path) -> Re
 
     let mut last_err = None;
     let mut staged: Option<(PathBuf, File)> = None;
-    for _ in 0..64 {
+    for _ in 0..MAX_STAGE_TEMP_ATTEMPTS {
         let seq = REPLACE_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let candidate = parent_dir.join(format!(".{file_name}.new.{pid}.{seq}.tmp"));
         match fs::OpenOptions::new()
@@ -3545,14 +3558,14 @@ fn next_unique_rotated_backup_path(
         }
     }
     let first_numbered = start_seq.max(1);
-    for seq in first_numbered..=1024u32 {
+    for seq in first_numbered..=MAX_BACKUP_ROTATION_SEQUENCE {
         let candidate = parent_dir.join(format!("{base_name}.{pid}.{seq}"));
         if path_is_free(&candidate) {
             return Ok((candidate, seq + 1));
         }
     }
     anyhow::bail!(
-        "Could not allocate a unique backup path for {} after 1024 attempts",
+        "Could not allocate a unique backup path for {} after {MAX_BACKUP_ROTATION_SEQUENCE} attempts",
         dest.display()
     )
 }
@@ -3622,7 +3635,7 @@ fn replace_binary_two_step_with_rename(
         backup_path = initial_backup;
 
         let mut last_err = None;
-        for attempt in 0..8 {
+        for attempt in 0..MAX_BACKUP_RENAME_ATTEMPTS {
             match rename_fn(dest, &backup_path) {
                 Ok(()) => {
                     last_err = None;
@@ -3631,7 +3644,9 @@ fn replace_binary_two_step_with_rename(
                 }
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt == 7 || fs::symlink_metadata(dest).is_err() {
+                    if attempt + 1 == MAX_BACKUP_RENAME_ATTEMPTS
+                        || fs::symlink_metadata(dest).is_err()
+                    {
                         break;
                     }
                     match next_unique_rotated_backup_path(dest, pid, next_seq) {
@@ -3681,6 +3696,20 @@ fn replace_binary_two_step_with_rename(
     Ok(backup_path)
 }
 
+/// Replace the binary at `dest` with `new_binary`.
+///
+/// Both platforms first stage `new_binary` into a unique `create_new(true)`
+/// file in `dest`'s directory and call `sync_all()`. On Unix, `dest` is then
+/// replaced with a single atomic `rename(2)` (no missing-binary window). On
+/// Windows, `dest` is moved aside to `freenet.old` (or a unique rotated
+/// `freenet.old.<pid>[.<seq>]` if `freenet.old` is locked or delete-pending)
+/// before renaming the staged file into place, with rollback on failure.
+///
+/// # Errors
+///
+/// Returns an error if `dest` has no parent directory, if `new_binary` cannot
+/// be staged or synced, or if the rename into `dest` (or move-aside backup on
+/// Windows) fails.
 pub(crate) fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -7246,6 +7275,101 @@ done
         let fresh_dest = dir.path().join("freenet-fresh");
         replace_binary(&src, &fresh_dest).unwrap();
         assert_eq!(fs::read(&fresh_dest).unwrap(), b"new-binary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_binary_unix_failure_paths_preserve_dest_and_clean_staging_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet");
+        fs::write(&dest, b"original-binary").unwrap();
+
+        // 1. Missing source binary fails in stage_binary_to_temp without
+        //    touching dest or leaving staging temps.
+        let missing_src = dir.path().join("does-not-exist");
+        let err = replace_binary(&missing_src, &dest).expect_err("missing source must fail");
+        assert!(err.to_string().contains("Failed to open new binary"));
+        assert_eq!(fs::read(&dest).unwrap(), b"original-binary");
+
+        // 2. Rename failure (renaming a file over a directory fails with EISDIR
+        //    on Unix) cleans up the staged temp file and leaves the target intact.
+        let src = dir.path().join("freenet-new");
+        fs::write(&src, b"new-binary").unwrap();
+        let dest_dir = dir.path().join("freenet-dir-target");
+        fs::create_dir(&dest_dir).unwrap();
+        let rename_err =
+            replace_binary(&src, &dest_dir).expect_err("renaming file over directory must fail");
+        assert!(
+            rename_err
+                .to_string()
+                .contains("Failed to install new binary")
+        );
+        assert!(dest_dir.is_dir(), "target directory must remain intact");
+
+        let staging_leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            staging_leftovers.is_empty(),
+            "failed Unix replace_binary must not leak staging temps: {staging_leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn sweep_stale_staging_temps_preserves_fresh_boundary_and_own_pid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet");
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let max_age_secs = STALE_STAGING_TEMP_MAX_AGE.as_secs() as i64;
+
+        let other_pid = std::process::id().wrapping_add(10_000);
+        let old_other = dir.path().join(format!(".freenet.new.{other_pid}.0.tmp"));
+        let fresh_other = dir.path().join(format!(".freenet.new.{other_pid}.1.tmp"));
+        let under_threshold = dir.path().join(format!(".freenet.new.{other_pid}.2.tmp"));
+        let old_own_pid = dir
+            .path()
+            .join(format!(".freenet.new.{}.999.tmp", std::process::id()));
+
+        for p in [&old_other, &fresh_other, &under_threshold, &old_own_pid] {
+            fs::write(p, b"staged").unwrap();
+        }
+        // Strictly older than STALE_STAGING_TEMP_MAX_AGE -> swept.
+        filetime::set_file_mtime(
+            &old_other,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs - 120, 0),
+        )
+        .unwrap();
+        // Just under STALE_STAGING_TEMP_MAX_AGE -> preserved.
+        filetime::set_file_mtime(
+            &under_threshold,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs + 120, 0),
+        )
+        .unwrap();
+        // Own PID even when ancient -> preserved.
+        filetime::set_file_mtime(
+            &old_own_pid,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs - 7200, 0),
+        )
+        .unwrap();
+
+        sweep_stale_staging_temps(dir.path(), &dest);
+
+        assert!(!old_other.exists(), "old other-PID temp must be swept");
+        assert!(fresh_other.exists(), "fresh other-PID temp must be kept");
+        assert!(
+            under_threshold.exists(),
+            "temp under STALE_STAGING_TEMP_MAX_AGE must be kept"
+        );
+        assert!(
+            old_own_pid.exists(),
+            "temp matching current PID prefix must be skipped"
+        );
     }
 
     #[test]
