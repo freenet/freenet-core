@@ -1276,7 +1276,7 @@ pub(crate) fn version_supports_hash_before_stream(
 /// strictly above the current crate version; `Some(v)` means it shipped in `v`,
 /// which must equal the floor. Write the literal release tuple when shipping.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+pub(crate) const CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)> = Some((0, 2, 170));
 
 /// Version floor for code-hash-first GET (`GetMsg::ResponseCodeHash`,
 /// `ResponseCodeHashStreaming`, `FetchCode`, `CodeResponse`,
@@ -1307,7 +1307,7 @@ pub(crate) fn version_supports_code_hash_first(
 /// current crate version; `Some(v)` means it shipped in `v`, which must equal
 /// the floor. Write the literal release tuple when shipping.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+pub(crate) const PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)> = Some((0, 2, 170));
 
 /// Version floor for Plumtree broadcast-tree control messages
 /// (`UpdateMsg::BroadcastPrune` / `UpdateMsg::BroadcastGraft`, indices 8 and 9).

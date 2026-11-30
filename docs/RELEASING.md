@@ -418,12 +418,12 @@ Current wire-gated floors:
   `FetchCode`, `CodeResponse`, `CodeResponseStreaming`, `PutMsg::RequestCodeHash`,
   and `PutMsg::NeedCode`).
 
-  Set to **`(0, 2, 170)`**, the release intended to first ship the appended
+  Set to **`(0, 2, 170)`**, the release that first shipped the appended
   `GetMsg` (indices 5..=9) and `PutMsg` (indices 9..=10) variants and their
   handlers (`v0.2.169` shipped from `023ddfb50` prior to `#6468`).
 
   Guarded by the marker `CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)>`
-  (currently `None`), checked by
+  (set to `Some((0, 2, 170))`: 0.2.170 ships code-hash-first), checked by
   `connection_manager.rs::code_hash_first_floor_tracks_the_shipping_release`.
   When a release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails
   until the releaser explicitly chooses:
@@ -441,11 +441,11 @@ Current wire-gated floors:
   broadcast tree pruning via `UpdateMsg::BroadcastPrune` and
   `UpdateMsg::BroadcastGraft`, indices 8 and 9).
 
-  Set to **`(0, 2, 170)`**, the release intended to first ship the variants
+  Set to **`(0, 2, 170)`**, the release that first shipped the variants
   (`v0.2.169` shipped from `023ddfb50` prior to `#6471`).
 
   Guarded by the marker `PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)>`
-  (currently `None`), checked by
+  (set to `Some((0, 2, 170))`: 0.2.170 ships Plumtree), checked by
   `connection_manager.rs::plumtree_floor_tracks_the_shipping_release`. When a
   release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails until the
   releaser explicitly chooses:
