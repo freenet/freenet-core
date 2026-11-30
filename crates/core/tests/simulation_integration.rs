@@ -22495,6 +22495,16 @@ fn test_quic_data_ramp_turns_on_every_pair_within_a_day() {
     assert_ramp_pairs_carry_data_by(&run, 24 * RAMP_HOUR);
 }
 
+/// `len` deterministic bytes that wire zstd cannot shrink, for tests whose
+/// premise needs the payload to stay large on the wire. A local generator, so
+/// it does not draw from `GlobalRng` and move the rest of the run.
+fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
+    use rand::{RngCore, SeedableRng};
+    let mut bytes = vec![0u8; len];
+    rand::rngs::StdRng::seed_from_u64(seed).fill_bytes(&mut bytes);
+    bytes
+}
+
 /// The path goes dark in the middle of a transfer: after 384 KiB of QUIC
 /// datagrams have moved between the node and the gateway, every later one is
 /// lost, while their UDP session carries on. The path has a UDP session, so
@@ -22515,7 +22525,10 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     let key = contract.key();
     let warm_up = SimOperation::create_test_contract(0x64);
     let late = SimOperation::create_test_contract(0x65);
-    let state: Vec<u8> = (0..STATE_LEN).map(|i| (i % 251) as u8).collect();
+    // Incompressible, so more than CUT_AFTER_BYTES of it crosses the path and
+    // the cut lands mid-transfer: a periodic state compresses (0.2.169+) to a
+    // few KB and the path would never go dark.
+    let state = incompressible_bytes(SEED, STATE_LEN);
 
     let node = NodeLabel::node(NETWORK, 1);
     let gateway = NodeLabel::gateway(NETWORK, 0);
@@ -27448,9 +27461,13 @@ fn test_heal_of_a_streamed_state_does_not_block_the_event_loop() {
     let key = contract.key();
     register_crdt_contract(*key.id());
     stale_peer_heal_observations::clear(&key);
+    // Incompressible, so the update stays about 1 MiB on the wire: a periodic
+    // state compresses (0.2.169+) to a few KB, small enough for the reliable UDP
+    // layer to deliver the update after the crashed subscriber recovers, and
+    // then there is nothing for anti-entropy to heal.
     let state = |version: u64| {
         let mut bytes = version.to_le_bytes().to_vec();
-        bytes.extend((0..STATE_LEN).map(|i| (i % 251) as u8 ^ version as u8));
+        bytes.extend(incompressible_bytes(SEED ^ version, STATE_LEN));
         bytes
     };
     let (initial, updated) = (state(1), state(2));
