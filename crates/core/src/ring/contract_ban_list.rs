@@ -8,9 +8,13 @@
 //!
 //! ## What this rejects
 //!
-//! - `PutMsg::Request` / `PutMsg::RequestStreaming` — refuse to store.
-//! - `GetMsg::Request` — refuse to serve. (No `RequestStreaming`
-//!   variant exists for GET; only responses stream.)
+//! - `PutMsg::Request` / `PutMsg::RequestStreaming` / `PutMsg::RequestCodeHash` /
+//!   `PutMsg::ProbeRequest` / `PutMsg::ProbeReconcile` - refuse to store.
+//! - `GetMsg::Request` - refuse to serve. (No `RequestStreaming`
+//!   variant exists for GET; only responses stream. `GetMsg::FetchCode` carries
+//!   only a `CodeHash` that may be shared across non-banned instances with
+//!   different parameters, so it is not instance-gated and exposes no contract
+//!   state or parameters.)
 //! - `UpdateMsg::*` Request / Broadcast variants — refuse to apply or
 //!   fan out.
 //! - `SubscribeMsg::Request` — refuse to register interest.
@@ -1052,17 +1056,18 @@ mod tests {
              start_relay_put (offset {spawn_pos}) so banned requests \
              don't pay the spawn cost"
         );
-        // Both inbound request variants must be matched so a flooder
-        // can't bypass by switching to streaming (mirrors the Phase 2
-        // four-variant pin).
+        // All inbound PUT request variants must be matched BEFORE the
+        // `contract_ban_list.is_banned` gate so a flooder cannot bypass the
+        // ban list by switching to streaming or code-hash-first PUT.
+        let pre_gate = &block[..gate_pos];
         for variant in [
             "PutMsg::Request {",
             "PutMsg::RequestStreaming {",
             "PutMsg::RequestCodeHash {",
         ] {
             assert!(
-                block.contains(variant),
-                "PUT dispatch block is missing wire variant `{variant}`"
+                pre_gate.contains(variant),
+                "PUT ban-list key extraction before is_banned is missing wire variant `{variant}`"
             );
         }
     }

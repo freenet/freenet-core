@@ -266,12 +266,38 @@ impl ContractStore {
         let key_path = contracts_dir
             .join(code_hash.encode())
             .with_extension("wasm");
+        // Bound disk reads before loading into memory: versioned `.wasm` files
+        // carry a tiny header plus at most `MAX_MODULE_BYTES` of module bytes.
+        let file_len = std::fs::metadata(&key_path).ok()?.len();
+        if file_len > crate::wasm_runtime::MAX_MODULE_BYTES as u64 + 64 {
+            tracing::warn!(
+                code_hash = %code_hash,
+                file_len,
+                max_bytes = crate::wasm_runtime::MAX_MODULE_BYTES,
+                path = %key_path.display(),
+                "Contract .wasm blob on disk exceeds MAX_MODULE_BYTES; refusing to load"
+            );
+            contract_cache.invalidate(code_hash);
+            return None;
+        }
         let (code, _ver) = ContractCode::load_versioned_from_path(&key_path)
             .map_err(|err| {
                 tracing::debug!(code_hash = %code_hash, "contract code blob not found: {err}");
                 err
             })
             .ok()?;
+
+        if code.data().len() > crate::wasm_runtime::MAX_MODULE_BYTES {
+            tracing::warn!(
+                code_hash = %code_hash,
+                size_bytes = code.data().len(),
+                max_bytes = crate::wasm_runtime::MAX_MODULE_BYTES,
+                path = %key_path.display(),
+                "Contract .wasm payload on disk exceeds MAX_MODULE_BYTES; refusing to serve"
+            );
+            contract_cache.invalidate(code_hash);
+            return None;
+        }
 
         let actual_hash = CodeHash::from_code(code.data());
         if actual_hash != *code_hash || code.hash() != code_hash {

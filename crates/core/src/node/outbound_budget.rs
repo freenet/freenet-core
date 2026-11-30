@@ -100,14 +100,27 @@ pub(crate) fn per_source_cap_for(node_budget: usize) -> usize {
     node_budget / 4
 }
 
+/// Wire format carried by a shared outbound streamed payload so incompatible
+/// serialization formats never collide in the shared-copy cache or `precheck`
+/// (#5707).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SharedPayloadKind {
+    /// Legacy `GetStreamingPayload` (`GetMsg::ResponseStreaming`).
+    Legacy { includes_contract: bool },
+    /// Code-hash-first `GetCodeHashStreamingPayload` (`GetMsg::ResponseCodeHashStreaming`).
+    CodeHashStateAndParams,
+    /// Raw WASM bytes (`GetMsg::CodeResponseStreaming`).
+    CodeResponse,
+}
+
 /// What identifies one serialized streamed GET response that any number of
-/// streams may share: the same contract, the same state (by hash), and
-/// whether the code is included.
+/// streams may share: the same contract, the same state (or code) hash, and
+/// the wire payload kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SharedPayloadKey {
     pub contract: ContractKey,
     pub state_hash: [u8; 32],
-    pub includes_contract: bool,
+    pub kind: SharedPayloadKind,
 }
 
 impl SharedPayloadKey {
@@ -120,7 +133,9 @@ impl SharedPayloadKey {
                 freenet_stdlib::prelude::CodeHash::new([n; 32]),
             ),
             state_hash: [n; 32],
-            includes_contract: true,
+            kind: SharedPayloadKind::Legacy {
+                includes_contract: true,
+            },
         }
     }
 }
@@ -326,7 +341,7 @@ impl OutboundPayloadBudget {
         &self,
         to: SocketAddr,
         contract: ContractKey,
-        includes_contract: bool,
+        kind: SharedPayloadKind,
         len: u64,
     ) -> Result<(), Refusal> {
         let source = Source::of(to);
@@ -337,9 +352,7 @@ impl OutboundPayloadBudget {
         let live: Vec<Arc<SharedCopy>> = state
             .shared
             .iter()
-            .filter(|(key, _)| {
-                key.contract == contract && key.includes_contract == includes_contract
-            })
+            .filter(|(key, _)| key.contract == contract && key.kind == kind)
             .filter_map(|(_, (_, weak))| weak.upgrade())
             .collect();
         let candidate = live.iter().any(|copy| copy.shareable(len));

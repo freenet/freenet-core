@@ -123,6 +123,7 @@ pub(crate) mod neighbor_hosting;
 pub(crate) mod network_status;
 pub use network_status::set_auto_update_state;
 mod op_state_manager;
+pub(crate) use op_state_manager::LocalCodeLookup;
 pub(crate) mod outbound_budget;
 mod p2p_impl;
 mod request_router;
@@ -1788,7 +1789,7 @@ where
                         value,
                         htl,
                         skip_list,
-                    } => {
+                    } if !originator_loopback => {
                         if let Err(err) = put::op_ctx_task::start_relay_put_code_hash(
                             op_manager.clone(),
                             conn_manager.clone(),
@@ -1938,7 +1939,7 @@ where
                             tx = %op.id(),
                             ?op,
                             "PUT: non-dispatch variant ignored \
-                             (Response/ResponseStreaming/Error/ProbeResponse \
+                             (Response/ResponseStreaming/Error/NeedCode/ProbeResponse \
                              already handled by bypass; ForwardingAck is no-op)"
                         );
                     }
@@ -2051,9 +2052,11 @@ where
                             tx = %op.id(),
                             ?op,
                             "GET: non-dispatch variant ignored \
-                             (Response/ResponseStreaming already handled \
-                             by bypass; ForwardingAck is no-op; \
-                             ResponseStreamingAck handled by stream layer)"
+                             (Response/ResponseStreaming/ResponseCodeHash/\
+                             ResponseCodeHashStreaming/CodeResponse/\
+                             CodeResponseStreaming already handled by bypass; \
+                             ForwardingAck is no-op; ResponseStreamingAck \
+                             handled by stream layer)"
                         );
                     }
                 }

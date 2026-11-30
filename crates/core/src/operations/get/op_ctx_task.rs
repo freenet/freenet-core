@@ -1487,7 +1487,7 @@ struct AssemblyOutcome {
 
 /// Fragment progress from a streaming GET assembly attempt (#4345 telemetry),
 /// threaded into the terminal event on the SUCCESS path.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug)]
 struct StreamProgress {
     fragments_received: Option<u32>,
     total_fragments: Option<u32>,
@@ -1668,6 +1668,11 @@ async fn resolve_originator_code_hash(
         }));
     };
 
+    let lookup_priority = if matches!(cause, crate::ring::HostingCause::ClientGet) {
+        crate::contract::Priority::ClientLocal
+    } else {
+        crate::contract::Priority::NetworkRelay
+    };
     let stream_start = tokio::time::Instant::now();
     let resolved: Result<RetryLoopOutcome<Terminal>, AssemblyFailure> = match terminal {
         Terminal::InlineCodeHash {
@@ -1675,7 +1680,7 @@ async fn resolve_originator_code_hash(
             state,
             params,
             hop_count,
-        } => resolve_code_hash_contract(op_manager, peer_addr, key, params)
+        } => resolve_code_hash_contract(op_manager, peer_addr, key, params, lookup_priority)
             .await
             .map(|contract| {
                 *assembly = AssemblyOutcome::default();
@@ -1701,8 +1706,14 @@ async fn resolve_originator_code_hash(
                     &driver.instance_id,
                 )
                 .await?;
-                let contract =
-                    resolve_code_hash_contract(op_manager, peer_addr, key, payload.params).await?;
+                let contract = resolve_code_hash_contract(
+                    op_manager,
+                    peer_addr,
+                    key,
+                    payload.params,
+                    lookup_priority,
+                )
+                .await?;
                 let is_client_requester = matches!(cause, crate::ring::HostingCause::ClientGet);
                 let cached = cache_contract_locally(
                     op_manager,
@@ -4296,12 +4307,6 @@ async fn relay_send_not_found(
     }
 }
 
-/// Build and send a `GetMsg::Response{Found}` (inline, non-streaming) to
-/// `upstream_addr`.  Returns an error on serialization failure.
-///
-/// `hop_count` is the forward-path hop count to embed in the Response. For
-/// the storer's own initial Found, this is `max_htl - incoming_htl`. For a
-/// relay bubbling up a downstream Found, this is the downstream Response's
 /// Extract the underlying WASM code `Arc` and owned `Parameters` from a V1
 /// `ContractContainer` (#5707).
 fn extract_code_and_params(
@@ -4334,10 +4339,15 @@ async fn fetch_remote_code_once(
     let reply = match reply {
         Ok(Ok(msg)) => msg,
         Ok(Err(err)) => {
+            // Only a disconnect of the contacted peer blames that peer; local
+            // callback drops (`NotificationError`) or disconnects of some other
+            // peer blame nobody (operations.md).
+            let peer_caused =
+                matches!(&err, OpError::PeerDisconnected { peer } if *peer == peer_addr);
             return Err(AssemblyFailure {
                 message: format!("FetchCode({code_hash}) to {peer_addr} failed: {err}"),
                 cause: StreamAbortCause::ClaimTimeout,
-                peer_caused: true,
+                peer_caused,
                 fragments_received: None,
                 total_fragments: None,
             });
@@ -4370,6 +4380,19 @@ async fn fetch_remote_code_once(
                     total_fragments: None,
                 });
             }
+            if bytes.len() > crate::wasm_runtime::MAX_MODULE_BYTES {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponse size {} exceeds MAX_MODULE_BYTES ({}) from {peer_addr}",
+                        bytes.len(),
+                        crate::wasm_runtime::MAX_MODULE_BYTES
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
             bytes
         }
         NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
@@ -4388,12 +4411,27 @@ async fn fetch_remote_code_once(
         NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
             code_hash: reply_hash,
             stream_id,
+            total_size,
             ..
         })) => {
             if reply_hash != code_hash {
                 return Err(AssemblyFailure {
                     message: format!(
                         "CodeResponseStreaming hash mismatch: expected {code_hash}, got {reply_hash}"
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
+            // Enforce MAX_MODULE_BYTES BEFORE claiming or assembling the stream
+            // so a malicious peer cannot force a 158 MiB stream allocation.
+            if total_size > crate::wasm_runtime::MAX_MODULE_BYTES as u64 {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming total_size {total_size} exceeds MAX_MODULE_BYTES ({}) from {peer_addr}",
+                        crate::wasm_runtime::MAX_MODULE_BYTES
                     ),
                     cause: StreamAbortCause::PayloadInvalid,
                     peer_caused: true,
@@ -4418,14 +4456,14 @@ async fn fetch_remote_code_once(
                         ));
                     }
                 };
-            match assemble_noting_progress(
+            let assembled = match assemble_noting_progress(
                 handle.assemble(),
                 || handle.received_fragments(),
                 handle.fragment_gap_limit(),
             )
             .await
             {
-                Ok(b) => b.to_vec(),
+                Ok(b) => b,
                 Err(e) => {
                     let fragments_received = Some(handle.received_fragments() as u32);
                     let total_fragments = Some(handle.total_fragments() as u32);
@@ -4435,13 +4473,29 @@ async fn fetch_remote_code_once(
                         total_fragments,
                     ));
                 }
+            };
+            if assembled.len() > crate::wasm_runtime::MAX_MODULE_BYTES
+                || assembled.len() as u64 != total_size
+            {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming assembled {} bytes (advertised {total_size}, max {}) from {peer_addr}",
+                        assembled.len(),
+                        crate::wasm_runtime::MAX_MODULE_BYTES
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: Some(handle.received_fragments() as u32),
+                    total_fragments: Some(handle.total_fragments() as u32),
+                });
             }
+            assembled.to_vec()
         }
         other => {
             return Err(AssemblyFailure {
                 message: format!("unexpected reply to FetchCode({code_hash}): {other}"),
                 cause: StreamAbortCause::PayloadInvalid,
-                peer_caused: true,
+                peer_caused: false,
                 fragments_received: None,
                 total_fragments: None,
             });
@@ -4471,9 +4525,24 @@ async fn resolve_code_hash_contract(
     peer_addr: SocketAddr,
     key: ContractKey,
     params: Parameters<'static>,
+    priority: crate::contract::Priority,
 ) -> Result<ContractContainer, AssemblyFailure> {
+    // Reject forged `(key, params)` immediately before any disk read or remote
+    // `FetchCode` round-trip.
+    if !crate::operations::put::verify_key_matches_params(&key, &params) {
+        return Err(AssemblyFailure {
+            message: format!("code-hash GET params do not derive expected instance id for {key}"),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
+
     let code_hash = *key.code_hash();
-    if let Some(local_code) = op_manager.lookup_local_code(code_hash).await {
+    if let crate::node::LocalCodeLookup::Hit(local_code) =
+        op_manager.lookup_local_code(code_hash, priority).await
+    {
         return reconstruct_and_verify_container(&key, params, local_code).map_err(|reason| {
             AssemblyFailure {
                 message: format!("code-hash GET verification failed for {key}: {reason}"),
@@ -4529,7 +4598,9 @@ async fn assemble_code_hash_stream_payload(
     {
         Ok(h) => h,
         Err(e) => {
-            crate::node::network_status::record_stream_recv_abort_claim_timeout();
+            if matches!(e, OrphanStreamError::Timeout) {
+                crate::node::network_status::record_stream_recv_abort_claim_timeout();
+            }
             return Err(AssemblyFailure::from_failure(
                 &StreamFailure::Claim(e),
                 None,
@@ -4573,7 +4644,10 @@ async fn assemble_code_hash_stream_payload(
             });
         }
     };
-    if payload.key != expected_key || payload.key.id() != requested {
+    if payload.key.id() != expected_key.id()
+        || payload.key.code_hash() != expected_key.code_hash()
+        || payload.key.id() != requested
+    {
         crate::node::network_status::record_stream_recv_abort_deserialize(
             fragments_received,
             total_fragments,
@@ -4636,11 +4710,12 @@ where
 
     if crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_len as usize)
     {
-        if let Err(refusal) =
-            op_manager
-                .outbound_payload_budget
-                .precheck(upstream_addr, key, false, payload_len)
-        {
+        if let Err(refusal) = op_manager.outbound_payload_budget.precheck(
+            upstream_addr,
+            key,
+            crate::node::outbound_budget::SharedPayloadKind::CodeHashStateAndParams,
+            payload_len,
+        ) {
             tracing::debug!(
                 tx = %tx,
                 contract = %key,
@@ -4657,7 +4732,7 @@ where
         let shared_key = crate::node::outbound_budget::SharedPayloadKey {
             contract: key,
             state_hash,
-            includes_contract: false,
+            kind: crate::node::outbound_budget::SharedPayloadKind::CodeHashStateAndParams,
         };
         let payload_bytes = match op_manager.outbound_payload_budget.try_reserve_shared(
             upstream_addr,
@@ -4685,14 +4760,24 @@ where
         ctx.send_fire_and_forget(upstream_addr, header)
             .await
             .map_err(|_| OpError::NotificationError)?;
-        conn_manager
+        // Once the `ResponseCodeHashStreaming` header has been sent, do NOT
+        // propagate a `send_stream` failure as `Err` (which would cause
+        // `drive_relay_get` to emit a contradictory `Response{NotFound}` to the
+        // same upstream); log and return `Ok(())` so upstream's stream claim
+        // times out cleanly (parity with `pipe_stream`).
+        if let Err(e) = conn_manager
             .send_stream(upstream_addr, sid, payload_bytes, embedded)
             .await
-            .map_err(|e| {
-                OpError::NotificationChannelError(format!(
-                    "get code-hash relay send_stream failed: {e}"
-                ))
-            })?;
+        {
+            tracing::warn!(
+                tx = %tx,
+                contract = %key,
+                %upstream_addr,
+                %sid,
+                error = %e,
+                "GET relay (code-hash): send_stream failed AFTER ResponseCodeHashStreaming header went upstream"
+            );
+        }
         Ok(())
     } else {
         let msg = NetMessage::from(GetMsg::ResponseCodeHash {
@@ -4709,10 +4794,25 @@ where
     }
 }
 
+/// RAII guard removing `incoming_tx` from `active_relay_get_txs` when a
+/// `FetchCode` responder finishes or panics (#5707).
+struct CodeFetchDedupGuard {
+    op_manager: Arc<OpManager>,
+    incoming_tx: Transaction,
+}
+
+impl Drop for CodeFetchDedupGuard {
+    fn drop(&mut self) {
+        self.op_manager
+            .active_relay_get_txs
+            .remove(&self.incoming_tx);
+    }
+}
+
 /// Handle a single-hop inbound `GetMsg::FetchCode` request (#5707), bounded by
-/// `relay_driver_admission`. Replies with inline `CodeResponse` (or `None` if
-/// absent) or `CodeResponseStreaming` + raw WASM stream when the blob exceeds
-/// `streaming_threshold`.
+/// `active_relay_get_txs` deduplication and `relay_driver_admission`. Replies
+/// with inline `CodeResponse` (or `None` if absent) or `CodeResponseStreaming`
+/// + raw WASM stream when the blob exceeds `streaming_threshold`.
 pub(crate) async fn start_code_fetch_responder<CB>(
     op_manager: Arc<OpManager>,
     conn_manager: CB,
@@ -4723,12 +4823,18 @@ pub(crate) async fn start_code_fetch_responder<CB>(
 where
     CB: NetworkBridge + Clone + Send + 'static,
 {
+    if !op_manager.active_relay_get_txs.insert(incoming_tx) {
+        RELAY_DEDUP_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+
     let permit = match op_manager
         .relay_driver_admission
         .try_admit_logged(upstream_addr, "get_fetch_code")
     {
         Ok(permit) => permit,
         Err(_refusal) => {
+            op_manager.active_relay_get_txs.remove(&incoming_tx);
             let mut ctx = op_manager.op_ctx(incoming_tx);
             let msg = NetMessage::from(GetMsg::CodeResponse {
                 id: incoming_tx,
@@ -4744,16 +4850,28 @@ where
                     "FetchCode responder: failed to send overload None reply"
                 );
             }
-            tokio::task::yield_now().await;
-            op_manager.release_pending_op_slot(incoming_tx).await;
+            // Note: fire-and-forget never installed a `pending_op_results`
+            // entry, so never call `release_pending_op_slot(incoming_tx)`.
             return Ok(());
         }
     };
 
+    let dedup_guard = CodeFetchDedupGuard {
+        op_manager: op_manager.clone(),
+        incoming_tx,
+    };
+
     GlobalExecutor::spawn(async move {
+        let _dedup_guard = dedup_guard;
         let _permit = permit;
         let mut ctx = op_manager.op_ctx(incoming_tx);
-        let code = op_manager.lookup_local_code(code_hash).await;
+        let code = match op_manager
+            .lookup_local_code(code_hash, crate::contract::Priority::NetworkRelay)
+            .await
+        {
+            crate::node::LocalCodeLookup::Hit(c) => Some(c),
+            crate::node::LocalCodeLookup::Miss | crate::node::LocalCodeLookup::Overloaded => None,
+        };
         match code {
             None => {
                 let msg = NetMessage::from(GetMsg::CodeResponse {
@@ -4775,12 +4893,19 @@ where
                 let raw_len = code.data().len();
                 if crate::operations::should_use_streaming(op_manager.streaming_threshold, raw_len)
                 {
-                    let synthetic_key =
-                        ContractKey::from_id_and_code(ContractInstanceId::new([0; 32]), code_hash);
+                    let synthetic_key = ContractKey::from_id_and_code(
+                        ContractInstanceId::new(*code_hash),
+                        code_hash,
+                    );
                     let raw_len_u64 = raw_len as u64;
                     if op_manager
                         .outbound_payload_budget
-                        .precheck(upstream_addr, synthetic_key, true, raw_len_u64)
+                        .precheck(
+                            upstream_addr,
+                            synthetic_key,
+                            crate::node::outbound_budget::SharedPayloadKind::CodeResponse,
+                            raw_len_u64,
+                        )
                         .is_err()
                     {
                         let msg = NetMessage::from(GetMsg::CodeResponse {
@@ -4802,7 +4927,7 @@ where
                         let shared_key = crate::node::outbound_budget::SharedPayloadKey {
                             contract: synthetic_key,
                             state_hash,
-                            includes_contract: true,
+                            kind: crate::node::outbound_budget::SharedPayloadKind::CodeResponse,
                         };
                         match op_manager.outbound_payload_budget.try_reserve_shared(
                             upstream_addr,
@@ -4876,13 +5001,17 @@ where
                 }
             }
         }
-        tokio::task::yield_now().await;
-        op_manager.release_pending_op_slot(incoming_tx).await;
     });
     Ok(())
 }
 
-/// `hop_count` (preserved through the bubble-up chain).
+/// Build and send a `GetMsg::Response{Found}` (or code-hash-first variant for
+/// capable remote peers, or `ResponseStreaming` when above threshold) to
+/// `upstream_addr`. Returns an error on serialization or send failure.
+///
+/// `hop_count` is the forward-path hop count to embed in the Response:
+/// `max_htl - incoming_htl` for the storer's initial Found, or the downstream
+/// Response's `hop_count` preserved through the bubble-up chain.
 #[allow(clippy::too_many_arguments)]
 async fn relay_send_found<CB>(
     op_manager: &OpManager,
@@ -4992,7 +5121,7 @@ where
         if let Err(refusal) = op_manager.outbound_payload_budget.precheck(
             upstream_addr,
             key,
-            includes_contract,
+            crate::node::outbound_budget::SharedPayloadKind::Legacy { includes_contract },
             payload_len,
         ) {
             tracing::debug!(
@@ -5019,7 +5148,7 @@ where
         let shared_key = crate::node::outbound_budget::SharedPayloadKey {
             contract: key,
             state_hash,
-            includes_contract,
+            kind: crate::node::outbound_budget::SharedPayloadKind::Legacy { includes_contract },
         };
         let payload_bytes = match op_manager.outbound_payload_budget.try_reserve_shared(
             upstream_addr,
@@ -5166,18 +5295,24 @@ async fn resolve_relay_code_hash_outcome(
             params,
             hop_count,
         }) => {
-            let contract = resolve_code_hash_contract(op_manager, peer_addr, key, params)
-                .await
-                .inspect_err(|err| {
-                    tracing::warn!(
-                        tx = %incoming_tx,
-                        %instance_id,
-                        contract = %key,
-                        target = %peer_addr,
-                        error = %err.message,
-                        "GET relay: failed to resolve code-hash response, trying next peer"
-                    );
-                })?;
+            let contract = resolve_code_hash_contract(
+                op_manager,
+                peer_addr,
+                key,
+                params,
+                crate::contract::Priority::NetworkRelay,
+            )
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    %instance_id,
+                    contract = %key,
+                    target = %peer_addr,
+                    error = %err.message,
+                    "GET relay: failed to resolve code-hash response, trying next peer"
+                );
+            })?;
             Ok(AttemptOutcome::Terminal(Terminal::InlineFound {
                 key,
                 state,
@@ -5209,9 +5344,15 @@ async fn resolve_relay_code_hash_outcome(
                     "GET relay: failed to assemble code-hash stream, trying next peer"
                 );
             })?;
-            let contract = resolve_code_hash_contract(op_manager, peer_addr, key, payload.params)
-                .await
-                .inspect_err(|err| {
+            let contract = resolve_code_hash_contract(
+                op_manager,
+                peer_addr,
+                key,
+                payload.params,
+                crate::contract::Priority::NetworkRelay,
+            )
+            .await
+            .inspect_err(|err| {
                     tracing::warn!(
                         tx = %incoming_tx,
                         %instance_id,
@@ -15590,7 +15731,9 @@ mod outbound_budget_relay_tests {
         let shared = crate::node::outbound_budget::SharedPayloadKey {
             contract: key,
             state_hash: blake3::hash(&[5u8; STATE_LEN]).into(),
-            includes_contract: false,
+            kind: crate::node::outbound_budget::SharedPayloadKind::Legacy {
+                includes_contract: false,
+            },
         };
         assert_eq!(budget.shared_strong_count(&shared), 2);
         assert_eq!(budget.node_total(), len, "counted once");
@@ -15943,7 +16086,7 @@ mod code_hash_first_get_tests {
     fn clean_contract(
         param_seed: u8,
     ) -> (ContractContainer, ContractKey, Arc<ContractCode<'static>>) {
-        let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB];
+        let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
         let code = Arc::new(ContractCode::from(wasm));
         let params = Parameters::from(vec![param_seed]);
         let container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
@@ -16072,21 +16215,31 @@ mod code_hash_first_get_tests {
         let (_c1, key1, code) = clean_contract(10);
         let (_c2, key2, _) = clean_contract(20);
         op_manager.cache_recent_code(code.clone());
-        let resolved =
-            resolve_code_hash_contract(&op_manager, peer_addr, key2, Parameters::from(vec![20]))
-                .await
-                .expect("shared code hash must hit locally for brand-new instance");
+        let resolved = resolve_code_hash_contract(
+            &op_manager,
+            peer_addr,
+            key2,
+            Parameters::from(vec![20]),
+            crate::contract::Priority::ClientLocal,
+        )
+        .await
+        .expect("shared code hash must hit locally for brand-new instance");
         assert_eq!(resolved.key(), key2);
         assert!(
             rx.try_recv().is_err(),
             "local code hit must send zero network FetchCode messages"
         );
 
-        // 2. Forged params with valid local code hash must be rejected with zero FetchCode.
-        let forged_err =
-            resolve_code_hash_contract(&op_manager, peer_addr, key1, Parameters::from(vec![99]))
-                .await
-                .unwrap_err();
+        // 2. Forged params (even for uncached code!) must be rejected with zero FetchCode.
+        let forged_err = resolve_code_hash_contract(
+            &op_manager,
+            peer_addr,
+            key1,
+            Parameters::from(vec![99]),
+            crate::contract::Priority::ClientLocal,
+        )
+        .await
+        .unwrap_err();
         assert!(forged_err.peer_caused);
         assert!(rx.try_recv().is_err());
 
@@ -16110,10 +16263,15 @@ mod code_hash_first_get_tests {
             }
         });
 
-        let fetched =
-            resolve_code_hash_contract(&op_manager, peer_addr, key2, Parameters::from(vec![20]))
-                .await
-                .expect("remote FetchCode must reconstruct and verify contract");
+        let fetched = resolve_code_hash_contract(
+            &op_manager,
+            peer_addr,
+            key2,
+            Parameters::from(vec![20]),
+            crate::contract::Priority::ClientLocal,
+        )
+        .await
+        .expect("remote FetchCode must reconstruct and verify contract");
         responder.await.unwrap();
         assert_eq!(fetched.key(), key2);
         assert!(
@@ -16122,6 +16280,338 @@ mod code_hash_first_get_tests {
                 .get(key2.code_hash())
                 .is_some(),
             "verified fetched code must be cached in contract_code_cache"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fetch_remote_code_rejects_adversarial_replies_without_poisoning_cache() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-get-adv", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, code) = clean_contract(33);
+        let expected_hash = *key.code_hash();
+
+        // 1. Corrupted CodeResponse bytes fail BLAKE3 check and do not enter cache.
+        let responder = tokio::spawn(async move {
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #1");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponse {
+                    id,
+                    code_hash,
+                    code: Some(vec![0x00, 0x61, 0x73, 0x6d, 0xFF, 0xFF, 0xFF, 0xFF]),
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 2. CodeResponse { code: None } -> peer_caused = true.
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #2");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponse {
+                    id,
+                    code_hash,
+                    code: None,
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 3. Oversized CodeResponseStreaming (> MAX_MODULE_BYTES) rejected before claim.
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #3");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponseStreaming {
+                    id,
+                    code_hash,
+                    stream_id: StreamId::next(),
+                    total_size: crate::wasm_runtime::MAX_MODULE_BYTES as u64 + 1,
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 4. Unexpected reply variant blames nobody (`peer_caused == false`).
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #4");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, .. })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::ForwardingAck {
+                    id,
+                    instance_id: *key.id(),
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 5. Non-WASM bytes with matching hash must fail structural parse and NOT pollute cache.
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #5");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponse {
+                    id,
+                    code_hash,
+                    code: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 6. Dropped callback (`NotificationError`) blames nobody (`peer_caused == false`).
+            let (cb, _msg, _) = rx.recv().await.expect("FetchCode #6");
+            drop(cb);
+            rx
+        });
+
+        let err1 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(err1.peer_caused);
+        assert!(op_manager.contract_code_cache.get(&expected_hash).is_none());
+
+        let err2 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(err2.peer_caused);
+
+        let err3 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(err3.peer_caused);
+        assert!(
+            err3.message.contains("MAX_MODULE_BYTES"),
+            "got: {}",
+            err3.message
+        );
+
+        let err4 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(
+            !err4.peer_caused,
+            "unexpected reply must blame nobody (operations.md)"
+        );
+
+        let garbage = ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let garbage_params = Parameters::from(vec![7]);
+        let garbage_key = ContractKey::from_params_and_code(&garbage_params, &garbage);
+        let _ = resolve_code_hash_contract(
+            &op_manager,
+            peer_addr,
+            garbage_key,
+            garbage_params,
+            crate::contract::Priority::NetworkRelay,
+        )
+        .await;
+        assert!(
+            op_manager
+                .contract_code_cache
+                .get(garbage_key.code_hash())
+                .is_none(),
+            "non-WASM bytes must never pollute shared contract_code_cache"
+        );
+
+        let err6 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(
+            !err6.peer_caused,
+            "local NotificationError must blame nobody (operations.md)"
+        );
+
+        let _rx = responder.await.unwrap();
+        let _ = code;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_code_fetch_responder_inline_streaming_miss_and_dedup() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-responder", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, code) = clean_contract(44);
+        let bridge = MockNetworkBridge::new();
+
+        // 1. Miss replies CodeResponse { code: None }.
+        let tx_miss = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_miss,
+            *key.code_hash(),
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("miss reply timeout")
+            .expect("miss reply");
+        assert_eq!(target, Some(peer_addr));
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+                id,
+                code: None,
+                ..
+            })) if id == tx_miss
+        ));
+
+        // 2. Inline hit replies CodeResponse { code: Some(bytes) }.
+        op_manager.cache_recent_code(code.clone());
+        let tx_inline = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_inline,
+            *key.code_hash(),
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("inline reply timeout")
+            .expect("inline reply");
+        assert_eq!(target, Some(peer_addr));
+        match msg {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+                id,
+                code_hash,
+                code: Some(bytes),
+            })) => {
+                assert_eq!(id, tx_inline);
+                assert_eq!(code_hash, *key.code_hash());
+                assert_eq!(bytes, code.data());
+            }
+            other => panic!("expected inline CodeResponse, got {other:?}"),
+        }
+
+        // 3. Streaming hit (> streaming_threshold) emits CodeResponseStreaming + raw stream.
+        let mut big_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Valid WASM custom section ("pad") pushing total size > streaming_threshold (64 KiB).
+        let pad_len = op_manager.streaming_threshold + 1024;
+        // Custom section id = 0; payload = name_len(3) + "pad" + pad_len zeros.
+        let section_body_len = 1 + 3 + pad_len;
+        big_wasm.push(0x00);
+        // LEB128 encode section_body_len.
+        let mut n = section_body_len;
+        loop {
+            let mut byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            big_wasm.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        big_wasm.push(3);
+        big_wasm.extend_from_slice(b"pad");
+        big_wasm.resize(big_wasm.len() + pad_len, 0u8);
+        let big_code = Arc::new(ContractCode::from(big_wasm));
+        let big_hash = *big_code.hash();
+        op_manager.cache_recent_code(big_code.clone());
+
+        let tx_stream = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_stream,
+            big_hash,
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("streaming header timeout")
+            .expect("streaming header");
+        assert_eq!(target, Some(peer_addr));
+        let sid = match msg {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
+                id,
+                code_hash,
+                stream_id,
+                total_size,
+            })) => {
+                assert_eq!(id, tx_stream);
+                assert_eq!(code_hash, big_hash);
+                assert_eq!(total_size, big_code.data().len() as u64);
+                stream_id
+            }
+            other => panic!("expected CodeResponseStreaming, got {other:?}"),
+        };
+        tokio::task::yield_now().await;
+        let streams = bridge.sent_streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].0, peer_addr);
+        assert_eq!(streams[0].1, sid);
+        assert_eq!(streams[0].2.as_ref(), big_code.data());
+
+        // 4. Duplicate in-flight tx is rejected by active_relay_get_txs without spawning.
+        let tx_dup = Transaction::new::<GetMsg>();
+        op_manager.active_relay_get_txs.insert(tx_dup);
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_dup,
+            *key.code_hash(),
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate FetchCode tx must be dropped without replying"
+        );
+        op_manager.active_relay_get_txs.remove(&tx_dup);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn assemble_code_hash_stream_payload_rejects_mismatched_code_hash() {
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-stream-mismatch", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(55);
+        let mismatched_key = ContractKey::from_id_and_code(*key.id(), CodeHash::new([0xBB; 32]));
+        assert_eq!(mismatched_key, key, "ContractKey::Eq ignores code_hash");
+
+        let payload = GetCodeHashStreamingPayload {
+            key: mismatched_key,
+            state: WrappedState::new(vec![1, 2, 3]),
+            params: Parameters::from(vec![55]),
+        };
+        let bytes = bincode::serialize(&payload).unwrap();
+        let total = bytes.len() as u64;
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, total);
+        handle
+            .push_fragment(1, bytes::Bytes::from(bytes))
+            .expect("fragment accepted");
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle);
+
+        let err = assemble_code_hash_stream_payload(&op_manager, peer_addr, sid, key, key.id())
+            .await
+            .unwrap_err();
+        assert!(err.peer_caused);
+        assert!(
+            err.message.contains("key mismatch"),
+            "mismatched code_hash must be rejected despite ContractKey::Eq ignoring it: {}",
+            err.message
         );
     }
 }

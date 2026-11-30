@@ -438,14 +438,14 @@ Current wire-gated floors:
 
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
-  file and a different layer from the six above** (version-carrying connection
+  file and a different layer from the seven above** (version-carrying connection
   ack, #5161).
 
   Set to **`(0, 2, 120)`**, the release intended to first ship the
   `SymmetricMessagePayload::AckConnectionV2` variant.
 
   **Its failure mode is more severe than the others', so bias high if in
-  doubt.** The five floors above gate application messages: a peer that cannot
+  doubt.** The seven floors above gate application messages: a peer that cannot
   decode one drops the connection. This one gates the connection ACK itself, so
   a peer that cannot decode it never completes the handshake at all — a floor
   set too low means every pre-floor node fails to connect to any upgraded

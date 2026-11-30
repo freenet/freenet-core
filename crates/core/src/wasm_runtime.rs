@@ -91,6 +91,7 @@ impl SharedStores {
         }
     }
 }
+pub(crate) use engine::compile_limits::MAX_MODULE_BYTES;
 pub(crate) use engine::{BackendEngine, DELEGATE_STORE_ARENA_BYTES};
 pub(crate) use error::{
     ContractError, DELEGATE_HOSTED_RUN_WITHOUT_USER, DELEGATE_PARAMS_MISMATCH,

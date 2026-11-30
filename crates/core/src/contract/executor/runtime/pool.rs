@@ -747,6 +747,7 @@ impl RuntimePool {
             super::SOURCE_CODE_CACHE_MAX_BYTES,
             op_manager.contract_code_cache.clone(),
         );
+        op_manager.set_contract_code_dir(config.contracts_dir());
         // Interest predicate for the CONTRACT cache only: code is "of interest"
         // while some contract running it satisfies `Ring::contract_in_use` (a
         // live local client subscription OR a downstream peer subscriber —

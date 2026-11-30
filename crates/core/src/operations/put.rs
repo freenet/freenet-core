@@ -23,19 +23,39 @@ use crate::{
 };
 use either::Either;
 
+/// Cheap pre-check that `expected_key.id()` equals `BLAKE3(code_hash || params)`
+/// before touching local disk or sending a remote `FetchCode` (#5707).
+///
+/// Mirrors `freenet-stdlib`'s `generate_id` derivation (pinned by unit tests
+/// against `ContractKey::from_params_and_code`).
+pub(crate) fn verify_key_matches_params(
+    expected_key: &ContractKey,
+    params: &Parameters<'_>,
+) -> bool {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(expected_key.code_hash().as_ref());
+    hasher.update(params.as_ref());
+    let derived = ContractInstanceId::new(*hasher.finalize().as_bytes());
+    derived == *expected_key.id()
+}
+
 /// Reconstruct a [`ContractContainer`] from a locally held or fetched WASM
 /// [`ContractCode`] and wire [`Parameters`], verifying all cryptographic
-/// identity invariants before trusting it (#5707):
+/// identity and structural invariants before trusting it (#5707):
 ///
-/// 1. `CodeHash::from_code(code.data()) == *expected_key.code_hash()` and
+/// 1. `code.data().len() <= MAX_MODULE_BYTES`.
+/// 2. `CodeHash::from_code(code.data()) == *expected_key.code_hash()` and
 ///    `*code.hash() == *expected_key.code_hash()`.
-/// 2. `ContractInstanceId::from_params_and_code(&params, &code) == *expected_key.id()`.
-/// 3. The WASM binary contains no debug sections (`contains_debug_sections`).
+/// 3. `ContractInstanceId::from_params_and_code(&params, &code) == *expected_key.id()`.
+/// 4. The WASM binary parses structurally and contains no `.debug_*` sections.
 pub(crate) fn reconstruct_and_verify_container(
     expected_key: &ContractKey,
     params: Parameters<'static>,
     code: std::sync::Arc<ContractCode<'static>>,
 ) -> Result<ContractContainer, &'static str> {
+    if code.data().len() > crate::wasm_runtime::MAX_MODULE_BYTES {
+        return Err("contract wasm exceeds MAX_MODULE_BYTES");
+    }
     let computed_hash = CodeHash::from_code(code.data());
     if computed_hash != *expected_key.code_hash() || *code.hash() != *expected_key.code_hash() {
         return Err("contract code hash mismatch");
@@ -1743,8 +1763,27 @@ mod tests {
 
         // Forged parameters (valid code hash, wrong instance id) are rejected.
         let forged_params = Parameters::from(vec![1, 2, 3]);
+        assert!(verify_key_matches_params(&key, &params));
+        assert!(!verify_key_matches_params(&key, &forged_params));
         let err = reconstruct_and_verify_container(&key, forged_params, code).unwrap_err();
         assert!(err.contains("instance id"), "got: {err}");
+
+        // Non-WASM garbage bytes are rejected by `wasm_is_valid_without_debug_sections`
+        // (which guards the shared `contract_code_cache` from non-WASM eviction).
+        let garbage = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let err = crate::contract::wasm_is_valid_without_debug_sections(&garbage).unwrap_err();
+        assert!(err.contains("structural parse"), "got: {err}");
+
+        // Oversized (> MAX_MODULE_BYTES) bytes are rejected before hashing.
+        let oversized = std::sync::Arc::new(ContractCode::from(vec![
+            0u8;
+            crate::wasm_runtime::MAX_MODULE_BYTES
+                + 1
+        ]));
+        let oversized_key = ContractKey::from_params_and_code(&params, &*oversized);
+        let err = reconstruct_and_verify_container(&oversized_key, params.clone(), oversized)
+            .unwrap_err();
+        assert!(err.contains("MAX_MODULE_BYTES"), "got: {err}");
 
         // WASM carrying a `.debug_info` custom section is rejected.
         let mut debug_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];

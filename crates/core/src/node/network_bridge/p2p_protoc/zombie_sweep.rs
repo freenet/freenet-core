@@ -185,9 +185,9 @@ pub(super) fn link_use_exemption_key(addr: SocketAddr) -> (IpAddr, u16) {
 /// keeps a transport that was never promoted to the ring alive (#5654).
 ///
 /// Only request-initiating operation messages count: CONNECT `Request`, GET
-/// `Request`, SUBSCRIBE `Request`, PUT `Request`/`RequestStreaming`/
-/// `ProbeRequest`/`ProbeReconcile`, and UPDATE `RequestUpdate`/
-/// `RequestUpdateStreaming`. Everything else is excluded:
+/// `Request`/`FetchCode`, SUBSCRIBE `Request`, PUT `Request`/`RequestStreaming`/
+/// `RequestCodeHash`/`ProbeRequest`/`ProbeReconcile`, and UPDATE
+/// `RequestUpdate`/`RequestUpdateStreaming`. Everything else is excluded:
 ///
 /// - Responses, acks, errors and rejections answer something this node sent,
 ///   so they are not the remote starting new work over this link.

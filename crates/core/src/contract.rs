@@ -5342,14 +5342,13 @@ pub(crate) fn queue_full_response_for(
         ContractHandlerEvent::DelegateRequest { .. } => {
             ContractHandlerEvent::DelegateResponse(Err(make_err()))
         }
-        ContractHandlerEvent::FetchCodeByHash { .. } => {
-            ContractHandlerEvent::FetchCodeByHashResponse { code: None }
-        }
         // Events without error response variants: drop the oneshot sender to
         // unblock the caller. The caller's receiver will get a RecvError, which
         // maps to ContractError::NoEvHandlerResponse. This prevents leaking
-        // entries in the waiting_response map.
-        ContractHandlerEvent::DelegateResponse(_)
+        // entries in the waiting_response map (and lets FetchCodeByHash callers
+        // distinguish handler overload from a genuine local code miss).
+        ContractHandlerEvent::FetchCodeByHash { .. }
+        | ContractHandlerEvent::DelegateResponse(_)
         | ContractHandlerEvent::ExportUserSecretsResponse(_)
         | ContractHandlerEvent::ImportSecretsResponse(_)
         | ContractHandlerEvent::PutResponse { .. }
@@ -8110,6 +8109,36 @@ pub(crate) fn contains_debug_sections(wasm: &[u8]) -> bool {
     !debug_sections(wasm).is_empty()
 }
 
+/// Validates that `wasm` parses cleanly as a WebAssembly module end to end and
+/// contains no DWARF `.debug_*` sections (#5707).
+///
+/// Unlike [`contains_debug_sections`] (which intentionally treats parse errors
+/// as "no debug sections" so the runtime surfaces the precise malformed-WASM
+/// error), code-hash-first paths call this before caching or reconstructing a
+/// remote module so non-WASM garbage cannot poison the shared code cache.
+pub(crate) fn wasm_is_valid_without_debug_sections(wasm: &[u8]) -> Result<(), &'static str> {
+    if wasm.len() > crate::wasm_runtime::MAX_MODULE_BYTES {
+        return Err("contract wasm exceeds MAX_MODULE_BYTES");
+    }
+    let mut saw_version = false;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        match payload {
+            Ok(wasmparser::Payload::Version { .. }) => saw_version = true,
+            Ok(wasmparser::Payload::CustomSection(reader)) => {
+                if reader.name().starts_with(DEBUG_SECTION_PREFIX) {
+                    return Err("contract wasm contains disallowed debug sections");
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return Err("contract wasm failed structural parse"),
+        }
+    }
+    if !saw_version {
+        return Err("contract wasm is empty or missing version header");
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ContractError {
     #[error("handler channel dropped")]
@@ -9317,6 +9346,14 @@ mod tests {
         assert!(
             new.contains("clean_delegate_tmp_records: false"),
             "every other executor's stores do not"
+        );
+        let with_code = fn_region(
+            &shared,
+            "    pub fn with_contract_code(max_size: u64, contract_code: SharedCodeCache) -> Self {",
+        );
+        assert!(
+            with_code.contains("clean_delegate_tmp_records: false"),
+            "SharedStores::with_contract_code must also keep clean_delegate_tmp_records: false"
         );
     }
 
