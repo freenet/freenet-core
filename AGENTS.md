@@ -293,7 +293,8 @@ The auto-updater (`crates/core/src/bin/commands/update.rs`, with
 key baked into the binary (`FREENET_RELEASE_PUBKEY`) before trusting the
 checksum manifest. Rotating the key means updating the secret AND every copy of
 the public key: the baked-in `FREENET_RELEASE_PUBKEY`,
-`docker/freenet-node/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
+`docker/freenet-node/release-signing-key.der`,
+`docker/freenet-gateway/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
 `scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` in `scripts/install.sh`,
 `$releasePubkeyHex` in `scripts/install.ps1`, and `EXPECTED_PUBKEY_HEX` in
 `.github/workflows/cross-compile.yml` (plus syncing the mirrored copies of

@@ -6216,102 +6216,126 @@ done
             .expect("baked-in release public key must be a valid ed25519 point");
     }
 
-    /// The container image verifies the release manifest at BUILD time, before
-    /// the node binary is ever in the image, so it cannot reuse
-    /// [`FREENET_RELEASE_PUBKEY`] and carries its own DER copy of the same key.
+    /// The container images verify the release manifest at BUILD time, before
+    /// the freenet binary is ever in the image, so they cannot reuse
+    /// [`FREENET_RELEASE_PUBKEY`] and carry their own DER copies of the same
+    /// key (`docker/freenet-node/` and `docker/freenet-gateway/`).
     ///
-    /// Two copies of a key is exactly the shape that rots: rotating the signing
-    /// key and updating only this file would leave every image build failing
+    /// Multiple copies of a key are exactly the shape that rots: rotating the
+    /// signing key and updating only this file would leave image builds failing
     /// signature verification, with an error that points at the download rather
     /// than at the stale key. Pin them together so the rotation fails here, in
     /// CI, instead.
     #[test]
     fn release_pubkey_matches_docker_image_key() {
-        let der: &[u8] =
-            include_bytes!("../../../../../docker/freenet-node/release-signing-key.der");
+        let docker_keys: &[(&str, &[u8])] = &[
+            (
+                "docker/freenet-node/release-signing-key.der",
+                include_bytes!("../../../../../docker/freenet-node/release-signing-key.der"),
+            ),
+            (
+                "docker/freenet-gateway/release-signing-key.der",
+                include_bytes!("../../../../../docker/freenet-gateway/release-signing-key.der"),
+            ),
+        ];
 
         // SubjectPublicKeyInfo for ed25519: a fixed 12-byte header (the
         // AlgorithmIdentifier for id-Ed25519) followed by the raw 32-byte key.
         // Stored as DER rather than PEM so this comparison is a plain byte
         // check with no base64 dependency, and so `openssl pkeyutl -keyform
-        // DER` in the Dockerfile can read the very same file.
+        // DER` in the Dockerfiles can read the very same file.
         const ED25519_SPKI_PREFIX: [u8; 12] = [
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
         ];
-        assert_eq!(
-            der.len(),
-            ED25519_SPKI_PREFIX.len() + FREENET_RELEASE_PUBKEY.len(),
-            "docker release-signing-key.der must be an ed25519 SubjectPublicKeyInfo"
-        );
-        assert_eq!(
-            &der[..ED25519_SPKI_PREFIX.len()],
-            &ED25519_SPKI_PREFIX,
-            "docker release-signing-key.der must carry the ed25519 SPKI header"
-        );
-        assert_eq!(
-            &der[ED25519_SPKI_PREFIX.len()..],
-            FREENET_RELEASE_PUBKEY.as_slice(),
-            "docker/freenet-node/release-signing-key.der does not match the release \
-             key compiled into the node; a key rotation missed one of the two copies"
-        );
+        for (path, der) in docker_keys {
+            assert_eq!(
+                der.len(),
+                ED25519_SPKI_PREFIX.len() + FREENET_RELEASE_PUBKEY.len(),
+                "{path} must be an ed25519 SubjectPublicKeyInfo"
+            );
+            assert_eq!(
+                &der[..ED25519_SPKI_PREFIX.len()],
+                &ED25519_SPKI_PREFIX,
+                "{path} must carry the ed25519 SPKI header"
+            );
+            assert_eq!(
+                &der[ED25519_SPKI_PREFIX.len()..],
+                FREENET_RELEASE_PUBKEY.as_slice(),
+                "{path} does not match the release key compiled into the node; \
+                 a key rotation missed one of the copies"
+            );
+        }
     }
 
-    /// The container image verifies the release manifest at build time and
-    /// mirrors this crate's signing policy (`REQUIRE_RELEASE_SIGNATURE = true`):
+    /// The container images verify the release manifest at build time and
+    /// mirror this crate's signing policy (`REQUIRE_RELEASE_SIGNATURE = true`):
     /// every release must carry a valid `SHA256SUMS.txt.sig`, and any non-200
     /// fetch status (including 404) must abort the image build.
     #[test]
     fn docker_image_signature_policy_matches_require_release_signature() {
-        let dockerfile = include_str!("../../../../../docker/freenet-node/Dockerfile");
-        let code_only: String = dockerfile
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let dockerfiles: &[(&str, &str)] = &[
+            (
+                "docker/freenet-node/Dockerfile",
+                include_str!("../../../../../docker/freenet-node/Dockerfile"),
+            ),
+            (
+                "docker/freenet-gateway/Dockerfile",
+                include_str!("../../../../../docker/freenet-gateway/Dockerfile"),
+            ),
+        ];
 
-        let case_start = code_only
-            .find("case \"${sig_status}\" in")
-            .expect("Dockerfile must inspect sig_status in a case block");
-        let rest = &code_only[case_start..];
-        let case_end = rest
-            .find("esac;")
-            .expect("Dockerfile sig_status case block must end with esac;");
-        let sig_case = &rest[..case_end];
+        for (path, dockerfile) in dockerfiles {
+            let code_only: String = dockerfile
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
 
-        let tolerates_absent_signature = sig_case.contains("echo absent > /tmp/signature-status");
-        assert_eq!(
-            tolerates_absent_signature, !REQUIRE_RELEASE_SIGNATURE,
-            "docker/freenet-node/Dockerfile tolerates a missing release signature = {}, \
-             but REQUIRE_RELEASE_SIGNATURE = {}. The Dockerfile policy must match \
-             REQUIRE_RELEASE_SIGNATURE.",
-            tolerates_absent_signature, REQUIRE_RELEASE_SIGNATURE
-        );
+            let case_start = code_only
+                .find("case \"${sig_status}\" in")
+                .unwrap_or_else(|| panic!("{path} must inspect sig_status in a case block"));
+            let rest = &code_only[case_start..];
+            let case_end = rest
+                .find("esac;")
+                .unwrap_or_else(|| panic!("{path} sig_status case block must end with esac;"));
+            let sig_case = &rest[..case_end];
 
-        assert!(
-            !sig_case.contains("404"),
-            "the Dockerfile sig_status case block must not special-case HTTP 404: {sig_case}"
-        );
+            let tolerates_absent_signature =
+                sig_case.contains("echo absent > /tmp/signature-status");
+            assert_eq!(
+                tolerates_absent_signature, !REQUIRE_RELEASE_SIGNATURE,
+                "{path} tolerates a missing release signature = {}, \
+                 but REQUIRE_RELEASE_SIGNATURE = {}. The Dockerfile policy must match \
+                 REQUIRE_RELEASE_SIGNATURE.",
+                tolerates_absent_signature, REQUIRE_RELEASE_SIGNATURE
+            );
 
-        let verify_pos = sig_case
-            .find("openssl pkeyutl -verify")
-            .expect("Dockerfile 200) arm must run openssl pkeyutl -verify");
-        let verified_marker_pos = sig_case
-            .find("echo verified > /tmp/signature-status")
-            .expect("Dockerfile 200) arm must record verified status");
-        assert!(
-            verify_pos < verified_marker_pos,
-            "Dockerfile must verify the signature before writing /tmp/signature-status"
-        );
+            assert!(
+                !sig_case.contains("404"),
+                "{path} sig_status case block must not special-case HTTP 404: {sig_case}"
+            );
 
-        let fallback_start = sig_case
-            .find("*)")
-            .expect("Dockerfile sig_status case block must have a *) fail-closed arm");
-        let fallback_arm = &sig_case[fallback_start..];
-        assert!(
-            fallback_arm.contains("refusing to build an unverified image")
-                && fallback_arm.contains("exit 1"),
-            "Dockerfile *) arm must refuse to build an unverified image and exit 1: {fallback_arm}"
-        );
+            let verify_pos = sig_case
+                .find("openssl pkeyutl -verify")
+                .unwrap_or_else(|| panic!("{path} 200) arm must run openssl pkeyutl -verify"));
+            let verified_marker_pos = sig_case
+                .find("echo verified > /tmp/signature-status")
+                .unwrap_or_else(|| panic!("{path} 200) arm must record verified status"));
+            assert!(
+                verify_pos < verified_marker_pos,
+                "{path} must verify the signature before writing /tmp/signature-status"
+            );
+
+            let fallback_start = sig_case.find("*)").unwrap_or_else(|| {
+                panic!("{path} sig_status case block must have a *) fail-closed arm")
+            });
+            let fallback_arm = &sig_case[fallback_start..];
+            assert!(
+                fallback_arm.contains("refusing to build an unverified image")
+                    && fallback_arm.contains("exit 1"),
+                "{path} *) arm must refuse to build an unverified image and exit 1: {fallback_arm}"
+            );
+        }
     }
 
     #[test]

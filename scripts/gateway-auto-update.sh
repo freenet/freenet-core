@@ -42,7 +42,8 @@ LOG_FILE="${LOG_FILE:-/var/log/freenet-auto-update.log}"
 # It MUST equal FREENET_RELEASE_PUBKEY in crates/core/src/bin/commands/update.rs
 # (the key the node's own auto-updater trusts) and the key that
 # cross-compile.yml's "Sign SHA256SUMS.txt (ed25519)" step signs with (also
-# copied in docker/freenet-node/release-signing-key.der). Rotating the release
+# copied in docker/freenet-node/release-signing-key.der and
+# docker/freenet-gateway/release-signing-key.der). Rotating the release
 # key means changing all of them; gateway-auto-update_test.sh fails if this
 # copy drifts from update.rs or the docker copy.
 #
