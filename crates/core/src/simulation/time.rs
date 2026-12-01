@@ -17,7 +17,7 @@ use std::{future::Future, pin::Pin, time::Duration};
 
 use std::{
     cmp::Ordering,
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
@@ -252,10 +252,110 @@ struct VirtualTimeState {
     current_nanos: AtomicU64,
     /// Counter for generating unique wakeup IDs
     next_wakeup_id: AtomicU64,
-    /// Priority queue of pending wakeups (min-heap by deadline, then by ID)
-    pending_wakeups: Mutex<BinaryHeap<Wakeup>>,
-    /// Wakers waiting to be notified
-    pending_wakers: Mutex<Vec<(WakeupId, Waker)>>,
+    /// Pending wakeups and the wakers waiting on them.
+    pending_wakeups: Mutex<WakeupQueue>,
+}
+
+/// Pending wakeups: a min-heap by deadline (then by ID) for the order they
+/// fire in, and a map of the IDs still pending to the waker waiting on each,
+/// so checking, polling and cancelling one wakeup is O(1) whatever the number
+/// pending. A cancelled wakeup leaves its heap entry behind until it reaches
+/// the top or the heap is compacted, so cancelling never rebuilds the heap.
+///
+/// Every lookup used to scan the heap or a waker list, and a cancelled sleep
+/// rebuilt the heap: with thousands of QUIC timers pending in a simulation,
+/// that made each step quadratic and native-connect simulations several times
+/// slower than legacy-UDP ones.
+#[derive(Debug, Default)]
+struct WakeupQueue {
+    /// Every pending wakeup, plus cancelled ones not yet removed.
+    heap: BinaryHeap<Wakeup>,
+    /// The wakeups still pending, each with the waker of its last poll.
+    live: HashMap<WakeupId, Option<Waker>>,
+}
+
+impl WakeupQueue {
+    fn push(&mut self, wakeup: Wakeup) {
+        self.live.insert(wakeup.id, None);
+        self.heap.push(wakeup);
+    }
+
+    fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    fn is_pending(&self, id: WakeupId) -> bool {
+        self.live.contains_key(&id)
+    }
+
+    /// Drops cancelled entries from the top of the heap.
+    fn skip_cancelled(&mut self) {
+        while let Some(top) = self.heap.peek() {
+            if self.live.contains_key(&top.id) {
+                return;
+            }
+            self.heap.pop();
+        }
+    }
+
+    fn next_deadline(&mut self) -> Option<u64> {
+        self.skip_cancelled();
+        self.heap.peek().map(|w| w.deadline)
+    }
+
+    /// Removes every wakeup due at `target`, in firing order, recording its
+    /// ID and taking its waker.
+    fn pop_due(&mut self, target: u64, triggered: &mut Vec<WakeupId>, wakers: &mut Vec<Waker>) {
+        loop {
+            self.skip_cancelled();
+            match self.heap.peek() {
+                Some(wakeup) if wakeup.deadline <= target => {}
+                Some(_) | None => return,
+            }
+            let Some(wakeup) = self.heap.pop() else {
+                return;
+            };
+            triggered.push(wakeup.id);
+            if let Some(Some(waker)) = self.live.remove(&wakeup.id) {
+                wakers.push(waker);
+            }
+        }
+    }
+
+    /// Records `waker` for `id` if it is still pending, and says whether it
+    /// is.
+    fn register_waker(&mut self, id: WakeupId, waker: &Waker) -> bool {
+        match self.live.get_mut(&id) {
+            Some(slot) => {
+                match slot {
+                    Some(existing) if existing.will_wake(waker) => {}
+                    Some(_) | None => *slot = Some(waker.clone()),
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes `id` and its waker, if pending. Its heap entry stays until it
+    /// reaches the top, or until cancelled entries outnumber pending ones,
+    /// when the heap is compacted (amortised O(1) per cancel).
+    fn cancel(&mut self, id: WakeupId) {
+        if self.live.remove(&id).is_none() {
+            return;
+        }
+        let cancelled = self.heap.len() - self.live.len();
+        if cancelled > 64 && cancelled > self.live.len() {
+            let live = &self.live;
+            self.heap.retain(|w| live.contains_key(&w.id));
+        }
+    }
+
+    /// The pending wakeups, cancelled ones left out. Tests only.
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Wakeup> {
+        self.heap.iter().filter(|w| self.live.contains_key(&w.id))
+    }
 }
 
 /// Virtual time implementation for deterministic simulation.
@@ -291,8 +391,7 @@ impl VirtualTime {
             state: Arc::new(VirtualTimeState {
                 current_nanos: AtomicU64::new(initial_nanos),
                 next_wakeup_id: AtomicU64::new(0),
-                pending_wakeups: Mutex::new(BinaryHeap::new()),
-                pending_wakers: Mutex::new(Vec::new()),
+                pending_wakeups: Mutex::new(WakeupQueue::default()),
             }),
         }
     }
@@ -334,24 +433,12 @@ impl VirtualTime {
         let mut wakers_to_wake = Vec::new();
 
         {
-            let mut pending = self.state.pending_wakeups.lock().unwrap();
-            let mut pending_wakers = self.state.pending_wakers.lock().unwrap();
-
-            // Pop all wakeups that have expired
-            while let Some(wakeup) = pending.peek() {
-                if wakeup.deadline <= target_nanos {
-                    let wakeup = pending.pop().unwrap();
-                    triggered.push(wakeup.id);
-
-                    // Find and remove the associated waker
-                    if let Some(pos) = pending_wakers.iter().position(|(id, _)| *id == wakeup.id) {
-                        let (_, waker) = pending_wakers.swap_remove(pos);
-                        wakers_to_wake.push(waker);
-                    }
-                } else {
-                    break;
-                }
-            }
+            // Pop all wakeups that have expired, with their wakers
+            self.state.pending_wakeups.lock().unwrap().pop_due(
+                target_nanos,
+                &mut triggered,
+                &mut wakers_to_wake,
+            );
         }
 
         // Wake all expired futures outside the lock
@@ -366,10 +453,7 @@ impl VirtualTime {
     ///
     /// Returns the triggered wakeup ID and the time it was scheduled for, or None if no wakeups are pending.
     pub fn advance_to_next_wakeup(&self) -> Option<(WakeupId, u64)> {
-        let next_deadline = {
-            let pending = self.state.pending_wakeups.lock().unwrap();
-            pending.peek().map(|w| w.deadline)
-        };
+        let next_deadline = self.state.pending_wakeups.lock().unwrap().next_deadline();
 
         if let Some(deadline) = next_deadline {
             let triggered = self.advance_to(deadline);
@@ -382,12 +466,7 @@ impl VirtualTime {
 
     /// Returns the deadline of the next pending wakeup, if any.
     pub fn next_wakeup_deadline(&self) -> Option<u64> {
-        self.state
-            .pending_wakeups
-            .lock()
-            .unwrap()
-            .peek()
-            .map(|w| w.deadline)
+        self.state.pending_wakeups.lock().unwrap().next_deadline()
     }
 
     /// Registers a wakeup and returns its ID, whatever its deadline. Tests
@@ -434,20 +513,17 @@ impl VirtualTime {
     /// Registers a waker for a wakeup ID.
     #[allow(dead_code)]
     fn register_waker(&self, id: WakeupId, waker: Waker) {
-        let mut pending_wakers = self.state.pending_wakers.lock().unwrap();
-        // Update existing waker or add new one
-        if let Some(pos) = pending_wakers.iter().position(|(wid, _)| *wid == id) {
-            pending_wakers[pos].1 = waker;
-        } else {
-            pending_wakers.push((id, waker));
-        }
+        self.state
+            .pending_wakeups
+            .lock()
+            .unwrap()
+            .register_waker(id, &waker);
     }
 
     /// Checks if a wakeup has been triggered (no longer pending).
     #[allow(dead_code)]
     fn is_wakeup_triggered(&self, id: WakeupId) -> bool {
-        let pending = self.state.pending_wakeups.lock().unwrap();
-        !pending.iter().any(|w| w.id == id)
+        !self.state.pending_wakeups.lock().unwrap().is_pending(id)
     }
 
     /// Trigger all wakeups that have expired (deadline <= current time).
@@ -462,24 +538,12 @@ impl VirtualTime {
         let mut wakers_to_wake = Vec::new();
 
         {
-            let mut pending = self.state.pending_wakeups.lock().unwrap();
-            let mut pending_wakers = self.state.pending_wakers.lock().unwrap();
-
-            // Pop all wakeups that have expired
-            while let Some(wakeup) = pending.peek() {
-                if wakeup.deadline <= current {
-                    let wakeup = pending.pop().unwrap();
-                    triggered.push(wakeup.id);
-
-                    // Find and remove the associated waker
-                    if let Some(pos) = pending_wakers.iter().position(|(id, _)| *id == wakeup.id) {
-                        let (_, waker) = pending_wakers.swap_remove(pos);
-                        wakers_to_wake.push(waker);
-                    }
-                } else {
-                    break;
-                }
-            }
+            // Pop all wakeups that have expired, with their wakers
+            self.state.pending_wakeups.lock().unwrap().pop_due(
+                current,
+                &mut triggered,
+                &mut wakers_to_wake,
+            );
         }
 
         // Wake all expired futures outside the lock
@@ -602,25 +666,18 @@ impl Future for VirtualSleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Acquire both locks atomically to prevent TOCTOU race:
-        // Without holding both locks, advance_to() could run between checking
-        // pending_wakeups and registering our waker, causing a missed wakeup.
-        let pending = self.state.pending_wakeups.lock().unwrap();
-        let mut pending_wakers = self.state.pending_wakers.lock().unwrap();
-
-        let still_pending = pending.iter().any(|w| w.id == self.id);
-
-        if !still_pending {
-            Poll::Ready(())
-        } else {
-            // Register our waker while holding both locks
-            let wakeup_id = self.id;
-            if let Some(pos) = pending_wakers.iter().position(|(id, _)| *id == wakeup_id) {
-                pending_wakers[pos].1 = cx.waker().clone();
-            } else {
-                pending_wakers.push((wakeup_id, cx.waker().clone()));
-            }
+        // The check and the waker registration are one step under the one
+        // lock, so advance_to() cannot run between them and miss the waker.
+        if self
+            .state
+            .pending_wakeups
+            .lock()
+            .unwrap()
+            .register_waker(self.id, cx.waker())
+        {
             Poll::Pending
+        } else {
+            Poll::Ready(())
         }
     }
 }
@@ -630,8 +687,8 @@ impl Future for VirtualSleep {
 // 2. `state` is Arc<VirtualTimeState> which is Send when VirtualTimeState is Send + Sync
 // 3. VirtualTimeState contains:
 //    - AtomicU64 (Send + Sync)
-//    - Mutex<BinaryHeap<Wakeup>> where Wakeup contains only u64s (Send + Sync)
-//    - Mutex<Vec<(WakeupId, Waker)>> where Waker is Send + Sync
+//    - Mutex<WakeupQueue>: a heap of Wakeup (only u64s) and a map of
+//      WakeupId to Option<Waker>, where Waker is Send + Sync
 // All components are Send, so VirtualSleep is safe to send across threads.
 unsafe impl Send for VirtualSleep {}
 
@@ -651,13 +708,13 @@ impl Future for CancelableVirtualSleep {
 
 impl Drop for CancelableVirtualSleep {
     fn drop(&mut self) {
-        let id = self.inner.id;
-        // Same lock order as `VirtualSleep::poll`. Both are already empty of
-        // `id` if the wakeup fired.
-        let mut pending = self.inner.state.pending_wakeups.lock().unwrap();
-        let mut pending_wakers = self.inner.state.pending_wakers.lock().unwrap();
-        pending.retain(|w| w.id != id);
-        pending_wakers.retain(|(wid, _)| *wid != id);
+        // Already gone if the wakeup fired.
+        self.inner
+            .state
+            .pending_wakeups
+            .lock()
+            .unwrap()
+            .cancel(self.inner.id);
     }
 }
 
@@ -782,7 +839,58 @@ mod tests {
     // These use internal APIs like register_wakeup() that only exist in the standard impl.
 
     fn pending_waker_count(vt: &VirtualTime) -> usize {
-        vt.state.pending_wakers.lock().unwrap().len()
+        vt.state
+            .pending_wakeups
+            .lock()
+            .unwrap()
+            .live
+            .values()
+            .filter(|waker| waker.is_some())
+            .count()
+    }
+
+    /// Cancelling sleeps does not disturb the ones left: they fire in
+    /// deadline order (ties by registration), cancelled ones never fire,
+    /// and cancelled entries do not pile up in the heap.
+    #[test]
+    fn cancelled_sleeps_never_fire_and_do_not_accumulate() {
+        let vt = VirtualTime::new();
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut kept = Vec::new();
+        for i in 0..2_000u64 {
+            // Deadlines descend in blocks so heap order differs from
+            // registration order.
+            let mut sleep = vt.sleep_cancelable(Duration::from_nanos(10_000 - (i % 100) * 10));
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+            if i % 10 == 0 {
+                kept.push((10_000 - (i % 100) * 10, i));
+            } else {
+                drop(sleep);
+                continue;
+            }
+            std::mem::forget(sleep);
+        }
+        assert_eq!(vt.pending_wakeup_count(), kept.len());
+        let heap_len = vt.state.pending_wakeups.lock().unwrap().heap.len();
+        assert!(
+            heap_len <= 2 * kept.len() + 65,
+            "cancelled entries were compacted: {heap_len} for {} pending",
+            kept.len()
+        );
+        kept.sort();
+        let fired: Vec<u64> = vt
+            .advance(Duration::from_secs(1))
+            .iter()
+            .map(|id| id.as_u64())
+            .collect();
+        assert_eq!(
+            fired,
+            kept.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+            "the kept sleeps fire in deadline order, ties by registration"
+        );
+        assert_eq!(vt.pending_wakeup_count(), 0);
+        assert_eq!(vt.next_wakeup_deadline(), None);
     }
 
     /// A dropped cancelable sleep leaves no wakeup and no waker; a dropped
