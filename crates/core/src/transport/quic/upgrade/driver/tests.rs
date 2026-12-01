@@ -2772,7 +2772,10 @@ fn a_live_server_upgrade_session_drops_its_peer_permit_and_admits_native_rejoins
         let _seed = GlobalRng::seed_guard(SEED);
         let h = Harness::server("quic-driver-rejoin-over-live-upgrade").await;
         let rig = RetryRig::of(&h);
-        assert!(rig.ours.enable_gateway_admission(rig.time.clone()));
+        assert!(rig.ours.enable_gateway_admission(
+            rig.time.clone(),
+            crate::transport::ramp::RestartRamp::already_over(),
+        ));
         let (session, inbox) = h.session();
         let _attempt = offered(&h, &session);
         let up = path_up(&h, &session, inbox);
