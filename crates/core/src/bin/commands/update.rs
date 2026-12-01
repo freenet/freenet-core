@@ -2192,7 +2192,7 @@ pub(super) async fn download_file(
     quiet: bool,
     meter: &staged::ByteMeter<'_>,
 ) -> Result<()> {
-    let result = download_file_counted(url, dest, quiet, meter).await;
+    let result = download_file_counted(url, dest, quiet, meter, MAX_ARCHIVE_BYTES).await;
     meter.flush();
     result
 }
@@ -2202,6 +2202,7 @@ async fn download_file_counted(
     dest: &Path,
     quiet: bool,
     meter: &staged::ByteMeter<'_>,
+    max_bytes: u64,
 ) -> Result<()> {
     meter.check()?;
     let (builder, os_trust) = freenet::util::os_trust::add_os_root_certificates(
@@ -2226,10 +2227,8 @@ async fn download_file_counted(
         anyhow::bail!("Download failed: {}", response.status());
     }
     if let Some(len) = response.content_length() {
-        if len > MAX_ARCHIVE_BYTES {
-            anyhow::bail!(
-                "release archive is {len} bytes, exceeding the {MAX_ARCHIVE_BYTES}-byte cap"
-            );
+        if len > max_bytes {
+            anyhow::bail!("release archive is {len} bytes, exceeding the {max_bytes}-byte cap");
         }
     }
     // Charged before the body, so a run that systemd kills mid-download has
@@ -2246,8 +2245,8 @@ async fn download_file_counted(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Error while downloading")?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > MAX_ARCHIVE_BYTES {
-            anyhow::bail!("release archive exceeds the {MAX_ARCHIVE_BYTES}-byte cap");
+        if downloaded > max_bytes {
+            anyhow::bail!("release archive exceeds the {max_bytes}-byte cap");
         }
         file.write_all(&chunk)?;
         meter.spend(chunk.len())?;
@@ -7944,5 +7943,78 @@ done
             "unexpected error: {err:#}"
         );
         assert!(!dest.exists(), "rejected archive must not create temp file");
+    }
+
+    #[tokio::test]
+    async fn download_file_counted_enforces_streaming_cap_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_chunked_server(
+            chunks: &'static [&'static [u8]],
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut req = Vec::with_capacity(512);
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    tcp.write_all(hdr.as_bytes()).await.ok();
+                    for chunk in chunks {
+                        let ch = format!("{:x}\r\n", chunk.len());
+                        tcp.write_all(ch.as_bytes()).await.ok();
+                        tcp.write_all(chunk).await.ok();
+                        tcp.write_all(b"\r\n").await.ok();
+                    }
+                    tcp.write_all(b"0\r\n\r\n").await.ok();
+                    tcp.shutdown().await.ok();
+                }
+            });
+            (port, handle)
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let meter = ByteMeter::unlimited();
+        let max_bytes: u64 = 16;
+
+        // Exact boundary: 10 + 6 == 16 bytes with no Content-Length must succeed.
+        let ok_dest = tmp.path().join("exact.tar.gz");
+        let (ok_port, ok_srv) = spawn_chunked_server(&[b"0123456789", b"abcdef"]).await;
+        download_file_counted(
+            &format!("http://127.0.0.1:{ok_port}/exact"),
+            &ok_dest,
+            true,
+            &meter,
+            max_bytes,
+        )
+        .await
+        .expect("streamed body == max_bytes must succeed");
+        ok_srv.await.unwrap();
+        assert_eq!(fs::read(&ok_dest).unwrap(), b"0123456789abcdef");
+
+        // Over boundary: 10 + 7 == 17 bytes with no Content-Length must fail.
+        let over_dest = tmp.path().join("over.tar.gz");
+        let (over_port, over_srv) = spawn_chunked_server(&[b"0123456789", b"abcdefg"]).await;
+        let err = download_file_counted(
+            &format!("http://127.0.0.1:{over_port}/over"),
+            &over_dest,
+            true,
+            &meter,
+            max_bytes,
+        )
+        .await
+        .expect_err("streamed body > max_bytes must fail");
+        over_srv.await.unwrap();
+        assert!(
+            format!("{err:#}").contains("exceeds"),
+            "unexpected error: {err:#}"
+        );
     }
 }

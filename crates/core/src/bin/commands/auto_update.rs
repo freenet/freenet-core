@@ -795,6 +795,45 @@ pub(crate) fn is_allowed_github_release_host(host: &str) -> bool {
         || host.ends_with(".githubusercontent.com")
 }
 
+/// Pure decision helper for [`update_redirect_policy`], split out so every
+/// redirect rule can be unit-tested directly without live DNS or 10-hop
+/// network fixtures.
+fn evaluate_update_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+) -> std::result::Result<(), &'static str> {
+    const MAX_REDIRECTS: usize = 10;
+    if previous.len() >= MAX_REDIRECTS {
+        return Err("too many redirects");
+    }
+    let Some(origin) = previous.first() else {
+        return Ok(());
+    };
+    if origin.scheme() != "https" {
+        return Ok(());
+    }
+    if next.scheme() != "https" {
+        return Err("refusing HTTPS to non-HTTPS redirect");
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("refusing redirect with embedded credentials");
+    }
+    let allowed = match (origin.host_str(), next.host_str()) {
+        (Some(orig), Some(dst)) if is_allowed_github_release_host(orig) => {
+            is_allowed_github_release_host(dst)
+        }
+        (Some(orig), Some(dst)) => {
+            orig == dst && origin.port_or_known_default() == next.port_or_known_default()
+        }
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err("refusing redirect outside allowed HTTPS hosts")
+    }
+}
+
 /// Redirect policy for update and pre-staging HTTP clients.
 ///
 /// Prevents an OS-trusted intercepting proxy or captive portal from downgrading
@@ -802,37 +841,10 @@ pub(crate) fn is_allowed_github_release_host(host: &str) -> bool {
 /// loopback, LAN, or arbitrary hosts. Plain `http://` origins (used only by
 /// local `httptest` unit tests) remain bounded to 10 hops.
 pub(crate) fn update_redirect_policy() -> reqwest::redirect::Policy {
-    const MAX_REDIRECTS: usize = 10;
     reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error("too many redirects");
-        }
-        let Some(origin) = attempt.previous().first() else {
-            return attempt.follow();
-        };
-        if origin.scheme() != "https" {
-            return attempt.follow();
-        }
-        let next = attempt.url();
-        if next.scheme() != "https" {
-            return attempt.error("refusing HTTPS to non-HTTPS redirect");
-        }
-        if !next.username().is_empty() || next.password().is_some() {
-            return attempt.error("refusing redirect with embedded credentials");
-        }
-        let allowed = match (origin.host_str(), next.host_str()) {
-            (Some(orig), Some(dst)) if is_allowed_github_release_host(orig) => {
-                is_allowed_github_release_host(dst)
-            }
-            (Some(orig), Some(dst)) => {
-                orig == dst && origin.port_or_known_default() == next.port_or_known_default()
-            }
-            _ => false,
-        };
-        if allowed {
-            attempt.follow()
-        } else {
-            attempt.error("refusing redirect outside allowed HTTPS hosts")
+        match evaluate_update_redirect(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
         }
     })
 }
@@ -5663,6 +5675,14 @@ mod tests {
             fetch_assets.contains("validate_release_asset_urls(&release)?;"),
             "fetch_release_assets must validate asset download URLs"
         );
+        let resumable_entry = strip_comments_and_ws(fn_body(
+            &staged_src,
+            "pub(in crate::commands) async fn download_resumable(",
+        ));
+        assert!(
+            resumable_entry.contains("download_resumable_within_cap("),
+            "download_resumable must delegate to download_resumable_within_cap"
+        );
 
         let sites: [(&str, &str, &str, bool); 5] = [
             (
@@ -5690,9 +5710,9 @@ mod tests {
                 true,
             ),
             (
-                "staged::download_resumable",
+                "staged::download_resumable_within_cap",
                 &staged_src,
-                "pub(in crate::commands) async fn download_resumable(",
+                "async fn download_resumable_within_cap(",
                 true,
             ),
         ];
@@ -5772,6 +5792,104 @@ mod tests {
         assert!(
             live_manifest_body.contains("format!(\"{e:#}\")"),
             "live_manifest_differs must log full cause chain with {{e:#}}"
+        );
+    }
+
+    #[test]
+    fn update_redirect_policy_rules_cover_github_credentials_ports_and_hop_limit() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+
+        // Host allowlist boundaries.
+        for allowed in [
+            "github.com",
+            "GITHUB.COM",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ] {
+            assert!(
+                is_allowed_github_release_host(allowed),
+                "expected {allowed}"
+            );
+        }
+        for denied in [
+            "",
+            "evilgithub.com",
+            "github.com.evil.example",
+            "127.0.0.1",
+            "localhost",
+            "169.254.169.254",
+        ] {
+            assert!(!is_allowed_github_release_host(denied), "denied {denied}");
+        }
+
+        // GitHub -> githubusercontent.com HTTPS CDN hop is allowed.
+        let gh = u("https://github.com/freenet/freenet-core/releases/download/v1.0.0/a.tar.gz");
+        let cdn = u("https://objects.githubusercontent.com/github-production-release-asset/1");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &cdn),
+            Ok(())
+        );
+
+        // Embedded credentials are refused even on an allowed host.
+        let creds = u("https://user:pass@objects.githubusercontent.com/asset");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &creds),
+            Err("refusing redirect with embedded credentials")
+        );
+        let user_only = u("https://user@github.com/asset");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &user_only),
+            Err("refusing redirect with embedded credentials")
+        );
+
+        // HTTPS -> HTTP downgrade is refused.
+        let http_cdn = u("http://objects.githubusercontent.com/asset");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &http_cdn),
+            Err("refusing HTTPS to non-HTTPS redirect")
+        );
+
+        // GitHub -> off-host HTTPS is refused.
+        let captive = u("https://captive.example/login");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &captive),
+            Err("refusing redirect outside allowed HTTPS hosts")
+        );
+
+        // Non-GitHub HTTPS origin (e.g. local HTTPS test server): same host+port
+        // is allowed; different port or different host is refused.
+        let local_a = u("https://127.0.0.1:8443/a");
+        let local_b = u("https://127.0.0.1:8443/b");
+        let local_other_port = u("https://127.0.0.1:9443/b");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&local_a), &local_b),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&local_a), &local_other_port),
+            Err("refusing redirect outside allowed HTTPS hosts")
+        );
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&local_a), &captive),
+            Err("refusing redirect outside allowed HTTPS hosts")
+        );
+
+        // MAX_REDIRECTS (10 previous hops) is enforced for both HTTPS and HTTP.
+        let ten_https: Vec<reqwest::Url> = (0..10).map(|_| gh.clone()).collect();
+        assert_eq!(
+            evaluate_update_redirect(&ten_https, &cdn),
+            Err("too many redirects")
+        );
+        let http_local = u("http://127.0.0.1:8080/a");
+        let ten_http: Vec<reqwest::Url> = (0..10).map(|_| http_local.clone()).collect();
+        assert_eq!(
+            evaluate_update_redirect(&ten_http, &http_local),
+            Err("too many redirects")
+        );
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&http_local), &http_local),
+            Ok(())
         );
     }
 }
