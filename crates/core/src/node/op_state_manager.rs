@@ -233,6 +233,10 @@ pub(crate) struct OpManager {
     /// than the receiver's rate limit allows (#5842). See
     /// [`crate::node::network_bridge::broadcast_spacing`].
     pub broadcast_spacing: Arc<crate::node::network_bridge::broadcast_spacing::BroadcastSpacing>,
+    /// Per-contract outbound broadcast byte budget (#5057). Bounds what any
+    /// single contract can push onto the wire regardless of subscriber count,
+    /// deferring and coalescing pending legs while a contract is in debt.
+    pub broadcast_budget: Arc<crate::node::network_bridge::broadcast_budget::BroadcastBudget>,
     /// Verify-soon checks of this node's own originated UPDATEs (#6143),
     /// driven by `verify_soon::run_verify_soon`.
     pub(crate) verify_soon: Arc<crate::operations::update::verify_soon::VerifySoon>,
@@ -459,6 +463,7 @@ impl Clone for OpManager {
             broadcast_tree: self.broadcast_tree.clone(),
             broadcast_coverage: self.broadcast_coverage.clone(),
             broadcast_spacing: self.broadcast_spacing.clone(),
+            broadcast_budget: self.broadcast_budget.clone(),
             verify_soon: self.verify_soon.clone(),
             update_propagation_stats: self.update_propagation_stats.clone(),
             pending_broadcasts: self.pending_broadcasts.clone(),
@@ -935,6 +940,11 @@ impl OpManager {
             // sims advance by hand.
             broadcast_spacing: Arc::new(
                 crate::node::network_bridge::broadcast_spacing::BroadcastSpacing::new(Arc::new(
+                    InstantTimeSrc::new(),
+                )),
+            ),
+            broadcast_budget: Arc::new(
+                crate::node::network_bridge::broadcast_budget::BroadcastBudget::new(Arc::new(
                     InstantTimeSrc::new(),
                 )),
             ),

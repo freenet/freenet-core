@@ -508,6 +508,9 @@ pub(super) struct QueueScheduling {
     queued_class: QueuedPayloadClass,
     /// The concurrency permit gating this send's bytes onto the wire.
     permit: SendLanePermit,
+    /// Per-contract outbound byte budget claim (#5057). Debited when bytes
+    /// commit to the transport, or released undebited on early skip/error.
+    budget_claim: super::broadcast_budget::BudgetClaim,
 }
 
 /// Process-global UPDATE-broadcast stream-assembly telemetry (#4440).
@@ -906,12 +909,14 @@ mod queue {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use freenet_stdlib::prelude::{ContractKey, WrappedState};
+    use freenet_stdlib::prelude::{ContractInstanceId, ContractKey, WrappedState};
     use tokio::sync::{Mutex, Notify, Semaphore};
 
     use crate::node::OpManager;
+    use crate::operations::update::propagation_stats::{PropagationEvent, UpdatePropagationStats};
     use crate::ring::{PeerKey, PeerKeyLocation};
 
+    use super::super::broadcast_budget::{BroadcastBudget, BudgetClaim, BudgetDecision};
     use super::super::broadcast_spacing::BroadcastSpacing;
     use super::super::p2p_protoc::P2pBridge;
     use super::FanoutTargets;
@@ -1019,12 +1024,18 @@ mod queue {
 
     /// What [`QueueState::pop_ready`] found for a lane.
     enum PopReady {
-        Ready(BroadcastEntry),
+        Ready {
+            entry: Box<BroadcastEntry>,
+            budget_claim: BudgetClaim,
+            newly_paced: Vec<ContractInstanceId>,
+        },
         /// Entries are queued but none may be sent yet. `wake_in` is the
-        /// shortest remaining spacing among them; `None` means every blocked
-        /// entry waits on an in-flight send, whose completion wakes the lane.
+        /// shortest remaining spacing or budget wait among them; `None` means
+        /// every blocked entry waits on an in-flight send, whose completion
+        /// wakes the lane.
         Blocked {
             wake_in: Option<std::time::Duration>,
+            newly_paced: Vec<ContractInstanceId>,
         },
         Empty,
     }
@@ -1245,15 +1256,20 @@ mod queue {
             Some(entry)
         }
 
-        /// Pop the oldest entry queued for `lane` that may be SENT now (#5842):
-        /// no send for its `(contract, peer)` is in flight, and the previous one
-        /// finished at least `BROADCAST_PEER_SPACING` ago. An entry that is not
-        /// ready stays queued, so a newer state for the pair still replaces it.
+        /// Pop the oldest entry queued for `lane` that may be SENT now (#5842,
+        /// #5057): no send for its `(contract, peer)` is in flight, the
+        /// previous one finished at least `BROADCAST_PEER_SPACING` ago, and
+        /// its contract's outbound byte budget admits another leg. An entry
+        /// that is not ready stays queued, so a newer state for the pair still
+        /// replaces it (`SkipSuperseded`).
         fn pop_ready(
             &mut self,
             lane: QueuedPayloadClass,
             now: Instant,
             spacing: &BroadcastSpacing,
+            budget: &Arc<BroadcastBudget>,
+            notify_small: &Arc<Notify>,
+            notify_large: &Arc<Notify>,
         ) -> PopReady {
             let order = match lane {
                 QueuedPayloadClass::Small => &self.small_order,
@@ -1261,7 +1277,8 @@ mod queue {
             };
             let mut blocked = false;
             let mut wake_in: Option<std::time::Duration> = None;
-            let mut ready = None;
+            let mut ready: Option<(u64, BudgetClaim)> = None;
+            let mut newly_paced = Vec::new();
             for (seq, key) in order {
                 if self.active.contains_key(key) {
                     // Woken when that send finishes; see `ActiveSendGuard`.
@@ -1274,12 +1291,35 @@ mod queue {
                     wake_in = Some(wake_in.map_or(wait, |w| w.min(wait)));
                     continue;
                 }
-                ready = Some(*seq);
-                break;
+                match budget.try_acquire(key.0.id(), notify_small, notify_large) {
+                    BudgetDecision::Ready(claim) => {
+                        ready = Some((*seq, claim));
+                        break;
+                    }
+                    BudgetDecision::Deferred {
+                        wake_in: wait,
+                        newly_paced: first_in_episode,
+                    } => {
+                        blocked = true;
+                        wake_in = Some(wake_in.map_or(wait, |w| w.min(wait)));
+                        if first_in_episode {
+                            newly_paced.push(*key.0.id());
+                        }
+                        continue;
+                    }
+                    BudgetDecision::InFlightSerialized => {
+                        // Woken when the probing leg's BudgetClaim commits or drops.
+                        blocked = true;
+                        continue;
+                    }
+                }
             }
-            let Some(seq) = ready else {
+            let Some((seq, budget_claim)) = ready else {
                 return if blocked {
-                    PopReady::Blocked { wake_in }
+                    PopReady::Blocked {
+                        wake_in,
+                        newly_paced,
+                    }
                 } else {
                     PopReady::Empty
                 };
@@ -1296,26 +1336,44 @@ mod queue {
             if matches!(lane, QueuedPayloadClass::Small) {
                 self.set_small_queued(self.small_queued.saturating_sub(1), now);
             }
-            PopReady::Ready(entry)
+            PopReady::Ready {
+                entry: Box::new(entry),
+                budget_claim,
+                newly_paced,
+            }
         }
 
         /// Drop the globally oldest entry across both lanes (capacity eviction).
         ///
-        /// An entry held back by #5842's spacing (its pair is in flight, or was
-        /// sent to inside the interval) is evicted only when every entry is
-        /// held. Holding keeps such an entry queued longer and at its original
-        /// sequence, so without this it would be the preferred victim and the
-        /// spacing would turn a receiver-side drop into a sender-side one.
+        /// Eviction priority:
+        /// 1. Oldest entry belonging to a contract currently paced by its #5057
+        ///    byte budget (not in flight), so a runaway contract's deferred
+        ///    backlog is shed before crowding out healthy contracts.
+        /// 2. Oldest unheld entry (neither in flight nor held by #5842
+        ///    spacing), so 150ms spacing does not turn a receiver-side drop
+        ///    into a sender-side one.
+        /// 3. Globally oldest entry across both lanes (fallback when every
+        ///    queued entry is held).
         fn evict_oldest(
             &mut self,
             now: Instant,
             spacing: &BroadcastSpacing,
+            budget: &BroadcastBudget,
         ) -> Option<BroadcastEntry> {
+            let mut budget_paced: Option<(u64, QueuedPayloadClass)> = None;
             let mut unheld: Option<(u64, QueuedPayloadClass)> = None;
             for (lane, order) in [
                 (QueuedPayloadClass::Small, &self.small_order),
                 (QueuedPayloadClass::Large, &self.large_order),
             ] {
+                let first_paced = order.iter().find(|(_, key)| {
+                    !self.active.contains_key(key) && budget.is_deferred(key.0.id())
+                });
+                if let Some((seq, _)) = first_paced
+                    && budget_paced.is_none_or(|(best, _)| *seq < best)
+                {
+                    budget_paced = Some((*seq, lane));
+                }
                 let first_unheld = order.iter().find(|(_, key)| {
                     !self.active.contains_key(key)
                         && spacing
@@ -1328,7 +1386,7 @@ mod queue {
                     unheld = Some((*seq, lane));
                 }
             }
-            if let Some((seq, lane)) = unheld {
+            if let Some((seq, lane)) = budget_paced.or(unheld) {
                 let key = self
                     .order_mut(lane)
                     .remove(&seq)
@@ -1546,19 +1604,25 @@ mod queue {
         large_payload_concurrency: usize,
         max_queue_depth: usize,
         /// Per-`(contract, peer)` send spacing (#5842). The node's instance
-        /// (`OpManager::broadcast_spacing`) in production; see `with_spacing`.
+        /// (`OpManager::broadcast_spacing`) in production; see `with_spacing_and_budget`.
         spacing: Arc<BroadcastSpacing>,
+        /// Per-contract outbound broadcast byte budget (#5057). The node's
+        /// instance (`OpManager::broadcast_budget`) in production.
+        budget: Arc<BroadcastBudget>,
     }
 
     impl BroadcastQueue {
-        /// A queue with its own spacing state, for tests. A node must use
-        /// [`Self::with_spacing`] so the queue and the rest of the node share
-        /// one record of when each pair was last sent to.
+        /// A queue with its own spacing and budget state, for tests. A node
+        /// must use [`Self::with_spacing_and_budget`] so the queue and the
+        /// rest of the node share one record.
         #[cfg(test)]
         pub(crate) fn new() -> Self {
-            Self::with_spacing(Arc::new(BroadcastSpacing::new(Arc::new(
-                crate::util::time_source::InstantTimeSrc::new(),
-            ))))
+            let clock: crate::util::time_source::DynTimeSource =
+                Arc::new(crate::util::time_source::InstantTimeSrc::new());
+            Self::with_spacing_and_budget(
+                Arc::new(BroadcastSpacing::new(Arc::clone(&clock))),
+                Arc::new(BroadcastBudget::new(clock)),
+            )
         }
 
         /// The same queue holding at most `depth` entries, for tests that
@@ -1590,7 +1654,10 @@ mod queue {
                 .any(|(k, p)| k == key && p.pub_key() == &peer.0)
         }
 
-        pub(crate) fn with_spacing(spacing: Arc<BroadcastSpacing>) -> Self {
+        pub(crate) fn with_spacing_and_budget(
+            spacing: Arc<BroadcastSpacing>,
+            budget: Arc<BroadcastBudget>,
+        ) -> Self {
             Self {
                 queue: Arc::new(Mutex::new(QueueState::new())),
                 small_notify: Arc::new(Notify::new()),
@@ -1599,6 +1666,7 @@ mod queue {
                 large_payload_concurrency: DEFAULT_LARGE_PAYLOAD_CONCURRENCY,
                 max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
                 spacing,
+                budget,
             }
         }
 
@@ -1713,7 +1781,9 @@ mod queue {
             } else {
                 // Evict oldest if at capacity
                 while queue.len() >= self.max_queue_depth {
-                    if let Some(entry) = queue.evict_oldest(Instant::now(), &self.spacing) {
+                    if let Some(entry) =
+                        queue.evict_oldest(Instant::now(), &self.spacing, &self.budget)
+                    {
                         crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS.record_capacity_eviction();
                         outcome.evicted.push(entry.key);
                         tracing::warn!(
@@ -1796,6 +1866,8 @@ mod queue {
                 small_notify: self.small_notify.clone(),
                 large_notify: self.large_notify.clone(),
                 spacing: self.spacing.clone(),
+                budget: self.budget.clone(),
+                propagation_stats: Some(op_manager.update_propagation_stats.clone()),
             };
 
             let spawn_lane = |lane| {
@@ -1854,6 +1926,10 @@ mod queue {
         /// Per-`(contract, peer)` send spacing (#5842), shared with the
         /// simulation fan-out through `OpManager::broadcast_spacing`.
         spacing: Arc<BroadcastSpacing>,
+        /// Per-contract outbound broadcast byte budget (#5057).
+        budget: Arc<BroadcastBudget>,
+        /// Per-contract propagation telemetry sink (`Some` in production).
+        propagation_stats: Option<Arc<UpdatePropagationStats>>,
     }
 
     impl LaneGroup {
@@ -1945,17 +2021,31 @@ mod queue {
             // how long until the nearest one may (#5842).
             let mut wake_in: Option<std::time::Duration> = None;
             loop {
-                let (entry, active_tracked) = {
+                let (popped, active_tracked, newly_paced) = {
                     let mut q = queue.lock().await;
-                    let entry = match q.pop_ready(lane, Instant::now(), &group.spacing) {
-                        PopReady::Ready(entry) => Some(entry),
-                        PopReady::Blocked { wake_in: next } => {
+                    let (popped, newly_paced) = match q.pop_ready(
+                        lane,
+                        Instant::now(),
+                        &group.spacing,
+                        &group.budget,
+                        &group.small_notify,
+                        &group.large_notify,
+                    ) {
+                        PopReady::Ready {
+                            entry,
+                            budget_claim,
+                            newly_paced,
+                        } => (Some((*entry, budget_claim)), newly_paced),
+                        PopReady::Blocked {
+                            wake_in: next,
+                            newly_paced,
+                        } => {
                             wake_in = next;
-                            None
+                            (None, newly_paced)
                         }
-                        PopReady::Empty => None,
+                        PopReady::Empty => (None, Vec::new()),
                     };
-                    let active_tracked = entry.as_ref().is_none_or(|entry| {
+                    let active_tracked = popped.as_ref().is_none_or(|(entry, _)| {
                         let tracked = q.track_active((entry.key, entry.target.clone()));
                         if !tracked {
                             crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
@@ -1966,10 +2056,16 @@ mod queue {
                     // Phase 1.6 (#4074): publish post-drain depth
                     // under the lock for the shadow demand gauge.
                     crate::transport::shadow_demand::record_broadcast_queue_depth(q.len());
-                    (entry, active_tracked)
+                    (popped, active_tracked, newly_paced)
                 };
 
-                let Some(entry) = entry else {
+                if let Some(stats) = &group.propagation_stats {
+                    for cid in newly_paced {
+                        stats.record_event(cid, PropagationEvent::BudgetDeferred);
+                    }
+                }
+
+                let Some((entry, budget_claim)) = popped else {
                     break; // This lane is empty
                 };
                 drained_any = true;
@@ -2023,6 +2119,7 @@ mod queue {
                         large_pool.clone(),
                         upgrade_slots.clone(),
                     ),
+                    budget_claim,
                 };
                 let send = dispatch(entry, scheduling);
 
@@ -2083,6 +2180,12 @@ mod queue {
 
         fn test_spacing() -> Arc<BroadcastSpacing> {
             Arc::new(BroadcastSpacing::new(Arc::new(
+                crate::util::time_source::InstantTimeSrc::new(),
+            )))
+        }
+
+        fn test_budget() -> Arc<BroadcastBudget> {
+            Arc::new(BroadcastBudget::new(Arc::new(
                 crate::util::time_source::InstantTimeSrc::new(),
             )))
         }
@@ -2367,6 +2470,8 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_stats: None,
             };
             let workers = [QueuedPayloadClass::Small, QueuedPayloadClass::Large]
                 .into_iter()
@@ -2436,6 +2541,8 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_stats: None,
             };
             let (tx, mut rx) =
                 tokio::sync::mpsc::unbounded_channel::<(&'static str, ContractKey)>();
@@ -2717,6 +2824,8 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_stats: None,
             };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let worker = tokio::spawn(drain_lane(
@@ -2794,6 +2903,8 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_stats: None,
             };
             let release = Arc::new(Notify::new());
             let first = Arc::new(AtomicBool::new(true));
@@ -2897,12 +3008,13 @@ mod queue {
             }
             spacing.record_sent(key.id(), &PeerKey::from(held_peer.pub_key().clone()));
 
+            let budget = test_budget();
             let evicted = queue
-                .evict_oldest(Instant::now(), &spacing)
+                .evict_oldest(Instant::now(), &spacing, &budget)
                 .expect("an entry is evicted");
             assert_eq!(evicted.target, free_peer, "the unheld entry goes first");
             let evicted = queue
-                .evict_oldest(Instant::now(), &spacing)
+                .evict_oldest(Instant::now(), &spacing, &budget)
                 .expect("with only held entries left, the oldest still goes");
             assert_eq!(evicted.target, held_peer);
 
@@ -2924,9 +3036,217 @@ mod queue {
             }
             assert!(queue.track_active((key, busy_peer.clone())));
             let evicted = queue
-                .evict_oldest(Instant::now(), &spacing)
+                .evict_oldest(Instant::now(), &spacing, &budget)
                 .expect("an entry is evicted");
             assert_eq!(evicted.target, idle_peer, "an in-flight pair is held");
+        }
+
+        /// #5057: when a contract exhausts its per-contract byte budget, its
+        /// pending legs stay deferred in the queue and coalesce newer updates
+        /// in place (`SkipSuperseded`) while a healthy contract in the same
+        /// lane drains immediately without head-of-line blocking. Once tokens
+        /// refill, the paced contract wakes via timer and sends the latest
+        /// state, recording `BudgetDeferred` once for the pacing episode.
+        #[tokio::test(start_paused = true)]
+        async fn budget_paced_contract_coalesces_without_blocking_healthy_contract() {
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                4096.0,
+                8192.0,
+            ));
+            let stats = Arc::new(UpdatePropagationStats::new());
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget,
+                propagation_stats: Some(Arc::clone(&stats)),
+            };
+
+            let heavy = contract(0xA1);
+            let healthy = contract(0xB2);
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let p1 = distinct(47501);
+            let p2 = distinct(47502);
+
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(ContractKey, PeerKeyLocation, usize)>();
+            let worker = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    async move {
+                        let wire_bytes = entry.state_size;
+                        scheduling.budget_claim.commit_wire_bytes(wire_bytes);
+                        drop(tx.send((entry.key, entry.target, wire_bytes)));
+                    }
+                },
+            ));
+
+            // 1. Heavy contract sends a 20 KiB payload (> 8 KiB burst),
+            //    putting it 12 KiB in debt (3s at 4 KiB/s).
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    heavy,
+                    p1.clone(),
+                    WrappedState::new(vec![1u8; 20 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("first heavy send fires")
+                .expect("channel open");
+            assert_eq!(first, (heavy, p1.clone(), 20 * 1024));
+
+            // 2. While heavy is in debt, enqueue two updates for (heavy, p2)
+            //    and one update for (healthy, p1) in the SAME Small lane.
+            let o1 = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    heavy,
+                    p2.clone(),
+                    WrappedState::new(vec![2u8; 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(!o1.superseded);
+            let o2 = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    heavy,
+                    p2.clone(),
+                    WrappedState::new(vec![3u8; 2048]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(
+                o2.superseded,
+                "second update for deferred (heavy, p2) must coalesce in place"
+            );
+
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    healthy,
+                    p1.clone(),
+                    WrappedState::new(vec![9u8; 512]),
+                    super::super::no_fanout(),
+                )
+                .await;
+
+            // Healthy drains immediately without waiting 3s for heavy.
+            let second = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .expect("healthy contract must not be HOL-blocked by paced heavy contract")
+                .expect("channel open");
+            assert_eq!(second, (healthy, p1.clone(), 512));
+
+            // Heavy is still deferred at t = 1s.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .is_err(),
+                "heavy contract must remain deferred before its 3s refill elapses"
+            );
+
+            // At t >= 3s, heavy wakes via timer and sends ONLY the coalesced
+            // latest state (2048 B), not the superseded 1024 B state.
+            let third = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("heavy contract must wake and deliver coalesced state on refill")
+                .expect("channel open");
+            assert_eq!(third, (heavy, p2.clone(), 2048));
+            assert_eq!(
+                stats
+                    .events_for_test(heavy.id())
+                    .get(PropagationEvent::BudgetDeferred),
+                1,
+                "BudgetDeferred must count the pacing episode once"
+            );
+
+            group.shutdown();
+            worker.await.expect("worker stopped cleanly");
+        }
+
+        /// #5057: under queue capacity pressure, entries belonging to a
+        /// budget-paced contract are evicted before healthy contracts' entries.
+        #[test]
+        fn capacity_eviction_sheds_budget_paced_contract_before_healthy() {
+            let spacing = test_spacing();
+            let clock = crate::util::time_source::SharedMockTimeSource::new();
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(clock),
+                4096.0,
+                4096.0,
+            ));
+            let (ns, nl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+
+            let paced = contract(0xC1);
+            let healthy = contract(0xD2);
+            // Put `paced` in debt.
+            if let BudgetDecision::Ready(claim) = budget.try_acquire(paced.id(), &ns, &nl) {
+                claim.commit_wire_bytes(20 * 1024);
+            }
+            assert!(budget.is_deferred(paced.id()));
+
+            let mut q = QueueState::new();
+            // Queue `healthy` BEFORE `paced` (smaller seq) so pure FIFO would
+            // evict `healthy` first.
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let p_healthy = distinct(47510);
+            let p_paced = distinct(47511);
+            q.push_new(
+                (healthy, p_healthy.clone()),
+                BroadcastEntry {
+                    key: healthy,
+                    target: p_healthy,
+                    new_state: state(1),
+                    fanout: super::super::no_fanout(),
+                    state_size: 1,
+                    lane: QueuedPayloadClass::Small,
+                    seq: 0,
+                },
+            );
+            q.push_new(
+                (paced, p_paced.clone()),
+                BroadcastEntry {
+                    key: paced,
+                    target: p_paced,
+                    new_state: state(1),
+                    fanout: super::super::no_fanout(),
+                    state_size: 1,
+                    lane: QueuedPayloadClass::Small,
+                    seq: 1,
+                },
+            );
+
+            let evicted = q
+                .evict_oldest(Instant::now(), &spacing, &budget)
+                .expect("an entry is evicted");
+            assert_eq!(
+                evicted.key, paced,
+                "budget-paced contract backlog must be evicted before older healthy entries"
+            );
         }
 
         /// #5842: the queue never runs two sends for one `(contract, peer)` at
@@ -2950,6 +3270,8 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_stats: None,
             };
             // The first dispatch holds its send open until released; the rest
             // complete at once.
@@ -3155,6 +3477,8 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_stats: None,
             };
             let (tx, mut ran) = tokio::sync::mpsc::unbounded_channel();
             let workers: Vec<_> = [QueuedPayloadClass::Small, QueuedPayloadClass::Large]
@@ -3265,6 +3589,8 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_stats: None,
             };
             // Large-lane sends HOLD their permit until the test releases them,
             // so the large pool stays saturated and every small send mispredicts
@@ -4763,13 +5089,15 @@ pub(super) async fn broadcast_to_single_peer(
 
     // Split the bundle: the class is a fixed property of how this send was
     // SCHEDULED (the mismatch counters compare it against the real payload), the
-    // permit is live state that may be upgraded once the payload is known.
-    let (queued_class, mut lane_permit) = match scheduling {
+    // permit is live state that may be upgraded once the payload is known, and
+    // the budget claim debits actual wire bytes on commit (or releases on skip).
+    let (queued_class, mut lane_permit, mut budget_claim) = match scheduling {
         Some(QueueScheduling {
             queued_class,
             permit,
-        }) => (Some(queued_class), Some(permit)),
-        None => (None, None),
+            budget_claim,
+        }) => (Some(queued_class), Some(permit), Some(budget_claim)),
+        None => (None, None, None),
     };
 
     // Skip the summary/delta computation (and the per-peer send) entirely when
@@ -5515,8 +5843,12 @@ pub(super) async fn broadcast_to_single_peer(
                     "Failed to send broadcast stream data"
                 );
             } else {
-                // Handed to the transport, as a stream. Its fate is counted
-                // below from the completion signal.
+                // Handed to the transport, as a stream. Debit the per-contract
+                // byte budget (#5057) immediately on wire commit so concurrent
+                // legs cannot overshoot while this stream transfers.
+                if let Some(claim) = budget_claim.take() {
+                    claim.commit_wire_bytes(usize::try_from(stream_bytes).unwrap_or(usize::MAX));
+                }
                 record_propagation_event(op_manager, key.id(), PropagationEvent::SentFull);
                 record_propagation_event(op_manager, key.id(), PropagationEvent::WireStream);
                 // Wait for the stream transfer to actually complete before
@@ -5662,6 +5994,9 @@ pub(super) async fn broadcast_to_single_peer(
         // successful enqueue is the terminal state we can observe, so delivery
         // tracks the send result (unchanged pre-#4235 behavior for this path).
         if res.is_ok() {
+            if let Some(claim) = budget_claim.take() {
+                claim.commit_wire_bytes(payload_size);
+            }
             record_propagation_event(
                 op_manager,
                 key.id(),
@@ -8451,6 +8786,7 @@ mod tests {
                 large_pool.clone(),
                 Arc::new(Semaphore::new(super::MAX_PARKED_LANE_UPGRADES)),
             ),
+            budget_claim: super::super::broadcast_budget::BudgetClaim::noop_for_test(),
         };
 
         let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
@@ -8644,6 +8980,7 @@ mod tests {
                 large_pool.clone(),
                 upgrade_slots.clone(),
             ),
+            budget_claim: super::super::broadcast_budget::BudgetClaim::noop_for_test(),
         };
         let events = || {
             op_manager
@@ -8978,6 +9315,7 @@ mod tests {
                 large_pool.clone(),
                 upgrade_slots.clone(),
             ),
+            budget_claim: super::super::broadcast_budget::BudgetClaim::noop_for_test(),
         };
         let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
         let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());

@@ -290,7 +290,8 @@ mod tests {
     fn both_fan_out_paths_apply_the_spacing() {
         let drain = region(QUEUE_SRC, "    async fn drain_lane<D, F>(", "\n    }\n");
         assert!(
-            drain.contains("q.pop_ready(lane, Instant::now(), &group.spacing)"),
+            drain.contains("q.pop_ready(\n                        lane,\n                        Instant::now(),\n                        &group.spacing,")
+                || drain.contains("q.pop_ready(lane, Instant::now(), &group.spacing"),
             "the production drain must pop through the spacing-aware pop_ready"
         );
         assert!(
