@@ -1523,8 +1523,11 @@ pub(crate) const SIM_NATIVE_GATEWAY_JOIN_PERCENT: u8 =
 /// Whether a default simulation marks every gateway native in its nodes'
 /// gateway lists, as the published index marks a gateway that admits native
 /// joins. Without the mark no joiner dials a gateway natively, whatever
-/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is.
-pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = true;
+/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is. Off, as in the published index
+/// today, which marks no gateway: the field joins every gateway over UDP and
+/// connects natively only between peers. `SimNetwork::with_marked_gateways`
+/// runs the marked shape.
+pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = false;
 
 /// Band of loopback ports [`SimNetwork`] derives peer ports from.
 const SIM_PORT_BASE: u16 = 50000;
@@ -2471,14 +2474,30 @@ impl SimNetwork {
     /// Leaves every gateway unmarked in each node's gateway list, as the
     /// published index is today: it marks no gateway native, so production
     /// joins every gateway over UDP and goes native only between peers. The
-    /// simulation default marks every gateway native (the index once a
-    /// gateway admits native joins). Keeps today's field join path covered.
-    /// Call before the simulation starts.
+    /// simulation default today ([`SIM_GATEWAYS_MARKED_NATIVE`]); a test that
+    /// depends on that join path says so with this, so it keeps its shape if
+    /// the default ever marks gateways. Call before the simulation starts.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_unmarked_gateways(&mut self) -> &mut Self {
+        self.mark_gateways(false)
+    }
+
+    /// Marks every gateway native in each node's gateway list, as the
+    /// published index marks a gateway that admits native joins, so joiners
+    /// try a native join first at this release's `GATEWAY_NATIVE_JOIN_PERCENT`.
+    /// The shape of a network once gateways are marked again (the native
+    /// gateway join trial, then UDP removal). Call before the simulation
+    /// starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_marked_gateways(&mut self) -> &mut Self {
+        self.mark_gateways(true)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn mark_gateways(&mut self, native: bool) -> &mut Self {
         for label in self.pending_labels() {
             for gateway in &mut self.node_config_mut(&label).gateways {
-                gateway.native = false;
+                gateway.native = native;
             }
         }
         self
@@ -4248,10 +4267,9 @@ impl SimNetwork {
                 ..
             } in &gateways
             {
-                // Marked native, as the published index marks a gateway that
-                // admits native joins, so a default joiner tries the native
-                // join first. `with_unmarked_gateways` models today's index,
-                // which marks none.
+                // Unmarked, as in today's published index: a default joiner
+                // joins the gateway over UDP. `with_marked_gateways` marks
+                // them.
                 config.add_gateway(
                     InitPeerNode::new(peer_key_location.clone(), *location)
                         .with_native(SIM_GATEWAYS_MARKED_NATIVE),
@@ -8969,9 +8987,9 @@ mod tests {
     /// A default simulation runs the release's native connect configuration:
     /// both shares pinned to the release constants (not 0, which hid every
     /// native-only bug from the suite, and not `None`, which would let a
-    /// change to how a node resolves its default move simulations), and every
-    /// gateway marked native in each node's list. The two opt-outs reach the
-    /// configs they name.
+    /// change to how a node resolves its default move simulations), and no
+    /// gateway marked native, as in today's published index. The helpers
+    /// reach the configs they name.
     #[tokio::test(flavor = "current_thread")]
     async fn default_simulation_runs_the_release_native_connect_config() {
         use crate::operations::connect::native::{
@@ -8993,8 +9011,8 @@ mod tests {
                 "{label}"
             );
             assert!(
-                config.gateways.iter().all(|gateway| gateway.native),
-                "{label}: every gateway is marked native by default"
+                config.gateways.iter().all(|gateway| !gateway.native),
+                "{label}: no gateway is marked native by default"
             );
         }
         let regular = &labels[1];
@@ -9003,6 +9021,19 @@ mod tests {
             "a regular node lists the gateway, so the mark check above is not vacuous"
         );
 
+        sim.with_marked_gateways();
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert!(
+                config.gateways.iter().all(|gateway| gateway.native),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_gateway_join_override,
+                Some(GATEWAY_NATIVE_JOIN_PERCENT),
+                "{label}: marking gateways keeps the release's join percent"
+            );
+        }
         sim.with_unmarked_gateways();
         for label in &labels {
             let config = sim.node_config_mut(label);

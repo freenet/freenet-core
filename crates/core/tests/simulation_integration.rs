@@ -4752,8 +4752,9 @@ fn test_crdt_convergence(
 
 /// [`test_crdt_convergence`] with every gateway unmarked, as the published
 /// index is today: joiners reach the gateway over UDP and connect natively
-/// only to peers. Keeps the field's current join path covered by a
-/// multi-node convergence sim.
+/// only to peers. The simulation default is that shape today; this pins it,
+/// so the field's current join path stays covered by a multi-node
+/// convergence sim when the default marks gateways.
 #[rstest::rstest]
 #[case::n5_g1_s2("crdt-unmarked-5n-1gw-s2", 0x2773_0005_0012, 1, 5)]
 #[case::n6_g2_s5("crdt-unmarked-6n-2gw-s5", 0x2773_0006_1005, 2, 6)]
@@ -24650,8 +24651,9 @@ fn test_quic_native_connections_form_behind_each_nat_class() {
 
 /// [`test_quic_native_connections_form_behind_each_nat_class`] with every
 /// gateway unmarked, as the published index is today: joiners reach the
-/// gateways over UDP and connect natively only to peers. Keeps the field's
-/// current join path covered behind every NAT class.
+/// gateways over UDP and connect natively only to peers. The simulation
+/// default is that shape today; this pins it, so the field's current join
+/// path stays covered behind every NAT class when the default marks gateways.
 #[test_log::test]
 fn test_quic_native_connections_form_behind_each_nat_class_with_unmarked_gateways() {
     native_connections_form_behind_each_nat_class("native-nat-unmarked", true);
