@@ -967,6 +967,23 @@ where
                     vec![UpdateData::State(incoming_state.clone().into())]
                 }
                 Either::Right(delta) => {
+                    let delta_size = delta.as_ref().len();
+                    if delta_size > MAX_STATE_SIZE {
+                        tracing::warn!(
+                            contract = %key,
+                            size_bytes = delta_size,
+                            limit_bytes = MAX_STATE_SIZE,
+                            "Rejecting oversized delta before WASM update"
+                        );
+                        return Err(ExecutorError::request(StdContractError::Put {
+                            key,
+                            cause: format!(
+                                "delta size {delta_size} bytes exceeds maximum allowed \
+                                 {MAX_STATE_SIZE} bytes"
+                            )
+                            .into(),
+                        }));
+                    }
                     vec![UpdateData::Delta(delta)]
                 }
             };
@@ -2817,11 +2834,35 @@ where
                 "Replaying queued operation after initialization"
             );
 
+            // Dropping an oversized queued entry with a warning (rather than
+            // triggering a resync) is safe: no valid contract state or delta can
+            // exceed `MAX_STATE_SIZE` under network admission rules, so any
+            // entry above the cap is malformed or from a pre-guard caller.
             let replay_updates = match op.update {
                 Either::Left(state) => {
+                    let state_size = state.as_ref().len();
+                    if state_size > MAX_STATE_SIZE {
+                        tracing::warn!(
+                            contract = %key,
+                            size_bytes = state_size,
+                            limit_bytes = MAX_STATE_SIZE,
+                            "Dropping oversized queued state before WASM replay"
+                        );
+                        continue;
+                    }
                     vec![UpdateData::State(state.into())]
                 }
                 Either::Right(delta) => {
+                    let delta_size = delta.as_ref().len();
+                    if delta_size > MAX_STATE_SIZE {
+                        tracing::warn!(
+                            contract = %key,
+                            size_bytes = delta_size,
+                            limit_bytes = MAX_STATE_SIZE,
+                            "Dropping oversized queued delta before WASM replay"
+                        );
+                        continue;
+                    }
                     vec![UpdateData::Delta(delta)]
                 }
             };

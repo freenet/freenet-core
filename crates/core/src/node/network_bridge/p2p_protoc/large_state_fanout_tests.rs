@@ -62,21 +62,30 @@ struct Fanout {
     /// freed or not. A floor on it shows the counter saw the fan-out at all.
     allocated: usize,
     streams: usize,
+    delta_streams: usize,
     inline: usize,
-    /// Streams whose bytes were not exactly the bincode of
-    /// `BroadcastStreamingPayload { stored state, OUR_SUMMARY }`.
+    /// Streams whose bytes were not the expected `BroadcastStreamingPayload`.
     malformed_streams: usize,
 }
 
 /// Fan a `STATE_LEN` state out to `TARGETS` co-hosts whose deltas the
 /// stand-in contract computes as `delta_bytes` long.
 fn fan_out(id: &str, delta_bytes: usize) -> Fanout {
+    fan_out_with_version(id, delta_bytes, None)
+}
+
+fn fan_out_with_version(
+    id: &str,
+    delta_bytes: usize,
+    remote_version: Option<(u8, u8, u16)>,
+) -> Fanout {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime");
     let state = WrappedState::new(vec![0x5A; STATE_LEN]);
-    let (mut mgr, op_manager, key, handler) = rt.block_on(node(id, state.clone(), delta_bytes));
+    let (mut mgr, op_manager, key, handler) =
+        rt.block_on(node(id, state.clone(), delta_bytes, remote_version));
     // These tests measure peak resident memory of the Large-lane concurrency
     // bound under a synthetic 20 x 30 MiB = 600 MiB single-contract burst.
     // Disable the #5057 per-contract byte budget so the lane-bound test does
@@ -86,10 +95,18 @@ fn fan_out(id: &str, delta_bytes: usize) -> Fanout {
         op_manager.streaming_threshold, STREAMING_THRESHOLD,
         "the threshold cases below are written against the default"
     );
+    let expect_streamed_delta = remote_version
+        .is_some_and(|v| v >= crate::node::STREAM_DELTA_MIN_VERSION)
+        && delta_bytes > STREAMING_THRESHOLD
+        && delta_bytes < STATE_LEN / 2;
     // What a correct stream carries, built before the measurement so it adds
     // nothing to the peak.
     let expected_stream = bincode::serialize(&BroadcastStreamingPayload {
-        state_bytes: state.as_ref().to_vec(),
+        state_bytes: if expect_streamed_delta {
+            vec![0xD0; delta_bytes]
+        } else {
+            state.as_ref().to_vec()
+        },
         sender_summary_bytes: OUR_SUMMARY.to_vec(),
     })
     .expect("serialize");
@@ -118,7 +135,8 @@ fn fan_out(id: &str, delta_bytes: usize) -> Fanout {
                     .await;
                     let mut transfers = tokio::task::JoinSet::new();
                     let mut held_inline = Vec::new();
-                    let (mut streams, mut inline, mut malformed) = (0usize, 0usize, 0usize);
+                    let (mut streams, mut delta_streams, mut inline, mut malformed) =
+                        (0usize, 0usize, 0usize, 0usize);
                     while streams + inline < usize::from(TARGETS) {
                         let Ok(event) =
                             tokio::time::timeout(TRANSFER * 4, mgr.conn_bridge_rx.recv()).await
@@ -153,12 +171,34 @@ fn fan_out(id: &str, delta_bytes: usize) -> Fanout {
                                     }
                                 });
                             }
-                            // A streaming leg's metadata message carries no
-                            // payload; an inline broadcast carries all of it.
-                            P2pBridgeEvent::Message(_, msg) if is_inline_broadcast(&msg) => {
-                                inline += 1;
-                                held_inline.push(msg);
-                            }
+                            P2pBridgeEvent::Message(peer, msg) => match msg.as_ref() {
+                                NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                    id,
+                                    key,
+                                    ..
+                                })) => {
+                                    op_manager.stream_offers.resolve_ref(
+                                        *id,
+                                        peer.socket_addr().expect("peer addr"),
+                                        *key,
+                                        &crate::operations::update::stream_offer::OfferDecision::WantState {
+                                            receiver_summary: None,
+                                        },
+                                    );
+                                }
+                                NetMessage::V1(NetMessageV1::Update(
+                                    UpdateMsg::BroadcastToDeltaStreaming { .. },
+                                )) => {
+                                    delta_streams += 1;
+                                }
+                                // A streaming leg's metadata message carries no
+                                // payload; an inline broadcast carries all of it.
+                                other if is_inline_broadcast(other) => {
+                                    inline += 1;
+                                    held_inline.push(msg);
+                                }
+                                _ => {}
+                            },
                             _ => {}
                         }
                     }
@@ -168,7 +208,7 @@ fn fan_out(id: &str, delta_bytes: usize) -> Fanout {
                         worker.abort();
                         let _aborted = worker.await;
                     }
-                    (streams, inline, malformed)
+                    (streams, delta_streams, inline, malformed)
                 };
                 tokio::select! {
                     observed = fan_out => observed,
@@ -178,11 +218,12 @@ fn fan_out(id: &str, delta_bytes: usize) -> Fanout {
         })
     });
     handler.abort();
-    let (streams, inline, malformed_streams) = observed;
+    let (streams, delta_streams, inline, malformed_streams) = observed;
     Fanout {
         peak,
         allocated,
         streams,
+        delta_streams,
         inline,
         malformed_streams,
     }
@@ -217,6 +258,7 @@ async fn node(
     id: &str,
     stored: WrappedState,
     delta_bytes: usize,
+    remote_version: Option<(u8, u8, u16)>,
 ) -> (
     P2pConnManager,
     Arc<crate::node::OpManager>,
@@ -285,6 +327,12 @@ async fn node(
             public.clone(),
             false,
         ));
+        if let Some(version) = remote_version {
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(addr, Some(version));
+        }
         op_manager.neighbor_hosting.handle_message(
             &public,
             crate::message::NeighborHostingMessage::HostingAnnounce {
@@ -462,6 +510,57 @@ fn deltas_at_the_streaming_threshold_stay_inline_bounded_by_target_count() {
         * jemalloc_class(delta)
         + 1024 * 1024) as isize;
     assert!(run.peak <= worst, "peak {} above {worst}", run.peak);
+}
+
+/// Post-floor (`STREAM_DELTA_MIN_VERSION`) co-hosts receive a delta strictly
+/// below `STATE_LEN / 2` via `UpdateMsg::BroadcastToDeltaStreaming` while
+/// keeping peak resident memory strictly inside `lane_bound()`.
+#[test]
+fn post_floor_streamed_large_deltas_stay_within_the_large_lane_bound() {
+    let delta = STATE_LEN / 4;
+    let run = fan_out_with_version(
+        "fanout-post-floor-streamed-delta",
+        delta,
+        Some(crate::node::STREAM_DELTA_MIN_VERSION),
+    );
+    assert_eq!(
+        (run.streams, run.delta_streams, run.inline),
+        (usize::from(TARGETS), usize::from(TARGETS), 0),
+        "every post-floor leg with delta < state/2 must stream BroadcastToDeltaStreaming"
+    );
+    assert_eq!(
+        run.malformed_streams, 0,
+        "every streamed delta must carry the delta bytes and our summary"
+    );
+    assert!(
+        run.allocated >= usize::from(TARGETS) * delta,
+        "allocation counter saw {} bytes, less than {TARGETS} streamed deltas",
+        run.allocated
+    );
+    let bound = lane_bound();
+    assert!(
+        run.peak <= bound,
+        "post-floor streamed deltas peak {} ({:.2} x state) exceeded lane_bound {bound}",
+        run.peak,
+        run.peak as f64 / STATE_LEN as f64
+    );
+}
+
+/// Post-floor co-hosts with a delta of `>= STATE_LEN / 2` fall back to
+/// full-state streaming (`BroadcastToStreamingV2`) so transient double-buffering
+/// during serialization stays strictly inside `lane_bound()`.
+#[test]
+fn post_floor_over_half_state_deltas_fall_back_within_the_large_lane_bound() {
+    let run = fan_out_with_version(
+        "fanout-post-floor-half-state-fallback",
+        STATE_LEN / 2,
+        Some(crate::node::STREAM_DELTA_MIN_VERSION),
+    );
+    assert_eq!(
+        run.delta_streams, 0,
+        "delta >= state/2 must fall back to full-state streaming"
+    );
+    assert_streams_within_lane_bound("post-floor half-state fallback", &run);
 }
 
 /// The default streaming threshold, which [`fan_out`] checks the node

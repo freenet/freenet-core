@@ -687,9 +687,9 @@ WHEN adding a way for a broadcast leg, fan-out or heal to end:
     (`broadcast_queue.rs`) and the simulation's inline copy
     (`p2p_protoc/broadcast.rs::broadcast_state_to_peers`), pinned by
     `the_simulation_fan_out_counts_its_legs` (exact call counts at statement
-    position). Three known differences: the simulation's streamed full state
-    counts `sent_full` but no `wire_stream` or stream fate, since its
-    `send_stream` gives no completion signal; it has no queue, so it never
+    position). Three known differences: the simulation's streamed broadcasts
+    count `sent_full` / `sent_delta` but no `wire_stream` or stream fate, since
+    its `send_stream` gives no completion signal; it has no queue, so it never
     counts `skip_superseded` or `skip_evicted`; and it does not enforce the
     per-contract byte budget (#5057), so it never counts `budget_deferred`.
   → A stream's fate goes through `record_propagation_stream_fate` (or

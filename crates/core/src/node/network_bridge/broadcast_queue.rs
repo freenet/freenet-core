@@ -192,10 +192,7 @@ const BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD: usize = 64 * 1024;
 /// The cost is that the small deltas of a state this large share the large
 /// lane's two permits. That is the pre-#4961 behaviour, kept only for states
 /// this size.
-// Only read by the production queue, which is cfg'd out under
-// `simulation_tests`.
-#[cfg_attr(feature = "simulation_tests", allow(dead_code))]
-const LARGE_STATE_LANE_THRESHOLD: usize = 4 * 1024 * 1024;
+pub(super) const LARGE_STATE_LANE_THRESHOLD: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // The simulation feature replaces the production queue, but keeps the shared
@@ -2966,6 +2963,32 @@ mod queue {
                  V2 variant is constructed (offset {first_v2}); a pre-floor \
                  peer that receives one cannot decode it and the connection is \
                  CLOSED"
+            );
+
+            // Version-gate pin for `BroadcastToDeltaStreaming` on BOTH the
+            // production send site and the simulation inline fan-out copy.
+            let delta_gate = body
+                .find("supports_stream_delta(")
+                .expect("production send site must consult supports_stream_delta");
+            let delta_variant = body
+                .find("UpdateMsg::BroadcastToDeltaStreaming {")
+                .expect("production send site must be able to emit BroadcastToDeltaStreaming");
+            assert!(
+                delta_gate < delta_variant,
+                "supports_stream_delta (offset {delta_gate}) must precede \
+                 BroadcastToDeltaStreaming (offset {delta_variant})"
+            );
+            let sim_src = include_str!("p2p_protoc/broadcast.rs");
+            let sim_gate = sim_src
+                .find("supports_stream_delta(")
+                .expect("simulation fan-out must consult supports_stream_delta");
+            let sim_variant = sim_src
+                .find("UpdateMsg::BroadcastToDeltaStreaming {")
+                .expect("simulation fan-out must be able to emit BroadcastToDeltaStreaming");
+            assert!(
+                sim_gate < sim_variant,
+                "sim supports_stream_delta (offset {sim_gate}) must precede \
+                 BroadcastToDeltaStreaming (offset {sim_variant})"
             );
         }
 
@@ -5832,23 +5855,21 @@ pub(crate) fn target_list_for(
     ))
 }
 
-/// Whether a computed delta of `delta_len` bytes is sent as the full state,
-/// by stream, rather than as an inline message, for a stored state of
-/// `state_len` bytes.
+/// Whether a computed delta of `delta_len` bytes requires streaming rather
+/// than an inline message for a stored state of `state_len` bytes.
 ///
 /// An inline message is handed to the bridge and the leg returns, releasing
 /// its lane permit while the message waits in the transport's queue, so the
 /// lanes limit how many inline payloads are built at once, not how many are
 /// resident. A stream holds its lane permit while it is sent, for up to
-/// [`STREAM_PERMIT_HOLD`]. The stream payload can only carry a full state, so
-/// for a state of at least [`LARGE_STATE_LANE_THRESHOLD`] every delta over
-/// the streaming threshold (the same comparison as `should_use_streaming`) is
-/// replaced by the state. A large-state fan-out then sends inline only
-/// payloads of at most the threshold.
-///
-/// The cost is bandwidth: a large contract with medium-sized deltas sends its
-/// whole state to every co-host. Smaller states, and a state at or under the
-/// streaming threshold (an operator can raise it), are not swapped.
+/// [`STREAM_PERMIT_HOLD`]. For a state of at least [`LARGE_STATE_LANE_THRESHOLD`],
+/// every delta over the streaming threshold (the same comparison as
+/// `should_use_streaming`) must stream: post-`STREAM_DELTA_MIN_VERSION` peers
+/// receive the delta via `UpdateMsg::BroadcastToDeltaStreaming` when
+/// `delta_len < state_len / 2`, while pre-floor peers or deltas `>= state_len / 2`
+/// fall back to streaming the shared full state (`FullLargeDeltaStreamed`, or
+/// `FullNotEfficient` when `delta_len >= state_len`). A large-state fan-out
+/// then sends inline only payloads of at most the threshold.
 fn delta_sent_as_full_state(
     delta_len: usize,
     state_len: usize,
@@ -6182,6 +6203,10 @@ pub(super) async fn broadcast_to_single_peer(
     // smaller than the state), so the ratio of these two inputs field-checks
     // the old pre-compute proxy rather than restating the trigger. See #3335.
     let mut not_efficient_gate_inputs: Option<(usize, usize)> = None;
+    let peer_supports_stream_delta = op_manager
+        .ring
+        .connection_manager
+        .supports_stream_delta(peer_addr);
     // #4961: WHY a tracked peer has no cached summary. Set only on the
     // `FullNoTheirSummaryTracked` arm below, where the entry exists to be read.
     let (payload, sent_delta, payload_arm) = match (&our_summary, &their_summary) {
@@ -6212,14 +6237,40 @@ pub(super) async fn broadcast_to_single_peer(
                 .compute_delta(op_manager, &key, theirs, ours, leg_state_size)
                 .await
             {
-                // A delta too large to go inline for a large state goes out
-                // as a full-state stream; see `delta_sent_as_full_state`.
+                // For post-floor peers that would otherwise stream the delta,
+                // a delta not strictly smaller than the full state is not
+                // efficient to stream; send shared full state instead.
+                // Pre-floor peers keep the unchanged `FullLargeDeltaStreamed`
+                // arm below so pre-floor telemetry is unaffected.
+                Ok(Some(delta))
+                    if peer_supports_stream_delta
+                        && crate::operations::should_use_streaming(
+                            op_manager.streaming_threshold,
+                            delta.as_ref().len(),
+                        )
+                        && delta.as_ref().len() >= leg_state_size =>
+                {
+                    drop(delta);
+                    not_efficient_gate_inputs = Some((theirs.as_ref().len(), leg_state_size));
+                    (
+                        LegPayload::FullState(new_state.clone()),
+                        false,
+                        PayloadArm::FullNotEfficient,
+                    )
+                }
+                // A delta too large to go inline for a >= 4 MiB state falls back
+                // to a full-state stream when the peer cannot decode
+                // `BroadcastToDeltaStreaming` (pre-0.2.171) OR when
+                // `delta.len() >= leg_state_size / 2` (so the transient
+                // `delta + serialized` double-buffer during `bincode::serialize`
+                // stays strictly below `leg_state_size` and inside `lane_bound()`).
                 Ok(Some(delta))
                     if delta_sent_as_full_state(
                         delta.as_ref().len(),
                         leg_state_size,
                         op_manager.streaming_threshold,
-                    ) =>
+                    ) && (!peer_supports_stream_delta
+                        || delta.as_ref().len() >= leg_state_size / 2) =>
                 {
                     drop(delta);
                     (
@@ -6548,11 +6599,49 @@ pub(super) async fn broadcast_to_single_peer(
         permit.ensure_capacity_for(payload_size).await;
     }
 
-    // Check if we should use streaming for full state broadcasts
-    // A verify-soon escalation always streams, whatever its size.
-    let use_streaming = matches!(&payload, LegPayload::FullState(_))
+    // Re-check `supports_stream_delta` fresh AFTER all `.await`s (delta WASM,
+    // OfferState RTT, lane permit upgrade) so a peer that downgraded or
+    // reconnected at a reused address below `STREAM_DELTA_MIN_VERSION` never
+    // receives wire index 10 (`BroadcastToDeltaStreaming`) or an oversized
+    // inline delta.
+    let peer_supports_stream_delta_now = op_manager
+        .ring
+        .connection_manager
+        .supports_stream_delta(peer_addr);
+    if !matches!(&payload, LegPayload::FullState(_))
+        && crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_size)
+        && !peer_supports_stream_delta_now
+        && (peer_supports_stream_delta
+            || delta_sent_as_full_state(
+                payload_size,
+                leg_state_size,
+                op_manager.streaming_threshold,
+            ))
+    {
+        tracing::debug!(
+            tx = %update_tx,
+            contract = %key,
+            peer = %peer_addr,
+            payload_size,
+            "Skipping large delta broadcast: peer downgraded below STREAM_DELTA_MIN_VERSION mid-leg"
+        );
+        record_propagation_event(op_manager, key.id(), PropagationEvent::SendFailed);
+        return;
+    }
+
+    // Check if we should use streaming for this broadcast leg.
+    // A verify-soon escalation always streams full state, whatever its size.
+    // Large deltas (`> streaming_threshold`) stream via `BroadcastToDeltaStreaming`
+    // only to peers at or above `STREAM_DELTA_MIN_VERSION`.
+    let use_streaming = (matches!(&payload, LegPayload::FullState(_))
         && (forced_full
             || crate::operations::should_use_streaming(
+                op_manager.streaming_threshold,
+                payload_size,
+            )))
+        || (!matches!(&payload, LegPayload::FullState(_))
+            && peer_supports_stream_delta_now
+            && crate::operations::should_use_streaming(
                 op_manager.streaming_threshold,
                 payload_size,
             ));
@@ -6574,37 +6663,64 @@ pub(super) async fn broadcast_to_single_peer(
     // summary — treating a drop as a delivery defeats the next summary-mismatch
     // round that would re-send the state.
     let send_result = if use_streaming {
-        let state = match payload {
-            LegPayload::FullState(state) => state,
-            LegPayload::Delta(_) => unreachable!("checked above"),
-        };
-        // Serialized straight from the shared state: the stream buffer is the
-        // only copy of the state this leg makes, and it is made only now that
-        // the leg holds lane capacity for it.
-        let streaming_payload = BroadcastStreamingPayloadRef {
-            state_bytes: state.as_ref(),
-            sender_summary_bytes: sent_summary.as_ref().map_or(&[], |s| s.as_ref()),
-        };
-        let payload_bytes = match bincode::serialize(&streaming_payload) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    tx = %update_tx,
-                    error = %e,
-                    "Failed to serialize BroadcastStreamingPayload, skipping"
-                );
-                record_propagation_event(op_manager, key.id(), PropagationEvent::SendFailed);
-                return;
+        let sender_summary_slice = sent_summary.as_ref().map_or(&[][..], |s| s.as_ref());
+        let (payload_bytes, is_delta_stream) = match payload {
+            LegPayload::FullState(state) => {
+                // Serialized straight from the shared state: the stream buffer is the
+                // only copy of the state this leg makes, and it is made only now that
+                // the leg holds lane capacity for it.
+                let streaming_payload = BroadcastStreamingPayloadRef {
+                    state_bytes: state.as_ref(),
+                    sender_summary_bytes: sender_summary_slice,
+                };
+                let bytes = match bincode::serialize(&streaming_payload) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(
+                            tx = %update_tx,
+                            error = %e,
+                            "Failed to serialize BroadcastStreamingPayload, skipping"
+                        );
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::SendFailed,
+                        );
+                        return;
+                    }
+                };
+                // The serialized bytes are all the stream needs. Release this send's
+                // references to the state now: the completion wait below can last up
+                // to `stream_completion_timeout` (over 24 minutes for the largest
+                // state), and the state is freed only once the last leg lets go of it.
+                drop(state);
+                (bytes, false)
+            }
+            LegPayload::Delta(delta) => {
+                let streaming_payload = BroadcastStreamingPayloadRef {
+                    state_bytes: delta.as_slice(),
+                    sender_summary_bytes: sender_summary_slice,
+                };
+                let bytes = match bincode::serialize(&streaming_payload) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(
+                            tx = %update_tx,
+                            error = %e,
+                            "Failed to serialize BroadcastToDeltaStreaming payload, skipping"
+                        );
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::SendFailed,
+                        );
+                        return;
+                    }
+                };
+                drop(delta);
+                (bytes, true)
             }
         };
-        // The serialized bytes are all the stream needs. Release this send's
-        // references to the state now: the completion wait below can last up
-        // to `stream_completion_timeout` (over 24 minutes for the largest
-        // state), and the state is freed only once the last leg lets go of it.
-        // What stays alive across the wait is the bincoded `payload_bytes` the
-        // stream sends from (moved into the stream) and `sent_summary`, which
-        // the bookkeeping records.
-        drop(state);
         drop(new_state);
         let sid = StreamId::next();
         tracing::debug!(
@@ -6613,27 +6729,40 @@ pub(super) async fn broadcast_to_single_peer(
             peer = %peer_addr,
             stream_id = %sid,
             payload_size,
+            is_delta_stream,
             "Using streaming for BroadcastTo (via queue)"
         );
-        let msg = match target_list_for(op_manager, &update_tx, peer_addr, &peer_key, &fanout) {
-            Some(covered) => UpdateMsg::BroadcastToStreamingV2 {
+        let covered = target_list_for(op_manager, &update_tx, peer_addr, &peer_key, &fanout);
+        let msg = if is_delta_stream {
+            UpdateMsg::BroadcastToDeltaStreaming {
                 id: update_tx,
                 stream_id: sid,
                 key,
                 total_size: payload_bytes.len() as u64,
-                covered,
-            },
-            // Pre-floor peer: build the message through the SAME unchanged
-            // expression it has always been built with, rather than a shared
-            // constructor parameterised on an `Option`. Calling identical code
-            // is a stronger guarantee that a pre-floor peer's bytes are
-            // untouched than any amount of branch review (#5167's rationale).
-            None => UpdateMsg::BroadcastToStreaming {
-                id: update_tx,
-                stream_id: sid,
-                key,
-                total_size: payload_bytes.len() as u64,
-            },
+                covered: covered
+                    .unwrap_or_else(crate::ring::broadcast_coverage::CoveredPeers::empty),
+            }
+        } else {
+            match covered {
+                Some(covered) => UpdateMsg::BroadcastToStreamingV2 {
+                    id: update_tx,
+                    stream_id: sid,
+                    key,
+                    total_size: payload_bytes.len() as u64,
+                    covered,
+                },
+                // Pre-floor peer: build the message through the SAME unchanged
+                // expression it has always been built with, rather than a shared
+                // constructor parameterised on an `Option`. Calling identical code
+                // is a stronger guarantee that a pre-floor peer's bytes are
+                // untouched than any amount of branch review (#5167's rationale).
+                None => UpdateMsg::BroadcastToStreaming {
+                    id: update_tx,
+                    stream_id: sid,
+                    key,
+                    total_size: payload_bytes.len() as u64,
+                },
+            }
         };
         let net_msg: NetMessage = msg.into();
         // Serialize metadata for embedding in fragment #1 (fix #2757)
@@ -6711,7 +6840,26 @@ pub(super) async fn broadcast_to_single_peer(
                 if let Some(claim) = budget_claim.take() {
                     claim.commit_wire_bytes(usize::try_from(stream_bytes).unwrap_or(usize::MAX));
                 }
-                record_propagation_event(op_manager, key.id(), PropagationEvent::SentFull);
+                let completion_timeout = stream_completion_timeout(stream_bytes);
+                // Record delta attribution at stream dispatch (bounded by
+                // `completion_timeout`) so both fast receivers rejecting before
+                // FIN ACK and slow (> 60s) transfers surviving periodic cleanup
+                // are attributed.
+                if sent_delta {
+                    op_manager
+                        .ring
+                        .delta_incompat
+                        .record_delta_stream_dispatched(*key.id(), peer_addr, completion_timeout);
+                }
+                record_propagation_event(
+                    op_manager,
+                    key.id(),
+                    if sent_delta {
+                        PropagationEvent::SentDelta
+                    } else {
+                        PropagationEvent::SentFull
+                    },
+                );
                 record_propagation_event(op_manager, key.id(), PropagationEvent::WireStream);
                 // Wait for the stream transfer to actually complete before
                 // doing the delivery bookkeeping. The lane permit is held for
@@ -6720,7 +6868,6 @@ pub(super) async fn broadcast_to_single_peer(
                 // completion signal carries a `StreamSendOutcome` so we
                 // distinguish a real delivery from a drop (#4235); a drop must
                 // NOT be recorded as a send.
-                let completion_timeout = stream_completion_timeout(stream_bytes);
                 let completion = await_stream_completion_releasing_permit(
                     completion_rx,
                     lane_permit.take(),
@@ -6745,15 +6892,25 @@ pub(super) async fn broadcast_to_single_peer(
                     sent_state_size,
                     payload_size,
                 );
-                // Telemetry gauge (#4440): post-dispatch outcome — a drop,
+                // Finalize in-flight streamed delta attribution: on delivery,
+                // stamp a fresh 60s window for unconsumed entries; on drop,
+                // clear `pending_until` so periodic cleanup reaps it normally.
+                if sent_delta {
+                    op_manager.ring.delta_incompat.finish_delta_stream(
+                        *key.id(),
+                        peer_addr,
+                        delivered,
+                    );
+                }
+                // Telemetry gauge (#4440): post-dispatch outcome: a drop,
                 // dropped completion oneshot, or completion timeout is the
                 // stream-assembly / transfer failure (`!delivered`). Together
                 // with the two earlier exits above, exactly one
                 // `record_attempt` fires per streaming broadcast invocation,
                 // covering initial-send failure, stream-dispatch failure, and
                 // post-dispatch drop/timeout/dropped-oneshot. Process-global
-                // counter, read on the router_snapshot cadence — NOT a
-                // per-failure event. This is the exact signal that flagged the
+                // counter, read on the router_snapshot cadence (NOT a
+                // per-failure event). This is the exact signal that flagged the
                 // v0.2.73 incident.
                 BROADCAST_STREAM_METRICS.record_attempt(delivered);
                 if delivered {
@@ -6900,9 +7057,10 @@ pub(super) async fn broadcast_to_single_peer(
                 tracked_missing_reason,
             );
             // Delta-incompat attribution (HQk7 resync loop): remember that we
-            // just delivered a DELTA to this peer so a prompt `ResyncRequest`
-            // from it can be attributed to the delta failing to apply (deltas
-            // only ever take this inline path — streaming is full-state-only).
+            // just delivered an inline DELTA to this peer so a prompt
+            // `ResyncRequest` from it can be attributed to the delta failing
+            // to apply (streamed deltas record at dispatch and refresh on
+            // delivery in the streaming branch above).
             // See `crate::ring::delta_incompat`.
             if sent_delta {
                 op_manager
@@ -7200,6 +7358,19 @@ mod stream_completion_timeout_tests {
                  a private copy of the state for the whole wait"
             );
         }
+        // Pin `drop(delta);` specifically inside the streaming serialization arm
+        // (`LegPayload::Delta(delta)=>`), not an earlier fallback arm.
+        let delta_stream_arm = compact
+            .find("LegPayload::Delta(delta)=>{")
+            .expect("streaming LegPayload::Delta(delta) arm is missing");
+        let delta_drop_rel = compact[delta_stream_arm..]
+            .find("drop(delta);")
+            .expect("drop(delta); is missing inside streaming LegPayload::Delta arm");
+        let delta_drop_at = delta_stream_arm + delta_drop_rel;
+        assert!(
+            delta_drop_at < wait_at,
+            "streaming arm drop(delta); must come before the completion wait"
+        );
     }
 
     /// Never shorter than the flat 120 s it replaced, and never shorter for a
@@ -7855,21 +8026,34 @@ mod tests {
              must never reach compute_delta"
         );
 
-        // 2. Delivered delta sends must be recorded for ResyncRequest
-        //    attribution, gated on sent_delta (full-state sends must NOT
-        //    create attributions — a resync after a full-state send says
-        //    nothing about delta compatibility).
-        let record_pos = body
-            .find(".record_delta_sent(")
-            .expect("broadcast_to_single_peer must record delivered delta sends");
-        let sent_delta_gate = body
-            .find("if sent_delta {")
-            .expect("record_delta_sent must be gated on sent_delta");
-        assert!(
-            sent_delta_gate < record_pos,
-            "record_delta_sent must sit inside the `if sent_delta` gate \
-             (gate {sent_delta_gate} < record {record_pos})"
-        );
+        // 2. Delta sends on BOTH streaming and inline paths must be recorded
+        //    for ResyncRequest attribution, each gated on `if sent_delta {`
+        //    (full-state sends must NOT create attributions).
+        for (method, desc) in [
+            (
+                ".record_delta_stream_dispatched(",
+                "streaming dispatch delta attribution",
+            ),
+            (
+                ".finish_delta_stream(",
+                "streaming completion delta attribution finalization",
+            ),
+            (".record_delta_sent(", "inline delta attribution"),
+        ] {
+            assert_eq!(
+                body.matches(method).count(),
+                1,
+                "broadcast_to_single_peer must call {method} exactly once ({desc})"
+            );
+            let call_pos = body.find(method).expect("counted above");
+            let gate_pos = body[..call_pos]
+                .rfind("if sent_delta {")
+                .unwrap_or_else(|| panic!("{method} must be preceded by `if sent_delta {{`"));
+            assert!(
+                call_pos - gate_pos < 200 && !body[gate_pos..call_pos].contains('}'),
+                "{method} must sit directly inside an unclosed `if sent_delta {{` guard"
+            );
+        }
     }
 
     /// Source-scrape pin: the streaming branch of `broadcast_to_single_peer`
@@ -8567,6 +8751,13 @@ mod tests {
     /// A peer summary for which `one_peer_node`'s stand-in returns a delta as
     /// large as the stored state.
     const STATE_SIZED_DELTA_PEER: &[u8] = &[0xF1];
+    /// A peer summary for which `one_peer_node`'s stand-in returns a 128 KiB
+    /// delta (> 64 KiB streaming threshold, strictly smaller than a 4 MiB state).
+    const LARGE_STREAMABLE_DELTA_PEER: &[u8] = &[0xF2];
+    /// A peer summary for which `one_peer_node`'s stand-in returns a delta of
+    /// `stored.size() / 2` (>= state/2 and < state, triggering the memory-bound
+    /// fallback to `FullLargeDeltaStreamed` on >= 4 MiB states).
+    const OVER_HALF_STATE_DELTA_PEER: &[u8] = &[0xF3];
 
     struct OnePeerNode {
         op_manager: std::sync::Arc<crate::node::OpManager>,
@@ -8701,6 +8892,17 @@ mod tests {
                             Ok(freenet_stdlib::prelude::StateDelta::from(vec![
                                 0xD3;
                                 stored.size()
+                            ]))
+                        } else if their_summary.as_ref() == LARGE_STREAMABLE_DELTA_PEER {
+                            Ok(freenet_stdlib::prelude::StateDelta::from(vec![
+                                0xD2;
+                                128 * 1024
+                            ]))
+                        } else if their_summary.as_ref() == OVER_HALF_STATE_DELTA_PEER {
+                            Ok(freenet_stdlib::prelude::StateDelta::from(vec![
+                                0xD4;
+                                stored.size()
+                                    / 2
                             ]))
                         } else if their_summary.as_ref() == PROBE_FAILS_ONCE
                             && !probe_failed.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -10709,5 +10911,932 @@ mod tests {
             BudgetDecision::Ready(_)
         ));
         err_node.handler.abort();
+    }
+
+    /// Version-gated streamed large broadcast deltas (`BroadcastToDeltaStreaming`):
+    /// 1. Post-floor (`STREAM_DELTA_MIN_VERSION`) peer with a 128 KiB delta on
+    ///    a 4 MiB state streams the 128 KiB delta via `BroadcastToDeltaStreaming`
+    ///    with a non-empty `covered` target list, counts `PayloadArm::Delta` +
+    ///    `SentDelta` + `WireStream`, caches the sender summary on delivery,
+    ///    and records `delta_incompat`.
+    /// 2. Pre-floor (`0.2.170`) peer with the same 128 KiB delta falls back to
+    ///    `BroadcastToStreamingV2` carrying the full 4 MiB state
+    ///    (`PayloadArm::FullLargeDeltaStreamed` + `SentFull`).
+    /// 3. Post-floor peer whose delta is `>= state.len()` falls back to
+    ///    `BroadcastToStreamingV2` (`PayloadArm::FullNotEfficient`).
+    /// 4. Post-floor peer whose delta on a 4 MiB state is `>= state.len() / 2`
+    ///    (2 MiB < 4 MiB) falls back to `BroadcastToStreamingV2`
+    ///    (`PayloadArm::FullLargeDeltaStreamed`) to preserve `lane_bound()`.
+    /// 5. Smaller state (`512 KiB < 4 MiB`) with 128 KiB delta:
+    ///    (a) post-floor with real `QueueScheduling` upgrades Small -> Large
+    ///        permit, streams `BroadcastToDeltaStreaming`, and debits
+    ///        `BroadcastBudget` by `stream_bytes`;
+    ///    (b) pre-floor (`0.2.170`) stays inline `BroadcastToV2`;
+    ///    (c) post-floor with `delta >= state` falls back to
+    ///        `BroadcastToStreamingV2` (`PayloadArm::FullNotEfficient`).
+    /// 6. Dropped streamed delta (`StreamSendOutcome::Dropped`) does NOT cache
+    ///    the sender summary or credit `PayloadArm::Delta`, while keeping
+    ///    dispatch-time `delta_incompat` attribution.
+    /// 7. Mid-leg version downgrade while waiting on a lane permit fails closed
+    ///    with zero wire messages and zero budget debit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn broadcast_to_single_peer_streams_large_delta_to_capable_peer_and_falls_back_pre_floor()
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use freenet_stdlib::prelude::WrappedState;
+        use tokio::sync::{Notify, Semaphore};
+
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::node::STREAM_DELTA_MIN_VERSION;
+        use crate::node::network_bridge::broadcast_budget::BudgetDecision;
+        use crate::node::network_bridge::broadcast_payload_mix::PayloadArm;
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::operations::update::stream_offer::OfferDecision;
+        use crate::operations::update::{BroadcastStreamingPayload, UpdateMsg};
+        use crate::ring::interest::SummaryPopulationSource;
+
+        let stored = WrappedState::new(vec![0x5Au8; super::LARGE_STATE_LANE_THRESHOLD]);
+
+        // 1. Post-floor peer: 128 KiB delta on 4 MiB state -> BroadcastToDeltaStreaming
+        //    with non-empty `covered`, summary cached on delivery, and delta_incompat.
+        {
+            let node = one_peer_node("bq-stream-delta-post", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            let other_peer_pub = crate::transport::TransportPublicKey::from_bytes([8u8; 32]);
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone(), other_peer_pub.clone()]),
+            );
+            let responder = async {
+                let mut saw_delta_header = false;
+                let mut stream_bytes = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToDeltaStreaming {
+                                    id, key, covered, ..
+                                },
+                            )) => {
+                                assert_eq!(key, node.key);
+                                assert!(
+                                    !covered.is_empty(),
+                                    "multi-peer fanout must attach non-empty covered list"
+                                );
+                                let resolved = covered.resolve(&id, [&other_peer_pub].into_iter());
+                                assert!(
+                                    resolved.contains(&PeerKey::from(other_peer_pub.clone())),
+                                    "covered list must resolve sibling fanout peer"
+                                );
+                                saw_delta_header = true;
+                            }
+                            other => {
+                                panic!("expected BroadcastToDeltaStreaming header, got {other:?}")
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend {
+                            data,
+                            completion_tx,
+                            ..
+                        } => {
+                            stream_bytes = data.to_vec();
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_delta_header, "must emit BroadcastToDeltaStreaming");
+                let decoded: BroadcastStreamingPayload =
+                    bincode::deserialize(&stream_bytes).expect("decode streamed delta payload");
+                assert_eq!(decoded.state_bytes.len(), 128 * 1024);
+                assert!(decoded.state_bytes.iter().all(|&b| b == 0xD2));
+                assert_eq!(
+                    decoded.sender_summary_bytes,
+                    summary_of(stored.as_ref()).as_ref()
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("post-floor streamed delta completed");
+
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta),
+                (1, (128 * 1024) as u64)
+            );
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+                (0, 0)
+            );
+            assert_eq!(
+                op_manager
+                    .interest_manager
+                    .get_peer_summary(&node.key, &node.peer_key),
+                Some(summary_of(stored.as_ref())),
+                "delivered streamed delta must cache sender summary for the peer"
+            );
+            let evs = op_manager
+                .update_propagation_stats
+                .events_for_test(node.key.id());
+            assert_eq!(evs.get(Ev::SentDelta), 1);
+            assert_eq!(evs.get(Ev::SentFull), 0);
+            assert_eq!(evs.get(Ev::WireStream), 1);
+            assert!(
+                op_manager
+                    .ring
+                    .delta_incompat
+                    .note_resync_request(*node.key.id(), peer_addr),
+                "delivered streamed delta must record delta_incompat attribution"
+            );
+            node.handler.abort();
+        }
+
+        // 2. Pre-floor (0.2.170) peer: same 128 KiB delta falls back to BroadcastToStreamingV2.
+        {
+            let node = one_peer_node("bq-stream-delta-pre", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some((0, 2, 170)));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                let mut saw_full_stream_header = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                id,
+                                key,
+                                ..
+                            })) => {
+                                op_manager.stream_offers.resolve_ref(
+                                    id,
+                                    peer_addr,
+                                    key,
+                                    &OfferDecision::WantState {
+                                        receiver_summary: None,
+                                    },
+                                );
+                            }
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToStreamingV2 { .. },
+                            )) => {
+                                saw_full_stream_header = true;
+                            }
+                            other => {
+                                panic!(
+                                    "pre-floor peer must not receive BroadcastToDeltaStreaming, got {other:?}"
+                                )
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend {
+                            data,
+                            completion_tx,
+                            ..
+                        } => {
+                            let decoded: BroadcastStreamingPayload =
+                                bincode::deserialize(&data).expect("decode full state payload");
+                            assert_eq!(decoded.state_bytes.len(), stored.size());
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_full_stream_header);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("pre-floor fallback completed");
+
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+                (1, stored.size() as u64)
+            );
+            node.handler.abort();
+        }
+
+        // 3. Post-floor peer with oversized delta (delta.len() == state.len()):
+        //    must fall back to FullNotEfficient (never stream a delta >= full state).
+        {
+            let node = one_peer_node("bq-stream-delta-oversized", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(STATE_SIZED_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                let mut saw_full_stream_header = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                id,
+                                key,
+                                ..
+                            })) => {
+                                op_manager.stream_offers.resolve_ref(
+                                    id,
+                                    peer_addr,
+                                    key,
+                                    &OfferDecision::WantState {
+                                        receiver_summary: None,
+                                    },
+                                );
+                            }
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToStreamingV2 { .. },
+                            )) => {
+                                saw_full_stream_header = true;
+                            }
+                            other => {
+                                panic!(
+                                    "oversized delta must fall back to full stream, got {other:?}"
+                                )
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend { completion_tx, .. } => {
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_full_stream_header);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("oversized delta fallback completed");
+
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullNotEfficient),
+                (1, stored.size() as u64)
+            );
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+                (0, 0)
+            );
+            node.handler.abort();
+        }
+
+        // 4. Post-floor peer with delta >= state/2 (< state) on 4 MiB state:
+        //    must fall back to FullLargeDeltaStreamed so 2*delta stays inside lane_bound().
+        {
+            let node = one_peer_node("bq-stream-delta-over-half", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(OVER_HALF_STATE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                let mut saw_full_stream_header = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                id,
+                                key,
+                                ..
+                            })) => {
+                                op_manager.stream_offers.resolve_ref(
+                                    id,
+                                    peer_addr,
+                                    key,
+                                    &OfferDecision::WantState {
+                                        receiver_summary: None,
+                                    },
+                                );
+                            }
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToStreamingV2 { .. },
+                            )) => {
+                                saw_full_stream_header = true;
+                            }
+                            other => {
+                                panic!(
+                                    ">= state/2 delta must fall back to full stream, got {other:?}"
+                                )
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend {
+                            data,
+                            completion_tx,
+                            ..
+                        } => {
+                            let decoded: BroadcastStreamingPayload =
+                                bincode::deserialize(&data).expect("decode full state payload");
+                            assert_eq!(decoded.state_bytes.len(), stored.size());
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_full_stream_header);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("over-half delta fallback completed");
+
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+                (1, stored.size() as u64)
+            );
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullNotEfficient),
+                (0, 0)
+            );
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta),
+                (0, 0)
+            );
+            node.handler.abort();
+        }
+
+        // 5. Smaller state (512 KiB < 4 MiB) + 128 KiB delta:
+        //    (a) post-floor with real QueueScheduling upgrades Small -> Large
+        //        permit, streams BroadcastToDeltaStreaming, and debits BroadcastBudget.
+        let medium_state = WrappedState::new(vec![0x5Bu8; 512 * 1024]);
+        {
+            let node = one_peer_node("bq-stream-delta-med-post", medium_state.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let large_pool = Arc::new(Semaphore::new(1));
+            let lane_full = large_pool.clone().acquire_owned().await.expect("open");
+            let small_pool = Arc::new(Semaphore::new(1));
+            let notify_small = Arc::new(Notify::new());
+            let notify_large = Arc::new(Notify::new());
+            let budget_claim = match op_manager.broadcast_budget.try_acquire(
+                node.key.id(),
+                1024,
+                &notify_small,
+                &notify_large,
+            ) {
+                BudgetDecision::Ready(claim) => claim,
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("fresh contract budget must admit first leg")
+                }
+            };
+            let tokens_before = op_manager
+                .broadcast_budget
+                .tokens_for_test(node.key.id())
+                .expect("bucket allocated");
+            let scheduling = super::QueueScheduling {
+                queued_class: super::QueuedPayloadClass::Small,
+                permit: super::SendLanePermit::new(
+                    super::QueuedPayloadClass::Small,
+                    small_pool.clone().acquire_owned().await.expect("open"),
+                    small_pool.clone(),
+                    large_pool.clone(),
+                    Arc::new(Semaphore::new(super::MAX_PARKED_LANE_UPGRADES)),
+                ),
+                budget_claim,
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(scheduling),
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            tokio::pin!(leg);
+            // Leg computes the 128 KiB delta under Small permit, then must park
+            // in `ensure_capacity_for(128 KiB)` until `large_pool` is released.
+            let wait_until_parked_5a = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while node.queries.load(Ordering::Relaxed) < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "leg did not reach summary + delta queries before parking"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            tokio::select! {
+                () = &mut leg => panic!("leg must park while large_pool is held"),
+                _ = rx.recv() => panic!("leg must not emit wire bytes before acquiring large_pool"),
+                () = wait_until_parked_5a => {}
+            }
+            assert!(
+                node.queries.load(Ordering::Relaxed) >= 2,
+                "leg should have run summary + delta queries before parking on large_pool"
+            );
+
+            drop(lane_full);
+            let mut stream_len = 0usize;
+            let responder = async {
+                let mut saw_delta_header = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToDeltaStreaming { .. },
+                            )) => {
+                                saw_delta_header = true;
+                            }
+                            other => {
+                                panic!("expected BroadcastToDeltaStreaming, got {other:?}")
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend {
+                            data,
+                            completion_tx,
+                            ..
+                        } => {
+                            stream_len = data.len();
+                            let decoded: BroadcastStreamingPayload =
+                                bincode::deserialize(&data).expect("decode streamed delta");
+                            assert_eq!(decoded.state_bytes.len(), 128 * 1024);
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_delta_header);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("medium-state post-floor streamed delta completed");
+
+            assert!(stream_len > 128 * 1024);
+            let tokens_after = op_manager
+                .broadcast_budget
+                .tokens_for_test(node.key.id())
+                .expect("bucket exists");
+            let debited = tokens_before - tokens_after;
+            assert!(
+                debited >= (128 * 1024) as f64 * 0.9 && debited <= stream_len as f64 + 1024.0,
+                "BroadcastBudget must debit streamed delta wire bytes: before={tokens_before}, after={tokens_after}, stream_len={stream_len}"
+            );
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta),
+                (1, (128 * 1024) as u64)
+            );
+            node.handler.abort();
+        }
+
+        //    (b) Pre-floor (0.2.170) on 512 KiB state + 128 KiB delta stays inline BroadcastToV2.
+        {
+            let node = one_peer_node("bq-stream-delta-med-pre", medium_state.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some((0, 2, 170)));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                medium_state.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            )
+            .await;
+
+            match rx.try_recv().expect("inline delta message sent") {
+                P2pBridgeEvent::Message(_, msg) => match *msg {
+                    NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
+                        payload: DeltaOrFullState::Delta(bytes),
+                        ..
+                    })) => {
+                        assert_eq!(bytes.len(), 128 * 1024);
+                    }
+                    other => panic!(
+                        "pre-floor <4 MiB state must send inline BroadcastToV2 delta, got {other:?}"
+                    ),
+                },
+                other @ P2pBridgeEvent::NodeAction(_)
+                | other @ P2pBridgeEvent::StreamSend { .. }
+                | other @ P2pBridgeEvent::PipeStream { .. } => {
+                    panic!("expected inline BroadcastToV2, got {other:?}")
+                }
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "inline delta must not open a follow-up stream"
+            );
+            node.handler.abort();
+        }
+
+        //    (c) Post-floor on 512 KiB state + 512 KiB delta (delta >= state) falls back
+        //        to BroadcastToStreamingV2 (`PayloadArm::FullNotEfficient`).
+        {
+            let node = one_peer_node("bq-stream-delta-med-ineff", medium_state.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(STATE_SIZED_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                medium_state.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                let mut saw_full = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                id,
+                                key,
+                                ..
+                            })) => {
+                                op_manager.stream_offers.resolve_ref(
+                                    id,
+                                    peer_addr,
+                                    key,
+                                    &OfferDecision::WantState {
+                                        receiver_summary: None,
+                                    },
+                                );
+                            }
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToStreamingV2 { .. },
+                            )) => {
+                                saw_full = true;
+                            }
+                            other => panic!("expected BroadcastToStreamingV2, got {other:?}"),
+                        },
+                        P2pBridgeEvent::StreamSend { completion_tx, .. } => {
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_full);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("512 KiB state-sized delta fallback completed");
+
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullNotEfficient),
+                (1, medium_state.size() as u64)
+            );
+            node.handler.abort();
+        }
+
+        // 6. Dropped streamed delta (`StreamSendOutcome::Dropped`):
+        //    must NOT cache sender summary or record PayloadArm::Delta, while
+        //    retaining dispatch-time `delta_incompat` attribution.
+        {
+            let node = one_peer_node("bq-stream-delta-dropped", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                while let Some(ev) = rx.recv().await {
+                    if let P2pBridgeEvent::StreamSend { completion_tx, .. } = ev {
+                        if let Some(done) = completion_tx {
+                            let _ignored = done.send(StreamSendOutcome::Dropped);
+                        }
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("dropped streamed delta completed");
+
+            assert_eq!(
+                op_manager
+                    .interest_manager
+                    .get_peer_summary(&node.key, &node.peer_key),
+                Some(StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec())),
+                "dropped delta stream must NOT overwrite the peer's cached summary"
+            );
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta),
+                (0, 0),
+                "dropped delta stream must NOT count as delivered in payload_mix"
+            );
+            assert!(
+                op_manager
+                    .ring
+                    .delta_incompat
+                    .note_resync_request(*node.key.id(), peer_addr),
+                "dispatch-time delta_incompat attribution must still be present"
+            );
+            node.handler.abort();
+        }
+
+        // 7. Mid-leg version downgrade while waiting on large_pool:
+        //    must fail closed with zero wire sends and zero BroadcastBudget debit.
+        {
+            let node = one_peer_node("bq-stream-delta-downgrade", medium_state.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let large_pool = Arc::new(Semaphore::new(1));
+            let lane_full = large_pool.clone().acquire_owned().await.expect("open");
+            let small_pool = Arc::new(Semaphore::new(1));
+            let notify_small = Arc::new(Notify::new());
+            let notify_large = Arc::new(Notify::new());
+            let budget_claim = match op_manager.broadcast_budget.try_acquire(
+                node.key.id(),
+                1024,
+                &notify_small,
+                &notify_large,
+            ) {
+                BudgetDecision::Ready(claim) => claim,
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("fresh contract budget must admit first leg")
+                }
+            };
+            let tokens_before = op_manager
+                .broadcast_budget
+                .tokens_for_test(node.key.id())
+                .expect("bucket allocated");
+            let scheduling = super::QueueScheduling {
+                queued_class: super::QueuedPayloadClass::Small,
+                permit: super::SendLanePermit::new(
+                    super::QueuedPayloadClass::Small,
+                    small_pool.clone().acquire_owned().await.expect("open"),
+                    small_pool.clone(),
+                    large_pool.clone(),
+                    Arc::new(Semaphore::new(super::MAX_PARKED_LANE_UPGRADES)),
+                ),
+                budget_claim,
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(scheduling),
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            tokio::pin!(leg);
+            // Poll deterministically until the leg has sampled the initial
+            // version, run summary + delta queries, and parked on `large_pool`.
+            let wait_until_parked = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while node.queries.load(Ordering::Relaxed) < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "leg did not reach summary + delta queries before parking"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Let the leg advance from delta return into `ensure_capacity_for`.
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            tokio::select! {
+                () = &mut leg => panic!("leg must park while large_pool is held"),
+                () = wait_until_parked => {}
+            }
+
+            // Peer reconnects/downgrades below STREAM_DELTA_MIN_VERSION before
+            // the leg acquires its large-lane permit.
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some((0, 2, 170)));
+            drop(lane_full);
+            tokio::time::timeout(Duration::from_secs(10), leg)
+                .await
+                .expect("downgraded leg exits cleanly");
+
+            assert!(
+                rx.try_recv().is_err(),
+                "mid-leg downgrade must fail closed without emitting index 10 or inline delta"
+            );
+            let tokens_after = op_manager
+                .broadcast_budget
+                .tokens_for_test(node.key.id())
+                .expect("bucket exists");
+            assert!(
+                tokens_after >= tokens_before,
+                "fail-closed mid-leg downgrade must not debit BroadcastBudget"
+            );
+            let evs = op_manager
+                .update_propagation_stats
+                .events_for_test(node.key.id());
+            assert_eq!(
+                evs.get(Ev::SendFailed),
+                1,
+                "fail-closed mid-leg downgrade must record PropagationEvent::SendFailed"
+            );
+            node.handler.abort();
+        }
     }
 }
