@@ -171,18 +171,12 @@ fn fan_out_with_version(
                                     }
                                 });
                             }
-                            P2pBridgeEvent::Message(peer, msg)
-                                if matches!(
-                                    *msg,
-                                    NetMessage::V1(NetMessageV1::Update(
-                                        UpdateMsg::OfferState { .. }
-                                    ))
-                                ) =>
-                            {
-                                if let NetMessage::V1(NetMessageV1::Update(
-                                    UpdateMsg::OfferState { id, key, .. },
-                                )) = *msg
-                                {
+                            P2pBridgeEvent::Message(peer, msg) => match *msg {
+                                NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                    id,
+                                    key,
+                                    ..
+                                })) => {
                                     op_manager.stream_offers.resolve_ref(
                                         id,
                                         peer.socket_addr().expect("peer addr"),
@@ -192,23 +186,19 @@ fn fan_out_with_version(
                                         },
                                     );
                                 }
-                            }
-                            P2pBridgeEvent::Message(_, msg)
-                                if matches!(
-                                    *msg,
-                                    NetMessage::V1(NetMessageV1::Update(
-                                        UpdateMsg::BroadcastToDeltaStreaming { .. }
-                                    ))
-                                ) =>
-                            {
-                                delta_streams += 1;
-                            }
-                            // A streaming leg's metadata message carries no
-                            // payload; an inline broadcast carries all of it.
-                            P2pBridgeEvent::Message(_, msg) if is_inline_broadcast(&msg) => {
-                                inline += 1;
-                                held_inline.push(msg);
-                            }
+                                NetMessage::V1(NetMessageV1::Update(
+                                    UpdateMsg::BroadcastToDeltaStreaming { .. },
+                                )) => {
+                                    delta_streams += 1;
+                                }
+                                // A streaming leg's metadata message carries no
+                                // payload; an inline broadcast carries all of it.
+                                other if is_inline_broadcast(&other) => {
+                                    inline += 1;
+                                    held_inline.push(Box::new(other));
+                                }
+                                _ => {}
+                            },
                             _ => {}
                         }
                     }

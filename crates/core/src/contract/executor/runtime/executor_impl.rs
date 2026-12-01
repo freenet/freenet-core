@@ -2834,6 +2834,10 @@ where
                 "Replaying queued operation after initialization"
             );
 
+            // Dropping an oversized queued entry with a warning (rather than
+            // triggering a resync) is safe: no valid contract state or delta can
+            // exceed `MAX_STATE_SIZE` under network admission rules, so any
+            // entry above the cap is malformed or from a pre-guard caller.
             let replay_updates = match op.update {
                 Either::Left(state) => {
                     let state_size = state.as_ref().len();
