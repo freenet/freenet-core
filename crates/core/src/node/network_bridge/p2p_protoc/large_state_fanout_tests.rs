@@ -77,6 +77,11 @@ fn fan_out(id: &str, delta_bytes: usize) -> Fanout {
         .expect("runtime");
     let state = WrappedState::new(vec![0x5A; STATE_LEN]);
     let (mut mgr, op_manager, key, handler) = rt.block_on(node(id, state.clone(), delta_bytes));
+    // These tests measure peak resident memory of the Large-lane concurrency
+    // bound under a synthetic 20 x 30 MiB = 600 MiB single-contract burst.
+    // Disable the #5057 per-contract byte budget so the lane-bound test does
+    // not wait hours for token refill.
+    op_manager.broadcast_budget.disable_for_test();
     assert_eq!(
         op_manager.streaming_threshold, STREAMING_THRESHOLD,
         "the threshold cases below are written against the default"

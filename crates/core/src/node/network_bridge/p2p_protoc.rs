@@ -1534,6 +1534,8 @@ impl P2pConnManager {
             .try_set_own_addr(advertised_addr);
         #[cfg(not(feature = "simulation_tests"))]
         let broadcast_spacing = bridge.op_manager.broadcast_spacing.clone();
+        #[cfg(not(feature = "simulation_tests"))]
+        let broadcast_budget = bridge.op_manager.broadcast_budget.clone();
 
         // Uptime is measured from here — the last step of node construction,
         // immediately before the event loop starts serving. Reading `now()` once
@@ -1663,6 +1665,9 @@ impl P2pConnManager {
                             min_per_connection,
                         ));
                     live_bw_op_manager.set_live_bandwidth(control);
+                    live_bw_op_manager
+                        .broadcast_budget
+                        .attach_global_bandwidth(Arc::clone(manager));
                 }),
             ledbat_min_ssthresh: config.config.network_api.ledbat_min_ssthresh,
             congestion_config: config.config.network_api.build_congestion_config(),
@@ -1672,8 +1677,9 @@ impl P2pConnManager {
             broadcast_retries: HashMap::new(),
             broadcast_no_target_streak: Default::default(),
             #[cfg(not(feature = "simulation_tests"))]
-            broadcast_queue: super::broadcast_queue::BroadcastQueue::with_spacing(
+            broadcast_queue: super::broadcast_queue::BroadcastQueue::with_spacing_and_budget(
                 broadcast_spacing,
+                broadcast_budget,
             ),
         })
     }

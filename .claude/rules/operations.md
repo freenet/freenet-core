@@ -687,10 +687,11 @@ WHEN adding a way for a broadcast leg, fan-out or heal to end:
     (`broadcast_queue.rs`) and the simulation's inline copy
     (`p2p_protoc/broadcast.rs::broadcast_state_to_peers`), pinned by
     `the_simulation_fan_out_counts_its_legs` (exact call counts at statement
-    position). Two known differences: the simulation's streamed full state
+    position). Three known differences: the simulation's streamed full state
     counts `sent_full` but no `wire_stream` or stream fate, since its
-    `send_stream` gives no completion signal; and it has no queue, so it
-    never counts `skip_superseded` or `skip_evicted`.
+    `send_stream` gives no completion signal; it has no queue, so it never
+    counts `skip_superseded` or `skip_evicted`; and it does not enforce the
+    per-contract byte budget (#5057), so it never counts `budget_deferred`.
   → A stream's fate goes through `record_propagation_stream_fate` (or
     `PropagationSink::record_stream_fate`), which maps the completion signal
     to its `wire_stream_*` event.
@@ -702,7 +703,9 @@ The fields: `client_originated` (a client apply that changed
 state); `sent_delta` / `sent_full` (handed to the bridge); the skips
 `skip_summary_equal`, `skip_cached_converged`, `skip_probe_converged`,
 `skip_empty_delta`, `skip_not_hosted`, `skip_no_address`, `skip_superseded`,
-`skip_evicted`; `send_failed`; transport `wire_short` (one packet),
+`skip_evicted`; `budget_deferred` (first deferral of a #5057 per-contract byte
+budget pacing episode, logged on its own `summary_budget` line when non-zero);
+`send_failed`; transport `wire_short` (one packet),
 `wire_stream` and its fate `wire_stream_delivered` / `_failed` /
 `_egress_abandoned`, `wire_unobserved` (QUIC path), `wire_send_failed`;
 `fanout_event_dropped` / `heal_event_dropped` (`try_notify` refused); `heal_target` (a heal's leg,
