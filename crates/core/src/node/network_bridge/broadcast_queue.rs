@@ -6835,14 +6835,16 @@ pub(super) async fn broadcast_to_single_peer(
                 if let Some(claim) = budget_claim.take() {
                     claim.commit_wire_bytes(usize::try_from(stream_bytes).unwrap_or(usize::MAX));
                 }
-                // Record delta attribution at stream dispatch (before awaiting
-                // FIN ACK) so a fast receiver that rejects the delta and sends
-                // `ResyncRequest` before `completion_rx` fires is attributed.
+                let completion_timeout = stream_completion_timeout(stream_bytes);
+                // Record delta attribution at stream dispatch (bounded by
+                // `completion_timeout`) so both fast receivers rejecting before
+                // FIN ACK and slow (> 60s) transfers surviving periodic cleanup
+                // are attributed.
                 if sent_delta {
                     op_manager
                         .ring
                         .delta_incompat
-                        .record_delta_sent(*key.id(), peer_addr);
+                        .record_delta_stream_dispatched(*key.id(), peer_addr, completion_timeout);
                 }
                 record_propagation_event(
                     op_manager,
@@ -6861,7 +6863,6 @@ pub(super) async fn broadcast_to_single_peer(
                 // completion signal carries a `StreamSendOutcome` so we
                 // distinguish a real delivery from a drop (#4235); a drop must
                 // NOT be recorded as a send.
-                let completion_timeout = stream_completion_timeout(stream_bytes);
                 let completion = await_stream_completion_releasing_permit(
                     completion_rx,
                     lane_permit.take(),
@@ -6897,17 +6898,17 @@ pub(super) async fn broadcast_to_single_peer(
                 // per-failure event. This is the exact signal that flagged the
                 // v0.2.73 incident.
                 BROADCAST_STREAM_METRICS.record_attempt(delivered);
+                // Finalize in-flight streamed delta attribution: on delivery,
+                // stamp a fresh 60s window for unconsumed entries; on drop,
+                // clear `pending_until` so periodic cleanup reaps it normally.
+                if sent_delta {
+                    op_manager.ring.delta_incompat.finish_delta_stream(
+                        *key.id(),
+                        peer_addr,
+                        delivered,
+                    );
+                }
                 if delivered {
-                    // Refresh unconsumed delta attribution on delivery so slow
-                    // streamed deltas (> 60s transfer) still attribute a prompt
-                    // `ResyncRequest` after assembly without re-arming one that
-                    // already fired before FIN ACK arrived.
-                    if sent_delta {
-                        op_manager
-                            .ring
-                            .delta_incompat
-                            .refresh_delta_sent(*key.id(), peer_addr);
-                    }
                     if forced_leg.take().is_some_and(|leg| leg.delivered()) {
                         record_propagation_event(
                             op_manager,
@@ -8021,29 +8022,33 @@ mod tests {
         );
 
         // 2. Delta sends on BOTH streaming and inline paths must be recorded
-        //    for ResyncRequest attribution, gated on `sent_delta` (full-state
-        //    sends must NOT create attributions).
-        assert_eq!(
-            body.matches(".record_delta_sent(").count(),
-            2,
-            "streaming dispatch and inline delta paths must call record_delta_sent"
-        );
-        assert_eq!(
-            body.matches(".refresh_delta_sent(").count(),
-            1,
-            "streaming delivery must call refresh_delta_sent for slow (>60s) delta streams"
-        );
-        let record_pos = body
-            .find(".record_delta_sent(")
-            .expect("broadcast_to_single_peer must record delivered delta sends");
-        let sent_delta_gate = body
-            .find("if sent_delta {")
-            .expect("record_delta_sent must be gated on sent_delta");
-        assert!(
-            sent_delta_gate < record_pos,
-            "record_delta_sent must sit inside the `if sent_delta` gate \
-             (gate {sent_delta_gate} < record {record_pos})"
-        );
+        //    for ResyncRequest attribution, each gated on `if sent_delta {`
+        //    (full-state sends must NOT create attributions).
+        for (method, desc) in [
+            (
+                ".record_delta_stream_dispatched(",
+                "streaming dispatch delta attribution",
+            ),
+            (
+                ".finish_delta_stream(",
+                "streaming completion delta attribution finalization",
+            ),
+            (".record_delta_sent(", "inline delta attribution"),
+        ] {
+            assert_eq!(
+                body.matches(method).count(),
+                1,
+                "broadcast_to_single_peer must call {method} exactly once ({desc})"
+            );
+            let call_pos = body.find(method).expect("counted above");
+            let gate_pos = body[..call_pos]
+                .rfind("if sent_delta {")
+                .unwrap_or_else(|| panic!("{method} must be preceded by `if sent_delta {{`"));
+            assert!(
+                call_pos - gate_pos < 200,
+                "{method} must sit directly inside an `if sent_delta {{` guard"
+            );
+        }
     }
 
     /// Source-scrape pin: the streaming branch of `broadcast_to_single_peer`

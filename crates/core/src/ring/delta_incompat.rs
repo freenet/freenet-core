@@ -176,13 +176,29 @@ impl ContractEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DeltaSendAttribution {
+    sent_at: Instant,
+    /// Bounded deadline while a streamed delta is still in flight so slow
+    /// (> 60s) transfers are not swept by `cleanup()` before delivery or
+    /// pre-FIN rejection.
+    pending_until: Option<Instant>,
+}
+
+impl DeltaSendAttribution {
+    fn is_live(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.sent_at) <= DELTA_ATTRIBUTION_WINDOW
+            || self.pending_until.is_some_and(|until| now <= until)
+    }
+}
+
 /// Sender-side "this contract can't take deltas" memo. See module docs.
 pub(crate) struct DeltaIncompat {
     contracts: DashMap<ContractInstanceId, ContractEntry>,
     contracts_size: AtomicUsize,
-    /// `(contract, peer) -> when we last delivered a delta to that peer`,
-    /// consulted (and consumed) when the peer ResyncRequests the contract.
-    recent_delta_sends: DashMap<(ContractInstanceId, SocketAddr), Instant>,
+    /// `(contract, peer) -> when we last delivered (or dispatched a stream of)
+    /// a delta to that peer`, consulted and consumed on `ResyncRequest`.
+    recent_delta_sends: DashMap<(ContractInstanceId, SocketAddr), DeltaSendAttribution>,
     sends_size: AtomicUsize,
     time_source: Arc<dyn TimeSource + Send + Sync>,
     /// Total times the memo armed (telemetry/testing).
@@ -204,16 +220,15 @@ impl DeltaIncompat {
         }
     }
 
-    /// Record that we delivered a DELTA broadcast for `contract` to `peer`.
-    ///
-    /// Called from the broadcast send path on a delivered delta so a
-    /// subsequent `ResyncRequest` from that peer can be attributed to the
-    /// delta failing to apply.
-    pub fn record_delta_sent(&self, contract: ContractInstanceId, peer: SocketAddr) {
-        let now = self.time_source.now();
+    fn insert_attribution(
+        &self,
+        contract: ContractInstanceId,
+        peer: SocketAddr,
+        attr: DeltaSendAttribution,
+    ) {
         match self.recent_delta_sends.entry((contract, peer)) {
             dashmap::mapref::entry::Entry::Occupied(mut e) => {
-                *e.get_mut() = now;
+                *e.get_mut() = attr;
             }
             dashmap::mapref::entry::Entry::Vacant(e) => {
                 // Strict cap: at capacity, skip. Failure mode is a missed
@@ -221,38 +236,84 @@ impl DeltaIncompat {
                 if self.sends_size.load(Ordering::Relaxed) >= MAX_TRACKED_DELTA_SENDS {
                     return;
                 }
-                e.insert(now);
+                e.insert(attr);
                 self.sends_size.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
-    /// Refresh the timestamp of an existing, unconsumed delta-send attribution
-    /// without re-inserting one that `note_resync_request` already consumed.
+    /// Record that we delivered an inline DELTA broadcast for `contract` to `peer`.
     ///
-    /// Used when a slow streamed delta completes delivery (> 60s transfer) so a
-    /// prompt post-assembly `ResyncRequest` is still attributed while preserving
-    /// one-shot consumption if the receiver already sent `ResyncRequest` before
-    /// FIN ACK reached the sender.
-    pub fn refresh_delta_sent(&self, contract: ContractInstanceId, peer: SocketAddr) {
+    /// Called from the broadcast send path on a delivered delta so a
+    /// subsequent `ResyncRequest` from that peer can be attributed to the
+    /// delta failing to apply.
+    pub fn record_delta_sent(&self, contract: ContractInstanceId, peer: SocketAddr) {
+        let now = self.time_source.now();
+        self.insert_attribution(
+            contract,
+            peer,
+            DeltaSendAttribution {
+                sent_at: now,
+                pending_until: None,
+            },
+        );
+    }
+
+    /// Record that we dispatched a streamed DELTA broadcast whose transfer is
+    /// bounded by `transfer_timeout`. Keeps the attribution live across
+    /// `cleanup()` and pre-FIN rejections during slow (> 60s) transfers.
+    pub fn record_delta_stream_dispatched(
+        &self,
+        contract: ContractInstanceId,
+        peer: SocketAddr,
+        transfer_timeout: Duration,
+    ) {
+        let now = self.time_source.now();
+        self.insert_attribution(
+            contract,
+            peer,
+            DeltaSendAttribution {
+                sent_at: now,
+                pending_until: Some(now + transfer_timeout),
+            },
+        );
+    }
+
+    /// Finalize an in-flight streamed delta attribution without re-inserting
+    /// one that `note_resync_request` already consumed.
+    ///
+    /// On `delivered = true`, stamps `sent_at = now` and clears `pending_until`
+    /// so a prompt post-delivery `ResyncRequest` gets a full
+    /// [`DELTA_ATTRIBUTION_WINDOW`]. On `delivered = false`, clears
+    /// `pending_until` so `cleanup()` reaps the entry normally.
+    pub fn finish_delta_stream(
+        &self,
+        contract: ContractInstanceId,
+        peer: SocketAddr,
+        delivered: bool,
+    ) {
         if let Some(mut entry) = self.recent_delta_sends.get_mut(&(contract, peer)) {
-            *entry = self.time_source.now();
+            if delivered {
+                entry.sent_at = self.time_source.now();
+            }
+            entry.pending_until = None;
         }
     }
 
     /// A `ResyncRequest` for `contract` arrived from `peer`. If we delivered
-    /// a delta to that peer within [`DELTA_ATTRIBUTION_WINDOW`], count it as
-    /// a delta-incompatibility failure signal (consuming the attribution so a
+    /// a delta to that peer within [`DELTA_ATTRIBUTION_WINDOW`] (or while a
+    /// streamed delta transfer is still pending), count it as a
+    /// delta-incompatibility failure signal (consuming the attribution so a
     /// replayed/duplicate request cannot double-count). Returns `true` if the
     /// signal was counted.
     pub fn note_resync_request(&self, contract: ContractInstanceId, peer: SocketAddr) -> bool {
         let now = self.time_source.now();
-        let Some((_, sent_at)) = self.recent_delta_sends.remove(&(contract, peer)) else {
+        let Some((_, attr)) = self.recent_delta_sends.remove(&(contract, peer)) else {
             return false;
         };
         self.sends_size.fetch_sub(1, Ordering::Relaxed);
-        if now.saturating_duration_since(sent_at) > DELTA_ATTRIBUTION_WINDOW {
-            // Stale attribution — not evidence about the delta we sent.
+        if !attr.is_live(now) {
+            // Stale attribution: not evidence about the delta we sent.
             return false;
         }
         self.note_failure(contract, now, Some(peer));
@@ -370,8 +431,8 @@ impl DeltaIncompat {
     pub fn cleanup(&self) {
         let now = self.time_source.now();
         let mut removed_sends = 0usize;
-        self.recent_delta_sends.retain(|_, sent_at| {
-            let keep = now.saturating_duration_since(*sent_at) <= DELTA_ATTRIBUTION_WINDOW;
+        self.recent_delta_sends.retain(|_, attr| {
+            let keep = attr.is_live(now);
             if !keep {
                 removed_sends += 1;
             }
@@ -664,35 +725,57 @@ mod tests {
         );
     }
 
-    /// `refresh_delta_sent` extends an unconsumed slow-stream attribution past
-    /// the original window without re-arming one that `note_resync_request`
-    /// already consumed.
+    /// Streamed delta attribution survives `cleanup()` and pre-FIN rejections
+    /// across slow (> 60s) transfers bounded by `transfer_timeout`, refreshes
+    /// cleanly on delivery without re-arming a consumed entry, and clears its
+    /// pending deadline on drop so `cleanup()` reaps it.
     #[test]
-    fn refresh_delta_sent_extends_unconsumed_without_rearming_consumed() {
+    fn streamed_delta_attribution_survives_slow_transfer_and_cleanup() {
         let (ts, memo) = setup();
         let c = contract(11);
         let p_slow = peer(7001);
-        let p_fast = peer(7002);
+        let p_pre_fin = peer(7002);
+        let p_drop = peer(7003);
 
-        // Slow stream: dispatched at t=0, delivered at t=50s (refreshed),
-        // receiver rejects at t=90s (40s after delivery, >60s after dispatch).
-        memo.record_delta_sent(c, p_slow);
-        ts.advance_time(Duration::from_secs(50));
-        memo.refresh_delta_sent(c, p_slow);
+        // 1. Slow stream (> 60s transfer) with cleanup() firing mid-transfer:
+        //    dispatched at t=0 (180s timeout), cleanup at t=70s keeps entry,
+        //    delivered at t=100s (fresh 60s window), rejected at t=140s -> attributed.
+        memo.record_delta_stream_dispatched(c, p_slow, Duration::from_secs(180));
+        ts.advance_time(Duration::from_secs(70));
+        memo.cleanup();
+        ts.advance_time(Duration::from_secs(30));
+        memo.finish_delta_stream(c, p_slow, true);
         ts.advance_time(Duration::from_secs(40));
         assert!(
             memo.note_resync_request(c, p_slow),
-            "refreshed unconsumed attribution must still match 40s after delivery"
+            "slow streamed delta (>60s with mid-transfer cleanup) must still attribute after delivery"
         );
 
-        // Fast stream: dispatched at t=90s, receiver rejects before FIN ACK,
-        // delivery refresh arrives later and must NOT re-insert the entry.
-        memo.record_delta_sent(c, p_fast);
-        assert!(memo.note_resync_request(c, p_fast));
-        memo.refresh_delta_sent(c, p_fast);
+        // 2. Slow stream where receiver rejects at t=90s BEFORE FIN ACK arrives:
+        //    cleanup at t=70s keeps entry, pre-FIN rejection consumes it at t=90s,
+        //    and finish_delta_stream on delivery does NOT re-arm it.
+        memo.record_delta_stream_dispatched(c, p_pre_fin, Duration::from_secs(180));
+        ts.advance_time(Duration::from_secs(70));
+        memo.cleanup();
+        ts.advance_time(Duration::from_secs(20));
         assert!(
-            !memo.note_resync_request(c, p_fast),
-            "refresh_delta_sent must not re-arm an already-consumed attribution"
+            memo.note_resync_request(c, p_pre_fin),
+            "pre-FIN rejection during slow >60s transfer must be attributed"
+        );
+        memo.finish_delta_stream(c, p_pre_fin, true);
+        assert!(
+            !memo.note_resync_request(c, p_pre_fin),
+            "finish_delta_stream must not re-arm an already-consumed attribution"
+        );
+
+        // 3. Dropped stream clears pending_until so cleanup() reaps past 60s.
+        memo.record_delta_stream_dispatched(c, p_drop, Duration::from_secs(180));
+        ts.advance_time(Duration::from_secs(70));
+        memo.finish_delta_stream(c, p_drop, false);
+        memo.cleanup();
+        assert!(
+            !memo.note_resync_request(c, p_drop),
+            "dropped stream attribution older than DELTA_ATTRIBUTION_WINDOW must be swept by cleanup"
         );
     }
 }
