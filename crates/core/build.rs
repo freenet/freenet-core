@@ -62,8 +62,9 @@ fn emit_min_compatible_version() {
     let pkg_parts: Vec<&str> = pkg_version.split('.').collect();
     let min_parts: Vec<&str> = min_compat.split('.').collect();
 
-    // Must be a valid X.Y.Z version.
-    if min_parts.len() < 3 {
+    // Must be a strict X.Y.Z version (no extra trailing segments or newlines
+    // that could slip into the cargo:rustc-env directive below).
+    if min_parts.len() != 3 {
         panic!("FREENET_MIN_COMPATIBLE_VERSION ({min_compat}) must be in X.Y.Z format");
     }
 
@@ -89,12 +90,14 @@ fn emit_min_compatible_version() {
     let min = narrow("FREENET_MIN_COMPATIBLE_VERSION", &min_parts);
 
     // Floor must not exceed the version (would reject all peers including
-    // ourselves) and must be encodable on the wire: same series (format 1) or
-    // a representable earlier series (format 2, see version_cmp.rs).
-    if let Err(why) = version_floor::check_floor(pkg, min) {
+    // ourselves), must be encodable on the wire (format 1 for same series,
+    // format 2 for a representable earlier series, see version_cmp.rs), and
+    // for cross-series builds must be at least 0.2.157 (first release that
+    // decodes wire format 2).
+    if let Err(why) = version_floor::check_build_floor(pkg, min) {
         panic!(
-            "FREENET_MIN_COMPATIBLE_VERSION ({min_compat}) is not valid for package version \
-             ({pkg_version}): {why}."
+            "FREENET_MIN_COMPATIBLE_VERSION / Cargo.toml min-compatible-version ({min_compat}) \
+             is not valid for package version ({pkg_version}): {why}."
         );
     }
 
@@ -108,16 +111,18 @@ fn read_min_compatible_from_cargo_toml() -> Option<String> {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
     let cargo_toml = std::path::Path::new(&manifest_dir).join("Cargo.toml");
     let contents = std::fs::read_to_string(cargo_toml).ok()?;
-    // Simple line-based parsing — avoids adding a toml dependency to build.rs.
+    // Simple line-based parsing (avoids adding a toml dependency to build.rs).
     // Looks for: min-compatible-version = "X.Y.Z"
     for line in contents.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("min-compatible-version") {
-            if let Some(value) = trimmed.split('=').nth(1) {
-                let version = value.trim().trim_matches('"').trim().to_string();
-                if !version.is_empty() {
-                    return Some(version);
-                }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "min-compatible-version" {
+            let value = value.split('#').next().unwrap_or(value).trim();
+            let version = value.trim_matches('"').trim().to_string();
+            if !version.is_empty() {
+                return Some(version);
             }
         }
     }

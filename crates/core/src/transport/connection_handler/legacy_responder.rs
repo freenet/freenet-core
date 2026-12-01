@@ -360,7 +360,9 @@ mod tests {
         let patch = u16::from_be_bytes([own[3], own[4]]);
         let [p_hi, p_lo] = (patch + 2).to_be_bytes();
         let [f_hi, f_lo] = (patch + 1).to_be_bytes();
-        let newer = [0xFF, major, minor, p_hi, p_lo, f_hi, f_lo, own[7]];
+        // Explicit format 1 (same-series floor) rather than copying `own[7]`,
+        // which is format 2 on cross-series builds such as 1.0.0 with a 0.2.N floor.
+        let newer = [0xFF, major, minor, p_hi, p_lo, f_hi, f_lo, 1];
         assert!(
             version_cmp::remote_requires_newer_than_us(&own, &newer),
             "premise"
