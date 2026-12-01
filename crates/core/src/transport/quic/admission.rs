@@ -34,8 +34,14 @@
 //!    (`connection_handler::ASYM_DECRYPTION_RATE_LIMIT`).
 //! 4. At most [`GLOBAL_RATE_PER_SEC`] validated attempts per second for the
 //!    node, a token bucket of one second's worth.
+//! 5. In the first two minutes after the gateway started, at most the
+//!    gateway restart join ramp's rate (5 a second for 30 s, then 20,
+//!    [`crate::transport::ramp`]). It is one budget shared with the UDP
+//!    join path, so the two paths together stay within it. It is checked
+//!    last and the bucket is charged only once it accepts, so neither
+//!    refusal uses the other's budget ([`Refusal::ThrottledRamp`]).
 //!
-//! 5. A joiner takes a handshake-phase charge against the node's connection
+//! 6. A joiner takes a handshake-phase charge against the node's connection
 //!    cap ([`super::upgrade::policy::QuicPathPermits`]) from its admission,
 //!    released when its join ends or re-charged at the full rate at
 //!    promotion; with no room, or no cap attached yet, the attempt is
