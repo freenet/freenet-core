@@ -366,10 +366,11 @@ pub(super) async fn bind_udp_listener<S: Socket>(
     is_gateway: bool,
     mut config: UdpTransportConfig,
 ) -> Result<UdpListenerParts<DemuxSocket<S>>, TransportError> {
-    // The gateway restart join ramp, built once for this node: the UDP
-    // listener and the QUIC endpoint's native admission (including an
-    // endpoint the node rebuilds) all spend it. In simulation it advances
-    // with the network's VirtualTime (see `RestartRamp::new`).
+    // The gateway restart join ramp the node built before binding (so it
+    // starts before the bind, and outlives this listener and any endpoint
+    // rebuild): the UDP listener and the QUIC endpoint's native admission,
+    // including an endpoint the node rebuilds, all spend it. Callers that do
+    // not own a node (tools, tests) pass none and get one starting here.
     let restart_ramp = config
         .restart_ramp
         .get_or_insert_with(|| {
@@ -499,14 +500,14 @@ pub(super) async fn bind_udp_listener<S: Socket>(
     // listener). On a non-gateway, or with admission off, the only additions
     // are an idle queue and its poll, one atomic load per datagram from a
     // source not on the allow-set, and counters that stay 0.
-    admit_native_joins_if_on(
-        quic_endpoint.as_ref(),
+    let admission_site = NativeAdmissionSite {
         is_gateway,
-        admits_native,
+        prefer: admits_native,
         bind_addr,
-        quic_virtual_time.clone(),
-        &restart_ramp,
-    );
+        quic_virtual_time: quic_virtual_time.clone(),
+        ramp: restart_ramp.clone(),
+    };
+    admit_native_joins_if_on(quic_endpoint.as_ref(), &admission_site);
     // What a node that rebuilds its endpoint when it dies (`quic::rebuild`)
     // builds in place of the dead one: the same build, on this socket.
     let rebuild_endpoint = quic_endpoint
@@ -515,13 +516,9 @@ pub(super) async fn bind_udp_listener<S: Socket>(
         .map(|settings| {
             endpoint_rebuilder(
                 socket.clone(),
-                bind_addr,
                 keypair.clone(),
-                is_gateway,
-                admits_native,
                 settings,
-                quic_virtual_time.clone(),
-                restart_ramp.clone(),
+                admission_site.clone(),
             )
         });
 
@@ -566,21 +563,29 @@ pub(super) async fn bind_udp_listener<S: Socket>(
 /// keeps on UDP.
 fn admit_native_joins_if_on(
     endpoint: Option<&super::quic::QuicEndpoint>,
-    is_gateway: bool,
-    prefer: bool,
-    bind_addr: SocketAddr,
-    quic_virtual_time: Option<VirtualTime>,
-    ramp: &Arc<RestartRamp>,
+    site: &NativeAdmissionSite,
 ) {
-    if let Some(endpoint) = endpoint.filter(|_| prefer) {
-        if super::quic::admission::enabled_at(is_gateway, bind_addr) {
-            let enabled = match quic_virtual_time {
-                Some(time) => endpoint.enable_gateway_admission(time, ramp.clone()),
-                None => endpoint.enable_gateway_admission(RealTime::new(), ramp.clone()),
+    if let Some(endpoint) = endpoint.filter(|_| site.prefer) {
+        if super::quic::admission::enabled_at(site.is_gateway, site.bind_addr) {
+            let enabled = match site.quic_virtual_time.clone() {
+                Some(time) => endpoint.enable_gateway_admission(time, site.ramp.clone()),
+                None => endpoint.enable_gateway_admission(RealTime::new(), site.ramp.clone()),
             };
             tracing::info!(enabled, "QUIC gateway admission of native joins");
         }
     }
+}
+
+/// What turns native admission on for an endpoint, the first and each one the
+/// node rebuilds: the same restart join ramp every time, so a rebuild does
+/// not restart it and the UDP listener spends the same budget.
+#[derive(Clone)]
+struct NativeAdmissionSite {
+    is_gateway: bool,
+    prefer: bool,
+    bind_addr: SocketAddr,
+    quic_virtual_time: Option<VirtualTime>,
+    ramp: Arc<RestartRamp>,
 }
 
 /// How a node that rebuilds its endpoint (`quic::rebuild`) builds one in
@@ -589,20 +594,16 @@ fn admit_native_joins_if_on(
 /// key, with the same admission, replacing the socket's QUIC ingress
 /// (`QuicEndpoint::rebuild`). The test-only faults of the first build (the
 /// endpoint-down variable, the trace's `fail_endpoint_at`) are not set again.
-#[allow(clippy::too_many_arguments)]
 fn endpoint_rebuilder<S: Socket>(
     socket: Arc<DemuxSocket<S>>,
-    bind_addr: SocketAddr,
     keypair: TransportKeypair,
-    is_gateway: bool,
-    prefer: bool,
     settings: super::quic::QuicSettings,
-    quic_virtual_time: Option<VirtualTime>,
-    restart_ramp: Arc<RestartRamp>,
+    site: NativeAdmissionSite,
 ) -> super::quic::rebuild::EndpointFactory {
     use super::quic::QuicEndpoint;
     Box::new(move || {
-        let built = match quic_virtual_time.clone() {
+        let bind_addr = site.bind_addr;
+        let built = match site.quic_virtual_time.clone() {
             Some(time) => GlobalRng::with_side_stream(side_stream_of(bind_addr), || {
                 QuicEndpoint::rebuild(socket.clone(), bind_addr, time, &settings, &keypair)
             }),
@@ -621,14 +622,7 @@ fn endpoint_rebuilder<S: Socket>(
                 return None;
             }
         };
-        admit_native_joins_if_on(
-            Some(&endpoint),
-            is_gateway,
-            prefer,
-            bind_addr,
-            quic_virtual_time.clone(),
-            &restart_ramp,
-        );
+        admit_native_joins_if_on(Some(&endpoint), &site);
         Some(endpoint)
     })
 }
@@ -1373,6 +1367,14 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             task_registrar,
             restart_ramp,
         } = config;
+        // `bind_udp_listener` always sets the ramp. Only tests and benches
+        // build a listener without one, and give it a ramp of its own.
+        #[cfg(any(test, feature = "bench"))]
+        let restart_ramp = restart_ramp.unwrap_or_else(|| {
+            RestartRamp::new(RealTime::new(), get_socket_virtual_time(&socket_addr))
+        });
+        #[cfg(not(any(test, feature = "bench")))]
+        let restart_ramp = restart_ramp.expect("bind_udp_listener sets the restart ramp");
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
         let (new_connection_sender, new_connection_notifier) = mpsc::channel(10);
         let expected_non_gateway = Arc::new(DashSet::new());
@@ -1507,9 +1509,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             // its own; in simulation it advances with the network's VirtualTime
             // (`get_socket_virtual_time`, `Some` only when a SimNetwork has
             // registered one for this address), in production on real time.
-            gw_rate_limiter: GatewayConnectionRateLimiter::with_ramp(restart_ramp.unwrap_or_else(
-                || RestartRamp::new(time_source.clone(), get_socket_virtual_time(&socket_addr)),
-            )),
+            gw_rate_limiter: GatewayConnectionRateLimiter::with_ramp(restart_ramp),
             legacy_responder: legacy_responder::build(
                 time_source.clone(),
                 legacy_responder_override,
@@ -2593,7 +2593,7 @@ impl GatewayConnectionRateLimiter {
 
     /// Check if a new connection should be accepted. Returns true if allowed.
     fn try_accept(&mut self) -> bool {
-        self.ramp.try_admit().is_ok()
+        self.ramp.try_admit_udp().is_ok()
     }
 }
 

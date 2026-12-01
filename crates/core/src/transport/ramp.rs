@@ -13,6 +13,11 @@
 //! endpoint's native admission (`quic::admission`), including to an endpoint
 //! the node rebuilds, so the two paths spend one budget and a join that is
 //! refused on one path and retried on the other does not get a second one.
+//!
+//! A UDP intro takes a slot before anything has validated its source, so UDP
+//! may take at most half of each window ([`udp_share`], rounded up so phase
+//! 1's 5 a second still lets UDP in). Validated native joins can use every
+//! slot UDP leaves. The total never exceeds the ramp.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,8 +47,17 @@ struct Window {
     /// Start of the current one-second window, in nanoseconds since the
     /// ramp started.
     start: u64,
-    /// Joins admitted in it.
+    /// Joins admitted in it, from either path.
     count: u64,
+    /// How many of those were UDP intros.
+    udp_count: u64,
+}
+
+/// The most of a window's `rate` slots UDP intros may take: half, rounded up.
+/// UDP intros are not validated when they take a slot, so they may not use up
+/// the window and leave validated native joins with none.
+pub(crate) fn udp_share(rate: u64) -> u64 {
+    rate.div_ceil(2)
 }
 
 /// One slot taken from the ramp. Give it back with [`RestartRamp::refund`]
@@ -93,7 +107,11 @@ impl RestartRamp {
     pub(crate) fn with_clock(elapsed: impl Fn() -> u64 + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             elapsed: Box::new(elapsed),
-            window: parking_lot::Mutex::new(Window { start: 0, count: 0 }),
+            window: parking_lot::Mutex::new(Window {
+                start: 0,
+                count: 0,
+                udp_count: 0,
+            }),
         })
     }
 
@@ -114,9 +132,20 @@ impl RestartRamp {
         gw_ramp_rate(self.elapsed_nanos())
     }
 
-    /// Take a slot for one join, or `Err(())` when this second's slots are
-    /// spent. Always succeeds, taking nothing, once the ramp is over.
-    pub(crate) fn try_admit(&self) -> Result<RampSlot, ()> {
+    /// Take a slot for one validated native join, or `Err(())` when this
+    /// second's slots are spent. Always succeeds, taking nothing, once the
+    /// ramp is over.
+    pub(crate) fn try_admit_native(&self) -> Result<RampSlot, ()> {
+        self.try_admit(false)
+    }
+
+    /// Take a slot for one UDP intro: like [`Self::try_admit_native`], but
+    /// UDP may hold at most [`udp_share`] of a window's slots.
+    pub(crate) fn try_admit_udp(&self) -> Result<RampSlot, ()> {
+        self.try_admit(true)
+    }
+
+    fn try_admit(&self, udp: bool) -> Result<RampSlot, ()> {
         let now = self.elapsed_nanos();
         let Some(max_rate) = gw_ramp_rate(now) else {
             return Ok(RampSlot { window: None });
@@ -125,18 +154,23 @@ impl RestartRamp {
         if now.saturating_sub(window.start) >= WINDOW_NANOS {
             window.start = now;
             window.count = 0;
+            window.udp_count = 0;
         }
-        if window.count >= max_rate {
+        if window.count >= max_rate || (udp && window.udp_count >= udp_share(max_rate)) {
             return Err(());
         }
         window.count += 1;
+        if udp {
+            window.udp_count += 1;
+        }
         Ok(RampSlot {
             window: Some(window.start),
         })
     }
 
-    /// Give back `slot`, only if its window is still the current one: a slot
-    /// of an earlier window frees nothing in this one.
+    /// Give back a native `slot`, only if its window is still the current
+    /// one: a slot of an earlier window frees nothing in this one. UDP slots
+    /// are never given back.
     pub(crate) fn refund(&self, slot: RampSlot) {
         let Some(started) = slot.window else {
             return;
@@ -167,7 +201,7 @@ mod tests {
     /// The ramp admits 5 a second for 30 s, 20 a second to 2 min, then all.
     /// The totals are literals, so the test needs no second implementation.
     #[test]
-    fn admits_150_by_30s_and_1950_by_2min_then_everything() {
+    fn native_alone_gets_150_by_30s_and_1950_by_2min_then_everything() {
         let (now, ramp) = ramp();
         let mut admitted = 0u64;
         let (mut at_30s, mut at_120s) = (0, 0);
@@ -180,7 +214,7 @@ mod tests {
                 at_120s = admitted;
             }
             for _ in 0..40 {
-                if ramp.try_admit().is_ok() {
+                if ramp.try_admit_native().is_ok() {
                     admitted += 1;
                 }
             }
@@ -190,19 +224,68 @@ mod tests {
         assert_eq!(admitted - at_120s, 101 * 40, "no ramp limit afterwards");
     }
 
+    /// UDP alone stops at its share of each window: 3 of 5 in phase 1, 10 of
+    /// 20 in phase 2.
+    #[test]
+    fn udp_alone_stops_at_its_share() {
+        assert_eq!(udp_share(5), 3);
+        assert_eq!(udp_share(20), 10);
+        let (now, ramp) = ramp();
+        let (mut at_30s, mut at_120s, mut udp) = (0, 0, 0u64);
+        for tick in 0..=1250u64 {
+            now.store(tick * SECOND / 10, Ordering::Relaxed);
+            if tick == 300 {
+                at_30s = udp;
+            }
+            if tick == 1200 {
+                at_120s = udp;
+            }
+            for _ in 0..40 {
+                if ramp.try_admit_udp().is_ok() {
+                    udp += 1;
+                }
+            }
+        }
+        assert_eq!(at_30s, 90, "3 a second for 30 s");
+        assert_eq!(at_120s, 90 + 900, "10 a second for the next 90 s");
+    }
+
+    /// After UDP has used its share, validated native joins still get the
+    /// rest of the window, and together they never exceed the ramp.
+    #[test]
+    fn native_keeps_the_rest_of_the_window_after_udp_used_its_share() {
+        let (now, ramp) = ramp();
+        for second in 0..120u64 {
+            now.store(second * SECOND, Ordering::Relaxed);
+            let rate = gw_ramp_rate(second * SECOND).expect("in the ramp");
+            let udp = (0..100).filter(|_| ramp.try_admit_udp().is_ok()).count() as u64;
+            let native = (0..100).filter(|_| ramp.try_admit_native().is_ok()).count() as u64;
+            assert_eq!(udp, udp_share(rate), "second {second}");
+            assert_eq!(native, rate - udp_share(rate), "second {second}");
+            assert_eq!(udp + native, rate, "second {second}: the total is the ramp");
+        }
+    }
+
     #[test]
     fn a_refund_frees_a_slot_only_in_its_own_window() {
         let (now, ramp) = ramp();
-        let slots: Vec<_> = (0..5).map(|_| ramp.try_admit().expect("slot")).collect();
-        assert!(ramp.try_admit().is_err());
+        let slots: Vec<_> = (0..5)
+            .map(|_| ramp.try_admit_native().expect("slot"))
+            .collect();
+        assert!(ramp.try_admit_native().is_err());
         ramp.refund(slots[0]);
-        assert!(ramp.try_admit().is_ok(), "same window: freed");
-        assert!(ramp.try_admit().is_err());
+        assert!(ramp.try_admit_native().is_ok(), "same window: freed");
+        assert!(ramp.try_admit_native().is_err());
         // The next window: a refund of an earlier window's slot frees nothing.
         now.store(SECOND, Ordering::Relaxed);
-        let fresh: Vec<_> = (0..5).map(|_| ramp.try_admit().expect("slot")).collect();
+        let fresh: Vec<_> = (0..5)
+            .map(|_| ramp.try_admit_native().expect("slot"))
+            .collect();
         ramp.refund(slots[1]);
-        assert!(ramp.try_admit().is_err(), "an old window's refund is void");
+        assert!(
+            ramp.try_admit_native().is_err(),
+            "an old window's refund is void"
+        );
         drop(fresh);
     }
 
@@ -210,10 +293,10 @@ mod tests {
     fn a_slot_taken_after_the_ramp_has_nothing_to_refund() {
         let (now, ramp) = ramp();
         now.store(130 * SECOND, Ordering::Relaxed);
-        let slot = ramp.try_admit().expect("no ramp limit");
+        let slot = ramp.try_admit_native().expect("no ramp limit");
         ramp.refund(slot);
         for _ in 0..100 {
-            assert!(ramp.try_admit().is_ok());
+            assert!(ramp.try_admit_native().is_ok());
         }
     }
 }

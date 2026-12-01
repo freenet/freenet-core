@@ -392,7 +392,10 @@ impl Admission {
         if state.credit < NANOS_PER_TOKEN {
             return Err(Refusal::ThrottledGlobal);
         }
-        let slot = self.ramp.try_admit().map_err(|()| Refusal::ThrottledRamp)?;
+        let slot = self
+            .ramp
+            .try_admit_native()
+            .map_err(|()| Refusal::ThrottledRamp)?;
         state.credit -= NANOS_PER_TOKEN;
         if state.last_admitted.len() >= PER_ADDRESS_PRUNE_AT {
             state
@@ -416,12 +419,17 @@ impl Admission {
     fn give_back(&self, from: SocketAddr, at: u64, previous: Option<u64>, slot: RampSlot) {
         let mut state = self.state.lock();
         state.credit = state.credit.saturating_add(NANOS_PER_TOKEN).min(CREDIT_CAP);
+        // Lock order: `state`, then the ramp's own lock (`decide` takes them
+        // the same way); the ramp never takes `state`.
+        //
         // The ramp slot goes back too, only because this admission never
         // reached its handshake (the ticket was dropped, not kept), so the
         // load it was counted for did not happen. The UDP path does not
         // refund, so the shared ramp can admit slightly more than its raw
-        // count when such admissions are dropped. A slot of an earlier
-        // window frees nothing in the current one.
+        // count when such admissions are dropped. A UDP slot abandoned after
+        // `try_accept` (the handshake never completed) is not refunded either,
+        // and now also reduces native's budget for that window. A slot of an
+        // earlier window frees nothing in the current one.
         self.ramp.refund(slot);
         if state.last_admitted.get(&from) == Some(&at) {
             match previous {
@@ -433,6 +441,12 @@ impl Admission {
                 }
             }
         }
+    }
+
+    /// The restart ramp this admission spends (tests).
+    #[cfg(test)]
+    pub(crate) fn ramp(&self) -> &Arc<RestartRamp> {
+        &self.ramp
     }
 
     /// Entries in the per-address record (tests).
@@ -529,7 +543,7 @@ pub(in crate::transport::quic) mod tests {
     }
 
     /// The node turns admission on in one place, `bind_udp_listener`, and
-    /// only inside the `enabled_at(is_gateway, bind_addr)` branch, so with the
+    /// only inside the `enabled_at(site.is_gateway, site.bind_addr)` branch, so with the
     /// switch off no endpoint gets the unknown-source lane or an admission
     /// decision. Every source file of the crate is read (test modules in
     /// their own files are skipped), so a call added anywhere else fails.
@@ -575,7 +589,7 @@ pub(in crate::transport::quic) mod tests {
         }
         let handler = root.join("transport").join("connection_handler.rs");
         let source = std::fs::read_to_string(&handler).expect("connection_handler.rs");
-        let gate = "if super::quic::admission::enabled_at(is_gateway, bind_addr) {";
+        let gate = "if super::quic::admission::enabled_at(site.is_gateway, site.bind_addr) {";
         let gates: Vec<usize> = source.match_indices(gate).map(|(at, _)| at).collect();
         assert_eq!(gates.len(), 1, "one gate");
         let gate_end = gates[0]
@@ -862,11 +876,12 @@ pub(in crate::transport::quic) mod tests {
             if rig.admission.decide_kept(addr(port), true) == Verdict::Admit {
                 native += 1;
             }
-            if udp.try_admit().is_ok() {
+            if udp.try_admit_udp().is_ok() {
                 udp_admitted += 1;
             }
         }
         assert_eq!(native + udp_admitted, 5, "one budget for both paths");
+        assert!(udp_admitted <= 3, "UDP stays within its share");
     }
 
     /// The ramp is checked last: a bucket refusal does not use up a ramp
@@ -905,6 +920,19 @@ pub(in crate::transport::quic) mod tests {
         );
         assert_eq!(rig.admission.state.lock().credit, credit);
         assert_eq!(rig.admission.tracked(), 55, "no address recorded either");
+    }
+
+    /// A ramp refusal is counted under its own outcome.
+    #[test]
+    fn a_ramp_refusal_has_its_own_outcome() {
+        assert_eq!(
+            Refusal::ThrottledRamp.outcome(),
+            GatewayAdmission::ThrottledRamp
+        );
+        assert_ne!(
+            Refusal::ThrottledRamp.outcome(),
+            Refusal::ThrottledGlobal.outcome()
+        );
     }
 
     /// During the ramp the same address twice is `ThrottledAddress` (the

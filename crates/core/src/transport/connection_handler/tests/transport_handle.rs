@@ -156,6 +156,7 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
     let addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 47_511).into();
     let socket = MockSocket::new(Default::default(), Default::default(), addr, channels).await;
     let global = Arc::new(GlobalBandwidthManager::new(1_000_000, None));
+    let ramp = crate::transport::ramp::RestartRamp::with_clock(|| 0);
     let (listener, _outbound, _inbound) = OutboundConnectionHandler::new_listener(
         Arc::new(socket),
         TransportKeypair::new(),
@@ -172,11 +173,12 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
             quic_policy: None,
             advertised_version_override: Some((0, 2, 148)),
             task_registrar: None,
-            restart_ramp: None,
+            restart_ramp: Some(ramp.clone()),
         },
         None,
         None,
     );
+    assert!(Arc::ptr_eq(&listener.gw_rate_limiter.ramp, &ramp));
     assert_eq!(listener.bandwidth_limit, Some(1_111));
     assert_eq!(listener.ledbat_min_ssthresh, Some(2_222));
     assert!(Arc::ptr_eq(
@@ -195,6 +197,34 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
         listener.congestion_config.is_some(),
         "an unset congestion config defaults, as before"
     );
+}
+
+/// The listener spends the ramp it is given: UDP's share of the window taken
+/// through the listener is gone from the ramp's native budget.
+#[tokio::test]
+async fn the_listener_spends_the_restart_ramp_it_is_given() {
+    let channels = Arc::new(dashmap::DashMap::new());
+    let addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 47_512).into();
+    let socket = MockSocket::new(Default::default(), Default::default(), addr, channels).await;
+    let ramp = crate::transport::ramp::RestartRamp::with_clock(|| 0);
+    let (mut listener, _outbound, _inbound) = OutboundConnectionHandler::new_listener(
+        Arc::new(socket),
+        TransportKeypair::new(),
+        true,
+        addr,
+        UdpTransportConfig {
+            restart_ramp: Some(ramp.clone()),
+            ..UdpTransportConfig::default()
+        },
+        None,
+        None,
+    );
+    let udp = (0..10)
+        .filter(|_| listener.gw_rate_limiter.try_accept())
+        .count();
+    assert_eq!(udp, 3, "UDP's share of phase 1's five");
+    let native = (0..10).filter(|_| ramp.try_admit_native().is_ok()).count();
+    assert_eq!(native, 2, "native keeps the rest, nothing more");
 }
 
 /// A death the breaker marker recorded.
