@@ -1510,6 +1510,22 @@ fn derive_peer_seed(master_seed: u64, peer_index: usize) -> u64 {
     seed
 }
 
+/// The share of joins a default simulation decides native: this release's
+/// [`QUIC_NATIVE_PERCENT`](crate::operations::connect::native::QUIC_NATIVE_PERCENT),
+/// what production runs.
+pub(crate) const SIM_NATIVE_CONNECT_PERCENT: u8 =
+    crate::operations::connect::native::QUIC_NATIVE_PERCENT;
+/// The share of joiner-gateway pairs a default simulation dials native first:
+/// this release's
+/// [`GATEWAY_NATIVE_JOIN_PERCENT`](crate::operations::connect::native::GATEWAY_NATIVE_JOIN_PERCENT).
+pub(crate) const SIM_NATIVE_GATEWAY_JOIN_PERCENT: u8 =
+    crate::operations::connect::native::GATEWAY_NATIVE_JOIN_PERCENT;
+/// Whether a default simulation marks every gateway native in its nodes'
+/// gateway lists, as the published index marks a gateway that admits native
+/// joins. Without the mark no joiner dials a gateway natively, whatever
+/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is.
+pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = true;
+
 /// Band of loopback ports [`SimNetwork`] derives peer ports from.
 const SIM_PORT_BASE: u16 = 50000;
 const SIM_PORT_RANGE: u16 = 10000;
@@ -2452,6 +2468,40 @@ impl SimNetwork {
         self
     }
 
+    /// Leaves every gateway unmarked in each node's gateway list, as the
+    /// published index is today: it marks no gateway native, so production
+    /// joins every gateway over UDP and goes native only between peers. The
+    /// simulation default marks every gateway native (the index once a
+    /// gateway admits native joins). Keeps today's field join path covered.
+    /// Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_unmarked_gateways(&mut self) -> &mut Self {
+        for label in self.pending_labels() {
+            for gateway in &mut self.node_config_mut(&label).gateways {
+                gateway.native = false;
+            }
+        }
+        self
+    }
+
+    /// Turns QUIC-native connects off on every node (both shares 0, every
+    /// gateway unmarked), so every connect and gateway join takes the legacy
+    /// UDP path: what a simulation ran by default before it matched the
+    /// release. Only for a test of UDP-connect behaviour; say why at the call
+    /// site. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_udp_connect(&mut self) -> &mut Self {
+        for label in self.pending_labels() {
+            let config = self.node_config_mut(&label);
+            config.native_connect_override = Some(0);
+            config.native_gateway_join_override = Some(0);
+            for gateway in &mut config.gateways {
+                gateway.native = false;
+            }
+        }
+        self
+    }
+
     /// As [`Self::with_native_connect`], for the node `label` only.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_node_native_connect(&mut self, label: &NodeLabel, percent: u8) -> &mut Self {
@@ -2568,9 +2618,11 @@ impl SimNetwork {
     }
 
     /// Clears the native connect and native gateway join shares on every
-    /// node, so each runs this release's own (`QUIC_NATIVE_PERCENT`,
-    /// `GATEWAY_NATIVE_JOIN_PERCENT`) instead of the simulation default of 0%.
-    /// For a test of the shipped defaults. Call before the simulation starts.
+    /// node, so each resolves this release's own as production does
+    /// (`NATIVE_DIAL_READY` with `QUIC_NATIVE_PERCENT` and
+    /// `GATEWAY_NATIVE_JOIN_PERCENT`) instead of the simulation default, which
+    /// pins the two percents. For a test of the shipped resolution. Call
+    /// before the simulation starts.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_release_native_share(&mut self) -> &mut Self {
         for label in self.pending_labels() {
@@ -4064,12 +4116,15 @@ impl SimNetwork {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
-            // Pinned, like the QUIC mode and data share above: a default
-            // simulation decides no connect native, whatever this release's
-            // `QUIC_NATIVE_PERCENT` and `GATEWAY_NATIVE_JOIN_PERCENT` are. A test
-            // turns native on with `with_native_connect` / `with_native_gateway_join`.
-            config.native_connect_override = Some(0);
-            config.native_gateway_join_override = Some(0);
+            // Pinned to the release's own shares, like the QUIC mode and data
+            // share above: a default simulation runs the native connect
+            // configuration production runs. Pinned to the constants (not left
+            // `None`) so a change to how a node resolves its default does not
+            // move simulations, while a deliberate release change to
+            // `QUIC_NATIVE_PERCENT` / `GATEWAY_NATIVE_JOIN_PERCENT` does. A test
+            // of the legacy UDP connect opts out with `with_udp_connect`.
+            config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
+            config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
             config.key_pair = keypair;
             config.network_listener_ip = ip.into();
             config.network_listener_port = port;
@@ -4184,16 +4239,23 @@ impl SimNetwork {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
-            // Pinned like the gateway site above: no native connect by default.
-            config.native_connect_override = Some(0);
-            config.native_gateway_join_override = Some(0);
+            // Pinned like the gateway site above: the release's native shares.
+            config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
+            config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
             for GatewayConfig {
                 peer_key_location,
                 location,
                 ..
             } in &gateways
             {
-                config.add_gateway(InitPeerNode::new(peer_key_location.clone(), *location));
+                // Marked native, as the published index marks a gateway that
+                // admits native joins, so a default joiner tries the native
+                // join first. `with_unmarked_gateways` models today's index,
+                // which marks none.
+                config.add_gateway(
+                    InitPeerNode::new(peer_key_location.clone(), *location)
+                        .with_native(SIM_GATEWAYS_MARKED_NATIVE),
+                );
             }
             // Use an explicit per-node port when the test requested specific
             // ring locations (see `new_with_node_locations`); otherwise the
@@ -8899,6 +8961,80 @@ mod tests {
             assert_eq!(
                 config.quic_settings().map(|settings| settings.idle_timeout),
                 quic.then_some(Some(Duration::from_secs(5))),
+                "{label}"
+            );
+        }
+    }
+
+    /// A default simulation runs the release's native connect configuration:
+    /// both shares pinned to the release constants (not 0, which hid every
+    /// native-only bug from the suite, and not `None`, which would let a
+    /// change to how a node resolves its default move simulations), and every
+    /// gateway marked native in each node's list. The two opt-outs reach the
+    /// configs they name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn default_simulation_runs_the_release_native_connect_config() {
+        use crate::operations::connect::native::{
+            GATEWAY_NATIVE_JOIN_PERCENT, QUIC_NATIVE_PERCENT,
+        };
+        let mut sim =
+            SimNetwork::new("native-defaults-6401", 1, 2, 7, 3, 6, 2, 0x6401_0000_0001).await;
+        let labels = labels_in_order(&sim);
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert_eq!(
+                config.native_connect_override,
+                Some(QUIC_NATIVE_PERCENT),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_gateway_join_override,
+                Some(GATEWAY_NATIVE_JOIN_PERCENT),
+                "{label}"
+            );
+            assert!(
+                config.gateways.iter().all(|gateway| gateway.native),
+                "{label}: every gateway is marked native by default"
+            );
+        }
+        let regular = &labels[1];
+        assert!(
+            !sim.node_config_mut(regular).gateways.is_empty(),
+            "a regular node lists the gateway, so the mark check above is not vacuous"
+        );
+
+        sim.with_unmarked_gateways();
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert!(
+                config.gateways.iter().all(|gateway| !gateway.native),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_connect_override,
+                Some(QUIC_NATIVE_PERCENT),
+                "{label}: unmarking gateways leaves peer-to-peer native on"
+            );
+        }
+
+        let mut udp = SimNetwork::new(
+            "native-defaults-udp-6401",
+            1,
+            2,
+            7,
+            3,
+            6,
+            2,
+            0x6401_0000_0002,
+        )
+        .await;
+        udp.with_udp_connect();
+        for label in &labels_in_order(&udp) {
+            let config = udp.node_config_mut(label);
+            assert_eq!(config.native_connect_override, Some(0), "{label}");
+            assert_eq!(config.native_gateway_join_override, Some(0), "{label}");
+            assert!(
+                config.gateways.iter().all(|gateway| !gateway.native),
                 "{label}"
             );
         }
