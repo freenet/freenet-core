@@ -1070,3 +1070,184 @@ fn a_stream_is_retried_then_dropped() {
         assert_eq!(event(&rig, QuicSendEvent::StreamLimitFull), 3);
     });
 }
+
+/// Send a multi-fragment stream from the peer to `rig.conn`, yielding its
+/// claimed `IncomingStream` handle and the exact expected payload bytes.
+/// `Rechunker` splits incoming QUIC streams into `FRAGMENT_PAYLOAD_SIZE`
+/// (1130-byte) fragments, so requiring `total > 1130` guarantees multiple
+/// fragments and ensures a retry that failed to reset its chunk reader would
+/// drop fragment #1.
+async fn peer_sends_multi_chunk_stream(
+    rig: &mut Rig,
+    metadata: &[u8],
+    chunk_a: &[u8],
+    chunk_b: &[u8],
+) -> (IncomingStream, Vec<u8>) {
+    let inbound_id = StreamId::next();
+    let total = (chunk_a.len() + chunk_b.len()) as u64;
+    assert!(
+        total > 1130,
+        "premise: payload must span multiple 1130-byte rechunked fragments"
+    );
+    let mut send = rig
+        .peer
+        .peer
+        .connection()
+        .inner()
+        .open_uni()
+        .await
+        .expect("open inbound stream");
+    let header = FrameHeader::stream(inbound_id, total, metadata.len()).expect("valid header");
+    send.write_all(&header.encode()).await.expect("header");
+    send.write_all(metadata).await.expect("metadata");
+    send.write_all(chunk_a).await.expect("chunk 1");
+    rig.settle(Duration::from_millis(100)).await;
+    send.write_all(chunk_b).await.expect("chunk 2");
+    send.finish().expect("finish");
+    rig.settle(Duration::from_millis(200)).await;
+    assert_eq!(rig.conn.recv().await.unwrap(), metadata);
+    let source = rig
+        .registry
+        .claim_or_wait(rig.conn.remote_addr(), inbound_id, Duration::from_secs(1))
+        .await
+        .expect("registered");
+    let mut payload = Vec::with_capacity(chunk_a.len() + chunk_b.len());
+    payload.extend_from_slice(chunk_a);
+    payload.extend_from_slice(chunk_b);
+    (source, payload)
+}
+
+/// A native pipe whose stream did not open within its 2 s deadline because the
+/// peer's stream limit was full is retried on the same path, re-reading from
+/// fragment #1 so byte 0 through the end arrive intact once credit returns.
+#[test]
+fn a_pipe_that_found_no_stream_credit_is_retried_and_delivers_full_payload() {
+    starved("native-conn-pipe-retry-sent", 5, |mut rig| async move {
+        let chunk_a: Vec<u8> = (0..4000usize)
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+        let chunk_b: Vec<u8> = (4000..9000usize)
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+        let (source, expected) =
+            peer_sends_multi_chunk_stream(&mut rig, b"pipe-src", &chunk_a, &chunk_b).await;
+
+        let outbound_id = StreamId::next();
+        rig.conn
+            .pipe_stream_data(outbound_id, source, Some(b"piped-ok".to_vec().into()), None)
+            .await
+            .unwrap();
+        // Wait past the first 2 s open deadline so attempt 0 fails with
+        // NotOpened(NoCredit) and attempt 1 starts waiting for credit.
+        rig.settle(Duration::from_millis(2200)).await;
+        assert_eq!(event(&rig, QuicSendEvent::NotOpenedRetried), 1);
+
+        // Free the peer's uni-stream slots by draining the primed shorts.
+        let mut drained = 0;
+        for _ in 0..20 {
+            while rig.peer.peer_inbound.shorts.try_recv().is_ok() {
+                drained += 1;
+            }
+            if drained >= 5 && !rig.peer.peer_inbound.streams.is_empty() {
+                break;
+            }
+            rig.settle(Duration::from_millis(250)).await;
+        }
+        assert_eq!(drained, 5, "all primed shorts drained");
+
+        let arrival = rig
+            .peer
+            .peer_inbound
+            .streams
+            .recv()
+            .await
+            .expect("the retried pipe arrived");
+        assert_eq!(arrival.stream_id, outbound_id);
+        assert_eq!(arrival.metadata.as_deref(), Some(&b"piped-ok"[..]));
+        let got = arrival.handle.assemble().await.unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected, "every byte from byte 0 must arrive intact");
+
+        rig.settle(Duration::from_millis(500)).await;
+        assert!(rig.recv_soon().await.is_none());
+        assert_eq!(rig.sends(SendKind::Pipe, QuicSendResult::Sent), 1);
+        assert_eq!(rig.sends(SendKind::Pipe, QuicSendResult::Dropped), 0);
+        assert_eq!(event(&rig, QuicSendEvent::NotOpenedRetried), 1);
+        assert_eq!(event(&rig, QuicSendEvent::NotOpenedRetrySent), 1);
+    });
+}
+
+/// A native pipe whose peer never grants stream credit is attempted once and
+/// retried `NOT_OPENED_RETRIES` (2) times, 2 s each, then dropped.
+#[test]
+fn a_pipe_is_retried_then_dropped_when_credit_never_returns() {
+    starved("native-conn-pipe-retry-dropped", 5, |mut rig| async move {
+        let chunk_a = vec![0xAA; 3000];
+        let chunk_b = vec![0xBB; 3000];
+        let (source, _) =
+            peer_sends_multi_chunk_stream(&mut rig, b"pipe-drop", &chunk_a, &chunk_b).await;
+
+        rig.conn
+            .pipe_stream_data(StreamId::next(), source, None, None)
+            .await
+            .unwrap();
+        rig.settle(Duration::from_millis(5500)).await;
+        assert_eq!(
+            rig.sends(SendKind::Pipe, QuicSendResult::Dropped),
+            0,
+            "still retrying before 6 s"
+        );
+        rig.settle(Duration::from_millis(1000)).await;
+        assert_eq!(rig.sends(SendKind::Pipe, QuicSendResult::Dropped), 1);
+        assert_eq!(event(&rig, QuicSendEvent::NotOpenedRetried), 2);
+        assert_eq!(event(&rig, QuicSendEvent::NotOpenedRetrySent), 0);
+        assert_eq!(event(&rig, QuicSendEvent::StreamLimitFull), 3);
+    });
+}
+
+/// A native pipe whose upstream stalls before delivering its first chunk ends
+/// `NotOpened(TimedOut)` (a local resource wait, not `NoCredit`) and is not
+/// retried.
+#[test]
+fn a_pipe_whose_source_stalls_before_first_chunk_is_not_retried() {
+    run(
+        "native-conn-pipe-source-stall",
+        QuicPathLimits::DEFAULT,
+        None,
+        |mut rig| async move {
+            let inbound_id = StreamId::next();
+            let mut held = rig
+                .peer
+                .peer
+                .connection()
+                .inner()
+                .open_uni()
+                .await
+                .expect("open");
+            // Write header only, no payload chunks: source stalls before chunk #1.
+            let header = FrameHeader::stream(inbound_id, 10_000, 0).expect("valid header");
+            held.write_all(&header.encode()).await.expect("header");
+            while rig.registry.orphan_count() < 1 {
+                assert!(rig.recv_soon().await.is_none());
+                rig.settle(Duration::from_millis(100)).await;
+            }
+            let source = rig
+                .registry
+                .claim_or_wait(rig.conn.remote_addr(), inbound_id, Duration::from_secs(1))
+                .await
+                .expect("registered");
+
+            rig.conn
+                .pipe_stream_data(StreamId::next(), source, None, None)
+                .await
+                .unwrap();
+            // Advance past the source gap so the wait for chunk #1 times out.
+            rig.settle(Duration::from_secs(30)).await;
+            assert_eq!(rig.sends(SendKind::Pipe, QuicSendResult::Dropped), 1);
+            assert_eq!(event(&rig, QuicSendEvent::NotOpenedRetried), 0);
+            assert_eq!(event(&rig, QuicSendEvent::NotOpenedRetrySent), 0);
+            assert_eq!(event(&rig, QuicSendEvent::StreamLimitFull), 0);
+            drop(held);
+        },
+    );
+}

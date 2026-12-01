@@ -1603,12 +1603,17 @@ runs the machine, so nothing of a negotiation runs inside `recv`, which only
 Upgrade policy (`quic/upgrade/policy.rs`):
 `QuicPolicy::from_config(QuicPolicyConfig::new(network_api, breaker), availability)`
 takes the config, the breaker's decision (`breaker::gate` returns it beside the settings, as
-`Gated`) and the endpoint's availability. `disabled_by()` names the first
-rule that stops upgrades: `Mode` (off), `Breaker`, `NoPaths`
+`Gated`) and the endpoint's availability. `QuicPolicyConfig::allows_native()` is true only when
+`transport-quic` is `prefer`, `quic-max-paths > 0`, and the breaker is not suppressing QUIC; it
+gates native-connect readiness, native-first gateway joins, and gateway native admission.
+`disabled_by()` names the first rule that stops upgrades: `Mode` (off), `Breaker`, `NoPaths`
 (`quic-max-paths` = 0) or `Endpoint(availability)` (not `Up`); `allowed()` is
 true when none does. `admit()` returns a `QuicPathPermit` or
-`PathRefusal::{Disabled(cause), Busy}`; `Ok` does not prove the endpoint is
-still up. `QuicPathPermits` holds at most `quic-max-paths` paths and, on a gateway
+`PathRefusal::{Disabled(cause), Busy}`; `admit_native()` additionally refuses any mode other
+than `prefer` as `Disabled(Mode)` before delegating to `admit()`, and `QuicUpgrades::setup_native`
+holds the returned permit across setup and on `NativePeerConnection` until drop (separate from
+`joiner`, so `native_joiner_key()` stays `None`). `Ok` does not prove the endpoint is
+still up. `QuicPathPermits` holds at most `quic-max-paths` paths (upgraded and native) and, on a gateway
 with admission on, native joiners, together in memory units (a path
 `PATH_PERMIT_UNITS`, a joiner `JOINER_PERMIT_UNITS`, joiners at most a quarter
 of the total); each permit is released on drop.
@@ -2230,15 +2235,20 @@ Readiness: NativeConnectState, one per node in the ConnectionManager. Ready
   when dialling is on (NATIVE_DIAL_READY, or the override), this node's own
   QUIC endpoint is up (its QuicAvailabilityWatch from TransportHandle, read
   per node: the process-wide quic_endpoint metric is shared by simulated
-  nodes), the configured transport-quic mode is prefer (set_endpoint's
-  `prefer`: a native connection carries application data, which shadow
-  keeps on UDP, so a shadow or off node is never ready in any role,
-  including gateway joins). The joiner's offer reads
+  nodes), and QuicPolicyConfig::allows_native() is true (set_endpoint's
+  `allows_native`: mode is prefer, quic-max-paths > 0, and the breaker is not
+  suppressing QUIC; a native connection carries application data, which shadow
+  keeps on UDP, so a shadow, off, zero-path, or breaker-suppressed node is
+  never ready in any role, including gateway joins). The joiner's offer reads
   readiness(); the relay's decision reads acceptor_readiness() (the same,
   except that a node whose joiner role is off in a simulation still decides).
 Dial: NodeEvent::ConnectPeer and HandshakeCommand::Connect carry a
   DialTransport. A native dial registers no UDP expectation and runs
-  OutboundConnector::connect_native -> QuicUpgrades::setup_native: the
+  OutboundConnector::connect_native -> QuicUpgrades::setup_native: first
+  checks QuicPolicy::admit_native() (refusing local policy disables as
+  `disabled` and a full `QuicPathPermits` cap as `paths_full` before touching
+  `native_setups` or `punch_budget`, holding the `QuicPathPermit` until setup
+  fails or the resulting `NativePeerConnection` drops); the
   higher key is the server (accept_native), the lower the client
   (connect_native); one PunchBudget per node shared by both roles; at most
   NATIVE_SETUPS_MAX (64, lowered to the connection limit) setups at once,
@@ -2541,8 +2551,10 @@ Sending (QuicPath::send_short_bounded / send_stream_bounded /
     on UDP, on a native path (no UDP session) it is sent again on the same path
     up to NOT_OPENED_RETRIES (2) times and dropped after that
     (QuicPath::retry_not_opened, only while the path still takes data; the
-    short worker, send_large_short_with and send_stream_with retry, a pipe does
-    not), so a short waits up to 3 s and a stream or large short up to 6 s. It
+    short worker, send_large_short_with, send_stream_with and pipe_stream_with
+    retry, with pipe_stream_with creating a fresh WatchedSource over
+    inbound_handle.chunks() on each attempt so chunk #1 is not lost), so a
+    short waits up to 3 s and a stream, large short, or pipe up to 6 s. It
     never ends MaybeDelivered, since nothing was written. Each attempt is counted
     quic_data_event_stream_limit_full when its open deadline ends the wait
     (a send cancelled earlier, by a teardown or shutdown, is not counted;

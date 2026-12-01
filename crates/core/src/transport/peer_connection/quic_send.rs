@@ -499,7 +499,6 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     let bytes = inbound_handle.total_bytes();
     let quic_fed = inbound_handle.is_quic_fed();
     let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
-    let mut source = WatchedSource::new(inbound_handle.chunks());
     // The source's own gap (5 s for a UDP-fed stream, the source path's gap
     // for a QUIC-fed one, whose chunks also end when its reader does), but no
     // longer than an estimate from below of what this path's receiver waits
@@ -512,24 +511,37 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     let source_gap = inbound_handle
         .fragment_gap_limit()
         .min(route.path().receiver_gap());
-    let deadlines = route
-        .path()
-        .stream_deadlines(bytes)
-        .with_source_gap(source_gap);
-    let outcome = route
-        .path()
-        .send_stream_chunks_bounded(
-            route.clock(),
-            deadlines,
-            stream_id,
-            bytes,
-            metadata.as_deref(),
-            &mut source,
-            progress.as_deref(),
-        )
-        .await;
-    route.note(|| format!("sent a pipe on the path: {outcome:?}"));
-    let stalled = source.stalled();
+    let mut attempt = 0;
+    let (outcome, stalled) = loop {
+        // Fresh reader per attempt: `send_stream_chunks_bounded` consumes
+        // chunk #1 before `open()`, so reusing `source` after
+        // `NotOpened(NoCredit)` would drop chunk #1 and truncate the stream.
+        // `inbound_handle.chunks()` always starts fresh from fragment #1
+        // without reclaiming fragments.
+        let mut source = WatchedSource::new(inbound_handle.chunks());
+        let deadlines = route
+            .path()
+            .stream_deadlines(bytes)
+            .with_source_gap(source_gap);
+        let outcome = route
+            .path()
+            .send_stream_chunks_bounded(
+                route.clock(),
+                deadlines,
+                stream_id,
+                bytes,
+                metadata.as_deref(),
+                &mut source,
+                progress.as_deref(),
+            )
+            .await;
+        route.note(|| format!("sent a pipe on the path: {outcome:?}"));
+        if !route.path().retry_not_opened(&outcome, attempt) {
+            break (outcome, source.stalled());
+        }
+        attempt += 1;
+    };
+    route.path().note_retry_outcome(&outcome, attempt);
     let step = route
         .path()
         .settle(SendKind::Pipe, &outcome, stalled, route.clock().now_nanos());
