@@ -1171,6 +1171,10 @@ impl P2pConnManager {
 
             // Compute delta if we have their summary (uses memoization cache)
             // Track whether we successfully computed a delta vs sent full state
+            let peer_supports_stream_delta = op_manager
+                .ring
+                .connection_manager
+                .supports_stream_delta(peer_addr);
             let (payload, sent_delta) = match (&our_summary, &their_summary) {
                 (Some(ours), Some(theirs)) => {
                     match op_manager
@@ -1178,6 +1182,27 @@ impl P2pConnManager {
                         .compute_delta(op_manager, &key, theirs, ours, new_state.size())
                         .await
                     {
+                        Ok(Some(delta))
+                            if peer_supports_stream_delta
+                                && crate::operations::should_use_streaming(
+                                    op_manager.streaming_threshold,
+                                    delta.as_ref().len(),
+                                )
+                                && (delta.as_ref().len() >= new_state.size()
+                                    || (new_state.size()
+                                        >= super::super::broadcast_queue::LARGE_STATE_LANE_THRESHOLD
+                                        && delta.as_ref().len() >= new_state.size() / 2)) =>
+                        {
+                            // Fall back BEFORE the #5842 `full_state_snapshot` block
+                            // below so the full-state leg gets a paired (state, summary)
+                            // snapshot.
+                            (
+                                crate::message::DeltaOrFullState::FullState(
+                                    new_state.as_ref().to_vec(),
+                                ),
+                                false,
+                            )
+                        }
                         Ok(Some(delta)) => (
                             crate::message::DeltaOrFullState::Delta(delta.as_ref().to_vec()),
                             true,
@@ -1256,28 +1281,10 @@ impl P2pConnManager {
 
             // Save payload size before moving it into the message
             let payload_size = payload.size();
-            let peer_supports_stream_delta = op_manager
+            let peer_supports_stream_delta_now = op_manager
                 .ring
                 .connection_manager
                 .supports_stream_delta(peer_addr);
-            let (payload, sent_delta, payload_size) = if sent_delta
-                && peer_supports_stream_delta
-                && crate::operations::should_use_streaming(
-                    op_manager.streaming_threshold,
-                    payload_size,
-                )
-                && payload_size >= new_state.size()
-            {
-                let full_bytes = new_state.as_ref().to_vec();
-                let len = full_bytes.len();
-                (
-                    crate::message::DeltaOrFullState::FullState(full_bytes),
-                    false,
-                    len,
-                )
-            } else {
-                (payload, sent_delta, payload_size)
-            };
 
             // Check if we should use streaming for large full-state or delta broadcasts
             let use_streaming = match &payload {
@@ -1288,7 +1295,7 @@ impl P2pConnManager {
                     )
                 }
                 crate::message::DeltaOrFullState::Delta(_) => {
-                    peer_supports_stream_delta
+                    peer_supports_stream_delta_now
                         && crate::operations::should_use_streaming(
                             op_manager.streaming_threshold,
                             payload_size,

@@ -42,7 +42,7 @@
 //! second sustained — well above this ceiling.
 //!
 //! [`MIN_BROADCAST_INTERVAL`] defaults to 20ms (≈50/sec) and applies to
-//! the four `BroadcastTo*` opcodes. A broadcast is not a write, it is
+//! the five `BroadcastTo*` opcodes. A broadcast is not a write, it is
 //! the derived fan-out of a write some peer already committed, so its
 //! rate on one pair is a contract's AGGREGATE commit rate rather than
 //! one writer's cadence — see that constant's own doc, which carries the
@@ -233,7 +233,7 @@
 //!   throttle: honest broadcasts were refused, the sender recorded them
 //!   as delivered, and the two peers diverged permanently. Broadcasts
 //!   therefore get their own, still-bounded interval, uniform across the
-//!   four broadcast opcodes so switching opcode gains nothing. The
+//!   five broadcast opcodes so switching opcode gains nothing. The
 //!   sender-side half of the doc's design is still unbuilt, and pacing
 //!   there would reduce these refusals rather than widen the allowance.
 
@@ -1035,7 +1035,7 @@ impl UpdateRateLimiter {
     ) -> RateLimitDecision {
         let now = self.time_source.now();
         // The window this message is measured against. Uniform across the
-        // four broadcast opcodes, so switching opcode gains nothing — see
+        // five broadcast opcodes, so switching opcode gains nothing; see
         // [`UpdateClass`].
         let min_interval = self.interval_for(class);
         let key = (sender, contract);
@@ -1949,7 +1949,7 @@ mod tests {
                 class_at(opcode),
                 "Broadcast",
                 "broadcast opcode `{opcode}` must be charged to the Broadcast \
-                 class — the four broadcast opcodes MUST share one budget so \
+                 class: the five broadcast opcodes MUST share one budget so \
                  switching between them gains nothing (#5510)"
             );
         }

@@ -2099,7 +2099,7 @@ where
                 // each `UpdateClass`, not across all six wire variants —
                 // the pre-#5510 wording said the latter and is no longer
                 // true. The anti-bypass property it protected survives:
-                // the four `BroadcastTo*` opcodes share ONE budget and
+                // the five `BroadcastTo*` opcodes share ONE budget and
                 // the two `RequestUpdate*` opcodes share the other, so
                 // switching opcode gains at most the broadcast class,
                 // which is itself bounded and whose trade-off is written
@@ -2211,8 +2211,8 @@ where
                 }
 
                 // Which budget this message is charged against (#5510).
-                // Matched exhaustively, and the four broadcast opcodes map
-                // to ONE class so switching between them gains nothing —
+                // Matched exhaustively, and the five broadcast opcodes map
+                // to ONE class so switching between them gains nothing:
                 // see `crate::ring::update_rate_limit::UpdateClass`. A new
                 // UPDATE wire variant will fail to compile here, which is
                 // the point: it must be classified deliberately rather
@@ -2319,7 +2319,7 @@ where
                             // #5510: a dropped BROADCAST needs a repair; a
                             // dropped REQUEST does not.
                             //
-                            // For the four `BroadcastTo*` variants the sender
+                            // For the five `BroadcastTo*` variants the sender
                             // has ALREADY cached its own summary as ours
                             // (`broadcast_queue.rs::record_delivery_to_interest`
                             // refreshes on a local enqueue, not on a receiver
@@ -2623,7 +2623,7 @@ where
                         }
                         return Ok(());
                     }
-                    // #5147. These two arms are the ONLY places a target list
+                    // #5147. These three arms are the ONLY places a target list
                     // is honored, and that is the security rule rather than an
                     // implementation detail: the list is trusted solely because
                     // it arrived on the message that delivered the payload, so

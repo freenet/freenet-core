@@ -730,7 +730,7 @@ pub(crate) async fn start_relay_request_update(
     // Note: the per-(sender, contract) rate limit is applied at the wire
     // dispatch site in `node.rs`, before this driver, with a separate budget
     // per `UpdateClass`: the two `RequestUpdate*` opcodes share the Request
-    // class and the four `BroadcastTo*` opcodes the Broadcast class.
+    // class and the five `BroadcastTo*` opcodes the Broadcast class.
     // Rejected messages never reach this driver.
 
     if request_already_relayed(&op_manager, incoming_tx, &key, sender_addr) {
@@ -1143,6 +1143,7 @@ async fn run_relay_broadcast_to(
         sender_summary_bytes,
         sender_addr,
         covered,
+        false,
     )
     .await
     {
@@ -2044,6 +2045,7 @@ async fn drive_relay_broadcast_to(
     sender_summary_bytes: Vec<u8>,
     sender_addr: SocketAddr,
     covered: crate::ring::broadcast_coverage::CoveredPeers,
+    is_streaming: bool,
 ) -> Result<(), OpError> {
     let self_location = op_manager.ring.connection_manager.own_location();
 
@@ -2061,54 +2063,35 @@ async fn drive_relay_broadcast_to(
     // summary is empty — see `seed_sender_summary_from_broadcast`.
     seed_sender_summary_from_broadcast(op_manager, &key, &sender_summary_bytes, sender_addr);
 
-    let (update_data, payload_bytes) = match &payload {
+    let (is_delta, payload_bytes) = match payload {
         DeltaOrFullState::Delta(bytes) => {
             tracing::debug!(
                 contract = %key,
                 delta_size = bytes.len(),
+                is_streaming,
                 "UPDATE relay: received delta broadcast"
             );
-            (
-                UpdateData::Delta(StateDelta::from(bytes.clone())),
-                bytes.clone(),
-            )
+            (true, bytes)
         }
         DeltaOrFullState::FullState(bytes) => {
             tracing::debug!(
                 contract = %key,
                 state_size = bytes.len(),
+                is_streaming,
                 "UPDATE relay: received full state broadcast"
             );
-            (UpdateData::State(State::from(bytes.clone())), bytes.clone())
+            (false, bytes)
         }
     };
-    let is_delta = matches!(payload, DeltaOrFullState::Delta(_));
     let mut receiver_terminal = op_manager
         .payload_mix
         .receiver_terminal_guard(is_delta, payload_bytes.len());
-    let state_for_telemetry = WrappedState::from(payload_bytes.clone());
 
-    // ── Step 2: telemetry — broadcast received ─────────────────────────────
-    if let Some(requester_pkl) = op_manager
-        .ring
-        .connection_manager
-        .get_peer_by_addr(sender_addr)
-    {
-        if let Some(event) = NetEventLog::update_broadcast_received(
-            &incoming_tx,
-            &op_manager.ring,
-            key,
-            requester_pkl,
-            state_for_telemetry.clone(),
-        ) {
-            op_manager.ring.register_events(Either::Left(event)).await;
-        }
-    }
-
-    // ── Step 3: dedup cache (BEFORE merge) ────────────────────────────────
+    // ── Step 2: dedup cache (BEFORE telemetry clone & merge) ──────────────
     //
-    // Mirrors update.rs:670-694. MUST run before update_contract — a missed
-    // dedup re-runs WASM merge for every duplicate broadcast.
+    // Mirrors update.rs:670-694 and apply_streaming_broadcast. MUST run before
+    // update_contract and before allocating telemetry clones, so duplicate
+    // multi-MB streamed deltas never trigger extra full-buffer copies or WASM merges.
     if op_manager.broadcast_dedup_cache.check_and_insert(
         &key,
         &payload_bytes,
@@ -2130,12 +2113,13 @@ async fn drive_relay_broadcast_to(
             key,
             sender_addr,
             dup_hash,
-            false,
+            is_streaming,
         );
         tracing::debug!(
             tx = %incoming_tx,
             %key,
-            "UPDATE relay: BroadcastTo skipped — duplicate payload (dedup hit)"
+            is_streaming,
+            "UPDATE relay: BroadcastTo skipped (duplicate payload, dedup hit)"
         );
         return Ok(());
     }
@@ -2173,11 +2157,12 @@ async fn drive_relay_broadcast_to(
             key,
             sender_addr,
             applied_dup_hash,
-            false,
+            is_streaming,
         );
         tracing::debug!(
             tx = %incoming_tx,
             %key,
+            is_streaming,
             "UPDATE relay: BroadcastTo skipped, payload already merged into local state"
         );
         return Ok(());
@@ -2230,11 +2215,35 @@ async fn drive_relay_broadcast_to(
                 tx = %incoming_tx,
                 %key,
                 ?decision,
-                "UPDATE relay: BroadcastTo merge skipped — contract in merge-failure backoff"
+                "UPDATE relay: BroadcastTo merge skipped (contract in merge-failure backoff)"
             );
             return Ok(());
         }
     }
+
+    // ── Step 3c: telemetry (broadcast received, only after skip gates) ────
+    let state_for_telemetry = WrappedState::from(payload_bytes.clone());
+    if let Some(requester_pkl) = op_manager
+        .ring
+        .connection_manager
+        .get_peer_by_addr(sender_addr)
+    {
+        if let Some(event) = NetEventLog::update_broadcast_received(
+            &incoming_tx,
+            &op_manager.ring,
+            key,
+            requester_pkl,
+            state_for_telemetry.clone(),
+        ) {
+            op_manager.ring.register_events(Either::Left(event)).await;
+        }
+    }
+
+    let update_data = if is_delta {
+        UpdateData::Delta(StateDelta::from(payload_bytes))
+    } else {
+        UpdateData::State(State::from(payload_bytes))
+    };
 
     // ── Step 4: apply broadcast via WASM merge ────────────────────────────
     let update_result = super::update_contract(
@@ -3055,8 +3064,15 @@ async fn drive_relay_request_update_streaming(
     Ok(())
 }
 
-/// Inner driver for `BroadcastToStreaming`. Mirrors the legacy
-/// handler at `update.rs:1073-1366`:
+/// Maximum serialized size of a `BroadcastStreamingPayload` stream (full state
+/// or delta up to `MAX_STATE_SIZE`, plus sender summary up to `MAX_STATE_SIZE`,
+/// plus framing margin). Prevents a malicious peer from pushing a 158 MiB
+/// transport stream into broadcast assembly.
+const MAX_BROADCAST_STREAM_BYTES: u64 =
+    (2 * crate::wasm_runtime::MAX_STATE_SIZE + 1024 * 1024) as u64;
+
+/// Inner driver for `BroadcastToStreaming`, `BroadcastToStreamingV2`, and
+/// `BroadcastToDeltaStreaming`. Mirrors the legacy handler at `update.rs:1073-1366`:
 ///
 /// 1. Claim inbound stream.
 /// 2. Assemble stream.
@@ -3081,15 +3097,50 @@ async fn drive_relay_broadcast_to_streaming(
     is_delta: bool,
 ) -> Result<(), OpError> {
     use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
+    use bincode::Options as _;
 
     tracing::info!(
         tx = %incoming_tx,
         contract = %key,
         %stream_id,
         total_size,
+        is_delta,
         sender = %sender_addr,
         "UPDATE relay (driver streaming): processing BroadcastToStreaming"
     );
+
+    // Reject unhosted contracts BEFORE claiming or assembling the stream so a
+    // peer cannot force multi-MB stream assembly for contracts we do not host.
+    if !op_manager.ring.may_merge_relayed_update(&key) {
+        op_manager
+            .orphan_stream_registry()
+            .abandon_claim(sender_addr, stream_id);
+        count_receiver_skip(
+            op_manager,
+            &key,
+            super::propagation_stats::PropagationEvent::RxNotHosted,
+        );
+        return Ok(());
+    }
+
+    // Validate advertised `total_size` BEFORE claiming the stream so a peer
+    // cannot force a 158 MiB stream allocation.
+    if total_size == 0 || total_size > MAX_BROADCAST_STREAM_BYTES {
+        op_manager
+            .orphan_stream_registry()
+            .abandon_claim(sender_addr, stream_id);
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            total_size,
+            is_delta,
+            max_bytes = MAX_BROADCAST_STREAM_BYTES,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): rejecting invalid advertised total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
 
     // Step 1: claim stream.
     let stream_handle = match op_manager
@@ -3102,7 +3153,8 @@ async fn drive_relay_broadcast_to_streaming(
             tracing::debug!(
                 tx = %incoming_tx,
                 %stream_id,
-                "UPDATE relay (driver streaming): BroadcastToStreaming skipped — stream already claimed (dedup)"
+                is_delta,
+                "UPDATE relay (driver streaming): BroadcastToStreaming skipped (stream already claimed)"
             );
             return Ok(());
         }
@@ -3110,6 +3162,7 @@ async fn drive_relay_broadcast_to_streaming(
             tracing::error!(
                 tx = %incoming_tx,
                 %stream_id,
+                is_delta,
                 error = %e,
                 "UPDATE relay (driver streaming): failed to claim stream from orphan registry (broadcast)"
             );
@@ -3117,7 +3170,28 @@ async fn drive_relay_broadcast_to_streaming(
         }
     };
 
-    // Step 2: assemble stream.
+    // Verify transport stream length BEFORE awaiting assembly so a peer cannot
+    // advertise a small `total_size` in the control header while streaming up
+    // to `MAX_STREAM_TOTAL_BYTES` (~158 MiB) on `stream_id`.
+    let handle_bytes = stream_handle.total_bytes();
+    if handle_bytes != total_size || handle_bytes > MAX_BROADCAST_STREAM_BYTES {
+        stream_handle.cancel();
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            handle_bytes,
+            advertised = total_size,
+            is_delta,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): stream length mismatches advertised total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
+    // Step 2: assemble stream, then drop `stream_handle` immediately so the
+    // transport buffer and connection `InboundStreamBudget` charge are freed
+    // before deserialization and WASM merge.
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => {
             tracing::debug!(
@@ -3125,6 +3199,7 @@ async fn drive_relay_broadcast_to_streaming(
                 %stream_id,
                 assembled_size = data.len(),
                 expected_size = total_size,
+                is_delta,
                 "UPDATE relay (driver streaming): stream assembled (broadcast)"
             );
             data
@@ -3133,30 +3208,73 @@ async fn drive_relay_broadcast_to_streaming(
             tracing::error!(
                 tx = %incoming_tx,
                 %stream_id,
+                is_delta,
                 error = %e,
                 "UPDATE relay (driver streaming): failed to assemble stream (broadcast)"
             );
             return Err(OpError::StreamCancelled);
         }
     };
+    drop(stream_handle);
 
-    // Step 3: deserialize payload.
-    let payload: BroadcastStreamingPayload = match bincode::deserialize(&stream_data) {
+    if stream_data.len() as u64 != total_size {
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            assembled = stream_data.len(),
+            advertised = total_size,
+            is_delta,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): assembled stream length mismatches total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
+    // Step 3: bounded bincode deserialize, then drop `stream_data` immediately
+    // so the raw wire buffer is not retained on this async frame across merge.
+    let payload: BroadcastStreamingPayload = match bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(stream_data.len() as u64)
+        .deserialize(&stream_data)
+    {
         Ok(p) => p,
         Err(e) => {
             tracing::error!(
                 tx = %incoming_tx,
+                is_delta,
                 error = %e,
                 "UPDATE relay (driver streaming): failed to deserialize BroadcastStreamingPayload"
             );
             return Err(OpError::invalid_transition(incoming_tx));
         }
     };
+    drop(stream_data);
 
     let BroadcastStreamingPayload {
         state_bytes,
         sender_summary_bytes,
     } = payload;
+
+    // Enforce `MAX_STATE_SIZE` on both inner payloads before delegating so an
+    // oversized delta or summary cannot enter dedup/summary cloning or WASM.
+    if state_bytes.len() > crate::wasm_runtime::MAX_STATE_SIZE
+        || sender_summary_bytes.len() > crate::wasm_runtime::MAX_STATE_SIZE
+    {
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            payload_bytes = state_bytes.len(),
+            summary_bytes = sender_summary_bytes.len(),
+            limit_bytes = crate::wasm_runtime::MAX_STATE_SIZE,
+            is_delta,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): rejecting oversized inner broadcast payload"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
 
     if is_delta {
         drive_relay_broadcast_to(
@@ -3167,6 +3285,7 @@ async fn drive_relay_broadcast_to_streaming(
             sender_summary_bytes,
             sender_addr,
             covered,
+            true,
         )
         .await
     } else {
@@ -4299,6 +4418,10 @@ mod tests {
                 !driver_src.contains("BroadcastToStreaming"),
                 "{driver_name} (slice A) must not reference BroadcastToStreaming"
             );
+            assert!(
+                !driver_src.contains("BroadcastToDeltaStreaming"),
+                "{driver_name} (slice A) must not reference BroadcastToDeltaStreaming"
+            );
         }
     }
 
@@ -4753,6 +4876,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -4779,6 +4903,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -4908,6 +5033,7 @@ mod tests {
                 Vec::new(),
                 sender_addr,
                 crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
             )
             .await;
             // The stand-in handler answers queue-full; only the pre-merge
@@ -4920,6 +5046,7 @@ mod tests {
                 Vec::new(),
                 sender_addr,
                 crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
             )
             .await;
             // The stand-in handler answers queue-full; only the pre-merge
@@ -5058,6 +5185,7 @@ mod tests {
                     Vec::new(),
                     sender_addr,
                     crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                    false,
                 )
                 .await;
             }
@@ -5271,9 +5399,14 @@ mod tests {
 
     /// Receiver-side end-to-end test for `UpdateMsg::BroadcastToDeltaStreaming`:
     /// assembles a streamed `BroadcastStreamingPayload` from `orphan_stream_registry`
-    /// with `is_delta = true` and verifies it delegates to `drive_relay_broadcast_to`
-    /// as `UpdateData::Delta` (not `UpdateData::State`), proven both by a clean
-    /// delta apply and by `DeltaOutcome::ExecReject` rejecting delta but not full state.
+    /// with `is_delta = true` and verifies:
+    /// 1. Clean apply reaches the handler as `UpdateData::Delta`, caches
+    ///    `sender_summary_bytes` in `interest_manager`, and preserves non-empty
+    ///    `CoveredPeers` in `broadcast_coverage`.
+    /// 2. Under `DeltaOutcome::ExecReject`, `is_delta = true` fails, arms
+    ///    `delta_incompat` on the tripping strike, while a counterfactual
+    ///    `is_delta = false` on the same node succeeds (proving delta vs full
+    ///    distinction is non-vacuous).
     #[tokio::test]
     async fn drive_relay_broadcast_to_streaming_delta_applies_as_delta() {
         use std::sync::atomic::Ordering;
@@ -5306,7 +5439,8 @@ mod tests {
             (sid, wire_payload.len() as u64)
         };
 
-        // 1. Clean apply: `is_delta = true` reaches the contract handler as Delta.
+        // 1. Clean apply: `is_delta = true` reaches the contract handler as Delta,
+        //    seeds `sender_summary_bytes`, and propagates non-empty `CoveredPeers`.
         let (op_manager, _rx, update_queries, _guard) =
             build_broadcast_test_node("stream-delta-rx-ok", DeltaOutcome::Success).await;
         let key = ContractKey::from_id_and_code(
@@ -5314,35 +5448,72 @@ mod tests {
             CodeHash::new([72u8; 32]),
         );
         host_for_test(&op_manager, key);
-        let sender_addr: SocketAddr = "127.0.0.1:12371".parse().unwrap();
+        let (sender_addr, sender_pk) = connect_test_peer(&op_manager, 12371, 0.3);
+        let (_other_addr, other_pk) = connect_test_peer(&op_manager, 12372, 0.6);
+        op_manager.neighbor_hosting.handle_message(
+            &other_pk.0,
+            crate::message::NeighborHostingMessage::HostingAnnounce {
+                added: vec![*key.id()],
+                removed: vec![],
+                is_response: true,
+            },
+        );
+        let tx = Transaction::new::<UpdateMsg>();
+        let covered = crate::ring::broadcast_coverage::CoveredPeers::from_targets(
+            &tx,
+            [&other_pk.0].into_iter(),
+        );
+        let sender_summary = vec![0xAA; 16];
         let (sid, total_size) = register_payload(
             &op_manager,
             sender_addr,
             vec![0xD2u8; 80 * 1024],
-            vec![0xAA; 16],
+            sender_summary.clone(),
         );
         drive_relay_broadcast_to_streaming(
             &op_manager,
-            Transaction::new::<UpdateMsg>(),
+            tx,
             key,
             sid,
             total_size,
             sender_addr,
-            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            covered,
             true,
         )
         .await
         .expect("streamed delta broadcast should apply cleanly");
         assert_eq!(update_queries.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            op_manager
+                .interest_manager
+                .get_peer_summary(&key, &sender_pk),
+            Some(StateSummary::from(sender_summary)),
+            "streamed delta must seed sender_summary_bytes into interest_manager"
+        );
+        let origin = op_manager.broadcast_coverage.take(key.id());
+        assert!(
+            origin.covers(&other_pk.0),
+            "streamed delta must propagate non-empty CoveredPeers into broadcast_coverage"
+        );
 
         // 2. Non-vacuity proof: under `DeltaOutcome::ExecReject`, the stand-in
         //    handler rejects ONLY `UpdateData::Delta` (and succeeds full state).
         //    Running `is_delta = true` must trip the delta rejection path and
-        //    record `delta_incompat` failure (which full-state apply never does).
+        //    arm `delta_incompat`, while counterfactual `is_delta = false` succeeds.
         let (op_rej, _rx_rej, queries_rej, _guard_rej) =
             build_broadcast_test_node("stream-delta-rx-rej", DeltaOutcome::ExecReject).await;
         host_for_test(&op_rej, key);
-        let sender_rej: SocketAddr = "127.0.0.1:12372".parse().unwrap();
+        let sender_rej: SocketAddr = "127.0.0.1:12373".parse().unwrap();
+        for _ in 0..(crate::ring::delta_incompat::INCOMPAT_TRIP_THRESHOLD - 1) {
+            op_rej
+                .ring
+                .delta_incompat
+                .note_delta_apply_failed(*key.id());
+        }
+        assert!(
+            !op_rej.ring.delta_incompat.deltas_suppressed_peek(key.id()),
+            "precondition: delta_incompat not yet armed before tripping strike"
+        );
         let (sid_rej, total_rej) =
             register_payload(&op_rej, sender_rej, vec![0xD3u8; 80 * 1024], vec![0xBB; 16]);
         let res = drive_relay_broadcast_to_streaming(
@@ -5361,6 +5532,291 @@ mod tests {
             "is_delta = true must pass UpdateData::Delta to handler (which rejects under ExecReject)"
         );
         assert_eq!(queries_rej.load(Ordering::Relaxed), 1);
+        assert!(
+            op_rej.ring.delta_incompat.deltas_suppressed_peek(key.id()),
+            "rejected streamed delta must record local delta_incompat strike"
+        );
+
+        // Counterfactual: `is_delta = false` on the same ExecReject node succeeds.
+        let (sid_full, total_full) =
+            register_payload(&op_rej, sender_rej, vec![0xF4u8; 80 * 1024], vec![0xCC; 16]);
+        drive_relay_broadcast_to_streaming(
+            &op_rej,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_full,
+            total_full,
+            sender_rej,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await
+        .expect("counterfactual is_delta = false must apply as full state and succeed");
+        assert_eq!(queries_rej.load(Ordering::Relaxed), 2);
+    }
+
+    /// Receiver-side DoS bounds for `drive_relay_broadcast_to_streaming`:
+    /// 1. Unhosted contract (`!may_merge_relayed_update`) skips immediately
+    ///    without waiting for or assembling a stream.
+    /// 2. `total_size == 0` and `total_size > MAX_BROADCAST_STREAM_BYTES` reject
+    ///    immediately without invoking WASM.
+    /// 3. Header `total_size` mismatching `stream_handle.total_bytes()` cancels
+    ///    the stream handle and rejects before `assemble()`.
+    /// 4. Inner `state_bytes.len() > MAX_STATE_SIZE` rejects before WASM
+    ///    (`update_queries == 0`).
+    #[tokio::test]
+    async fn drive_relay_broadcast_to_streaming_enforces_receiver_dos_bounds() {
+        use std::sync::atomic::Ordering;
+
+        let (op_manager, _rx, update_queries, _guard) =
+            build_broadcast_test_node("stream-delta-dos", DeltaOutcome::Success).await;
+        let hosted_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([73u8; 32]),
+            CodeHash::new([74u8; 32]),
+        );
+        let unhosted_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([75u8; 32]),
+            CodeHash::new([76u8; 32]),
+        );
+        host_for_test(&op_manager, hosted_key);
+        let sender_addr: SocketAddr = "127.0.0.1:12374".parse().unwrap();
+
+        // 1. Unhosted contract returns Ok immediately without touching orphan registry or WASM.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            drive_relay_broadcast_to_streaming(
+                &op_manager,
+                Transaction::new::<UpdateMsg>(),
+                unhosted_key,
+                crate::transport::peer_connection::StreamId::next(),
+                128 * 1024,
+                sender_addr,
+                crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                true,
+            ),
+        )
+        .await
+        .expect("unhosted contract must exit immediately, not wait for stream")
+        .expect("unhosted skip returns Ok");
+        assert_eq!(update_queries.load(Ordering::Relaxed), 0);
+
+        // 2a. total_size == 0 rejected before stream wait.
+        let res_zero = drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            hosted_key,
+            crate::transport::peer_connection::StreamId::next(),
+            0,
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await;
+        assert!(res_zero.is_err(), "total_size == 0 must be rejected");
+
+        // 2b. total_size > MAX_BROADCAST_STREAM_BYTES rejected before stream wait.
+        let res_over = drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            hosted_key,
+            crate::transport::peer_connection::StreamId::next(),
+            MAX_BROADCAST_STREAM_BYTES + 1,
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await;
+        assert!(
+            res_over.is_err(),
+            "total_size > MAX_BROADCAST_STREAM_BYTES must be rejected"
+        );
+
+        // 3. StreamHandle total_bytes != header total_size cancels the handle.
+        let sid_mismatch = crate::transport::peer_connection::StreamId::next();
+        let handle_mismatch =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_mismatch, 1024);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_mismatch,
+            handle_mismatch.clone(),
+        );
+        let res_mismatch = drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            hosted_key,
+            sid_mismatch,
+            2048,
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await;
+        assert!(
+            res_mismatch.is_err(),
+            "mismatched stream_handle.total_bytes() must be rejected"
+        );
+        assert!(
+            handle_mismatch.is_cancelled(),
+            "mismatched stream handle must be cancelled to release inbound budget"
+        );
+
+        // 4. Inner state_bytes.len() > MAX_STATE_SIZE rejected before WASM.
+        let oversized_wire = bincode::serialize(&BroadcastStreamingPayload {
+            state_bytes: vec![0xE1u8; crate::wasm_runtime::MAX_STATE_SIZE + 1],
+            sender_summary_bytes: Vec::new(),
+        })
+        .expect("serialize oversized payload");
+        let sid_oversized = crate::transport::peer_connection::StreamId::next();
+        let handle_oversized = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid_oversized,
+            oversized_wire.len() as u64,
+        );
+        let chunk_size = crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        for (i, chunk) in oversized_wire.chunks(chunk_size).enumerate() {
+            handle_oversized
+                .push_fragment((i + 1) as u32, bytes::Bytes::copy_from_slice(chunk))
+                .expect("push fragment");
+        }
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_oversized,
+            handle_oversized,
+        );
+        let res_inner = drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            hosted_key,
+            sid_oversized,
+            oversized_wire.len() as u64,
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await;
+        assert!(
+            res_inner.is_err(),
+            "inner state_bytes > MAX_STATE_SIZE must be rejected before WASM"
+        );
+        assert_eq!(
+            update_queries.load(Ordering::Relaxed),
+            0,
+            "none of the rejected DoS inputs may invoke WASM"
+        );
+    }
+
+    /// Plumtree eager-tree duplicate pruning for streamed deltas:
+    /// because `drive_relay_broadcast_to_streaming(..., is_delta = true)` passes
+    /// `is_streaming = true` into `drive_relay_broadcast_to`, the FIRST duplicate
+    /// streamed delta from a second peer emits `UpdateMsg::BroadcastPrune`
+    /// (matching streaming threshold 1 rather than inline streak 2).
+    #[tokio::test]
+    async fn drive_relay_broadcast_to_streaming_delta_prunes_on_first_duplicate() {
+        let (op_manager, mut notification_rx, _queries, _guard) =
+            build_broadcast_test_node("stream-delta-prune", DeltaOutcome::Success).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([77u8; 32]),
+            CodeHash::new([78u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let (addr_a, pk_a) = connect_test_peer(&op_manager, 12375, 0.2);
+        let (addr_b, pk_b) = connect_test_peer(&op_manager, 12376, 0.7);
+        for (addr, pk) in [(addr_a, &pk_a), (addr_b, &pk_b)] {
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(addr, Some(crate::node::PLUMTREE_MIN_VERSION));
+            op_manager.neighbor_hosting.handle_message(
+                &pk.0,
+                crate::message::NeighborHostingMessage::HostingAnnounce {
+                    added: vec![*key.id()],
+                    removed: vec![],
+                    is_response: true,
+                },
+            );
+        }
+
+        let register_delta = |sender: SocketAddr, delta: Vec<u8>| {
+            let wire = bincode::serialize(&BroadcastStreamingPayload {
+                state_bytes: delta,
+                sender_summary_bytes: vec![0xAA; 8],
+            })
+            .expect("serialize");
+            let sid = crate::transport::peer_connection::StreamId::next();
+            let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                sid,
+                wire.len() as u64,
+            );
+            let chunk_size =
+                crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+            for (i, chunk) in wire.chunks(chunk_size).enumerate() {
+                handle
+                    .push_fragment((i + 1) as u32, bytes::Bytes::copy_from_slice(chunk))
+                    .expect("push fragment");
+            }
+            op_manager
+                .orphan_stream_registry()
+                .register_test_orphan(sender, sid, handle);
+            (sid, wire.len() as u64)
+        };
+
+        let delta = vec![0xD5u8; 80 * 1024];
+        // First delivery from peer A installs the payload into dedup cache.
+        let (sid_a, len_a) = register_delta(addr_a, delta.clone());
+        drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_a,
+            len_a,
+            addr_a,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await
+        .expect("first streamed delta from peer A applies");
+
+        // Drain any non-prune notifications from the first apply.
+        while notification_rx.notifications_receiver.try_recv().is_ok() {}
+
+        // First duplicate of the exact same streamed delta from peer B:
+        // must immediately emit BroadcastPrune to addr_b (streaming threshold = 1).
+        let (sid_b, len_b) = register_delta(addr_b, delta);
+        drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_b,
+            len_b,
+            addr_b,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await
+        .expect("duplicate streamed delta returns Ok after dedup skip");
+
+        let mut saw_prune_to_b = false;
+        while let Ok(ev) = notification_rx.notifications_receiver.try_recv() {
+            if let either::Either::Right(crate::message::NodeEvent::SendNetMessage {
+                target,
+                msg,
+            }) = ev
+            {
+                if target == addr_b
+                    && matches!(
+                        *msg,
+                        crate::message::NetMessage::V1(crate::message::NetMessageV1::Update(
+                            UpdateMsg::BroadcastPrune { key: k, .. }
+                        )) if k == key
+                    )
+                {
+                    saw_prune_to_b = true;
+                }
+            }
+        }
+        assert!(
+            saw_prune_to_b,
+            "first duplicate streamed delta from peer B must emit BroadcastPrune (is_streaming = true)"
+        );
     }
 
     /// Applied-payload record, behaviour on both receive drivers: a payload
@@ -5392,6 +5848,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await
         .expect("skip returns Ok");
@@ -5410,6 +5867,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await
         .expect("merge");
@@ -5580,6 +6038,7 @@ mod tests {
             Vec::new(),
             "127.0.0.1:12400".parse().unwrap(),
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await
         .expect("broadcast delivery");
@@ -5810,6 +6269,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(r.is_err(), "the stand-in handler must reject the delta");
@@ -5842,6 +6302,7 @@ mod tests {
             Vec::new(),
             qf_sender,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -5894,6 +6355,7 @@ mod tests {
                 Vec::new(),
                 sender,
                 crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
             )
             .await;
             assert!(r.is_err(), "each poison delta must fail the merge");
@@ -5915,6 +6377,7 @@ mod tests {
             Vec::new(),
             sender,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -5963,6 +6426,7 @@ mod tests {
                 Vec::new(),
                 sender,
                 crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
             )
             .await;
             // Pin the PREMISE: these two must actually fail, or the backoff
@@ -5983,6 +6447,7 @@ mod tests {
             Vec::new(),
             sender,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -6001,6 +6466,7 @@ mod tests {
             Vec::new(),
             sender,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -6020,6 +6486,7 @@ mod tests {
             Vec::new(),
             sender,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(r.is_ok());
@@ -6060,6 +6527,7 @@ mod tests {
                 Vec::new(),
                 sender_a,
                 crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
             )
             .await;
             // Pin the PREMISE: A must actually fail 3 times, or it never trips
@@ -6085,6 +6553,7 @@ mod tests {
             Vec::new(),
             sender_a,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(ra.is_ok(), "A's suppressed broadcast completes Ok");
@@ -6105,6 +6574,7 @@ mod tests {
             Vec::new(),
             sender_b,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         let _ = drain_resync_targets(&mut notification_rx, key);
@@ -6147,6 +6617,7 @@ mod tests {
                 Vec::new(),
                 sender,
                 crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
             )
             .await;
             // Pin the PREMISE: every one of the five must be a queue-full
@@ -6203,6 +6674,7 @@ mod tests {
                 Vec::new(),
                 sender,
                 crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
             )
             .await;
             // Pin the PREMISE: each sender's delta must actually hit queue-full,
@@ -6460,6 +6932,7 @@ mod tests {
                 Vec::new(),
                 sender_b,
                 crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
             )
             .await;
             assert!(
@@ -6492,6 +6965,7 @@ mod tests {
             Vec::new(),
             sender_b,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         let _ = drain_resync_targets(&mut notification_rx, key);
@@ -6951,6 +7425,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -7034,6 +7509,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -7112,6 +7588,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
@@ -7202,6 +7679,7 @@ mod tests {
             Vec::new(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
         )
         .await;
         assert!(
