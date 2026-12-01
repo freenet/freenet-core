@@ -769,7 +769,11 @@ impl QuicEndpoint {
     /// joiners' server configuration once ([`QuicIdentity::server_tls_proven`],
     /// stateless, so one serves every join). Whether it took effect (once per
     /// endpoint; not if that configuration cannot be built).
-    pub(crate) fn enable_gateway_admission<T: TimeSource>(&self, time: T) -> bool {
+    pub(crate) fn enable_gateway_admission<T: TimeSource>(
+        &self,
+        time: T,
+        ramp: Arc<super::ramp::RestartRamp>,
+    ) -> bool {
         let tls = match self.identity.server_tls_proven() {
             Ok(tls) => tls,
             Err(error) => {
@@ -780,7 +784,7 @@ impl QuicEndpoint {
         let mut config = (*self.server).clone();
         config.crypto = Arc::new(tls);
         let gate = GatewayAdmission {
-            decisions: admission::Admission::new(move || time.now_nanos()),
+            decisions: admission::Admission::new(move || time.now_nanos(), ramp),
             config: Arc::new(config),
         };
         self.admission.set(gate).is_ok() && self.sources.enable_unknown_source_lane()
@@ -1219,7 +1223,7 @@ impl EndpointCore {
 
     /// Decide a gateway native-join attempt (from a source without an active
     /// expected-client permit), in order: Retry, the per-address and global
-    /// limits, the joiner cap charge, and the allow-set. Every outcome is
+    /// limits, the native restart ramp, the joiner cap charge, and the allow-set. Every outcome is
     /// counted; `Some` only for an admitted joiner.
     fn admit(&self, gate: &GatewayAdmission, incoming: quinn::Incoming) -> Option<JoinerIncoming> {
         use crate::transport::metrics::GatewayAdmission as Outcome;
@@ -1240,7 +1244,8 @@ impl EndpointCore {
             }
             Err(
                 refusal @ (admission::Refusal::ThrottledAddress
-                | admission::Refusal::ThrottledGlobal),
+                | admission::Refusal::ThrottledGlobal
+                | admission::Refusal::ThrottledRamp),
             ) => {
                 super::TRANSPORT_METRICS.record_gateway_admission(refusal.outcome());
                 incoming.ignore();

@@ -1525,11 +1525,11 @@ async fn test_try_send_nat_traversal_never_blocks_when_full() {
 
 #[test]
 fn test_gateway_connection_rate_limiter() {
-    use super::{
-        GW_RAMP_PHASE1_DURATION, GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_DURATION, GW_RAMP_PHASE2_RATE,
-        GatewayConnectionRateLimiter,
-    };
+    use super::GatewayConnectionRateLimiter;
     use crate::simulation::VirtualTime;
+    use crate::transport::ramp::{
+        GW_RAMP_PHASE1_DURATION, GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_DURATION, GW_RAMP_PHASE2_RATE,
+    };
     use std::time::Duration;
 
     let time = VirtualTime::new();
@@ -1606,8 +1606,9 @@ fn test_gateway_connection_rate_limiter() {
 /// real-driven half, pure-real fails the virtual-driven half.
 #[test]
 fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
-    use super::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE, GatewayConnectionRateLimiter};
+    use super::GatewayConnectionRateLimiter;
     use crate::simulation::VirtualTime;
+    use crate::transport::ramp::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE};
     use std::time::Duration;
 
     // Drives the ramp through phase 1 -> reset -> phase 2 by advancing only the

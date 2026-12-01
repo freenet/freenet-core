@@ -182,6 +182,7 @@ use super::{
 use crate::simulation::{RealTime, TimeSource, VirtualTime};
 use crate::transport::in_memory_socket::get_socket_virtual_time;
 use crate::transport::metrics::NatAttemptOrigin;
+use crate::transport::ramp::{RestartRamp, gw_ramp_rate};
 use stray_intro::RecentTraversalFailures;
 
 // Constants for interval increase
@@ -206,21 +207,8 @@ const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// Allows in-flight packets to drain without triggering asymmetric decryption.
 const RECENTLY_CLOSED_DURATION: Duration = Duration::from_secs(2);
 
-/// Gateway connection acceptance rate limiting after restart.
-///
-/// When a gateway restarts, all connected peers detect their connections are dead
-/// and attempt to reconnect simultaneously ("thundering herd"). This overwhelms
-/// the inbound channel buffers for inter-gateway links, triggering packet drops
-/// that can cascade into a non-recovering overflow loop.
-///
-/// The rate limiter gradually increases the connection acceptance rate:
-/// - Phase 1 (0-30s):   max 5 new connections/second
-/// - Phase 2 (30s-2m):  max 20 new connections/second
-/// - Phase 3 (>2m):     unlimited
-const GW_RAMP_PHASE1_DURATION: Duration = Duration::from_secs(30);
-const GW_RAMP_PHASE2_DURATION: Duration = Duration::from_secs(120);
-const GW_RAMP_PHASE1_RATE: u64 = 5;
-const GW_RAMP_PHASE2_RATE: u64 = 20;
+// Gateway restart join ramp: the constants, `gw_ramp_rate` and the native
+// path's own ramp are in `super::ramp`.
 
 /// Duration to keep outdated peer entries before cleanup.
 /// Peers with incompatible protocol versions are ignored for this duration.
@@ -492,12 +480,19 @@ pub(super) async fn bind_udp_listener<S: Socket>(
     // listener). On a non-gateway, or with admission off, the only additions
     // are an idle queue and its poll, one atomic load per datagram from a
     // source not on the allow-set, and counters that stay 0.
+    // The native path's restart join ramp starts here, at bind, and is the
+    // one every rebuilt endpoint uses (`ramp::RestartRamp`).
+    let native_ramp = match quic_virtual_time.clone() {
+        Some(clock) => RestartRamp::on(clock),
+        None => RestartRamp::on(RealTime::new()),
+    };
     admit_native_joins_if_on(
         quic_endpoint.as_ref(),
         is_gateway,
         admits_native,
         bind_addr,
         quic_virtual_time.clone(),
+        &native_ramp,
     );
     // What a node that rebuilds its endpoint when it dies (`quic::rebuild`)
     // builds in place of the dead one: the same build, on this socket.
@@ -513,6 +508,7 @@ pub(super) async fn bind_udp_listener<S: Socket>(
                 admits_native,
                 settings,
                 quic_virtual_time.clone(),
+                native_ramp.clone(),
             )
         });
 
@@ -561,12 +557,13 @@ fn admit_native_joins_if_on(
     allows_native: bool,
     bind_addr: SocketAddr,
     quic_virtual_time: Option<VirtualTime>,
+    ramp: &Arc<RestartRamp>,
 ) {
     if let Some(endpoint) = endpoint.filter(|_| allows_native) {
         if super::quic::admission::enabled_at(is_gateway, bind_addr) {
             let enabled = match quic_virtual_time {
-                Some(time) => endpoint.enable_gateway_admission(time),
-                None => endpoint.enable_gateway_admission(RealTime::new()),
+                Some(time) => endpoint.enable_gateway_admission(time, ramp.clone()),
+                None => endpoint.enable_gateway_admission(RealTime::new(), ramp.clone()),
             };
             tracing::info!(enabled, "QUIC gateway admission of native joins");
         }
@@ -579,6 +576,8 @@ fn admit_native_joins_if_on(
 /// key, with the same admission, replacing the socket's QUIC ingress
 /// (`QuicEndpoint::rebuild`). The test-only faults of the first build (the
 /// endpoint-down variable, the trace's `fail_endpoint_at`) are not set again.
+// Each argument is something a rebuilt endpoint needs from the first build.
+#[allow(clippy::too_many_arguments)]
 fn endpoint_rebuilder<S: Socket>(
     socket: Arc<DemuxSocket<S>>,
     bind_addr: SocketAddr,
@@ -587,6 +586,7 @@ fn endpoint_rebuilder<S: Socket>(
     allows_native: bool,
     settings: super::quic::QuicSettings,
     quic_virtual_time: Option<VirtualTime>,
+    native_ramp: Arc<RestartRamp>,
 ) -> super::quic::rebuild::EndpointFactory {
     use super::quic::QuicEndpoint;
     Box::new(move || {
@@ -615,6 +615,7 @@ fn endpoint_rebuilder<S: Socket>(
             allows_native,
             bind_addr,
             quic_virtual_time.clone(),
+            &native_ramp,
         );
         Some(endpoint)
     })
@@ -2591,6 +2592,9 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
 
 /// Rate limiter for gateway connection acceptance after restart.
 ///
+/// Removed in phase D with the UDP path; native admission has its own ramp
+/// (`super::ramp`).
+///
 /// Prevents thundering herd when a gateway restarts and all peers reconnect
 /// simultaneously. Uses a 1-second tumbling window to count accepted connections
 /// and compares against a rate that ramps up over time since gateway start.
@@ -2662,14 +2666,7 @@ impl<T: TimeSource> GatewayConnectionRateLimiter<T> {
 
     /// Returns the maximum connections/second allowed based on time since gateway start.
     fn current_rate_limit(&self) -> Option<u64> {
-        let elapsed = self.effective_elapsed_nanos();
-        if elapsed < GW_RAMP_PHASE1_DURATION.as_nanos() as u64 {
-            Some(GW_RAMP_PHASE1_RATE)
-        } else if elapsed < GW_RAMP_PHASE2_DURATION.as_nanos() as u64 {
-            Some(GW_RAMP_PHASE2_RATE)
-        } else {
-            None // Unlimited
-        }
+        gw_ramp_rate(self.effective_elapsed_nanos())
     }
 
     /// Check if a new connection should be accepted. Returns true if allowed.
