@@ -1573,6 +1573,13 @@ impl Session {
             held.tasks.push(pump);
             state.close_record = Some(path.close_record());
             held.path = Some(Arc::new(path));
+            // The established `QuicConnection` holds its own `QuicSourcePermit`
+            // and `KeyHold` (`holds == 1`, preserving `KeyConflict`), so the
+            // handshake-time `QuicPeerPermit` is no longer needed; dropping it
+            // lets `EndpointCore::accept_attempt` admit a later native rejoin
+            // from the same address instead of routing it to `on_incoming`
+            // where `held.path.is_some()` ignores it as `AttemptUnrouted`.
+            held.allow = None;
         }
     }
 
