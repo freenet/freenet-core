@@ -394,8 +394,9 @@ pub(in crate::transport) async fn accept_native<T: TimeSource>(
     let mut waiter = waiters
         .register(peer.addr)
         .ok_or(NativeSetupError::AlreadyWaiting)?;
-    // Held until the handshake ends; the connection then keeps its own.
-    let _permit = endpoint.allow_native_peer(peer.addr, peer.key)?;
+    // Held until the handshake ends; the connection then keeps its own
+    // `QuicSourcePermit` and `KeyHold`.
+    let permit = endpoint.allow_native_peer(peer.addr, peer.key)?;
     budget
         .charge_dial(peer.addr, peer.key, PUNCH_BYTES_PER_DIAL, clock.now(), true)
         .map_err(NativeSetupError::OverBudget)?;
@@ -444,6 +445,7 @@ pub(in crate::transport) async fn accept_native<T: TimeSource>(
         never = punch_until(endpoint, peer.addr, clock, end) => match never {},
     };
     drop(waiter);
+    drop(permit);
     finish(connection, peer, caps, clock, end).await
 }
 

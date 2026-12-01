@@ -710,7 +710,8 @@ labelled_counters! {
     pub(crate) enum GatewayNativeJoin {
         /// The native attempt gave a connection, after the Hello exchange.
         Established => "established",
-        /// The native attempt gave no connection, so the legacy join ran.
+        /// The native attempt gave no connection (the legacy join runs next
+        /// while `breaker::udp_fallback()` is true).
         Failed => "failed",
         /// The legacy join after a failed native attempt connected: a join
         /// that would be lost once there is no legacy join.

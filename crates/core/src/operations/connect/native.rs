@@ -52,20 +52,25 @@ pub(crate) const QUIC_NATIVE_PERCENT: u8 = 100;
 /// This release's share, 0 to 100, of (joiner, gateway) pairs whose join
 /// tries a native connection to the gateway first (#5940, phase B), when the
 /// gateway is marked native in the gateway index and this node can dial
-/// native. Any failure falls back at once to today's join. The joiner alone
-/// decides (there is no connection to the gateway yet to ask it), so the
-/// joiner's release governs. At 0 no join tries native. 100 is the floor
-/// release: every join to a gateway marked native tries native first. There is
-/// no runtime kill switch; a reversal takes effect as joiners update, and the
-/// gateway index mark is what a gateway operator controls.
+/// native. While `breaker::udp_fallback()` is true, a failure falls back at
+/// once to today's join; with `breaker::udp_fallback()` false, a failure ends
+/// the join directly without dialling UDP. The joiner alone decides (there is
+/// no connection to the gateway yet to ask it), so the joiner's release
+/// governs. At 0 no join tries native. 100 is the floor release: every join to
+/// a gateway marked native tries native first. There is no runtime kill
+/// switch; a reversal takes effect as joiners update, and the gateway index
+/// mark is what a gateway operator controls.
 pub(crate) const GATEWAY_NATIVE_JOIN_PERCENT: u8 = 100;
 
-/// After a native join with a gateway fails, joins to that gateway go
-/// straight to today's join for this long (provisional). The gateway index
-/// is read at startup, so a running joiner keeps a mark that was taken away;
-/// without this, a marked gateway that stops answering native joins would
-/// cost every join to it a whole native window before the fallback. Only
-/// lowers: it never makes a join try native.
+/// While `breaker::udp_fallback()` is true, after a failed native join with a
+/// gateway is rescued by UDP (or a native link closes before carrying a frame),
+/// joins to that gateway go straight to today's join for this long
+/// (provisional). The gateway index is read at startup, so a running joiner
+/// keeps a mark that was taken away; without this, a marked gateway that stops
+/// answering native joins would cost every join to it a whole native window
+/// before the fallback. Cleared immediately if a UDP dial during cooldown
+/// fails, and disabled when `breaker::udp_fallback()` is false. Only lowers:
+/// it never makes a join try native.
 ///
 /// A gateway's native restart-ramp refusal (`transport::ramp`) is a native
 /// failure like any other and starts this cooldown, so after a gateway restart
@@ -85,10 +90,12 @@ pub(crate) fn gateway_join_native(ready: bool, marked: bool, bucket: u8, percent
 pub(crate) enum GatewayJoinPlan {
     /// Today's join only.
     Legacy,
-    /// A native connection first, then today's join if it gives none.
+    /// A native connection first, then today's join if `breaker::udp_fallback()`
+    /// is true and native gives none.
     NativeFirst,
-    /// Would be [`Self::NativeFirst`], but a native join with this gateway
-    /// failed within [`GATEWAY_NATIVE_FAILURE_COOLDOWN`]: today's join only.
+    /// Would be [`Self::NativeFirst`], but `breaker::udp_fallback()` is true
+    /// and the gateway is within [`GATEWAY_NATIVE_FAILURE_COOLDOWN`]: today's
+    /// join only.
     LegacyCoolingDown,
 }
 
@@ -844,8 +851,10 @@ impl NativeConnectState {
     /// connects. Never [`GatewayJoinPlan::NativeFirst`] unless the node can
     /// dial native now, the gateway is marked native, and the pair is in the
     /// slice ([`gateway_join_native`]); counted
-    /// `gateway_native_join_skipped_cooldown` when a recent failure with the
-    /// gateway holds it back.
+    /// `gateway_native_join_skipped_cooldown` when UDP fallback is still
+    /// enabled and a recent failure with the gateway holds it back. With no
+    /// UDP fallback (`breaker::udp_fallback()` false), never returns
+    /// [`GatewayJoinPlan::LegacyCoolingDown`].
     pub(crate) fn plan_gateway_join(
         &self,
         own: &TransportPublicKey,
@@ -857,7 +866,6 @@ impl NativeConnectState {
             Some(percent) => (true, percent),
             None => (NATIVE_DIAL_READY, GATEWAY_NATIVE_JOIN_PERCENT),
         };
-        let now = Instant::now();
         let ready = dial_ready && self.endpoint_up();
         let marked = self
             .native_gateways
@@ -866,6 +874,10 @@ impl NativeConnectState {
         if !gateway_join_native(ready, marked, native_bucket(own, gateway), percent) {
             return GatewayJoinPlan::Legacy;
         }
+        if !crate::transport::quic::breaker::udp_fallback() {
+            return GatewayJoinPlan::NativeFirst;
+        }
+        let now = Instant::now();
         let mut failures = self.gateway_failures.lock();
         match failures.get(&addr) {
             Some(failed)
@@ -891,41 +903,51 @@ impl NativeConnectState {
     }
 
     /// A native join with the gateway at `addr` ended: a failure starts its
-    /// cooldown ([`GATEWAY_NATIVE_FAILURE_COOLDOWN`]), a success ends it. Only
-    /// marked gateways are remembered.
+    /// cooldown ([`GATEWAY_NATIVE_FAILURE_COOLDOWN`]) only while UDP fallback
+    /// is enabled (`breaker::udp_fallback()` true), and a success ends it.
+    /// Only marked gateways are remembered.
     pub(crate) fn record_gateway_join(&self, addr: std::net::SocketAddr, established: bool) {
         let addr = crate::transport::normalize_mapped_addr(addr);
         let mut failures = self.gateway_failures.lock();
         if established {
             failures.remove(&addr);
-        } else if self
-            .native_gateways
-            .get()
-            .is_some_and(|gateways| gateways.contains(&addr))
+        } else if crate::transport::quic::breaker::udp_fallback()
+            && self
+                .native_gateways
+                .get()
+                .is_some_and(|gateways| gateways.contains(&addr))
         {
             failures.insert(addr, Instant::now());
         }
+    }
+
+    /// Clear any active failure cooldown for the gateway at `addr` (for
+    /// example, when a legacy UDP dial fails, proving UDP is not rescuing
+    /// joins to this gateway so the next join should retry QUIC native).
+    pub(crate) fn clear_gateway_cooldown(&self, addr: std::net::SocketAddr) {
+        let addr = crate::transport::normalize_mapped_addr(addr);
+        self.gateway_failures.lock().remove(&addr);
     }
 
     /// A transport to `addr` was removed from the node's connection map.
     /// A native connection that closed before it carried one frame from the
     /// peer never worked: the setup and Hello completed, but nothing came
     /// back (a middlebox that lets the QUIC handshake through and drops the
-    /// rest, or a gateway that closes an admitted join). That is a failed
-    /// gateway join, so it starts the gateway's cooldown and the next join
-    /// goes over UDP, as a failed setup does. Without this the setup's
-    /// success is the only thing recorded, and a joiner could redial the same
-    /// dead native link forever. A link that did carry a frame, or a UDP
-    /// one, says nothing about native and is ignored.
+    /// rest, or a gateway that closes an admitted join). While
+    /// `breaker::udp_fallback()` is true, that starts the gateway's cooldown
+    /// so the next join goes over UDP (and if that UDP dial fails, the
+    /// cooldown is cleared immediately). When `breaker::udp_fallback()` is
+    /// false, no cooldown is recorded. A link that did carry a frame, or a
+    /// UDP one, says nothing about native and is ignored.
     ///
     /// It cannot tell why the link went: a local removal before the first
     /// frame (shutdown, dropping all connections, a dedup or eviction just
     /// after the join, or `promote_held_native`, which installs a held
-    /// connection with `frame_seen` false) counts the same. The cost is
-    /// bounded: that gateway's next joins within
-    /// [`GATEWAY_NATIVE_FAILURE_COOLDOWN`] go over UDP, as they do today. A
-    /// join that completes is not affected, since the gateway's probe or its
-    /// CONNECT answer marks the frame first.
+    /// connection with `frame_seen` false) counts the same. While UDP fallback
+    /// is enabled the cost is bounded: that gateway's next joins within
+    /// [`GATEWAY_NATIVE_FAILURE_COOLDOWN`] go over UDP (or clear the cooldown
+    /// if UDP fails). A join that completes is not affected, since the
+    /// gateway's probe or its CONNECT answer marks the frame first.
     pub(crate) fn gateway_link_closed(
         &self,
         addr: std::net::SocketAddr,
@@ -1930,6 +1952,58 @@ mod tests {
         assert_eq!(
             state.plan_gateway_join(&key(1), marked, &gateway),
             GatewayJoinPlan::LegacyCoolingDown
+        );
+    }
+
+    /// With no UDP fallback (phase D), a failed native gateway join or a
+    /// native gateway link closing before its first frame never cools the
+    /// gateway down, and `plan_gateway_join` never returns
+    /// `LegacyCoolingDown`.
+    #[test]
+    fn with_no_udp_fallback_a_failed_gateway_join_never_cools_down() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "with_no_udp_fallback_a_failed_gateway_join_never_cools_down",
+        ) {
+            return;
+        }
+        use crate::transport::{QuicAvailability, QuicAvailabilityWatch};
+        let (endpoint, watch) = QuicAvailabilityWatch::for_test(QuicAvailability::Up);
+        let marked: std::net::SocketAddr = "192.0.2.1:31337".parse().unwrap();
+        let unmarked: std::net::SocketAddr = "192.0.2.2:31337".parse().unwrap();
+        let gateway = key(10_000);
+        let state = NativeConnectState::new(None).with_gateway_join_override(Some(100));
+        state.set_endpoint(watch, true);
+        state.set_native_gateways([marked]);
+
+        state.record_gateway_join(marked, false);
+        state.gateway_link_closed(marked, true, false);
+        assert!(
+            state.gateway_failures.lock().is_empty(),
+            "no cooldown recorded when UDP fallback is off"
+        );
+        assert_eq!(
+            state.plan_gateway_join(&key(1), marked, &gateway),
+            GatewayJoinPlan::NativeFirst
+        );
+
+        // Even if a failure entry were present, `plan_gateway_join` ignores it
+        // when UDP fallback is off.
+        state.gateway_failures.lock().insert(marked, Instant::now());
+        assert_eq!(
+            state.plan_gateway_join(&key(1), marked, &gateway),
+            GatewayJoinPlan::NativeFirst
+        );
+
+        // Unmarked gateways and a down endpoint still plan Legacy.
+        assert_eq!(
+            state.plan_gateway_join(&key(1), unmarked, &gateway),
+            GatewayJoinPlan::Legacy
+        );
+        endpoint.send(QuicAvailability::Down).unwrap();
+        assert_eq!(
+            state.plan_gateway_join(&key(1), marked, &gateway),
+            GatewayJoinPlan::Legacy
         );
     }
 
