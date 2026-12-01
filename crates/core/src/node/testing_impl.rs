@@ -5060,8 +5060,10 @@ impl SimNetwork {
     }
 
     /// Handle to every node's state store, populated by
-    /// [`Self::run_simulation`]. Take it before the run (the run consumes the
-    /// network) and pass it to [`check_convergence_from_logs_and_state`].
+    /// [`Self::run_simulation`], [`Self::run_controlled_simulation`] and
+    /// [`Self::run_simulation_direct`]. Take it before the run (the run
+    /// consumes the network) and pass it to
+    /// [`check_convergence_from_logs_and_state`].
     pub fn final_state_handle(&self) -> FinalStateHandle {
         self.final_states.clone()
     }
@@ -6291,6 +6293,8 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             node_storages.insert(label.clone(), shared_storage.clone());
+            self.final_states
+                .register(self.node_addresses.get(&label), &shared_storage);
 
             // Create MemoryEventsGen without RNG (deterministic mode)
             // Clone receiver_ch so each node gets its own subscription
@@ -6386,6 +6390,8 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             node_storages.insert(label.clone(), shared_storage.clone());
+            self.final_states
+                .register(self.node_addresses.get(&label), &shared_storage);
 
             // Create MemoryEventsGen without RNG (deterministic mode)
             // Clone receiver_ch so each node gets its own subscription
@@ -7140,6 +7146,7 @@ impl SimNetwork {
                 let addr = *self.node_addresses.get(&label).expect("gateway address");
 
                 let shared_storage = crate::wasm_runtime::MockStateStorage::new();
+                self.final_states.register(Some(&addr), &shared_storage);
 
                 let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                     receiver_ch,
@@ -7193,6 +7200,7 @@ impl SimNetwork {
                 let addr = *self.node_addresses.get(&label).expect("node address");
 
                 let shared_storage = crate::wasm_runtime::MockStateStorage::new();
+                self.final_states.register(Some(&addr), &shared_storage);
 
                 let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                     receiver_ch,
@@ -8341,6 +8349,67 @@ mod tests {
         let last = u64::from(SIM_PORT_RANGE - 1);
         let taken: HashSet<u16> = [SIM_PORT_BASE + SIM_PORT_RANGE - 1].into_iter().collect();
         assert_eq!(next_free_sim_port(last, &taken), SIM_PORT_BASE);
+    }
+
+    /// Every runner whose callers read [`FinalStateHandle`] must register every
+    /// node's store with it. `check_convergence_from_logs_and_state` keeps a
+    /// peer's last LOGGED hash when its store is not registered, so a runner
+    /// that skips registration silently turns the state-based check back into
+    /// the log-only one, which reports the originator of a run's last write as
+    /// diverged (#5172). `run_controlled_simulation` and
+    /// `run_simulation_direct` both skipped it.
+    fn assert_every_node_registered(
+        runner: &str,
+        finals: &FinalStateHandle,
+        addrs: &HashMap<NodeLabel, SocketAddr>,
+    ) {
+        let expected: std::collections::BTreeSet<SocketAddr> = addrs.values().copied().collect();
+        assert_eq!(expected.len(), 3, "test setup: one gateway and two nodes");
+        let registered: std::collections::BTreeSet<SocketAddr> = finals
+            .0
+            .lock()
+            .expect("final-state map poisoned")
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            registered, expected,
+            "{runner}: a node's store is missing from FinalStateHandle"
+        );
+    }
+
+    fn small_sim(name: &str, seed: u64) -> SimNetwork {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(SimNetwork::new(name, 1, 2, 7, 3, 10, 2, seed))
+    }
+
+    #[test]
+    fn run_controlled_simulation_registers_every_node_store() {
+        const SEED: u64 = 0xF15A_7E00_0001;
+        let sim = small_sim("final-state-controlled", SEED);
+        let finals = sim.final_state_handle();
+        let addrs = sim.node_addresses.clone();
+        let _result = sim.run_controlled_simulation(
+            SEED,
+            Vec::new(),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        assert_every_node_registered("run_controlled_simulation", &finals, &addrs);
+    }
+
+    #[test]
+    fn run_simulation_direct_registers_every_node_store() {
+        const SEED: u64 = 0xF15A_7E00_0002;
+        let sim = small_sim("final-state-direct", SEED);
+        let finals = sim.final_state_handle();
+        let addrs = sim.node_addresses.clone();
+        let _result =
+            sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 1, 1, Duration::from_secs(1));
+        assert_every_node_registered("run_simulation_direct", &finals, &addrs);
     }
 
     /// #5864: two peers of one network were given the same loopback port, so

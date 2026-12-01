@@ -18,8 +18,8 @@
 use freenet::config::GlobalTestMetrics;
 use freenet::config::{GlobalRng, GlobalSimulationTime, SimulationTransportOpt};
 use freenet::dev_tool::{
-    RequestId, SimNetwork, StreamId, VirtualTime, check_convergence_from_logs,
-    reset_channel_id_counter, reset_event_id_counter, reset_global_node_index, reset_nonce_counter,
+    RequestId, SimNetwork, StreamId, VirtualTime, reset_channel_id_counter, reset_event_id_counter,
+    reset_global_node_index, reset_nonce_counter,
 };
 use freenet::simulation::TimeSource;
 use freenet::transport::in_memory_socket::{
@@ -452,6 +452,7 @@ impl TestConfig {
 
         drop(rt);
 
+        let final_states = sim.final_state_handle();
         let direct_result = sim.run_simulation_direct::<rand::rngs::SmallRng>(
             self.seed,
             self.max_contracts,
@@ -466,7 +467,10 @@ impl TestConfig {
         };
 
         let rt = create_runtime();
-        let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+        let convergence = rt.block_on(async {
+            freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states)
+                .await
+        });
         let event_count = rt.block_on(async { logs_handle.lock().await.len() });
 
         TestResult {
@@ -2598,6 +2602,7 @@ fn test_full_state_send_no_incorrect_caching() {
     ];
 
     // Run simulation with enough time for all operations and CRDT merges
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -2614,8 +2619,9 @@ fn test_full_state_send_no_incorrect_caching() {
     // Check convergence - this is the key assertion
     // With the fix, all peers should converge to the same state
     // Without the fix, incorrect caching may cause divergence
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     tracing::info!(
         "Convergence check: {} converged, {} diverged",
@@ -3381,6 +3387,7 @@ fn test_crdt_mode_version_tracking() {
     ];
 
     // Run simulation
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -3395,8 +3402,9 @@ fn test_crdt_mode_version_tracking() {
     );
 
     // Check results
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     let resync_count = GlobalTestMetrics::resync_requests();
     let delta_sends = GlobalTestMetrics::delta_sends();
@@ -3549,6 +3557,7 @@ fn test_pr2763_crdt_convergence_with_resync() {
     ];
 
     // Run simulation
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -3563,8 +3572,9 @@ fn test_pr2763_crdt_convergence_with_resync() {
     );
 
     // Check results
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     let resync_count = GlobalTestMetrics::resync_requests();
     let delta_sends = GlobalTestMetrics::delta_sends();
@@ -3751,6 +3761,7 @@ fn test_sustained_update_fanout_no_full_state_storm() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -3763,8 +3774,9 @@ fn test_sustained_update_fanout_no_full_state_storm() {
         result.turmoil_result.err()
     );
 
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let delta_sends = GlobalTestMetrics::delta_sends();
     let full_state_sends = GlobalTestMetrics::full_state_sends();
     let resync_count = GlobalTestMetrics::resync_requests();
@@ -4017,6 +4029,7 @@ fn test_cohost_mesh_update_fanout_stays_delta_dominated() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -4029,8 +4042,9 @@ fn test_cohost_mesh_update_fanout_stays_delta_dominated() {
         result.turmoil_result.err()
     );
 
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let delta_sends = GlobalTestMetrics::delta_sends();
     let full_state_sends = GlobalTestMetrics::full_state_sends();
     let hosting_updates = GlobalTestMetrics::neighbor_hosting_updates();
@@ -4382,6 +4396,7 @@ fn run_fanout_liveness_scenario_inner(
     // op-phase + post-op settle + a 90s margin for startup + final propagation.
     let sim_duration_secs = op_count * PER_OP_PACING_SECS + POST_OP_WAIT_SECS + 90;
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         seed,
         operations,
@@ -4394,8 +4409,9 @@ fn run_fanout_liveness_scenario_inner(
         result.turmoil_result.err()
     );
 
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let delta_sends = GlobalTestMetrics::delta_sends();
     let full_state_sends = GlobalTestMetrics::full_state_sends();
     let resync_count = GlobalTestMetrics::resync_requests();
@@ -4792,6 +4808,7 @@ fn test_crdt_convergence(
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         seed,
         operations,
@@ -4806,7 +4823,9 @@ fn test_crdt_convergence(
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -4900,6 +4919,7 @@ fn test_concurrent_updates_from_n_sources() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -4913,7 +4933,9 @@ fn test_concurrent_updates_from_n_sources() {
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -5003,6 +5025,7 @@ fn test_stale_summary_cache_multiple_branches() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -5016,7 +5039,9 @@ fn test_stale_summary_cache_multiple_branches() {
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -5104,6 +5129,7 @@ fn test_max_downstream_limit_reached() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -5117,7 +5143,9 @@ fn test_max_downstream_limit_reached() {
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -5207,6 +5235,7 @@ fn test_chain_topology_formation() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -5220,7 +5249,9 @@ fn test_chain_topology_formation() {
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -5353,6 +5384,7 @@ fn test_subscription_broadcast_propagation() {
     ];
 
     // Run simulation with enough time for subscription + update propagation
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -5367,7 +5399,9 @@ fn test_subscription_broadcast_propagation() {
     );
 
     // Check convergence - but this alone won't catch the bug (it skips single-peer contracts)
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     tracing::info!(
         "Broadcast propagation test: converged={}, diverged={}",
@@ -5726,6 +5760,7 @@ fn test_partition_heal_convergence() {
 
     // iterations=100 gives enough gen_event budget (100/6 peers ≈ 16 iterations/peer)
     // event_wait=500ms keeps total event time to ~50s, leaving room for test_fn
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         5,                          // contracts
@@ -5771,7 +5806,9 @@ fn test_partition_heal_convergence() {
     );
 
     // Check convergence
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "Partition-heal: {} converged, {} diverged",
         convergence.converged.len(),
@@ -5861,6 +5898,7 @@ fn test_crash_recover_convergence() {
     let crash_addrs_clone = crash_addrs.clone();
 
     // iterations=100 gives enough gen_event budget (100/6 peers ≈ 16 iterations/peer)
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         3,                          // contracts
@@ -5904,7 +5942,9 @@ fn test_crash_recover_convergence() {
         result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "Crash-recover: {} converged, {} diverged",
         convergence.converged.len(),
@@ -5982,6 +6022,7 @@ fn test_multi_step_churn() {
     let network_name = NETWORK_NAME.to_string();
 
     // iterations=100 gives enough gen_event budget (100/5 peers = 20 iterations/peer)
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         3,                          // contracts
@@ -6029,7 +6070,9 @@ fn test_multi_step_churn() {
         result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "Multi-step churn: {} converged, {} diverged",
         convergence.converged.len(),
@@ -8412,6 +8455,7 @@ fn test_isolated_node_rebootstraps_via_gateway() {
     let network_name = NETWORK_NAME.to_string();
 
     // iterations=80 gives enough gen_event budget (80/5 peers = 16 iterations/peer)
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         3,                          // contracts
@@ -8460,7 +8504,9 @@ fn test_isolated_node_rebootstraps_via_gateway() {
 
     // Check convergence — if the isolated node re-bootstrapped, it should
     // have re-subscribed and received contract state updates.
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "Isolated-rebootstrap: {} converged, {} diverged",
         convergence.converged.len(),
@@ -9053,6 +9099,7 @@ fn test_connect_despite_nat_partition() {
     // to preserve the properly-configured fault injector with VirtualTime.
     // The partition is injected immediately and kept permanent — simulating
     // persistent NAT incompatibility between two specific peers.
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         3,                          // contracts
@@ -9084,7 +9131,9 @@ fn test_connect_despite_nat_partition() {
 
     // Check convergence — with the partition, some divergence is expected
     // between the two partitioned nodes, but the network should still function.
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "NAT partition: {} converged, {} diverged",
         convergence.converged.len(),
@@ -20319,6 +20368,7 @@ fn run_5147_arm_with(
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result =
         sim.run_controlled_simulation(SEED, operations, sim_duration, Duration::from_secs(90));
     assert!(
@@ -20327,8 +20377,9 @@ fn run_5147_arm_with(
         result.turmoil_result.err()
     );
 
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     SuppressionArm {
         deliveries: GlobalTestMetrics::broadcast_deliveries(),
