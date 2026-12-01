@@ -19,7 +19,7 @@ $ErrorActionPreference = "Stop"
 # Assigned unconditionally, never from the environment.
 $releasePubkeyHex = "eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336f8664"
 
-# ── Helpers ──────────────────────────────────────────────────────────
+# -- Helpers ----------------------------------------------------------
 
 function Write-Info($msg) { Write-Host "info: $msg" -ForegroundColor Blue }
 function Write-Success($msg) { Write-Host "success: $msg" -ForegroundColor Green }
@@ -217,7 +217,39 @@ function Verify-ExtractedVersion {
     }
 }
 
-# ── Platform check ───────────────────────────────────────────────────
+# Parse SHA256SUMS.txt strictly into a hashtable (strip optional leading '*',
+# validate 64-hex format, reject malformed, duplicate, missing, or empty manifests).
+function Parse-ChecksumsManifest {
+    param([Parameter(Mandatory=$true)][string]$ManifestPath)
+
+    if (-not (Test-Path $ManifestPath) -or (Get-Item -Path $ManifestPath).Length -eq 0) {
+        Write-Err "SHA256SUMS.txt is missing or empty; refusing to install."
+    }
+
+    $checksums = @{}
+    foreach ($rawLine in (Get-Content -Path $ManifestPath)) {
+        if ([string]::IsNullOrWhiteSpace($rawLine)) {
+            continue
+        }
+        $line = $rawLine.Trim()
+        if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(\S+)$') {
+            Write-Err "Malformed entry in SHA256SUMS.txt: $line"
+        }
+        $hash = $Matches[1].ToLower()
+        $entryName = $Matches[2]
+        if ($checksums.ContainsKey($entryName)) {
+            Write-Err "Duplicate checksum entry for $entryName in SHA256SUMS.txt; refusing to install."
+        }
+        $checksums[$entryName] = $hash
+    }
+    if ($checksums.Count -eq 0) {
+        Write-Err "SHA256SUMS.txt contains no checksum entries; refusing to install."
+    }
+    return $checksums
+}
+
+function Invoke-FreenetInstall {
+# -- Platform check ---------------------------------------------------
 
 if ([System.Environment]::Is64BitOperatingSystem -eq $false) {
     Write-Err "32-bit Windows is not supported. Please use a 64-bit system."
@@ -232,7 +264,7 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
     Write-Err "PowerShell 5.1 or later is required. Current: $($PSVersionTable.PSVersion)"
 }
 
-# ── Version resolution ───────────────────────────────────────────────
+# -- Version resolution -----------------------------------------------
 
 $target = "x86_64-pc-windows-msvc"
 $githubApi = "https://api.github.com/repos/freenet/freenet-core/releases/latest"
@@ -251,7 +283,7 @@ if ($env:FREENET_VERSION) {
     Write-Info "Latest version: $version"
 }
 
-# ── Install directory ────────────────────────────────────────────────
+# -- Install directory ------------------------------------------------
 
 if ($env:FREENET_INSTALL_DIR) {
     $installDir = $env:FREENET_INSTALL_DIR
@@ -264,7 +296,7 @@ if (-not (Test-Path $installDir)) {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 }
 
-# ── Check for existing installation (upgrade) ────────────────────────
+# -- Check for existing installation (upgrade) ------------------------
 
 $existingFreenet = Join-Path $installDir "freenet.exe"
 if (Test-Path $existingFreenet) {
@@ -272,12 +304,12 @@ if (Test-Path $existingFreenet) {
     try {
         & $existingFreenet service stop 2>$null
     } catch {
-        # Ignore errors — may not be running
+        # Ignore errors - may not be running
     }
     Start-Sleep -Seconds 2
 }
 
-# ── Download ─────────────────────────────────────────────────────────
+# -- Download ---------------------------------------------------------
 
 $baseUrl = "https://github.com/freenet/freenet-core/releases/download/v$version"
 $tempDir = Join-Path $env:TEMP "freenet-install-$([Guid]::NewGuid().ToString('N'))"
@@ -305,26 +337,8 @@ try {
     }
     $manifestSigVerified = Verify-ManifestSignature -ManifestPath $checksumsPath -SigPath $sigPath -PubkeyHex $releasePubkeyHex -WorkDir $tempDir
 
-    # Parse checksums strictly into a hashtable (strip optional '*', validate 64-hex, reject duplicates)
-    $checksums = @{}
-    foreach ($rawLine in (Get-Content -Path $checksumsPath)) {
-        if ([string]::IsNullOrWhiteSpace($rawLine)) {
-            continue
-        }
-        $line = $rawLine.Trim()
-        if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(\S+)$') {
-            Write-Err "Malformed entry in SHA256SUMS.txt: $line"
-        }
-        $hash = $Matches[1].ToLower()
-        $entryName = $Matches[2]
-        if ($checksums.ContainsKey($entryName)) {
-            Write-Err "Duplicate checksum entry for $entryName in SHA256SUMS.txt; refusing to install."
-        }
-        $checksums[$entryName] = $hash
-    }
-    if ($checksums.Count -eq 0) {
-        Write-Err "SHA256SUMS.txt contains no checksum entries; refusing to install."
-    }
+    # Parse checksums strictly into a hashtable
+    $checksums = Parse-ChecksumsManifest -ManifestPath $checksumsPath
 
     # Download and verify freenet (fail closed if missing from manifest or mismatched)
     $freenetZip = "freenet-$target.zip"
@@ -365,7 +379,7 @@ try {
         }
     }
 
-    # ── Extract, verify Authenticode and version, and install ────────
+    # -- Extract, verify Authenticode and version, and install --------
 
     $explicitVersionOverride = [bool]$env:FREENET_VERSION
     Write-Info "Installing to $installDir..."
@@ -394,17 +408,17 @@ try {
         }
     }
 
-    # ── Verify installation ──────────────────────────────────────────
+    # -- Verify installation ------------------------------------------
 
     $installedFreenet = Join-Path $installDir "freenet.exe"
     try {
         $versionOutput = & $installedFreenet --version 2>&1
         Write-Success "Installed: $versionOutput"
     } catch {
-        Write-Err "Installation failed — freenet.exe does not execute correctly."
+        Write-Err "Installation failed - freenet.exe does not execute correctly."
     }
 
-    # ── Update PATH ──────────────────────────────────────────────────
+    # -- Update PATH --------------------------------------------------
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($userPath -notlike "*$installDir*") {
@@ -417,12 +431,12 @@ try {
         Write-Info "$installDir is already in PATH."
     }
 
-    # ── Service installation ─────────────────────────────────────────
+    # -- Service installation -----------------------------------------
 
     if ($env:FREENET_NO_SERVICE -eq "1") {
         Write-Info "Skipping service installation (FREENET_NO_SERVICE=1)."
     } elseif ([Environment]::UserInteractive -and [Console]::In -ne $null) {
-        # Interactive terminal — prompt the user
+        # Interactive terminal - prompt the user
         Write-Host ""
         $installService = Read-Host "Install Freenet as a background service? (starts on login with tray icon) [Y/n]"
         if ($installService -eq "" -or $installService -match "^[Yy]") {
@@ -437,7 +451,7 @@ try {
             Write-Info "You can install the service later with: freenet service install"
         }
     } else {
-        # Non-interactive (piped via iex) — install service by default
+        # Non-interactive (piped via iex) - install service by default
         Write-Info "Installing service..."
         & $installedFreenet service install
         if ($LASTEXITCODE -ne 0) {
@@ -446,7 +460,7 @@ try {
         }
     }
 
-    # ── Done ─────────────────────────────────────────────────────────
+    # -- Done ---------------------------------------------------------
 
     Write-Host ""
     Write-Success "Freenet installation complete!"
@@ -465,4 +479,11 @@ try {
     if (Test-Path $tempDir) {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+}
+
+# Run installer entrypoint unless dot-sourced by scripts/test-install-ps1.ps1
+# with FREENET_INSTALL_PS1_LIB=1 to load helper functions for unit testing.
+if ($env:FREENET_INSTALL_PS1_LIB -ne "1") {
+    Invoke-FreenetInstall
 }
