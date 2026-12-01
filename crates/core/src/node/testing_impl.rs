@@ -1512,7 +1512,11 @@ fn derive_peer_seed(master_seed: u64, peer_index: usize) -> u64 {
 
 /// The share of joins a default simulation decides native: this release's
 /// [`QUIC_NATIVE_PERCENT`](crate::operations::connect::native::QUIC_NATIVE_PERCENT),
-/// what production runs.
+/// what production runs. A configuration value only: a default simulation
+/// makes no native connect until it turns on the version ack
+/// (`enable_gateway_ack_version`, #5161), which `SimNetwork` pins off;
+/// `test_simulation_with_the_version_ack_connects_natively` pins the
+/// behaviour.
 pub(crate) const SIM_NATIVE_CONNECT_PERCENT: u8 =
     crate::operations::connect::native::QUIC_NATIVE_PERCENT;
 /// The share of joiner-gateway pairs a default simulation dials native first:
@@ -8984,7 +8988,10 @@ mod tests {
         }
     }
 
-    /// A default simulation runs the release's native connect configuration:
+    /// A default simulation carries the release's native connect configuration
+    /// (config fields only; the behaviour is pinned by
+    /// `test_simulation_with_the_version_ack_connects_natively`, since a
+    /// default simulation makes no native connect without the version ack):
     /// both shares pinned to the release constants (not 0, which hid every
     /// native-only bug from the suite, and not `None`, which would let a
     /// change to how a node resolves its default move simulations), and no

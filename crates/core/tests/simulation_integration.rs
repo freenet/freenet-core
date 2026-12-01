@@ -23535,6 +23535,9 @@ fn run_quic_restart_sim_with(
         let mut sim = SimNetwork::new(name, 1, 1, 7, 3, 10, 2, seed).await;
         sim.enable_gateway_ack_version();
         sim.with_transport_quic("shadow");
+        // These runs depend on the gateway join going over UDP; say so, so the
+        // shape survives a default that marks gateways native.
+        sim.with_unmarked_gateways();
         let trace = sim.quic_upgrade_trace();
         run_as_first_negotiating_release(&trace);
         let labels = sim.all_node_addresses().clone();
@@ -25363,41 +25366,68 @@ fn test_quic_native_mixed_network_joins() {
     assert!(connected);
 }
 
-/// A simulation with no native helper decides connects natively and forms
-/// native connections, as production does. Pins the BEHAVIOUR of the native
-/// defaults, which the config-field pin in `testing_impl` cannot: that one
-/// stays green if the native floor rises above this binary's version or a
-/// release constant goes to 0, and this one does not.
+/// A simulation with the version-carrying connection ack (#5161) and no
+/// native helper decides connects natively and forms native connections, as
+/// production does; the same seed without the ack makes no native connect.
+/// Pins the BEHAVIOUR of the native defaults, which the config-field pin
+/// `default_simulation_runs_the_release_native_connect_config` cannot. This
+/// one fails if the native floor rises above this binary's version (no native
+/// variant goes out) or if `QUIC_NATIVE_PERCENT` goes to 0 (variants go out
+/// carrying a UDP decision, so no native decision and no native connection).
+/// It does not cover `GATEWAY_NATIVE_JOIN_PERCENT` (gateways are unmarked) or
+/// `NATIVE_DIAL_READY` (pinning the percent forces dial readiness on).
 ///
-/// It turns on the version-carrying connection ack (#5161), which production
-/// has on and `SimNetwork` still pins off by default: without it a joiner
-/// never learns its gateway's version, so no native offer leaves the first
-/// hop and a default simulation makes no native connect at all. Until that
-/// default changes, simulations that do not call `enable_gateway_ack_version`
-/// connect over UDP whatever the native percents are.
+/// The ack is on in production and `SimNetwork` still pins it off by
+/// default: without it a joiner never learns its gateway's version, so no
+/// native offer leaves the first hop. Until that default changes,
+/// simulations that do not call `enable_gateway_ack_version` connect over
+/// UDP whatever the native percents are; the second run pins that.
 #[test_log::test]
 fn test_simulation_with_the_version_ack_connects_natively() {
     const SEED: u64 = 0x0059_6491_0001;
-    const NAME: &str = "native-release-behaviour";
-    setup_deterministic_state(SEED);
-    let rt = create_runtime();
-    let (sim, trace) = rt.block_on(async {
-        let mut sim = SimNetwork::new(NAME, 1, 6, 10, 3, 10, 3, SEED).await;
-        sim.enable_gateway_ack_version();
-        let trace = sim.native_wire_trace();
-        (sim, trace)
-    });
-    drop(rt);
-    sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 2, 150, Duration::from_millis(200))
-        .expect("direct simulation should succeed");
+    let run = |name: &'static str, ack: bool| {
+        setup_deterministic_state(SEED);
+        let rt = create_runtime();
+        let (sim, trace) = rt.block_on(async {
+            let mut sim = SimNetwork::new(name, 1, 6, 10, 3, 10, 3, SEED).await;
+            if ack {
+                sim.enable_gateway_ack_version();
+            }
+            let trace = sim.native_wire_trace();
+            (sim, trace)
+        });
+        drop(rt);
+        sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 2, 150, Duration::from_millis(200))
+            .expect("direct simulation should succeed");
+        trace
+    };
+
+    let with_ack = run("native-release-behaviour", true);
     assert!(
-        trace.responses_native() > 0,
-        "with the version ack, a simulation decides some connects natively"
+        with_ack.responses_native() > 0,
+        "with the version ack, native-variant responses go on the wire"
+    );
+    let native_decisions = with_ack
+        .decisions()
+        .iter()
+        .filter(|(_, _, native, _)| *native)
+        .count();
+    assert!(
+        native_decisions > 0,
+        "with the version ack, acceptors decide some connects natively"
     );
     assert!(
-        trace.native_established() > 0,
+        with_ack.native_established() > 0,
         "with the version ack, a simulation forms native connections"
     );
+
+    let without_ack = run("native-release-behaviour-no-ack", false);
+    assert_eq!(
+        without_ack.responses_native(),
+        0,
+        "without the version ack (the SimNetwork default), no native variant goes out"
+    );
+    assert_eq!(without_ack.native_established(), 0);
 }
 
 /// Native connects on at 0% change no connection: every node may dial

@@ -336,15 +336,16 @@ impl WakeupQueue {
     /// Removes `id` and its waker, if pending. Its heap entry stays until it
     /// reaches the top, or until cancelled entries outnumber pending ones,
     /// when the heap is compacted (amortised O(1) per cancel).
-    fn cancel(&mut self, id: WakeupId) {
-        if self.live.remove(&id).is_none() {
-            return;
-        }
+    /// Returns the removed waker, if any, for the caller to drop after
+    /// releasing the lock, as [`Self::register_waker`] does.
+    fn cancel(&mut self, id: WakeupId) -> Option<Waker> {
+        let waker = self.live.remove(&id)?;
         let cancelled = self.heap.len() - self.live.len();
         if cancelled > 64 && cancelled > self.live.len() {
             let live = &self.live;
             self.heap.retain(|w| live.contains_key(&w.id));
         }
+        waker
     }
 
     /// The pending wakeups, cancelled ones left out. Tests only.
@@ -709,13 +710,16 @@ impl Future for CancelableVirtualSleep {
 
 impl Drop for CancelableVirtualSleep {
     fn drop(&mut self) {
-        // Already gone if the wakeup fired.
-        self.inner
+        // Already gone if the wakeup fired. The removed waker is dropped
+        // after the lock is released.
+        let removed = self
+            .inner
             .state
             .pending_wakeups
             .lock()
             .unwrap()
             .cancel(self.inner.id);
+        drop(removed);
     }
 }
 

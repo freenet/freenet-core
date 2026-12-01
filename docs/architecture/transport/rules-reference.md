@@ -1875,7 +1875,12 @@ connect and native gateway join to the release's own percents
 (`QUIC_NATIVE_PERCENT`, `GATEWAY_NATIVE_JOIN_PERCENT`) with no gateway marked
 native, as in today's index (gateway joins over UDP); `with_marked_gateways`
 marks them, so joiners try native gateway joins,
-`with_udp_connect` turns native connects off for a test of the UDP connect;
+`with_udp_connect` turns native connects off for a test of the UDP connect.
+Default simulations still connect over UDP because SimNetwork pins the
+version ack (#5161) off; call `enable_gateway_ack_version()` for native
+connects. In a test build a loopback punch destination is counted per socket
+address, since every simulated node is `::1` and one shared per-host budget
+would refuse most native setups;
 `"off"` opts a test back to legacy UDP,
 `with_release_quic_data_share` reads the release's own share instead; an unknown value panics;
 tests that start nodes outside SimNetwork, in `crates/core/tests` and through
