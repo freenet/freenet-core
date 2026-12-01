@@ -199,8 +199,8 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
     );
 }
 
-/// The listener spends the ramp it is given: UDP's share of the window taken
-/// through the listener is gone from the ramp's native budget.
+/// The listener spends the ramp it is given: with native joins asking, the
+/// UDP share taken through the listener is gone from the ramp's native budget.
 #[tokio::test]
 async fn the_listener_spends_the_restart_ramp_it_is_given() {
     let channels = Arc::new(dashmap::DashMap::new());
@@ -219,12 +219,14 @@ async fn the_listener_spends_the_restart_ramp_it_is_given() {
         None,
         None,
     );
+    let first = ramp.try_admit_native().is_ok();
+    assert!(first, "a native join asks, and gets a slot");
     let udp = (0..10)
         .filter(|_| listener.gw_rate_limiter.try_accept())
         .count();
     assert_eq!(udp, 3, "UDP's share of phase 1's five");
     let native = (0..10).filter(|_| ramp.try_admit_native().is_ok()).count();
-    assert_eq!(native, 2, "native keeps the rest, nothing more");
+    assert_eq!(native, 1, "native keeps the rest, nothing more");
 }
 
 /// A death the breaker marker recorded.

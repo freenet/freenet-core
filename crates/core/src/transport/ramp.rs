@@ -31,6 +31,11 @@ pub(crate) const GW_RAMP_PHASE2_RATE: u64 = 20;
 
 const WINDOW_NANOS: u64 = 1_000_000_000;
 
+/// How long after a native join asked for a slot the native share stays
+/// reserved: two windows, so a join that was refused in one is still waiting
+/// for the next.
+const NATIVE_ASKING_FOR: u64 = 2 * WINDOW_NANOS;
+
 /// The most joins per second a gateway admits `elapsed_nanos` after it
 /// started, `None` once the ramp is over.
 pub(crate) fn gw_ramp_rate(elapsed_nanos: u64) -> Option<u64> {
@@ -51,6 +56,9 @@ struct Window {
     count: u64,
     /// How many of those were UDP intros.
     udp_count: u64,
+    /// When a native join last asked for a slot (granted or not), in
+    /// nanoseconds since the ramp started; `None` if none has.
+    last_native_ask: Option<u64>,
 }
 
 /// The most of a window's `rate` slots UDP intros may take: half, rounded up.
@@ -111,6 +119,7 @@ impl RestartRamp {
                 start: 0,
                 count: 0,
                 udp_count: 0,
+                last_native_ask: None,
             }),
         })
     }
@@ -156,7 +165,16 @@ impl RestartRamp {
             window.count = 0;
             window.udp_count = 0;
         }
-        if window.count >= max_rate || (udp && window.udp_count >= udp_share(max_rate)) {
+        if !udp {
+            window.last_native_ask = Some(now);
+        }
+        // UDP is held to its share only while native joins are asking: a
+        // gateway nobody joins natively keeps the whole ramp for UDP.
+        let native_asking = window
+            .last_native_ask
+            .is_some_and(|at| now.saturating_sub(at) < NATIVE_ASKING_FOR);
+        let udp_capped = udp && native_asking && window.udp_count >= udp_share(max_rate);
+        if window.count >= max_rate || udp_capped {
             return Err(());
         }
         window.count += 1;
@@ -224,21 +242,16 @@ mod tests {
         assert_eq!(admitted - at_120s, 101 * 40, "no ramp limit afterwards");
     }
 
-    /// UDP alone stops at its share of each window: 3 of 5 in phase 1, 10 of
-    /// 20 in phase 2.
+    /// While no native join has asked for a slot, UDP may use the whole
+    /// ramp: a gateway nobody joins natively loses nothing.
     #[test]
-    fn udp_alone_stops_at_its_share() {
-        assert_eq!(udp_share(5), 3);
-        assert_eq!(udp_share(20), 10);
+    fn udp_alone_gets_the_whole_ramp_while_no_native_join_asks() {
         let (now, ramp) = ramp();
-        let (mut at_30s, mut at_120s, mut udp) = (0, 0, 0u64);
-        for tick in 0..=1250u64 {
+        let (mut at_30s, mut udp) = (0, 0u64);
+        for tick in 0..=300u64 {
             now.store(tick * SECOND / 10, Ordering::Relaxed);
             if tick == 300 {
                 at_30s = udp;
-            }
-            if tick == 1200 {
-                at_120s = udp;
             }
             for _ in 0..40 {
                 if ramp.try_admit_udp().is_ok() {
@@ -246,8 +259,39 @@ mod tests {
                 }
             }
         }
-        assert_eq!(at_30s, 90, "3 a second for 30 s");
-        assert_eq!(at_120s, 90 + 900, "10 a second for the next 90 s");
+        assert_eq!(at_30s, 150, "the whole ramp for 30 s");
+    }
+
+    /// Once native joins ask, UDP stops at its share of each window: 3 of 5
+    /// in phase 1, 10 of 20 in phase 2.
+    #[test]
+    fn udp_stops_at_its_share_while_native_joins_ask() {
+        assert_eq!(udp_share(5), 3);
+        assert_eq!(udp_share(20), 10);
+        let (now, ramp) = ramp();
+        let _ = ramp.try_admit_native();
+        let (mut at_30s, mut at_120s, mut udp) = (0, 0, 0u64);
+        for tick in 1..=1250u64 {
+            now.store(tick * SECOND / 10, Ordering::Relaxed);
+            if tick == 300 {
+                at_30s = udp;
+            }
+            if tick == 1200 {
+                at_120s = udp;
+            }
+            // A native join asks once a second, taking a slot when one is left.
+            if tick % 10 == 0 {
+                let _ = ramp.try_admit_native();
+            }
+            for _ in 0..40 {
+                if ramp.try_admit_udp().is_ok() {
+                    udp += 1;
+                }
+            }
+        }
+        assert!(at_30s <= 90, "at most 3 a second for 30 s: {at_30s}");
+        assert!(at_120s <= 90 + 900, "at most 10 a second after: {at_120s}");
+        assert!(at_30s >= 80, "UDP still gets its share: {at_30s}");
     }
 
     /// After UDP has used its share, validated native joins still get the
@@ -258,11 +302,15 @@ mod tests {
         for second in 0..120u64 {
             now.store(second * SECOND, Ordering::Relaxed);
             let rate = gw_ramp_rate(second * SECOND).expect("in the ramp");
+            // One native ask first, so UDP is held to its share.
+            let first = u64::from(ramp.try_admit_native().is_ok());
             let udp = (0..100).filter(|_| ramp.try_admit_udp().is_ok()).count() as u64;
-            let native = (0..100).filter(|_| ramp.try_admit_native().is_ok()).count() as u64;
-            assert_eq!(udp, udp_share(rate), "second {second}");
-            assert_eq!(native, rate - udp_share(rate), "second {second}");
+            let native =
+                first + (0..100).filter(|_| ramp.try_admit_native().is_ok()).count() as u64;
+            assert_eq!(udp, udp_share(rate).min(rate - first), "second {second}");
+            assert_eq!(native, rate - udp, "second {second}: native keeps the rest");
             assert_eq!(udp + native, rate, "second {second}: the total is the ramp");
+            assert!(udp <= udp_share(rate), "second {second}");
         }
     }
 

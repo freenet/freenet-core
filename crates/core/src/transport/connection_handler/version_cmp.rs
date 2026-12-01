@@ -1429,7 +1429,6 @@ fn test_gateway_connection_rate_limiter() {
     use crate::simulation::VirtualTime;
     use crate::transport::ramp::{
         GW_RAMP_PHASE1_DURATION, GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_DURATION, GW_RAMP_PHASE2_RATE,
-        udp_share,
     };
     use std::time::Duration;
 
@@ -1438,7 +1437,7 @@ fn test_gateway_connection_rate_limiter() {
     let mut limiter = GatewayConnectionRateLimiter::new(time.clone(), None);
 
     // Phase 1: should allow GW_RAMP_PHASE1_RATE connections per second
-    for _ in 0..udp_share(GW_RAMP_PHASE1_RATE) {
+    for _ in 0..GW_RAMP_PHASE1_RATE {
         assert!(limiter.try_accept(), "Should accept within phase 1 rate");
     }
     // Next one should be rejected
@@ -1464,7 +1463,7 @@ fn test_gateway_connection_rate_limiter() {
         "Should be in phase 2 after advancing past phase 1 duration"
     );
 
-    for _ in 0..udp_share(GW_RAMP_PHASE2_RATE) {
+    for _ in 0..GW_RAMP_PHASE2_RATE {
         assert!(limiter.try_accept(), "Should accept within phase 2 rate");
     }
     assert!(
@@ -1509,7 +1508,7 @@ fn test_gateway_connection_rate_limiter() {
 fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
     use super::GatewayConnectionRateLimiter;
     use crate::simulation::VirtualTime;
-    use crate::transport::ramp::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE, udp_share};
+    use crate::transport::ramp::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE};
     use std::time::Duration;
 
     // Drives the ramp through phase 1 -> reset -> phase 2 by advancing only the
@@ -1519,8 +1518,8 @@ fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
         let virtual_clock = VirtualTime::new();
         let mut limiter =
             GatewayConnectionRateLimiter::new(real.clone(), Some(virtual_clock.clone()));
-        // Phase 1: exactly UDP's share of GW_RAMP_PHASE1_RATE admits, then throttled.
-        for _ in 0..udp_share(GW_RAMP_PHASE1_RATE) {
+        // Phase 1: exactly GW_RAMP_PHASE1_RATE admits, then throttled.
+        for _ in 0..GW_RAMP_PHASE1_RATE {
             assert!(limiter.try_accept(), "phase 1 admits within rate");
         }
         assert!(

@@ -6434,13 +6434,13 @@ fn the_endpoint_spends_the_restart_ramp_it_was_given() {
         );
         use super::admission::tests::{DecideKept, Verdict};
         let admission = &pair.b.admission.get().expect("enabled").decisions;
-        // The UDP path takes its share, 3 of the 5 slots of this second.
+        let net_addr = |port: u16| SocketAddr::from(([192, 0, 2, 7], port));
+        // A native join asks first, so the UDP path is held to its share.
+        assert_eq!(admission.decide_kept(net_addr(1), true), Verdict::Admit);
         for _ in 0..3 {
             ramp.try_admit_udp().expect("a slot");
         }
         assert!(ramp.try_admit_udp().is_err(), "UDP is held to its share");
-        let net_addr = |port: u16| SocketAddr::from(([192, 0, 2, 7], port));
-        assert_eq!(admission.decide_kept(net_addr(1), true), Verdict::Admit);
         assert_eq!(admission.decide_kept(net_addr(2), true), Verdict::Admit);
         assert_eq!(
             admission.decide_kept(net_addr(3), true),
