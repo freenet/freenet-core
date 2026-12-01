@@ -969,23 +969,25 @@ impl NativeConnectState {
     }
 
     fn endpoint_up(&self) -> bool {
-        self.endpoint
-            .get()
-            .is_some_and(|(e, prefer)| *prefer && e.get() == crate::transport::QuicAvailability::Up)
+        self.endpoint.get().is_some_and(|(e, allows_native)| {
+            *allows_native && e.get() == crate::transport::QuicAvailability::Up
+        })
     }
 
     /// The node's transport opened with this QUIC endpoint. Only the first
-    /// call counts: a node opens one transport. `prefer` is whether the
-    /// configured `transport-quic` mode is `prefer`: a native connection
-    /// carries application data, which `shadow` promises to keep on UDP, so a
-    /// node in any other mode is never ready, as joiner, acceptor or gateway
-    /// joiner, however up its endpoint is.
+    /// call counts: a node opens one transport. `allows_native` is
+    /// `QuicPolicyConfig::allows_native()` (`transport-quic` is `prefer`,
+    /// `quic-max-paths > 0`, and the crash-loop breaker is not suppressing
+    /// QUIC): a native connection carries application data, which `shadow`
+    /// promises to keep on UDP, so a node whose policy disallows native
+    /// connections is never ready, as joiner, acceptor or gateway joiner,
+    /// however up its endpoint is.
     pub(crate) fn set_endpoint(
         &self,
         endpoint: crate::transport::QuicAvailabilityWatch,
-        prefer: bool,
+        allows_native: bool,
     ) {
-        self.endpoint.get_or_init(|| (endpoint, prefer));
+        self.endpoint.get_or_init(|| (endpoint, allows_native));
     }
 
     /// This node's readiness now, as joiner: the offer it sends and whether

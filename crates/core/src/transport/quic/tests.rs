@@ -7200,6 +7200,57 @@ fn a_gateway_listener_with_admission_hands_a_join_to_the_node() {
     })
 }
 
+/// A gateway configured `transport-quic = "prefer"` with `quic-max-paths = "0"`
+/// must NOT enable gateway native admission (`QuicPolicyConfig::allows_native`
+/// is false).
+#[test]
+fn a_gateway_with_zero_max_paths_does_not_enable_native_admission() {
+    bounded(|| async move {
+        use crate::node::background_task_monitor::BackgroundTaskMonitor;
+        use crate::transport::connection_handler::{UdpTransportConfig, bind_udp_listener};
+        use crate::transport::quic::breaker::BreakerOutcome;
+        use crate::transport::quic::upgrade::policy::QuicPolicyConfig;
+        let _seed = GlobalRng::seed_guard(SEED);
+        let network = "quic-admission-zero-paths";
+        let time = VirtualTime::new();
+        let _clock = Registration::time_source(network, time.clone());
+        let net = crate::transport::test_net::subnet();
+        let gateway = net.addr_port(1, 5110);
+        let _gateway_net = Registration::address(gateway, network);
+        let _forced = super::admission::force_on_for_test(gateway);
+
+        let monitor = BackgroundTaskMonitor::new();
+        let mut network_config: crate::config::NetworkApiConfig =
+            toml::from_str("").expect("default network config");
+        network_config.transport_quic = Some("prefer".to_string());
+        network_config.quic_max_paths = Some("0".to_string());
+        let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
+            TransportKeypair::new(),
+            gateway.ip(),
+            gateway.port(),
+            true,
+            UdpTransportConfig {
+                quic: Some(settings()),
+                quic_policy: Some(QuicPolicyConfig::new(
+                    &network_config,
+                    BreakerOutcome::NotConsulted,
+                )),
+                task_registrar: Some(monitor.late_registrar()),
+                ..UdpTransportConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let endpoint = outbound.quic_endpoint().expect("an endpoint");
+        assert!(
+            !endpoint.gateway_admission_enabled(),
+            "quic-max-paths = 0 must disable gateway native admission"
+        );
+        listener.abort();
+        crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
+    })
+}
+
 /// A joiner's native join (`setup::join_native`, phase B) reaches a gateway
 /// that admits joins and ends with both Hellos exchanged, the joiner the
 /// client whichever key is higher (the gateway admits a joiner only as the

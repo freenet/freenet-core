@@ -25,6 +25,7 @@ use crate::transport::quic::native::setup::{
 };
 use crate::transport::quic::upgrade::data_route::RouteNote;
 use crate::transport::quic::upgrade::machine::Role;
+use crate::transport::quic::upgrade::policy::PathRefusal;
 use crate::transport::quic::{QuicAllowError, QuicConnectError};
 
 /// A native connection the node asks for, from its own record of the peer.
@@ -48,8 +49,11 @@ pub(crate) struct NativeDial {
 
 impl QuicUpgrades {
     /// Set up a native connection to `dial`'s peer and wrap it for the node,
-    /// or say why not. Refused at once, and counted `setups_full`, when the
-    /// node already runs `QuicPolicy::native_setups_max` setups.
+    /// or say why not. Enforces [`QuicPolicy::admit_native`] (`disabled` /
+    /// `paths_full`) and holds the acquired [`QuicPathPermit`] for the setup
+    /// and the lifetime of the returned connection. Refused at once, and
+    /// counted `setups_full`, when the node already runs
+    /// `QuicPolicy::native_setups_max` setups.
     pub(in crate::transport) async fn setup_native(
         self: &Arc<Self>,
         dial: NativeDial,
@@ -71,6 +75,16 @@ impl QuicUpgrades {
         self: &Arc<Self>,
         dial: &NativeDial,
     ) -> Result<NativePeerConnection, NativeSetupOutcome> {
+        // Enforce local policy and path cap before touching `native_setups`,
+        // `punch_budget`, or the endpoint. Held across setup (released on
+        // early Err) and moved into `NativePeerConnection` on Ok.
+        let permit = self
+            .policy
+            .admit_native()
+            .map_err(|refusal| match refusal {
+                PathRefusal::Disabled(_) => NativeSetupOutcome::Disabled,
+                PathRefusal::Busy => NativeSetupOutcome::PathsFull,
+            })?;
         // Held until the setup ends; the connection is then the node's.
         let Ok(_slot) = Arc::clone(&self.native_setups).try_acquire_owned() else {
             return Err(NativeSetupOutcome::SetupsFull);
@@ -133,7 +147,9 @@ impl QuicUpgrades {
         // those until the transport is retired).
         self.punch_budget
             .mark_proven(dial.addr, &dial.key, clock.now());
-        Ok(self.native_connection(native.connection, native.peer.version, dial.addr))
+        Ok(self
+            .native_connection(native.connection, native.peer.version, dial.addr)
+            .with_path_permit(permit))
     }
 
     /// A native connection to `remote`, whose Hello gave `version`, paced and
