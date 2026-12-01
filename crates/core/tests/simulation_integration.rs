@@ -23978,7 +23978,7 @@ fn test_quic_native_zero_percent_forms_the_same_mesh() {
         sim.enable_gateway_ack_version();
         sim.with_quic_native_floor(native_floor_above_binary());
         // The test's subject is 0%: with QUIC on (the simulation default) the
-        // production 25% share would decide native connects in the "on" run.
+        // production share (100%) would decide native connects in the "on" run.
         sim.with_native_connect(0);
     });
     let on = run_native_wire_sim("native-wire-on", SEED, |sim| {
@@ -24481,8 +24481,8 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
     let run = run_native_connect_sim("native-gateway-join-closed", SEED, 300, |sim| {
         // Peer-to-peer native connects at 0%, so every native link in the
         // run is a gateway join and the assertion below reads only the
-        // closed joins. Since A+ step 1 (#6330) production decides 25% of
-        // ordinary CONNECTs native, and the two gateways' own CONNECT to
+        // closed joins. Production decides every ready pair's ordinary
+        // CONNECT native (`QUIC_NATIVE_PERCENT` 100), and the two gateways' own CONNECT to
         // each other drew native at this seed: a link the gateway does not
         // close, since only its join hand-off is missing, not its connect op.
         sim.with_native_connect(0);
@@ -25363,11 +25363,49 @@ fn test_quic_native_mixed_network_joins() {
     assert!(connected);
 }
 
+/// A simulation with no native helper decides connects natively and forms
+/// native connections, as production does. Pins the BEHAVIOUR of the native
+/// defaults, which the config-field pin in `testing_impl` cannot: that one
+/// stays green if the native floor rises above this binary's version or a
+/// release constant goes to 0, and this one does not.
+///
+/// It turns on the version-carrying connection ack (#5161), which production
+/// has on and `SimNetwork` still pins off by default: without it a joiner
+/// never learns its gateway's version, so no native offer leaves the first
+/// hop and a default simulation makes no native connect at all. Until that
+/// default changes, simulations that do not call `enable_gateway_ack_version`
+/// connect over UDP whatever the native percents are.
+#[test_log::test]
+fn test_simulation_with_the_version_ack_connects_natively() {
+    const SEED: u64 = 0x0059_6491_0001;
+    const NAME: &str = "native-release-behaviour";
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let (sim, trace) = rt.block_on(async {
+        let mut sim = SimNetwork::new(NAME, 1, 6, 10, 3, 10, 3, SEED).await;
+        sim.enable_gateway_ack_version();
+        let trace = sim.native_wire_trace();
+        (sim, trace)
+    });
+    drop(rt);
+    sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 2, 150, Duration::from_millis(200))
+        .expect("direct simulation should succeed");
+    assert!(
+        trace.responses_native() > 0,
+        "with the version ack, a simulation decides some connects natively"
+    );
+    assert!(
+        trace.native_established() > 0,
+        "with the version ack, a simulation forms native connections"
+    );
+}
+
 /// Native connects on at 0% change no connection: every node may dial
 /// native but every offer is at 0, so no acceptor decides native, and the
-/// same seed forms the same mesh, edge for edge, as with native off. Since
-/// A+ step 1 production is no longer off (25%), so "off" is modelled as every
-/// peer being below the floor: no native variant is ever sent.
+/// same seed forms the same mesh, edge for edge, as with native off.
+/// Production is no longer off (`QUIC_NATIVE_PERCENT` is 100), so "off" is
+/// modelled as every peer being below the floor: no native variant is ever
+/// sent.
 #[test_log::test]
 fn test_quic_native_on_at_zero_percent_forms_the_same_mesh() {
     const SEED: u64 = 0x0059_40A5_0004;
