@@ -172,6 +172,9 @@ pub(crate) enum P2pBridgeEvent {
         /// loop (#4001). Threaded through to `send_stream` so the originator's
         /// retry loop sees liveness ticks. `None` for every non-originator path.
         progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        /// Which operation subsystem initiated this stream, for
+        /// `outbound_message_mix` byte attribution (#6171).
+        stream_kind: super::outbound_message_mix::OutboundStreamKind,
     },
     /// Pipe an inbound stream to a target, forwarding fragments incrementally.
     PipeStream {
@@ -179,6 +182,9 @@ pub(crate) enum P2pBridgeEvent {
         outbound_stream_id: StreamId,
         inbound_handle: crate::transport::IncomingStream,
         metadata: Option<bytes::Bytes>,
+        /// Which operation subsystem initiated this piped stream, for
+        /// `outbound_message_mix` byte attribution (#6171).
+        stream_kind: super::outbound_message_mix::OutboundStreamKind,
     },
 }
 
@@ -312,6 +318,7 @@ impl P2pBridge {
                 metadata,
                 completion_tx,
                 progress,
+                stream_kind: super::outbound_message_mix::OutboundStreamKind::Update,
             })
             .await
             .map_err(|_| ConnectionError::SendNotCompleted(target_addr))?;
@@ -468,6 +475,7 @@ impl NetworkBridge for P2pBridge {
         stream_id: StreamId,
         data: bytes::Bytes,
         metadata: Option<bytes::Bytes>,
+        stream_kind: super::outbound_message_mix::OutboundStreamKind,
     ) -> super::ConnResult<()> {
         // channel-safety: ok — grandfathered streaming enqueue; callers are
         // off-loop spawned op/relay tasks, not the event loop (which drains
@@ -481,6 +489,7 @@ impl NetworkBridge for P2pBridge {
                 metadata,
                 completion_tx: None,
                 progress: None,
+                stream_kind,
             })
             .await
             .map_err(|_| ConnectionError::SendNotCompleted(target_addr))?;
@@ -494,6 +503,7 @@ impl NetworkBridge for P2pBridge {
         data: bytes::Bytes,
         metadata: Option<bytes::Bytes>,
         progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        stream_kind: super::outbound_message_mix::OutboundStreamKind,
     ) -> super::ConnResult<()> {
         // Enqueues the streaming send carrying the #4001 progress handle so
         // `outbound_stream::send_stream` records a tick per fragment.
@@ -511,6 +521,7 @@ impl NetworkBridge for P2pBridge {
                 metadata,
                 completion_tx: None,
                 progress,
+                stream_kind,
             })
             .await
             .map_err(|_| ConnectionError::SendNotCompleted(target_addr))?;
@@ -523,6 +534,7 @@ impl NetworkBridge for P2pBridge {
         outbound_stream_id: StreamId,
         inbound_handle: crate::transport::IncomingStream,
         metadata: Option<bytes::Bytes>,
+        stream_kind: super::outbound_message_mix::OutboundStreamKind,
     ) -> super::ConnResult<()> {
         self.ev_listener_tx
             .send(P2pBridgeEvent::PipeStream {
@@ -530,6 +542,7 @@ impl NetworkBridge for P2pBridge {
                 outbound_stream_id,
                 inbound_handle,
                 metadata,
+                stream_kind,
             })
             .await
             .map_err(|_| ConnectionError::SendNotCompleted(target_addr))?;
@@ -2638,6 +2651,7 @@ impl P2pConnManager {
                             metadata,
                             completion_tx,
                             progress,
+                            stream_kind,
                         } => {
                             // The event loop must never block indefinitely on a single
                             // congested peer. Reserve a slot with the same 500 ms
@@ -2668,6 +2682,7 @@ impl P2pConnManager {
                                             metadata,
                                             completion_tx,
                                             progress,
+                                            stream_kind,
                                         }));
                                     }
                                     Ok(Err(_closed)) => {
@@ -2716,6 +2731,7 @@ impl P2pConnManager {
                             outbound_stream_id,
                             inbound_handle,
                             metadata,
+                            stream_kind,
                         } => {
                             // Same 500 ms reserve ceiling as StreamSend /
                             // OutboundMessageWithTarget. If the peer is congested
@@ -2737,6 +2753,7 @@ impl P2pConnManager {
                                             outbound_stream_id,
                                             inbound_handle,
                                             metadata,
+                                            stream_kind,
                                         }));
                                     }
                                     Ok(Err(_closed)) => {
@@ -3850,6 +3867,8 @@ pub(super) enum ConnEvent {
         /// Optional per-fragment progress handle for the streaming-PUT retry
         /// loop (#4001). `None` for every non-originator path.
         progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        /// Operation subsystem tag for `outbound_message_mix` (#6171).
+        stream_kind: super::outbound_message_mix::OutboundStreamKind,
     },
     /// Pipe an inbound stream to a peer, forwarding fragments as they arrive.
     /// Used for low-latency forwarding at intermediate nodes.
@@ -3858,6 +3877,8 @@ pub(super) enum ConnEvent {
         outbound_stream_id: StreamId,
         inbound_handle: crate::transport::IncomingStream,
         metadata: Option<bytes::Bytes>,
+        /// Operation subsystem tag for `outbound_message_mix` (#6171).
+        stream_kind: super::outbound_message_mix::OutboundStreamKind,
     },
     /// To a connection's task: the connection was promoted into the ring
     /// under this key, the identity bound to it. The task hands it to the
@@ -4142,8 +4163,12 @@ async fn handle_peer_channel_message(
                     metadata,
                     completion_tx,
                     progress,
+                    stream_kind,
                     ..
                 } => {
+                    let stream_bytes = data
+                        .len()
+                        .saturating_add(metadata.as_ref().map_or(0, |m| m.len()));
                     tracing::debug!(
                         to = %conn.remote_addr(),
                         stream_id = %stream_id,
@@ -4165,13 +4190,18 @@ async fn handle_peer_channel_message(
                         );
                         return Err(error);
                     }
+                    outbound_mix.record_stream_sent(stream_kind, stream_bytes);
                 }
                 ConnEvent::PipeStream {
                     outbound_stream_id,
                     inbound_handle,
                     metadata,
+                    stream_kind,
                     ..
                 } => {
+                    let stream_bytes = usize::try_from(inbound_handle.total_bytes())
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(metadata.as_ref().map_or(0, |m| m.len()));
                     tracing::debug!(
                         to = %conn.remote_addr(),
                         stream_id = %outbound_stream_id,
@@ -4191,6 +4221,7 @@ async fn handle_peer_channel_message(
                         );
                         return Err(error);
                     }
+                    outbound_mix.record_stream_sent(stream_kind, stream_bytes);
                 }
                 ConnEvent::SetPeerIdentity(key) => {
                     tracing::debug!(
@@ -5114,7 +5145,12 @@ pub(crate) mod tests {
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), super::TransportError>> + Send + '_>,
         > {
-            unreachable!("not used by these tests")
+            let result = if self.fail {
+                Err(super::TransportError::ConnectionClosed(self.remote_addr()))
+            } else {
+                Ok(())
+            };
+            Box::pin(async move { result })
         }
 
         fn pipe_stream_data(
@@ -5126,7 +5162,12 @@ pub(crate) mod tests {
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), super::TransportError>> + Send + '_>,
         > {
-            unreachable!("not used by these tests")
+            let result = if self.fail {
+                Err(super::TransportError::ConnectionClosed(self.remote_addr()))
+            } else {
+                Ok(())
+            };
+            Box::pin(async move { result })
         }
     }
 
@@ -5299,6 +5340,116 @@ pub(crate) mod tests {
         let rollup = mix.rollup_body_for_test();
         assert_eq!(rollup["total_msgs"], 0);
         assert_eq!(rollup["total_bytes"], 0);
+    }
+
+    /// Operations-level `StreamSend` and `PipeStream` record payload + metadata
+    /// bytes into the `stream_*` arms of `outbound_message_mix` on success and
+    /// record nothing on transport error (#6171).
+    #[tokio::test]
+    async fn bridge_records_stream_send_and_pipe_stream_bytes_only_on_success() {
+        use crate::node::network_bridge::outbound_message_mix::{OutboundMix, OutboundStreamKind};
+        use crate::transport::StreamId;
+
+        let mix = OutboundMix::new();
+        let (sink, _, _) =
+            crate::operations::update::propagation_stats::PropagationSink::for_test();
+        let mut ok_conn: Box<dyn super::PeerConnectionApi> = Box::new(RecordingConnection {
+            sent: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            fail: false,
+            observe: None,
+        });
+        let mut fail_conn: Box<dyn super::PeerConnectionApi> = Box::new(RecordingConnection {
+            sent: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            fail: true,
+            observe: None,
+        });
+        let addr: std::net::SocketAddr = "192.0.2.1:4000".parse().unwrap();
+
+        super::handle_peer_channel_message(
+            &mut ok_conn,
+            either::Right(super::ConnEvent::StreamSend {
+                target_addr: addr,
+                stream_id: StreamId::next(),
+                data: bytes::Bytes::from(vec![0u8; 4096]),
+                metadata: Some(bytes::Bytes::from(vec![1u8; 128])),
+                completion_tx: None,
+                progress: None,
+                stream_kind: OutboundStreamKind::Update,
+            }),
+            &mix,
+            &sink,
+            super::NativeWire::new(None, false),
+        )
+        .await
+        .expect("ok stream send succeeds");
+
+        let err = super::handle_peer_channel_message(
+            &mut fail_conn,
+            either::Right(super::ConnEvent::StreamSend {
+                target_addr: addr,
+                stream_id: StreamId::next(),
+                data: bytes::Bytes::from(vec![0u8; 8192]),
+                metadata: None,
+                completion_tx: None,
+                progress: None,
+                stream_kind: OutboundStreamKind::Put,
+            }),
+            &mix,
+            &sink,
+            super::NativeWire::new(None, false),
+        )
+        .await;
+        assert!(err.is_err());
+
+        let inbound_ok = crate::transport::IncomingStream::from(
+            crate::transport::StreamHandle::new(StreamId::next(), 2048),
+        );
+        super::handle_peer_channel_message(
+            &mut ok_conn,
+            either::Right(super::ConnEvent::PipeStream {
+                target_addr: addr,
+                outbound_stream_id: StreamId::next(),
+                inbound_handle: inbound_ok,
+                metadata: Some(bytes::Bytes::from(vec![2u8; 64])),
+                stream_kind: OutboundStreamKind::GetRelay,
+            }),
+            &mix,
+            &sink,
+            super::NativeWire::new(None, false),
+        )
+        .await
+        .expect("ok pipe stream succeeds");
+
+        let inbound_fail = crate::transport::IncomingStream::from(
+            crate::transport::StreamHandle::new(StreamId::next(), 4096),
+        );
+        let pipe_err = super::handle_peer_channel_message(
+            &mut fail_conn,
+            either::Right(super::ConnEvent::PipeStream {
+                target_addr: addr,
+                outbound_stream_id: StreamId::next(),
+                inbound_handle: inbound_fail,
+                metadata: None,
+                stream_kind: OutboundStreamKind::PutRelay,
+            }),
+            &mix,
+            &sink,
+            super::NativeWire::new(None, false),
+        )
+        .await;
+        assert!(pipe_err.is_err());
+
+        let rollup = mix.rollup_body_for_test();
+        assert_eq!(rollup["total_msgs"], 0);
+        assert_eq!(rollup["total_bytes"], 0);
+        assert_eq!(rollup["stream_total_streams"], 2);
+        assert_eq!(rollup["stream_total_bytes"], 4096 + 128 + 2048 + 64);
+        assert_eq!(rollup["stream_update_streams"], 1);
+        assert_eq!(rollup["stream_update_bytes"], 4096 + 128);
+        assert_eq!(rollup["stream_get_relay_streams"], 1);
+        assert_eq!(rollup["stream_get_relay_bytes"], 2048 + 64);
+        assert_eq!(rollup["stream_put_streams"], 0);
+        assert_eq!(rollup["stream_put_relay_streams"], 0);
     }
 
     /// #6143 review round 6: an inline UPDATE broadcast the connection task

@@ -4829,7 +4829,13 @@ where
         // same upstream); log and return `Ok(())` so upstream's stream claim
         // times out cleanly (parity with `pipe_stream`).
         if let Err(e) = conn_manager
-            .send_stream(upstream_addr, sid, payload_bytes, embedded)
+            .send_stream(
+                upstream_addr,
+                sid,
+                payload_bytes,
+                embedded,
+                crate::node::OutboundStreamKind::GetServe,
+            )
             .await
         {
             tracing::warn!(
@@ -5014,7 +5020,13 @@ where
                                     .is_ok()
                                 {
                                     if let Err(err) = conn_manager
-                                        .send_stream(upstream_addr, sid, payload_bytes, embedded)
+                                        .send_stream(
+                                            upstream_addr,
+                                            sid,
+                                            payload_bytes,
+                                            embedded,
+                                            crate::node::OutboundStreamKind::GetServe,
+                                        )
                                         .await
                                     {
                                         tracing::debug!(
@@ -5297,7 +5309,13 @@ where
             .await
             .map_err(|_| OpError::NotificationError)?;
         conn_manager
-            .send_stream(upstream_addr, sid, payload_bytes, embedded)
+            .send_stream(
+                upstream_addr,
+                sid,
+                payload_bytes,
+                embedded,
+                crate::node::OutboundStreamKind::GetServe,
+            )
             .await
             .map_err(|e| {
                 OpError::NotificationChannelError(format!("get relay send_stream failed: {e}"))
@@ -6606,8 +6624,9 @@ where
                 // upstream's claim simply times out without a NotFound. We do
                 // NOT fall through to the local-cache step: the held `handle`
                 // may be partial after a pipe failure.
+                let kind = crate::node::OutboundStreamKind::GetRelay;
                 if let Err(e) = conn_manager
-                    .pipe_stream(upstream_addr, outbound_sid, forked, embedded)
+                    .pipe_stream(upstream_addr, outbound_sid, forked, embedded, kind)
                     .await
                 {
                     tracing::warn!(

@@ -3174,6 +3174,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.packets_retransmitted),
             );
             m.insert(
+                "bytes_retransmitted".into(),
+                serde_json::json!(snapshot.bytes_retransmitted),
+            );
+            m.insert(
                 "packets_abandoned".into(),
                 serde_json::json!(snapshot.packets_abandoned),
             );

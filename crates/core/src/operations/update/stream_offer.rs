@@ -1147,6 +1147,7 @@ mod tests {
             _stream_id: crate::transport::StreamId,
             _data: bytes::Bytes,
             _metadata: Option<bytes::Bytes>,
+            _stream_kind: crate::node::OutboundStreamKind,
         ) -> Result<(), ConnectionError> {
             Ok(())
         }
@@ -1157,6 +1158,7 @@ mod tests {
             _outbound_stream_id: crate::transport::StreamId,
             _inbound_handle: crate::transport::IncomingStream,
             _metadata: Option<bytes::Bytes>,
+            _stream_kind: crate::node::OutboundStreamKind,
         ) -> Result<(), ConnectionError> {
             Ok(())
         }

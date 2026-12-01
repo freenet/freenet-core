@@ -2515,7 +2515,8 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                         };
                         match sent {
                             Ok(_) => {
-                                super::TRANSPORT_METRICS.record_retransmission_sent();
+                                super::TRANSPORT_METRICS
+                                    .record_retransmission_sent(packet.len() as u64);
                                 #[cfg(test)]
                                 {
                                     self.telemetry_test_counts.retransmissions += 1;

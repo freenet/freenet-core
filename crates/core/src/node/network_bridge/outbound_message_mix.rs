@@ -47,10 +47,15 @@
 //! There are two different kinds of "stream" here and conflating them
 //! produces a double count:
 //!
-//! * **Operations-level streams** (`send_stream` / `StreamId::next`,
-//!   used for full-state broadcast and large op payloads) do NOT reach this
-//!   call site and are NOT counted here. They are covered by
-//!   `transfer_completed`.
+//! * **Operations-level streams** (`send_stream` / `pipe_stream` / `StreamId::next`,
+//!   used for full-state broadcast, large streamed deltas, and large GET/PUT
+//!   payloads) do NOT pass through `send_bytes` and are NOT included in
+//!   `total_msgs` / `total_bytes` (so existing non-stream `NetMessage` totals
+//!   keep their exact meaning). Instead, they are attributed in the separate
+//!   `stream_*` arms (`stream_total_streams`, `stream_total_bytes`, and
+//!   per-[`OutboundStreamKind`] `stream_<stem>_{streams,bytes,max_bytes}`),
+//!   closing the #6171 attribution gap without double-counting against the
+//!   `NetMessage` arms. They are also covered by `transfer_completed`.
 //! * **Transport-level streams** are just a big `NetMessage`: anything over
 //!   `MAX_DATA_SIZE` (~1.2 KB) that goes through
 //!   [`PeerConnectionApi::send_bytes`][send] is fragmented by
@@ -307,6 +312,64 @@ impl OutboundKind {
             OutboundKind::InterestSyncResync => "interest_sync_resync",
             OutboundKind::NeighborHosting => "neighbor_hosting",
             OutboundKind::Other => "other",
+        }
+    }
+}
+
+/// Which operation subsystem and role initiated an operations-level stream
+/// (`send_stream` or `pipe_stream`, #6171).
+///
+/// Kept separate from [`OutboundKind`] so non-stream `NetMessage` totals
+/// (`total_msgs` / `total_bytes`) preserve their exact historical meaning while
+/// operations-level stream bytes are attributed in the same 60 s rollup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundStreamKind {
+    /// Broadcast or anti-entropy UPDATE stream (`BroadcastToStreaming`,
+    /// `BroadcastToDeltaStreaming`).
+    Update,
+    /// Serving a GET response stream from local contract storage.
+    GetServe,
+    /// Piping a GET response stream through as an intermediate relay hop.
+    GetRelay,
+    /// Originating or forwarding a PUT stream from local buffers.
+    Put,
+    /// Piping a PUT stream through as an intermediate relay hop.
+    PutRelay,
+    /// Explicit fallback for test harnesses or future unclassified callers.
+    Other,
+}
+
+impl OutboundStreamKind {
+    pub(crate) const ALL: [OutboundStreamKind; 6] = [
+        OutboundStreamKind::Update,
+        OutboundStreamKind::GetServe,
+        OutboundStreamKind::GetRelay,
+        OutboundStreamKind::Put,
+        OutboundStreamKind::PutRelay,
+        OutboundStreamKind::Other,
+    ];
+
+    pub(crate) const COUNT: usize = Self::ALL.len();
+
+    const fn index(self) -> usize {
+        match self {
+            OutboundStreamKind::Update => 0,
+            OutboundStreamKind::GetServe => 1,
+            OutboundStreamKind::GetRelay => 2,
+            OutboundStreamKind::Put => 3,
+            OutboundStreamKind::PutRelay => 4,
+            OutboundStreamKind::Other => 5,
+        }
+    }
+
+    const fn stem(self) -> &'static str {
+        match self {
+            OutboundStreamKind::Update => "update",
+            OutboundStreamKind::GetServe => "get_serve",
+            OutboundStreamKind::GetRelay => "get_relay",
+            OutboundStreamKind::Put => "put",
+            OutboundStreamKind::PutRelay => "put_relay",
+            OutboundStreamKind::Other => "other",
         }
     }
 }
@@ -686,6 +749,12 @@ struct Window {
     /// and a big max mean different things (steady load vs. one whale), and
     /// the InterestSync question specifically hinges on which it is.
     max_bytes: [u64; 10],
+    /// Operations-level stream sends (`send_stream` / `pipe_stream`), indexed
+    /// by [`OutboundStreamKind::index`] (#6171). Kept separate from `msgs` /
+    /// `bytes` so `total_bytes` preserves its non-stream `NetMessage` meaning.
+    stream_count: [u64; OutboundStreamKind::COUNT],
+    stream_bytes: [u64; OutboundStreamKind::COUNT],
+    stream_max_bytes: [u64; OutboundStreamKind::COUNT],
     /// The `interest_sync_summaries` arm split by emitter, indexed by
     /// [`summaries_index`] (#5052).
     ///
@@ -977,6 +1046,21 @@ impl OutboundMix {
                     w.summaries_single_entry_msgs[s][f].saturating_add(1);
             }
         }
+    }
+
+    /// Record one operations-level stream (`send_stream` or `pipe_stream`)
+    /// handed off to the transport (#6171).
+    ///
+    /// `bytes` is the payload + embedded-metadata byte length handed to the
+    /// transport (not including packet framing, ACKs, or retransmits). Recorded
+    /// only after `send_stream_data` / `pipe_stream_data` returns `Ok(())`.
+    pub(crate) fn record_stream_sent(&self, kind: OutboundStreamKind, bytes: usize) {
+        let b = bytes as u64;
+        let idx = kind.index();
+        let mut w = self.window.lock();
+        w.stream_count[idx] = w.stream_count[idx].saturating_add(1);
+        w.stream_bytes[idx] = w.stream_bytes[idx].saturating_add(b);
+        w.stream_max_bytes[idx] = w.stream_max_bytes[idx].max(b);
     }
 
     /// Record one InterestSync summary comparison — the #4965 falsifier.
@@ -1362,6 +1446,24 @@ fn outbound_mix_json(w: &Window, window_secs: u64) -> serde_json::Value {
         body.insert(format!("{stem}_msgs"), w.msgs[idx].into());
         body.insert(format!("{stem}_bytes"), w.bytes[idx].into());
         body.insert(format!("{stem}_max_bytes"), w.max_bytes[idx].into());
+    }
+
+    // #6171: operations-level stream sends (`send_stream` / `pipe_stream`),
+    // emitted unconditionally including zeros so idle windows are distinct from
+    // older builds that did not report stream attribution.
+    let stream_total_streams: u64 = w.stream_count.iter().sum();
+    let stream_total_bytes: u64 = w.stream_bytes.iter().sum();
+    body.insert("stream_total_streams".into(), stream_total_streams.into());
+    body.insert("stream_total_bytes".into(), stream_total_bytes.into());
+    for kind in OutboundStreamKind::ALL {
+        let idx = kind.index();
+        let stem = kind.stem();
+        body.insert(format!("stream_{stem}_streams"), w.stream_count[idx].into());
+        body.insert(format!("stream_{stem}_bytes"), w.stream_bytes[idx].into());
+        body.insert(
+            format!("stream_{stem}_max_bytes"),
+            w.stream_max_bytes[idx].into(),
+        );
     }
 
     // #5052: the `interest_sync_summaries` arm again, split by emitter. Fields
@@ -3367,6 +3469,74 @@ mod tests {
                  'that emitter costs nothing' rather than 'nothing emits it'. \
                  Either wire it up or delete the arm. Claimed: {claimed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn stream_arms_have_unique_indices_and_stems() {
+        let mut indices = std::collections::HashSet::new();
+        let mut stems = std::collections::HashSet::new();
+        for kind in OutboundStreamKind::ALL {
+            assert!(
+                indices.insert(kind.index()),
+                "duplicate stream index for {kind:?}"
+            );
+            assert!(
+                stems.insert(kind.stem()),
+                "duplicate stream stem for {kind:?}"
+            );
+            assert!(kind.index() < OutboundStreamKind::COUNT);
+        }
+        assert_eq!(indices.len(), OutboundStreamKind::COUNT);
+    }
+
+    #[test]
+    fn stream_arms_partition_recorded_bytes_and_stay_separate_from_net_messages() {
+        let mix = OutboundMix::new();
+        record(&mix, OutboundKind::Get, 500);
+        mix.record_stream_sent(OutboundStreamKind::Update, 100_000);
+        mix.record_stream_sent(OutboundStreamKind::Update, 250_000);
+        mix.record_stream_sent(OutboundStreamKind::GetServe, 64_000);
+        mix.record_stream_sent(OutboundStreamKind::GetRelay, 80_000);
+        mix.record_stream_sent(OutboundStreamKind::Put, 32_000);
+        mix.record_stream_sent(OutboundStreamKind::PutRelay, 48_000);
+        mix.record_stream_sent(OutboundStreamKind::Other, 1_000);
+
+        let body = outbound_mix_json(&mix.take_window(), 60);
+
+        // Non-stream NetMessage totals must not include stream bytes.
+        assert_eq!(body["total_msgs"], 1);
+        assert_eq!(body["total_bytes"], 500);
+
+        assert_eq!(body["stream_total_streams"], 7);
+        assert_eq!(
+            body["stream_total_bytes"],
+            100_000 + 250_000 + 64_000 + 80_000 + 32_000 + 48_000 + 1_000
+        );
+        assert_eq!(body["stream_update_streams"], 2);
+        assert_eq!(body["stream_update_bytes"], 350_000);
+        assert_eq!(body["stream_update_max_bytes"], 250_000);
+        assert_eq!(body["stream_get_serve_streams"], 1);
+        assert_eq!(body["stream_get_serve_bytes"], 64_000);
+        assert_eq!(body["stream_get_serve_max_bytes"], 64_000);
+        assert_eq!(body["stream_get_relay_streams"], 1);
+        assert_eq!(body["stream_get_relay_bytes"], 80_000);
+        assert_eq!(body["stream_put_streams"], 1);
+        assert_eq!(body["stream_put_bytes"], 32_000);
+        assert_eq!(body["stream_put_relay_streams"], 1);
+        assert_eq!(body["stream_put_relay_bytes"], 48_000);
+        assert_eq!(body["stream_other_streams"], 1);
+        assert_eq!(body["stream_other_bytes"], 1_000);
+
+        // Next window must reset to zero.
+        let idle = outbound_mix_json(&mix.take_window(), 60);
+        assert_eq!(idle["stream_total_streams"], 0);
+        assert_eq!(idle["stream_total_bytes"], 0);
+        for kind in OutboundStreamKind::ALL {
+            let stem = kind.stem();
+            assert_eq!(idle[format!("stream_{stem}_streams")], 0);
+            assert_eq!(idle[format!("stream_{stem}_bytes")], 0);
+            assert_eq!(idle[format!("stream_{stem}_max_bytes")], 0);
         }
     }
 }

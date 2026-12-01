@@ -1412,8 +1412,9 @@ struct LossCounters {
     /// call site as `cumulative_packets_sent`).
     packets_sent: AtomicU64,
     /// Retransmissions (RTO resends and TLP probes) successfully handed to
-    /// the socket.
+    /// the socket, and their on-wire bytes.
     packets_retransmitted: AtomicU64,
+    bytes_retransmitted: AtomicU64,
     /// Packets given up on after `MAX_PACKET_RETRANSMITS` with no ACK.
     packets_abandoned: AtomicU64,
     /// Per-packet RTO expiries (each one triggers a resend).
@@ -1868,11 +1869,15 @@ impl TransportMetrics {
         self.loss.tlp_probes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A retransmission (RTO resend or TLP probe) was handed to the socket.
-    pub(crate) fn record_retransmission_sent(&self) {
+    /// A retransmission (RTO resend or TLP probe) of `bytes` on-wire bytes was
+    /// handed to the socket.
+    pub(crate) fn record_retransmission_sent(&self, bytes: u64) {
         self.loss
             .packets_retransmitted
             .fetch_add(1, Ordering::Relaxed);
+        self.loss
+            .bytes_retransmitted
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// A packet was abandoned after `MAX_PACKET_RETRANSMITS` with no ACK.
@@ -3503,6 +3508,7 @@ impl TransportMetrics {
         SnapshotExtras {
             packets_sent: get64(&l.packets_sent),
             packets_retransmitted: get64(&l.packets_retransmitted),
+            bytes_retransmitted: get64(&l.bytes_retransmitted),
             packets_abandoned: get64(&l.packets_abandoned),
             rto_expiries: get64(&l.rto_expiries),
             tlp_probes: get64(&l.tlp_probes),
@@ -4204,8 +4210,9 @@ pub struct TransportSnapshot {
     /// UDP datagrams handed to the socket (all traffic).
     pub packets_sent: u64,
     /// Retransmissions (RTO resends + TLP probes) handed to the socket on
-    /// established connections.
+    /// established connections, and their on-wire bytes.
     pub packets_retransmitted: u64,
+    pub bytes_retransmitted: u64,
     /// Packets abandoned after the maximum number of retransmissions.
     pub packets_abandoned: u64,
     /// Per-packet retransmission-timeout expiries.
@@ -4740,6 +4747,7 @@ impl TransportSnapshot {
         let SnapshotExtras {
             packets_sent,
             packets_retransmitted,
+            bytes_retransmitted,
             packets_abandoned,
             rto_expiries,
             tlp_probes,
@@ -4930,6 +4938,7 @@ impl TransportSnapshot {
         self.conn_min_rtt_max_us = conn_min_rtt_max_us;
         self.packets_sent = packets_sent;
         self.packets_retransmitted = packets_retransmitted;
+        self.bytes_retransmitted = bytes_retransmitted;
         self.packets_abandoned = packets_abandoned;
         self.rto_expiries = rto_expiries;
         self.tlp_probes = tlp_probes;
@@ -5141,8 +5150,9 @@ struct SnapshotExtras {
     /// UDP datagrams handed to the socket (all traffic).
     pub packets_sent: u64,
     /// Retransmissions (RTO resends + TLP probes) handed to the socket on
-    /// established connections.
+    /// established connections, and their on-wire bytes.
     pub packets_retransmitted: u64,
+    pub bytes_retransmitted: u64,
     /// Packets abandoned after the maximum number of retransmissions.
     pub packets_abandoned: u64,
     /// Per-packet retransmission-timeout expiries.
@@ -6351,9 +6361,9 @@ mod tests {
         metrics.record_rto_expiry();
         metrics.record_rto_expiry();
         metrics.record_tlp_probe();
-        metrics.record_retransmission_sent();
-        metrics.record_retransmission_sent();
-        metrics.record_retransmission_sent();
+        metrics.record_retransmission_sent(1200);
+        metrics.record_retransmission_sent(800);
+        metrics.record_retransmission_sent(400);
         metrics.record_packet_abandoned();
         metrics.record_standalone_ack(60);
         metrics.record_standalone_ack(40);
@@ -6364,6 +6374,7 @@ mod tests {
         assert_eq!(snap.rto_expiries, 2);
         assert_eq!(snap.tlp_probes, 1);
         assert_eq!(snap.packets_retransmitted, 3);
+        assert_eq!(snap.bytes_retransmitted, 2400);
         assert_eq!(snap.packets_abandoned, 1);
         assert_eq!(snap.standalone_ack_packets, 2);
         assert_eq!(snap.standalone_ack_bytes, 100);
@@ -8241,6 +8252,7 @@ mod tests {
             "max_rtt_us",
             "packets_sent",
             "packets_retransmitted",
+            "bytes_retransmitted",
             "packets_abandoned",
             "rto_expiries",
             "tlp_probes",
