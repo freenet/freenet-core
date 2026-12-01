@@ -20,10 +20,15 @@
 //!   any newer updates arriving while deferred overwrite the queued state in
 //!   place (`SkipSuperseded`) and coalesce automatically into a single send
 //!   once tokens refill.
-//! - When a contract has spent over half its burst (`tokens < burst / 2`), at
-//!   most one un-debited leg is admitted in flight at a time so a contract
-//!   crossing zero cannot launch a full lane's worth of concurrent sends before
-//!   the first leg debits its wire bytes.
+//! - When a contract has spent over half its burst (`tokens < burst / 2`) or
+//!   when admitting another leg could overshoot remaining tokens based on its
+//!   queued `state_size`, at most one un-debited leg probes at a time so a
+//!   large or near-zero contract cannot launch a full lane of concurrent sends
+//!   before the first leg debits its wire bytes.
+//! - Pacing is enforced in the production `BroadcastQueue` only; the inline
+//!   `simulation_tests` fan-out (`p2p_protoc/broadcast.rs`) does not consult
+//!   the budget so deterministic convergence sims are not stalled on token
+//!   refill windows.
 
 #![cfg_attr(feature = "simulation_tests", allow(dead_code))]
 
@@ -35,6 +40,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use freenet_stdlib::prelude::ContractInstanceId;
+use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -84,12 +90,30 @@ const PRUNE_AT: usize = 1024;
 /// Hard ceiling on tracked contracts in the budget map (AGENTS.md GC rule).
 const MAX_TRACKED: usize = 4096;
 
+/// Number of idle, non-indebted entries batch-evicted if `prune()` alone
+/// cannot bring `buckets.len()` below `MAX_TRACKED`.
+const EVICT_BATCH: usize = 256;
+
+/// Minimum interval between full table prune/eviction sweeps while saturated
+/// with active or indebted contracts, preventing O(`MAX_TRACKED`) scan storms.
+const OVERFLOW_PRUNE_COOLDOWN: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 struct ContractBucket {
     tokens: f64,
     last_refill: Instant,
     in_flight: u32,
+    /// Sum of `estimated_bytes` across currently un-debited in-flight legs.
+    /// Reset to `0.0` whenever `in_flight == 0` so floating-point drift never
+    /// accumulates.
+    in_flight_estimated_bytes: f64,
     paced: bool,
+    /// Set when a sibling leg was parked on `InFlightSerialized` (`wake_in: None`).
+    /// Cleared and signaled on the next `finish_claim` regardless of whether
+    /// tokens stay positive or go negative, so parked lanes transition promptly
+    /// to either sending or a timed `Deferred` sleep without spurious wakeups
+    /// on healthy unserialized broadcasts.
+    has_serialized_waiter: bool,
 }
 
 impl ContractBucket {
@@ -98,7 +122,9 @@ impl ContractBucket {
             tokens: burst,
             last_refill: now,
             in_flight: 0,
+            in_flight_estimated_bytes: 0.0,
             paced: false,
+            has_serialized_waiter: false,
         }
     }
 
@@ -113,9 +139,103 @@ impl ContractBucket {
             self.tokens = burst;
         }
     }
+
+    fn projected_tokens(&self, now: Instant, rate_bps: f64, burst: f64) -> f64 {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        (self.tokens + elapsed * rate_bps).min(burst)
+    }
+
+    fn should_serialize(&self, burst: f64, estimated_bytes: usize) -> bool {
+        if self.in_flight == 0 {
+            return false;
+        }
+        if self.tokens < burst * 0.5 {
+            return true;
+        }
+        let projected_in_flight = self.in_flight_estimated_bytes + estimated_bytes as f64;
+        projected_in_flight > self.tokens
+    }
+
+    fn check_state(
+        &mut self,
+        now: Instant,
+        rate_bps: f64,
+        burst: f64,
+        estimated_bytes: usize,
+    ) -> BudgetCheck {
+        self.refill(now, rate_bps, burst);
+        if self.tokens < 0.0 {
+            let wake_in = clamped_wait(-self.tokens, rate_bps);
+            let newly_paced = !self.paced;
+            self.paced = true;
+            return BudgetCheck::Deferred {
+                wake_in,
+                newly_paced,
+            };
+        }
+        if self.should_serialize(burst, estimated_bytes) {
+            self.has_serialized_waiter = true;
+            return BudgetCheck::InFlightSerialized;
+        }
+        BudgetCheck::Ready
+    }
+
+    fn begin_in_flight(&mut self, estimated_bytes: usize) {
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.in_flight_estimated_bytes += estimated_bytes as f64;
+        self.paced = false;
+    }
+
+    fn finish(
+        &mut self,
+        now: Instant,
+        rate_bps: f64,
+        burst: f64,
+        estimated_bytes: usize,
+        wire_bytes: Option<usize>,
+    ) -> bool {
+        self.refill(now, rate_bps, burst);
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.in_flight == 0 {
+            self.in_flight_estimated_bytes = 0.0;
+        } else {
+            self.in_flight_estimated_bytes =
+                (self.in_flight_estimated_bytes - estimated_bytes as f64).max(0.0);
+        }
+        if let Some(bytes) = wire_bytes {
+            self.tokens = (self.tokens - bytes as f64).max(-MAX_DEBT_BYTES);
+        }
+        std::mem::take(&mut self.has_serialized_waiter)
+    }
 }
 
-/// Outcome of checking whether a contract may dispatch another broadcast leg.
+fn clamped_wait(deficit_bytes: f64, rate_bps: f64) -> Duration {
+    let min_secs = MIN_NONZERO_WAIT.as_secs_f64();
+    let max_secs = MAX_WAKE_POLL_INTERVAL.as_secs_f64();
+    let raw_secs = deficit_bytes / rate_bps;
+    if !raw_secs.is_finite() {
+        return MAX_WAKE_POLL_INTERVAL;
+    }
+    Duration::from_secs_f64(raw_secs.clamp(min_secs, max_secs))
+}
+
+/// Non-acquiring readiness result used by `BroadcastQueue::pop_ready` before
+/// waiting on a lane's concurrency semaphore, so waiting on `large_pool` never
+/// holds `in_flight` and stalls sibling-lane deltas for the same contract.
+#[must_use]
+pub(crate) enum BudgetCheck {
+    Ready,
+    Deferred {
+        wake_in: Duration,
+        newly_paced: bool,
+    },
+    InFlightSerialized,
+}
+
+/// Outcome of acquiring an in-flight claim after holding a lane permit.
+#[must_use]
 pub(crate) enum BudgetDecision {
     /// Contract has budget credit; carry the RAII claim into the send task and
     /// commit actual wire bytes once handed to the transport.
@@ -128,22 +248,33 @@ pub(crate) enum BudgetDecision {
         wake_in: Duration,
         newly_paced: bool,
     },
-    /// Contract is below half burst and already has an un-debited leg probing;
-    /// wait for that leg's [`BudgetClaim`] to commit or drop (which wakes both
+    /// Contract is serialized behind an active un-debited probing leg; wait
+    /// for that leg's [`BudgetClaim`] to commit or drop (which wakes both
     /// lanes).
     InFlightSerialized,
+}
+
+#[derive(Clone, Copy)]
+enum ClaimTarget {
+    Contract(ContractInstanceId),
+    Overflow,
+    Noop,
 }
 
 /// Per-contract outbound broadcast byte budget shared by `OpManager` and
 /// `BroadcastQueue`.
 pub(crate) struct BroadcastBudget {
     buckets: DashMap<ContractInstanceId, ContractBucket>,
+    /// Shared fail-closed bucket used only if all `MAX_TRACKED` entries are
+    /// simultaneously in-flight or in debt and none can be pruned or evicted.
+    overflow: Mutex<ContractBucket>,
+    last_overflow_prune: Mutex<Option<Instant>>,
     time_source: DynTimeSource,
     global_bandwidth: OnceLock<Arc<GlobalBandwidthManager>>,
     default_rate_bps: f64,
     default_burst_bytes: f64,
     prune_at: AtomicUsize,
-    untracked_total: AtomicU64,
+    overflow_total: AtomicU64,
     #[cfg(test)]
     disabled: AtomicBool,
 }
@@ -162,14 +293,27 @@ impl BroadcastBudget {
         default_rate_bps: f64,
         default_burst_bytes: f64,
     ) -> Self {
+        let rate = if default_rate_bps.is_finite() {
+            default_rate_bps.max(MIN_CONTRACT_BUDGET_BYTES_PER_SEC)
+        } else {
+            DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC
+        };
+        let burst = if default_burst_bytes.is_finite() {
+            default_burst_bytes.max(1.0)
+        } else {
+            DEFAULT_CONTRACT_BURST_BYTES
+        };
+        let now = time_source.now();
         Self {
             buckets: DashMap::new(),
+            overflow: Mutex::new(ContractBucket::new(burst, now)),
+            last_overflow_prune: Mutex::new(None),
             time_source,
             global_bandwidth: OnceLock::new(),
-            default_rate_bps: default_rate_bps.max(MIN_CONTRACT_BUDGET_BYTES_PER_SEC),
-            default_burst_bytes: default_burst_bytes.max(1.0),
+            default_rate_bps: rate,
+            default_burst_bytes: burst,
             prune_at: AtomicUsize::new(PRUNE_AT),
-            untracked_total: AtomicU64::new(0),
+            overflow_total: AtomicU64::new(0),
             #[cfg(test)]
             disabled: AtomicBool::new(false),
         }
@@ -205,29 +349,75 @@ impl BroadcastBudget {
         (rate, burst)
     }
 
+    /// Snapshot `(now, rate_bps, burst_bytes)` once for batch queue scans.
+    pub(crate) fn snapshot(&self) -> (Instant, f64, f64) {
+        let (rate, burst) = self.effective_limits();
+        (self.time_source.now(), rate, burst)
+    }
+
     /// Fast read-only check used by `QueueState::evict_oldest` to identify
     /// entries belonging to a contract currently paced by its byte budget.
-    pub(crate) fn is_deferred(&self, contract: &ContractInstanceId) -> bool {
+    pub(crate) fn is_deferred_at(
+        &self,
+        contract: &ContractInstanceId,
+        now: Instant,
+        rate: f64,
+        burst: f64,
+    ) -> bool {
         #[cfg(test)]
         if self.disabled.load(Ordering::Relaxed) {
             return false;
         }
-        let Some(entry) = self.buckets.get(contract) else {
-            return false;
-        };
-        let (rate, burst) = self.effective_limits();
-        let now = self.time_source.now();
-        let elapsed = now
-            .saturating_duration_since(entry.last_refill)
-            .as_secs_f64();
-        let projected = (entry.tokens + elapsed * rate).min(burst);
-        projected < 0.0
+        if let Some(entry) = self.buckets.get(contract) {
+            return entry.projected_tokens(now, rate, burst) < 0.0;
+        }
+        if self.buckets.len() >= MAX_TRACKED {
+            return self.overflow.lock().projected_tokens(now, rate, burst) < 0.0;
+        }
+        false
     }
 
-    /// Try to admit one broadcast leg for `contract`.
+    #[cfg(test)]
+    pub(crate) fn is_deferred(&self, contract: &ContractInstanceId) -> bool {
+        let (now, rate, burst) = self.snapshot();
+        self.is_deferred_at(contract, now, rate, burst)
+    }
+
+    /// Non-acquiring readiness check called inside `BroadcastQueue::pop_ready`.
+    /// Never runs O(`MAX_TRACKED`) table sweeps and never allocates a bucket
+    /// for an unseen contract; actual table maintenance and `in_flight`
+    /// reservation run in [`Self::try_acquire`] after the lane permit is held.
+    pub(crate) fn check_ready_at(
+        &self,
+        contract: &ContractInstanceId,
+        estimated_bytes: usize,
+        now: Instant,
+        rate: f64,
+        burst: f64,
+    ) -> BudgetCheck {
+        #[cfg(test)]
+        if self.disabled.load(Ordering::Relaxed) {
+            return BudgetCheck::Ready;
+        }
+        if let Some(mut bucket) = self.buckets.get_mut(contract) {
+            return bucket.check_state(now, rate, burst, estimated_bytes);
+        }
+        if self.buckets.len() >= MAX_TRACKED && !self.prune_cooldown_elapsed(now) {
+            return self
+                .overflow
+                .lock()
+                .check_state(now, rate, burst, estimated_bytes);
+        }
+        BudgetCheck::Ready
+    }
+
+    /// Try to admit one broadcast leg for `contract` and acquire its RAII
+    /// [`BudgetClaim`]. Called outside `BroadcastQueue`'s mutex after the lane
+    /// semaphore permit is acquired.
     pub(crate) fn try_acquire(
         self: &Arc<Self>,
         contract: &ContractInstanceId,
+        estimated_bytes: usize,
         notify_small: &Arc<Notify>,
         notify_large: &Arc<Notify>,
     ) -> BudgetDecision {
@@ -235,7 +425,6 @@ impl BroadcastBudget {
         if self.disabled.load(Ordering::Relaxed) {
             return BudgetDecision::Ready(BudgetClaim::noop(
                 Arc::clone(self),
-                *contract,
                 Arc::clone(notify_small),
                 Arc::clone(notify_large),
             ));
@@ -244,84 +433,123 @@ impl BroadcastBudget {
         let now = self.time_source.now();
         let (rate, burst) = self.effective_limits();
 
-        if self.buckets.len() >= self.prune_at.load(Ordering::Relaxed)
-            && !self.buckets.contains_key(contract)
-        {
-            self.prune(now, rate, burst);
-            let survivors = self.buckets.len();
-            self.prune_at.store(
-                (survivors * 2).clamp(PRUNE_AT, MAX_TRACKED),
-                Ordering::Relaxed,
-            );
-        }
-
-        if self.buckets.len() >= MAX_TRACKED && !self.buckets.contains_key(contract) {
-            let total = self.untracked_total.fetch_add(1, Ordering::Relaxed) + 1;
-            if total.is_power_of_two() {
-                tracing::info!(
-                    tracked = MAX_TRACKED,
-                    untracked_total = total,
-                    "Broadcast budget table full: admitting untracked contract leg (#5057)"
+        if !self.buckets.contains_key(contract) {
+            let len = self.buckets.len();
+            if len >= self.prune_at.load(Ordering::Relaxed)
+                && (len < MAX_TRACKED || self.try_claim_prune_cooldown(now))
+            {
+                self.prune(now, rate, burst);
+                if self.buckets.len() >= MAX_TRACKED {
+                    self.evict_idle_positive_batch(now, rate, burst, EVICT_BATCH);
+                }
+                let survivors = self.buckets.len();
+                self.prune_at.store(
+                    (survivors * 2).clamp(PRUNE_AT, MAX_TRACKED),
+                    Ordering::Relaxed,
                 );
             }
-            return BudgetDecision::Ready(BudgetClaim::noop(
-                Arc::clone(self),
-                *contract,
-                Arc::clone(notify_small),
-                Arc::clone(notify_large),
-            ));
+
+            if self.buckets.len() >= MAX_TRACKED {
+                let total = self.overflow_total.fetch_add(1, Ordering::Relaxed) + 1;
+                if total.is_power_of_two() {
+                    tracing::info!(
+                        tracked = MAX_TRACKED,
+                        overflow_total = total,
+                        "Broadcast budget table saturated with active/indebted contracts: \
+                         routing untracked contract through shared fail-closed overflow bucket (#5057)"
+                    );
+                }
+                let mut overflow = self.overflow.lock();
+                match overflow.check_state(now, rate, burst, estimated_bytes) {
+                    BudgetCheck::Ready => {
+                        overflow.begin_in_flight(estimated_bytes);
+                        drop(overflow);
+                        return BudgetDecision::Ready(BudgetClaim {
+                            budget: Arc::clone(self),
+                            target: ClaimTarget::Overflow,
+                            estimated_bytes,
+                            notify_small: Arc::clone(notify_small),
+                            notify_large: Arc::clone(notify_large),
+                        });
+                    }
+                    BudgetCheck::Deferred {
+                        wake_in,
+                        newly_paced,
+                    } => {
+                        return BudgetDecision::Deferred {
+                            wake_in,
+                            newly_paced,
+                        };
+                    }
+                    BudgetCheck::InFlightSerialized => {
+                        return BudgetDecision::InFlightSerialized;
+                    }
+                }
+            }
         }
 
         let mut bucket = self
             .buckets
             .entry(*contract)
             .or_insert_with(|| ContractBucket::new(burst, now));
-        bucket.refill(now, rate, burst);
-
-        if bucket.tokens < 0.0 {
-            let deficit = -bucket.tokens;
-            let raw_wait = Duration::from_secs_f64((deficit / rate).max(0.0));
-            let wake_in = raw_wait.clamp(MIN_NONZERO_WAIT, MAX_WAKE_POLL_INTERVAL);
-            let newly_paced = !bucket.paced;
-            bucket.paced = true;
-            return BudgetDecision::Deferred {
+        match bucket.check_state(now, rate, burst, estimated_bytes) {
+            BudgetCheck::Ready => {
+                bucket.begin_in_flight(estimated_bytes);
+                drop(bucket);
+                BudgetDecision::Ready(BudgetClaim {
+                    budget: Arc::clone(self),
+                    target: ClaimTarget::Contract(*contract),
+                    estimated_bytes,
+                    notify_small: Arc::clone(notify_small),
+                    notify_large: Arc::clone(notify_large),
+                })
+            }
+            BudgetCheck::Deferred {
                 wake_in,
                 newly_paced,
-            };
+            } => BudgetDecision::Deferred {
+                wake_in,
+                newly_paced,
+            },
+            BudgetCheck::InFlightSerialized => BudgetDecision::InFlightSerialized,
         }
-
-        if bucket.tokens < burst * 0.5 && bucket.in_flight >= 1 {
-            return BudgetDecision::InFlightSerialized;
-        }
-
-        bucket.in_flight = bucket.in_flight.saturating_add(1);
-        bucket.paced = false;
-        drop(bucket);
-
-        BudgetDecision::Ready(BudgetClaim {
-            budget: Arc::clone(self),
-            contract: *contract,
-            notify_small: Arc::clone(notify_small),
-            notify_large: Arc::clone(notify_large),
-            active: true,
-        })
     }
 
-    fn finish_claim(&self, contract: &ContractInstanceId, wire_bytes: Option<usize>) -> bool {
+    fn finish_claim(
+        &self,
+        target: ClaimTarget,
+        estimated_bytes: usize,
+        wire_bytes: Option<usize>,
+    ) -> bool {
         let now = self.time_source.now();
         let (rate, burst) = self.effective_limits();
-        let mut wake_waiting = false;
-        if let Some(mut bucket) = self.buckets.get_mut(contract) {
-            bucket.refill(now, rate, burst);
-            bucket.in_flight = bucket.in_flight.saturating_sub(1);
-            if let Some(bytes) = wire_bytes {
-                bucket.tokens = (bucket.tokens - bytes as f64).max(-MAX_DEBT_BYTES);
+        match target {
+            ClaimTarget::Contract(contract) => {
+                self.buckets.get_mut(&contract).is_some_and(|mut bucket| {
+                    bucket.finish(now, rate, burst, estimated_bytes, wire_bytes)
+                })
             }
-            if bucket.tokens >= 0.0 {
-                wake_waiting = true;
+            ClaimTarget::Overflow => {
+                self.overflow
+                    .lock()
+                    .finish(now, rate, burst, estimated_bytes, wire_bytes)
             }
+            ClaimTarget::Noop => false,
         }
-        wake_waiting
+    }
+
+    fn prune_cooldown_elapsed(&self, now: Instant) -> bool {
+        let guard = self.last_overflow_prune.lock();
+        guard.is_none_or(|prev| now.saturating_duration_since(prev) >= OVERFLOW_PRUNE_COOLDOWN)
+    }
+
+    fn try_claim_prune_cooldown(&self, now: Instant) -> bool {
+        let mut guard = self.last_overflow_prune.lock();
+        if guard.is_some_and(|prev| now.saturating_duration_since(prev) < OVERFLOW_PRUNE_COOLDOWN) {
+            return false;
+        }
+        *guard = Some(now);
+        true
     }
 
     fn prune(&self, now: Instant, rate: f64, burst: f64) {
@@ -335,6 +563,38 @@ impl BroadcastBudget {
         });
     }
 
+    /// Batch-evict up to `count` idle (`in_flight == 0`) non-indebted
+    /// (`projected >= 0.0`) buckets with the highest projected tokens,
+    /// preserving all indebted and in-flight contracts.
+    fn evict_idle_positive_batch(&self, now: Instant, rate: f64, burst: f64, count: usize) {
+        let mut candidates: Vec<(ContractInstanceId, f64)> = self
+            .buckets
+            .iter()
+            .filter_map(|entry| {
+                let b = entry.value();
+                if b.in_flight > 0 {
+                    return None;
+                }
+                let projected = b.projected_tokens(now, rate, burst);
+                (projected >= 0.0).then_some((*entry.key(), projected))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let cmp_desc =
+            |a: &(ContractInstanceId, f64), b: &(ContractInstanceId, f64)| b.1.total_cmp(&a.1);
+        if candidates.len() > count {
+            candidates.select_nth_unstable_by(count, cmp_desc);
+            candidates.truncate(count);
+        }
+        for (cid, _) in candidates {
+            self.buckets.remove_if(&cid, |_, b| {
+                b.in_flight == 0 && b.projected_tokens(now, rate, burst) >= 0.0
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked(&self) -> usize {
         self.buckets.len()
@@ -342,12 +602,16 @@ impl BroadcastBudget {
 
     #[cfg(test)]
     pub(crate) fn tokens_for_test(&self, contract: &ContractInstanceId) -> Option<f64> {
-        let now = self.time_source.now();
-        let (rate, burst) = self.effective_limits();
-        self.buckets.get(contract).map(|b| {
-            let elapsed = now.saturating_duration_since(b.last_refill).as_secs_f64();
-            (b.tokens + elapsed * rate).min(burst)
-        })
+        let (now, rate, burst) = self.snapshot();
+        self.buckets
+            .get(contract)
+            .map(|b| b.projected_tokens(now, rate, burst))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflow_tokens_for_test(&self) -> f64 {
+        let (now, rate, burst) = self.snapshot();
+        self.overflow.lock().projected_tokens(now, rate, burst)
     }
 }
 
@@ -357,12 +621,13 @@ impl BroadcastBudget {
 /// transport. Dropping without committing (e.g. converged skip, `OfferState`
 /// `SkipAlreadyHave`, send failure before wire commit, or task abort) releases
 /// `in_flight` with zero bytes debited and wakes any serialized sibling legs.
+#[must_use]
 pub(crate) struct BudgetClaim {
     budget: Arc<BroadcastBudget>,
-    contract: ContractInstanceId,
+    target: ClaimTarget,
+    estimated_bytes: usize,
     notify_small: Arc<Notify>,
     notify_large: Arc<Notify>,
-    active: bool,
 }
 
 impl BudgetClaim {
@@ -371,33 +636,35 @@ impl BudgetClaim {
         let clock: DynTimeSource = Arc::new(crate::util::time_source::InstantTimeSrc::new());
         Self::noop(
             Arc::new(BroadcastBudget::new(clock)),
-            ContractInstanceId::new([0u8; 32]),
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
         )
     }
 
+    #[cfg(test)]
     fn noop(
         budget: Arc<BroadcastBudget>,
-        contract: ContractInstanceId,
         notify_small: Arc<Notify>,
         notify_large: Arc<Notify>,
     ) -> Self {
         Self {
             budget,
-            contract,
+            target: ClaimTarget::Noop,
+            estimated_bytes: 0,
             notify_small,
             notify_large,
-            active: false,
         }
     }
 
     pub(crate) fn commit_wire_bytes(mut self, bytes: usize) {
-        if !self.active {
+        let target = std::mem::replace(&mut self.target, ClaimTarget::Noop);
+        if matches!(target, ClaimTarget::Noop) {
             return;
         }
-        self.active = false;
-        if self.budget.finish_claim(&self.contract, Some(bytes)) {
+        if self
+            .budget
+            .finish_claim(target, self.estimated_bytes, Some(bytes))
+        {
             self.notify_small.notify_one();
             self.notify_large.notify_one();
         }
@@ -406,11 +673,11 @@ impl BudgetClaim {
 
 impl Drop for BudgetClaim {
     fn drop(&mut self) {
-        if !self.active {
+        let target = std::mem::replace(&mut self.target, ClaimTarget::Noop);
+        if matches!(target, ClaimTarget::Noop) {
             return;
         }
-        self.active = false;
-        if self.budget.finish_claim(&self.contract, None) {
+        if self.budget.finish_claim(target, self.estimated_bytes, None) {
             self.notify_small.notify_one();
             self.notify_large.notify_one();
         }
@@ -424,6 +691,12 @@ mod tests {
 
     fn cid(seed: u8) -> ContractInstanceId {
         ContractInstanceId::new([seed; 32])
+    }
+
+    fn cid_u32(idx: u32) -> ContractInstanceId {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&idx.to_le_bytes());
+        ContractInstanceId::new(bytes)
     }
 
     fn notifies() -> (Arc<Notify>, Arc<Notify>) {
@@ -440,7 +713,7 @@ mod tests {
         // 12 concurrent 1.5 KiB deltas (River-scale) all admitted concurrently.
         let mut claims = Vec::new();
         for _ in 0..12 {
-            match budget.try_acquire(&c, &ns, &nl) {
+            match budget.try_acquire(&c, 1500, &ns, &nl) {
                 BudgetDecision::Ready(claim) => claims.push(claim),
                 BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
                     panic!("healthy contract with full burst must not be throttled");
@@ -452,11 +725,11 @@ mod tests {
         }
         assert!(!budget.is_deferred(&c));
         let rem = budget.tokens_for_test(&c).unwrap();
-        assert!(rem > DEFAULT_CONTRACT_BURST_BYTES - 20_000.0);
+        assert_eq!(rem, DEFAULT_CONTRACT_BURST_BYTES - 18_000.0);
     }
 
     #[test]
-    fn heavy_contract_defers_after_burst_and_recovers_without_deadlock() {
+    fn heavy_contract_defers_recovers_and_counts_second_episode() {
         let clock = SharedMockTimeSource::new();
         let budget = Arc::new(BroadcastBudget::with_limits(
             Arc::new(clock.clone()),
@@ -468,7 +741,7 @@ mod tests {
 
         // Single 20 KiB send (> 8 KiB burst!) is admitted when tokens >= 0,
         // leaving -12 KiB deficit (3 seconds at 4 KiB/s).
-        let claim = match budget.try_acquire(&c, &ns, &nl) {
+        let claim = match budget.try_acquire(&c, 20 * 1024, &ns, &nl) {
             BudgetDecision::Ready(c) => c,
             BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
                 panic!("initial send must be admitted")
@@ -478,7 +751,7 @@ mod tests {
         assert!(budget.is_deferred(&c));
 
         // First deferred check reports newly_paced = true, wake_in = 3s.
-        match budget.try_acquire(&c, &ns, &nl) {
+        match budget.try_acquire(&c, 1024, &ns, &nl) {
             BudgetDecision::Deferred {
                 wake_in,
                 newly_paced,
@@ -495,7 +768,7 @@ mod tests {
         }
 
         // Second check in same pacing episode reports newly_paced = false.
-        match budget.try_acquire(&c, &ns, &nl) {
+        match budget.try_acquire(&c, 1024, &ns, &nl) {
             BudgetDecision::Deferred { newly_paced, .. } => {
                 assert!(!newly_paced, "repeat scan must not re-flag newly_paced");
             }
@@ -504,23 +777,45 @@ mod tests {
             }
         }
 
-        // Advance 3s: bucket refills to 0.0 -> contract is admitted again (no deadlock).
+        // Advance 3s: bucket refills to 0.0 -> contract is admitted again,
+        // resetting `paced = false`. Dropping without committing debits 0 bytes.
         clock.advance_time(Duration::from_secs(3));
         assert!(!budget.is_deferred(&c));
-        match budget.try_acquire(&c, &ns, &nl) {
-            BudgetDecision::Ready(claim) => {
-                // Dropping without committing leaves tokens at 0.0 (no debit).
-                drop(claim);
-            }
+        match budget.try_acquire(&c, 1024, &ns, &nl) {
+            BudgetDecision::Ready(claim) => drop(claim),
             BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
                 panic!("contract must recover once tokens refill to 0")
             }
         }
         assert!(!budget.is_deferred(&c));
+
+        // Re-entering debt starts a NEW pacing episode (`newly_paced == true`).
+        let claim2 = match budget.try_acquire(&c, 4096, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("recovered contract must admit next leg")
+            }
+        };
+        claim2.commit_wire_bytes(4096);
+        match budget.try_acquire(&c, 1024, &ns, &nl) {
+            BudgetDecision::Deferred {
+                newly_paced,
+                wake_in,
+            } => {
+                assert!(
+                    newly_paced,
+                    "re-entering debt after recovery must flag newly_paced again"
+                );
+                assert_eq!(wake_in, Duration::from_secs(1));
+            }
+            BudgetDecision::Ready(_) | BudgetDecision::InFlightSerialized => {
+                panic!("expected Deferred on second episode")
+            }
+        }
     }
 
-    #[test]
-    fn serializes_in_flight_legs_below_half_burst_and_wakes_on_drop() {
+    #[tokio::test]
+    async fn serializes_in_flight_legs_and_wakes_both_lanes_on_drop_and_debt_commit() {
         let clock = SharedMockTimeSource::new();
         let budget = Arc::new(BroadcastBudget::with_limits(
             Arc::new(clock),
@@ -531,7 +826,7 @@ mod tests {
         let c = cid(3);
 
         // Drain 6000 B so tokens = 4000 B (< half burst = 5000 B).
-        let first = match budget.try_acquire(&c, &ns, &nl) {
+        let first = match budget.try_acquire(&c, 1000, &ns, &nl) {
             BudgetDecision::Ready(c) => c,
             BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
                 panic!("first send ready")
@@ -539,29 +834,92 @@ mod tests {
         };
         first.commit_wire_bytes(6000);
 
-        // Next leg is admitted (in_flight becomes 1).
-        let probe = match budget.try_acquire(&c, &ns, &nl) {
+        // Probe leg admitted (in_flight becomes 1).
+        let probe = match budget.try_acquire(&c, 1000, &ns, &nl) {
             BudgetDecision::Ready(c) => c,
             BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
                 panic!("probe leg should be admitted")
             }
         };
-        // Concurrent second leg is serialized while probe is un-debited.
+        // Sibling leg serialized; registers `has_serialized_waiter`.
         assert!(matches!(
-            budget.try_acquire(&c, &ns, &nl),
+            budget.try_acquire(&c, 1000, &ns, &nl),
             BudgetDecision::InFlightSerialized
         ));
 
-        // Dropping probe undebited (e.g. converged skip) allows the next leg immediately.
+        // Dropping probe undebited must wake BOTH notify channels.
+        let small_fut = ns.notified();
+        let large_fut = nl.notified();
+        tokio::pin!(small_fut);
+        tokio::pin!(large_fut);
+        small_fut.as_mut().enable();
+        large_fut.as_mut().enable();
         drop(probe);
+        tokio::time::timeout(Duration::from_millis(100), small_fut)
+            .await
+            .expect("drop of serialized probe must wake small_notify");
+        tokio::time::timeout(Duration::from_millis(100), large_fut)
+            .await
+            .expect("drop of serialized probe must wake large_notify");
+
+        // Second probe commits enough bytes to push tokens < 0.0 (debt!).
+        // Both notify channels MUST still wake so parked lanes transition from
+        // InFlightSerialized (wake_in: None) to a timed Deferred sleep.
+        let probe2 = match budget.try_acquire(&c, 1000, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("second probe must be admitted")
+            }
+        };
         assert!(matches!(
-            budget.try_acquire(&c, &ns, &nl),
+            budget.try_acquire(&c, 1000, &ns, &nl),
+            BudgetDecision::InFlightSerialized
+        ));
+        let small_debt = ns.notified();
+        let large_debt = nl.notified();
+        tokio::pin!(small_debt);
+        tokio::pin!(large_debt);
+        small_debt.as_mut().enable();
+        large_debt.as_mut().enable();
+        probe2.commit_wire_bytes(20_000);
+        assert!(budget.is_deferred(&c));
+        tokio::time::timeout(Duration::from_millis(100), small_debt)
+            .await
+            .expect("debt-entering commit must wake small_notify");
+        tokio::time::timeout(Duration::from_millis(100), large_debt)
+            .await
+            .expect("debt-entering commit must wake large_notify");
+    }
+
+    #[test]
+    fn large_estimated_state_serializes_to_single_probe_even_at_full_burst() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(clock)));
+        let (ns, nl) = notifies();
+        let c = cid(5);
+
+        // A 7.7 MiB contract at full 2 MiB burst: first leg is admitted, but
+        // second concurrent leg is serialized so OfferState/upgrade_slots
+        // cannot launch 15 concurrent multi-MB sends before the first debit.
+        let first = match budget.try_acquire(&c, 7_700_000, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("first large leg must be admitted")
+            }
+        };
+        assert!(matches!(
+            budget.try_acquire(&c, 7_700_000, &ns, &nl),
+            BudgetDecision::InFlightSerialized
+        ));
+        drop(first);
+        assert!(matches!(
+            budget.try_acquire(&c, 7_700_000, &ns, &nl),
             BudgetDecision::Ready(_)
         ));
     }
 
     #[test]
-    fn scales_with_live_global_bandwidth_cap_and_clamps_wake_interval() {
+    fn scales_with_live_global_bandwidth_cap_and_clamps_bounds() {
         let clock = SharedMockTimeSource::new();
         let budget = Arc::new(BroadcastBudget::new(Arc::new(clock)));
         let mgr = Arc::new(GlobalBandwidthManager::new(0, None));
@@ -578,13 +936,28 @@ mod tests {
         assert_eq!(rate_capped, 2_000.0);
         assert_eq!(burst_capped, 2_000.0 * BURST_SECONDS);
 
-        // Very large deficit clamps wake_in to MAX_WAKE_POLL_INTERVAL (5s).
+        // Tiny live cap (100 B/s) clamps to MIN_CONTRACT_BUDGET_BYTES_PER_SEC (512 B/s).
+        mgr.set_total_limit(100);
+        assert_eq!(
+            budget.effective_limits().0,
+            MIN_CONTRACT_BUDGET_BYTES_PER_SEC
+        );
+
+        // Huge live cap (100 MB/s) stays capped at default_rate_bps (4 KiB/s).
+        mgr.set_total_limit(100 * 1024 * 1024);
+        assert_eq!(
+            budget.effective_limits().0,
+            DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC
+        );
+
+        // Debt clamp at -MAX_DEBT_BYTES and wake_in clamp at MAX_WAKE_POLL_INTERVAL.
         let (ns, nl) = notifies();
         let c = cid(4);
-        if let BudgetDecision::Ready(claim) = budget.try_acquire(&c, &ns, &nl) {
-            claim.commit_wire_bytes(10 * 1024 * 1024);
+        if let BudgetDecision::Ready(claim) = budget.try_acquire(&c, 1024, &ns, &nl) {
+            claim.commit_wire_bytes(200 * 1024 * 1024);
         }
-        match budget.try_acquire(&c, &ns, &nl) {
+        assert_eq!(budget.tokens_for_test(&c), Some(-MAX_DEBT_BYTES));
+        match budget.try_acquire(&c, 1024, &ns, &nl) {
             BudgetDecision::Deferred { wake_in, .. } => {
                 assert_eq!(wake_in, MAX_WAKE_POLL_INTERVAL);
             }
@@ -593,16 +966,49 @@ mod tests {
             }
         }
 
-        // Clearing live cap restores 4 KiB/s immediately.
+        // Sub-millisecond deficit clamps to MIN_NONZERO_WAIT (1 ms).
+        let c_tiny = cid(6);
+        let tiny_budget = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(SharedMockTimeSource::new()),
+            100_000.0,
+            1000.0,
+        ));
+        if let BudgetDecision::Ready(claim) = tiny_budget.try_acquire(&c_tiny, 1001, &ns, &nl) {
+            claim.commit_wire_bytes(1001);
+        }
+        match tiny_budget.try_acquire(&c_tiny, 10, &ns, &nl) {
+            BudgetDecision::Deferred { wake_in, .. } => {
+                assert_eq!(wake_in, MIN_NONZERO_WAIT);
+            }
+            BudgetDecision::Ready(_) | BudgetDecision::InFlightSerialized => {
+                panic!("expected MIN_NONZERO_WAIT clamp on tiny deficit")
+            }
+        }
+
+        // Reducing burst clamps existing tokens down even at elapsed == 0.
+        let c_clamp = cid(7);
         mgr.set_total_limit(0);
+        let claim = match budget.try_acquire(&c_clamp, 100, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("expected ready")
+            }
+        };
+        drop(claim);
         assert_eq!(
-            budget.effective_limits().0,
-            DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC
+            budget.tokens_for_test(&c_clamp),
+            Some(DEFAULT_CONTRACT_BURST_BYTES)
+        );
+        mgr.set_total_limit(10_000);
+        let expected_smaller_burst = 2_000.0 * BURST_SECONDS;
+        assert_eq!(
+            budget.tokens_for_test(&c_clamp),
+            Some(expected_smaller_burst)
         );
     }
 
     #[test]
-    fn prunes_fully_refilled_idle_buckets() {
+    fn prunes_fully_refilled_idle_buckets_and_preserves_active_and_indebted() {
         let clock = SharedMockTimeSource::new();
         let budget = Arc::new(BroadcastBudget::with_limits(
             Arc::new(clock.clone()),
@@ -610,26 +1016,112 @@ mod tests {
             4096.0,
         ));
         let (ns, nl) = notifies();
-        // Insert exactly PRUNE_AT entries (below prune trigger during the loop),
-        // then advance past full refill so the very next insert crosses PRUNE_AT
-        // and sweeps all idle refilled buckets.
-        for i in 0..PRUNE_AT {
-            let mut bytes = [0u8; 32];
-            bytes[..4].copy_from_slice(&(i as u32).to_le_bytes());
-            let c = ContractInstanceId::new(bytes);
-            if let BudgetDecision::Ready(claim) = budget.try_acquire(&c, &ns, &nl) {
+
+        // Keep one contract in flight and one in deep debt.
+        let active_c = cid_u32(10_000);
+        let active_claim = match budget.try_acquire(&active_c, 100, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("active contract ready")
+            }
+        };
+        let indebted_c = cid_u32(10_001);
+        if let BudgetDecision::Ready(claim) = budget.try_acquire(&indebted_c, 100_000, &ns, &nl) {
+            claim.commit_wire_bytes(100_000);
+        }
+
+        // Fill remaining slots up to PRUNE_AT with idle slightly-used contracts.
+        for i in 0..(PRUNE_AT - 2) {
+            let c = cid_u32(i as u32);
+            if let BudgetDecision::Ready(claim) = budget.try_acquire(&c, 100, &ns, &nl) {
                 claim.commit_wire_bytes(100);
             }
         }
         assert_eq!(budget.tracked(), PRUNE_AT);
-        // Advance past full refill (1s refills 4096 B) and trigger prune on next insert.
+
+        // Advance 2s: idle contracts fully refill (4096 B/s), indebted stays < 0.
         clock.advance_time(Duration::from_secs(2));
         let trigger = cid(0xFF);
-        let _ = budget.try_acquire(&trigger, &ns, &nl);
-        assert_eq!(
-            budget.tracked(),
-            1,
-            "fully refilled idle buckets must be pruned"
+        let trigger_claim = match budget.try_acquire(&trigger, 100, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("trigger ready")
+            }
+        };
+        drop(trigger_claim);
+        // Survivors: active_c, indebted_c, trigger.
+        assert_eq!(budget.tracked(), 3);
+        assert!(budget.is_deferred(&indebted_c));
+        drop(active_claim);
+    }
+
+    #[test]
+    fn max_tracked_batch_evicts_idle_positive_and_fails_closed_when_all_indebted() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock.clone()),
+            4096.0,
+            8192.0,
+        ));
+        let (ns, nl) = notifies();
+
+        // Phase 1: fill MAX_TRACKED with idle positive-token buckets (none
+        // fully refilled so prune() removes 0). Contract #4097 must trigger
+        // EVICT_BATCH eviction and get tracked normally (not bypass!).
+        for i in 0..MAX_TRACKED {
+            let c = cid_u32(i as u32);
+            if let BudgetDecision::Ready(claim) = budget.try_acquire(&c, 100, &ns, &nl) {
+                claim.commit_wire_bytes(100);
+            }
+        }
+        assert_eq!(budget.tracked(), MAX_TRACKED);
+        let extra = cid_u32(99_999);
+        if let BudgetDecision::Ready(claim) = budget.try_acquire(&extra, 100, &ns, &nl) {
+            claim.commit_wire_bytes(20_000);
+        } else {
+            panic!("extra contract should be admitted after batch eviction");
+        }
+        assert!(
+            budget.tracked() <= MAX_TRACKED - EVICT_BATCH + 1,
+            "batch eviction must free EVICT_BATCH idle positive buckets"
+        );
+        assert!(
+            budget.is_deferred(&extra),
+            "eviction must preserve tracking and debt on newly admitted contract"
+        );
+
+        // Phase 2: fill ALL MAX_TRACKED buckets with genuinely indebted
+        // contracts. Contract #4097+ must route through the shared fail-closed
+        // overflow bucket (NOT BudgetClaim::noop) and get deferred once
+        // overflow burst is spent!
+        let indebted_budget = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock),
+            4096.0,
+            4096.0,
+        ));
+        for i in 0..MAX_TRACKED {
+            let c = cid_u32(i as u32);
+            if let BudgetDecision::Ready(claim) = indebted_budget.try_acquire(&c, 20_000, &ns, &nl)
+            {
+                claim.commit_wire_bytes(20_000);
+            }
+        }
+        assert_eq!(indebted_budget.tracked(), MAX_TRACKED);
+        let attacker1 = cid_u32(500_000);
+        let attacker2 = cid_u32(500_001);
+        match indebted_budget.try_acquire(&attacker1, 20_000, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim.commit_wire_bytes(20_000),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("first overflow send starts with full overflow burst")
+            }
+        }
+        assert!(indebted_budget.overflow_tokens_for_test() < 0.0);
+        assert!(
+            matches!(
+                indebted_budget.try_acquire(&attacker2, 1024, &ns, &nl),
+                BudgetDecision::Deferred { .. }
+            ),
+            "saturated table must fail closed via shared overflow bucket, never fail open"
         );
     }
 }
