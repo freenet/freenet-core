@@ -1223,7 +1223,7 @@ impl EndpointCore {
 
     /// Decide a gateway native-join attempt (from a source without an active
     /// expected-client permit), in order: Retry, the per-address and global
-    /// limits, the joiner cap charge, and the allow-set. Every outcome is
+    /// limits, the native restart ramp, the joiner cap charge, and the allow-set. Every outcome is
     /// counted; `Some` only for an admitted joiner.
     fn admit(&self, gate: &GatewayAdmission, incoming: quinn::Incoming) -> Option<JoinerIncoming> {
         use crate::transport::metrics::GatewayAdmission as Outcome;

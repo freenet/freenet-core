@@ -6405,6 +6405,19 @@ fn a_joiner_refused_for_a_full_cap_gives_its_ramp_slot_back() {
             tokio::join!(dial, accept)
         })
         .await;
+        use crate::transport::metrics::{GATEWAY_ADMISSION_ON_THIS_THREAD, GatewayAdmission};
+        let outcomes = GATEWAY_ADMISSION_ON_THIS_THREAD.with(|count| count.get());
+        // The client redials while it waits, so there may be several
+        // attempts; each took a slot, was refused for the cap, and gave the
+        // slot back.
+        let admitted = outcomes[GatewayAdmission::Admitted as usize];
+        assert!(admitted >= 1, "a slot was taken: an attempt was admitted");
+        assert_eq!(outcomes[GatewayAdmission::JoinerCapFull as usize], admitted);
+        assert_eq!(
+            outcomes[GatewayAdmission::Refunded as usize],
+            admitted,
+            "and each gave it back when the cap refused it"
+        );
         assert!(
             pair.b.admission.get().expect("enabled").decisions.tracked() == 0,
             "no admission was kept"

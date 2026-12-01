@@ -1669,6 +1669,12 @@ thread_local! {
     pub(crate) static CONNECT_ARM_ON_THIS_THREAD: std::cell::Cell<[u64; ConnectArmCounter::COUNT]> =
         const { std::cell::Cell::new([0; ConnectArmCounter::COUNT]) };
 
+    /// Test-only: gateway admission outcomes counted per [`GatewayAdmission`]
+    /// on this thread, so a test reads its own run's outcomes, not other
+    /// tests' in the process-wide counters.
+    pub(crate) static GATEWAY_ADMISSION_ON_THIS_THREAD: std::cell::Cell<[u64; GatewayAdmission::COUNT]> =
+        const { std::cell::Cell::new([0; GatewayAdmission::COUNT]) };
+
     /// Test-only: control pairs dropped for lack of setup room on this thread.
     pub(crate) static NATIVE_CONTROL_DROPPED_ON_THIS_THREAD: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
@@ -2637,6 +2643,12 @@ impl TransportMetrics {
     /// A gateway's admission of a native join did `outcome`.
     pub(crate) fn record_gateway_admission(&self, outcome: GatewayAdmission) {
         self.quic_gateway_admission[outcome as usize].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        GATEWAY_ADMISSION_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[outcome as usize] += 1;
+            count.set(counts);
+        });
     }
 
     /// The connection evaluator did `event`.
