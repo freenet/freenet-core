@@ -624,6 +624,9 @@ pub(crate) struct ConnectionManager {
     /// Test-only override for the Plumtree broadcast-tree version floor. `None`
     /// in production (`PLUMTREE_MIN_VERSION`).
     plumtree_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the streamed large broadcast delta version floor.
+    /// `None` in production (`STREAM_DELTA_MIN_VERSION`).
+    stream_delta_floor_override: Option<(u8, u8, u16)>,
     /// Rotating start offset for the per-new-peer migration scan. The scan
     /// examines at most `MIGRATION_SCAN_CAP_PER_NEW_PEER` hosted contracts per
     /// event; advancing this cursor each event makes successive events cover
@@ -844,6 +847,7 @@ impl ConnectionManager {
         cm.hash_before_stream_floor_override = config.hash_before_stream_floor_override;
         cm.code_hash_first_floor_override = config.code_hash_first_floor_override;
         cm.plumtree_floor_override = config.plumtree_floor_override;
+        cm.stream_delta_floor_override = config.stream_delta_floor_override;
         cm
     }
 
@@ -896,6 +900,7 @@ impl ConnectionManager {
             hash_before_stream_floor_override: None,
             code_hash_first_floor_override: None,
             plumtree_floor_override: None,
+            stream_delta_floor_override: None,
             migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
             transient_connections: Arc::new(DashMap::new()),
             open_transports: Arc::new(dashmap::DashSet::new()),
@@ -2028,6 +2033,16 @@ impl ConnectionManager {
             .unwrap_or(crate::node::PLUMTREE_MIN_VERSION);
         crate::node::version_supports_plumtree(self.remote_version(addr), floor)
             && self.supports_hash_before_stream(addr)
+    }
+
+    /// Whether the peer at `addr` supports streamed large broadcast deltas
+    /// (`UpdateMsg::BroadcastToDeltaStreaming`). Fail-closed on unknown or
+    /// pre-floor versions; fallback is streaming full state or inline deltas.
+    pub(crate) fn supports_stream_delta(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .stream_delta_floor_override
+            .unwrap_or(crate::node::STREAM_DELTA_MIN_VERSION);
+        crate::node::version_supports_stream_delta(self.remote_version(addr), floor)
     }
 
     /// Reserve the next `window`-sized slice of the hosting set for a migration
@@ -5480,6 +5495,108 @@ mod tests {
             crate::node::PLUMTREE_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
             "PLUMTREE_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
             crate::node::PLUMTREE_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_stream_delta_is_fail_closed_and_respects_floor_override() {
+        let cm = make_connection_manager(Some(make_addr(9440)), 1, 10, false);
+
+        let unknown = make_addr(9441);
+        assert!(
+            !cm.supports_stream_delta(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9442);
+        cm.record_remote_version(pre_floor, Some((0, 2, 170)));
+        assert!(
+            !cm.supports_stream_delta(pre_floor),
+            "0.2.170 does not carry BroadcastToDeltaStreaming and must fail closed"
+        );
+
+        let at_floor = make_addr(9443);
+        cm.record_remote_version(at_floor, Some(crate::node::STREAM_DELTA_MIN_VERSION));
+        assert!(
+            cm.supports_stream_delta(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9444);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_stream_delta(newer),
+            "versions above floor must be accepted"
+        );
+
+        let floor = crate::node::STREAM_DELTA_MIN_VERSION;
+        let override_floor = (floor.0, floor.1, floor.2 + 1);
+        let mut cm_override = make_connection_manager(Some(make_addr(9450)), 1, 10, false);
+        cm_override.stream_delta_floor_override = Some(override_floor);
+        let below_override = make_addr(9451);
+        cm_override.record_remote_version(below_override, Some(floor));
+        assert!(
+            !cm_override.supports_stream_delta(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9452);
+        cm_override.record_remote_version(at_override, Some(override_floor));
+        assert!(
+            cm_override.supports_stream_delta(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn stream_delta_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::STREAM_DELTA_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::STREAM_DELTA_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "STREAM_DELTA_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and STREAM_DELTA_SHIPPED_IN is None. Set STREAM_DELTA_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "STREAM_DELTA_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     STREAM_DELTA_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "STREAM_DELTA_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_delta_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 170);
+        assert!(
+            crate::node::STREAM_DELTA_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "STREAM_DELTA_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::STREAM_DELTA_MIN_VERSION,
         );
     }
 

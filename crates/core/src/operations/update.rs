@@ -1840,6 +1840,22 @@ mod messages {
         /// after losing its remaining eager parent on disconnect or
         /// retraction). Gated by [`crate::node::PLUMTREE_MIN_VERSION`].
         BroadcastGraft { id: Transaction, key: ContractKey },
+
+        /// Streaming variant of `BroadcastToV2` for large broadcast deltas
+        /// (`> streaming_threshold`, strictly smaller than the full state).
+        ///
+        /// The separate stream carries [`BroadcastStreamingPayload`] with the
+        /// delta bytes in `state_bytes` and the sender's current summary in
+        /// `sender_summary_bytes`. Gated per recipient by
+        /// [`crate::node::STREAM_DELTA_MIN_VERSION`]; pre-floor peers keep
+        /// receiving full-state streams (`BroadcastToStreaming[V2]`).
+        BroadcastToDeltaStreaming {
+            id: Transaction,
+            stream_id: StreamId,
+            key: ContractKey,
+            total_size: u64,
+            covered: crate::ring::broadcast_coverage::CoveredPeers,
+        },
     }
 
     impl InnerMessage for UpdateMsg {
@@ -1854,7 +1870,8 @@ mod messages {
                 | UpdateMsg::OfferState { id, .. }
                 | UpdateMsg::OfferResponse { id, .. }
                 | UpdateMsg::BroadcastPrune { id, .. }
-                | UpdateMsg::BroadcastGraft { id, .. } => id,
+                | UpdateMsg::BroadcastGraft { id, .. }
+                | UpdateMsg::BroadcastToDeltaStreaming { id, .. } => id,
             }
         }
 
@@ -1869,7 +1886,10 @@ mod messages {
                 | UpdateMsg::OfferState { key, .. }
                 | UpdateMsg::OfferResponse { key, .. }
                 | UpdateMsg::BroadcastPrune { key, .. }
-                | UpdateMsg::BroadcastGraft { key, .. } => Some(Location::from(key.id())),
+                | UpdateMsg::BroadcastGraft { key, .. }
+                | UpdateMsg::BroadcastToDeltaStreaming { key, .. } => {
+                    Some(Location::from(key.id()))
+                }
             }
         }
     }
@@ -1908,6 +1928,18 @@ mod messages {
                 }
                 UpdateMsg::BroadcastPrune { id, .. } => write!(f, "BroadcastPrune(id: {id})"),
                 UpdateMsg::BroadcastGraft { id, .. } => write!(f, "BroadcastGraft(id: {id})"),
+                UpdateMsg::BroadcastToDeltaStreaming {
+                    id,
+                    stream_id,
+                    covered,
+                    ..
+                } => {
+                    write!(
+                        f,
+                        "BroadcastToDeltaStreaming(id: {id}, stream: {stream_id}, covered: {})",
+                        covered.len()
+                    )
+                }
             }
         }
     }
@@ -1986,6 +2018,7 @@ mod tests {
                 UpdateMsg::OfferResponse { .. } => 7,
                 UpdateMsg::BroadcastPrune { .. } => 8,
                 UpdateMsg::BroadcastGraft { .. } => 9,
+                UpdateMsg::BroadcastToDeltaStreaming { .. } => 10,
             }
         }
 
@@ -2001,7 +2034,7 @@ mod tests {
 
         let id = Transaction::new::<UpdateMsg>();
         let key = make_contract_key(1);
-        let expected: [(u32, UpdateMsg); 10] = [
+        let expected: [(u32, UpdateMsg); 11] = [
             (
                 0,
                 UpdateMsg::RequestUpdate {
@@ -2077,6 +2110,16 @@ mod tests {
             ),
             (8, UpdateMsg::BroadcastPrune { id, key }),
             (9, UpdateMsg::BroadcastGraft { id, key }),
+            (
+                10,
+                UpdateMsg::BroadcastToDeltaStreaming {
+                    id,
+                    stream_id: StreamId::next(),
+                    key,
+                    total_size: 1,
+                    covered: CoveredPeers::empty(),
+                },
+            ),
         ];
 
         for (index, msg) in &expected {
@@ -2207,7 +2250,11 @@ mod tests {
 
         assert_eq!(
             carriers,
-            vec!["BroadcastToV2", "BroadcastToStreamingV2"],
+            vec![
+                "BroadcastToV2",
+                "BroadcastToStreamingV2",
+                "BroadcastToDeltaStreaming",
+            ],
             "ONLY the payload-bearing broadcast variants may carry a `covered:` \
              target list (#5147). A list on a control message would let any \
              relayer fabricate an everyone-is-covered claim and suppress \

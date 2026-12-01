@@ -1326,6 +1326,34 @@ pub(crate) fn version_supports_plumtree(
     remote.is_some_and(|v| v >= floor)
 }
 
+/// Has streamed large broadcast deltas (`UpdateMsg::BroadcastToDeltaStreaming`)
+/// actually shipped, and in which release?
+///
+/// Guarded by `stream_delta_floor_tracks_the_shipping_release`: `None` means
+/// [`STREAM_DELTA_MIN_VERSION`] is a prediction that must stay strictly above
+/// the current crate version; `Some(v)` means it shipped in `v`, which must
+/// equal the floor. Write the literal release tuple when shipping.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+
+/// Version floor for streamed large broadcast deltas
+/// (`UpdateMsg::BroadcastToDeltaStreaming`, index 10).
+///
+/// Below this floor, a peer has no variant index 10 on `UpdateMsg` and would
+/// close the connection on bincode decode failure. Fail-closed on unknown or
+/// pre-floor versions; fallback is streaming full state (`FullLargeDeltaStreamed`)
+/// or inline `BroadcastTo[V2]`.
+pub(crate) const STREAM_DELTA_MIN_VERSION: (u8, u8, u16) = (0, 2, 171);
+
+/// Pure version gate for streamed large broadcast deltas: `true` iff `remote`
+/// is known (`Some`) and at least `floor`. Fail-closed on `None`.
+pub(crate) fn version_supports_stream_delta(
+    remote: Option<(u8, u8, u16)>,
+    floor: (u8, u8, u16),
+) -> bool {
+    remote.is_some_and(|v| v >= floor)
+}
+
 use crate::operations::connect::native::NativeWire;
 
 /// Version floor for the QUIC-native fields of `ConnectMsg` (#5940): the

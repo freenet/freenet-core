@@ -2701,7 +2701,8 @@ pub(crate) async fn start_relay_request_update_streaming(
 }
 
 /// Spawn a relay driver for a fresh inbound
-/// `UpdateMsg::BroadcastToStreaming`.
+/// `UpdateMsg::BroadcastToStreaming`, `BroadcastToStreamingV2`, or
+/// `BroadcastToDeltaStreaming`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_relay_broadcast_to_streaming(
     op_manager: Arc<OpManager>,
@@ -2713,6 +2714,8 @@ pub(crate) async fn start_relay_broadcast_to_streaming(
     // Peers the sender says it already delivered to (#5147). Empty for the
     // legacy `BroadcastToStreaming`.
     covered: crate::ring::broadcast_coverage::CoveredPeers,
+    // True for `BroadcastToDeltaStreaming`, where `state_bytes` holds delta bytes.
+    is_delta: bool,
 ) -> Result<(), OpError> {
     #[cfg(any(test, feature = "testing"))]
     RELAY_UPDATE_STREAMING_DRIVER_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2767,6 +2770,7 @@ pub(crate) async fn start_relay_broadcast_to_streaming(
         total_size,
         sender_addr,
         covered,
+        is_delta,
     ));
     Ok(())
 }
@@ -2843,6 +2847,7 @@ async fn run_relay_broadcast_to_streaming(
     total_size: u64,
     sender_addr: SocketAddr,
     covered: crate::ring::broadcast_coverage::CoveredPeers,
+    is_delta: bool,
 ) {
     let _guard = guard;
 
@@ -2854,6 +2859,7 @@ async fn run_relay_broadcast_to_streaming(
         total_size,
         sender_addr,
         covered,
+        is_delta,
     )
     .await
     {
@@ -3063,6 +3069,7 @@ async fn drive_relay_request_update_streaming(
 /// 9. On failure: classify via `log_broadcast_to_streaming_failure`;
 ///    `try_auto_fetch_contract` on real failure,
 ///    `send_summary_back_on_rejection` on benign stale-version.
+#[allow(clippy::too_many_arguments)]
 async fn drive_relay_broadcast_to_streaming(
     op_manager: &OpManager,
     incoming_tx: Transaction,
@@ -3071,6 +3078,7 @@ async fn drive_relay_broadcast_to_streaming(
     total_size: u64,
     sender_addr: SocketAddr,
     covered: crate::ring::broadcast_coverage::CoveredPeers,
+    is_delta: bool,
 ) -> Result<(), OpError> {
     use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
 
@@ -3150,16 +3158,29 @@ async fn drive_relay_broadcast_to_streaming(
         sender_summary_bytes,
     } = payload;
 
-    apply_streaming_broadcast(
-        op_manager,
-        incoming_tx,
-        key,
-        state_bytes,
-        sender_summary_bytes,
-        sender_addr,
-        covered,
-    )
-    .await
+    if is_delta {
+        drive_relay_broadcast_to(
+            op_manager,
+            incoming_tx,
+            key,
+            DeltaOrFullState::Delta(state_bytes),
+            sender_summary_bytes,
+            sender_addr,
+            covered,
+        )
+        .await
+    } else {
+        apply_streaming_broadcast(
+            op_manager,
+            incoming_tx,
+            key,
+            state_bytes,
+            sender_summary_bytes,
+            sender_addr,
+            covered,
+        )
+        .await
+    }
 }
 
 /// Apply an assembled streaming full-state broadcast (steps 4-9 of
@@ -5246,6 +5267,100 @@ mod tests {
         let guard: Box<dyn std::any::Any> =
             Box::new((handler, result_router_rx, task_monitor, wait_for_event));
         (op_manager, notification_rx, update_query_count, guard)
+    }
+
+    /// Receiver-side end-to-end test for `UpdateMsg::BroadcastToDeltaStreaming`:
+    /// assembles a streamed `BroadcastStreamingPayload` from `orphan_stream_registry`
+    /// with `is_delta = true` and verifies it delegates to `drive_relay_broadcast_to`
+    /// as `UpdateData::Delta` (not `UpdateData::State`), proven both by a clean
+    /// delta apply and by `DeltaOutcome::ExecReject` rejecting delta but not full state.
+    #[tokio::test]
+    async fn drive_relay_broadcast_to_streaming_delta_applies_as_delta() {
+        use std::sync::atomic::Ordering;
+
+        let register_payload = |op_manager: &OpManager,
+                                sender_addr: SocketAddr,
+                                delta_bytes: Vec<u8>,
+                                sender_summary: Vec<u8>| {
+            let wire_payload = bincode::serialize(&BroadcastStreamingPayload {
+                state_bytes: delta_bytes,
+                sender_summary_bytes: sender_summary,
+            })
+            .expect("serialize BroadcastStreamingPayload");
+            let sid = crate::transport::peer_connection::StreamId::next();
+            let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                sid,
+                wire_payload.len() as u64,
+            );
+            let chunk_size =
+                crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+            for (i, chunk) in wire_payload.chunks(chunk_size).enumerate() {
+                handle
+                    .push_fragment((i + 1) as u32, bytes::Bytes::copy_from_slice(chunk))
+                    .expect("push stream fragment");
+            }
+            assert!(handle.is_complete(), "stream handle must be complete");
+            op_manager
+                .orphan_stream_registry()
+                .register_test_orphan(sender_addr, sid, handle);
+            (sid, wire_payload.len() as u64)
+        };
+
+        // 1. Clean apply: `is_delta = true` reaches the contract handler as Delta.
+        let (op_manager, _rx, update_queries, _guard) =
+            build_broadcast_test_node("stream-delta-rx-ok", DeltaOutcome::Success).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([71u8; 32]),
+            CodeHash::new([72u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let sender_addr: SocketAddr = "127.0.0.1:12371".parse().unwrap();
+        let (sid, total_size) = register_payload(
+            &op_manager,
+            sender_addr,
+            vec![0xD2u8; 80 * 1024],
+            vec![0xAA; 16],
+        );
+        drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid,
+            total_size,
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await
+        .expect("streamed delta broadcast should apply cleanly");
+        assert_eq!(update_queries.load(Ordering::Relaxed), 1);
+
+        // 2. Non-vacuity proof: under `DeltaOutcome::ExecReject`, the stand-in
+        //    handler rejects ONLY `UpdateData::Delta` (and succeeds full state).
+        //    Running `is_delta = true` must trip the delta rejection path and
+        //    record `delta_incompat` failure (which full-state apply never does).
+        let (op_rej, _rx_rej, queries_rej, _guard_rej) =
+            build_broadcast_test_node("stream-delta-rx-rej", DeltaOutcome::ExecReject).await;
+        host_for_test(&op_rej, key);
+        let sender_rej: SocketAddr = "127.0.0.1:12372".parse().unwrap();
+        let (sid_rej, total_rej) =
+            register_payload(&op_rej, sender_rej, vec![0xD3u8; 80 * 1024], vec![0xBB; 16]);
+        let res = drive_relay_broadcast_to_streaming(
+            &op_rej,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_rej,
+            total_rej,
+            sender_rej,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "is_delta = true must pass UpdateData::Delta to handler (which rejects under ExecReject)"
+        );
+        assert_eq!(queries_rej.load(Ordering::Relaxed), 1);
     }
 
     /// Applied-payload record, behaviour on both receive drivers: a payload

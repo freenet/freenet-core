@@ -64,11 +64,11 @@ pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIEN
 pub(crate) use network_bridge::p2p_protoc::{
     ANTI_ENTROPY_DIGEST_MIN_VERSION, BROADCAST_TARGET_LIST_MIN_VERSION,
     CODE_HASH_FIRST_MIN_VERSION, HASH_BEFORE_STREAM_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION,
-    PLUMTREE_MIN_VERSION, QUIC_NATIVE_MIN_VERSION, SUMMARY_FIRST_PUT_MIN_VERSION,
-    version_supports_anti_entropy_digests, version_supports_broadcast_target_list,
-    version_supports_code_hash_first, version_supports_hash_before_stream,
-    version_supports_hash_first_summaries, version_supports_plumtree,
-    version_supports_summary_first_put,
+    PLUMTREE_MIN_VERSION, QUIC_NATIVE_MIN_VERSION, STREAM_DELTA_MIN_VERSION,
+    SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_anti_entropy_digests,
+    version_supports_broadcast_target_list, version_supports_code_hash_first,
+    version_supports_hash_before_stream, version_supports_hash_first_summaries,
+    version_supports_plumtree, version_supports_stream_delta, version_supports_summary_first_put,
 };
 // The visited-peers bloom gates its index check on the handshake floor (#5994).
 pub(crate) use network_bridge::p2p_protoc::parse_crate_version;
@@ -94,6 +94,9 @@ pub(crate) use network_bridge::p2p_protoc::HASH_FIRST_SHIPPED_IN;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use network_bridge::p2p_protoc::PLUMTREE_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::STREAM_DELTA_SHIPPED_IN;
 #[cfg(test)]
 pub(crate) use network_bridge::{EventLoopNotificationsReceiver, event_loop_notification_channel};
 // Source-walk helpers for crate-wide source pins outside `network_bridge`.
@@ -563,6 +566,10 @@ pub struct NodeConfig {
     /// ([`PLUMTREE_MIN_VERSION`]). `None` in production.
     #[serde(skip)]
     pub(crate) plumtree_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the streamed large broadcast delta version floor
+    /// ([`STREAM_DELTA_MIN_VERSION`]). `None` in production.
+    #[serde(skip)]
+    pub(crate) stream_delta_floor_override: Option<(u8, u8, u16)>,
     /// Simulation-only: the protocol version this node advertises in its
     /// transport handshakes instead of the real one, so a simulation can
     /// emulate an older peer (`SimNetwork::with_node_advertised_version`).
@@ -1011,6 +1018,7 @@ impl NodeConfig {
             hash_before_stream_floor_override: None,
             code_hash_first_floor_override: None,
             plumtree_floor_override: None,
+            stream_delta_floor_override: None,
             advertised_version_override: None,
             quic_native_floor_override: None,
             native_connect_override: None,
@@ -2115,7 +2123,8 @@ where
                     | update::UpdateMsg::OfferState { key, .. }
                     | update::UpdateMsg::OfferResponse { key, .. }
                     | update::UpdateMsg::BroadcastPrune { key, .. }
-                    | update::UpdateMsg::BroadcastGraft { key, .. } => *key,
+                    | update::UpdateMsg::BroadcastGraft { key, .. }
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { key, .. } => *key,
                 };
 
                 // Phase 7 ban-list gate. Runs BEFORE offer control handling and
@@ -2197,7 +2206,8 @@ where
                     | update::UpdateMsg::RequestUpdateStreaming { .. }
                     | update::UpdateMsg::BroadcastToStreaming { .. }
                     | update::UpdateMsg::BroadcastToV2 { .. }
-                    | update::UpdateMsg::BroadcastToStreamingV2 { .. } => {}
+                    | update::UpdateMsg::BroadcastToStreamingV2 { .. }
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { .. } => {}
                 }
 
                 // Which budget this message is charged against (#5510).
@@ -2222,7 +2232,8 @@ where
                     update::UpdateMsg::BroadcastTo { .. }
                     | update::UpdateMsg::BroadcastToV2 { .. }
                     | update::UpdateMsg::BroadcastToStreaming { .. }
-                    | update::UpdateMsg::BroadcastToStreamingV2 { .. } => {
+                    | update::UpdateMsg::BroadcastToStreamingV2 { .. }
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { .. } => {
                         crate::ring::update_rate_limit::UpdateClass::Broadcast
                     }
                     update::UpdateMsg::OfferState { .. }
@@ -2599,6 +2610,7 @@ where
                             *total_size,
                             sender_addr,
                             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                            false,
                         )
                         .await
                         {
@@ -2662,6 +2674,7 @@ where
                             *total_size,
                             sender_addr,
                             covered.clone(),
+                            false,
                         )
                         .await
                         {
@@ -2670,6 +2683,34 @@ where
                                 %key,
                                 error = %err,
                                 "UPDATE relay dispatch: start_relay_broadcast_to_streaming (v2) failed"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    update::UpdateMsg::BroadcastToDeltaStreaming {
+                        id,
+                        key,
+                        stream_id,
+                        total_size,
+                        covered,
+                    } => {
+                        if let Err(err) = update::op_ctx_task::start_relay_broadcast_to_streaming(
+                            op_manager.clone(),
+                            *id,
+                            *key,
+                            *stream_id,
+                            *total_size,
+                            sender_addr,
+                            covered.clone(),
+                            true,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                tx = %id,
+                                %key,
+                                error = %err,
+                                "UPDATE relay dispatch: start_relay_broadcast_to_streaming (delta) failed"
                             );
                         }
                         return Ok(());

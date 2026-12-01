@@ -457,6 +457,20 @@ Current wire-gated floors:
   `plumtree_floor_stays_above_every_release_without_the_variants` is the
   companion catching the floor being lowered onto a pre-variant release.
 
+- `STREAM_DELTA_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (streamed large broadcast
+  deltas via `UpdateMsg::BroadcastToDeltaStreaming`, index 10).
+
+  Set to **`(0, 2, 171)`**, the first release expected to carry
+  `UpdateMsg::BroadcastToDeltaStreaming`. Below this floor, a peer cannot decode
+  variant index 10 and would close the connection; senders fall back to
+  streaming full state (`FullLargeDeltaStreamed`) or inline `BroadcastTo[V2]`.
+
+  Guarded by `STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)>` (currently `None`
+  until `0.2.171` ships) and checked by
+  `connection_manager.rs::stream_delta_floor_tracks_the_shipping_release` and
+  `stream_delta_floor_stays_above_every_release_without_the_variants`.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
   file and a different layer from the eight above** (version-carrying connection

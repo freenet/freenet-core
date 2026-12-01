@@ -1256,22 +1256,54 @@ impl P2pConnManager {
 
             // Save payload size before moving it into the message
             let payload_size = payload.size();
-
-            // Check if we should use streaming for full state broadcasts
-            let use_streaming = matches!(&payload, crate::message::DeltaOrFullState::FullState(_))
+            let peer_supports_stream_delta = op_manager
+                .ring
+                .connection_manager
+                .supports_stream_delta(peer_addr);
+            let (payload, sent_delta, payload_size) = if sent_delta
+                && peer_supports_stream_delta
                 && crate::operations::should_use_streaming(
                     op_manager.streaming_threshold,
                     payload_size,
-                );
+                )
+                && payload_size >= new_state.size()
+            {
+                let full_bytes = new_state.as_ref().to_vec();
+                let len = full_bytes.len();
+                (
+                    crate::message::DeltaOrFullState::FullState(full_bytes),
+                    false,
+                    len,
+                )
+            } else {
+                (payload, sent_delta, payload_size)
+            };
+
+            // Check if we should use streaming for large full-state or delta broadcasts
+            let use_streaming = match &payload {
+                crate::message::DeltaOrFullState::FullState(_) => {
+                    crate::operations::should_use_streaming(
+                        op_manager.streaming_threshold,
+                        payload_size,
+                    )
+                }
+                crate::message::DeltaOrFullState::Delta(_) => {
+                    peer_supports_stream_delta
+                        && crate::operations::should_use_streaming(
+                            op_manager.streaming_threshold,
+                            payload_size,
+                        )
+                }
+            };
 
             let send_result = if use_streaming {
                 let sender_summary_bytes = sent_summary
                     .as_ref()
                     .map(|s| s.as_ref().to_vec())
                     .unwrap_or_default();
-                let state_bytes = match payload {
-                    crate::message::DeltaOrFullState::FullState(data) => data,
-                    _ => unreachable!("checked above"),
+                let (state_bytes, is_delta_stream) = match payload {
+                    crate::message::DeltaOrFullState::FullState(data) => (data, false),
+                    crate::message::DeltaOrFullState::Delta(data) => (data, true),
                 };
                 let streaming_payload = crate::operations::update::BroadcastStreamingPayload {
                     state_bytes,
@@ -1296,24 +1328,39 @@ impl P2pConnManager {
                     peer = %peer_addr,
                     stream_id = %sid,
                     payload_size,
+                    is_delta_stream,
                     "Using streaming for BroadcastTo"
                 );
-                let msg = match super::super::broadcast_queue::target_list_for(
+                let covered = super::super::broadcast_queue::target_list_for(
                     op_manager, &update_tx, peer_addr, &peer_key, &fanout,
-                ) {
-                    Some(covered) => crate::operations::update::UpdateMsg::BroadcastToStreamingV2 {
+                );
+                let msg = if is_delta_stream {
+                    crate::operations::update::UpdateMsg::BroadcastToDeltaStreaming {
                         id: update_tx,
                         stream_id: sid,
                         key,
                         total_size: payload_bytes.len() as u64,
-                        covered,
-                    },
-                    None => crate::operations::update::UpdateMsg::BroadcastToStreaming {
-                        id: update_tx,
-                        stream_id: sid,
-                        key,
-                        total_size: payload_bytes.len() as u64,
-                    },
+                        covered: covered
+                            .unwrap_or_else(crate::ring::broadcast_coverage::CoveredPeers::empty),
+                    }
+                } else {
+                    match covered {
+                        Some(covered) => {
+                            crate::operations::update::UpdateMsg::BroadcastToStreamingV2 {
+                                id: update_tx,
+                                stream_id: sid,
+                                key,
+                                total_size: payload_bytes.len() as u64,
+                                covered,
+                            }
+                        }
+                        None => crate::operations::update::UpdateMsg::BroadcastToStreaming {
+                            id: update_tx,
+                            stream_id: sid,
+                            key,
+                            total_size: payload_bytes.len() as u64,
+                        },
+                    }
                 };
                 let net_msg: NetMessage = msg.into();
                 // Serialize metadata for embedding in fragment #1 (fix #2757)

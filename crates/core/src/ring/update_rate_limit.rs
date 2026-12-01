@@ -1943,6 +1943,7 @@ mod tests {
             "UpdateMsg::BroadcastToV2{..}",
             "UpdateMsg::BroadcastToStreaming{..}",
             "UpdateMsg::BroadcastToStreamingV2{..}",
+            "UpdateMsg::BroadcastToDeltaStreaming{..}",
         ] {
             assert_eq!(
                 class_at(opcode),
@@ -1997,8 +1998,8 @@ mod tests {
 
         let variants = body.matches("UpdateMsg::").count();
         assert_eq!(
-            variants, 10,
-            "the classifier must name all ten UpdateMsg variants explicitly, found \
+            variants, 11,
+            "the classifier must name all eleven UpdateMsg variants explicitly, found \
              {variants}. Fewer means a variant is being matched by something other \
              than its own name — which is a catch-all however it is spelled"
         );
@@ -3375,6 +3376,7 @@ mod tests {
             "UpdateMsg::OfferResponse {",
             "UpdateMsg::BroadcastPrune {",
             "UpdateMsg::BroadcastGraft {",
+            "UpdateMsg::BroadcastToDeltaStreaming {",
         ] {
             assert!(
                 block.contains(variant),
