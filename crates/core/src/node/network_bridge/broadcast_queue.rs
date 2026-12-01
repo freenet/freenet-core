@@ -2211,10 +2211,7 @@ mod queue {
                     &group.large_notify,
                 ) {
                     BudgetDecision::Ready(claim) => claim,
-                    BudgetDecision::Deferred {
-                        wake_in: wait,
-                        newly_paced,
-                    } => {
+                    BudgetDecision::Deferred { newly_paced, .. } => {
                         drop(permit);
                         let entry_cid = *entry.key.id();
                         if newly_paced && let Some(sink) = &group.propagation_sink {
@@ -2244,7 +2241,6 @@ mod queue {
                                 }
                             }
                         }
-                        wake_in = Some(wake_in.map_or(wait, |w| w.min(wait)));
                         continue;
                     }
                     BudgetDecision::InFlightSerialized => {
@@ -3780,6 +3776,216 @@ mod queue {
             group.shutdown();
             w_large.await.expect("large worker stopped");
             w_small.await.expect("small worker stopped");
+        }
+
+        /// #5057 edge cases in post-permit `drain_lane`:
+        /// 1. When a Large-lane entry waits on `large_pool` while a sibling leg
+        ///    is un-debited in flight, post-permit `try_acquire` hits
+        ///    `BudgetDecision::InFlightSerialized`, reinserts the entry, and
+        ///    delivers it once the sibling commits/drops.
+        /// 2. When the queue is already at `max_queue_depth` when a post-permit
+        ///    deferred entry tries to reinsert, `ReinsertOutcome::Evicted`
+        ///    drops it and records `SkipEvicted` in both `UpdatePropagationStats`
+        ///    and `PayloadMix`.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn post_permit_in_flight_serialized_and_evicted_reinsert_paths() {
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+
+            // Part 1: post-permit `BudgetDecision::InFlightSerialized` in `drain_lane`.
+            {
+                let spacing = test_spacing();
+                let budget = Arc::new(BroadcastBudget::with_limits(
+                    Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                    4096.0,
+                    8192.0,
+                ));
+                let queue = BroadcastQueue::with_spacing_and_budget(
+                    Arc::clone(&spacing),
+                    Arc::clone(&budget),
+                );
+                let large_pool = Arc::new(Semaphore::new(1));
+                let held_large_permit = large_pool.clone().acquire_owned().await.expect("open");
+                let group = LaneGroup {
+                    small_pool: Arc::new(Semaphore::new(4)),
+                    large_pool,
+                    upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                    small_notify: queue.small_notify.clone(),
+                    large_notify: queue.large_notify.clone(),
+                    spacing,
+                    budget: Arc::clone(&budget),
+                    propagation_sink: None,
+                    max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+                };
+
+                let cid_key = contract(0xF3);
+                let p1 = distinct(47551);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+                let w_large = tokio::spawn(drain_lane(
+                    QueuedPayloadClass::Large,
+                    queue.queue.clone(),
+                    group.clone(),
+                    move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                        let tx = tx.clone();
+                        async move {
+                            scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                            let _ignored = tx.send(entry.state_size);
+                        }
+                    },
+                ));
+
+                // Large lane pops a 16 KiB entry and blocks on `held_large_permit`.
+                queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Large,
+                        cid_key,
+                        p1,
+                        WrappedState::new(vec![1u8; 16 * 1024]),
+                        super::super::no_fanout(),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                // Hold an active un-debited probe claim for `cid_key`, then release
+                // `held_large_permit`: Large lane's post-permit `try_acquire` MUST
+                // hit `BudgetDecision::InFlightSerialized`, drop the permit, and
+                // reinsert without sending until `probe_claim` drops.
+                let probe_claim = match budget.try_acquire(
+                    cid_key.id(),
+                    16 * 1024,
+                    &group.small_notify,
+                    &group.large_notify,
+                ) {
+                    BudgetDecision::Ready(c) => c,
+                    BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                        panic!("probe claim must be ready")
+                    }
+                };
+                drop(held_large_permit);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                        .await
+                        .is_err(),
+                    "Large entry must serialize behind active probe after permit acquire"
+                );
+
+                // Drop probe undebited: Large lane wakes and delivers the reinserted entry.
+                drop(probe_claim);
+                let sent = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .expect("Large entry delivers once probe finishes")
+                    .expect("channel open");
+                assert_eq!(sent, 16 * 1024);
+
+                group.shutdown();
+                w_large.await.expect("large worker stopped");
+            }
+
+            // Part 2: `ReinsertOutcome::Evicted` when queue reaches `max_queue_depth`.
+            {
+                let spacing = test_spacing();
+                let budget = Arc::new(BroadcastBudget::with_limits(
+                    Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                    4096.0,
+                    8192.0,
+                ));
+                let (sink, stats, mix) = PropagationSink::for_test();
+                let queue = BroadcastQueue::with_spacing_and_budget(
+                    Arc::clone(&spacing),
+                    Arc::clone(&budget),
+                );
+                let large_pool = Arc::new(Semaphore::new(1));
+                let held_large_permit = large_pool.clone().acquire_owned().await.expect("open");
+                let group = LaneGroup {
+                    small_pool: Arc::new(Semaphore::new(4)),
+                    large_pool,
+                    upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                    small_notify: queue.small_notify.clone(),
+                    large_notify: queue.large_notify.clone(),
+                    spacing,
+                    budget: Arc::clone(&budget),
+                    propagation_sink: Some(sink),
+                    // Tiny capacity so 1 other queued entry fills the queue during permit wait.
+                    max_queue_depth: 1,
+                };
+
+                let cid_key = contract(0xF4);
+                let other_key = contract(0xF5);
+                let p_evict = distinct(47561);
+                let p_fill = distinct(47562);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ContractKey>();
+                let w_large = tokio::spawn(drain_lane(
+                    QueuedPayloadClass::Large,
+                    queue.queue.clone(),
+                    group.clone(),
+                    move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                        let tx = tx.clone();
+                        async move {
+                            scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                            let _ignored = tx.send(entry.key);
+                        }
+                    },
+                ));
+
+                // Large lane pops `(cid_key, p_evict)` and blocks on `held_large_permit`.
+                queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Large,
+                        cid_key,
+                        p_evict,
+                        WrappedState::new(vec![1u8; 16 * 1024]),
+                        super::super::no_fanout(),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                // Put `cid_key` in debt and occupy the single queue slot (`max_queue_depth = 1`)
+                // with `other_key` in the Small lane (no Small worker running).
+                if let BudgetDecision::Ready(c) = budget.try_acquire(
+                    cid_key.id(),
+                    20 * 1024,
+                    &group.small_notify,
+                    &group.large_notify,
+                ) {
+                    c.commit_wire_bytes(20 * 1024);
+                }
+                queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Small,
+                        other_key,
+                        p_fill,
+                        WrappedState::new(vec![2u8; 128]),
+                        super::super::no_fanout(),
+                    )
+                    .await;
+
+                // Release `held_large_permit`: Large lane hits `Deferred`, calls
+                // `cancel_unsent_and_reinsert`, finds `q.entries.len() == max_queue_depth (1)`,
+                // takes `ReinsertOutcome::Evicted`, and records `SkipEvicted`!
+                drop(held_large_permit);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(rx.try_recv().is_err(), "evicted deferred leg must not send");
+                assert_eq!(
+                    stats
+                        .events_for_test(cid_key.id())
+                        .get(PropagationEvent::SkipEvicted),
+                    1,
+                    "ReinsertOutcome::Evicted must record SkipEvicted in UpdatePropagationStats"
+                );
+                assert_eq!(
+                    mix.propagation_event_for_test(PropagationEvent::SkipEvicted),
+                    1,
+                    "ReinsertOutcome::Evicted must record SkipEvicted in PayloadMix"
+                );
+
+                group.shutdown();
+                w_large.await.expect("large worker stopped");
+            }
         }
 
         /// #5057: under queue capacity pressure, non-active entries belonging to
@@ -6623,6 +6829,8 @@ pub(super) async fn broadcast_to_single_peer(
         // Measure full inline wire size (payload + sender_summary_bytes +
         // covered peer list + framing) before moving the message into the
         // transport send so contracts with large summaries cannot bypass #5057.
+        // `bincode::serialized_size` walks fields without heap allocation, so
+        // the accounting cost is negligible compared to transport encryption.
         let net_msg: NetMessage = msg.into();
         let inline_wire_bytes = bincode::serialized_size(&net_msg)
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX))

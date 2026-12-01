@@ -211,16 +211,6 @@ impl ContractBucket {
     }
 }
 
-fn clamped_wait(deficit_bytes: f64, rate_bps: f64) -> Duration {
-    let min_secs = MIN_NONZERO_WAIT.as_secs_f64();
-    let max_secs = MAX_WAKE_POLL_INTERVAL.as_secs_f64();
-    let raw_secs = deficit_bytes / rate_bps;
-    if !raw_secs.is_finite() {
-        return MAX_WAKE_POLL_INTERVAL;
-    }
-    Duration::from_secs_f64(raw_secs.clamp(min_secs, max_secs))
-}
-
 /// Non-acquiring readiness result used by `BroadcastQueue::pop_ready` before
 /// waiting on a lane's concurrency semaphore, so waiting on `large_pool` never
 /// holds `in_flight` and stalls sibling-lane deltas for the same contract.
@@ -240,14 +230,11 @@ pub(crate) enum BudgetDecision {
     /// Contract has budget credit; carry the RAII claim into the send task and
     /// commit actual wire bytes once handed to the transport.
     Ready(BudgetClaim),
-    /// Contract's bucket is in debt (`tokens < 0`). `wake_in` is clamped to
-    /// `[MIN_NONZERO_WAIT, MAX_WAKE_POLL_INTERVAL]`. `newly_paced` is `true`
+    /// Contract's bucket is in debt (`tokens < 0`). `newly_paced` is `true`
     /// only on the first deferral of a pacing episode so telemetry counts
-    /// episodes rather than every queue scan.
-    Deferred {
-        wake_in: Duration,
-        newly_paced: bool,
-    },
+    /// episodes rather than every queue scan. Wake timing is computed by
+    /// [`Self::check_ready_at`] inside `BroadcastQueue::pop_ready`.
+    Deferred { newly_paced: bool },
     /// Contract is serialized behind an active un-debited probing leg; wait
     /// for that leg's [`BudgetClaim`] to commit or drop (which wakes both
     /// lanes).
@@ -472,14 +459,8 @@ impl BroadcastBudget {
                             notify_large: Arc::clone(notify_large),
                         });
                     }
-                    BudgetCheck::Deferred {
-                        wake_in,
-                        newly_paced,
-                    } => {
-                        return BudgetDecision::Deferred {
-                            wake_in,
-                            newly_paced,
-                        };
+                    BudgetCheck::Deferred { newly_paced, .. } => {
+                        return BudgetDecision::Deferred { newly_paced };
                     }
                     BudgetCheck::InFlightSerialized => {
                         return BudgetDecision::InFlightSerialized;
@@ -504,13 +485,7 @@ impl BroadcastBudget {
                     notify_large: Arc::clone(notify_large),
                 })
             }
-            BudgetCheck::Deferred {
-                wake_in,
-                newly_paced,
-            } => BudgetDecision::Deferred {
-                wake_in,
-                newly_paced,
-            },
+            BudgetCheck::Deferred { newly_paced, .. } => BudgetDecision::Deferred { newly_paced },
             BudgetCheck::InFlightSerialized => BudgetDecision::InFlightSerialized,
         }
     }
@@ -684,6 +659,16 @@ impl Drop for BudgetClaim {
     }
 }
 
+fn clamped_wait(deficit_bytes: f64, rate_bps: f64) -> Duration {
+    let min_secs = MIN_NONZERO_WAIT.as_secs_f64();
+    let max_secs = MAX_WAKE_POLL_INTERVAL.as_secs_f64();
+    let raw_secs = deficit_bytes / rate_bps;
+    if !raw_secs.is_finite() {
+        return MAX_WAKE_POLL_INTERVAL;
+    }
+    Duration::from_secs_f64(raw_secs.clamp(min_secs, max_secs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,8 +736,9 @@ mod tests {
         assert!(budget.is_deferred(&c));
 
         // First deferred check reports newly_paced = true, wake_in = 3s.
-        match budget.try_acquire(&c, 1024, &ns, &nl) {
-            BudgetDecision::Deferred {
+        let (now, rate, burst) = budget.snapshot();
+        match budget.check_ready_at(&c, 1024, now, rate, burst) {
+            BudgetCheck::Deferred {
                 wake_in,
                 newly_paced,
             } => {
@@ -762,14 +748,14 @@ mod tests {
                 );
                 assert_eq!(wake_in, Duration::from_secs(3));
             }
-            BudgetDecision::Ready(_) | BudgetDecision::InFlightSerialized => {
+            BudgetCheck::Ready | BudgetCheck::InFlightSerialized => {
                 panic!("expected Deferred while in debt")
             }
         }
 
         // Second check in same pacing episode reports newly_paced = false.
         match budget.try_acquire(&c, 1024, &ns, &nl) {
-            BudgetDecision::Deferred { newly_paced, .. } => {
+            BudgetDecision::Deferred { newly_paced } => {
                 assert!(!newly_paced, "repeat scan must not re-flag newly_paced");
             }
             BudgetDecision::Ready(_) | BudgetDecision::InFlightSerialized => {
@@ -797,8 +783,9 @@ mod tests {
             }
         };
         claim2.commit_wire_bytes(4096);
-        match budget.try_acquire(&c, 1024, &ns, &nl) {
-            BudgetDecision::Deferred {
+        let (now, rate, burst) = budget.snapshot();
+        match budget.check_ready_at(&c, 1024, now, rate, burst) {
+            BudgetCheck::Deferred {
                 newly_paced,
                 wake_in,
             } => {
@@ -808,7 +795,7 @@ mod tests {
                 );
                 assert_eq!(wake_in, Duration::from_secs(1));
             }
-            BudgetDecision::Ready(_) | BudgetDecision::InFlightSerialized => {
+            BudgetCheck::Ready | BudgetCheck::InFlightSerialized => {
                 panic!("expected Deferred on second episode")
             }
         }
@@ -957,11 +944,12 @@ mod tests {
             claim.commit_wire_bytes(200 * 1024 * 1024);
         }
         assert_eq!(budget.tokens_for_test(&c), Some(-MAX_DEBT_BYTES));
-        match budget.try_acquire(&c, 1024, &ns, &nl) {
-            BudgetDecision::Deferred { wake_in, .. } => {
+        let (now, rate, burst) = budget.snapshot();
+        match budget.check_ready_at(&c, 1024, now, rate, burst) {
+            BudgetCheck::Deferred { wake_in, .. } => {
                 assert_eq!(wake_in, MAX_WAKE_POLL_INTERVAL);
             }
-            BudgetDecision::Ready(_) | BudgetDecision::InFlightSerialized => {
+            BudgetCheck::Ready | BudgetCheck::InFlightSerialized => {
                 panic!("expected clamped Deferred wake")
             }
         }
@@ -976,11 +964,12 @@ mod tests {
         if let BudgetDecision::Ready(claim) = tiny_budget.try_acquire(&c_tiny, 1001, &ns, &nl) {
             claim.commit_wire_bytes(1001);
         }
-        match tiny_budget.try_acquire(&c_tiny, 10, &ns, &nl) {
-            BudgetDecision::Deferred { wake_in, .. } => {
+        let (now, rate, burst) = tiny_budget.snapshot();
+        match tiny_budget.check_ready_at(&c_tiny, 10, now, rate, burst) {
+            BudgetCheck::Deferred { wake_in, .. } => {
                 assert_eq!(wake_in, MIN_NONZERO_WAIT);
             }
-            BudgetDecision::Ready(_) | BudgetDecision::InFlightSerialized => {
+            BudgetCheck::Ready | BudgetCheck::InFlightSerialized => {
                 panic!("expected MIN_NONZERO_WAIT clamp on tiny deficit")
             }
         }
