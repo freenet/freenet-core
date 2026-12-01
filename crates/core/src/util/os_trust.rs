@@ -3,15 +3,16 @@
 //! The workspace reqwest trusts only the bundled webpki (Mozilla) roots, and
 //! that is deliberate. Update downloads and other fetches whose integrity rests
 //! on TLS must not accept a CA merely because something installed it in the OS
-//! store: release signatures are not yet mandatory (`REQUIRE_RELEASE_SIGNATURE`
-//! in `bin/commands/update.rs`), and OS stores can hold adware or local
-//! development roots whose keys are not private.
+//! store: OS stores can hold adware or local development roots whose keys are
+//! not private.
 //!
 //! Requests with nothing integrity-critical opt in here, so they also work
 //! behind TLS-intercepting proxies, whose CA the administrator installs in the
 //! OS store. Their contents are then readable by any CA in that store. Today
-//! that is only `freenet service report`; `freenet update` and auto-update
-//! still fail behind such proxies until signatures are mandatory.
+//! that is only `freenet service report`; even though release signatures are
+//! now mandatory (`REQUIRE_RELEASE_SIGNATURE = true` in
+//! `bin/commands/update.rs`), `freenet update` and auto-update still use
+//! bundled webpki roots until #5815 opts them in.
 
 use std::ffi::OsString;
 

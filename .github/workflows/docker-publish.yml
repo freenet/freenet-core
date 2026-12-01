@@ -287,9 +287,8 @@ jobs:
           docker volume rm freenet-verify-data >/dev/null
 
       # Verification must be a POSITIVE signal, not the absence of a warning in
-      # a build log nobody reads. The build records whether the release manifest
-      # signature was verified or genuinely absent; a release image must never
-      # ship unverified.
+      # a build log nobody reads. The build records `verified` after verifying
+      # the release manifest signature; a release image must never ship unverified.
       - name: The release manifest signature was verified
         if: ${{ github.event.release.tag_name || inputs.tag }}
         run: |

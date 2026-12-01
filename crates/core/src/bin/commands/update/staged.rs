@@ -1727,9 +1727,9 @@ fn verify_staged(
     anyhow::ensure!(listed(&freenet), "release does not publish {freenet}");
 
     let manifest = fs::read(dir.join(MANIFEST)).context("Failed to read staged manifest")?;
-    // Whether a signature is required is decided by what the release
-    // publishes, not by what happens to be in the cache: deleting the cached
-    // signature must not downgrade a signed release to an unsigned install.
+    // Production always requires a signature (`REQUIRE_RELEASE_SIGNATURE = true`);
+    // checking `listed(SIGNATURE)` first keeps a missing cached signature for a
+    // signed release distinct from a release missing the asset altogether.
     let signature = if listed(SIGNATURE) {
         Some(
             fs::read(dir.join(SIGNATURE))
@@ -1782,8 +1782,9 @@ mod tests {
             .collect()
     }
 
-    /// Verifier for an unsigned test release under a policy that does not
-    /// require signatures, as `REQUIRE_RELEASE_SIGNATURE` currently is.
+    /// Verifier for an unsigned test release under a permissive policy
+    /// (`require_signature = false`), used by staging tests that do not need
+    /// to sign fixtures. Production always enforces `REQUIRE_RELEASE_SIGNATURE = true`.
     fn unsigned(manifest: &[u8], signature: Option<&[u8]>) -> Result<()> {
         super::super::verify_manifest_signature_with(manifest, signature, &[0u8; 32], false, true)
     }
@@ -2690,8 +2691,15 @@ mod tests {
         let clock = (env.clock)();
         let skew = clock.duration_since(wall).unwrap_or_else(|e| e.duration());
         assert!(skew < Duration::from_secs(60), "the wall clock");
-        // The real signature check: a forged signature is refused.
-        assert!((env.verify)(b"manifest", Some(&[0u8; 64])).is_err());
+        // The real signature check: forged signatures are permanent verification
+        // failures, while absent signatures fail closed as retryable errors so
+        // release-propagation lag retries instead of gating the version.
+        let forged_err = (env.verify)(b"manifest", Some(&[0u8; 64]))
+            .expect_err("forged signature must be refused");
+        assert!(is_permanent(&forged_err) && !worth_retrying(&forged_err));
+        let absent_err =
+            (env.verify)(b"manifest", None).expect_err("absent signature must be refused");
+        assert!(!is_permanent(&absent_err) && worth_retrying(&absent_err));
         // The #4073 block list the node passes reads the state directory.
         assert!(!version_blocked("9.9.9"));
         pin_known_bad_at(state.path(), "9.9.9").unwrap();
