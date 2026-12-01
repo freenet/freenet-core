@@ -2012,7 +2012,7 @@ impl SimNetwork {
             // it teaches — the remote's version — is the INPUT to every other
             // `version_supports_*` gate, so switching it on network-wide is a
             // cascade in effect. Opt in per sim via `enable_gateway_ack_version`.
-            ack_version_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
+            ack_version_floor_override: None,
             // Fail-CLOSED by default, like the two behavioural gates above and
             // unlike hash-first (#5147). See the field's rustdoc.
             broadcast_target_list_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
@@ -6358,6 +6358,8 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             node_storages.insert(label.clone(), shared_storage.clone());
+            self.final_states
+                .register(self.node_addresses.get(&label), &shared_storage);
 
             // Create MemoryEventsGen without RNG (deterministic mode)
             // Clone receiver_ch so each node gets its own subscription
@@ -6453,6 +6455,8 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             node_storages.insert(label.clone(), shared_storage.clone());
+            self.final_states
+                .register(self.node_addresses.get(&label), &shared_storage);
 
             // Create MemoryEventsGen without RNG (deterministic mode)
             // Clone receiver_ch so each node gets its own subscription

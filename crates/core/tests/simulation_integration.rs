@@ -4758,6 +4758,13 @@ fn test_crdt_convergence(
         let logs_handle = sim.event_logs_handle();
         (sim, logs_handle)
     });
+    let final_states_dbg = sim.final_state_handle();
+    if std::env::var("CRDT_DIAG_LOG").is_ok() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_ansi(false)
+            .try_init();
+    }
 
     let contract = SimOperation::create_test_contract(0x5F);
     let contract_id = *contract.key().id();
@@ -4808,6 +4815,27 @@ fn test_crdt_convergence(
 
     let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
     let resync_count = GlobalTestMetrics::resync_requests();
+    {
+        let by_store = rt.block_on(async {
+            freenet::dev_tool::check_convergence_from_logs_and_state(
+                &logs_handle,
+                &final_states_dbg,
+            )
+            .await
+        });
+        for d in &convergence.diverged {
+            eprintln!("[{}] DIAG log-based diverged: {:?}", name, d.peer_states);
+        }
+        for d in &by_store.diverged {
+            eprintln!("[{}] DIAG store-based diverged: {:?}", name, d.peer_states);
+        }
+        eprintln!(
+            "[{}] DIAG store-based converged={} diverged={}",
+            name,
+            by_store.converged.len(),
+            by_store.diverged.len()
+        );
+    }
 
     tracing::info!(
         "[{}] nodes={}, gateways={}, converged={}/{}, resyncs={}",
