@@ -329,7 +329,7 @@ impl WakeupQueue {
         let slot = self.live.get_mut(&id)?;
         match slot {
             Some(existing) if existing.will_wake(waker) => Some(None),
-            Some(_) | None => Some(std::mem::replace(slot, Some(waker.clone()))),
+            Some(_) | None => Some(slot.replace(waker.clone())),
         }
     }
 
