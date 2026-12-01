@@ -14,10 +14,12 @@
 //! the node rebuilds, so the two paths spend one budget and a join that is
 //! refused on one path and retried on the other does not get a second one.
 //!
-//! A UDP intro takes a slot before anything has validated its source, so UDP
-//! may take at most half of each window ([`udp_share`], rounded up so phase
-//! 1's 5 a second still lets UDP in). Validated native joins can use every
-//! slot UDP leaves. The total never exceeds the ramp.
+//! A UDP intro takes a slot before anything has validated its source, so,
+//! while native joins are asking for slots (one did in the last two windows),
+//! UDP may take at most half of each window ([`udp_share`], rounded up so
+//! phase 1's 5 a second still lets UDP in). Validated native joins can use
+//! every slot UDP leaves. A gateway nobody joins natively keeps the whole ramp
+//! for UDP. The total never exceeds the ramp.
 
 use std::sync::Arc;
 use std::time::Duration;
