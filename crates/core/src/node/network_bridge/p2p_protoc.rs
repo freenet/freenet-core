@@ -1339,7 +1339,7 @@ pub(crate) fn version_supports_plumtree(
 /// the current crate version; `Some(v)` means it shipped in `v`, which must
 /// equal the floor. Write the literal release tuple when shipping.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)> = None;
+pub(crate) const STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)> = Some((0, 2, 171));
 
 /// Version floor for streamed large broadcast deltas
 /// (`UpdateMsg::BroadcastToDeltaStreaming`, index 10).
