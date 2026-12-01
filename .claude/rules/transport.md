@@ -216,7 +216,7 @@ Mechanism detail: docs/architecture/transport/rules-reference.md § Shadow deman
 
 ### WHEN establishing connections
 
-- Intro rate limit 1 packet/second per source IP; gateway ramp-up 5/s for 30s, 20/s for 2min, unlimited after.
+- Intro rate limit 1 packet/second per source IP; gateway ramp-up 5/s for 30s, 20/s for 2min, unlimited after, per path (native admission has its own ramp, see the native admission rules below).
 - Send multiple intro packets (`NAT_TRAVERSAL_MAX_ATTEMPTS`, 3 s overall deadline), backoff 50ms->300ms->1s->5s; the first relay observes our address (`ObservedAddress`).
 - A failed intro `send_to` counts as a lost datagram, NOT an abort; one-shot acks fail via `SendFailed` (#5871). NEVER map a send error to `ChannelClosed`.
 - Hole-punch completion (`traverse_nat` RemoteInbound) only on a packet under this attempt's inbound session key; drop others (`handshake_unauthenticated_dropped`) WITHOUT sending.
@@ -307,7 +307,7 @@ Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN using t
 - Joiners together hold at most 1/`JOINER_SHARE_DIVISOR` of the units; the join window counts from the hub queueing the join.
 - Until the hub attaches the cap (`attach_joiner_cap`) every attempt is ignored: fails closed.
 - Order in `EndpointCore::admit`: Retry, per-address, global bucket, native restart ramp, THEN cap charge, THEN allow-set; a refusal drops the ticket and charge (`with_admission_off_no_joiner_is_charged`). The bucket is charged only once the ramp accepts (`the_ramp_is_checked_after_the_bucket`).
-- Gateway restart join ramp (`transport::ramp`, 5/s for 30 s, 20/s to 2 min, then none): the UDP path and native admission each have their OWN `RestartRamp`, not a shared budget, because UDP intros are not validated when they take a slot and would starve validated native joins. UDP's starts when its listener is built; native's starts at bind, when native admission is first enabled, and is reused by every rebuilt endpoint (never build a new one per endpoint). A gateway admitting on both paths can admit up to 2x the ramp (10/s, then 40/s). A native ramp refusal is `Refusal::ThrottledRamp` (`quic_gateway_admission_throttled_ramp`) and starts the joiner's 600 s native cooldown (`GATEWAY_NATIVE_FAILURE_COOLDOWN`), so native adoption can be delayed by up to 10 min after a restart; the fallback UDP join spends UDP's ramp.
+- Gateway restart join ramp (`transport::ramp`, 5/s for 30 s, 20/s to 2 min, then none): the UDP path and native admission each have their OWN `RestartRamp`, not a shared budget, because UDP intros are not validated when they take a slot and would starve validated native joins. UDP's starts when its listener is built; native's starts at bind and is reused by every rebuilt endpoint (never build a new one per endpoint). A gateway admitting on both paths can admit up to 2x the ramp (10/s, then 40/s). A native ramp refusal is `Refusal::ThrottledRamp` (`quic_gateway_admission_throttled_ramp`) and starts the joiner's 600 s native cooldown (`GATEWAY_NATIVE_FAILURE_COOLDOWN`), so native adoption can be delayed by up to 10 min after a restart; the fallback UDP join spends UDP's ramp.
 - Unpromoted joiners share one slice of the ingress queue (`QUIC_INGRESS_JOINER_DATAGRAMS`), not per-source or per-IP; record the slot per datagram (`joiner_slot`).
 - Never `std::mem::forget` a charge or a mark: a leaked charge shrinks the cap for the process life.
 

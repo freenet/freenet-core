@@ -634,7 +634,7 @@ NAT traversal:
   2. Use exponential backoff: 50ms → 300ms → 1s → 5s
   3. First relay observes external address (ObservedAddress msg)
   4. Rate limit: 1 intro packet/second per source IP
-  5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after
+  5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after (per path; native admission has its own ramp, see "WHEN admitting native joiners")
      (prevents thundering herd after gateway restart)
 
 Handshake send failures (#5871):
@@ -1050,7 +1050,7 @@ closed. (`driver::join_gateway` remains only as a `#[cfg(test)]` wrapper that
 closes a completed join.) Each outcome is
 counted under `quic_gateway_admission_*`: queued, queue_full, short_header,
 runt, unknown_version, not_initial, retried, throttled_address,
-throttled_global, allow_set_full, admitted, refunded, join_queue_full,
+throttled_global, throttled_ramp, allow_set_full, admitted, refunded, join_queue_full,
 handshake_failed, unproven, hello_failed, joined, handoff_full,
 stack_gone (a join that finished after a rebuild replaced its stack),
 no_connect_request, join_panicked,

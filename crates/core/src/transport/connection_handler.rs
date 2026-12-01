@@ -207,20 +207,8 @@ const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// Allows in-flight packets to drain without triggering asymmetric decryption.
 const RECENTLY_CLOSED_DURATION: Duration = Duration::from_secs(2);
 
-// Gateway connection acceptance rate limiting after restart.
-//
-// When a gateway restarts, all connected peers detect their connections are dead
-// and attempt to reconnect simultaneously ("thundering herd"). This overwhelms
-// the inbound channel buffers for inter-gateway links, triggering packet drops
-// that can cascade into a non-recovering overflow loop.
-//
-// The rate limiter gradually increases the connection acceptance rate:
-// - Phase 1 (0-30s):   max 5 new connections/second
-// - Phase 2 (30s-2m):  max 20 new connections/second
-// - Phase 3 (>2m):     unlimited
-//
-// The constants and `gw_ramp_rate` are in `super::ramp`, which also holds
-// the native path's own ramp.
+// Gateway restart join ramp: the constants, `gw_ramp_rate` and the native
+// path's own ramp are in `super::ramp`.
 
 /// Duration to keep outdated peer entries before cleanup.
 /// Peers with incompatible protocol versions are ignored for this duration.
@@ -494,7 +482,10 @@ pub(super) async fn bind_udp_listener<S: Socket>(
     // source not on the allow-set, and counters that stay 0.
     // The native path's restart join ramp starts here, at bind, and is the
     // one every rebuilt endpoint uses (`ramp::RestartRamp`).
-    let native_ramp = RestartRamp::new(RealTime::new(), quic_virtual_time.clone());
+    let native_ramp = match quic_virtual_time.clone() {
+        Some(clock) => RestartRamp::on(clock),
+        None => RestartRamp::on(RealTime::new()),
+    };
     admit_native_joins_if_on(
         quic_endpoint.as_ref(),
         is_gateway,
@@ -2562,6 +2553,9 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
 }
 
 /// Rate limiter for gateway connection acceptance after restart.
+///
+/// Removed in phase D with the UDP path; native admission has its own ramp
+/// (`super::ramp`).
 ///
 /// Prevents thundering herd when a gateway restarts and all peers reconnect
 /// simultaneously. Uses a 1-second tumbling window to count accepted connections

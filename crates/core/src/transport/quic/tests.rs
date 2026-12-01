@@ -6366,6 +6366,56 @@ fn the_endpoint_spends_the_restart_ramp_it_was_given() {
     })
 }
 
+/// A joiner refused because the node's connection cap is full gives its ramp
+/// slot back: the load it was counted for never happened.
+#[test]
+fn a_joiner_refused_for_a_full_cap_gives_its_ramp_slot_back() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-cap-ramp", net.addr(1), net.addr(2), None).await;
+        // A clock that never moves, so the ramp's window cannot reset, and no
+        // joiner cap attached, so every admitted joiner is refused for it.
+        let ramp = crate::transport::ramp::RestartRamp::with_clock(|| 0);
+        assert!(
+            pair.b
+                .enable_gateway_admission(pair.time.clone(), ramp.clone())
+        );
+        let server_peer = PeerKey::of(pair.b_keys.public()).unwrap();
+        let tls = pair
+            .a
+            .identity
+            .client_tls_for(&server_peer, config::Alpn::Native)
+            .unwrap();
+        let client_config = pair.a.client_config(Arc::new(tls));
+        let (a, b, b_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.time.clone(),
+        );
+        drive(&pair.time, Duration::from_secs(60), async move {
+            let dial = time.timeout(Duration::from_secs(10), async move {
+                a.connect_with(b_addr, client_config, server_peer).await
+            });
+            let accept = time.timeout(
+                Duration::from_secs(10),
+                async move { b.accept_attempt().await },
+            );
+            tokio::join!(dial, accept)
+        })
+        .await;
+        assert!(
+            pair.b.admission.get().expect("enabled").decisions.tracked() == 0,
+            "no admission was kept"
+        );
+        for _ in 0..5 {
+            ramp.try_admit().expect("every slot is free again");
+        }
+        assert!(ramp.try_admit().is_err());
+    })
+}
+
 /// A gateway's first endpoint and the one the node rebuilds after it dies
 /// spend the same native restart ramp: not a new one, which would restart it.
 #[test]

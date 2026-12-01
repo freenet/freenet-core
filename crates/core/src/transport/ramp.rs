@@ -6,11 +6,11 @@
 //! - phase 2 (30 s-2 min): at most 20 per second
 //! - phase 3 (after 2 min): no ramp limit
 //!
-//! Each join path has its own [`RestartRamp`]: the UDP path's is the
+//! Each join path has its own ramp: the UDP path's is the
 //! `GatewayConnectionRateLimiter` in `connection_handler`, which starts when
-//! the UDP listener is built; native admission's (`quic::admission`) starts
-//! when native admission is first enabled at bind and is reused by every
-//! endpoint the node rebuilds. A gateway that admits joins on both paths can
+//! the UDP listener is built; native admission's (`quic::admission`) is a
+//! [`RestartRamp`] that starts at bind and is reused by every endpoint the
+//! node rebuilds. A gateway that admits joins on both paths can
 //! therefore admit up to twice the ramp (10 per second, then 40) during the
 //! ramp. The two paths do not share a budget on purpose: one path's joins
 //! (UDP intros are not validated when they take a slot) could otherwise use
@@ -22,7 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::simulation::{TimeSource, VirtualTime};
+use crate::simulation::TimeSource;
 
 pub(crate) const GW_RAMP_PHASE1_DURATION: Duration = Duration::from_secs(30);
 pub(crate) const GW_RAMP_PHASE2_DURATION: Duration = Duration::from_secs(120);
@@ -66,22 +66,12 @@ pub(crate) struct RestartRamp {
 }
 
 impl RestartRamp {
-    /// A ramp starting now, on the larger of the real clock's elapsed time
-    /// and `virtual_clock`'s (when a simulation registered one), so it
-    /// advances with whichever clock the run is driven on. Both are
-    /// monotonic, so the larger is too. In production there is no virtual
-    /// clock and this is real elapsed time.
-    pub(crate) fn new<T: TimeSource>(real: T, virtual_clock: Option<VirtualTime>) -> Arc<Self> {
-        let real_start = real.now_nanos();
-        let virtual_start = virtual_clock.as_ref().map(VirtualTime::now_nanos);
-        Self::with_clock(move || {
-            let real_elapsed = real.now_nanos().saturating_sub(real_start);
-            let virtual_elapsed = match (&virtual_clock, virtual_start) {
-                (Some(clock), Some(start)) => clock.now_nanos().saturating_sub(start),
-                _ => 0,
-            };
-            real_elapsed.max(virtual_elapsed)
-        })
+    /// A ramp starting now that reads only `clock`: native admission's, so
+    /// that when a simulation drives it on `VirtualTime` the ramp follows that
+    /// clock alone, as `Admission` does, and a seeded run repeats.
+    pub(crate) fn on<T: TimeSource>(clock: T) -> Arc<Self> {
+        let start = clock.now_nanos();
+        Self::with_clock(move || clock.now_nanos().saturating_sub(start))
     }
 
     /// A ramp whose elapsed time (nanoseconds since it started) is read from
@@ -136,6 +126,7 @@ impl RestartRamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simulation::VirtualTime;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const SECOND: u64 = 1_000_000_000;
@@ -173,6 +164,21 @@ mod tests {
         assert_eq!(at_30s, 150, "first 30 seconds");
         assert_eq!(at_120s, 1950, "first 2 minutes");
         assert_eq!(admitted - at_120s, 101 * 40, "no ramp limit afterwards");
+    }
+
+    /// A ramp on a virtual clock follows that clock alone: wall time passing
+    /// does not reset its window, and virtual time passing does.
+    #[test]
+    fn a_ramp_on_a_virtual_clock_ignores_wall_time() {
+        let clock = VirtualTime::new();
+        let ramp = RestartRamp::on(clock.clone());
+        for _ in 0..5 {
+            ramp.try_admit().expect("slot");
+        }
+        std::thread::sleep(Duration::from_millis(1_100));
+        assert!(ramp.try_admit().is_err(), "wall time did not move it");
+        clock.advance(Duration::from_secs(1));
+        assert!(ramp.try_admit().is_ok(), "virtual time did");
     }
 
     #[test]

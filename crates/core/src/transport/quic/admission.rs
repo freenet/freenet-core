@@ -34,7 +34,7 @@
 //!    (`connection_handler::ASYM_DECRYPTION_RATE_LIMIT`).
 //! 4. At most [`GLOBAL_RATE_PER_SEC`] validated attempts per second for the
 //!    node, a token bucket of one second's worth.
-//! 5. In the first two minutes after native admission was enabled, at most
+//! 5. In the first two minutes after bind, at most
 //!    the gateway restart join ramp's rate (5 a second for 30 s, then 20;
 //!    [`crate::transport::ramp`], which also says how it relates to the UDP
 //!    path's own ramp). Checked last, and the bucket is charged only once it
@@ -251,8 +251,8 @@ pub(crate) enum Refusal {
     ThrottledAddress,
     /// Ignore: the node's rate is spent.
     ThrottledGlobal,
-    /// Ignore: the gateway restart join ramp has no slot left this second
-    /// (only in the first two minutes after the gateway started).
+    /// Ignore: the native restart join ramp has no slot left this second
+    /// (only in the first two minutes after bind).
     ThrottledRamp,
 }
 
@@ -600,6 +600,39 @@ pub(in crate::transport::quic) mod tests {
                 "enable_gateway_admission called outside the gate"
             );
         }
+    }
+
+    /// The native ramp is built in `bind_udp_listener`, directly before the
+    /// first native-admission enable (so it starts at bind, not at node
+    /// build), and the accept loop records the ramp refusal's own outcome.
+    #[test]
+    fn the_native_ramp_starts_at_bind_and_its_refusal_is_counted() {
+        let handler = include_str!("../connection_handler.rs");
+        let built = handler
+            .find("let native_ramp = match")
+            .expect("the native ramp is built in connection_handler");
+        let enable = handler
+            .find("admit_native_joins_if_on(\n        quic_endpoint.as_ref(),")
+            .expect("the first admission enable");
+        let after_ramp = built + handler[built..].find("};").expect("end of the statement") + 2;
+        let between: String = handler[after_ramp..enable]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        assert!(
+            between.trim().is_empty(),
+            "nothing but comments between the ramp and the first enable: {between}"
+        );
+        assert_eq!(handler.matches("let native_ramp = match").count(), 1);
+        let quic = include_str!("../quic.rs");
+        let arm = quic
+            .find("admission::Refusal::ThrottledRamp)")
+            .expect("the accept loop handles a ramp refusal");
+        assert!(
+            quic[arm..(arm + 300).min(quic.len())]
+                .contains("record_gateway_admission(refusal.outcome())"),
+            "a ramp refusal is counted under its own outcome"
+        );
     }
 
     /// An admitted joiner's key is read only after its handshake completed:
