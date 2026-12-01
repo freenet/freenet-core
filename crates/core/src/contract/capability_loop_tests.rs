@@ -251,6 +251,21 @@ async fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out waiting for: {label}");
 }
 
+/// Advance the paused clock in 100 ms steps until `cond` holds, then stop at
+/// that instant. For a wake-up's FIRST fire, which lands at a random point in
+/// 5s..65s: a fixed sleep long enough to cover the latest draw also runs the
+/// SECOND fire (at least 60s after the first) whenever the first draw was
+/// early, which makes an exact count of runs fail about 1 time in 400.
+async fn advance_until(label: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..700 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out advancing the clock for: {label}");
+}
+
 #[allow(clippy::wildcard_enum_match_arm)]
 fn answer(event: ContractHandlerEvent) -> Result<Vec<OutboundDelegateMsg>, String> {
     match event {
@@ -1351,10 +1366,6 @@ async fn a_sub_floor_interval_fires_no_faster_than_the_floor() {
 /// grant re-arms it.
 #[tokio::test(start_paused = true)]
 async fn revoking_stops_wakeups_and_a_new_grant_rearms_them() {
-    // Fixed jitter draws: the counts below assume the first fire lands inside
-    // 66 s and the next ones at least 60 s apart, true for any draw but the
-    // exact-count assertions are easier to trust with a fixed one.
-    let _seed = crate::config::GlobalRng::seed_guard(0x5eed_0001);
     let caps = paused_caps(BudgetLimits::default());
     let key = granted_with_wakeups(&caps, &[("hb", 60)], b"p", 42);
     let lp = start(
@@ -1364,7 +1375,7 @@ async fn revoking_stops_wakeups_and_a_new_grant_rearms_them() {
         CapabilityPrompter::answering(None),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the first wake-up", || !lp.wakeup_runs().is_empty()).await;
     lp.sync().await;
     assert_eq!(lp.wakeup_runs().len(), 1);
 
@@ -1383,7 +1394,7 @@ async fn revoking_stops_wakeups_and_a_new_grant_rearms_them() {
         },
         true,
     );
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the re-armed wake-up", || lp.wakeup_runs().len() == 2).await;
     lp.sync().await;
     assert_eq!(lp.wakeup_runs().len(), 2, "re-armed by the grant");
 }
@@ -1466,7 +1477,7 @@ async fn wakeups_are_rearmed_at_node_start() {
         CapabilityPrompter::answering(None),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the wake-up", || !lp.wakeup_runs().is_empty()).await;
     lp.sync().await;
     assert_eq!(lp.wakeup_runs(), vec![(key, b"p".to_vec())]);
 }
@@ -1521,7 +1532,7 @@ async fn a_record_written_without_wakeups_is_refreshed_from_the_code_at_start() 
         vec![(key.clone(), full_code)],
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the wake-up", || !lp.wakeup_runs().is_empty()).await;
     lp.sync().await;
     assert_eq!(lp.wakeup_runs(), vec![(key, b"p".to_vec())]);
 }
@@ -1564,7 +1575,7 @@ async fn a_wakeup_run_can_update_a_contract_and_message_a_delegate() {
         CapabilityPrompter::answering(None),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the wake-up", || !lp.wakeup_runs().is_empty()).await;
     lp.sync().await;
     wait_until("the hop and the wake-up's follow-up run", || {
         lp.observations.lock().unwrap().len() >= 3
@@ -1701,7 +1712,7 @@ async fn a_hop_from_a_background_run_does_no_unbudgeted_network_work() {
         CapabilityPrompter::answering(None),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the wake-up run", || !lp.wakeup_runs().is_empty()).await;
     lp.sync().await;
     wait_until("the wake-up run's last leg", || {
         lp.observations.lock().unwrap().len() >= 4
@@ -1973,11 +1984,6 @@ fn rearming_a_scheduled_wakeup_at_the_cap_is_not_a_refusal() {
 /// schedule: once the store reads again, the delegate is woken again.
 #[tokio::test(start_paused = true)]
 async fn a_storage_error_at_fire_time_skips_the_fire_but_keeps_the_schedule() {
-    // The first fire lands at a random point in [5 s, 65 s) after start-up, so
-    // with an unseeded RNG a second fire falls inside the 66 s window for
-    // about one draw in sixty and the exact count below fails (#6365). Pin the
-    // draws, as `revoking_stops_wakeups_and_a_new_grant_rearms_them` does.
-    let _seed = crate::config::GlobalRng::seed_guard(0x5eed_0001);
     let storage = Arc::new(super::delegate_capabilities::FlakyCapabilityStorage::default());
     let caps = DelegateCapabilities::with_time_source(
         storage.clone(),
@@ -1993,7 +1999,10 @@ async fn a_storage_error_at_fire_time_skips_the_fire_but_keeps_the_schedule() {
     )
     .await;
     storage.fail_records.store(true, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(66)).await;
+    advance_until("the unreadable fire", || {
+        caps.stats.wakeups_storage_error.load(Ordering::Relaxed) >= 1
+    })
+    .await;
     lp.sync().await;
     assert!(lp.wakeup_runs().is_empty());
     assert_eq!(caps.stats.wakeups_storage_error.load(Ordering::Relaxed), 1);

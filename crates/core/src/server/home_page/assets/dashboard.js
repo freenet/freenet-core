@@ -979,6 +979,7 @@ function createRefreshScheduler(deps) {
      (a no-op) and then kick off a second .finally(scheduleRefresh) chain,
      breaking the "one fetch at a time" invariant. */
   var refreshInFlight = false;
+  var refreshQueued = false;
 
   function currentRefreshInterval() {
     return deps.isHidden() ? HIDDEN_REFRESH_MS : VISIBLE_REFRESH_MS;
@@ -992,9 +993,23 @@ function createRefreshScheduler(deps) {
       return Promise.resolve();
     }
     refreshInFlight = true;
-    return deps.refresh().finally(function () {
-      refreshInFlight = false;
-    });
+    return deps.refresh().then(
+      function () {
+        refreshInFlight = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          return refreshDashboard();
+        }
+      },
+      function (err) {
+        refreshInFlight = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          return refreshDashboard();
+        }
+        throw err;
+      },
+    );
   }
 
   function scheduleRefresh() {
@@ -1006,6 +1021,21 @@ function createRefreshScheduler(deps) {
       refreshTimer = null;
       refreshDashboard().finally(scheduleRefresh);
     }, currentRefreshInterval());
+  }
+
+  /* Trigger an immediate refresh after a user mutation (e.g. changing the
+     upload limit). Coordinates with refreshInFlight so a stale pre-mutation
+     fetch already in progress queues a fresh follow-up instead of racing. */
+  function refreshNow() {
+    if (refreshTimer !== null) {
+      deps.clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return Promise.resolve();
+    }
+    return refreshDashboard().finally(scheduleRefresh);
   }
 
   /* When the tab regains visibility, refresh right away instead of waiting
@@ -1027,9 +1057,55 @@ function createRefreshScheduler(deps) {
   return {
     scheduleRefresh: scheduleRefresh,
     onVisibilityChange: onVisibilityChange,
+    refreshNow: refreshNow,
   };
 }
 /* refresh-scheduler:END */
+
+/* bandwidth-control:BEGIN */
+var BW_MIN_BYTES_PER_SEC = 10000;
+var BW_MAX_BYTES_PER_SEC = 10000000000;
+
+function formatCustomSpeedInput(currentBytes) {
+  if (!Number.isFinite(currentBytes) || currentBytes <= 0) {
+    return { value: '', unit: '1000000' };
+  }
+  if (currentBytes >= 1000000 && currentBytes % 10000 === 0) {
+    return {
+      value: String(Number((currentBytes / 1000000).toFixed(2))),
+      unit: '1000000',
+    };
+  }
+  return {
+    value: String(Number((currentBytes / 1000).toFixed(3))),
+    unit: '1000',
+  };
+}
+
+function parseCustomSpeedInput(rawValue, unitMultiplier) {
+  var raw = Number(rawValue);
+  var mult = Number(unitMultiplier);
+  if (
+    !Number.isFinite(raw) ||
+    raw <= 0 ||
+    !Number.isFinite(mult) ||
+    mult <= 0
+  ) {
+    return { ok: false, error: 'Enter a positive speed.' };
+  }
+  var bytesPerSec = Math.round(raw * mult);
+  if (
+    bytesPerSec < BW_MIN_BYTES_PER_SEC ||
+    bytesPerSec > BW_MAX_BYTES_PER_SEC
+  ) {
+    return {
+      ok: false,
+      error: 'Speed must be between 10 KB/s and 10 GB/s.',
+    };
+  }
+  return { ok: true, bytesPerSec: bytesPerSec };
+}
+/* bandwidth-control:END */
 
 document.addEventListener('DOMContentLoaded', function () {
   /* Reads the EFFECTIVE theme, not the attribute: with no explicit choice the
@@ -1080,10 +1156,165 @@ document.addEventListener('DOMContentLoaded', function () {
       }
     });
   }
+  var bwUpdateInFlight = false;
+  var bwPostInFlight = false;
+
+  function setBwInlineStatus(text, isError) {
+    var el = document.getElementById('bw-cap-status');
+    if (!el) return;
+    el.textContent = text || '';
+    if (isError) {
+      el.classList.add('error');
+    } else {
+      el.classList.remove('error');
+    }
+  }
+
+  function setBwModalStatus(text, isError) {
+    var el = document.getElementById('bw-custom-status');
+    if (!el) return;
+    el.textContent = text || '';
+    if (isError) {
+      el.classList.add('error');
+    } else {
+      el.classList.remove('error');
+    }
+  }
+
+  function setBwPresetsDisabled(disabled) {
+    document.querySelectorAll('.bw-preset').forEach(function (btn) {
+      btn.disabled = disabled;
+    });
+  }
+
+  function postBandwidthLimit(bytesPerSec) {
+    return fetch('/v1/config/bandwidth-limit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        upload_cap_bytes_per_sec: bytesPerSec === 0 ? null : bytesPerSec,
+      }),
+    }).then(function (resp) {
+      if (resp.ok) return resp.json();
+      return resp.text().then(function (msg) {
+        throw new Error(msg || 'Failed to update upload limit');
+      });
+    });
+  }
+
+  function applyBandwidthPreset(bytesPerSec) {
+    if (bwUpdateInFlight) return;
+    bwUpdateInFlight = true;
+    bwPostInFlight = true;
+    setBwPresetsDisabled(true);
+    setBwInlineStatus('Saving...', false);
+    postBandwidthLimit(bytesPerSec)
+      .then(function () {
+        bwPostInFlight = false;
+        setBwInlineStatus('', false);
+        showToast(
+          bytesPerSec === 0 ? 'Upload limit removed' : 'Upload limit updated',
+        );
+        return refreshScheduler.refreshNow();
+      })
+      .catch(function (err) {
+        bwPostInFlight = false;
+        setBwInlineStatus(err.message || 'Update failed', true);
+        showToast(err.message || 'Failed to update upload limit', {
+          error: true,
+        });
+      })
+      .finally(function () {
+        bwPostInFlight = false;
+        bwUpdateInFlight = false;
+        setBwPresetsDisabled(false);
+      });
+  }
+
+  function openBwCustomModal(currentBytes) {
+    var modal = document.getElementById('bw-custom-modal');
+    var input = document.getElementById('bw-custom-value');
+    var unit = document.getElementById('bw-custom-unit');
+    if (!modal || !input || !unit) return;
+    setBwModalStatus('', false);
+    var formatted = formatCustomSpeedInput(currentBytes);
+    unit.value = formatted.unit;
+    input.value = formatted.value;
+    modal.hidden = false;
+    input.focus();
+  }
+
+  function closeBwCustomModal() {
+    if (bwUpdateInFlight) return;
+    var modal = document.getElementById('bw-custom-modal');
+    if (modal) modal.hidden = true;
+    var trigger = document.querySelector('.bw-custom-open-btn');
+    if (trigger && typeof trigger.focus === 'function') trigger.focus();
+  }
+
+  function submitBwCustomModal() {
+    if (bwUpdateInFlight) return;
+    var input = document.getElementById('bw-custom-value');
+    var unit = document.getElementById('bw-custom-unit');
+    var submitBtn = document.getElementById('bw-custom-submit');
+    var cancelBtn = document.getElementById('bw-custom-cancel');
+    if (!input || !unit) return;
+    var parsed = parseCustomSpeedInput(input.value, unit.value);
+    if (!parsed.ok) {
+      setBwModalStatus(parsed.error, true);
+      return;
+    }
+    bwUpdateInFlight = true;
+    if (submitBtn) submitBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    setBwModalStatus('Saving...', false);
+    postBandwidthLimit(parsed.bytesPerSec)
+      .then(function () {
+        bwUpdateInFlight = false;
+        closeBwCustomModal();
+        showToast('Upload limit updated');
+        return refreshScheduler.refreshNow();
+      })
+      .catch(function (err) {
+        setBwModalStatus(err.message || 'Update failed', true);
+      })
+      .finally(function () {
+        bwUpdateInFlight = false;
+        if (submitBtn) submitBtn.disabled = false;
+        if (cancelBtn) cancelBtn.disabled = false;
+      });
+  }
+
+  var bwCustomCancel = document.getElementById('bw-custom-cancel');
+  if (bwCustomCancel) {
+    bwCustomCancel.addEventListener('click', closeBwCustomModal);
+  }
+  var bwCustomSubmit = document.getElementById('bw-custom-submit');
+  if (bwCustomSubmit) {
+    bwCustomSubmit.addEventListener('click', submitBwCustomModal);
+  }
+  var bwCustomOverlay = document.getElementById('bw-custom-modal');
+  if (bwCustomOverlay) {
+    bwCustomOverlay.addEventListener('click', function (ev) {
+      if (ev.target === bwCustomOverlay) closeBwCustomModal();
+    });
+  }
+  var bwCustomInput = document.getElementById('bw-custom-value');
+  if (bwCustomInput) {
+    bwCustomInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitBwCustomModal();
+      }
+    });
+  }
+
   document.addEventListener('keydown', function (ev) {
     if (ev.key !== 'Escape') return;
     var modal = document.getElementById('import-modal');
     if (modal && !modal.hidden) closeImportModal();
+    var bwModal = document.getElementById('bw-custom-modal');
+    if (bwModal && !bwModal.hidden) closeBwCustomModal();
   });
 
   /* Delegated click handler \u2014 survives <main> innerHTML swaps from auto-refresh,
@@ -1100,6 +1331,24 @@ document.addEventListener('DOMContentLoaded', function () {
     if (importOpen) {
       ev.preventDefault();
       openImportModal();
+      return;
+    }
+    var bwCustomOpen =
+      ev.target.closest && ev.target.closest('.bw-custom-open-btn');
+    if (bwCustomOpen) {
+      ev.preventDefault();
+      var currentAttr = Number(bwCustomOpen.getAttribute('data-bw-current'));
+      openBwCustomModal(Number.isFinite(currentAttr) ? currentAttr : 0);
+      return;
+    }
+    var bwPreset =
+      ev.target.closest && ev.target.closest('.bw-preset[data-bw-cap]');
+    if (bwPreset) {
+      ev.preventDefault();
+      var capAttr = Number(bwPreset.getAttribute('data-bw-cap'));
+      if (Number.isFinite(capAttr) && capAttr >= 0) {
+        applyBandwidthPreset(capAttr);
+      }
       return;
     }
     /* Same reason as the import button: the filter controls live inside
@@ -1225,6 +1474,10 @@ document.addEventListener('DOMContentLoaded', function () {
         restoreTab();
         restoreSort();
         restoreTableFilters(focusBeforeSwap);
+        if (bwPostInFlight) {
+          setBwPresetsDisabled(true);
+          setBwInlineStatus('Saving...', false);
+        }
         /* Re-check the live runtime version so the stale-assets banner
                  appears (or clears) if the serving process changes while the
                  page stays open. The banner's data-asset-version stays anchored

@@ -44,6 +44,77 @@ use crate::transport::TRANSPORT_METRICS;
 
 use super::{EventKind, NetEventLog, NetEventRegister, NetLogMessage};
 
+/// Shared cell holding the external address this node has learned, written by
+/// `ConnectionManager` whenever its own address is set or changed and read by
+/// every [`TelemetryPeerId`] derived from the same `NodeConfig`. Per node, never
+/// a process global: simulations run many nodes in one process.
+pub(crate) type TelemetryAddrCell = Arc<parking_lot::RwLock<Option<std::net::SocketAddr>>>;
+
+/// This node's own peer id as a telemetry attribution string
+/// (`{public key}@{address}`), read at EMIT time.
+///
+/// A non-gateway node does not know its external address at startup, so the
+/// address falls back to the listener address (`0.0.0.0:<port>`) until the
+/// node joins and learns it. A string computed once at startup would tag every
+/// event from such a node with the listener address forever, and
+/// `Location::from_address` of an unspecified IP hashes only the port, so the
+/// location derived from it is meaningless. Cloning is cheap and all clones see
+/// the same updates.
+///
+/// One-shot startup events (`auto_update_state`, `quic_breaker_start`) fire
+/// before the node can have joined, so they carry the listener-address id; that
+/// is the id the node had when they happened.
+#[derive(Clone, Debug)]
+pub struct TelemetryPeerId(PeerIdSource);
+
+#[derive(Clone, Debug)]
+enum PeerIdSource {
+    Live {
+        key: crate::transport::TransportPublicKey,
+        fallback_addr: std::net::SocketAddr,
+        learned_addr: TelemetryAddrCell,
+    },
+    #[cfg(test)]
+    Fixed(Arc<str>),
+}
+
+impl TelemetryPeerId {
+    pub(crate) fn new(
+        key: crate::transport::TransportPublicKey,
+        fallback_addr: std::net::SocketAddr,
+        learned_addr: TelemetryAddrCell,
+    ) -> Self {
+        Self(PeerIdSource::Live {
+            key,
+            fallback_addr,
+            learned_addr,
+        })
+    }
+
+    /// A handle that always returns `id`.
+    #[cfg(test)]
+    pub(crate) fn fixed(id: &str) -> Self {
+        Self(PeerIdSource::Fixed(Arc::from(id)))
+    }
+
+    /// The current id. Same `Display` format as `PeerId`, which the collector
+    /// and dashboard parse.
+    pub fn get(&self) -> String {
+        match &self.0 {
+            PeerIdSource::Live {
+                key,
+                fallback_addr,
+                learned_addr,
+            } => {
+                let addr = (*learned_addr.read()).unwrap_or(*fallback_addr);
+                crate::node::PeerId::new(key.clone(), addr).to_string()
+            }
+            #[cfg(test)]
+            PeerIdSource::Fixed(id) => id.to_string(),
+        }
+    }
+}
+
 /// Global telemetry sender for standalone event emission from contexts
 /// that don't have access to a `NetEventRegister` (e.g., background tasks
 /// like subscription renewal and interest sweep).
@@ -814,11 +885,10 @@ pub struct TelemetryReporter {
     /// without a `NetLogMessage` carrying one (timeouts, transfer
     /// events, transport snapshots). Without it those events carry an
     /// empty `peer_id` and cannot be attributed to a sender in the
-    /// collector (#4345 observability gap). The address portion is
-    /// best-effort for non-gateway nodes (listener fallback until
-    /// external-address discovery — same caveat as the shadow-RTT
-    /// events, see `p2p_impl.rs` and #4294).
-    local_peer_id: String,
+    /// collector (#4345 observability gap). Read at emit time, so the
+    /// address portion follows the node's external address once it is
+    /// learned (listener fallback only until then).
+    local_peer_id: TelemetryPeerId,
 }
 
 #[allow(dead_code)]
@@ -1008,7 +1078,7 @@ impl TelemetryReporter {
     /// or in a test build/harness (`cfg(test)` / running under a cargo
     /// `deps/` harness — see `running_under_cargo_test` and
     /// `telemetry_suppression_reason`).
-    pub fn new(config: &TelemetryConfig, local_peer_id: String) -> Option<Self> {
+    pub fn new(config: &TelemetryConfig, local_peer_id: TelemetryPeerId) -> Option<Self> {
         // The suppression decision lives in the pure `telemetry_suppression_reason`
         // so it can be unit-tested for both a production release binary (must NOT
         // suppress) and every test/sim path (must suppress). See that function for
@@ -1180,7 +1250,7 @@ impl NetEventRegister for TelemetryReporter {
         let sender = self.sender.clone();
         let metrics = self.metrics.clone();
         let op_type = op_type.to_string();
-        let local_peer_id = self.local_peer_id.clone();
+        let local_peer_id = self.local_peer_id.get();
         async move {
             let event = TelemetryEvent {
                 timestamp: current_timestamp_ms(),
@@ -1217,7 +1287,7 @@ struct TelemetryWorker {
     /// Receiver for per-transfer telemetry events from transport layer
     transfer_event_receiver: mpsc::Receiver<super::TransferEvent>,
     /// This node's own peer id — see `TelemetryReporter::local_peer_id`.
-    local_peer_id: String,
+    local_peer_id: TelemetryPeerId,
     /// Batch ticks counted since startup, used to throttle
     /// `resource_utilization` emits to one per
     /// [`RESOURCE_TELEMETRY_BATCH_INTERVAL`] ticks (~60s). Advanced by
@@ -1235,7 +1305,7 @@ impl TelemetryWorker {
         receiver: mpsc::Receiver<TelemetryCommand>,
         transport_snapshot_interval_secs: u64,
         transfer_event_receiver: mpsc::Receiver<super::TransferEvent>,
-        local_peer_id: String,
+        local_peer_id: TelemetryPeerId,
         metrics: Arc<TelemetryLocalMetrics>,
     ) -> Self {
         let (_network_efficiency_sender, network_efficiency_receiver) = mpsc::channel(1);
@@ -1257,7 +1327,7 @@ impl TelemetryWorker {
         network_efficiency_receiver: mpsc::Receiver<TelemetryCommand>,
         transport_snapshot_interval_secs: u64,
         transfer_event_receiver: mpsc::Receiver<super::TransferEvent>,
-        local_peer_id: String,
+        local_peer_id: TelemetryPeerId,
         metrics: Arc<TelemetryLocalMetrics>,
     ) -> Self {
         Self::new_inner(
@@ -1280,7 +1350,7 @@ impl TelemetryWorker {
         network_efficiency_channel_open: bool,
         transport_snapshot_interval_secs: u64,
         transfer_event_receiver: mpsc::Receiver<super::TransferEvent>,
-        local_peer_id: String,
+        local_peer_id: TelemetryPeerId,
         metrics: Arc<TelemetryLocalMetrics>,
     ) -> Self {
         Self {
@@ -1314,7 +1384,7 @@ impl TelemetryWorker {
     ) -> TelemetryEvent {
         TelemetryEvent {
             timestamp: current_timestamp_ms(),
-            peer_id: self.local_peer_id.clone(),
+            peer_id: self.local_peer_id.get(),
             transaction_id: String::new(), // Not tied to a transaction
             event_type: "transport_snapshot".to_string(),
             event_data: snapshot.upload_json().unwrap_or_else(|error| {
@@ -1338,7 +1408,7 @@ impl TelemetryWorker {
     fn resource_utilization_telemetry(&self) -> TelemetryEvent {
         TelemetryEvent {
             timestamp: current_timestamp_ms(),
-            peer_id: self.local_peer_id.clone(),
+            peer_id: self.local_peer_id.get(),
             transaction_id: String::new(), // Node-wide, not tied to a transaction.
             event_type: "resource_utilization".to_string(),
             event_data: crate::node::resource_metrics::sample().to_telemetry_value(),
@@ -1377,7 +1447,7 @@ impl TelemetryWorker {
         };
         TelemetryEvent {
             timestamp: current_timestamp_ms(),
-            peer_id: self.local_peer_id.clone(),
+            peer_id: self.local_peer_id.get(),
             transaction_id: String::new(), // Not available at transport layer
             event_type: event_type.to_string(),
             event_data: event_kind_to_json(&super::EventKind::Transfer(transfer_event)),
@@ -4320,6 +4390,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "hosting_cost_evictions_total".to_string(),
                     serde_json::json!(snapshot.hosting_cost_evictions_total),
                 );
+                obj.insert(
+                    "hosting_idle_ttl_evictions_total".to_string(),
+                    serde_json::json!(snapshot.hosting_idle_ttl_evictions_total),
+                );
                 // Local notification-delivery outcomes (#4681). These replace a
                 // diagnostic that #5040 had to remove: the no-local-subscriber
                 // case cannot be logged per occurrence (22k lines/day) and its
@@ -4751,7 +4825,11 @@ mod tests {
     #[test]
     fn telemetry_reporter_suppressed_in_test_build() {
         assert!(
-            TelemetryReporter::new(&prod_like_config(), "peer-under-test".to_string()).is_none(),
+            TelemetryReporter::new(
+                &prod_like_config(),
+                TelemetryPeerId::fixed("peer-under-test")
+            )
+            .is_none(),
             "test builds must not ship telemetry to the production collector (#4366)"
         );
     }
@@ -5450,6 +5528,20 @@ mod tests {
         assert_eq!(
             json["hosting_cost_evictions_total"], 58,
             "hosting_cost_evictions_total must reach the OTLP body"
+        );
+    }
+
+    #[test]
+    fn router_snapshot_json_includes_idle_ttl_evictions_gauge() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.hosting_idle_ttl_evictions_total = Some(19);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["hosting_idle_ttl_evictions_total"], 19,
+            "hosting_idle_ttl_evictions_total must reach the OTLP body"
         );
     }
 
@@ -6458,7 +6550,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "snapshot-peer-id".to_string(),
+            TelemetryPeerId::fixed("snapshot-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
         );
         let snapshot = crate::transport::metrics::TransportSnapshot::default();
@@ -6523,6 +6615,82 @@ mod tests {
         );
     }
 
+    /// A non-gateway node starts with the listener address in its id and
+    /// learns its external address after joining. Events emitted afterwards
+    /// must carry the learned address, not the startup snapshot (each such
+    /// node used to appear in telemetry under two ids and locations). Asserts
+    /// on the emitted events, driven through the real `NodeConfig` ->
+    /// `ConnectionManager` wiring.
+    #[tokio::test]
+    async fn test_emitted_peer_id_follows_learned_external_address() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("telemetry-peer-id-refresh".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        // Non-gateway, address not yet known: the id falls back to the listener.
+        node_config.own_addr = None;
+        node_config.network_listener_ip = "0.0.0.0".parse().unwrap();
+        node_config.network_listener_port = 60639;
+        let cm = crate::ring::ConnectionManager::new(&node_config);
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (_transfer_tx, transfer_rx) = mpsc::channel(1);
+        let worker = TelemetryWorker::new(
+            "http://localhost:4318".to_string(),
+            cmd_rx,
+            0,
+            transfer_rx,
+            node_config.local_peer_id(),
+            Arc::new(TelemetryLocalMetrics::default()),
+        );
+        let snapshot = crate::transport::metrics::TransportSnapshot::default();
+
+        let before = worker.snapshot_to_telemetry(&snapshot).peer_id;
+        assert!(
+            before.contains("@0.0.0.0:60639 "),
+            "before joining the id carries the listener address: {before}"
+        );
+
+        let external: std::net::SocketAddr = "203.0.113.7:41000".parse().unwrap();
+        // `try_set_own_addr` writes the process-global external address, which
+        // other tests assert on; hold the shared lock (#4918).
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(external);
+        }
+        let snapshot_id = worker.snapshot_to_telemetry(&snapshot).peer_id;
+        let resource_id = worker.resource_utilization_telemetry().peer_id;
+        for id in [&snapshot_id, &resource_id] {
+            assert!(
+                id.contains("@203.0.113.7:41000 "),
+                "after the external address is learned emitted events must carry it: {id}"
+            );
+        }
+        // Same Display format as `PeerId`; only the address part changes.
+        assert_eq!(
+            before.split('@').next(),
+            snapshot_id.split('@').next(),
+            "the public key part is unchanged"
+        );
+
+        let changed: std::net::SocketAddr = "198.51.100.9:42000".parse().unwrap();
+        cm.set_own_addr_local_for_test(changed);
+        assert!(
+            worker
+                .snapshot_to_telemetry(&snapshot)
+                .peer_id
+                .contains("@198.51.100.9:42000 "),
+            "a later address change must also be followed"
+        );
+    }
+
     #[test]
     fn test_resource_utilization_carries_local_peer_id() {
         // #4642 A1: node self-resource-utilization events must be attributed
@@ -6538,7 +6706,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "resource-peer-id".to_string(),
+            TelemetryPeerId::fixed("resource-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
         );
         let event = worker.resource_utilization_telemetry();
@@ -6589,7 +6757,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "cadence-peer-id".to_string(),
+            TelemetryPeerId::fixed("cadence-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
         );
 
@@ -6637,7 +6805,7 @@ mod tests {
             sender,
             network_efficiency_sender,
             metrics,
-            local_peer_id: "timeout-peer-id".to_string(),
+            local_peer_id: TelemetryPeerId::fixed("timeout-peer-id"),
         };
         let tx = Transaction::new::<GetMsg>();
         reporter
@@ -6698,7 +6866,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "test-local-peer-id".to_string(),
+            TelemetryPeerId::fixed("test-local-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
         );
         let event = worker.transfer_event_to_telemetry(crate::tracing::TransferEvent::Failed {
@@ -7181,7 +7349,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "rate-limit-test-peer".to_string(),
+            TelemetryPeerId::fixed("rate-limit-test-peer"),
             Arc::new(TelemetryLocalMetrics::default()),
         )
     }
@@ -7369,7 +7537,7 @@ mod tests {
             sender,
             network_efficiency_sender,
             metrics: Arc::new(TelemetryLocalMetrics::default()),
-            local_peer_id: "test-peer".to_string(),
+            local_peer_id: TelemetryPeerId::fixed("test-peer"),
         };
         reporter
             .register_events(Either::Left(NetEventLog {
@@ -7416,7 +7584,7 @@ mod tests {
             sender,
             network_efficiency_sender,
             metrics: Arc::clone(&metrics),
-            local_peer_id: "test-peer".to_string(),
+            local_peer_id: TelemetryPeerId::fixed("test-peer"),
         };
         reporter
             .register_events(Either::Left(NetEventLog {
@@ -7954,7 +8122,7 @@ mod tests {
             sender,
             network_efficiency_sender,
             metrics: metrics.clone(),
-            local_peer_id: "test-peer".to_string(),
+            local_peer_id: TelemetryPeerId::fixed("test-peer"),
         };
 
         let mut event = test_network_efficiency_event(1);

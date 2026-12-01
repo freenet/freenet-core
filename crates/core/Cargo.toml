@@ -1,8 +1,8 @@
 [package]
 name = "freenet"
-version = "0.2.168"
+version = "0.2.170"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 publish = true
 description = "Freenet core software"
 license-file = "LICENSE.md"
@@ -115,6 +115,7 @@ rayon = { workspace = true, optional = true }
 # PUT time must run regardless of which WASM execution backend is compiled in.
 wasmparser = { workspace = true }
 xz2 = { workspace = true }
+zstd = { workspace = true }
 # `blocking` named explicitly (not just inherited via feature unification from
 # opentelemetry-http) because tracing::otel constructs reqwest::blocking::Client.
 reqwest = { workspace = true, features = ["blocking"] }
@@ -414,3 +415,11 @@ wildcard_enum_match_arm = "warn"
 
 # Require `// SAFETY:` comments on every `unsafe` block.
 undocumented_unsafe_blocks = "deny"
+
+# Bumping rust-version from 1.85 to 1.95 (required by wasmtime 48 and
+# let-chains already used in this crate) activates Clippy's 1.87+
+# `manual_is_multiple_of` and 1.88+ let-chain `collapsible_if` suggestions on
+# ~400 pre-existing sites across Linux, macOS, and Windows targets. Allow both
+# stylistic lints here rather than churning unrelated code across the crate.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"

@@ -156,14 +156,18 @@ for every inbound wire message. Pattern per op:
 
 1. **Reply bypass.** If a terminal reply variant arrives and a
    `pending_op_results` callback is registered, forward it via
-   `try_forward_driver_reply` and return. For GET/PUT/SUBSCRIBE the
-   gate is `Response | ResponseStreaming` only. PUT additionally
-   accepts `PutMsg::Error` so the originator-loopback failure path
-   (issue #4111) delivers the contract-side cause via the same bypass
-   instead of timing out the retry loop on a closed reply channel.
+   `try_forward_driver_reply` and return. For SUBSCRIBE the gate is
+   `Response | ResponseStreaming` only. For GET it additionally accepts
+   `ResponseCodeHash | ResponseCodeHashStreaming | CodeResponse |
+   CodeResponseStreaming` (#5707). For PUT it additionally accepts
+   `PutMsg::Error` (so the originator-loopback failure path, issue #4111,
+   delivers the contract-side cause instead of timing out the retry loop on
+   a closed reply channel) and `PutMsg::NeedCode` (#5707).
    CONNECT forwards
    all four non-`Request` variants (multi-reply fan-in).
-2. **Relay dispatch.** Spawn the matching `start_relay_*` driver.
+2. **Relay dispatch.** Spawn the matching `start_relay_*` driver (including
+   `PutMsg::RequestCodeHash` -> `start_relay_put_code_hash` and
+   `GetMsg::FetchCode` -> `start_code_fetch_responder` for #5707).
    Originator-loopback (`originator_loopback = source_addr.is_none()`) is
    passed explicitly to the GET/PUT/SUBSCRIBE relay drivers alongside
    `upstream_addr = source_addr.or_else(|| get_own_addr())` so the same
@@ -233,15 +237,20 @@ tier remote peers feed) from indefinitely starving Background. Both are
 backstops only: tag each send site with the class it belongs to.
 ```
 
-**Outbound GET response budget.** A streamed GET response is charged to
-`node::outbound_budget::OutboundPayloadBudget` (node-wide G, per-source P = G/4,
-a reserve for idle sources, one oversize slot) BEFORE its `ResponseStreaming`
-header is sent, so a refusal returns `Err` and the driver answers NotFound with
-no header outstanding. The charge is owned by the bytes handed to `send_stream`
-and released when the transport drops them, so the memory bound holds whatever
-the peer does. How long one response is held is bounded on QUIC paths only
-(`QuicPath::stream_deadlines`). A response at or below the streaming threshold, and every other
-outbound send, is not budgeted.
+**Outbound GET response budget.** A streamed GET response
+(`ResponseStreaming`, `ResponseCodeHashStreaming`, and `CodeResponseStreaming`)
+is charged to `node::outbound_budget::OutboundPayloadBudget` (node-wide G,
+per-source P = G/4, a reserve for idle sources, one oversize slot) BEFORE its
+streaming header is sent, so a refusal returns `Err` (or `CodeResponse { code:
+None }` for `FetchCode`) with no header outstanding. The charge is owned by the
+bytes handed to `send_stream` and released when the transport drops them, so the
+memory bound holds whatever the peer does. How long one response is held is
+bounded on QUIC paths only (`QuicPath::stream_deadlines`). A response at or
+below the streaming threshold, and every other outbound send, is not budgeted.
+On production `RuntimePool` nodes, `OpManager::lookup_local_code` checks the
+shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
+`tokio::task::spawn_blocking`, keeping code-hash resolution off the serial
+`contract_handling` loop.
 
 **Admission lanes in front of the fair queue (ANT-2026-K0YQ8CG4).** Events
 reach `contract_handling` over four channels, chosen by `handler::Lane::of`:
@@ -307,6 +316,11 @@ streaming PUT ends as `exhausted_attempt_is_local_success` decides, which is
 never a success when the last attempt was undelivered. A relay further along
 that stored and then hears the cause from its next hop reports success
 upstream (it holds a copy), and an overload reply labels no route failure.
+The chain's end answers the same way (`PUT_RELATED_UNAVAILABLE_CAUSE`, handled
+everywhere `PUT_RELAY_OVERLOADED_CAUSE` is, via `is_retryable_put_cause`) when
+the contract needs related state it could not fetch before the driver's
+absolute deadline (taken at driver entry, 40 s): a plain error there would end
+the client's PUT while other hops hold copies.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.
 
@@ -673,10 +687,11 @@ WHEN adding a way for a broadcast leg, fan-out or heal to end:
     (`broadcast_queue.rs`) and the simulation's inline copy
     (`p2p_protoc/broadcast.rs::broadcast_state_to_peers`), pinned by
     `the_simulation_fan_out_counts_its_legs` (exact call counts at statement
-    position). Two known differences: the simulation's streamed full state
-    counts `sent_full` but no `wire_stream` or stream fate, since its
-    `send_stream` gives no completion signal; and it has no queue, so it
-    never counts `skip_superseded` or `skip_evicted`.
+    position). Three known differences: the simulation's streamed broadcasts
+    count `sent_full` / `sent_delta` but no `wire_stream` or stream fate, since
+    its `send_stream` gives no completion signal; it has no queue, so it never
+    counts `skip_superseded` or `skip_evicted`; and it does not enforce the
+    per-contract byte budget (#5057), so it never counts `budget_deferred`.
   → A stream's fate goes through `record_propagation_stream_fate` (or
     `PropagationSink::record_stream_fate`), which maps the completion signal
     to its `wire_stream_*` event.
@@ -688,7 +703,9 @@ The fields: `client_originated` (a client apply that changed
 state); `sent_delta` / `sent_full` (handed to the bridge); the skips
 `skip_summary_equal`, `skip_cached_converged`, `skip_probe_converged`,
 `skip_empty_delta`, `skip_not_hosted`, `skip_no_address`, `skip_superseded`,
-`skip_evicted`; `send_failed`; transport `wire_short` (one packet),
+`skip_evicted`; `budget_deferred` (first deferral of a #5057 per-contract byte
+budget pacing episode, logged on its own `summary_budget` line when non-zero);
+`send_failed`; transport `wire_short` (one packet),
 `wire_stream` and its fate `wire_stream_delivered` / `_failed` /
 `_egress_abandoned`, `wire_unobserved` (QUIC path), `wire_send_failed`;
 `fanout_event_dropped` / `heal_event_dropped` (`try_notify` refused); `heal_target` (a heal's leg,
@@ -781,6 +798,45 @@ until `STREAM_COMPLETION_TIMEOUT`.
 The INFO summary's per-contract lines are the top 8 by update activity, so a
 contract can fall into the "...and N others" rollup behind busier ones; the
 node-wide line and the `prop_*` telemetry fields still count it.
+
+## Plumtree broadcast-tree pruning (`operations/update/broadcast_tree.rs`)
+
+Co-hosts discovered through `NeighborHostingManager` start eager. When a
+receiver sees redundant duplicate deliveries of the same payload (`RxDedup` or
+`RxAlreadyApplied`) from a peer that was not the first sender of that payload
+(streak >= 2 for inline broadcasts, >= 1 for streaming), it emits
+`UpdateMsg::BroadcastPrune` (wire index 8, gated by `PLUMTREE_MIN_VERSION`).
+The sender records that peer in its bounded `lazy_peers` delta overlay without
+modifying `NeighborHostingManager` or `advertised_cohost_pub_keys`.
+
+Key invariants:
+- `CoveredPeers` (#5147) in `handle_broadcast_state_change` is built from
+  `eager_targets` only; lazy targets are excluded because they only receive a
+  delayed `OfferState` (`IHAVE`) rather than the payload.
+- Do not auto-promote a lazy peer inside `partition_targets` when
+  `eager_targets` is empty (normal for a leaf in a cycle once the inbound
+  sender is excluded). Enforce `MIN_EAGER_PEERS = 1` over the full connected
+  co-host set at `BroadcastPrune` acceptance, disconnect, and hosting
+  retraction.
+- Lazy `OfferState` transactions live in `BroadcastTreeManager::pending_lazy_offers`
+  (capped at 16 per peer / 1024 global, paced at 16/s per peer below
+  `StreamOfferRegistry`'s 32/s inbound reply cap, drained oldest-`due_at` first,
+  failing open to eager on 5s expiry), strictly separate from
+  `StreamOfferRegistry`, so lazy offers never park `BroadcastQueue` workers. On
+  `OfferResponse::WantState`, run the metered CRDT convergence guard
+  (`peer_summary == our_summary` or empty `compute_delta`) before grafting and
+  emitting targeted `NodeEvent::SyncStateToPeer`; excess concurrent heals queue
+  in `deferred_graft_heals` rather than dropping.
+- `UpdateMsg::BroadcastPrune` (8) and `UpdateMsg::BroadcastGraft` (9) run after
+  `contract_ban_list.is_banned` and before `update_rate_limiter`, gated by
+  `supports_plumtree`, per-peer control rate limiting (64/s, checked before any
+  DashMap scan), local hosting (`should_summarize_or_broadcast` or
+  `is_hosted_locally`), and `neighbor_hosting.peer_hosts_contract`.
+- `run_lazy_offer_flusher` is registered with `BackgroundTaskMonitor` beside
+  `run_verify_soon`, parks on shutdown/detach, drives lazy offer pacing,
+  `pending_repair_contracts` continuation past 64 grafts per disconnect, and
+  `deferred_graft_heals`, uses `ring.time_source.now()`, and makes zero
+  `GlobalRng` draws.
 
 ## Event emission review (targeted vs fan-out)
 

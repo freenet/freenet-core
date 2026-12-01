@@ -251,12 +251,8 @@ async fn put_contract(
         );
         freenet_stdlib::prelude::State::from(vec![])
     };
-    let related_contracts: freenet_stdlib::prelude::RelatedContracts =
-        if let Some(_related) = &contract_config.related_contracts {
-            todo!("use `related` contracts")
-        } else {
-            Default::default()
-        };
+    let related_contracts =
+        resolve_related_contracts(contract_config.related_contracts.as_deref())?;
 
     let key = contract.key();
     println!("Publishing contract {key}");
@@ -709,6 +705,17 @@ pub(crate) async fn execute_command(
     }
 }
 
+/// Resolve optional `--related-contracts` input for contract publishing/put,
+/// returning an explicit error until related-contract loading is implemented.
+fn resolve_related_contracts(
+    related_contracts: Option<&std::path::Path>,
+) -> anyhow::Result<freenet_stdlib::prelude::RelatedContracts<'static>> {
+    if related_contracts.is_some() {
+        anyhow::bail!("--related-contracts is not yet supported for contract publishing/put");
+    }
+    Ok(Default::default())
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1045,6 +1052,17 @@ mod tests {
             !archive_contains_index_html(&build_archive("app.js"))
                 .expect("valid archive without index.html"),
             "archive without index.html must return false"
+        );
+    }
+
+    #[test]
+    fn resolve_related_contracts_returns_explicit_error_when_set() {
+        assert!(resolve_related_contracts(None).is_ok());
+        let err = resolve_related_contracts(Some(std::path::Path::new("related.json")))
+            .expect_err("setting --related-contracts must return an error instead of panicking");
+        assert!(
+            err.to_string().contains("--related-contracts"),
+            "unexpected error: {err:#}"
         );
     }
 }

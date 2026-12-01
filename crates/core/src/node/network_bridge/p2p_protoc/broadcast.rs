@@ -191,6 +191,9 @@ impl P2pConnManager {
         // counted one when it first gave up) so a flush per interested peer
         // does not inflate the #4281 stats.
         is_reemit: bool,
+        // Pre-captured `#5147` coverage provenance from `BroadcastCoalescer`
+        // (or `None` for direct callers, which take from `broadcast_coverage`).
+        origin_override: Option<crate::ring::broadcast_coverage::BroadcastOrigin>,
     ) {
         tracing::debug!(
             contract = %key,
@@ -246,7 +249,8 @@ impl P2pConnManager {
         // Taken ONCE and reused by the stash recheck below: taking it again
         // there would find it already consumed and silently drop the
         // suppression on the re-emitted path.
-        let origin = op_manager.broadcast_coverage.take(key.id());
+        let origin =
+            origin_override.unwrap_or_else(|| op_manager.broadcast_coverage.take(key.id()));
 
         let target_result = op_manager.get_broadcast_targets_update(&key, &origin);
         tracing::debug!(
@@ -594,13 +598,161 @@ impl P2pConnManager {
         // delta/full-state choice is made. Deadlock-safe:
         // `report_contract_resource_usage` takes a brief sync lock, no
         // channels (see its rustdoc).
-        op_manager.ring.report_contract_resource_usage(
-            *key.id(),
-            crate::topology::meter::ResourceType::BroadcastMessagesSent,
-            target_result.targets.len() as f64,
+        // Plumtree `(eager_peers, lazy_peers)` partition: push eagerly to eager
+        // targets (and all pre-floor peers) and schedule delayed `OfferState`
+        // (`IHAVE`) announcements for lazy co-hosts. Runs above the production
+        // vs simulation split so both builds share the same tree semantics.
+        let now = op_manager.ring.time_source.now();
+        let (mut eager_targets, lazy_targets) = op_manager.broadcast_tree.partition_targets(
+            key.id(),
+            &target_result.targets,
+            &op_manager.ring.connection_manager,
+            now,
         );
+        if !lazy_targets.is_empty() {
+            let total_size = new_state.as_ref().len() as u64;
+            let write_gen = op_manager.broadcast_tree.alloc_write_gen();
+            let scheduled_lazy_count = if new_state.as_ref().len()
+                <= crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD
+            {
+                let state_hash =
+                    crate::operations::update::stream_offer::state_blake3_hash(new_state.as_ref());
+                let overflow = op_manager.broadcast_tree.schedule_lazy_offers(
+                    key,
+                    state_hash,
+                    total_size,
+                    write_gen,
+                    &lazy_targets,
+                    now,
+                );
+                let scheduled = lazy_targets.len().saturating_sub(overflow.len());
+                eager_targets.extend(overflow);
+                scheduled
+            } else {
+                #[cfg(feature = "simulation_tests")]
+                {
+                    let state_hash = crate::operations::update::stream_offer::state_blake3_hash(
+                        new_state.as_ref(),
+                    );
+                    let overflow = op_manager.broadcast_tree.schedule_lazy_offers(
+                        key,
+                        state_hash,
+                        total_size,
+                        write_gen,
+                        &lazy_targets,
+                        now,
+                    );
+                    let scheduled = lazy_targets.len().saturating_sub(overflow.len());
+                    eager_targets.extend(overflow);
+                    scheduled
+                }
+                #[cfg(not(feature = "simulation_tests"))]
+                {
+                    if op_manager
+                        .broadcast_tree
+                        .can_schedule_lazy_offers(key.id(), &lazy_targets)
+                        && let Some(hash_permit) =
+                            op_manager.broadcast_tree.try_acquire_hash_permit()
+                    {
+                        let op_mgr = op_manager.clone();
+                        let state_for_hash = new_state.clone();
+                        drop(crate::config::GlobalExecutor::spawn(async move {
+                            let _permit = hash_permit;
+                            let hash_opt =
+                                crate::operations::update::stream_offer::hash_wrapped_state_async(
+                                    state_for_hash.clone(),
+                                )
+                                .await;
+                            let now = op_mgr.ring.time_source.now();
+                            let fallback_targets = match hash_opt {
+                                Some(state_hash) => {
+                                    let overflow = op_mgr.broadcast_tree.schedule_lazy_offers(
+                                        key,
+                                        state_hash,
+                                        total_size,
+                                        write_gen,
+                                        &lazy_targets,
+                                        now,
+                                    );
+                                    let scheduled =
+                                        lazy_targets.len().saturating_sub(overflow.len());
+                                    for _ in 0..scheduled {
+                                        crate::operations::update::propagation_stats::record_propagation_event(
+                                            &op_mgr,
+                                            key.id(),
+                                            crate::operations::update::propagation_stats::PropagationEvent::SkipLazyOffered,
+                                        );
+                                    }
+                                    overflow
+                                }
+                                None => lazy_targets,
+                            };
+                            // Fail open for any targets that hit scheduler cap
+                            // or failed hashing: promote to eager and emit
+                            // targeted SyncStateToPeer (re-checking ban and
+                            // peer identity) so updates are never dropped.
+                            if !fallback_targets.is_empty()
+                                && !op_mgr.ring.contract_ban_list.is_banned(key.id())
+                            {
+                                for target in fallback_targets {
+                                    op_mgr.broadcast_tree.promote_to_eager_with_heal(
+                                        key.id(),
+                                        target.pub_key(),
+                                        now,
+                                    );
+                                    if let Some(addr) = target.socket_addr()
+                                        && op_mgr
+                                            .ring
+                                            .connection_manager
+                                            .get_peer_by_addr(addr)
+                                            .is_some_and(|pkl| pkl.pub_key() == target.pub_key())
+                                        && let Err(err) = op_mgr.try_notify_node_event(
+                                            crate::message::NodeEvent::SyncStateToPeer {
+                                                key,
+                                                new_state: state_for_hash.clone(),
+                                                target: addr,
+                                            },
+                                        )
+                                    {
+                                        tracing::debug!(
+                                            contract = %key,
+                                            peer = %addr,
+                                            error = %err,
+                                            "Plumtree async-hash fallback SyncStateToPeer dropped: event channel full or closed"
+                                        );
+                                    }
+                                }
+                            }
+                        }));
+                    } else {
+                        // Fail-safe under scheduler/hash saturation: deliver
+                        // eagerly through the normal BroadcastQueue path.
+                        eager_targets.extend(lazy_targets);
+                    }
+                    0
+                }
+            };
+            for _ in 0..scheduled_lazy_count {
+                crate::operations::update::propagation_stats::record_propagation_event(
+                    op_manager,
+                    key.id(),
+                    crate::operations::update::propagation_stats::PropagationEvent::SkipLazyOffered,
+                );
+            }
+        }
 
-        // In production, enqueue each target into the broadcast queue.
+        // Cost telemetry (cost-aware eviction, #4861): attribute eager fan-out
+        // message COUNT here; lazy OfferState messages are attributed when
+        // actually flushed by `broadcast_tree::flush_due_lazy_offers_once`.
+        if !eager_targets.is_empty() {
+            op_manager.ring.report_contract_resource_usage(
+                *key.id(),
+                crate::topology::meter::ResourceType::BroadcastMessagesSent,
+                eager_targets.len() as f64,
+            );
+        }
+
+        // In production, enqueue each eager target into the broadcast queue.
         // The queue worker handles delta computation and streaming with bounded
         // concurrency (default: 2 concurrent streams) to prevent uplink saturation.
         //
@@ -610,18 +762,16 @@ impl P2pConnManager {
         #[cfg(not(feature = "simulation_tests"))]
         {
             // #5147: the originator target list, computed ONCE for the whole
-            // fan-out and shared by `Arc` across its legs. It has to be built
-            // here because this loop is where the full target set stops
-            // existing — each iteration becomes an independent queue entry, and
-            // the send site downstream sees only its own peer.
+            // eager fan-out and shared by `Arc` across its legs. Lazy targets
+            // are excluded because they only receive a delayed `OfferState`,
+            // not the payload itself.
             let fanout: super::super::broadcast_queue::FanoutTargets = std::sync::Arc::new(
-                target_result
-                    .targets
+                eager_targets
                     .iter()
                     .map(|target| target.pub_key().clone())
                     .collect(),
             );
-            for target in &target_result.targets {
+            for target in &eager_targets {
                 self.broadcast_queue
                     .enqueue(
                         op_manager,
@@ -643,33 +793,39 @@ impl P2pConnManager {
             // - `broadcast_to` is empty to avoid cloning up to 512 PeerKeyLocations
             //   purely for telemetry. The peer list can be reconstructed from
             //   BroadcastReceived events on the receiving end.
-            let update_tx =
-                crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
-            let enqueued_count = target_result.targets.len();
-            if let Some(log) = NetEventLog::update_broadcast_emitted(
-                &update_tx,
-                &op_manager.ring,
-                key,
-                Vec::new(),
-                enqueued_count,
-                new_state,
-            ) {
-                self.bridge
-                    .log_register
-                    .register_events(Either::Left(log))
-                    .await;
+            if !eager_targets.is_empty() {
+                let update_tx =
+                    crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
+                let enqueued_count = eager_targets.len();
+                if let Some(log) = NetEventLog::update_broadcast_emitted(
+                    &update_tx,
+                    &op_manager.ring,
+                    key,
+                    Vec::new(),
+                    enqueued_count,
+                    new_state,
+                ) {
+                    self.bridge
+                        .log_register
+                        .register_events(Either::Left(log))
+                        .await;
+                }
             }
         }
         #[cfg(feature = "simulation_tests")]
         {
-            Self::broadcast_state_to_peers(
-                self.bridge.clone(),
-                op_manager,
-                key,
-                new_state,
-                target_result,
-            )
-            .await;
+            if !eager_targets.is_empty() {
+                let mut eager_result = target_result;
+                eager_result.targets = eager_targets;
+                Self::broadcast_state_to_peers(
+                    self.bridge.clone(),
+                    op_manager,
+                    key,
+                    new_state,
+                    eager_result,
+                )
+                .await;
+            }
         }
     }
 
@@ -1013,61 +1169,99 @@ impl P2pConnManager {
                 }
             }
 
-            // Compute delta if we have their summary (uses memoization cache)
+            // Compute delta if we have their summary (uses memoization cache).
             // Track whether we successfully computed a delta vs sent full state
-            let (payload, sent_delta) = match (&our_summary, &their_summary) {
-                (Some(ours), Some(theirs)) => {
-                    match op_manager
-                        .interest_manager
-                        .compute_delta(op_manager, &key, theirs, ours, new_state.size())
-                        .await
-                    {
-                        Ok(Some(delta)) => (
-                            crate::message::DeltaOrFullState::Delta(delta.as_ref().to_vec()),
-                            true,
-                        ),
-                        Ok(None) => {
-                            // Empty delta = the peer is logically converged
-                            // despite byte-differing summaries. The pre-fix
-                            // arm sent FULL STATE here (the
-                            // nondeterministic-summary heal storm). Mirrors
-                            // production `broadcast_to_single_peer`: skip.
-                            tracing::trace!(
-                                contract = %key,
-                                peer = %peer_addr,
-                                "Skipping broadcast - contract reported empty \
-                                 delta (peer converged)"
+            // and whether the peer supports streamed deltas as sampled AFTER
+            // `compute_delta.await` (no further `.await` occurs on the delta
+            // branch before `bridge.send`, eliminating any mid-leg downgrade window).
+            let (payload, sent_delta, peer_supports_stream_delta) =
+                match (&our_summary, &their_summary) {
+                    (Some(ours), Some(theirs)) => {
+                        let delta_res = op_manager
+                            .interest_manager
+                            .compute_delta(op_manager, &key, theirs, ours, new_state.size())
+                            .await;
+                        let peer_supports_stream_delta = op_manager
+                            .ring
+                            .connection_manager
+                            .supports_stream_delta(peer_addr);
+                        let state_is_large = new_state.size()
+                            >= super::super::broadcast_queue::LARGE_STATE_LANE_THRESHOLD
+                            && crate::operations::should_use_streaming(
+                                op_manager.streaming_threshold,
+                                new_state.size(),
                             );
-                            // Same converged outcome as the skip above, so the
-                            // same TTL refresh. Mirrors production's
-                            // `Ok(None)` arm in `broadcast_to_single_peer`.
-                            op_manager
-                                .interest_manager
-                                .refresh_peer_interest(&key, &peer_key);
-                            count(PropagationEvent::SkipEmptyDelta);
-                            skipped_summary_match += 1;
-                            continue;
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                contract = %key,
-                                error = %err,
-                                "Delta computation failed, falling back to full state"
-                            );
-                            (
-                                crate::message::DeltaOrFullState::FullState(
-                                    new_state.as_ref().to_vec(),
-                                ),
-                                false,
-                            )
+                        match delta_res {
+                            Ok(Some(delta))
+                                if crate::operations::should_use_streaming(
+                                    op_manager.streaming_threshold,
+                                    delta.as_ref().len(),
+                                ) && ((peer_supports_stream_delta
+                                    && delta.as_ref().len() >= new_state.size())
+                                    || (state_is_large
+                                        && (!peer_supports_stream_delta
+                                            || delta.as_ref().len() >= new_state.size() / 2))) =>
+                            {
+                                // Fall back BEFORE the #5842 `full_state_snapshot` block
+                                // below so the full-state leg gets a paired (state, summary)
+                                // snapshot.
+                                (
+                                    crate::message::DeltaOrFullState::FullState(
+                                        new_state.as_ref().to_vec(),
+                                    ),
+                                    false,
+                                    peer_supports_stream_delta,
+                                )
+                            }
+                            Ok(Some(delta)) => (
+                                crate::message::DeltaOrFullState::Delta(delta.as_ref().to_vec()),
+                                true,
+                                peer_supports_stream_delta,
+                            ),
+                            Ok(None) => {
+                                // Empty delta = the peer is logically converged
+                                // despite byte-differing summaries. The pre-fix
+                                // arm sent FULL STATE here (the
+                                // nondeterministic-summary heal storm). Mirrors
+                                // production `broadcast_to_single_peer`: skip.
+                                tracing::trace!(
+                                    contract = %key,
+                                    peer = %peer_addr,
+                                    "Skipping broadcast - contract reported empty \
+                                     delta (peer converged)"
+                                );
+                                // Same converged outcome as the skip above, so the
+                                // same TTL refresh. Mirrors production's
+                                // `Ok(None)` arm in `broadcast_to_single_peer`.
+                                op_manager
+                                    .interest_manager
+                                    .refresh_peer_interest(&key, &peer_key);
+                                count(PropagationEvent::SkipEmptyDelta);
+                                skipped_summary_match += 1;
+                                continue;
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    contract = %key,
+                                    error = %err,
+                                    "Delta computation failed, falling back to full state"
+                                );
+                                (
+                                    crate::message::DeltaOrFullState::FullState(
+                                        new_state.as_ref().to_vec(),
+                                    ),
+                                    false,
+                                    peer_supports_stream_delta,
+                                )
+                            }
                         }
                     }
-                }
-                _ => (
-                    crate::message::DeltaOrFullState::FullState(new_state.as_ref().to_vec()),
-                    false,
-                ),
-            };
+                    _ => (
+                        crate::message::DeltaOrFullState::FullState(new_state.as_ref().to_vec()),
+                        false,
+                        false,
+                    ),
+                };
 
             // #5842: a full-state payload and the summary sent and cached with
             // it must describe the same state. See the production twin in
@@ -1101,21 +1295,31 @@ impl P2pConnManager {
             // Save payload size before moving it into the message
             let payload_size = payload.size();
 
-            // Check if we should use streaming for full state broadcasts
-            let use_streaming = matches!(&payload, crate::message::DeltaOrFullState::FullState(_))
-                && crate::operations::should_use_streaming(
-                    op_manager.streaming_threshold,
-                    payload_size,
-                );
+            // Check if we should use streaming for large full-state or delta broadcasts
+            let use_streaming = match &payload {
+                crate::message::DeltaOrFullState::FullState(_) => {
+                    crate::operations::should_use_streaming(
+                        op_manager.streaming_threshold,
+                        payload_size,
+                    )
+                }
+                crate::message::DeltaOrFullState::Delta(_) => {
+                    peer_supports_stream_delta
+                        && crate::operations::should_use_streaming(
+                            op_manager.streaming_threshold,
+                            payload_size,
+                        )
+                }
+            };
 
             let send_result = if use_streaming {
                 let sender_summary_bytes = sent_summary
                     .as_ref()
                     .map(|s| s.as_ref().to_vec())
                     .unwrap_or_default();
-                let state_bytes = match payload {
-                    crate::message::DeltaOrFullState::FullState(data) => data,
-                    _ => unreachable!("checked above"),
+                let (state_bytes, is_delta_stream) = match payload {
+                    crate::message::DeltaOrFullState::FullState(data) => (data, false),
+                    crate::message::DeltaOrFullState::Delta(data) => (data, true),
                 };
                 let streaming_payload = crate::operations::update::BroadcastStreamingPayload {
                     state_bytes,
@@ -1140,24 +1344,39 @@ impl P2pConnManager {
                     peer = %peer_addr,
                     stream_id = %sid,
                     payload_size,
+                    is_delta_stream,
                     "Using streaming for BroadcastTo"
                 );
-                let msg = match super::super::broadcast_queue::target_list_for(
+                let covered = super::super::broadcast_queue::target_list_for(
                     op_manager, &update_tx, peer_addr, &peer_key, &fanout,
-                ) {
-                    Some(covered) => crate::operations::update::UpdateMsg::BroadcastToStreamingV2 {
+                );
+                let msg = if is_delta_stream {
+                    crate::operations::update::UpdateMsg::BroadcastToDeltaStreaming {
                         id: update_tx,
                         stream_id: sid,
                         key,
                         total_size: payload_bytes.len() as u64,
-                        covered,
-                    },
-                    None => crate::operations::update::UpdateMsg::BroadcastToStreaming {
-                        id: update_tx,
-                        stream_id: sid,
-                        key,
-                        total_size: payload_bytes.len() as u64,
-                    },
+                        covered: covered
+                            .unwrap_or_else(crate::ring::broadcast_coverage::CoveredPeers::empty),
+                    }
+                } else {
+                    match covered {
+                        Some(covered) => {
+                            crate::operations::update::UpdateMsg::BroadcastToStreamingV2 {
+                                id: update_tx,
+                                stream_id: sid,
+                                key,
+                                total_size: payload_bytes.len() as u64,
+                                covered,
+                            }
+                        }
+                        None => crate::operations::update::UpdateMsg::BroadcastToStreaming {
+                            id: update_tx,
+                            stream_id: sid,
+                            key,
+                            total_size: payload_bytes.len() as u64,
+                        },
+                    }
                 };
                 let net_msg: NetMessage = msg.into();
                 // Serialize metadata for embedding in fragment #1 (fix #2757)

@@ -395,18 +395,15 @@ impl Isolation {
         }
     }
 
-    /// The verdict cache key. A memory refusal depends on the cap the worker was
-    /// granted (which follows the node's headroom), so its key includes the cap in
-    /// bytes; every other refusal is independent of it.
-    fn worker_key(&self, input_hash: &[u8; 32], cap: Option<u64>) -> [u8; 32] {
+    /// The verdict cache key for worker refusals. `OverMemory` verdicts track
+    /// their highest refused cap inside [`CompileVerdictCache`] directly so
+    /// small RSS fluctuations and smaller caps still hit the cache without
+    /// baking exact byte caps into the key hash.
+    fn worker_key(&self, input_hash: &[u8; 32]) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         h.update(b"compile-worker-verdict");
         h.update(&self.0.caps_digest);
         h.update(input_hash);
-        if let Some(cap) = cap {
-            h.update(b"data-cap");
-            h.update(&cap.to_le_bytes());
-        }
         *h.finalize().as_bytes()
     }
 
@@ -476,17 +473,24 @@ impl Isolation {
             self.start_dry_run(*input_hash, code);
             return Ok(Ticket::none());
         }
-        let key = self.worker_key(input_hash, None);
+        let key = self.worker_key(input_hash);
         if let Some(refusal) = verdicts.get(&key) {
             inner.metrics.count_cached_refusal(&refusal);
             return Err(WasmError::CompileRefused(refusal));
         }
-        // A remembered memory refusal at the cap this compile would get.
-        if let Some(cap) = inner.budget.peek_worker_cap() {
-            if let Some(refusal) = verdicts.get(&self.worker_key(input_hash, Some(cap))) {
-                inner.metrics.count_cached_refusal(&refusal);
-                return Err(WasmError::CompileRefused(refusal));
-            }
+        // A remembered memory refusal covering the cap this compile would get
+        // (same cap, smaller cap, or within RSS jitter tolerance). When
+        // headroom is currently below `data_floor` (`peek_worker_cap` is None),
+        // check against `policy.data_ceiling` so a module already refused at
+        // the maximum grantable cap is served from cache immediately instead
+        // of blocking on the budget or tripping the global breaker.
+        let cap_hint = inner
+            .budget
+            .peek_worker_cap()
+            .unwrap_or(inner.policy.data_ceiling);
+        if let Some(refusal) = verdicts.get_over_memory(&key, cap_hint) {
+            inner.metrics.count_cached_refusal(&refusal);
+            return Err(WasmError::CompileRefused(refusal));
         }
         if self.in_backoff(input_hash) {
             inner.metrics.count(Outcome::BackoffSkip);
@@ -522,8 +526,7 @@ impl Isolation {
             .record(inner.time.now().duration_since(wait_from).as_millis() as u64);
 
         let caps = self.caps_for(&reservation);
-        let memory_key = self.worker_key(input_hash, Some(caps.data_bytes));
-        if let Some(refusal) = verdicts.get(&memory_key) {
+        if let Some(refusal) = verdicts.get_over_memory(&key, caps.data_bytes) {
             drop(reservation);
             inner.metrics.count_cached_refusal(&refusal);
             return Err(WasmError::CompileRefused(refusal));
@@ -543,12 +546,11 @@ impl Isolation {
                     reason = %refusal,
                     "compile check refused this module"
                 );
-                let key = if matches!(refusal, CompileRefusal::OverMemory) {
-                    memory_key
+                if matches!(refusal, CompileRefusal::OverMemory) {
+                    verdicts.insert_over_memory(key, caps.data_bytes);
                 } else {
-                    key
-                };
-                verdicts.insert(key, refusal.clone());
+                    verdicts.insert(key, refusal.clone());
+                }
                 Err(WasmError::CompileRefused(refusal))
             }
             Judged::Transient { message, .. } => Err(WasmError::Compile(message.into())),

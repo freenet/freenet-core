@@ -48,6 +48,7 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
         expected_non_gateway: expected.clone(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
+        egress_cap: None,
         quic_endpoint: None,
         quic_stack: std::sync::Weak::new(),
     };
@@ -69,6 +70,7 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
         listener,
         quic_endpoint: _,
         quic_availability: _,
+        egress_cap: _,
     } = udp_transport_handle(outbound, inbound, listen_task, None);
 
     let inbound_addr: SocketAddr = "192.0.2.10:1000".parse().unwrap();
@@ -124,6 +126,7 @@ async fn listener_outlives_a_dropped_connector_while_a_clone_remains() {
         mut listener,
         quic_endpoint: _,
         quic_availability: _,
+        egress_cap: _,
     } = udp_transport_handle(outbound, inbound, listen_task, None);
     let keepalive = Arc::clone(&connector);
 

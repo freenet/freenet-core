@@ -434,7 +434,7 @@ pub(crate) const INTERESTS_REQUEST_MIN_INTERVAL: Duration = Duration::from_secs(
 pub(crate) const INTERESTS_DIGEST_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Bound on the number of peers whose full interest hash set is cached for
-/// digest-first heartbeat checks (#5157). Exceeds `DEFAULT_MAX_CONNECTIONS`
+/// digest-first heartbeat checks (#5157). Exceeds `DEFAULT_GATEWAY_MAX_CONNECTIONS`
 /// (200); LRU eviction fails safe by triggering one `InterestsRequest` round-trip.
 const PEER_INTEREST_HASH_CACHE_SIZE: usize = 256;
 

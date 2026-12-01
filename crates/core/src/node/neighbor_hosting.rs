@@ -97,6 +97,12 @@ pub struct NeighborHostingResult {
     /// Contracts that both we and the neighbor are hosting.
     /// Used to trigger proactive state sync via `BroadcastStateChange`.
     pub overlapping_contracts: Vec<ContractInstanceId>,
+    /// Exact deduplicated contract IDs newly inserted into this neighbor's
+    /// view by this message (capped by `MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR`).
+    pub newly_added: Vec<ContractInstanceId>,
+    /// Exact deduplicated contract IDs actually removed from this neighbor's
+    /// view by this message (retraction or full-snapshot replacement).
+    pub actually_removed: Vec<ContractInstanceId>,
 }
 
 impl NeighborHostingResult {
@@ -105,6 +111,8 @@ impl NeighborHostingResult {
         Self {
             response: Some(response),
             overlapping_contracts: vec![],
+            newly_added: vec![],
+            actually_removed: vec![],
         }
     }
 
@@ -113,6 +121,8 @@ impl NeighborHostingResult {
         Self {
             response: None,
             overlapping_contracts: vec![],
+            newly_added: vec![],
+            actually_removed: vec![],
         }
     }
 }
@@ -226,6 +236,33 @@ fn is_log_point(count: u64) -> bool {
 impl Default for NeighborHostingManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Strict total order comparing whether connected neighbor `(peer_loc, peer_pk)`
+/// is strictly closer to `contract_loc` than `(own_loc, own_pub_key)`.
+///
+/// Uses `Distance::cmp` (exact `f64::total_cmp`) rather than `Distance::eq`
+/// (which has an `f64::EPSILON` tolerance) so `<` and `==` share identical
+/// semantics and two peers can never mutually classify each other as strictly
+/// closer (preventing simultaneous mutual eviction across wrap-around or 1-ULP
+/// rounding boundaries).
+pub(crate) fn is_strictly_closer_peer(
+    contract_loc: crate::ring::Location,
+    own_loc: crate::ring::Location,
+    own_pub_key: &TransportPublicKey,
+    peer_loc: crate::ring::Location,
+    peer_pk: &TransportPublicKey,
+) -> bool {
+    if peer_pk == own_pub_key {
+        return false;
+    }
+    let own_dist = own_loc.distance(contract_loc);
+    let peer_dist = peer_loc.distance(contract_loc);
+    match peer_dist.cmp(&own_dist) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => peer_pk.as_bytes() < own_pub_key.as_bytes(),
+        std::cmp::Ordering::Greater => false,
     }
 }
 
@@ -556,13 +593,16 @@ impl NeighborHostingManager {
                 // both lists stays removed, as it did when removals ran last,
                 // and is not reported as new.
                 let mut newly_added: Vec<ContractInstanceId> = Vec::new();
+                let mut actually_removed: Vec<ContractInstanceId> = Vec::new();
                 let mut over_cap = 0usize;
                 {
                     let removed_set: HashSet<ContractInstanceId> =
                         removed.iter().copied().collect();
                     let mut apply = |view: &mut NeighborView| {
                         for id in &removed_set {
-                            view.remove(id);
+                            if view.remove(id) {
+                                actually_removed.push(*id);
+                            }
                         }
                         for id in &added {
                             if removed_set.contains(id) || view.contracts.contains(id) {
@@ -615,7 +655,12 @@ impl NeighborHostingManager {
                 // BroadcastStateChange back — so stale state self-corrects within
                 // one round-trip.
                 if is_response {
-                    return NeighborHostingResult::empty();
+                    return NeighborHostingResult {
+                        response: None,
+                        overlapping_contracts: vec![],
+                        newly_added,
+                        actually_removed,
+                    };
                 }
 
                 // Find contracts that are:
@@ -623,7 +668,8 @@ impl NeighborHostingManager {
                 // 2. Also in our local cache
                 // We respond so they can include us in their UPDATE targets.
                 let overlapping: Vec<ContractInstanceId> = newly_added
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .filter(|id| self.my_contracts.contains_key(id)) // That we also have
                     .collect();
 
@@ -645,6 +691,8 @@ impl NeighborHostingManager {
                 NeighborHostingResult {
                     response,
                     overlapping_contracts: overlapping,
+                    newly_added,
+                    actually_removed,
                 }
             }
 
@@ -723,6 +771,7 @@ impl NeighborHostingManager {
                     truncated: false,
                 };
                 let mut shared: Vec<ContractInstanceId> = Vec::new();
+                let mut inserted_ids: Vec<ContractInstanceId> = Vec::new();
                 let mut over_cap = 0usize;
                 for id in &contracts {
                     if view.contracts.contains(id) {
@@ -734,6 +783,7 @@ impl NeighborHostingManager {
                         continue;
                     }
                     view.insert(*id);
+                    inserted_ids.push(*id);
                     if self.my_contracts.contains_key(id) {
                         shared.push(*id);
                     }
@@ -750,6 +800,22 @@ impl NeighborHostingManager {
                     .map(|old| old.contracts)
                     .unwrap_or_default();
                 crate::config::GlobalTestMetrics::record_neighbor_hosting_update();
+
+                let newly_added: Vec<ContractInstanceId> = inserted_ids
+                    .into_iter()
+                    .filter(|id| !previously_known.contains(id))
+                    .collect();
+                let actually_removed: Vec<ContractInstanceId> = if previously_known.is_empty() {
+                    Vec::new()
+                } else if let Some(current) = self.neighbor_contracts.get(from) {
+                    previously_known
+                        .iter()
+                        .copied()
+                        .filter(|id| !current.contracts.contains(id))
+                        .collect()
+                } else {
+                    previously_known.iter().copied().collect()
+                };
 
                 // Announce back only the NEWLY-learned overlaps so the peer can
                 // include us in its UPDATE targets for shared contracts it did not
@@ -791,6 +857,8 @@ impl NeighborHostingManager {
                 NeighborHostingResult {
                     response,
                     overlapping_contracts: overlapping,
+                    newly_added,
+                    actually_removed,
                 }
             }
         }
@@ -848,6 +916,18 @@ impl NeighborHostingManager {
         }
     }
 
+    /// O(1) membership check: whether `pub_key` currently advertises hosting
+    /// `contract_id`.
+    pub(crate) fn peer_hosts_contract(
+        &self,
+        pub_key: &TransportPublicKey,
+        contract_id: &ContractInstanceId,
+    ) -> bool {
+        self.neighbor_contracts
+            .get(pub_key)
+            .is_some_and(|entry| entry.value().contracts.contains(contract_id))
+    }
+
     /// Get the list of neighbors who are hosting a specific contract.
     ///
     /// Returns TransportPublicKey (stable identity) rather than SocketAddr,
@@ -887,6 +967,68 @@ impl NeighborHostingManager {
         }
 
         neighbors
+    }
+
+    /// Filter `candidates` to those advertised by at least `min_quorum`
+    /// strictly closer connected peers in `connected_peers`.
+    ///
+    /// Iterates `connected_peers` in the outer loop (at most `P` brief DashMap
+    /// shard read locks total instead of `candidates.len() * P`) and compares
+    /// ring distance via exact `Distance::cmp` with `pub_key` bytes as a
+    /// strict-total-order tiebreak so two peers can never mutually count each
+    /// other as strictly closer.
+    pub(crate) fn contracts_with_closer_co_host_quorum(
+        &self,
+        candidates: &[ContractKey],
+        own_loc: crate::ring::Location,
+        own_pub_key: &TransportPublicKey,
+        connected_peers: &[(crate::ring::Location, TransportPublicKey)],
+        min_quorum: usize,
+    ) -> HashSet<ContractKey> {
+        if candidates.is_empty() || min_quorum == 0 || connected_peers.is_empty() {
+            return HashSet::new();
+        }
+        let candidate_info: Vec<(ContractKey, crate::ring::Location)> = candidates
+            .iter()
+            .map(|key| (*key, crate::ring::Location::from(key)))
+            .collect();
+        let mut counts = vec![0usize; candidate_info.len()];
+        let mut remaining = candidate_info.len();
+
+        for (peer_loc, peer_pk) in connected_peers {
+            if peer_pk == own_pub_key {
+                continue;
+            }
+            let Some(view) = self.neighbor_contracts.get(peer_pk) else {
+                continue;
+            };
+            for (idx, (key, contract_loc)) in candidate_info.iter().enumerate() {
+                if counts[idx] >= min_quorum {
+                    continue;
+                }
+                if is_strictly_closer_peer(*contract_loc, own_loc, own_pub_key, *peer_loc, peer_pk)
+                    && view.contracts.contains(key.id())
+                {
+                    counts[idx] += 1;
+                    if counts[idx] == min_quorum {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(view);
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        candidate_info
+            .into_iter()
+            .zip(counts)
+            .filter_map(|((key, _), count)| (count >= min_quorum).then_some(key))
+            .collect()
     }
 
     /// The set of contract instance-ids `pub_key` currently advertises hosting.

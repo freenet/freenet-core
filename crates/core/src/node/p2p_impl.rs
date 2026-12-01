@@ -393,6 +393,8 @@ pub(crate) struct NodeP2P {
     result_router_task: JoinHandle<()>,
     /// Monitor for background tasks spawned during node construction (Ring, OpManager, etc.)
     background_task_monitor: BackgroundTaskMonitor,
+    /// Per-node persisted daily and monthly transfer totals (#6375).
+    transfer_totals: Arc<crate::transport::transfer_totals::SharedTransferTotals>,
 }
 
 /// Fires the node's shutdown teardown on *every* `run_node` exit path — both the
@@ -627,9 +629,32 @@ impl NodeP2P {
             reason_ring.hosted_by_reason()
         }));
 
-        // Wire live ring stats for the dashboard: connection count +
-        // hosted contracts + own public key, read on every homepage
-        // request.
+        // Wire live upload cap + daily/monthly transfer totals providers using
+        // `Weak` references so shutdown teardown drops `OpManager` and
+        // `SharedTransferTotals` cleanly instead of pinning them in statics.
+        let bw_op_manager = Arc::downgrade(&self.op_manager);
+        super::network_status::set_bandwidth_control_provider(std::sync::Arc::new(move || {
+            bw_op_manager
+                .upgrade()
+                .and_then(|om| om.live_bandwidth())
+                .map(|ctrl| {
+                    let state = ctrl.snapshot();
+                    super::network_status::BandwidthControlSnapshot {
+                        upload_cap_bytes_per_sec: state.upload_cap_bytes_per_sec,
+                        recommended_min_bytes_per_sec: state.recommended_min_bytes_per_sec,
+                        configurable: true,
+                    }
+                })
+                .unwrap_or_default()
+        }));
+        let weak_totals = Arc::downgrade(&self.transfer_totals);
+        super::network_status::set_transfer_totals_provider(std::sync::Arc::new(move || {
+            weak_totals
+                .upgrade()
+                .map(|totals| totals.snapshot())
+                .unwrap_or_default()
+        }));
+
         let ring_stats = self.op_manager.ring.clone();
         super::network_status::set_ring_stats_provider(std::sync::Arc::new(move || {
             let (peer_id, own_pub_key) = {
@@ -878,6 +903,10 @@ impl NodeP2P {
         // clones drop when the runtime next polls it to completion.
         drop(teardown);
 
+        // Flush any unsaved daily/monthly transfer totals on shutdown (#6375)
+        // via `spawn_blocking` after awaiting any in-flight periodic flush.
+        self.transfer_totals.flush_async().await;
+
         // Emit peer shutdown event
         let (graceful, reason) = match &result {
             Ok(_) => (true, None),
@@ -966,14 +995,12 @@ impl NodeP2P {
         // match the *format* used by other OTLP events (set elsewhere
         // from `KnownPeerKeyLocation::Display`).
         //
-        // Caveat: for non-gateway nodes the external `own_addr` is
-        // not known at build time, so we fall back to the listener
-        // address (typically `0.0.0.0:<port>`). Other OTLP events
-        // emitted later read the up-to-date `Ring::own_location()`,
-        // so cross-correlation with the rest of the event stream by
-        // peer_id alone works for gateways but is best-effort for
-        // leaf nodes until they learn their external address. Phase
-        // 1.5 accepts this; a refresh path is tracked in #4294.
+        // A non-gateway node does not know its external `own_addr` at
+        // build time, so the id starts with the listener address
+        // (typically `0.0.0.0:<port>`). The emitters hold a
+        // `TelemetryPeerId` handle and read it per emission, so once
+        // `ConnectionManager` learns the external address the id
+        // follows it.
         //
         // Gate on telemetry being enabled AND reference-ping being
         // explicitly opted in: when telemetry is off
@@ -1003,7 +1030,12 @@ impl NodeP2P {
         let iface_tx_enabled = config.config.telemetry.enabled
             && !config.config.telemetry.is_test_environment
             && config.config.telemetry.iface_tx_enabled;
-        let local_peer_id = config.local_peer_id_string();
+        // A handle, not a string: a non-gateway node learns its external
+        // address only after joining, and the long-running emitters below read
+        // the current id on every emission. The one-shot startup events
+        // (`auto_update_state`, `quic_breaker_start`) take a snapshot, which is
+        // the id the node had when they fired.
+        let local_peer_id = config.local_peer_id();
         // Cloned up front: `local_peer_id` is moved into the iface-tx spawn
         // below, but the payload-mix aggregator is spawned later (it needs
         // `op_manager`, which does not exist yet).
@@ -1012,9 +1044,20 @@ impl NodeP2P {
             local_peer_id.clone(),
             &background_task_monitor,
         );
+        // Load per-node persisted daily/monthly transfer totals on a blocking
+        // thread before starting the 1 Hz bandwidth sampler that feeds them (#6375).
+        let transfer_totals = crate::transport::transfer_totals::SharedTransferTotals::load_async(
+            config.config.data_dir().join("transfer_totals.json"),
+            crate::transport::TRANSPORT_METRICS.cumulative_bytes_sent(),
+            crate::transport::TRANSPORT_METRICS.cumulative_bytes_received(),
+        )
+        .await;
         // Feeds the dashboard's bandwidth chart (#5152): two atomic loads
         // under an uncontended lock per second, into a fixed-size buffer.
-        crate::transport::bandwidth_history::spawn_sampler(&background_task_monitor);
+        crate::transport::bandwidth_history::spawn_sampler(
+            &background_task_monitor,
+            Some(Arc::downgrade(&transfer_totals)),
+        );
         // Phase 1.6 demand + outbound-class aggregators (#4074). Both are
         // always-on like the RTT aggregator: they only read atomics + the
         // bandwidth handle and emit one OTLP event per second each (no
@@ -1084,7 +1127,7 @@ impl NodeP2P {
         if let Some(state) = super::network_status::auto_update_state() {
             crate::tracing::telemetry::send_standalone_event_with_peer_id(
                 "auto_update_state",
-                &config.local_peer_id_string(),
+                &config.local_peer_id().get(),
                 state,
             );
         }
@@ -1093,7 +1136,7 @@ impl NodeP2P {
         // neighbours. Only with telemetry on, since it exists to be uploaded.
         crate::transport::join_versions::spawn_join_versions_reporter_if_enabled(
             &config.config.telemetry,
-            config.local_peer_id_string(),
+            config.local_peer_id(),
             op_manager.ring.connection_manager.clone(),
             &background_task_monitor,
         );
@@ -1117,7 +1160,7 @@ impl NodeP2P {
         if let Some(report) = crate::transport::quic::breaker::take_start_report() {
             crate::tracing::telemetry::send_standalone_event_with_peer_id(
                 "quic_breaker_start",
-                &config.local_peer_id_string(),
+                &config.local_peer_id().get(),
                 report.to_json(),
             );
         }
@@ -1215,6 +1258,7 @@ impl NodeP2P {
                 session_actor_task,
                 result_router_task,
                 background_task_monitor,
+                transfer_totals,
             },
             shutdown_tx,
         ))
@@ -1256,7 +1300,7 @@ mod tests {
         );
         assert!(
             squeezed.contains(
-                "send_standalone_event_with_peer_id(\"auto_update_state\",&config.local_peer_id_string(),state,)"
+                "send_standalone_event_with_peer_id(\"auto_update_state\",&config.local_peer_id().get(),state,)"
             ),
             "build must send it as the `auto_update_state` event with that state"
         );
@@ -1295,7 +1339,7 @@ mod tests {
                 .as_str(),
         );
         let sent = at(
-            "send_standalone_event_with_peer_id(\"quic_breaker_start\",&config.local_peer_id_string(),report.to_json(),)",
+            "send_standalone_event_with_peer_id(\"quic_breaker_start\",&config.local_peer_id().get(),report.to_json(),)",
         );
         assert!(breaker_ran < taken && taken < sent);
     }

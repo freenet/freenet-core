@@ -23,6 +23,53 @@ use crate::{
 };
 use either::Either;
 
+/// Cheap pre-check that `expected_key.id()` equals `BLAKE3(code_hash || params)`
+/// before touching local disk or sending a remote `FetchCode` (#5707).
+///
+/// Mirrors `freenet-stdlib`'s `generate_id` derivation (pinned by unit tests
+/// against `ContractKey::from_params_and_code`).
+pub(crate) fn verify_key_matches_params(
+    expected_key: &ContractKey,
+    params: &Parameters<'_>,
+) -> bool {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(expected_key.code_hash().as_ref());
+    hasher.update(params.as_ref());
+    let derived = ContractInstanceId::new(*hasher.finalize().as_bytes());
+    derived == *expected_key.id()
+}
+
+/// Reconstruct a [`ContractContainer`] from a locally held or fetched WASM
+/// [`ContractCode`] and wire [`Parameters`], verifying all cryptographic
+/// identity and structural invariants before trusting it (#5707):
+///
+/// 1. `code.data().len() <= MAX_MODULE_BYTES`.
+/// 2. `CodeHash::from_code(code.data()) == *expected_key.code_hash()` and
+///    `*code.hash() == *expected_key.code_hash()`.
+/// 3. `ContractInstanceId::from_params_and_code(&params, &code) == *expected_key.id()`.
+/// 4. The WASM binary parses structurally and contains no `.debug_*` sections.
+pub(crate) fn reconstruct_and_verify_container(
+    expected_key: &ContractKey,
+    params: Parameters<'static>,
+    code: std::sync::Arc<ContractCode<'static>>,
+) -> Result<ContractContainer, &'static str> {
+    if code.data().len() > crate::wasm_runtime::MAX_MODULE_BYTES {
+        return Err("contract wasm exceeds MAX_MODULE_BYTES");
+    }
+    let computed_hash = CodeHash::from_code(code.data());
+    if computed_hash != *expected_key.code_hash() || *code.hash() != *expected_key.code_hash() {
+        return Err("contract code hash mismatch");
+    }
+    let derived_id = ContractInstanceId::from_params_and_code(&params, &*code);
+    if derived_id != *expected_key.id() {
+        return Err("contract instance id does not match code hash and parameters");
+    }
+    crate::contract::wasm_is_valid_without_debug_sections(code.data())?;
+    Ok(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+        WrappedContract::new(code, params),
+    )))
+}
+
 /// Upper bound on the `cause` carried by [`PutMsg::Error`] and
 /// [`PutTerminalError`]. Caps the DoS amplification surface when the
 /// envelope flows multi-hop (via [`relay_put_send_error`]).
@@ -183,6 +230,7 @@ pub(super) async fn put_contract(
     related_contracts: RelatedContracts<'static>,
     contract: &ContractContainer,
     priority: crate::contract::Priority,
+    origin: crate::contract::PutOrigin,
 ) -> Result<(WrappedState, bool), OpError> {
     // Reject debug-compiled contracts before storing (#2257). This is the
     // shared storage chokepoint for the network/relay PUT path
@@ -208,6 +256,7 @@ pub(super) async fn put_contract(
         state,
         related_contracts,
         contract: Some(contract.clone()),
+        origin,
     };
     // A relay hop waits no longer than its upstream does (ANT-2026-K0YQ8CG4).
     let response = if priority == crate::contract::Priority::NetworkRelay {
@@ -608,6 +657,35 @@ mod messages {
             /// Addresses to skip when selecting next hop (loop prevention).
             skip_list: HashSet<std::net::SocketAddr>,
         },
+
+        /// Code-hash-first PUT request (#5707, tag 9).
+        /// Carries full `ContractKey` (including `CodeHash`), parameters,
+        /// related contracts, and state without the WASM binary. If the
+        /// receiver already holds the WASM blob for `key.code_hash()`, it
+        /// reconstructs the `ContractContainer` locally and proceeds as a
+        /// normal PUT; otherwise it replies statelessly with [`NeedCode`](Self::NeedCode)
+        /// so the sender falls back to full [`Request`](Self::Request) /
+        /// [`RequestStreaming`](Self::RequestStreaming).
+        /// Emitted only to peers at or above [`crate::node::CODE_HASH_FIRST_MIN_VERSION`].
+        RequestCodeHash {
+            id: Transaction,
+            key: ContractKey,
+            #[serde(deserialize_with = "Parameters::deser_params")]
+            params: Parameters<'static>,
+            #[serde(deserialize_with = "RelatedContracts::deser_related_contracts")]
+            related_contracts: RelatedContracts<'static>,
+            value: WrappedState,
+            htl: usize,
+            skip_list: HashSet<std::net::SocketAddr>,
+        },
+
+        /// Stateless single-hop refusal to [`RequestCodeHash`](Self::RequestCodeHash)
+        /// (#5707, tag 10) indicating the receiver does not hold the WASM blob
+        /// for `code_hash` locally and needs the full contract payload.
+        NeedCode {
+            id: Transaction,
+            code_hash: CodeHash,
+        },
     }
 
     impl InnerMessage for PutMsg {
@@ -621,7 +699,9 @@ mod messages {
                 | Self::Error { id, .. }
                 | Self::ProbeRequest { id, .. }
                 | Self::ProbeResponse { id, .. }
-                | Self::ProbeReconcile { id, .. } => id,
+                | Self::ProbeReconcile { id, .. }
+                | Self::RequestCodeHash { id, .. }
+                | Self::NeedCode { id, .. } => id,
             }
         }
 
@@ -637,10 +717,11 @@ mod messages {
                 // No contract key in the failure envelope — the originator
                 // already knows the key it requested; the failure is keyed
                 // by tx only.
-                Self::Error { .. } => None,
+                Self::Error { .. } | Self::NeedCode { .. } => None,
                 Self::ProbeRequest { contract_key, .. } => Some(Location::from(contract_key.id())),
                 Self::ProbeResponse { key, .. } => Some(Location::from(key.id())),
                 Self::ProbeReconcile { key, .. } => Some(Location::from(key.id())),
+                Self::RequestCodeHash { key, .. } => Some(Location::from(key.id())),
             }
         }
     }
@@ -744,6 +825,16 @@ mod messages {
                         delta.size(),
                         htl
                     )
+                }
+                Self::RequestCodeHash { id, key, htl, .. } => {
+                    write!(
+                        f,
+                        "PutRequestCodeHash(id: {}, key: {}, htl: {})",
+                        id, key, htl
+                    )
+                }
+                Self::NeedCode { id, code_hash } => {
+                    write!(f, "PutNeedCode(id: {}, code_hash: {})", id, code_hash)
                 }
             }
         }
@@ -1529,5 +1620,191 @@ mod tests {
             "the debug-WASM guard MUST run BEFORE notify_contract_handler so a \
              relayed debug contract is rejected before this node stores it"
         );
+    }
+
+    #[test]
+    fn code_hash_first_put_variants_roundtrip_and_preserve_legacy_discriminants() {
+        let tx = Transaction::new::<PutMsg>();
+        let key = make_contract_key(77);
+        let code_hash = *key.code_hash();
+        let contract = crate::operations::test_utils::make_test_contract(b"put-tag-pin");
+        let sid = crate::transport::StreamId::next();
+
+        let variants: Vec<(u32, PutMsg)> = vec![
+            (
+                0,
+                PutMsg::Request {
+                    id: tx,
+                    contract,
+                    related_contracts: RelatedContracts::new(),
+                    value: WrappedState::new(vec![1]),
+                    htl: 5,
+                    skip_list: Default::default(),
+                },
+            ),
+            (
+                1,
+                PutMsg::Response {
+                    id: tx,
+                    key,
+                    hop_count: 1,
+                },
+            ),
+            (
+                2,
+                PutMsg::RequestStreaming {
+                    id: tx,
+                    stream_id: sid,
+                    contract_key: key,
+                    total_size: 100,
+                    htl: 5,
+                    skip_list: Default::default(),
+                    subscribe: false,
+                },
+            ),
+            (
+                3,
+                PutMsg::ResponseStreaming {
+                    id: tx,
+                    key,
+                    continue_forwarding: false,
+                    hop_count: 1,
+                },
+            ),
+            (
+                4,
+                PutMsg::ForwardingAck {
+                    id: tx,
+                    contract_key: key,
+                },
+            ),
+            (
+                5,
+                PutMsg::Error {
+                    id: tx,
+                    cause: "err".into(),
+                },
+            ),
+            (
+                6,
+                PutMsg::ProbeRequest {
+                    id: tx,
+                    contract_key: key,
+                    summary: StateSummary::from(vec![]),
+                    htl: 5,
+                    skip_list: Default::default(),
+                },
+            ),
+            (
+                7,
+                PutMsg::ProbeResponse {
+                    id: tx,
+                    key,
+                    holder_found: false,
+                    holder_summary: None,
+                    hop_count: 1,
+                    reverse_delta: None,
+                },
+            ),
+            (
+                8,
+                PutMsg::ProbeReconcile {
+                    id: tx,
+                    key,
+                    delta: StateDelta::from(vec![1]),
+                    htl: 5,
+                    skip_list: Default::default(),
+                },
+            ),
+            (
+                9,
+                PutMsg::RequestCodeHash {
+                    id: tx,
+                    key,
+                    params: Parameters::from(vec![1, 2, 3]),
+                    related_contracts: RelatedContracts::new(),
+                    value: WrappedState::new(vec![4, 5]),
+                    htl: 5,
+                    skip_list: Default::default(),
+                },
+            ),
+            (10, PutMsg::NeedCode { id: tx, code_hash }),
+        ];
+
+        for (expected_tag, msg) in variants {
+            let bytes = bincode::serialize(&msg).expect("serialize PutMsg");
+            let tag = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            assert_eq!(tag, expected_tag, "bincode discriminant shifted for {msg}");
+            let restored: PutMsg = bincode::deserialize(&bytes).expect("deserialize PutMsg");
+            assert_eq!(*restored.id(), tx);
+        }
+    }
+
+    #[test]
+    fn reconstruct_and_verify_container_enforces_identity_and_debug_wasm() {
+        let clean_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let code = std::sync::Arc::new(ContractCode::from(clean_wasm));
+        let params = Parameters::from(vec![7, 8, 9]);
+        let key = ContractKey::from_params_and_code(&params, &*code);
+
+        // Honest reconstruction succeeds.
+        let container = reconstruct_and_verify_container(&key, params.clone(), code.clone())
+            .expect("honest reconstruction must succeed");
+        assert_eq!(container.key(), key);
+        assert_eq!(container.params().as_ref(), &[7, 8, 9]);
+
+        // Wrong code hash is rejected.
+        let wrong_code_key = ContractKey::from_id_and_code(*key.id(), CodeHash::new([0xAA; 32]));
+        let err = reconstruct_and_verify_container(&wrong_code_key, params.clone(), code.clone())
+            .unwrap_err();
+        assert!(err.contains("code hash"), "got: {err}");
+
+        // Forged parameters (valid code hash, wrong instance id) are rejected.
+        let forged_params = Parameters::from(vec![1, 2, 3]);
+        assert!(verify_key_matches_params(&key, &params));
+        assert!(!verify_key_matches_params(&key, &forged_params));
+        let err = reconstruct_and_verify_container(&key, forged_params, code).unwrap_err();
+        assert!(err.contains("instance id"), "got: {err}");
+
+        // Empty input and truncated header are rejected by `wasm_is_valid_without_debug_sections`.
+        let empty_err = crate::contract::wasm_is_valid_without_debug_sections(&[]).unwrap_err();
+        assert!(
+            empty_err.contains("structural parse") || empty_err.contains("empty"),
+            "got: {empty_err}"
+        );
+        let trunc_err =
+            crate::contract::wasm_is_valid_without_debug_sections(&[0x00, 0x61]).unwrap_err();
+        assert!(trunc_err.contains("structural parse"), "got: {trunc_err}");
+
+        // Non-WASM garbage bytes with matching key/params are rejected by structural parse.
+        let garbage = std::sync::Arc::new(ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        let garbage_key = ContractKey::from_params_and_code(&params, &*garbage);
+        let err =
+            reconstruct_and_verify_container(&garbage_key, params.clone(), garbage).unwrap_err();
+        assert!(err.contains("structural parse"), "got: {err}");
+
+        // Oversized (> MAX_MODULE_BYTES) bytes are rejected before hashing.
+        let oversized = std::sync::Arc::new(ContractCode::from(vec![
+            0u8;
+            crate::wasm_runtime::MAX_MODULE_BYTES
+                + 1
+        ]));
+        let oversized_key = ContractKey::from_params_and_code(&params, &*oversized);
+        let err = reconstruct_and_verify_container(&oversized_key, params.clone(), oversized)
+            .unwrap_err();
+        assert!(err.contains("MAX_MODULE_BYTES"), "got: {err}");
+
+        // WASM carrying a `.debug_info` custom section is rejected.
+        let mut debug_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let name = b".debug_info";
+        debug_wasm.push(0x00); // custom section id
+        debug_wasm.push((1 + name.len() + 1) as u8); // section size
+        debug_wasm.push(name.len() as u8);
+        debug_wasm.extend_from_slice(name);
+        debug_wasm.push(0x00); // 1 byte payload
+        let debug_code = std::sync::Arc::new(ContractCode::from(debug_wasm));
+        let debug_key = ContractKey::from_params_and_code(&params, &*debug_code);
+        let err = reconstruct_and_verify_container(&debug_key, params, debug_code).unwrap_err();
+        assert!(err.contains("debug"), "got: {err}");
     }
 }

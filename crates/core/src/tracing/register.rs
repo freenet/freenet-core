@@ -1168,14 +1168,28 @@ impl<'a> NetEventLog<'a> {
                     key_location: Some(Location::from(instance_id)),
                 })
             }
-            NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreaming {
-                id,
-                instance_id,
-                key,
-                ..
-            })) => {
-                // Streaming (large-state) Found header: same event as the
-                // inline Found response, so big-state GETs are not invisible.
+            NetMessage::V1(NetMessageV1::Get(
+                GetMsg::ResponseStreaming {
+                    id,
+                    instance_id,
+                    key,
+                    ..
+                }
+                | GetMsg::ResponseCodeHash {
+                    id,
+                    instance_id,
+                    key,
+                    ..
+                }
+                | GetMsg::ResponseCodeHashStreaming {
+                    id,
+                    instance_id,
+                    key,
+                    ..
+                },
+            )) => {
+                // Streaming or code-hash-first Found response: same event as
+                // inline Found so large-state and code-hash GETs remain visible.
                 let to = target_addr
                     .and_then(|addr| ring.connection_manager.get_peer_by_addr(addr))
                     .unwrap_or_else(|| own_loc.clone());
@@ -1305,6 +1319,17 @@ impl<'a> NetEventLog<'a> {
                     timestamp: chrono::Utc::now().timestamp() as u64,
                 })
             }
+            NetMessageV1::Put(PutMsg::RequestCodeHash { id, key, htl, .. }) => {
+                let this_peer = &op_manager.ring.connection_manager.own_location();
+                EventKind::Put(PutEvent::Request {
+                    requester: this_peer.clone(),
+                    target: this_peer.clone(),
+                    key: *key,
+                    id: *id,
+                    htl: *htl,
+                    timestamp: chrono::Utc::now().timestamp() as u64,
+                })
+            }
             NetMessageV1::Put(PutMsg::Response { id, key, hop_count }) => {
                 let this_peer = &op_manager.ring.connection_manager.own_location();
                 // hop_count is carried on the wire Response: set by the storer
@@ -1366,6 +1391,22 @@ impl<'a> NetEventLog<'a> {
                     elapsed_ms: id.elapsed().as_millis() as u64,
                     timestamp: chrono::Utc::now().timestamp() as u64,
                     state_hash: None, // Hash not available from message
+                })
+            }
+            NetMessageV1::Get(GetMsg::ResponseCodeHash {
+                id, key, hop_count, ..
+            }) => {
+                let this_peer = op_manager.ring.connection_manager.own_location();
+                let max_htl = op_manager.ring.max_hops_to_live;
+                EventKind::Get(GetEvent::GetSuccess {
+                    id: *id,
+                    requester: this_peer.clone(),
+                    target: this_peer,
+                    key: *key,
+                    hop_count: Some((*hop_count).min(max_htl)),
+                    elapsed_ms: id.elapsed().as_millis() as u64,
+                    timestamp: chrono::Utc::now().timestamp() as u64,
+                    state_hash: None,
                 })
             }
             NetMessageV1::Get(GetMsg::Response {
@@ -2302,6 +2343,7 @@ mod broadcast_to_telemetry_tests {
             "UpdateMsg::BroadcastToStreaming {",
             "UpdateMsg::BroadcastToV2 {",
             "UpdateMsg::BroadcastToStreamingV2 {",
+            "UpdateMsg::BroadcastToDeltaStreaming {",
         ] {
             assert!(
                 !body.contains(variant),
@@ -2581,14 +2623,39 @@ mod get_hop_telemetry_pins {
         assert!(inline.contains("key_location: Some(Location::from(instance_id))"));
         let streaming = region(
             &body,
-            "NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreaming {",
+            "GetMsg::ResponseStreaming {",
             "NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response",
         );
         assert!(
-            streaming.contains("EventKind::Get(GetEvent::ResponseSent {")
+            streaming.contains("GetMsg::ResponseCodeHash {")
+                && streaming.contains("GetMsg::ResponseCodeHashStreaming {")
+                && streaming.contains("EventKind::Get(GetEvent::ResponseSent {")
                 && streaming.contains("found: Some(true)")
                 && streaming.contains("key_location: Some(Location::from(instance_id))"),
-            "streaming Found header must emit get_response_sent with result found"
+            "streaming and code-hash Found headers must emit get_response_sent with result found"
+        );
+    }
+
+    #[test]
+    fn inbound_code_hash_messages_emit_put_request_and_get_success() {
+        let body = fn_body("pub fn from_inbound_msg_v1(");
+        let put_arm = region(
+            &body,
+            "NetMessageV1::Put(PutMsg::RequestCodeHash {",
+            "NetMessageV1::Put(PutMsg::Response {",
+        );
+        assert!(
+            put_arm.contains("EventKind::Put(PutEvent::Request {"),
+            "inbound PutMsg::RequestCodeHash must emit PutEvent::Request"
+        );
+        let get_arm = region(
+            &body,
+            "NetMessageV1::Get(GetMsg::ResponseCodeHash {",
+            "NetMessageV1::Get(GetMsg::Response {",
+        );
+        assert!(
+            get_arm.contains("EventKind::Get(GetEvent::GetSuccess {"),
+            "inbound GetMsg::ResponseCodeHash must emit GetEvent::GetSuccess"
         );
     }
 

@@ -4326,15 +4326,38 @@ echo "RC=$?"
         });
         let backup = crate::commands::update::binary_backup_path(&exe);
         std::fs::write(&backup, b"previous").unwrap();
-        restore_binary_after_stop(&exe, tmp.path());
+        restore_binary_after_stop(&exe, tmp.path(), None);
         assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
         assert!(!backup.exists());
 
         // Binary in place (the stop came before or after the renames): keep it.
         std::fs::write(&backup, b"older").unwrap();
-        restore_binary_after_stop(&exe, tmp.path());
+        restore_binary_after_stop(&exe, tmp.path(), None);
         assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
         assert_eq!(std::fs::read(&backup).unwrap(), b"older");
+
+        // When a stale rotated backup AND a newer primary freenet.old coexist,
+        // matching `expected_before` restores the exact pre-update binary even
+        // if timestamps are older or equal.
+        std::fs::remove_file(&exe).unwrap();
+        let rotated = tmp.path().join("freenet.old.4242");
+        std::fs::write(&rotated, b"stale-rotated-v1").unwrap();
+        std::fs::write(&backup, b"current-v2-before-stop").unwrap();
+        filetime::set_file_mtime(&backup, filetime::FileTime::from_unix_time(1000, 0)).unwrap();
+        filetime::set_file_mtime(&rotated, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
+        let v2_hash = blake3::hash(b"current-v2-before-stop");
+        restore_binary_after_stop(&exe, tmp.path(), Some(v2_hash));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"current-v2-before-stop");
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"stale-rotated-v1");
+
+        // Without a hash, newest mtime wins (and rotated wins on equal mtime).
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::write(&backup, b"older-primary").unwrap();
+        filetime::set_file_mtime(&backup, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
+        restore_binary_after_stop(&exe, tmp.path(), None);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"stale-rotated-v1");
+        assert!(!rotated.exists());
     }
 
     #[test]

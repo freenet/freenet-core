@@ -23,7 +23,7 @@ pub(super) use std::fmt::Write;
 use assets::{CSS, JS};
 use cards::{
     build_ban_list_card, build_contracts_card, build_governance_card, build_hosting_card,
-    build_ops_card, build_peers_card, build_status_card, build_transfer_card,
+    build_ops_card, build_peers_card, build_status_card,
 };
 use contract_detail::contract_detail_html;
 use favicon::{build_dashboard_title, build_favicon_data_uri};
@@ -98,6 +98,29 @@ pub(super) const RABBIT_SVG_PATH: &str = concat!(
     "C336.189 206.817 360.536 207.763 375.000 209.596",
 );
 
+/// Wrap a dashboard HTML page with anti-framing and MIME-sniffing headers so
+/// the local/hosted status UI (including the secret import modal) cannot be
+/// embedded in a cross-origin iframe.
+fn dashboard_html_response(body: String) -> impl IntoResponse {
+    (
+        [
+            (
+                axum::http::header::X_FRAME_OPTIONS,
+                axum::http::HeaderValue::from_static("DENY"),
+            ),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        Html(body),
+    )
+}
+
 /// Handler for `GET /` — returns a self-contained HTML dashboard.
 ///
 /// The hosted-mode flag is read tolerantly: a composition without it is not a
@@ -107,24 +130,24 @@ pub(super) async fn homepage(
     hosted_mode: Option<axum::Extension<crate::server::HostedMode>>,
 ) -> impl IntoResponse {
     let hosted = hosted_mode.is_some_and(|axum::Extension(h)| h.0);
-    Html(homepage_html_for(network_status::get_snapshot(), hosted))
+    dashboard_html_response(homepage_html_for(network_status::get_snapshot(), hosted))
 }
 
 /// Handler for `GET /peer/{address}` — returns a detail page for a single peer.
 pub(super) async fn peer_detail(Path(address): Path<String>) -> impl IntoResponse {
-    Html(peer_detail_html(&address))
+    dashboard_html_response(peer_detail_html(&address))
 }
 
 /// Handler for `GET /routing` — the network-wide routing model page.
 pub(super) async fn routing() -> impl IntoResponse {
-    Html(routing_html())
+    dashboard_html_response(routing_html())
 }
 
 /// Per-contract detail page (#5369). Accepts either the full `ContractKey`
 /// encoding or the `ContractInstanceId`, because the dashboard's own cards key
 /// on different ones and an operator pasting either should land somewhere.
 pub(super) async fn contract_detail(Path(key): Path<String>) -> impl IntoResponse {
-    Html(contract_detail_html(&key))
+    dashboard_html_response(contract_detail_html(&key))
 }
 
 #[cfg(test)]
@@ -175,7 +198,7 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
     let ban_list_card = build_ban_list_card(&snap);
     let contracts_card = build_contracts_card(&snap);
     let ops_card = build_ops_card(&snap);
-    let transfer_card = build_transfer_card(&snap);
+    let transfer_card = cards::build_transfer_card_for(&snap, hosted);
 
     let peer_id = snap
         .as_ref()
@@ -394,6 +417,8 @@ mod tests {
             gateway_only_persisting: false,
             bytes_uploaded: 0,
             bytes_downloaded: 0,
+            transfer_totals: Default::default(),
+            bandwidth_control: Default::default(),
             bandwidth_history: Vec::new(),
             health: HealthLevel::Connecting,
             ring_stats: RingStatsSnapshot::default(),
@@ -1166,6 +1191,88 @@ mod tests {
         assert!(!fresh.contains("bw-stale"), "{fresh}");
         assert!(card(4).contains("as of 4 s ago"));
         assert!(card(40).contains("as of 40 s ago"));
+    }
+
+    #[test]
+    fn transfer_card_renders_live_bandwidth_presets_totals_and_hides_on_hosted() {
+        let make_snap = |cap: Option<u64>| {
+            let mut snap = base_snapshot();
+            snap.bytes_uploaded = 5_000_000;
+            snap.bytes_downloaded = 12_000_000;
+            snap.transfer_totals = crate::transport::transfer_totals::TransferTotalsSnapshot {
+                today_uploaded: 1_500_000,
+                today_downloaded: 2_500_000,
+                month_uploaded: 50_000_000,
+                month_downloaded: 120_000_000,
+            };
+            snap.bandwidth_control = network_status::BandwidthControlSnapshot {
+                upload_cap_bytes_per_sec: cap,
+                recommended_min_bytes_per_sec: 416_000,
+                configurable: true,
+            };
+            snap.bandwidth_history =
+                vec![rate(2, 200_000.0, 100_000.0), rate(1, 240_000.0, 120_000.0)];
+            snap
+        };
+
+        // Local node renders presets, active Mobile / Metered button, low-cap warning,
+        // Today / This month rows, and cap reference line on the SVG chart.
+        let local_html = cards::build_transfer_card_for(&Some(make_snap(Some(250_000))), false);
+        assert!(local_html.contains("bw-presets"), "{local_html}");
+        assert!(local_html.contains("Unlimited"));
+        assert!(local_html.contains("Home"));
+        assert!(local_html.contains("Shared / Slow"));
+        assert!(local_html.contains("Mobile / Metered"));
+        assert!(local_html.contains(r#"class="bw-preset bw-preset-active" data-bw-cap="250000""#));
+        assert!(
+            local_html.contains("bw-cap-warn"),
+            "low cap warning should render"
+        );
+        assert!(local_html.contains("Today"));
+        assert!(local_html.contains("This month"));
+        assert!(
+            local_html.contains("bw-line-cap"),
+            "cap line should draw near traffic"
+        );
+
+        // Very high cap relative to quiet traffic omits the chart line (to avoid
+        // flattening traffic) while keeping the legend badge.
+        let high_html = cards::build_transfer_card_for(&Some(make_snap(Some(50_000_000))), false);
+        assert!(
+            !high_html.contains("bw-line-cap"),
+            "high cap must not flatten chart"
+        );
+        assert!(
+            high_html.contains("bw-swatch-cap"),
+            "cap legend should still appear"
+        );
+        assert!(
+            !high_html.contains("bw-cap-warn"),
+            "no warning above recommended min"
+        );
+
+        // Hosted node hides the bandwidth control presets entirely.
+        let hosted_html = cards::build_transfer_card_for(&Some(make_snap(Some(250_000))), true);
+        assert!(
+            !hosted_html.contains("bw-presets"),
+            "hosted dashboard must not expose local upload limit controls"
+        );
+
+        // Custom cap activates Custom button with formatted speed.
+        let custom_html = cards::build_transfer_card_for(&Some(make_snap(Some(750_000))), false);
+        assert!(custom_html.contains("bw-custom-open-btn bw-preset-active"));
+        assert!(custom_html.contains("750 KB/s"));
+
+        // Unlimited (None or defensive Some(0)) activates Unlimited and omits cap legend/line.
+        for cap in [None, Some(0)] {
+            let unl_html = cards::build_transfer_card_for(&Some(make_snap(cap)), false);
+            assert!(
+                unl_html.contains(r#"class="bw-preset bw-preset-active" data-bw-cap="0""#),
+                "cap {cap:?} should activate Unlimited"
+            );
+            assert!(!unl_html.contains("bw-swatch-cap"));
+            assert!(!unl_html.contains("bw-line-cap"));
+        }
     }
 
     /// The y axis tops out at or above the largest rate in either direction,
@@ -6108,5 +6215,64 @@ mod tests {
     fn ban_list_card_omits_when_snap_is_none() {
         let html = build_ban_list_card(&None);
         assert!(html.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dashboard_html_routes_set_anti_framing_headers() {
+        use axum::http::header::{
+            CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+        };
+
+        let responses = [
+            ("/", homepage(None).await.into_response()),
+            (
+                "/peer/127.0.0.1:31337",
+                peer_detail(Path("127.0.0.1:31337".into()))
+                    .await
+                    .into_response(),
+            ),
+            ("/routing", routing().await.into_response()),
+            (
+                "/contract/test-key",
+                contract_detail(Path("test-key".into()))
+                    .await
+                    .into_response(),
+            ),
+        ];
+
+        for (route, resp) in responses {
+            assert_eq!(
+                resp.headers()
+                    .get(X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY"),
+                "{route} must set X-Frame-Options: DENY"
+            );
+            let csp = resp
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                csp.contains("frame-ancestors 'none'"),
+                "{route} must set CSP frame-ancestors 'none' (got {csp:?})"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "{route} must set X-Content-Type-Options: nosniff"
+            );
+            let ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ct.starts_with("text/html"),
+                "{route} must preserve text/html content-type (got {ct:?})"
+            );
+        }
     }
 }

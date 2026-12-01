@@ -26,6 +26,7 @@ pub(crate) use fair_queue::Priority;
 pub(crate) use fair_queue::{FairQueueStats, global_stats as fair_queue_stats};
 pub(crate) mod governance;
 mod handler;
+pub(crate) mod related_fetch;
 mod state_size_metrics;
 pub mod storages;
 pub(crate) mod user_input;
@@ -43,9 +44,9 @@ pub use executor::mock_runtime::{clear_crdt_contracts, is_crdt_contract, registe
 pub(crate) use handler::{
     BundleKeyKind, ClientResponsesReceiver, ClientResponsesSender, ContractHandler,
     ContractHandlerChannel, ContractHandlerEvent, ImportBundle, ImportTargetScope,
-    NetworkContractHandler, RedactedToken, SenderHalve, SessionMessage, StashedResponder,
-    StoreResponse, WaitingResolution, WaitingTransaction, client_responses_channel,
-    contract_handler_channel,
+    NetworkContractHandler, PutOrigin, RedactedToken, SenderHalve, SessionMessage,
+    StashedResponder, StoreResponse, WaitingResolution, WaitingTransaction,
+    client_responses_channel, contract_handler_channel,
     in_memory::{
         MemoryContractHandler, MockWasmContractHandler, MockWasmHandlerBuilder,
         SimulationContractHandler, SimulationHandlerBuilder,
@@ -176,13 +177,16 @@ const MAX_DELEGATE_DRAIN_BATCH: usize = 16;
 /// Upper bound on the OFF-LOOP related-contract fetch. The fetch runs in a
 /// spawned waiter task (NOT on the serial `contract_handling` loop), so it does
 /// not block other contract ops — there is therefore no reason to cut it shorter
-/// than the GET sub-op's own budget. `start_sub_op_get` self-terminates at
-/// `OPERATION_TTL` (60s); this is that budget plus a small margin so the GET's
-/// own outcome (including a successful late Found) wins over this backstop. An
+/// than one GET attempt. Each attempt of `start_sub_op_get` is bounded by
+/// `OPERATION_TTL` (60s), but the whole GET can run longer (retries, stream
+/// assembly); this is one attempt plus a small margin, so a GET that answers
+/// within its first attempt (including a late Found) wins over this backstop.
+/// The related-fetch slot is held until the GET itself ends
+/// (`related_fetch::run_get`), not until this deadline. An
 /// earlier 10s value (inherited from the inline-fetch era, where a shorter cap
 /// kept the loop from stalling) prematurely failed slow-but-successful related
 /// GETs on lossy/cross-node paths — the exact #4391 / freenet-mail scenario.
-const DEFERRED_RELATED_FETCH_TIMEOUT: std::time::Duration =
+pub(crate) const DEFERRED_RELATED_FETCH_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(crate::config::OPERATION_TTL.as_secs() + 2);
 
 /// Maximum number of PUT/UPDATE operations that may have an in-flight
@@ -477,6 +481,10 @@ struct DeferralCtx {
     /// loop here (#4531 / #4381 P5). Separate from `resume_tx` because the export
     /// resume carries an executor + precomputed bytes, not an upsert to re-run.
     export_resume_tx: tokio::sync::mpsc::UnboundedSender<ExportResume>,
+    /// The event being handled came from this node's own client (the
+    /// `ClientLocal` lane). Set by the loop before each event, and read to
+    /// decide which related-fetch slots the event's deferral may take.
+    event_is_client_local: bool,
 }
 
 impl DeferralCtx {
@@ -489,6 +497,18 @@ impl DeferralCtx {
             stashed: std::collections::HashMap::new(),
             next_deferral_id: 0,
             export_resume_tx,
+            event_is_client_local: false,
+        }
+    }
+
+    /// Which related-fetch slots the event being handled may take: the
+    /// reserve is for the node's own client only. A deferral does not know
+    /// which peer caused it, so every other event is unattributed.
+    fn fetch_class(&self) -> related_fetch::FetchClass {
+        if self.event_is_client_local {
+            related_fetch::FetchClass::Local
+        } else {
+            related_fetch::FetchClass::Unattributed
         }
     }
 
@@ -529,21 +549,16 @@ pub(crate) fn set_off_loop_fetch_override(stub: Option<OffLoopFetchStub>) {
     *OFF_LOOP_FETCH_OVERRIDE.lock().unwrap() = stub;
 }
 
-/// Map a sub-op GET outcome to a related-contract fetch result: `Found` yields
-/// the fetched state; `NotFound`/`Infra` map to `MissingRelated` for `id`.
-/// Factored out so the mapping is unit-testable without an `OpManager`.
-fn map_sub_op_outcome(
-    outcome: crate::operations::get::op_ctx_task::SubOpGetOutcome,
-    id: ContractInstanceId,
-) -> Result<WrappedState, ExecutorError> {
-    use crate::operations::get::op_ctx_task::SubOpGetOutcome;
-    match outcome {
-        SubOpGetOutcome::Found(get_result) => {
-            Ok(WrappedState::from(get_result.state.as_ref().to_vec()))
-        }
-        SubOpGetOutcome::NotFound(_) | SubOpGetOutcome::Infra(_) => {
-            Err(ExecutorError::missing_related(id))
-        }
+/// Take the per-deferral slot of `class`. `Ok(None)` when there is no
+/// `OpManager` (nothing to count against); `Err(())` when the class's limit
+/// is reached.
+fn take_deferral_slot(
+    op_manager: Option<&Arc<crate::node::OpManager>>,
+    class: related_fetch::FetchClass,
+) -> Result<Option<related_fetch::RelatedFetchSlot>, ()> {
+    match op_manager {
+        Some(om) => om.related_fetches.try_acquire(class).map(Some).ok_or(()),
+        None => Ok(None),
     }
 }
 
@@ -559,6 +574,7 @@ fn map_sub_op_outcome(
 async fn fetch_related_off_loop(
     op_manager: Option<Arc<crate::node::OpManager>>,
     missing: Vec<ContractInstanceId>,
+    class: related_fetch::FetchClass,
 ) -> Result<Vec<(ContractInstanceId, WrappedState)>, ExecutorError> {
     #[cfg(test)]
     {
@@ -578,21 +594,25 @@ async fn fetch_related_off_loop(
         return Err(ExecutorError::missing_related(id));
     };
 
+    // Each id that starts a GET takes a slot of its own in the node's single
+    // flight (`related_fetch::fetch_shared`); an id that joins a running GET
+    // takes none. The deferral itself also holds one slot
+    // (`maybe_defer_upsert`), so a deferral naming ten ids holds up to eleven
+    // slots, and an id is refused when its class has none.
+    let deadline = tokio::time::Instant::now() + DEFERRED_RELATED_FETCH_TIMEOUT;
     let fetch_all = async {
         let results: Vec<(ContractInstanceId, Result<WrappedState, ExecutorError>)> =
             futures::future::join_all(missing.iter().map(|id| {
                 let id = *id;
                 let op_manager = op_manager.clone();
                 async move {
-                    let (_tx, rx) = crate::operations::get::op_ctx_task::start_sub_op_get(
-                        &op_manager,
-                        id,
-                        false,
-                    );
-                    let mapped = match rx.await {
-                        Ok(outcome) => map_sub_op_outcome(outcome, id),
-                        Err(_) => Err(ExecutorError::missing_related(id)),
-                    };
+                    let mapped =
+                        match related_fetch::fetch_shared(&op_manager, id, class, deadline).await {
+                            Ok(Some(state)) => Ok(state),
+                            Ok(None) | Err(related_fetch::Refused) => {
+                                Err(ExecutorError::missing_related(id))
+                            }
+                        };
                     (id, mapped)
                 }
             }))
@@ -1320,7 +1340,8 @@ where
 /// `PARK_WORK_BUDGET` (75 s, under `PARK_TTL`), so an operation that outruns
 /// the budget is reported as unresolved by the `ParkGuard` and the delegate is
 /// told. A sub-op GET whose receiver is dropped that way continues in the
-/// background until `OPERATION_TTL` and leaks nothing; the same is already true
+/// background until it ends (bounded by its retries, each attempt by
+/// `OPERATION_TTL`, plus stream assembly) and leaks nothing; the same is already true
 /// of `Executor::local_state_or_from_network`.
 ///
 /// RESIDUAL, on the SUBSCRIBE branch, and it is NARROWER than it first looks —
@@ -3571,6 +3592,10 @@ where
                                         let fetched = fetch_related_off_loop(
                                             op_manager,
                                             pending.missing.clone(),
+                                            // Not Local: this park also runs for
+                                            // notifications (Delivery::Apps), which a
+                                            // remote peer's UPDATE can trigger.
+                                            related_fetch::FetchClass::Unattributed,
                                         )
                                         .await;
                                         // Bound what is RETAINED against what
@@ -4215,6 +4240,8 @@ where
         // its causality is preserved; concurrent same-key ops reconcile via the
         // contract's CRDT merge on resume. This reordering is intended (#4391).
         if let Some((id, event)) = fair_queue.pop() {
+            deferral_ctx.event_is_client_local =
+                fair_queue.last_popped_priority() == Some(fair_queue::Priority::ClientLocal);
             handle_contract_event(
                 &mut contract_handler,
                 id,
@@ -4704,6 +4731,11 @@ where
         Ok(states) => {
             // Inject the off-loop-fetched related states so the resumed upsert
             // resolves them locally (no second network round trip).
+            //
+            // These states are store re-reads: the sub-operation GET caches the
+            // contract (validating it against its own key) and answers from the
+            // store. Validation resolves related state from the store, not from
+            // this map, so the resumed upsert depends on that store write.
             for (id, state) in states {
                 inject_related_state(
                     &mut related_contracts,
@@ -4822,6 +4854,10 @@ async fn maybe_defer_upsert<CH>(
     related_contracts: RelatedContracts<'static>,
     code: Option<ContractContainer>,
     is_put: bool,
+    // The event is the local store of a PUT relayed by another peer
+    // ([`PutOrigin::RelayedPutStore`]). Set from the event's own provenance,
+    // never from its scheduling priority, which GET cache writes share.
+    refuse_related_deferral: bool,
 ) -> DeferStep
 where
     CH: ContractHandler + Send + 'static,
@@ -4855,6 +4891,21 @@ where
         Err(err) => return DeferStep::Completed(Err(err)),
     };
 
+    // The local store of a relayed PUT is never parked for an off-loop fetch:
+    // the relay hop answers from its own store, and the driver treats
+    // `MissingRelated` as "skip the local store, keep forwarding". A GET cache
+    // write or a local client's PUT is not refused: it fetches the related
+    // contract through this node's own fetch.
+    if is_put && refuse_related_deferral {
+        tracing::debug!(
+            contract = %key,
+            missing = missing.len(),
+            "Relayed PUT needs related state not held locally: refusing, not deferring"
+        );
+        let id = missing.first().copied().unwrap_or_else(|| *key.id());
+        return DeferStep::Completed(Err(ExecutorError::missing_related(id)));
+    }
+
     // At the in-flight cap: fail fast with MissingRelated instead of doing an
     // inline network fetch on the loop (which would re-introduce the HoL stall
     // for the over-cap op). The deferrable upsert already rolled back any
@@ -4869,6 +4920,31 @@ where
         let id = missing.first().copied().unwrap_or_else(|| *key.id());
         return DeferStep::Completed(Err(ExecutorError::missing_related(id)));
     }
+
+    // One slot per DEFERRAL, taken before the responder is parked and held
+    // until the deferral's task ends, whether or not its GETs join a flight
+    // that is already running. It is the class's cap on parked deferrals: a
+    // deferral that joins a flight takes no flight slot, so without this
+    // slot 255 unattributed joiners fill `MAX_INFLIGHT_DEFERRALS` and every
+    // local-client deferral is refused. Each GET the deferral starts also
+    // takes a slot of its own in `fetch_related_off_loop`. A deferral
+    // therefore holds one slot plus one per GET it starts: a class's share
+    // bounds joining deferrals at the share itself, and deferrals that each
+    // start N GETs at about share / (N + 1).
+    let op_manager = contract_handler.executor().op_manager_handle();
+    let fetch_class = deferral.fetch_class();
+    let deferral_slot = match take_deferral_slot(op_manager.as_ref(), fetch_class) {
+        Ok(slot) => slot,
+        Err(()) => {
+            tracing::warn!(
+                contract = %key,
+                class = ?fetch_class,
+                "Related-fetch limit for this class reached — failing fast with MissingRelated"
+            );
+            let id = missing.first().copied().unwrap_or_else(|| *key.id());
+            return DeferStep::Completed(Err(ExecutorError::missing_related(id)));
+        }
+    };
 
     // Park the client responder so it survives the off-loop wait.
     let Some(responder) = contract_handler.channel().take_waiting_response(id) else {
@@ -4894,7 +4970,6 @@ where
     deferral.next_deferral_id = deferral.next_deferral_id.wrapping_add(1);
     deferral.stashed.insert(deferral_id, responder);
 
-    let op_manager = contract_handler.executor().op_manager_handle();
     let resume_tx = deferral.resume_tx.clone();
 
     tracing::debug!(
@@ -4923,7 +4998,9 @@ where
         is_put,
     });
     GlobalExecutor::spawn(async move {
-        let fetched = fetch_related_off_loop(op_manager, missing).await;
+        // Held for the life of the deferral.
+        let _deferral_slot = deferral_slot;
+        let fetched = fetch_related_off_loop(op_manager, missing, fetch_class).await;
         guard.send(fetched);
     });
 
@@ -5268,8 +5345,10 @@ pub(crate) fn queue_full_response_for(
         // Events without error response variants: drop the oneshot sender to
         // unblock the caller. The caller's receiver will get a RecvError, which
         // maps to ContractError::NoEvHandlerResponse. This prevents leaking
-        // entries in the waiting_response map.
-        ContractHandlerEvent::DelegateResponse(_)
+        // entries in the waiting_response map (and lets FetchCodeByHash callers
+        // distinguish handler overload from a genuine local code miss).
+        ContractHandlerEvent::FetchCodeByHash { .. }
+        | ContractHandlerEvent::DelegateResponse(_)
         | ContractHandlerEvent::ExportUserSecretsResponse(_)
         | ContractHandlerEvent::ImportSecretsResponse(_)
         | ContractHandlerEvent::PutResponse { .. }
@@ -5284,7 +5363,8 @@ pub(crate) fn queue_full_response_for(
         | ContractHandlerEvent::GetDeltaResponse { .. }
         | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
         | ContractHandlerEvent::ClientDisconnect { .. }
-        | ContractHandlerEvent::EvictContract { .. } => return None,
+        | ContractHandlerEvent::EvictContract { .. }
+        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => return None,
     };
     Some(response)
 }
@@ -7382,6 +7462,7 @@ where
             state,
             related_contracts,
             contract,
+            origin,
         } => {
             // DEBUG: Log contract details in PutQuery handler
             if let Some(ref contract_container) = contract {
@@ -7419,6 +7500,7 @@ where
                 related_contracts,
                 contract,
                 true,
+                origin == PutOrigin::RelayedPutStore,
             )
             .await
             {
@@ -7552,6 +7634,7 @@ where
                 update_value,
                 related_contracts,
                 None,
+                false,
                 false,
             )
             .await
@@ -7937,6 +8020,20 @@ where
             }
             contract_handler.channel().drop_waiting_response(id);
         }
+        ContractHandlerEvent::FetchCodeByHash { code_hash } => {
+            let code = contract_handler.executor().fetch_code_by_hash(&code_hash);
+            if let Err(error) = contract_handler
+                .channel()
+                .send_to_sender(id, ContractHandlerEvent::FetchCodeByHashResponse { code })
+                .await
+            {
+                tracing::debug!(
+                    error = %error,
+                    code_hash = %code_hash,
+                    "Failed to send FetchCodeByHashResponse (caller disconnected)"
+                );
+            }
+        }
         ContractHandlerEvent::DelegateResponse(_)
         | ContractHandlerEvent::ExportUserSecretsResponse(_)
         | ContractHandlerEvent::ImportSecretsResponse(_)
@@ -7948,7 +8045,8 @@ where
         | ContractHandlerEvent::QuerySubscriptionsResponse
         | ContractHandlerEvent::GetSummaryResponse { .. }
         | ContractHandlerEvent::GetDeltaResponse { .. }
-        | ContractHandlerEvent::GetStateAndSummaryResponse { .. } => {
+        | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
+        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => {
             unreachable!("response events should not be received by the handler")
         }
     }
@@ -8009,6 +8107,36 @@ pub(crate) fn debug_sections(wasm: &[u8]) -> Vec<String> {
 /// i.e. it was compiled in debug mode. See [`debug_sections`].
 pub(crate) fn contains_debug_sections(wasm: &[u8]) -> bool {
     !debug_sections(wasm).is_empty()
+}
+
+/// Validates that `wasm` parses cleanly as a WebAssembly module end to end and
+/// contains no DWARF `.debug_*` sections (#5707).
+///
+/// Unlike [`contains_debug_sections`] (which intentionally treats parse errors
+/// as "no debug sections" so the runtime surfaces the precise malformed-WASM
+/// error), code-hash-first paths call this before caching or reconstructing a
+/// remote module so non-WASM garbage cannot poison the shared code cache.
+pub(crate) fn wasm_is_valid_without_debug_sections(wasm: &[u8]) -> Result<(), &'static str> {
+    if wasm.len() > crate::wasm_runtime::MAX_MODULE_BYTES {
+        return Err("contract wasm exceeds MAX_MODULE_BYTES");
+    }
+    let mut saw_version = false;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        match payload {
+            Ok(wasmparser::Payload::Version { .. }) => saw_version = true,
+            Ok(wasmparser::Payload::CustomSection(reader)) => {
+                if reader.name().starts_with(DEBUG_SECTION_PREFIX) {
+                    return Err("contract wasm contains disallowed debug sections");
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return Err("contract wasm failed structural parse"),
+        }
+    }
+    if !saw_version {
+        return Err("contract wasm is empty or missing version header");
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -9219,6 +9347,14 @@ mod tests {
             new.contains("clean_delegate_tmp_records: false"),
             "every other executor's stores do not"
         );
+        let with_code = fn_region(
+            &shared,
+            "    pub fn with_contract_code(max_size: u64, contract_code: SharedCodeCache) -> Self {",
+        );
+        assert!(
+            with_code.contains("clean_delegate_tmp_records: false"),
+            "SharedStores::with_contract_code must also keep clean_delegate_tmp_records: false"
+        );
     }
 
     /// PIN, half 2 of 2 (half 1 is
@@ -10070,6 +10206,7 @@ mod tests {
                 state: WrappedState::new(vec![1, 2, 3]),
                 related_contracts: RelatedContracts::default(),
                 contract: None,
+                origin: crate::contract::PutOrigin::LocalClient,
             },
         )
         .await;
@@ -10451,6 +10588,7 @@ mod tests {
             state: initial,
             related_contracts: RelatedContracts::default(),
             contract: Some(contract),
+            origin: crate::contract::PutOrigin::LocalClient,
         };
         let send_fut = send_halve.send_to_handler(event);
         let recv_fut = async {
@@ -10791,6 +10929,50 @@ pub(crate) mod source_pin_util {
     }
 }
 
+/// The related-fetch reserve is for the node's own client: a deferral takes
+/// the `Local` class only when the event being handled came off the
+/// `ClientLocal` lane, and every other event is `Unattributed`.
+#[cfg(test)]
+mod related_fetch_class_tests {
+    use super::*;
+    use related_fetch::FetchClass;
+
+    fn ctx() -> DeferralCtx {
+        let (resume_tx, _resume_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (export_tx, _export_rx) = tokio::sync::mpsc::unbounded_channel();
+        DeferralCtx::new(resume_tx, export_tx)
+    }
+
+    #[test]
+    fn only_a_client_lane_event_may_use_the_reserve() {
+        let mut deferral = ctx();
+        assert_eq!(deferral.fetch_class(), FetchClass::Unattributed);
+        deferral.event_is_client_local = true;
+        assert_eq!(deferral.fetch_class(), FetchClass::Local);
+    }
+
+    /// The loop sets the mark from the lane the event was served from, as a
+    /// statement of its own, before it handles the event.
+    ///
+    /// FALSIFY: set the mark to `true`, or remove the statement.
+    #[test]
+    fn the_loop_marks_each_event_by_the_lane_it_came_from() {
+        let src = include_str!("contract.rs");
+        let code = tests::strip_comments(src);
+        let squashed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        let marked = concat!(
+            "deferral_ctx.event_is_client_local=",
+            "fair_queue.last_popped_priority()==Some(fair_queue::Priority::ClientLocal);",
+            "handle_contract_event("
+        );
+        assert_eq!(
+            squashed.matches(marked).count(),
+            1,
+            "the loop marks the event, then handles it"
+        );
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::wildcard_enum_match_arm)]
 // These tests intentionally discard `JoinHandle`/`timeout` results in cleanup
@@ -10945,6 +11127,7 @@ mod hol_4391_tests {
             state,
             related_contracts: RelatedContracts::default(),
             contract: Some(contract),
+            origin: crate::contract::PutOrigin::LocalClient,
         })
         .await
         .expect("PUT must respond")
@@ -11026,6 +11209,7 @@ mod hol_4391_tests {
                         state: a_state,
                         related_contracts: RelatedContracts::default(),
                         contract: Some(contract_a),
+                        origin: crate::contract::PutOrigin::LocalClient,
                     })
                     .await
             });
@@ -11150,6 +11334,7 @@ mod hol_4391_tests {
                     state: WrappedState::new(b"a_state_1".to_vec()),
                     related_contracts: RelatedContracts::default(),
                     contract: Some(contract1),
+                    origin: crate::contract::PutOrigin::LocalClient,
                 })
                 .await
         });
@@ -11162,6 +11347,7 @@ mod hol_4391_tests {
                     state: WrappedState::new(b"a_state_2".to_vec()),
                     related_contracts: RelatedContracts::default(),
                     contract: Some(contract2),
+                    origin: crate::contract::PutOrigin::LocalClient,
                 })
                 .await
         });
@@ -11249,6 +11435,7 @@ mod hol_4391_tests {
                         state: WrappedState::new(b"a_state".to_vec()),
                         related_contracts: RelatedContracts::default(),
                         contract: Some(contract_a),
+                        origin: crate::contract::PutOrigin::LocalClient,
                     })
                     .await
             });
@@ -11293,6 +11480,161 @@ mod hol_4391_tests {
         handle.abort();
     }
 
+    /// A PUT relayed from a remote peer that needs related state this node does
+    /// not hold is answered `MissingRelated` at once and never parked for an
+    /// off-loop fetch; the same PUT from this node's own client IS deferred.
+    ///
+    /// The refusal is keyed on the event's provenance, not its scheduling
+    /// priority: a GET cache write at the same `NetworkRelay` priority is
+    /// deferred like a local client's PUT.
+    ///
+    /// FALSIFY: drop the `refuse_related_deferral` branch in
+    /// `maybe_defer_upsert` (the relayed PUT is deferred and the off-loop
+    /// fetch runs), or pass `priority == NetworkRelay` as the flag (the GET
+    /// cache write is refused).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn relayed_put_needing_related_state_is_refused_not_deferred() {
+        let _guard = TEST_GUARD.lock().await;
+        for (origin, priority, deferred) in [
+            (
+                PutOrigin::RelayedPutStore,
+                fair_queue::Priority::NetworkRelay,
+                false,
+            ),
+            (
+                PutOrigin::GetCacheWrite,
+                fair_queue::Priority::NetworkRelay,
+                true,
+            ),
+            (
+                PutOrigin::LocalClient,
+                fair_queue::Priority::ClientLocal,
+                true,
+            ),
+        ] {
+            let contract_a = make_contract(b"hol_relay_refuse_a");
+            let key_a = contract_a.key();
+            let id_b = *make_contract(b"hol_relay_refuse_b").key().id();
+            let (handler, send) = build_handler(vec![(
+                *key_a.id(),
+                ValidateOverride::RequestRelated(vec![id_b]),
+            )])
+            .await;
+            let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let runs_inner = runs.clone();
+            set_off_loop_fetch_override(Some(Arc::new(move |_missing| {
+                runs_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { Ok(Vec::new()) })
+            })));
+            let handle = GlobalExecutor::spawn(contract_handling(
+                handler,
+                crate::contract::user_input::AutoApprovePrompter,
+            ));
+            let resp = tokio::time::timeout(
+                Duration::from_secs(5),
+                send.send_to_handler_prioritized(
+                    ContractHandlerEvent::PutQuery {
+                        key: key_a,
+                        state: WrappedState::new(b"a_state".to_vec()),
+                        related_contracts: RelatedContracts::default(),
+                        contract: Some(contract_a),
+                        origin,
+                    },
+                    priority,
+                ),
+            )
+            .await
+            .expect("the PUT must be answered")
+            .expect("PUT must respond");
+            match resp {
+                ContractHandlerEvent::PutResponse { new_value, .. } => {
+                    let err = new_value.expect_err("related state is not held");
+                    assert!(err.is_missing_related(), "{origin:?}: {err}");
+                }
+                other => panic!("expected PutResponse, got {other}"),
+            }
+            assert_eq!(
+                runs.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(deferred),
+                "{origin:?}: off-loop fetch runs unless the store is a relayed PUT's"
+            );
+            set_off_loop_fetch_override(None);
+            handle.abort();
+        }
+    }
+
+    /// A GET whose contract needs related state this node does not hold: the
+    /// cache write the GET makes (`PutOrigin::GetCacheWrite`, sent at the
+    /// default `NetworkRelay` priority) fetches the related contract through
+    /// this node's own fetch and stores, so the GET succeeds.
+    ///
+    /// FALSIFY: refuse by priority (`NetworkRelay`) instead of by provenance
+    /// (the cache write is answered `MissingRelated` and the GET fails).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn get_cache_write_needing_related_state_fetches_and_stores() {
+        let _guard = TEST_GUARD.lock().await;
+        let contract_a = make_contract(b"get_cache_related_a");
+        let key_a = contract_a.key();
+        let contract_b = make_contract(b"get_cache_related_b");
+        let id_b = *contract_b.key().id();
+        let (handler, send) = build_handler(vec![(
+            *key_a.id(),
+            ValidateOverride::RequestRelated(vec![id_b]),
+        )])
+        .await;
+        let b_stored = Arc::new(tokio::sync::Notify::new());
+        let b_stored_inner = b_stored.clone();
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs_inner = runs.clone();
+        set_off_loop_fetch_override(Some(Arc::new(move |missing| {
+            let b_stored = b_stored_inner.clone();
+            runs_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                b_stored.notified().await;
+                Ok(missing
+                    .into_iter()
+                    .map(|id| (id, WrappedState::new(b"fetched_b".to_vec())))
+                    .collect())
+            })
+        })));
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+        let cache_write = send.send_to_handler_prioritized(
+            ContractHandlerEvent::PutQuery {
+                key: key_a,
+                state: WrappedState::new(b"a_state".to_vec()),
+                related_contracts: RelatedContracts::default(),
+                contract: Some(contract_a),
+                origin: PutOrigin::GetCacheWrite,
+            },
+            fair_queue::Priority::NetworkRelay,
+        );
+        let store_b = async {
+            put_local(&send, contract_b, WrappedState::new(b"fetched_b".to_vec())).await;
+            b_stored.notify_one();
+        };
+        let (resp, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(cache_write, store_b)
+        })
+        .await
+        .expect("the cache write must resume and respond");
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the cache write must have fetched the related contract"
+        );
+        match resp.expect("the cache write must respond") {
+            ContractHandlerEvent::PutResponse { new_value, .. } => {
+                new_value.expect("the GET's cache write must succeed once B is fetched");
+            }
+            other => panic!("expected PutResponse, got {other}"),
+        }
+        set_off_loop_fetch_override(None);
+        handle.abort();
+    }
+
     /// Happy path: a deferred PUT whose off-loop fetch SUCCEEDS resumes and
     /// stores the contract, answering the original client.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11300,7 +11642,8 @@ mod hol_4391_tests {
         let _guard = TEST_GUARD.lock().await;
         let contract_a = make_contract(b"hol_resume_a");
         let key_a = contract_a.key();
-        let id_b = *make_contract(b"hol_resume_b").key().id();
+        let contract_b = make_contract(b"hol_resume_b");
+        let id_b = *contract_b.key().id();
 
         let (handler, send) = build_handler(vec![(
             *key_a.id(),
@@ -11308,9 +11651,18 @@ mod hol_4391_tests {
         )])
         .await;
 
-        // Off-loop fetch returns a synthetic state for B immediately.
+        // The off-loop fetch is a sub-operation GET, which stores B before it
+        // answers; validation on resume reads B from the store. The stub
+        // waits until the test has stored B to model that ordering.
+        let b_stored = Arc::new(tokio::sync::Notify::new());
+        let b_stored_inner = b_stored.clone();
+        let off_loop_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let off_loop_runs_inner = off_loop_runs.clone();
         set_off_loop_fetch_override(Some(Arc::new(move |missing| {
+            let b_stored = b_stored_inner.clone();
+            off_loop_runs_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
+                b_stored.notified().await;
                 Ok(missing
                     .into_iter()
                     .map(|id| (id, WrappedState::new(b"fetched_b".to_vec())))
@@ -11323,22 +11675,37 @@ mod hol_4391_tests {
             crate::contract::user_input::AutoApprovePrompter,
         ));
 
-        let resp = tokio::time::timeout(
-            Duration::from_secs(5),
-            send.send_to_handler(ContractHandlerEvent::PutQuery {
+        // A is deferred, so the loop is free: store B the way the GET would.
+        let put_a = send.send_to_handler_prioritized(
+            ContractHandlerEvent::PutQuery {
                 key: key_a,
                 state: WrappedState::new(b"a_state".to_vec()),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract_a),
-            }),
-        )
+                origin: crate::contract::PutOrigin::LocalClient,
+            },
+            fair_queue::Priority::ClientLocal,
+        );
+        let store_b = async {
+            put_local(&send, contract_b, WrappedState::new(b"fetched_b".to_vec())).await;
+            b_stored.notify_one();
+        };
+        let (resp, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(put_a, store_b)
+        })
         .await
-        .expect("deferred PUT must resume and respond")
-        .expect("PUT must respond");
+        .expect("deferred PUT must resume and respond");
+        let resp = resp.expect("PUT must respond");
 
+        assert_eq!(
+            off_loop_runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the PUT must have been deferred to the off-loop fetch, or this test \
+             checks nothing about the deferral"
+        );
         match resp {
             ContractHandlerEvent::PutResponse { new_value, .. } => {
-                new_value.expect("deferred PUT must succeed once B is supplied off-loop");
+                new_value.expect("deferred PUT must succeed once B is stored off-loop");
             }
             other => panic!("expected PutResponse, got {other}"),
         }
@@ -11378,6 +11745,7 @@ mod hol_4391_tests {
                 state: WrappedState::new(b"a_state".to_vec()),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract_a),
+                origin: crate::contract::PutOrigin::LocalClient,
             }),
         )
         .await
@@ -11451,6 +11819,7 @@ mod hol_4391_tests {
                 state: WrappedState::new(b"a_state".to_vec()),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract_a),
+                origin: crate::contract::PutOrigin::LocalClient,
             }),
         )
         .await
@@ -11511,12 +11880,16 @@ mod hol_4391_tests {
 
         let resp = tokio::time::timeout(
             Duration::from_secs(5),
-            send.send_to_handler(ContractHandlerEvent::PutQuery {
-                key: key_a,
-                state: WrappedState::new(b"a_state".to_vec()),
-                related_contracts: RelatedContracts::default(),
-                contract: Some(contract_a),
-            }),
+            send.send_to_handler_prioritized(
+                ContractHandlerEvent::PutQuery {
+                    key: key_a,
+                    state: WrappedState::new(b"a_state".to_vec()),
+                    related_contracts: RelatedContracts::default(),
+                    contract: Some(contract_a),
+                    origin: crate::contract::PutOrigin::LocalClient,
+                },
+                fair_queue::Priority::ClientLocal,
+            ),
         )
         .await
         .expect("deferred-then-resumed PUT must resolve, not loop forever")
@@ -11686,26 +12059,24 @@ mod hol_4391_tests {
     #[test]
     fn off_loop_sub_op_outcome_mapping() {
         use crate::operations::get::op_ctx_task::SubOpGetOutcome;
-        let id = *make_contract(b"map_id").key().id();
-
         let found = SubOpGetOutcome::Found(crate::operations::get::GetResult::new(
             WrappedState::new(b"fetched".to_vec()),
             None,
         ));
-        match map_sub_op_outcome(found, id) {
-            Ok(state) => assert_eq!(state.as_ref(), b"fetched"),
-            Err(e) => panic!("Found must map to the fetched state, got {e}"),
+        match related_fetch::outcome_state(found) {
+            Some(state) => assert_eq!(state.as_ref(), b"fetched"),
+            None => panic!("Found must map to the fetched state"),
         }
 
         let not_found = SubOpGetOutcome::NotFound("nope".to_string());
         assert!(
-            map_sub_op_outcome(not_found, id).is_err(),
+            related_fetch::outcome_state(not_found).is_none(),
             "NotFound must map to MissingRelated"
         );
 
         let infra = SubOpGetOutcome::Infra(crate::operations::OpError::UnexpectedOpState);
         assert!(
-            map_sub_op_outcome(infra, id).is_err(),
+            related_fetch::outcome_state(infra).is_none(),
             "Infra must map to MissingRelated"
         );
     }
@@ -11758,6 +12129,7 @@ mod hol_4391_tests {
                     state: WrappedState::new(vec![9]),
                     related_contracts: RelatedContracts::default(),
                     contract: Some(contract_k_owned),
+                    origin: crate::contract::PutOrigin::LocalClient,
                 }),
             )
             .await;
@@ -11853,6 +12225,7 @@ mod hol_4391_tests {
                         state: WrappedState::new(vec![i as u8]),
                         related_contracts: RelatedContracts::default(),
                         contract: Some(contract_i),
+                        origin: crate::contract::PutOrigin::LocalClient,
                     })
                     .await;
             }));
@@ -11873,6 +12246,7 @@ mod hol_4391_tests {
                 state: WrappedState::new(vec![0xFF]),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(put_contracts[n].clone()),
+                origin: crate::contract::PutOrigin::LocalClient,
             }),
         )
         .await
@@ -12006,6 +12380,167 @@ mod hol_4391_tests {
         );
     }
 
+    /// Hold every GET of `ids` until the returned gate is notified.
+    fn hold_gets(ids: &[ContractInstanceId]) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        for id in ids {
+            let gate = gate.clone();
+            related_fetch::GET_HOOKS.insert(
+                *id,
+                Arc::new(move |_id| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        gate.notified().await;
+                        true
+                    })
+                }),
+            );
+        }
+        gate
+    }
+
+    /// A deferral naming several related ids holds one slot per GET, not one
+    /// for the batch, so the node-wide cap counts GETs.
+    ///
+    /// FALSIFY: take one slot for the whole `fetch_related_off_loop` call
+    /// instead of one per id in `fetch_shared`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_deferral_holds_one_slot_per_related_id() {
+        let _guard = TEST_GUARD.lock().await;
+        set_off_loop_fetch_override(None);
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "deferral-slot-per-id",
+                0,
+            )
+            .await;
+        let ids: Vec<ContractInstanceId> = (0..3)
+            .map(|i| ContractInstanceId::new([41 + i as u8; 32]))
+            .collect();
+        let gate = hold_gets(&ids);
+        let task = tokio::spawn(fetch_related_off_loop(
+            Some(op_manager.clone()),
+            ids.clone(),
+            related_fetch::FetchClass::Unattributed,
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(op_manager.related_fetches.in_flight(), 3, "one slot per id");
+        gate.notify_waiters();
+        assert!(task.await.unwrap().is_ok());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(op_manager.related_fetches.in_flight(), 0);
+        for id in &ids {
+            related_fetch::GET_HOOKS.remove(id);
+        }
+    }
+
+    /// A deferral that names more ids than its class may hold GETs for is
+    /// refused (MissingRelated), and the refusal is counted; it does not take
+    /// slots past the class share.
+    ///
+    /// FALSIFY: drop the unattributed share check in `try_acquire`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_deferral_over_its_class_share_is_refused() {
+        let _guard = TEST_GUARD.lock().await;
+        set_off_loop_fetch_override(None);
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "deferral-over-share",
+                0,
+            )
+            .await;
+        let n = related_fetch::UNATTRIBUTED_SHARE + 1;
+        let ids: Vec<ContractInstanceId> = (0..n)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[0] = 77;
+                b[1] = i as u8;
+                ContractInstanceId::new(b)
+            })
+            .collect();
+        let gate = hold_gets(&ids);
+        let task = tokio::spawn(fetch_related_off_loop(
+            Some(op_manager.clone()),
+            ids.clone(),
+            related_fetch::FetchClass::Unattributed,
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            op_manager.related_fetches.in_flight(),
+            related_fetch::UNATTRIBUTED_SHARE,
+            "no slot past the share"
+        );
+        assert_eq!(
+            op_manager
+                .related_fetches
+                .refused(related_fetch::FetchClass::Unattributed),
+            1
+        );
+        gate.notify_waiters();
+        assert!(task.await.unwrap().is_err(), "all or nothing");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for id in &ids {
+            related_fetch::GET_HOOKS.remove(id);
+        }
+    }
+
+    /// Deferrals that join a running flight start no GET and take no flight
+    /// slot, so the per-deferral slot is what limits how many of them a class
+    /// may park: past its share they are refused, and the node's own client
+    /// still gets one (the reserve).
+    ///
+    /// FALSIFY: make `take_deferral_slot` return `Ok(None)`, or drop its call
+    /// or the held `_deferral_slot` in `maybe_defer_upsert` (the source checks
+    /// below fail).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn deferrals_that_join_a_flight_are_limited_by_their_class() {
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "deferral-slot-class",
+                0,
+            )
+            .await;
+        let unattributed = related_fetch::FetchClass::Unattributed;
+        let held: Vec<_> = (0..related_fetch::UNATTRIBUTED_SHARE)
+            .map(|_| {
+                take_deferral_slot(Some(&op_manager), unattributed)
+                    .expect("within the share")
+                    .expect("an op_manager yields a slot")
+            })
+            .collect();
+        assert!(
+            take_deferral_slot(Some(&op_manager), unattributed).is_err(),
+            "the unattributed class cannot park more deferrals than its share"
+        );
+        assert!(
+            take_deferral_slot(Some(&op_manager), related_fetch::FetchClass::Local).is_ok(),
+            "the node's own client still gets a slot"
+        );
+        drop(held);
+        assert!(take_deferral_slot(Some(&op_manager), unattributed).is_ok());
+
+        // The slot is taken before the responder is parked and held for the
+        // life of the deferral's task.
+        let src = include_str!("contract.rs");
+        let from = src
+            .find("async fn maybe_defer_upsert")
+            .expect("maybe_defer_upsert exists");
+        let body = &src[from..];
+        let body = &body[..body
+            .find("DeferStep::Deferred\n}")
+            .expect("end of maybe_defer_upsert")];
+        let take = body.find("take_deferral_slot(").expect("the slot is taken");
+        let park = body
+            .find("take_waiting_response(id)")
+            .expect("the responder is parked");
+        let held = body
+            .find("let _deferral_slot = deferral_slot;")
+            .expect("held by the task");
+        assert!(take < park, "the slot comes before the responder is parked");
+        assert!(park < held, "the task holds the slot");
+    }
+
     /// SHOULD-FIX (unit): with no op_manager, the real `fetch_related_off_loop`
     /// (override cleared) surfaces MissingRelated for the missing ids — covers
     /// the orchestration's `op_manager.is_none()` branch.
@@ -12014,7 +12549,8 @@ mod hol_4391_tests {
         let _guard = TEST_GUARD.lock().await;
         set_off_loop_fetch_override(None);
         let id = instance_id(b"off_loop_none");
-        let result = fetch_related_off_loop(None, vec![id]).await;
+        let result =
+            fetch_related_off_loop(None, vec![id], related_fetch::FetchClass::Unattributed).await;
         assert!(
             result.is_err(),
             "no op_manager must surface MissingRelated, got {result:?}"
@@ -12848,6 +13384,7 @@ mod hol_4391_tests {
                     state: WrappedState::new(b"s".to_vec()),
                     related_contracts: RelatedContracts::default(),
                     contract: Some(blocking),
+                    origin: crate::contract::PutOrigin::LocalClient,
                 })
                 .await
         });
@@ -13675,6 +14212,7 @@ mod hol_4391_tests {
                 state: WrappedState::new(b"s".to_vec()),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(blocking),
+                origin: crate::contract::PutOrigin::LocalClient,
             })
             .await
         });
@@ -14100,6 +14638,7 @@ mod hol_4391_tests {
                 state: WrappedState::new(b"s2".to_vec()),
                 related_contracts: RelatedContracts::default(),
                 contract: Some(second),
+                origin: crate::contract::PutOrigin::LocalClient,
             })
             .await
         });
@@ -17120,7 +17659,8 @@ mod hol_4391_tests {
 
         let contract_a = make_contract(b"resolved_upsert_a");
         let key_a = contract_a.key();
-        let id_b = *make_contract(b"resolved_upsert_b").key().id();
+        let contract_b = make_contract(b"resolved_upsert_b");
+        let id_b = *contract_b.key().id();
 
         // A asks for B once; once B's state is injected it validates.
         let (mut handler, _send) = build_handler(vec![(
@@ -17128,6 +17668,19 @@ mod hol_4391_tests {
             ValidateOverride::RequestRelated(vec![id_b]),
         )])
         .await;
+
+        // The off-loop fetch is a sub-operation GET, which stores B before it
+        // answers, and the resumed upsert reads B from the store.
+        handler
+            .executor()
+            .upsert_contract_state(
+                contract_b.key(),
+                Either::Left(WrappedState::new(b"b_state".to_vec())),
+                RelatedContracts::default(),
+                Some(contract_b),
+            )
+            .await
+            .expect("store B as the GET would");
 
         // The off-loop fetch SUCCEEDED — the case no other test constructs.
         let resolved = resolved_put(
@@ -18186,6 +18739,7 @@ mod hol_4391_tests {
             state: WrappedState::new(tag.as_bytes().to_vec()),
             related_contracts: RelatedContracts::default(),
             contract: Some(contract),
+            origin: crate::contract::PutOrigin::LocalClient,
         }
     }
 

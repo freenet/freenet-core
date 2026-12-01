@@ -1753,6 +1753,12 @@ pub struct SimNetwork {
     /// subject and this suppression. Tests that want it call
     /// [`enable_broadcast_target_list`](Self::enable_broadcast_target_list).
     broadcast_target_list_floor_override: Option<(u8, u8, u16)>,
+    /// Override for [`NodeConfig::plumtree_floor_override`]. Defaults to `None`
+    /// (production `PLUMTREE_MIN_VERSION`) so simulations exercise Plumtree live
+    /// once the crate reaches `PLUMTREE_MIN_VERSION`. Isolated fan-out A/B tests
+    /// (such as `#5147`) call [`disable_plumtree`](Self::disable_plumtree) so
+    /// Plumtree pruning does not confound their flat-fanout control arm.
+    plumtree_floor_override: Option<(u8, u8, u16)>,
     /// Optional controllable hosting clock injected into every node's
     /// `HostingManager` (via `NodeConfig::hosting_time_source_override`). When
     /// set, hosting-cache TTL and subscription-lease eviction advance ONLY when
@@ -1991,6 +1997,7 @@ impl SimNetwork {
             // Fail-CLOSED by default, like the two behavioural gates above and
             // unlike hash-first (#5147). See the field's rustdoc.
             broadcast_target_list_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
+            plumtree_floor_override: None,
             hosting_clock: None,
             hosting_budget_override: None,
             transient_budget_override: None,
@@ -3289,6 +3296,23 @@ impl SimNetwork {
         self
     }
 
+    /// Disable Plumtree broadcast-tree pruning (`#6471`) on every node in this
+    /// simulation by pinning `plumtree_floor_override` above the crate version.
+    /// Used by isolated fan-out A/B tests (such as `#5147`) whose leg-accounting
+    /// checks require a flat-fanout control arm.
+    #[allow(dead_code)]
+    pub fn disable_plumtree(&mut self) -> &mut Self {
+        let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
+        self.plumtree_floor_override = floor;
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.plumtree_floor_override = floor;
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.plumtree_floor_override = floor;
+        }
+        self
+    }
+
     /// Set the hash-first summary floor on every node, so a peer advertising a
     /// version below `floor` (see `with_node_advertised_version`) is treated as
     /// pre-hash-first: it is sent full-bytes summaries and no `SummaryRequest`.
@@ -4028,6 +4052,7 @@ impl SimNetwork {
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
             config.broadcast_target_list_floor_override = self.broadcast_target_list_floor_override;
+            config.plumtree_floor_override = self.plumtree_floor_override;
             config.hosting_time_source_override = self
                 .hosting_clock
                 .clone()
@@ -4147,6 +4172,7 @@ impl SimNetwork {
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
             config.broadcast_target_list_floor_override = self.broadcast_target_list_floor_override;
+            config.plumtree_floor_override = self.plumtree_floor_override;
             config.hosting_time_source_override = self
                 .hosting_clock
                 .clone()

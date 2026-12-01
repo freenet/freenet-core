@@ -375,9 +375,10 @@ Current wire-gated floors:
   the companion catching the floor being lowered onto a pre-variant release.
 
 - `HASH_BEFORE_STREAM_MIN_VERSION` in
-  `crates/core/src/node/network_bridge/p2p_protoc.rs` (hash-before-stream
-  `UpdateMsg::OfferState` / `UpdateMsg::OfferResponse` for large full-state
-  broadcasts strictly above `streaming_threshold`).
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (hash-before-send
+  `UpdateMsg::OfferState` / `UpdateMsg::OfferResponse` for full-state
+  broadcasts at or above `OFFER_STATE_MIN_SIZE` (8 KiB) or above
+  `streaming_threshold`).
 
   Set to **`(0, 2, 168)`** and FROZEN (shipping `UpdateMsg::OfferState` and
   `UpdateMsg::OfferResponse` in `v0.2.168`).
@@ -389,16 +390,105 @@ Current wire-gated floors:
   `hash_before_stream_floor_stays_above_every_release_without_the_variants` is
   the companion catching the floor being lowered onto a pre-variant release.
 
+- `WIRE_ZSTD_MIN_VERSION` in
+  `crates/core/src/transport/wire_compression.rs` (transparent zstd wire
+  compression for `NetMessage` envelopes `>= 1200` bytes and QUIC
+  `FrameKind::StreamZstd` caller-named streams).
+
+  Set to **`(0, 2, 169)`**, the release that first shipped `[1, 0, 0, 0]`
+  zstd-compressed `NetMessage` decoding and QUIC `FrameKind::StreamZstd`
+  decoding.
+
+  Guarded by the marker `WIRE_ZSTD_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 169))`: 0.2.169 shipped wire zstd), checked by
+  `wire_compression.rs::wire_zstd_floor_tracks_the_shipping_release`. When a
+  release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries wire zstd** -> set
+    `WIRE_ZSTD_SHIPPED_IN = Some((0, 2, 169))` and freeze both; or
+  - **it does not** -> raise `WIRE_ZSTD_MIN_VERSION` to the release that will.
+
+  `wire_zstd_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `CODE_HASH_FIRST_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (code-hash-first GET and
+  PUT, #5707: `GetMsg::ResponseCodeHash`, `ResponseCodeHashStreaming`,
+  `FetchCode`, `CodeResponse`, `CodeResponseStreaming`, `PutMsg::RequestCodeHash`,
+  and `PutMsg::NeedCode`).
+
+  Set to **`(0, 2, 170)`**, the release that first shipped the appended
+  `GetMsg` (indices 5..=9) and `PutMsg` (indices 9..=10) variants and their
+  handlers (`v0.2.169` shipped from `023ddfb50` prior to `#6468`).
+
+  Guarded by the marker `CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 170))`: 0.2.170 ships code-hash-first), checked by
+  `connection_manager.rs::code_hash_first_floor_tracks_the_shipping_release`.
+  When a release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails
+  until the releaser explicitly chooses:
+
+  - **this release carries code-hash-first** -> set
+    `CODE_HASH_FIRST_SHIPPED_IN = Some((0, 2, 170))` and freeze both; or
+  - **it does not** -> raise `CODE_HASH_FIRST_MIN_VERSION` to the release that
+    will.
+
+  `code_hash_first_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `PLUMTREE_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (Plumtree eager/lazy
+  broadcast tree pruning via `UpdateMsg::BroadcastPrune` and
+  `UpdateMsg::BroadcastGraft`, indices 8 and 9).
+
+  Set to **`(0, 2, 170)`**, the release that first shipped the variants
+  (`v0.2.169` shipped from `023ddfb50` prior to `#6471`).
+
+  Guarded by the marker `PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 170))`: 0.2.170 ships Plumtree), checked by
+  `connection_manager.rs::plumtree_floor_tracks_the_shipping_release`. When a
+  release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries Plumtree** -> set
+    `PLUMTREE_SHIPPED_IN = Some((0, 2, 170))` and freeze both; or
+  - **it does not** -> raise `PLUMTREE_MIN_VERSION` to the release that will.
+
+  `plumtree_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `STREAM_DELTA_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (streamed large broadcast
+  deltas via `UpdateMsg::BroadcastToDeltaStreaming`, index 10).
+
+  Set to **`(0, 2, 171)`**, the first release expected to carry
+  `UpdateMsg::BroadcastToDeltaStreaming`. Below this floor, a peer cannot decode
+  variant index 10 and would close the connection; senders fall back to
+  streaming full state (`FullLargeDeltaStreamed`) or inline `BroadcastTo[V2]`.
+
+  Guarded by `STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)>` (currently `None`
+  until `0.2.171` ships), checked by
+  `connection_manager.rs::stream_delta_floor_tracks_the_shipping_release`. When
+  a release bump raises `Cargo.toml` to `(0, 2, 171)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries streamed broadcast deltas** -> set
+    `STREAM_DELTA_SHIPPED_IN = Some((0, 2, 171))` and freeze both; or
+  - **it does not** -> raise `STREAM_DELTA_MIN_VERSION` to the release that will.
+
+  `stream_delta_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
-  file and a different layer from the five above** (version-carrying connection
+  file and a different layer from the nine above** (version-carrying connection
   ack, #5161).
 
   Set to **`(0, 2, 120)`**, the release intended to first ship the
   `SymmetricMessagePayload::AckConnectionV2` variant.
 
   **Its failure mode is more severe than the others', so bias high if in
-  doubt.** The five floors above gate application messages: a peer that cannot
+  doubt.** The nine floors above gate application messages: a peer that cannot
   decode one drops the connection. This one gates the connection ACK itself, so
   a peer that cannot decode it never completes the handshake at all — a floor
   set too low means every pre-floor node fails to connect to any upgraded

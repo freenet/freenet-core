@@ -57,6 +57,21 @@ const _: () =
 /// `bound_cause` passes it through unchanged on every hop.
 pub(crate) const PUT_RELAY_OVERLOADED_CAUSE: &str = "PUT relay: peer overloaded, try another";
 
+/// The `PutMsg::Error` cause the hop where a relayed PUT chain ends sends when
+/// the contract needs related state it does not hold and could not fetch it in
+/// time. Handled like [`PUT_RELAY_OVERLOADED_CAUSE`]: the originator tries its
+/// next peer, and an upstream hop that holds a stored copy answers with its own
+/// success instead of passing it on. Short, so `bound_cause` leaves it alone.
+pub(crate) const PUT_RELATED_UNAVAILABLE_CAUSE: &str =
+    "PUT relay: related contract unavailable, try another";
+
+/// Whether a relayed PUT's error cause means "this peer could not take the PUT
+/// now; another peer may" ([`PUT_RELAY_OVERLOADED_CAUSE`],
+/// [`PUT_RELATED_UNAVAILABLE_CAUSE`]), as opposed to a definite rejection.
+pub(crate) fn is_retryable_put_cause(cause: &str) -> bool {
+    cause == PUT_RELAY_OVERLOADED_CAUSE || cause == PUT_RELATED_UNAVAILABLE_CAUSE
+}
+
 /// Relay requests refused by any [`RelayDriverAdmission`], for telemetry.
 static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
@@ -109,6 +124,25 @@ pub(crate) mod sim_overload {
 
     pub(crate) fn saturate(addr: SocketAddr) {
         saturated().insert(addr);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) struct SaturateGuard(SocketAddr);
+
+    #[cfg(test)]
+    impl Drop for SaturateGuard {
+        fn drop(&mut self) {
+            saturated().remove(&self.0);
+        }
+    }
+
+    /// Saturate `addr` until the returned guard is dropped so panicking tests
+    /// cannot leak global saturation state to sibling tests.
+    #[cfg(test)]
+    pub(crate) fn saturate_guard(addr: SocketAddr) -> SaturateGuard {
+        saturated().insert(addr);
+        SaturateGuard(addr)
     }
 
     pub(crate) fn clear() {

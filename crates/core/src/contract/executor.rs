@@ -42,6 +42,7 @@ pub(crate) mod mock_wasm_runtime;
 #[cfg(test)]
 mod pool_tests;
 pub(super) mod runtime;
+pub(crate) use runtime::MAX_RELATED_CONTRACTS_PER_REQUEST;
 
 /// Notification sent when a subscribed contract's state changes.
 ///
@@ -706,6 +707,32 @@ impl ExecutorError {
         }
     }
 
+    /// Returns true if this error is the typed `MissingRelated` request error:
+    /// related contract state the operation needs is not available here.
+    pub fn is_missing_related(&self) -> bool {
+        matches!(
+            &self.inner,
+            Either::Left(req)
+                if matches!(
+                    req.as_ref(),
+                    RequestError::ContractError(StdContractError::MissingRelated { .. })
+                )
+        )
+    }
+
+    /// The id named by a typed `MissingRelated` request error, if this is one.
+    pub(crate) fn missing_related_id(&self) -> Option<ContractInstanceId> {
+        let Either::Left(req) = &self.inner else {
+            return None;
+        };
+        if let RequestError::ContractError(StdContractError::MissingRelated { key }) = req.as_ref()
+        {
+            Some(*key)
+        } else {
+            None
+        }
+    }
+
     /// Returns true if this error is the typed [`ExportTooLarge`] marker (a
     /// hosted-mode export rejected for exceeding the per-user export bound).
     /// The hosted-export HTTP handler gates a 413 response on this. See #4381 P5.
@@ -1008,6 +1035,15 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// Look up the full ContractKey from a ContractInstanceId.
     /// Returns None if the contract is not known to this node.
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey>;
+
+    /// Look up verified WASM bytes directly by `CodeHash` across any stored
+    /// contract instance (#5707).
+    fn fetch_code_by_hash(
+        &self,
+        _code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        None
+    }
 
     fn fetch_contract(
         &mut self,
@@ -2837,6 +2873,10 @@ mod tests {
                 "digest-first Interests hash cache (#5157), flat 2 MiB ceiling at any host size (like VERDICT_CACHE_MAX_BYTES), so there is no host-size scaling to sum and LRU eviction fails safe to InterestsRequest",
             ),
             (
+                "BROADCAST_COALESCE_MAX_BYTES",
+                "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
+            ),
+            (
                 "MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES",
                 "clamp inside budget_for_ram",
             ),
@@ -3489,6 +3529,55 @@ mod tests {
                 "SHARE_MIN_BYTES",
                 "QUIC loss gate: bytes a round trip must acknowledge or lose before its \
                  loss share is sampled (quic::recycle::loss_gate), a threshold, not memory",
+            ),
+            (
+                "WIRE_ZSTD_MIN_BYTES",
+                "minimum payload length before attempting zstd wire compression \
+                 (transport::wire_compression), a threshold, not memory",
+            ),
+            (
+                "WIRE_ZSTD_MIN_SAVINGS_BYTES",
+                "minimum byte savings required to emit a zstd wire frame \
+                 (transport::wire_compression), a threshold, not memory",
+            ),
+            (
+                "STREAM_DECOMPRESS_SCRATCH_BYTES",
+                "64 KiB per-stream scratch buffer inside ZstdStreamDecompressor while an \
+                 active StreamZstd is reading (transport::wire_compression), bounded by \
+                 MAX_UNI_STREAMS and accounted under per-stream receive overhead",
+            ),
+            (
+                "STREAM_ZSTD_LEN_PREFIX_BYTES",
+                "8-byte big-endian uncompressed length prefix on QUIC StreamZstd frames \
+                 (transport::wire_compression), a wire header size, not memory",
+            ),
+            (
+                "MAX_ZSTD_PENDING_BYTES",
+                "per-stream cap on out-of-order compressed chunks inside \
+                 ZstdStreamDecompressor (transport::wire_compression), charged directly to \
+                 InboundStreamBudget alongside the stream's uncompressed length",
+            ),
+            (
+                "MAX_REQUEST_BYTES",
+                "4 KiB body limit on one local HTTP POST /v{1,2}/config/bandwidth-limit \
+                 request (server::client_api::bandwidth_limit), transient per-request bound, \
+                 not a node cache budget",
+            ),
+            (
+                "MAX_CONTRACT_RESULT_BYTES",
+                "per-call transient deserialization ceiling on a single contract WASM \
+                 export return (wasm_runtime::contract), not a resident cache",
+            ),
+            (
+                "MAX_BUNDLE_BYTES",
+                "per-file transient decode ceiling for offline conformance replay bundles \
+                 (conformance::bundle), not a resident node cache",
+            ),
+            (
+                "MAX_BROADCAST_STREAM_BYTES",
+                "per-stream wire admission ceiling on one BroadcastStreamingPayload \
+                 (operations::update::op_ctx_task), bounded in aggregate by \
+                 InboundStreamBudget, not a resident node cache",
             ),
         ];
 

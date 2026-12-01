@@ -376,7 +376,7 @@ pub(crate) fn classify(packet: &[u8]) -> DemuxClass {
 /// [`create_connection_handler`]: super::create_connection_handler
 pub struct DemuxSocket<S> {
     inner: S,
-    egress: Option<EgressCap>,
+    egress: Option<Arc<EgressCap>>,
     /// The QUIC ingress, once enabled. Replaced only when the node rebuilds
     /// its QUIC endpoint (`quic::rebuild`, [`Self::with_replaced_quic_ingress`]);
     /// read once per QUIC-class datagram.
@@ -389,7 +389,7 @@ pub struct DemuxSocket<S> {
 }
 
 impl<S> DemuxSocket<S> {
-    fn new(inner: S, egress: Option<EgressCap>) -> Self {
+    fn new(inner: S, egress: Option<Arc<EgressCap>>) -> Self {
         Self {
             inner,
             egress,
@@ -400,8 +400,8 @@ impl<S> DemuxSocket<S> {
         }
     }
 
-    /// Charge every datagram sent through this socket to `cap`.
-    pub(crate) fn with_egress_cap(mut self, cap: Option<EgressCap>) -> Self {
+    /// Attach a shared, live-reconfigurable egress cap to this socket.
+    pub(crate) fn with_shared_egress_cap(mut self, cap: Option<Arc<EgressCap>>) -> Self {
         self.egress = cap;
         self
     }
@@ -410,7 +410,7 @@ impl<S> DemuxSocket<S> {
     /// [`Socket::bind`].
     #[cfg(test)]
     pub(crate) fn wrap(inner: S, egress: Option<EgressCap>) -> Self {
-        Self::new(inner, egress)
+        Self::new(inner, egress.map(Arc::new))
     }
 
     /// Start passing allowed QUIC-class datagrams to a queue of
@@ -849,7 +849,7 @@ impl<S: Socket> Socket for DemuxSocket<S> {
     /// paced senders then wait for. A failed send is not charged.
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
         let sent = self.inner.send_to(buf, target).await?;
-        if let Some(cap) = &self.egress {
+        if let Some(cap) = self.egress_cap() {
             cap.charge_unpaced(sent);
         }
         Ok(sent)
@@ -857,7 +857,7 @@ impl<S: Socket> Socket for DemuxSocket<S> {
 
     fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
         let sent = self.inner.send_to_blocking(buf, target)?;
-        if let Some(cap) = &self.egress {
+        if let Some(cap) = self.egress_cap() {
             cap.charge_unpaced(sent);
         }
         Ok(sent)
@@ -868,7 +868,7 @@ impl<S: Socket> Socket for DemuxSocket<S> {
     /// unchanged and not charged.
     fn try_send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
         let sent = self.inner.try_send_to(buf, target)?;
-        if let Some(cap) = &self.egress {
+        if let Some(cap) = self.egress_cap() {
             cap.charge_unpaced(sent);
         }
         Ok(sent)
@@ -879,7 +879,11 @@ impl<S: Socket> Socket for DemuxSocket<S> {
     }
 
     fn egress_cap(&self) -> Option<&EgressCap> {
-        self.egress.as_ref()
+        self.egress.as_deref().filter(|cap| cap.is_enabled())
+    }
+
+    fn egress_cap_handle(&self) -> Option<Arc<EgressCap>> {
+        self.egress.clone()
     }
 
     /// Sends, then returns what the datagram did not use of the take. On a

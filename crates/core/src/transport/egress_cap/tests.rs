@@ -2482,3 +2482,188 @@ fn a_probe_taken_does_not_restart_the_deferral_run() {
         RetxAdmit::Uncapped
     ));
 }
+
+#[test]
+fn live_rate_toggle_wakes_waiters_and_clears_queue_on_disable() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingWaker(Arc<AtomicUsize>);
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let time = VirtualTime::new();
+    let cap = EgressCap::new_live(0, time.clone());
+    assert!(!cap.is_enabled());
+    assert_eq!(cap.rate_bytes_per_sec(), 0);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let waker = std::task::Waker::from(Arc::new(CountingWaker(Arc::clone(&wakes))));
+    let mut cx = Context::from_waker(&waker);
+    let mut waiter = AdmissionWaiter::default();
+
+    // Uncapped: poll_admit succeeds immediately without queueing.
+    assert!(cap.poll_admit(PACKET, &mut waiter, &mut cx).is_ready());
+    assert_eq!(cap.admission_queue_len(), 0);
+
+    // Enable a low cap (50 KB/s) and drain the burst completely.
+    cap.set_rate(50_000);
+    assert!(cap.is_enabled());
+    while let Ok(take) = cap.try_take(PACKET, Duration::ZERO) {
+        take.sent(PACKET);
+    }
+
+    // Next waiter parks Pending and holds a waker.
+    assert!(cap.poll_admit(PACKET, &mut waiter, &mut cx).is_pending());
+    assert_eq!(cap.admission_queue_len(), 1);
+    assert_eq!(cap.admission_waker_count(), 1);
+
+    // Raising the cap wakes the sleeping waiter so it can re-poll immediately.
+    let wakes_before = wakes.load(Ordering::Acquire);
+    cap.set_rate(500_000);
+    assert!(
+        wakes.load(Ordering::Acquire) > wakes_before,
+        "raising rate must wake sleeping waiters"
+    );
+
+    // Drain again at the new rate, park again, then disable live.
+    while let Ok(take) = cap.try_take(PACKET, Duration::ZERO) {
+        take.sent(PACKET);
+    }
+    let mut waiter2 = AdmissionWaiter::default();
+    assert!(cap.poll_admit(PACKET, &mut waiter2, &mut cx).is_pending());
+    assert_eq!(cap.admission_waker_count(), 1);
+
+    let wakes_before_disable = wakes.load(Ordering::Acquire);
+    cap.set_rate(0);
+    assert!(!cap.is_enabled());
+    assert!(
+        wakes.load(Ordering::Acquire) > wakes_before_disable,
+        "disabling cap must wake sleeping waiters"
+    );
+
+    // Re-polling after disable immediately returns Ready and clears the queue.
+    assert!(cap.poll_admit(PACKET, &mut waiter, &mut cx).is_ready());
+    assert!(cap.poll_admit(PACKET, &mut waiter2, &mut cx).is_ready());
+    assert_eq!(cap.admission_queue_len(), 0);
+}
+
+#[test]
+fn live_rate_change_rescales_bucket_bytes_and_invalidates_stale_retx_bookings() {
+    let time = VirtualTime::new();
+    let cap = EgressCap::new_live(1_000_000, time.clone());
+    // Burst at 1 MB/s is 25 KB. Charge 30 KB unpaced -> 5 KB debt.
+    cap.charge_unpaced(30_000);
+    let debt_before = cap.level_bytes();
+    assert!(
+        (-5_500..=-4_500).contains(&debt_before),
+        "expected ~-5000 B debt, got {debt_before}"
+    );
+
+    // Lower cap to 100 KB/s: debt in bytes stays ~5 KB (not 10x amplified or erased).
+    cap.set_rate(100_000);
+    let debt_after_lower = cap.level_bytes();
+    assert!(
+        (-5_500..=-4_500).contains(&debt_after_lower),
+        "expected ~-5000 B debt after lowering cap, got {debt_after_lower}"
+    );
+
+    // Book a retransmit share slot under 100 KB/s, then raise cap to 10 MB/s.
+    let mut booking = Some(cap.book_retx_share(PACKET));
+    cap.set_rate(10_000_000);
+    // Advance 1s so bucket debt is refilled; stale booking from 100 KB/s epoch
+    // must be discarded rather than deferring on old-rate slot_ns.
+    time.advance(Duration::from_secs(1));
+    let decision = cap.admit_retransmit(
+        ResendKind::Rto,
+        PACKET,
+        Duration::ZERO,
+        Duration::from_millis(500),
+        &mut booking,
+    );
+    assert!(
+        matches!(decision, RetxAdmit::Take(_)),
+        "stale-epoch booking must be discarded after rate increase"
+    );
+    assert!(booking.is_none());
+}
+
+#[test]
+fn concurrent_set_rate_and_hot_path_charges_stay_consistent() {
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    let time = VirtualTime::new();
+    let cap = Arc::new(EgressCap::new_live(250_000, time.clone()));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+
+    // Concurrent senders exercising unpaced charges, paced takes, and retransmit
+    // bookings while `set_rate` cycles across uncapped, low, and high limits.
+    for worker_id in 0..4 {
+        let cap = Arc::clone(&cap);
+        let done = Arc::clone(&done);
+        workers.push(thread::spawn(move || {
+            let mut booking = None;
+            let mut iters = 0u32;
+            while !done.load(Ordering::Acquire) || iters < 200 {
+                cap.charge_unpaced(PACKET);
+                if let Ok(take) = cap.try_take(PACKET, Duration::ZERO) {
+                    if (iters + worker_id) % 3 == 0 {
+                        drop(take);
+                    } else {
+                        take.sent(PACKET);
+                    }
+                }
+                match cap.admit_retransmit(
+                    ResendKind::Rto,
+                    PACKET,
+                    Duration::ZERO,
+                    Duration::from_millis(500),
+                    &mut booking,
+                ) {
+                    RetxAdmit::Take(take) => {
+                        if iters % 2 == 0 {
+                            drop(take);
+                        } else {
+                            take.sent(PACKET);
+                        }
+                    }
+                    RetxAdmit::Defer(_) | RetxAdmit::Uncapped | RetxAdmit::SkipProbe => {}
+                }
+                iters = iters.saturating_add(1);
+            }
+        }));
+    }
+
+    let rates = [
+        0u64, 50_000, 5_000_000, 200_000, 10_000, 1_000_000, 0, 500_000,
+    ];
+    for round in 0..100 {
+        cap.set_rate(rates[round % rates.len()]);
+        time.advance(Duration::from_millis(5));
+    }
+    cap.set_rate(500_000);
+    done.store(true, Ordering::Release);
+
+    for w in workers {
+        w.join().expect("worker thread must not panic");
+    }
+
+    // After workers stop, rate and epoch must be settled (even epoch) and
+    // bucket level must remain within [-DEBT_LIMIT_bytes, +burst_bytes].
+    assert_eq!(cap.rate_bytes_per_sec(), 500_000);
+    let (_, epoch) = cap.load_rate_and_epoch();
+    assert_eq!(epoch & 1, 0, "settled rate_epoch must be even");
+    let level = cap.level_bytes();
+    let max_debt = 500_000i64 + PACKET as i64 * 8;
+    let max_burst = cap.burst_bytes() as i64 + PACKET as i64;
+    assert!(
+        level >= -max_debt && level <= max_burst,
+        "bucket level {level} outside valid bounds [{}, {}]",
+        -max_debt,
+        max_burst
+    );
+}

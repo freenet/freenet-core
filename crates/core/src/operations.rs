@@ -190,6 +190,20 @@ impl OpError {
         matches!(self, Self::ExecutorError(e) if e.is_contract_queue_full())
     }
 
+    /// Returns true when the executor refused because related contract state
+    /// the operation needs is not available on this node.
+    pub fn is_missing_related(&self) -> bool {
+        matches!(self, Self::ExecutorError(e) if e.is_missing_related())
+    }
+
+    /// The related contract a `MissingRelated` refusal names, if this is one.
+    pub(crate) fn missing_related_id(&self) -> Option<freenet_stdlib::prelude::ContractInstanceId> {
+        let Self::ExecutorError(e) = self else {
+            return None;
+        };
+        e.missing_related_id()
+    }
+
     /// Returns true ONLY when the contract's WASM merge/validate hit the
     /// execution time limit (#4861). Used by the per-contract merge-failure
     /// backoff to select the longer Timeout-class cooldown. See
@@ -917,7 +931,9 @@ pub(crate) async fn has_contract(
         | crate::contract::ContractHandlerEvent::GetStateAndSummaryQuery { .. }
         | crate::contract::ContractHandlerEvent::GetStateAndSummaryResponse { .. }
         | crate::contract::ContractHandlerEvent::ClientDisconnect { .. }
-        | crate::contract::ContractHandlerEvent::EvictContract { .. } => Ok(None),
+        | crate::contract::ContractHandlerEvent::EvictContract { .. }
+        | crate::contract::ContractHandlerEvent::FetchCodeByHash { .. }
+        | crate::contract::ContractHandlerEvent::FetchCodeByHashResponse { .. } => Ok(None),
     }
 }
 
@@ -2495,9 +2511,16 @@ mod routing_dataset_call_site_pins {
         // through the decision function with the stored-here and override
         // inputs: four lost-forward sites (waiter registration, stream send,
         // send/recv error, timeout), the overload arm and the other-error arm.
+        // The stored-here input is `may_store_here`: this hop stored, or it
+        // skipped its store for missing related state and stores before it
+        // answers as the storer (`terminus.finish`).
+        assert!(
+            relay.contains("letmay_store_here=stored_here||store_skipped.is_some();"),
+            "may_store_here must be derived from stored_here"
+        );
         assert_eq!(
             relay
-                .matches("put_forward_failure_finalizes_locally(stored_here,hop_overridden,")
+                .matches("put_forward_failure_finalizes_locally(may_store_here,hop_overridden,")
                 .count(),
             6,
             "each forward-failure arm and both downstream-error arms of drive_relay_put \

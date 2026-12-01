@@ -1900,11 +1900,30 @@ impl QuicPath {
         observer: Option<&dyn StreamProgressObserver>,
     ) -> BoundedSend {
         bounded_send(time, deadlines, self.connection_progress(), |progress| {
-            self.send_stream_with(stream_id, metadata, payload, observer, progress)
+            self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, false)
         })
         .await
     }
 
+    /// Like [`Self::send_stream_bounded`], but emits a `FrameKind::StreamZstd`
+    /// frame (`payload` must carry the 8-byte big-endian uncompressed length
+    /// followed by a single zstd frame).
+    pub(crate) async fn send_stream_zstd_bounded<T: TimeSource>(
+        &self,
+        time: &T,
+        deadlines: impl Into<SendDeadlines>,
+        stream_id: StreamId,
+        metadata: Option<&[u8]>,
+        payload: Bytes,
+        observer: Option<&dyn StreamProgressObserver>,
+    ) -> BoundedSend {
+        bounded_send(time, deadlines, self.connection_progress(), |progress| {
+            self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, true)
+        })
+        .await
+    }
+
+    #[cfg(test)]
     async fn send_stream_with(
         &self,
         stream_id: StreamId,
@@ -1913,9 +1932,26 @@ impl QuicPath {
         observer: Option<&dyn StreamProgressObserver>,
         progress: SendProgress,
     ) -> Result<(), QuicSendError> {
+        self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, false)
+            .await
+    }
+
+    async fn send_stream_with_kind(
+        &self,
+        stream_id: StreamId,
+        metadata: Option<&[u8]>,
+        payload: Bytes,
+        observer: Option<&dyn StreamProgressObserver>,
+        progress: SendProgress,
+        zstd_compressed: bool,
+    ) -> Result<(), QuicSendError> {
         self.debug_assert_carries_data();
         let metadata = frame_metadata(metadata);
-        let header = FrameHeader::stream(stream_id, payload.len() as u64, metadata.len())?;
+        let header = if zstd_compressed {
+            FrameHeader::stream_zstd(stream_id, payload.len() as u64, metadata.len())?
+        } else {
+            FrameHeader::stream(stream_id, payload.len() as u64, metadata.len())?
+        };
         let slot = self.stream_slot(header.total_len()).await?;
         let mut send = self
             .open(
@@ -2154,11 +2190,11 @@ impl QuicPath {
             self.controls_opening.wait().await;
         }
         let paid = match &pacing {
-            Some(pacing) => {
+            Some(pacing) if pacing.is_active() => {
                 let bytes = super::framing::HEADER_LEN + metadata.len();
-                Some(pace(pacing, bytes, &progress).await?)
+                pace(pacing, bytes, &progress).await?
             }
-            None => None,
+            _ => None,
         };
         // Polled once by hand, to tell an open that had to wait for the peer's
         // stream credit from one that did not (`quic_open_uni_waited`).
@@ -2300,13 +2336,17 @@ async fn pace(
     pacing: &pacer::Pacing,
     bytes: usize,
     progress: &SendProgress,
-) -> Result<pacer::PacedBytes, QuicSendError> {
+) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
+    if !pacing.is_active() {
+        return Ok(None);
+    }
     match pacing.take(bytes, progress.time_left()) {
+        pacer::Paced::Uncapped => Ok(None),
         pacer::Paced::Taken { bytes, wait } => {
             if !wait.is_zero() {
                 pacing.pacer.sleep(wait).await;
             }
-            Ok(bytes)
+            Ok(Some(bytes))
         }
         pacer::Paced::Refused => {
             progress.refuse();
@@ -3066,10 +3106,11 @@ impl Outgoing {
     /// racing a stop from the peer as every wait on an open stream does. A
     /// refusal ends the send as at its current deadline ([`pace`]).
     async fn pace(&mut self, bytes: usize) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
-        let Some(pacing) = self.pacing.clone() else {
+        let Some(pacing) = self.pacing.as_ref().filter(|p| p.is_active()).cloned() else {
             return Ok(None);
         };
         match pacing.take(bytes, self.progress.time_left()) {
+            pacer::Paced::Uncapped => Ok(None),
             pacer::Paced::Taken { bytes, wait } => {
                 if !wait.is_zero() {
                     self.race(pacing.pacer.sleep(wait)).await?;

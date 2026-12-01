@@ -12,9 +12,17 @@ fix whichever is wrong in the same change.
 ### Node-wide egress cap (#5940 decision 3)
 
 ```
-DemuxSocket owns one EgressCap (token bucket, allowed to go into debt) when
-total-bandwidth-limit is set, and charges EVERY datagram it sends. No setting
-→ no cap → one Option check per send.
+DemuxSocket holds one shared EgressCap (token bucket, allowed to go into debt)
+whenever global_bandwidth is present, starting disabled (rate == 0) when
+total-bandwidth-limit is unset so the local dashboard can toggle a cap live
+(#6375). When disabled, egress_cap() returns None after one relaxed atomic load
+and QUIC's SendPacer::is_active() short-circuits before taking a clock reading.
+When enabled (rate > 0), DemuxSocket charges EVERY datagram it sends. Live rate
+updates serialize under LiveBandwidthControl::persist_lock and
+EgressCap::rate_change_lock, rescale empty_at_ns before publishing the new rate,
+bracket rate_bytes_per_sec publication and retransmit-state resets with an
+even/odd rate_epoch seqlock (read by load_rate_and_epoch() on retransmit
+admission), and wake queued waiters when raising or disabling the cap.
 
 Only stream fragment tasks WAIT for the bucket (send_stream, pipe_stream;
 outbound_stream.rs::capped_attempt). With a cap, a fragment pays its
@@ -2458,8 +2466,9 @@ FrameHeader::decode refuses, never panics: unknown version or kind;
   None, deliberately); metadata or a nonzero
   stream_id on Short or Control; a Stream id that is not caller-named;
   fewer than 18 bytes. The sender builds headers through the same
-  checks. A new kind or field needs a new version, sent only to a peer
-  that said it reads it.
+  checks. New header fields need a new version; a new kind (StreamZstd,
+  kind 3, total_len > 8) is refused with UnknownKind by older peers and
+  must be version-gated (WIRE_ZSTD_MIN_VERSION).
 Sending (QuicPath::send_short_bounded / send_stream_bounded /
   send_stream_chunks_bounded / send_control_bounded; the forms without a
   deadline are #[cfg(test)]): returns when the peer's QUIC stack acked every byte, or

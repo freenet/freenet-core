@@ -30,8 +30,17 @@ pub use kek::{
 };
 pub use secret::*;
 
-/// Default maximum number of connections for the peer.
+/// Default maximum number of connections for regular (non-gateway) peers.
 pub const DEFAULT_MAX_CONNECTIONS: usize = crate::ring::Ring::DEFAULT_MAX_CONNECTIONS;
+
+/// Default maximum number of connections for gateway nodes.
+pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize =
+    crate::ring::Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS;
+
+/// Prior non-gateway default persisted into `config.toml` by releases `<= 0.2.168`.
+/// Skipped when merging `config.toml` for non-gateway peers (unless overridden by
+/// CLI/env) so upgrading peers automatically adopt [`DEFAULT_MAX_CONNECTIONS`] (64).
+const LEGACY_DEFAULT_MAX_CONNECTIONS: usize = 200;
 
 /// Memory assumed for sizing the QUIC windows when the OS query fails: 1 GiB,
 /// the same fallback the caches use.
@@ -645,7 +654,15 @@ impl ConfigArgs {
         PCK_VERSION
     }
 
+    #[cfg(test)]
     fn read_config(dir: &PathBuf) -> std::io::Result<Option<Config>> {
+        Self::read_config_with_meta(dir).map(|opt| opt.map(|(cfg, _)| cfg))
+    }
+
+    /// Reads the configuration file from `dir`, also reporting whether
+    /// `max-number-of-connections` was explicitly present in the file (as
+    /// opposed to populated by serde's field default).
+    fn read_config_with_meta(dir: &PathBuf) -> std::io::Result<Option<(Config, bool)>> {
         if !dir.exists() {
             return Ok(None);
         }
@@ -750,6 +767,8 @@ impl ConfigArgs {
                         // line/column spans that a Value-level parse loses.
                         let mut table =
                             toml::from_str::<toml::Table>(&content).map_err(invalid_data)?;
+                        let max_connections_explicit =
+                            table.contains_key("max-number-of-connections");
                         let redundant = redundant_key_spellings(
                             CONFIG_KEY_SPELLINGS,
                             &path.display().to_string(),
@@ -772,7 +791,7 @@ impl ConfigArgs {
                             config.secrets.cipher_path.clone(),
                         )?;
                         config.secrets = secrets;
-                        Ok(Some(config))
+                        Ok(Some((config, max_connections_explicit)))
                     }
                     "json" => {
                         let mut file = File::open(&path)?;
@@ -820,6 +839,10 @@ impl ConfigArgs {
                                 rewritten = true;
                             }
                         }
+                        let max_connections_explicit = object.as_object().is_some_and(|map| {
+                            map.get("max-number-of-connections")
+                                .is_some_and(|v| !v.is_null())
+                        });
                         let mut config = if rewritten {
                             serde_json::from_value::<Config>(object)?
                         } else {
@@ -831,7 +854,7 @@ impl ConfigArgs {
                             config.secrets.cipher_path.clone(),
                         )?;
                         config.secrets = secrets;
-                        Ok(Some(config))
+                        Ok(Some((config, max_connections_explicit)))
                     }
                     ext => Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -880,7 +903,7 @@ impl ConfigArgs {
                 )));
             }
 
-            Self::read_config(path)?
+            Self::read_config_with_meta(path)?
         } else {
             // find default application dir to see if there is a config file
             let (config, data, is_temp_dir) = {
@@ -902,7 +925,7 @@ impl ConfigArgs {
             if is_temp_dir {
                 None
             } else {
-                Self::read_config(&config)?.inspect(|_| {
+                Self::read_config_with_meta(&config)?.inspect(|_| {
                     tracing::debug!("Found configuration file in default directory");
                 })
             }
@@ -929,7 +952,7 @@ impl ConfigArgs {
         let cidrs_granted_this_boot = self.ws_api.allowed_source_cidrs.clone();
 
         // merge the configuration from the file with the command line arguments
-        if let Some(cfg) = cfg {
+        if let Some((cfg, max_connections_explicit)) = cfg {
             self.secrets.merge(cfg.secrets);
             self.mode.get_or_insert(cfg.mode);
             // GHSA-824h-7x5x-wfmf upgrade migration. `build()` persists the
@@ -1057,9 +1080,41 @@ impl ConfigArgs {
             self.network_api
                 .min_connections
                 .get_or_insert(cfg.network_api.min_connections);
-            self.network_api
-                .max_connections
-                .get_or_insert(cfg.network_api.max_connections);
+            // Migrate persisted `max-number-of-connections = 200` (the pre-0.2.169
+            // default) down to `DEFAULT_MAX_CONNECTIONS` (64) on non-gateway peers
+            // unless overridden by CLI/env or incompatible with `min_connections`
+            // (so we never invert `min_connections > max_connections`).
+            // For gateways, preserve any explicitly written `max-number-of-connections`
+            // (including an explicit `64`) and only fall through to
+            // `DEFAULT_GATEWAY_MAX_CONNECTIONS` (200) when the key was omitted from
+            // the file or when promoting a peer that held the peer default (`64`).
+            let effective_min_connections = self
+                .network_api
+                .min_connections
+                .unwrap_or(DEFAULT_MIN_CONNECTIONS);
+            let effective_is_gateway = self.network_api.is_gateway || cfg.is_gateway;
+            let skip_persisted_max_connections = if !max_connections_explicit {
+                true
+            } else if effective_is_gateway {
+                !cfg.is_gateway && cfg.network_api.max_connections == DEFAULT_MAX_CONNECTIONS
+            } else {
+                let migrating_legacy = cfg.network_api.max_connections
+                    == LEGACY_DEFAULT_MAX_CONNECTIONS
+                    && effective_min_connections <= DEFAULT_MAX_CONNECTIONS;
+                if migrating_legacy && self.network_api.max_connections.is_none() {
+                    tracing::info!(
+                        previous_max_connections = LEGACY_DEFAULT_MAX_CONNECTIONS,
+                        new_max_connections = DEFAULT_MAX_CONNECTIONS,
+                        "Migrating persisted legacy max-number-of-connections default to small-world cap"
+                    );
+                }
+                migrating_legacy
+            };
+            if !skip_persisted_max_connections {
+                self.network_api
+                    .max_connections
+                    .get_or_insert(cfg.network_api.max_connections);
+            }
             if cfg.network_api.streaming_threshold != default_streaming_threshold() {
                 self.network_api
                     .streaming_threshold
@@ -1638,10 +1693,19 @@ impl ConfigArgs {
                     .network_api
                     .min_connections
                     .unwrap_or(DEFAULT_MIN_CONNECTIONS),
-                max_connections: self
-                    .network_api
-                    .max_connections
-                    .unwrap_or(DEFAULT_MAX_CONNECTIONS),
+                max_connections: {
+                    let resolved_min = self
+                        .network_api
+                        .min_connections
+                        .unwrap_or(DEFAULT_MIN_CONNECTIONS);
+                    let role_default = if self.network_api.is_gateway {
+                        DEFAULT_GATEWAY_MAX_CONNECTIONS
+                    } else {
+                        DEFAULT_MAX_CONNECTIONS
+                    }
+                    .max(resolved_min);
+                    self.network_api.max_connections.unwrap_or(role_default)
+                },
                 streaming_threshold: self
                     .network_api
                     .streaming_threshold
@@ -1856,6 +1920,70 @@ impl ConfigArgs {
 
         Ok(this)
     }
+}
+
+static LIVE_CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically patch only `total_bandwidth_limit` in an existing `config.toml`
+/// without touching unrelated settings.
+///
+/// Refuses to synthesize a new partial `config.toml` if the file does not exist
+/// (a partial file missing required `Config` fields would fail to parse on the
+/// next boot). Removes both `"total_bandwidth_limit"` and its alias
+/// `"total-bandwidth-limit"` so a hand-edited kebab-case key can never collide
+/// with or shadow the updated value on restart. When `limit` is `None` (or
+/// `Some(0)`), both keys are omitted (unlimited). Writes to a PID+sequence
+/// temp file (`*.toml.tmp`), fsyncs, and atomically renames into place,
+/// removing the temp file if any step fails.
+pub(crate) fn persist_total_bandwidth_limit(
+    config_path: &std::path::Path,
+    limit: Option<u64>,
+) -> std::io::Result<()> {
+    let content = std::fs::read_to_string(config_path)?;
+    let mut table: toml::Table = toml::from_str(&content)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    table.remove("total_bandwidth_limit");
+    table.remove("total-bandwidth-limit");
+
+    if let Some(bytes) = limit.filter(|&b| b > 0) {
+        let signed = i64::try_from(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bandwidth limit exceeds TOML integer range",
+            )
+        })?;
+        table.insert(
+            "total_bandwidth_limit".to_string(),
+            toml::Value::Integer(signed),
+        );
+    }
+
+    let rendered = toml::to_string(&table)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = LIVE_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = config_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(rendered.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, config_path)?;
+        Ok(())
+    })();
+    if write_res.is_err()
+        && let Err(rm_err) = std::fs::remove_file(&tmp_path)
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(path = %tmp_path.display(), error = %rm_err, "Failed to clean up temp config file");
+    }
+    write_res
 }
 
 mod serde_log_level_filter {
@@ -2566,13 +2694,15 @@ pub struct NetworkArgs {
     )]
     pub min_connections: Option<usize>,
 
-    /// Maximum allowed connections for the ring topology. Default: 200.
+    /// Maximum allowed connections for the ring topology.
+    /// Default: 64 for regular peers, 200 for gateways.
     ///
     /// While this node carries data on QUIC (`transport-quic` prefer with a
     /// data share above 0), it is lowered to what QUIC's per-connection memory
     /// fits in an eighth of the host's memory (about 48 at 1 GiB, 80 at 2 GiB,
-    /// 161 at 4 GiB; 200 is kept from about 5 GiB up), with a line in the log,
-    /// but never below min-number-of-connections. The configured value is kept.
+    /// 161 at 4 GiB; 64 is kept from 2 GiB up and 200 from about 5 GiB up),
+    /// with a line in the log, but never below min-number-of-connections. The
+    /// configured value is kept.
     #[arg(long = "max-number-of-connections", env = "MAX_NUMBER_OF_CONNECTIONS")]
     #[serde(
         rename = "max-number-of-connections",
@@ -3124,10 +3254,10 @@ impl NetworkApiConfig {
     /// paces UDP (`peer_connection::paced_rate`) and QUIC
     /// (`quic::config::QuicRateLimit`) alike.
     ///
-    /// The node's only builder of the pool, and so the only thing keeping a
-    /// total of 0 from pacing: `QuicRateLimit::rate` and UDP's `paced_rate`
-    /// take any pool they are given, so a second builder that skipped this
-    /// would bring back pacing at the 1 MB/s minimum.
+    /// Returns `None` when `total-bandwidth-limit` is unset or 0; for live
+    /// dashboard reconfiguration (#6375), `P2pConnManager::build` falls back to
+    /// a dormant `GlobalBandwidthManager::new(0, ...)` whose
+    /// `effective_per_connection_rate()` returns `None` while total is 0.
     pub(crate) fn global_bandwidth_manager(
         &self,
     ) -> Option<std::sync::Arc<crate::transport::global_bandwidth::GlobalBandwidthManager>> {
@@ -3437,15 +3567,22 @@ impl ConnectionLimit {
     }
 
     /// Log a lowered limit once, at startup. The configured value is the
-    /// default when it is [`DEFAULT_MAX_CONNECTIONS`], which is logged at
+    /// default when it matches the node's role default
+    /// ([`DEFAULT_GATEWAY_MAX_CONNECTIONS`] for gateways,
+    /// [`DEFAULT_MAX_CONNECTIONS`] for regular peers), which is logged at
     /// INFO; any other value was set by the operator and is a WARN.
-    pub(crate) fn log(&self) {
+    pub(crate) fn log(&self, is_gateway: bool) {
         let Some(cap) = self.cap else {
             return;
         };
         let memory_mib = self.memory / (1024 * 1024);
+        let role_default = if is_gateway {
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        } else {
+            DEFAULT_MAX_CONNECTIONS
+        };
         match self.lowered_from {
-            Some(configured) if configured == DEFAULT_MAX_CONNECTIONS => tracing::info!(
+            Some(configured) if configured == role_default => tracing::info!(
                 max_connections = self.max,
                 memory_mib,
                 "Connection limit lowered from {configured} (the default value) to {} for \
@@ -10420,11 +10557,11 @@ shutdown-drain-secs = 42
     fn the_connection_limit_is_lowered_for_quic_memory_only_with_data() {
         const GIB: usize = 1024 * 1024 * 1024;
         let at = |max, min, data, memory| connection_limit_for(max, min, data, memory);
-        // The default at each host size, with data.
+        // The regular-peer default (64) at each host size, with data.
         for (memory, max) in [
             (GIB, 48),
-            (2 * GIB, 80),
-            (4 * GIB, 161),
+            (2 * GIB, DEFAULT_MAX_CONNECTIONS),
+            (4 * GIB, DEFAULT_MAX_CONNECTIONS),
             (8 * GIB, DEFAULT_MAX_CONNECTIONS),
             (7_600 * 1024 * 1024, DEFAULT_MAX_CONNECTIONS),
         ] {
@@ -10438,6 +10575,26 @@ shutdown-drain-secs = 42
             assert_eq!(
                 limit.lowered_from,
                 (max < DEFAULT_MAX_CONNECTIONS).then_some(DEFAULT_MAX_CONNECTIONS)
+            );
+        }
+        // The gateway default (200) at each host size, with data.
+        for (memory, max) in [
+            (GIB, 48),
+            (2 * GIB, 80),
+            (4 * GIB, 161),
+            (8 * GIB, DEFAULT_GATEWAY_MAX_CONNECTIONS),
+            (7_600 * 1024 * 1024, DEFAULT_GATEWAY_MAX_CONNECTIONS),
+        ] {
+            let limit = at(
+                DEFAULT_GATEWAY_MAX_CONNECTIONS,
+                DEFAULT_MIN_CONNECTIONS,
+                true,
+                memory,
+            );
+            assert_eq!(limit.max, max, "gateway {memory}");
+            assert_eq!(
+                limit.lowered_from,
+                (max < DEFAULT_GATEWAY_MAX_CONNECTIONS).then_some(DEFAULT_GATEWAY_MAX_CONNECTIONS)
             );
         }
         // Without data nothing is lowered.
@@ -10468,7 +10625,7 @@ shutdown-drain-secs = 42
 
     /// The node's limit follows its data share: `prefer` with a share above 0
     /// lowers it on a 1 GiB host; a share of 0, `shadow`, or an off endpoint
-    /// keeps 200. `prefer` with no `quic-data-percent` takes the release's
+    /// keeps `DEFAULT_MAX_CONNECTIONS` (64). `prefer` with no `quic-data-percent` takes the release's
     /// share: lowered once the release sets a ramp start. `quic-max-paths`
     /// follows the limit.
     #[tokio::test]
@@ -10533,6 +10690,176 @@ shutdown-drain-secs = 42
         off.network_api.quic_data_percent = Some("0".to_string());
         assert_eq!(off.network_api.connection_limit().max, 1_000_000);
         assert_eq!(off.network_api.quic_max_paths(), 1_000_000);
+    }
+
+    /// Upgrading non-gateway peers whose `config.toml` saved the legacy `200`
+    /// default migrate down to `DEFAULT_MAX_CONNECTIONS` (64), while explicit
+    /// CLI overrides and custom non-200 values are preserved. Gateways default
+    /// to `DEFAULT_GATEWAY_MAX_CONNECTIONS` (200) and keep `200` across reloads.
+    #[tokio::test]
+    async fn max_connections_sentinel_migration_and_gateway_default() {
+        // 1. Fresh non-gateway peer defaults to 64.
+        let peer_dir = tempfile::tempdir().unwrap();
+        let fresh_peer = local_args(peer_dir.path()).build().await.unwrap();
+        assert_eq!(
+            fresh_peer.network_api.max_connections,
+            DEFAULT_MAX_CONNECTIONS
+        );
+        assert_eq!(DEFAULT_MAX_CONNECTIONS, 64);
+
+        // 2. Non-gateway peer with persisted legacy `200` migrates to 64 on bare restart.
+        let mut legacy = local_args(peer_dir.path());
+        legacy.network_api.max_connections = Some(LEGACY_DEFAULT_MAX_CONNECTIONS);
+        let built_legacy = legacy.build().await.unwrap();
+        assert_eq!(
+            built_legacy.network_api.max_connections, LEGACY_DEFAULT_MAX_CONNECTIONS,
+            "explicit CLI/env override of 200 must be honored"
+        );
+        let migrated = local_args(peer_dir.path()).build().await.unwrap();
+        assert_eq!(
+            migrated.network_api.max_connections, DEFAULT_MAX_CONNECTIONS,
+            "persisted legacy 200 must migrate to 64 on bare restart for non-gateway peers"
+        );
+
+        // 3. Non-gateway peer with custom non-200 setting (e.g. 120) preserves it.
+        let mut custom = local_args(peer_dir.path());
+        custom.network_api.max_connections = Some(120);
+        custom.build().await.unwrap();
+        let reloaded_custom = local_args(peer_dir.path()).build().await.unwrap();
+        assert_eq!(reloaded_custom.network_api.max_connections, 120);
+
+        // 4. Fresh gateway defaults to 200 and keeps 200 across bare restarts.
+        let gw_dir = tempfile::tempdir().unwrap();
+        let mut gw_args = local_args(gw_dir.path());
+        gw_args.network_api.is_gateway = true;
+        gw_args.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        gw_args.network_api.public_port = Some(31337);
+        let fresh_gw = gw_args.build().await.unwrap();
+        assert_eq!(
+            fresh_gw.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+        assert_eq!(DEFAULT_GATEWAY_MAX_CONNECTIONS, 200);
+        let reloaded_gw = local_args(gw_dir.path()).build().await.unwrap();
+        assert!(reloaded_gw.is_gateway);
+        assert_eq!(
+            reloaded_gw.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+
+        // 5. Gateway config.toml omitting `max-number-of-connections` gets 200
+        //    (even though serde's field default is 64).
+        let min_gw_dir = tempfile::tempdir().unwrap();
+        let saved_gw_toml = std::fs::read_to_string(gw_dir.path().join("config.toml")).unwrap();
+        let stripped_toml: String = saved_gw_toml
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(
+            stripped_toml, saved_gw_toml,
+            "saved gateway config.toml must contain max-number-of-connections"
+        );
+        std::fs::write(min_gw_dir.path().join("config.toml"), stripped_toml).unwrap();
+        let min_gw = local_args(min_gw_dir.path()).build().await.unwrap();
+        assert!(min_gw.is_gateway);
+        assert_eq!(
+            min_gw.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+
+        // 6. Explicit CLI `--max-number-of-connections 64` on a gateway is honored
+        //    AND persists across a subsequent bare restart (not overwritten to 200).
+        let mut cli_gw = local_args(gw_dir.path());
+        cli_gw.network_api.is_gateway = true;
+        cli_gw.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        cli_gw.network_api.public_port = Some(31337);
+        cli_gw.network_api.max_connections = Some(64);
+        let built_cli_gw = cli_gw.build().await.unwrap();
+        assert_eq!(built_cli_gw.network_api.max_connections, 64);
+        let restarted_cli_gw = local_args(gw_dir.path()).build().await.unwrap();
+        assert!(restarted_cli_gw.is_gateway);
+        assert_eq!(
+            restarted_cli_gw.network_api.max_connections, 64,
+            "explicit max-number-of-connections = 64 on a gateway must survive bare restart"
+        );
+
+        // 7. High `min_connections > 64` never inverts `min_connections > max_connections`
+        //    on either fresh start or legacy `200` migration.
+        let high_min_dir = tempfile::tempdir().unwrap();
+        let mut high_min_legacy = local_args(high_min_dir.path());
+        high_min_legacy.network_api.min_connections = Some(80);
+        high_min_legacy.network_api.max_connections = Some(LEGACY_DEFAULT_MAX_CONNECTIONS);
+        let built_high_min = high_min_legacy.build().await.unwrap();
+        assert_eq!(built_high_min.network_api.min_connections, 80);
+        assert_eq!(built_high_min.network_api.max_connections, 200);
+        let restarted_high_min = local_args(high_min_dir.path()).build().await.unwrap();
+        assert_eq!(restarted_high_min.network_api.min_connections, 80);
+        assert_eq!(
+            restarted_high_min.network_api.max_connections, 200,
+            "legacy 200 must not migrate below min_connections = 80"
+        );
+
+        let fresh_high_min_dir = tempfile::tempdir().unwrap();
+        let mut fresh_high_min = local_args(fresh_high_min_dir.path());
+        fresh_high_min.network_api.min_connections = Some(80);
+        let built_fresh_high_min = fresh_high_min.build().await.unwrap();
+        assert_eq!(built_fresh_high_min.network_api.min_connections, 80);
+        assert_eq!(
+            built_fresh_high_min.network_api.max_connections, 80,
+            "default max_connections must clamp up to min_connections"
+        );
+
+        // 8. Minimal non-gateway config.toml omitting `max-number-of-connections`
+        //    with `min-number-of-connections = 80` must clamp up to 80 (never 64).
+        let omitted_high_min_dir = tempfile::tempdir().unwrap();
+        let saved_high_min =
+            std::fs::read_to_string(fresh_high_min_dir.path().join("config.toml")).unwrap();
+        let stripped_high_min: String = saved_high_min
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(
+            omitted_high_min_dir.path().join("config.toml"),
+            stripped_high_min,
+        )
+        .unwrap();
+        let omitted_high_min = local_args(omitted_high_min_dir.path())
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(omitted_high_min.network_api.min_connections, 80);
+        assert_eq!(
+            omitted_high_min.network_api.max_connections, 80,
+            "omitted max-number-of-connections must clamp up to min_connections = 80"
+        );
+
+        // 9. Peer-to-gateway promotion via `--is-gateway`: persisted peer default
+        //    (64) promotes to 200, while explicit CLI `--max-number-of-connections 64`
+        //    stays 64.
+        let promo_dir = tempfile::tempdir().unwrap();
+        let promo_peer = local_args(promo_dir.path()).build().await.unwrap();
+        assert_eq!(promo_peer.network_api.max_connections, 64);
+        let mut promo_gw = local_args(promo_dir.path());
+        promo_gw.network_api.is_gateway = true;
+        promo_gw.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)));
+        promo_gw.network_api.public_port = Some(31337);
+        let promoted = promo_gw.build().await.unwrap();
+        assert_eq!(
+            promoted.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+
+        let promo_cli_dir = tempfile::tempdir().unwrap();
+        let _ = local_args(promo_cli_dir.path()).build().await.unwrap();
+        let mut promo_cli_gw = local_args(promo_cli_dir.path());
+        promo_cli_gw.network_api.is_gateway = true;
+        promo_cli_gw.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)));
+        promo_cli_gw.network_api.public_port = Some(31337);
+        promo_cli_gw.network_api.max_connections = Some(64);
+        let promoted_cli = promo_cli_gw.build().await.unwrap();
+        assert_eq!(promoted_cli.network_api.max_connections, 64);
     }
 
     /// `quic-max-paths` (#5940) survives a bare restart, an unparsable value
@@ -14830,5 +15157,62 @@ shutdown-drain-secs = 42
         let cfg = boot_network_address(dir.path(), OperationMode::Network, None, false).await;
         assert_eq!(cfg.network_api.address, mapped);
         assert_eq!(cfg.network_api.dropped_persisted_loopback, None);
+    }
+
+    #[tokio::test]
+    async fn persist_total_bandwidth_limit_round_trips_through_config_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.total_bandwidth_limit = Some(2_000_000);
+        let initial = args
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("initial config build");
+        assert_eq!(initial.network_api.total_bandwidth_limit, Some(2_000_000));
+
+        let config_path = initial.config_dir().join("config.toml");
+
+        // Patch to 500 KB/s and verify a fresh boot reads 500 KB/s while
+        // preserving unrelated config keys (mode, ws_api port, etc.).
+        persist_total_bandwidth_limit(&config_path, Some(500_000)).unwrap();
+        let reboot1 = ws_api_test_args(OperationMode::Network, dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("reboot after cap update");
+        assert_eq!(reboot1.network_api.total_bandwidth_limit, Some(500_000));
+        assert_eq!(reboot1.ws_api.port, initial.ws_api.port);
+
+        // Patch to Unlimited (None) and verify a fresh boot reads None.
+        persist_total_bandwidth_limit(&config_path, None).unwrap();
+        let reboot2 = ws_api_test_args(OperationMode::Network, dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("reboot after removing cap");
+        assert_eq!(reboot2.network_api.total_bandwidth_limit, None);
+        assert_eq!(reboot2.ws_api.port, initial.ws_api.port);
+
+        // Missing config.toml must error without synthesizing a partial file.
+        let missing = dir.path().join("nonexistent_config.toml");
+        let err = persist_total_bandwidth_limit(&missing, Some(500_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !missing.exists(),
+            "must never synthesize a partial config.toml"
+        );
+
+        // Invalid TOML must fail without clobbering the file.
+        let broken = dir.path().join("broken_config.toml");
+        std::fs::write(&broken, "not = [valid toml").unwrap();
+        let err = persist_total_bandwidth_limit(&broken, Some(500_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read_to_string(&broken).unwrap(),
+            "not = [valid toml"
+        );
+
+        // Values exceeding i64::MAX (TOML integer range) must return InvalidInput.
+        let err = persist_total_bandwidth_limit(&config_path, Some(u64::MAX)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

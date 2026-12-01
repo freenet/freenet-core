@@ -1,0 +1,77 @@
+name: Cargo Deny
+
+# Dependency ban enforcement and weekly advisory visibility (deny.toml).
+#
+#   pull_request / push to main: deterministic `cargo deny --locked check bans`
+#       only, enforcing the aws-lc-rs / aws-lc-sys ban in deny.toml without
+#       fetching RustSec advisory databases or stalling unrelated PRs.
+#   schedule / workflow_dispatch: also runs `advisories` in non-blocking
+#       advisory-only mode so newly disclosed RustSec CVEs are surfaced weekly.
+
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/cargo-deny.yml
+  pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/cargo-deny.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-deny-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bans:
+    name: Check banned crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2
+
+      - name: Check banned crates
+        run: cargo deny --locked check bans
+
+  advisories:
+    name: Weekly RustSec advisories (advisory-only)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2
+
+      - name: Check RustSec advisories (non-blocking)
+        continue-on-error: true
+        run: cargo deny --locked check advisories

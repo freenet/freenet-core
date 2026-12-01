@@ -1110,6 +1110,7 @@ pub(crate) fn on_summary_comparison(
     their_summary: &[u8],
 ) {
     use super::propagation_stats::{PropagationEvent, record_propagation_event};
+    let now = op_manager.ring.time_source.now();
     let verdict = op_manager.verify_soon.on_comparison(
         key,
         peer,
@@ -1120,8 +1121,21 @@ pub(crate) fn on_summary_comparison(
         ),
         their_summary,
         || pair_busy(op_manager, key, peer),
-        op_manager.ring.time_source.now(),
+        now,
     );
+    if matches!(
+        verdict,
+        Verdict::Stale | Verdict::Escalate | Verdict::Held(_)
+    ) || (stale
+        && matches!(
+            evidence,
+            crate::ring::futile_repair::OutcomeEvidence::Verdict
+        ))
+    {
+        op_manager
+            .broadcast_tree
+            .promote_to_eager(key.id(), &peer.0, now);
+    }
     let events: &[PropagationEvent] = match verdict {
         Verdict::Ignored => &[],
         Verdict::Converged => &[PropagationEvent::VerifyPeerConverged],

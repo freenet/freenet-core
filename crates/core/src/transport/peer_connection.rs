@@ -1132,7 +1132,14 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
     fn take_quic_short(&mut self, short: super::quic::path::InboundShort) -> Vec<u8> {
         let bytes = self.dispatch.take_short(short, &self.inbound_budget);
         self.note_quic_delivery(|| {
-            let decoded = bincode::deserialize::<crate::message::NetMessage>(&bytes).is_ok();
+            let decoded = crate::transport::wire_compression::maybe_decompress_net_message(
+                &bytes,
+                streaming::MAX_STREAM_TOTAL_BYTES as usize,
+            )
+            .ok()
+            .is_some_and(|plain| {
+                bincode::deserialize::<crate::message::NetMessage>(&plain).is_ok()
+            });
             format!(
                 "received a short on the path, {} B, {}",
                 bytes.len(),
@@ -1221,7 +1228,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             self.remote_conn.bandwidth_limit,
             self.remote_conn.global_bandwidth.clone(),
         );
-        limit.rate().is_some().then_some(limit)
+        limit.has_pacer_source().then_some(limit)
     }
 
     /// What sends one tracked packet on the UDP session from outside the
@@ -2393,6 +2400,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             let retx_deferral = &mut self.retx_deferral;
                             tracker.get_resend_admitted(|kind, len| {
                                 let Some(cap) = cap else {
+                                    retx_deferral.end_run(None);
                                     return Ok(());
                                 };
                                 match retx_deferral.admit(cap, kind, len, rto, now) {
@@ -2611,7 +2619,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             .remote_conn
                             .global_bandwidth
                             .as_ref()
-                            .map(|global| global.current_per_connection_rate());
+                            .and_then(|global| global.effective_per_connection_rate());
                         let new_rate =
                             paced_rate(cc_rate, global_limit, self.remote_conn.bandwidth_limit);
 
@@ -2621,6 +2629,10 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             .unwrap_or(0);
 
                         self.remote_conn.token_bucket.set_rate(new_rate);
+                        self.remote_conn.token_bucket.set_capacity(
+                            (new_rate / 10)
+                                .max(crate::transport::connection_handler::MIN_BUCKET_CAPACITY_BYTES),
+                        );
                         self.last_rate_update_nanos = Some(now_nanos);
 
                         tracing::debug!(
@@ -3773,6 +3785,8 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
     ) {
         let udp = self.udp_stream_sender();
+        let allow_zstd =
+            crate::transport::wire_compression::version_supports_wire_zstd(self.remote_version());
         let task = match self.quic_data_route() {
             Some(route) => GlobalExecutor::spawn(
                 quic_send::send_stream_on_path(
@@ -3783,6 +3797,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     completion_tx,
                     progress,
                     udp,
+                    allow_zstd,
                 )
                 .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
             ),

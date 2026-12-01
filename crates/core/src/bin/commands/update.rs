@@ -2351,7 +2351,7 @@ fn validate_extract_path(dest_dir: &Path, dest_dir_canonical: &Path, path: &Path
 /// `freenet --version`, tolerating leading lines, an optional `v` prefix, and
 /// trailing lines such as `Build timestamp: ...`. Rejects ambiguous output
 /// containing multiple `Freenet version:` lines.
-fn parse_reported_freenet_version(stdout: &str) -> Option<Version> {
+pub(crate) fn parse_reported_freenet_version(stdout: &str) -> Option<Version> {
     let mut found: Option<Version> = None;
     for line in stdout.lines() {
         if let Some(rest) = line.trim_start().strip_prefix("Freenet version:") {
@@ -3239,50 +3239,438 @@ fn ensure_service_file_updated(_binary_path: &Path, _quiet: bool) -> Result<()> 
     Ok(())
 }
 
-/// Where [`replace_binary`] moves the binary it replaces before moving the new
-/// one in. Between those two renames there is no binary at `dest`, so a
-/// supervisor that kills `freenet update` there puts this one back (the run
-/// wrapper's crash-loop update, #6152).
+/// Normalize a file's parent directory path, treating a bare relative filename's
+/// empty parent (`""`) as `"."`.
+fn normalized_parent(path: &Path) -> Result<&Path> {
+    let parent = path
+        .parent()
+        .context("Destination path has no parent directory")?;
+    if parent.as_os_str().is_empty() {
+        Ok(Path::new("."))
+    } else {
+        Ok(parent)
+    }
+}
+
+/// Compare file names using the platform's path-casing semantics (ASCII
+/// case-insensitive on Windows NTFS, exact on Unix).
+fn backup_name_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Strip a filename prefix using platform path-casing semantics.
+fn strip_backup_name_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    #[cfg(windows)]
+    {
+        if name.len() >= prefix.len()
+            && name.is_char_boundary(prefix.len())
+            && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            Some(&name[prefix.len()..])
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        name.strip_prefix(prefix)
+    }
+}
+
+/// Returns true only when `path` definitely does not exist (`ErrorKind::NotFound`).
+///
+/// On Windows, a delete-pending file (`STATUS_DELETE_PENDING`) returns
+/// `PermissionDenied` from `symlink_metadata`, not `NotFound`; treating any
+/// error as "slot free" would pick an un-renamable delete-pending path.
+#[cfg_attr(unix, allow(dead_code))]
+fn path_is_free(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Primary backup path used when a platform requires moving `dest` aside before
+/// installing the replacement (Windows). Between those two renames there is no
+/// binary at `dest`, so a supervisor that kills `freenet update` there puts the
+/// moved-aside binary back (the run wrapper's crash-loop update, #6152).
 pub(crate) fn binary_backup_path(dest: &Path) -> PathBuf {
     dest.with_extension("old")
 }
 
-fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
-    let backup_path = binary_backup_path(dest);
-    let parent_dir = dest
-        .parent()
-        .context("Destination path has no parent directory")?;
+/// Returns true if `candidate` is either the primary [`binary_backup_path`] for
+/// `dest` (`freenet.old`) or a rotated unique fallback backup
+/// (`freenet.old.<pid>` / `freenet.old.<pid>.<seq>`) in the same directory.
+pub(crate) fn is_binary_backup_file(dest: &Path, candidate: &Path) -> bool {
+    let Ok(dest_parent) = normalized_parent(dest) else {
+        return false;
+    };
+    let Ok(cand_parent) = normalized_parent(candidate) else {
+        return false;
+    };
+    if cand_parent != dest_parent {
+        return false;
+    }
+    let Some(dest_name) = dest.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(cand_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if backup_name_eq(cand_name, dest_name) {
+        return false;
+    }
+    let backup = binary_backup_path(dest);
+    let Some(base_name) = backup.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if backup_name_eq(cand_name, base_name) {
+        return true;
+    }
+    let Some(suffix) =
+        strip_backup_name_prefix(cand_name, base_name).and_then(|s| s.strip_prefix('.'))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && !suffix.starts_with('.')
+        && !suffix.ends_with('.')
+        && !suffix.contains("..")
+        && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
 
-    // Remove old backup if it exists
-    if backup_path.exists() {
-        fs::remove_file(&backup_path).context("Failed to remove old backup")?;
+/// Find existing backup files for `dest` in priority order for crash recovery:
+/// newest modification time first, then rotated fallback backups
+/// (`freenet.old.<pid>*`) ahead of `freenet.old` on mtime tie, then
+/// deterministic name order.
+pub(crate) fn find_binary_backup_candidates(dest: &Path) -> Vec<PathBuf> {
+    let Ok(parent) = normalized_parent(dest) else {
+        return Vec::new();
+    };
+    let primary = binary_backup_path(dest);
+    let Some(base_name) = primary.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(std::time::SystemTime, bool, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_binary_backup_file(dest, &path) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_rotated = !backup_name_eq(&name, base_name);
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        found.push((mtime, is_rotated, name, path));
+    }
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    found.into_iter().map(|(_, _, _, p)| p).collect()
+}
+
+static REPLACE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Age threshold after which orphaned `.{file_name}.new.<pid>.<seq>.tmp`
+/// staging files from killed or AV-interrupted updates are swept.
+const STALE_STAGING_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Maximum `create_new(true)` staging-filename attempts before failing.
+const MAX_STAGE_TEMP_ATTEMPTS: usize = 64;
+
+/// Maximum numeric sequence suffix for rotated Windows backup paths
+/// (`freenet.old.<pid>.<seq>`).
+#[cfg_attr(unix, allow(dead_code))]
+const MAX_BACKUP_ROTATION_SEQUENCE: u32 = 1024;
+
+/// Maximum rotated backup targets tried if moving `dest` aside encounters
+/// concurrent collisions or delete-pending slots on Windows.
+#[cfg_attr(unix, allow(dead_code))]
+const MAX_BACKUP_RENAME_ATTEMPTS: usize = 8;
+
+/// Copy `new_binary` into a unique same-directory staging file, apply executable
+/// permissions on Unix, and `sync_all()` the file before returning its path.
+fn stage_binary_to_temp(new_binary: &Path, parent_dir: &Path, dest: &Path) -> Result<PathBuf> {
+    let file_name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let pid = std::process::id();
+
+    let mut src = File::open(new_binary).context("Failed to open new binary for installation")?;
+
+    let mut last_err = None;
+    let mut staged: Option<(PathBuf, File)> = None;
+    for _ in 0..MAX_STAGE_TEMP_ATTEMPTS {
+        let seq = REPLACE_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent_dir.join(format!(".{file_name}.new.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                staged = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                return Err(e).context("Failed to create staging file in target directory");
+            }
+        }
+    }
+    let (temp_new, mut dst) = staged.ok_or_else(|| {
+        last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("exhausted staging file candidates"))
+            .context("Failed to create unique staging file in target directory")
+    })?;
+
+    let stage_result: io::Result<()> = (|| {
+        io::copy(&mut src, &mut dst)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = dst.metadata()?.permissions();
+            perms.set_mode(0o755);
+            dst.set_permissions(perms)?;
+        }
+        dst.sync_all()?;
+        Ok(())
+    })();
+
+    drop(dst);
+    if let Err(e) = stage_result {
+        drop(fs::remove_file(&temp_new));
+        return Err(e).context("Failed to copy and sync new binary to target directory");
     }
 
-    // First, copy new binary to a temp location in the same directory
-    // This ensures the rename will be atomic (same filesystem)
-    let file_stem = dest.file_name().unwrap_or_default().to_string_lossy();
-    let temp_new = parent_dir.join(format!(".{file_stem}.new.tmp"));
-    fs::copy(new_binary, &temp_new).context("Failed to copy new binary to target directory")?;
+    Ok(temp_new)
+}
 
-    // Set executable permissions on temp file
+/// Best-effort sweep of old orphaned `.{file_name}.new.<pid>.<seq>.tmp` files
+/// left behind by hard-killed or AV-interrupted previous updates.
+fn sweep_stale_staging_temps(parent_dir: &Path, dest: &Path) {
+    let Some(file_name) = dest.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{file_name}.new.");
+    let our_prefix = format!(".{file_name}.new.{}.", std::process::id());
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = fs::read_dir(parent_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".tmp") {
+            continue;
+        }
+        if strip_backup_name_prefix(&name, &prefix).is_none()
+            || strip_backup_name_prefix(&name, &our_prefix).is_some()
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= STALE_STAGING_TEMP_MAX_AGE);
+        if is_old {
+            drop(fs::remove_file(entry.path()));
+        }
+    }
+}
+
+/// Best-effort fsync of `dir` after a directory entry rename on Unix so the
+/// updated entry is durable across power loss. Filesystems that do not support
+/// directory fsync (e.g. returning `EINVAL`) are ignored.
+fn sync_parent_dir(dir: &Path) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&temp_new)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&temp_new, perms)?;
+        if let Ok(dir_file) = File::open(dir) {
+            drop(dir_file.sync_all());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn cleanup_stale_backups(
+    dest: &Path,
+    active_backup: Option<&Path>,
+    remove_fn: &impl Fn(&Path) -> io::Result<()>,
+) {
+    for candidate in find_binary_backup_candidates(dest) {
+        if let Err(e) = remove_fn(&candidate) {
+            if active_backup.is_some_and(|b| b == candidate) {
+                stderr_line!(
+                    "Warning: Failed to remove backup file {}: {}",
+                    candidate.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn next_unique_rotated_backup_path(
+    dest: &Path,
+    pid: u32,
+    start_seq: u32,
+) -> Result<(PathBuf, u32)> {
+    let parent_dir = normalized_parent(dest)?;
+    let primary = binary_backup_path(dest);
+    let base_name = primary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid backup file name")?;
+
+    if start_seq == 0 {
+        let first = parent_dir.join(format!("{base_name}.{pid}"));
+        if path_is_free(&first) {
+            return Ok((first, 1));
+        }
+    }
+    let first_numbered = start_seq.max(1);
+    for seq in first_numbered..=MAX_BACKUP_ROTATION_SEQUENCE {
+        let candidate = parent_dir.join(format!("{base_name}.{pid}.{seq}"));
+        if path_is_free(&candidate) {
+            return Ok((candidate, seq + 1));
+        }
+    }
+    anyhow::bail!(
+        "Could not allocate a unique backup path for {} after {MAX_BACKUP_ROTATION_SEQUENCE} attempts",
+        dest.display()
+    )
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn choose_backup_path(
+    dest: &Path,
+    pid: u32,
+    remove_fn: &impl Fn(&Path) -> io::Result<()>,
+) -> Result<(PathBuf, u32)> {
+    let primary = binary_backup_path(dest);
+    // Only try freeing the primary slot before moving `dest` aside; defer
+    // sweeping other stale backups until the new binary is safely installed at
+    // `dest` so retries never delete a surviving recovery copy prematurely.
+    if !path_is_free(&primary) {
+        drop(remove_fn(&primary));
+    }
+    if path_is_free(&primary) {
+        return Ok((primary, 0));
+    }
+    // Primary backup could not be removed (e.g. still locked or delete-pending
+    // on Windows from a prior update). Use a unique rotated backup path so the
+    // update is not blocked until reboot.
+    next_unique_rotated_backup_path(dest, pid, 0)
+}
+
+/// Two-step move-aside replacement used on Windows (where overwriting a running
+/// executable directly fails, but renaming it aside succeeds). Exposed as a
+/// cross-platform helper so Unix test suites also verify locked-backup fallback
+/// and rollback behavior.
+#[cfg_attr(unix, allow(dead_code))]
+fn replace_binary_two_step(
+    new_binary: &Path,
+    dest: &Path,
+    pid: u32,
+    remove_fn: impl Fn(&Path) -> io::Result<()>,
+) -> Result<PathBuf> {
+    replace_binary_two_step_with_rename(new_binary, dest, pid, remove_fn, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn replace_binary_two_step_with_rename(
+    new_binary: &Path,
+    dest: &Path,
+    pid: u32,
+    remove_fn: impl Fn(&Path) -> io::Result<()>,
+    rename_fn: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<PathBuf> {
+    let parent_dir = normalized_parent(dest)?;
+
+    // Stage the new binary in the same directory and fsync it before touching dest.
+    let temp_new = stage_binary_to_temp(new_binary, parent_dir, dest)?;
+
+    let mut backup_path = binary_backup_path(dest);
+    let mut moved_old = false;
+
+    if fs::symlink_metadata(dest).is_ok() {
+        let (initial_backup, mut next_seq) = match choose_backup_path(dest, pid, &remove_fn) {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(fs::remove_file(&temp_new));
+                return Err(e);
+            }
+        };
+        backup_path = initial_backup;
+
+        let mut last_err = None;
+        for attempt in 0..MAX_BACKUP_RENAME_ATTEMPTS {
+            match rename_fn(dest, &backup_path) {
+                Ok(()) => {
+                    last_err = None;
+                    moved_old = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 == MAX_BACKUP_RENAME_ATTEMPTS
+                        || fs::symlink_metadata(dest).is_err()
+                    {
+                        break;
+                    }
+                    match next_unique_rotated_backup_path(dest, pid, next_seq) {
+                        Ok((fallback, seq_after)) => {
+                            backup_path = fallback;
+                            next_seq = seq_after;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            drop(fs::remove_file(&temp_new));
+            #[cfg(unix)]
+            let ctx = "Failed to backup current binary. You may need to run with sudo.";
+            #[cfg(not(unix))]
+            let ctx = "Failed to backup current binary";
+            return Err(e).context(ctx);
+        }
     }
 
-    if dest.exists() {
-        // Rename current to backup (atomic on Unix)
-        fs::rename(dest, &backup_path)
-            .context("Failed to backup current binary. You may need to run with sudo.")?;
-    }
-
-    // Rename temp to dest (atomic on Unix)
-    if let Err(e) = fs::rename(&temp_new, dest) {
-        // Try to restore backup
-        if backup_path.exists() {
+    if let Err(e) = rename_fn(&temp_new, dest) {
+        if moved_old && fs::symlink_metadata(&backup_path).is_ok() {
             if let Err(restore_err) = fs::rename(&backup_path, dest) {
                 stderr_line!(
                     "CRITICAL: Failed to restore backup after update failure. \
@@ -3292,24 +3680,62 @@ fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
                 stderr_line!("Restore error: {}", restore_err);
             }
         }
-        // Clean up temp file (best-effort, failure is non-fatal during error recovery)
         drop(fs::remove_file(&temp_new));
         return Err(e).context("Failed to install new binary");
     }
 
-    // Remove backup on success
-    if backup_path.exists() {
-        if let Err(e) = fs::remove_file(&backup_path) {
-            // Non-fatal: warn but don't fail
-            stderr_line!(
-                "Warning: Failed to remove backup file {}: {}",
-                backup_path.display(),
-                e
-            );
+    sync_parent_dir(parent_dir);
+
+    // Only after the new binary is installed at `dest`, clean up the backup we
+    // just created (non-fatal on Windows when `dest` was the running exe) along
+    // with any previously locked backups whose processes have since exited.
+    let active = moved_old.then_some(backup_path.as_path());
+    cleanup_stale_backups(dest, active, &remove_fn);
+    sweep_stale_staging_temps(parent_dir, dest);
+
+    Ok(backup_path)
+}
+
+/// Replace the binary at `dest` with `new_binary`.
+///
+/// Both platforms first stage `new_binary` into a unique `create_new(true)`
+/// file in `dest`'s directory and call `sync_all()`. On Unix, `dest` is then
+/// replaced with a single atomic `rename(2)` (no missing-binary window). On
+/// Windows, `dest` is moved aside to `freenet.old` (or a unique rotated
+/// `freenet.old.<pid>[.<seq>]` if `freenet.old` is locked or delete-pending)
+/// before renaming the staged file into place, with rollback on failure.
+///
+/// # Errors
+///
+/// Returns an error if `dest` has no parent directory, if `new_binary` cannot
+/// be staged or synced, or if the rename into `dest` (or move-aside backup on
+/// Windows) fails.
+pub(crate) fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent_dir = normalized_parent(dest)?;
+        let temp_new = stage_binary_to_temp(new_binary, parent_dir, dest)?;
+
+        // On Unix, rename(2) atomically replaces the directory entry at `dest`
+        // with zero window where `dest` is missing, while any running process
+        // keeps its old inode mapped until it exits.
+        if let Err(e) = fs::rename(&temp_new, dest) {
+            drop(fs::remove_file(&temp_new));
+            return Err(e).context("Failed to install new binary. You may need to run with sudo.");
         }
+
+        sync_parent_dir(parent_dir);
+        sweep_stale_staging_temps(parent_dir, dest);
+        Ok(())
     }
 
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        replace_binary_two_step(new_binary, dest, std::process::id(), |path| {
+            fs::remove_file(path)
+        })?;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -6804,5 +7230,345 @@ done
             );
             assert!(is_release_verification_failure(&err));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_binary_unix_replaces_directly_without_backup_or_temp_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet");
+        let src = dir.path().join("freenet-new");
+        let stale_tmp = dir.path().join(".freenet.new.999999.0.tmp");
+        fs::write(&dest, b"old-binary").unwrap();
+        fs::write(&src, b"new-binary").unwrap();
+        fs::write(&stale_tmp, b"orphaned-staging").unwrap();
+        let two_hours_ago = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        filetime::set_file_mtime(&stale_tmp, two_hours_ago).unwrap();
+
+        replace_binary(&src, &dest).unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), b"new-binary");
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "replaced binary must be executable (0o755)");
+        assert!(
+            !binary_backup_path(&dest).exists(),
+            "Unix replace_binary must rename directly without creating .old"
+        );
+        assert!(
+            !stale_tmp.exists(),
+            "stale staging temp from a prior killed update should be swept"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp") || name.contains(".old"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging or backup files should remain: {leftovers:?}"
+        );
+
+        // Fresh install when dest does not exist yet.
+        let fresh_dest = dir.path().join("freenet-fresh");
+        replace_binary(&src, &fresh_dest).unwrap();
+        assert_eq!(fs::read(&fresh_dest).unwrap(), b"new-binary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_binary_unix_failure_paths_preserve_dest_and_clean_staging_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet");
+        fs::write(&dest, b"original-binary").unwrap();
+
+        // 1. Missing source binary fails in stage_binary_to_temp without
+        //    touching dest or leaving staging temps.
+        let missing_src = dir.path().join("does-not-exist");
+        let err = replace_binary(&missing_src, &dest).expect_err("missing source must fail");
+        assert!(err.to_string().contains("Failed to open new binary"));
+        assert_eq!(fs::read(&dest).unwrap(), b"original-binary");
+
+        // 2. Rename failure (renaming a file over a directory fails with EISDIR
+        //    on Unix) cleans up the staged temp file and leaves the target intact.
+        let src = dir.path().join("freenet-new");
+        fs::write(&src, b"new-binary").unwrap();
+        let dest_dir = dir.path().join("freenet-dir-target");
+        fs::create_dir(&dest_dir).unwrap();
+        let rename_err =
+            replace_binary(&src, &dest_dir).expect_err("renaming file over directory must fail");
+        assert!(
+            rename_err
+                .to_string()
+                .contains("Failed to install new binary")
+        );
+        assert!(dest_dir.is_dir(), "target directory must remain intact");
+
+        let staging_leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            staging_leftovers.is_empty(),
+            "failed Unix replace_binary must not leak staging temps: {staging_leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn sweep_stale_staging_temps_preserves_fresh_boundary_and_own_pid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet");
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let max_age_secs = STALE_STAGING_TEMP_MAX_AGE.as_secs() as i64;
+
+        let other_pid = std::process::id().wrapping_add(10_000);
+        let old_other = dir.path().join(format!(".freenet.new.{other_pid}.0.tmp"));
+        let fresh_other = dir.path().join(format!(".freenet.new.{other_pid}.1.tmp"));
+        let under_threshold = dir.path().join(format!(".freenet.new.{other_pid}.2.tmp"));
+        let old_own_pid = dir
+            .path()
+            .join(format!(".freenet.new.{}.999.tmp", std::process::id()));
+
+        for p in [&old_other, &fresh_other, &under_threshold, &old_own_pid] {
+            fs::write(p, b"staged").unwrap();
+        }
+        // Strictly older than STALE_STAGING_TEMP_MAX_AGE -> swept.
+        filetime::set_file_mtime(
+            &old_other,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs - 120, 0),
+        )
+        .unwrap();
+        // Just under STALE_STAGING_TEMP_MAX_AGE -> preserved.
+        filetime::set_file_mtime(
+            &under_threshold,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs + 120, 0),
+        )
+        .unwrap();
+        // Own PID even when ancient -> preserved.
+        filetime::set_file_mtime(
+            &old_own_pid,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs - 7200, 0),
+        )
+        .unwrap();
+
+        sweep_stale_staging_temps(dir.path(), &dest);
+
+        assert!(!old_other.exists(), "old other-PID temp must be swept");
+        assert!(fresh_other.exists(), "fresh other-PID temp must be kept");
+        assert!(
+            under_threshold.exists(),
+            "temp under STALE_STAGING_TEMP_MAX_AGE must be kept"
+        );
+        assert!(
+            old_own_pid.exists(),
+            "temp matching current PID prefix must be skipped"
+        );
+    }
+
+    #[test]
+    fn replace_binary_two_step_uses_unique_backup_when_old_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet.exe");
+        let src_v2 = dir.path().join("new-v2.exe");
+        let src_v3 = dir.path().join("new-v3.exe");
+        let primary_old = binary_backup_path(&dest);
+        let stale_other = dir.path().join("freenet.old.999");
+
+        fs::write(&dest, b"v1").unwrap();
+        fs::write(&src_v2, b"v2").unwrap();
+        fs::write(&src_v3, b"v3").unwrap();
+        fs::write(&primary_old, b"locked-v0").unwrap();
+        fs::write(&stale_other, b"stale-removable").unwrap();
+
+        // Simulate Windows ERROR_ACCESS_DENIED when removing primary_old.
+        let locked_primary = primary_old.clone();
+        let backup_v1 = replace_binary_two_step(&src_v2, &dest, 4242, |path| {
+            if path == locked_primary {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "locked by running wrapper",
+                ))
+            } else {
+                fs::remove_file(path)
+            }
+        })
+        .expect("locked freenet.old must not block binary replacement");
+
+        assert_eq!(fs::read(&dest).unwrap(), b"v2");
+        assert_eq!(
+            backup_v1,
+            dir.path().join("freenet.old.4242"),
+            "must fall back to a unique PID-qualified backup path"
+        );
+        assert!(
+            primary_old.exists(),
+            "locked primary backup remains untouched"
+        );
+        assert!(
+            !stale_other.exists(),
+            "unlocked stale backups should be cleaned up after swap succeeds"
+        );
+        assert!(
+            !backup_v1.exists(),
+            "unlocked rotated backup should be removed after swap"
+        );
+
+        // Second swap where BOTH primary_old AND freenet.old.4242 are locked.
+        fs::write(&backup_v1, b"locked-v1").unwrap();
+        let locked_second = backup_v1.clone();
+        let backup_v2 = replace_binary_two_step(&src_v3, &dest, 4242, |path| {
+            if path == locked_primary || path == locked_second {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            } else {
+                fs::remove_file(path)
+            }
+        })
+        .expect("locked primary and pid backup must allocate next sequence");
+
+        assert_eq!(fs::read(&dest).unwrap(), b"v3");
+        assert_eq!(backup_v2, dir.path().join("freenet.old.4242.1"));
+    }
+
+    #[test]
+    fn replace_binary_two_step_rolls_back_and_preserves_backups_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet.exe");
+        let src = dir.path().join("new.exe");
+        let stale_backup = dir.path().join("freenet.old.888");
+        fs::write(&dest, b"original-v1").unwrap();
+        fs::write(&src, b"candidate-v2").unwrap();
+        fs::write(&stale_backup, b"older-v0").unwrap();
+
+        // Fail the second rename (temp -> dest) after dest -> backup succeeded.
+        let dest_clone = dest.clone();
+        let err = replace_binary_two_step_with_rename(
+            &src,
+            &dest,
+            4242,
+            |p| fs::remove_file(p),
+            |from, to| {
+                if to == dest_clone {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "AV lock on second rename",
+                    ))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+        )
+        .expect_err("second rename failure must propagate");
+        assert!(err.to_string().contains("Failed to install new binary"));
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"original-v1",
+            "original binary must be restored on second-rename failure"
+        );
+        assert!(
+            stale_backup.exists(),
+            "stale backups must NOT be deleted when replacement fails"
+        );
+
+        // When dest is missing and only a backup survives, a failing retry must
+        // keep that surviving backup intact.
+        fs::remove_file(&dest).unwrap();
+        let surviving = binary_backup_path(&dest);
+        fs::write(&surviving, b"last-good-copy").unwrap();
+        let err2 = replace_binary_two_step_with_rename(
+            &src,
+            &dest,
+            4242,
+            |p| fs::remove_file(p),
+            |_from, _to| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "still locked",
+                ))
+            },
+        )
+        .expect_err("failed retry must error");
+        assert!(err2.to_string().contains("Failed to install new binary"));
+        assert_eq!(
+            fs::read(&surviving).unwrap(),
+            b"last-good-copy",
+            "failed retry when dest is absent must not delete surviving backup"
+        );
+
+        // Fresh install succeeds even when a locked primary .old exists.
+        let locked_old = surviving.clone();
+        replace_binary_two_step(&src, &dest, 4242, |p| {
+            if p == locked_old {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            } else {
+                fs::remove_file(p)
+            }
+        })
+        .expect("fresh install with locked .old must succeed");
+        assert_eq!(fs::read(&dest).unwrap(), b"candidate-v2");
+        assert!(locked_old.exists());
+    }
+
+    #[test]
+    fn find_binary_backup_candidates_orders_by_mtime_then_rotation_and_rejects_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet.exe");
+        let primary = binary_backup_path(&dest);
+        let rotated_older = dir.path().join("freenet.old.777");
+        let rotated_multi = dir.path().join("freenet.old.777.1");
+        let unrelated_notes = dir.path().join("freenet.old.bak");
+        let unrelated_other = dir.path().join("other.old");
+        let malformed_dot = dir.path().join("freenet.old.");
+        let malformed_double = dir.path().join("freenet.old..1");
+        let malformed_trail = dir.path().join("freenet.old.1.");
+        let subdir = dir.path().join("freenet.old.999");
+
+        fs::write(&primary, b"v3-newer-primary").unwrap();
+        fs::write(&rotated_older, b"v1-stale-rotated").unwrap();
+        fs::write(&rotated_multi, b"v2-rotated").unwrap();
+        fs::write(&unrelated_notes, b"notes").unwrap();
+        fs::write(&unrelated_other, b"other").unwrap();
+        fs::write(&malformed_dot, b"bad").unwrap();
+        fs::write(&malformed_double, b"bad").unwrap();
+        fs::write(&malformed_trail, b"bad").unwrap();
+        fs::create_dir(&subdir).unwrap();
+
+        filetime::set_file_mtime(&rotated_older, filetime::FileTime::from_unix_time(1000, 0))
+            .unwrap();
+        filetime::set_file_mtime(&rotated_multi, filetime::FileTime::from_unix_time(2000, 0))
+            .unwrap();
+        filetime::set_file_mtime(&primary, filetime::FileTime::from_unix_time(3000, 0)).unwrap();
+
+        assert!(is_binary_backup_file(&dest, &primary));
+        assert!(is_binary_backup_file(&dest, &rotated_older));
+        assert!(is_binary_backup_file(&dest, &rotated_multi));
+        assert!(!is_binary_backup_file(&dest, &unrelated_notes));
+        assert!(!is_binary_backup_file(&dest, &unrelated_other));
+        assert!(!is_binary_backup_file(&dest, &malformed_dot));
+        assert!(!is_binary_backup_file(&dest, &malformed_double));
+        assert!(!is_binary_backup_file(&dest, &malformed_trail));
+        assert!(!is_binary_backup_file(&dest, &dest));
+
+        // Newer primary beats stale rotated backups; subdirectory is ignored.
+        let candidates = find_binary_backup_candidates(&dest);
+        assert_eq!(
+            candidates,
+            vec![
+                primary.clone(),
+                rotated_multi.clone(),
+                rotated_older.clone()
+            ]
+        );
+
+        // On equal mtime, rotated takes precedence over primary.
+        filetime::set_file_mtime(&primary, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
+        let tied = find_binary_backup_candidates(&dest);
+        assert_eq!(tied, vec![rotated_multi, primary, rotated_older]);
     }
 }

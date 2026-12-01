@@ -563,6 +563,13 @@ impl AttemptHopRegistry {
         }
     }
 
+    /// Is an attempt registered for `tx`: did this node's own retry loop send it?
+    /// Slots are created only by that loop (never from a wire message), so this
+    /// does not depend on any address a peer reported.
+    pub(crate) fn is_registered(&self, tx: &Transaction) -> bool {
+        self.slots.contains_key(tx)
+    }
+
     /// The peers the originator's retry loop asked its loopback relay not to
     /// pick as `tx`'s first hop. Empty when no attempt is registered for `tx`
     /// (a relay hop for a remote upstream, or an attempt already resolved).
@@ -685,7 +692,7 @@ pub(crate) mod driver_test_support {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use freenet_stdlib::prelude::{StateSummary, WrappedState};
+    use freenet_stdlib::prelude::{ContractInstanceId, StateSummary, WrappedState};
 
     use crate::contract::{ContractHandlerEvent, StoreResponse};
     use crate::message::{MessageStats, NetMessage};
@@ -767,6 +774,104 @@ pub(crate) mod driver_test_support {
 
     fn rejects_stores(id: &str) -> bool {
         store_rejections().contains(id)
+    }
+
+    fn missing_related_set() -> &'static dashmap::DashSet<String> {
+        static MISSING: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
+        MISSING.get_or_init(dashmap::DashSet::new)
+    }
+
+    /// Make the stub contract handler of the test node built with `id` answer
+    /// every store as an executor does when the contract needs related state
+    /// the node does not hold (`MissingRelated`).
+    pub(crate) fn missing_related_stores(id: &str) {
+        missing_related_set().insert(id.to_string());
+    }
+
+    /// The related contract the stub of node `id` says a store of `key_id`
+    /// is missing, if any: the first id of its configured chain
+    /// ([`missing_related_chain`]) not yet marked available, else `key_id`
+    /// itself while the node is set to lack related state
+    /// ([`missing_related_stores`]) and has not been marked available.
+    fn missing_related_id(id: &str, key_id: ContractInstanceId) -> Option<ContractInstanceId> {
+        if let Some(chain) = related_chains().get(id) {
+            let available = available_related_ids().get(id);
+            return chain
+                .iter()
+                .copied()
+                .find(|rid| !available.as_ref().is_some_and(|set| set.contains(rid)));
+        }
+        (missing_related_set().contains(id) && !related_available_set().contains(id))
+            .then_some(key_id)
+    }
+
+    fn related_chains() -> &'static dashmap::DashMap<String, Vec<ContractInstanceId>> {
+        static CHAINS: std::sync::OnceLock<dashmap::DashMap<String, Vec<ContractInstanceId>>> =
+            std::sync::OnceLock::new();
+        CHAINS.get_or_init(dashmap::DashMap::new)
+    }
+
+    fn available_related_ids()
+    -> &'static dashmap::DashMap<String, std::collections::HashSet<ContractInstanceId>> {
+        static AVAILABLE: std::sync::OnceLock<
+            dashmap::DashMap<String, std::collections::HashSet<ContractInstanceId>>,
+        > = std::sync::OnceLock::new();
+        AVAILABLE.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// Make the stub contract handler of the test node built with `id` answer
+    /// every store with `MissingRelated` naming the first of `ids` that has not
+    /// been marked available ([`mark_related_id_available`]), so a store names
+    /// the related contracts one after another, as a contract whose related
+    /// state itself needs related state does.
+    pub(crate) fn missing_related_chain(id: &str, ids: Vec<ContractInstanceId>) {
+        related_chains().insert(id.to_string(), ids);
+    }
+
+    /// The stub of node `id` stops reporting `related` as missing.
+    pub(crate) fn mark_related_id_available(id: &str, related: ContractInstanceId) {
+        available_related_ids()
+            .entry(id.to_string())
+            .or_default()
+            .insert(related);
+    }
+
+    fn put_origin_log() -> &'static dashmap::DashMap<String, Vec<crate::contract::PutOrigin>> {
+        static LOG: std::sync::OnceLock<dashmap::DashMap<String, Vec<crate::contract::PutOrigin>>> =
+            std::sync::OnceLock::new();
+        LOG.get_or_init(dashmap::DashMap::new)
+    }
+
+    fn store_delays() -> &'static dashmap::DashMap<String, std::time::Duration> {
+        static DELAYS: std::sync::OnceLock<dashmap::DashMap<String, std::time::Duration>> =
+            std::sync::OnceLock::new();
+        DELAYS.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// The stub of node `id` takes `delay` to answer a store that succeeds.
+    pub(crate) fn slow_stores(id: &str, delay: std::time::Duration) {
+        store_delays().insert(id.to_string(), delay);
+    }
+
+    /// The provenance of every store the stub of node `id` was asked for, in order.
+    pub(crate) fn put_origins(id: &str) -> Vec<crate::contract::PutOrigin> {
+        put_origin_log()
+            .get(id)
+            .map(|log| log.clone())
+            .unwrap_or_default()
+    }
+
+    fn related_available_set() -> &'static dashmap::DashSet<String> {
+        static AVAILABLE: std::sync::OnceLock<dashmap::DashSet<String>> =
+            std::sync::OnceLock::new();
+        AVAILABLE.get_or_init(dashmap::DashSet::new)
+    }
+
+    /// From now on the stub contract handler of the test node built with `id`
+    /// stores what it was refusing for missing related state, as an executor
+    /// does once the related contract is in its store.
+    pub(crate) fn mark_related_available(id: &str) {
+        related_available_set().insert(id.to_string());
     }
 
     fn lane_overloads() -> &'static dashmap::DashSet<(String, crate::contract::Priority)> {
@@ -1005,6 +1110,14 @@ pub(crate) mod driver_test_support {
                     continue;
                 }
                 match event {
+                    ContractHandlerEvent::FetchCodeByHash { .. } => {
+                        let _answered = ch_channel
+                            .send_to_sender(
+                                id,
+                                ContractHandlerEvent::FetchCodeByHashResponse { code: None },
+                            )
+                            .await;
+                    }
                     ContractHandlerEvent::GetQuery { instance_id, .. } => {
                         let stored = handler_store
                             .lock()
@@ -1026,10 +1139,24 @@ pub(crate) mod driver_test_support {
                         key,
                         state,
                         contract: Some(_),
+                        origin,
                         ..
                     } => {
-                        let refused = rejects_stores(&node_id);
-                        let new_value = if refused {
+                        put_origin_log()
+                            .entry(node_id.clone())
+                            .or_default()
+                            .push(origin);
+                        let missing = missing_related_id(&node_id, *key.id());
+                        if missing.is_none() {
+                            let delay = store_delays().get(&node_id).map(|d| *d);
+                            if let Some(delay) = delay {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                        let refused = rejects_stores(&node_id) || missing.is_some();
+                        let new_value = if let Some(missing) = missing {
+                            Err(crate::contract::ExecutorError::missing_related(missing))
+                        } else if refused {
                             Err(crate::contract::ExecutorError::other(anyhow::anyhow!(
                                 "store refused by the test"
                             )))

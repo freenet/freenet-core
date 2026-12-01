@@ -396,10 +396,11 @@ pub(super) async fn bind_udp_listener<S: Socket>(
         .quic
         .as_ref()
         .and_then(|_| get_socket_virtual_time(&bind_addr));
-    // The node-wide egress cap exists only when `total-bandwidth-limit` is
-    // set and not 0 (`global_bandwidth` is set; the node builds no pool for a
-    // total of 0, `NetworkApiConfig::global_bandwidth_manager`), so a node
-    // without it pays nothing.
+    // The node-wide egress cap is built whenever `global_bandwidth` is present,
+    // starting disabled (`rate == 0`) on uncapped nodes so the local dashboard
+    // can toggle a cap live without restarting (#6375). When disabled,
+    // `DemuxSocket::egress_cap()` returns `None` after a single relaxed load so
+    // uncapped sends skip bucket accounting completely.
     //
     // The QUIC endpoint must run on the cap's clock: a hold's age is
     // measured on the path's clock against a bound in the cap's time (see
@@ -412,23 +413,17 @@ pub(super) async fn bind_udp_listener<S: Socket>(
     // does: UDP stream senders sleep and time out on the connection's own
     // time source, and a cap on `VirtualTime` would compute their deficits
     // on another clock.
-    let egress_cap =
-        config
-            .global_bandwidth
-            .as_ref()
-            .and_then(|manager| match quic_virtual_time.clone() {
-                Some(time) => {
-                    super::egress_cap::EgressCap::from_total_limit(manager.total_limit(), time)
-                }
-                None => super::egress_cap::EgressCap::from_total_limit(
-                    manager.total_limit(),
-                    RealTime::new(),
-                ),
-            });
+    let egress_cap = config.global_bandwidth.as_ref().map(|manager| {
+        let initial_rate = manager.total_limit() as u64;
+        Arc::new(match quic_virtual_time.clone() {
+            Some(time) => super::egress_cap::EgressCap::new_live(initial_rate, time),
+            None => super::egress_cap::EgressCap::new_live(initial_rate, RealTime::new()),
+        })
+    });
     let socket = Arc::new(
         bind_socket_with_retry::<DemuxSocket<S>>(bind_addr, SOCKET_BIND_MAX_RETRIES)
             .await?
-            .with_egress_cap(egress_cap),
+            .with_shared_egress_cap(egress_cap),
     );
     #[cfg(test)]
     super::in_memory_socket::record_egress_cap_probe(bind_addr, Arc::downgrade(&socket));
@@ -1080,10 +1075,12 @@ pub(crate) fn udp_transport_handle<S: Socket>(
     {
         super::quic::liveness::exit_for_endpoint_death();
     }
+    let egress_cap = outbound.egress_cap_handle();
     super::TransportHandle {
         quic_endpoint: outbound.quic_availability().get()
             != super::quic::liveness::QuicAvailability::Disabled,
         quic_availability: outbound.quic_availability(),
+        egress_cap,
         expected_inbound: Arc::new(outbound.expected_inbound_tracker()),
         connector: Arc::new(outbound),
         acceptor: Box::new(inbound),
@@ -1241,6 +1238,8 @@ pub struct OutboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
     quic_availability: super::quic::QuicAvailabilityWatch,
     /// How a new connection joins the node's QUIC upgrades.
     upgrade_site: super::quic::upgrade::driver::UpgradeSite,
+    /// Shared live-reconfigurable egress cap handle from the bound socket.
+    egress_cap: Option<Arc<super::egress_cap::EgressCap>>,
     /// The listener's QUIC endpoint, so tests can fail its driver.
     #[cfg(test)]
     quic_endpoint: Option<super::quic::QuicEndpoint>,
@@ -1256,6 +1255,7 @@ impl<S, TS: TimeSource> Clone for OutboundConnectionHandler<S, TS> {
             expected_non_gateway: self.expected_non_gateway.clone(),
             quic_availability: self.quic_availability.clone(),
             upgrade_site: self.upgrade_site.clone(),
+            egress_cap: self.egress_cap.clone(),
             #[cfg(test)]
             quic_endpoint: self.quic_endpoint.clone(),
             #[cfg(test)]
@@ -1271,6 +1271,11 @@ impl<S, TS: TimeSource> OutboundConnectionHandler<S, TS> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn quic_availability(&self) -> super::quic::QuicAvailabilityWatch {
         self.quic_availability.clone()
+    }
+
+    /// Shared live-reconfigurable egress cap attached to this transport's socket.
+    pub(crate) fn egress_cap_handle(&self) -> Option<Arc<super::egress_cap::EgressCap>> {
+        self.egress_cap.clone()
     }
 
     /// The listener's QUIC endpoint, if it has one (tests).
@@ -1479,6 +1484,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             None => (endpoint_availability, None),
         };
         let time_source = RealTime::new();
+        let egress_cap = socket.egress_cap_handle();
         let transport = UdpPacketsListener {
             accepted_keys: AcceptedKeys::default(),
             is_gateway,
@@ -1523,6 +1529,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             expected_non_gateway,
             quic_availability,
             upgrade_site,
+            egress_cap,
             #[cfg(test)]
             quic_endpoint: test_quic_endpoint,
             #[cfg(test)]
@@ -1823,6 +1830,7 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
             expected_non_gateway,
             quic_availability: super::quic::QuicAvailabilityWatch::disabled(),
             upgrade_site: Default::default(),
+            egress_cap: None,
             #[cfg(test)]
             quic_endpoint: None,
             #[cfg(test)]
@@ -3499,7 +3507,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             let initial_rate = initial_paced_rate(
                 global_bandwidth
                     .as_ref()
-                    .map(|global| global.register_connection()),
+                    .and_then(|global| global.register_connection_effective()),
                 bandwidth_limit,
                 congestion_controller.current_rate(TOKEN_BUCKET_WINDOW),
             );
@@ -3936,9 +3944,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                             // (`initial_paced_rate`), to avoid an initial
                                             // burst. See #3702.
                                             let initial_rate = initial_paced_rate(
-                                                global_bandwidth
-                                                    .as_ref()
-                                                    .map(|global| global.register_connection()),
+                                                global_bandwidth.as_ref().and_then(|global| {
+                                                    global.register_connection_effective()
+                                                }),
                                                 bandwidth_limit,
                                                 congestion_controller
                                                     .current_rate(TOKEN_BUCKET_WINDOW),
@@ -4130,7 +4138,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 let initial_rate = initial_paced_rate(
                                     global_bandwidth
                                         .as_ref()
-                                        .map(|global| global.register_connection()),
+                                        .and_then(|global| global.register_connection_effective()),
                                     bandwidth_limit,
                                     congestion_controller.current_rate(TOKEN_BUCKET_WINDOW),
                                 );
@@ -10100,6 +10108,7 @@ mod native_dial_unavailable_tests {
             expected_non_gateway: Default::default(),
             quic_availability: super::super::quic::QuicAvailabilityWatch::disabled(),
             upgrade_site: Default::default(),
+            egress_cap: None,
             quic_endpoint: None,
             quic_stack: std::sync::Weak::new(),
         };

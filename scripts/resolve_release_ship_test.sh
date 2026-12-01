@@ -107,8 +107,10 @@ run_case() {
     echo "{\"sha\":\"$TAGC\",\"parents\":[{\"sha\":\"$PARENT\"}]}" > "$S/commit_$TAGC"
     echo diverged > "$S/cmp_${TAGC}_main"     # the tag sits on a release/v* bump commit
     echo ahead > "$S/cmp_${PARENT}_${SHIP}"   # ship contains the previous ship commit
-    mkdir -p "$S/tree_$SHIP/crates/core" "$S/tree_$SHIP/crates/fdev" "$S/tree_v0.2.163/crates/fdev"
+    mkdir -p "$S/tree_$SHIP/crates/core/src/transport/quic/upgrade" "$S/tree_$SHIP/crates/fdev" "$S/tree_v0.2.163/crates/fdev"
     manifest freenet 0.2.163 > "$S/tree_$SHIP/crates/core/Cargo.toml"
+    printf 'pub(in crate::transport) const QUIC_DATA_RAMP_START: Option<u64> = None;\npub(in crate::transport) const QUIC_DATA_RAMP_RELEASE: Option<&str> = None;\n' \
+        > "$S/tree_$SHIP/crates/core/src/transport/quic/upgrade/policy.rs"
     manifest fdev 0.3.300 > "$S/tree_$SHIP/crates/fdev/Cargo.toml"
     manifest fdev 0.3.305 > "$S/tree_v0.2.163/crates/fdev/Cargo.toml"
     mkdir -p "$S/tree_$SHIP/.github/workflows"
@@ -138,6 +140,10 @@ check "baseline: previous ship commit is the tag commit's FIRST PARENT when the 
 check "baseline: fdev = max(ship 0.3.300, tag 0.3.305) + 1" "$(out fdev_version)" "0.3.306"
 check "baseline: hands the ship commit's core manifest to the pre-flight" \
     "$(grep -m1 '^version' "$(out ship_cargo_toml)")" 'version = "0.2.163"'
+check "baseline: hands the ship commit's QUIC policy start to the ramp check" \
+    "$(grep -c 'QUIC_DATA_RAMP_START: Option<u64> = None;' "$(out ship_policy)")" "1"
+check "baseline: hands the ship commit's QUIC policy release to the ramp check" \
+    "$(grep -c 'QUIC_DATA_RAMP_RELEASE: Option<&str> = None;' "$(out ship_policy)")" "1"
 run_case "fdev from the ship tree when it is the higher one" 0 \
     "tree_$SHIP/crates/fdev/Cargo.toml=$(manifest fdev 0.3.310)"
 check "fdev = 0.3.310 + 1" "$(out fdev_version)" "0.3.311"
@@ -155,6 +161,7 @@ check "no ship_sha: says it is required" "$(grep -c 'ship_sha is required' "$TES
 run_case "dry run without ship_sha defaults to the dispatch commit" 0 live=false input= \
     "cmp_${LAUNCH}_main=identical" "cmp_${PARENT}_${LAUNCH}=ahead" \
     "tree_$LAUNCH/crates/core/Cargo.toml=$(manifest freenet 0.2.163)" \
+    "tree_$LAUNCH/crates/core/src/transport/quic/upgrade/policy.rs=pub(in crate::transport) const QUIC_DATA_RAMP_START: Option<u64> = None;" \
     "tree_$LAUNCH/crates/fdev/Cargo.toml=$(manifest fdev 0.3.300)" \
     "tree_$LAUNCH/.github/workflows/release-sync.yml=x" "tree_$LAUNCH/.github/workflows/ci.yml=$CI_PUSH"
 check "dry run default: ship_sha is the dispatch commit" "$(out ship_sha)" "$LAUNCH"
@@ -241,6 +248,10 @@ run_case "an unreadable first parent refuses" 1 "commit_$TAGC=FAIL"
 run_case "a failed tag-on-main compare refuses" 1 "cmp_${TAGC}_main=FAIL"
 run_case "an unreadable ship manifest refuses (even in a dry run)" 1 live=false \
     "tree_$SHIP/crates/fdev/Cargo.toml=FAIL"
+run_case "an unreadable ship QUIC policy refuses (even in a dry run)" 1 live=false \
+    "tree_$SHIP/crates/core/src/transport/quic/upgrade/policy.rs=FAIL"
+check "unreadable ship QUIC policy: names policy.rs" \
+    "$(grep -c 'policy\.rs' "$TEST_TMP/case/log")" "1"
 run_case "an unreadable tag fdev manifest refuses" 1 "tree_v0.2.163/crates/fdev/Cargo.toml=FAIL"
 run_case "a refusal writes no outputs" 1 "cmp_${PARENT}_${SHIP}=diverged"
 check "a refusal writes no outputs: empty" "$(wc -c < "$TEST_TMP/case/out" | tr -d ' ')" "0"

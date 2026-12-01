@@ -318,7 +318,7 @@ use freenet_stdlib::{
     },
     prelude::*,
 };
-use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture, stream::SplitSink};
+use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
 use headers::Header;
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -644,6 +644,10 @@ fn is_client_disconnect_error(error: &anyhow::Error) -> bool {
         || error_msg.contains("broken pipe")
         || error_msg.contains("connection refused")
         || error_msg.contains("not connected")
+        || error_msg.contains("websocket send timed out")
+        || error_msg.contains("response channel closed")
+        || error_msg.contains("client evicted as slow reader")
+        || error_msg.contains("app grant revoked")
     {
         return true;
     }
@@ -662,9 +666,29 @@ impl std::ops::Deref for WebSocketRequest {
     }
 }
 
+struct ResponseChannel {
+    tx: mpsc::Sender<HostCallbackResult>,
+    evict: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl ResponseChannel {
+    fn new(
+        tx: mpsc::Sender<HostCallbackResult>,
+        evict: Option<tokio_util::sync::CancellationToken>,
+    ) -> Self {
+        Self { tx, evict }
+    }
+
+    fn evict(self) {
+        if let Some(tok) = self.evict {
+            tok.cancel();
+        }
+    }
+}
+
 pub struct WebSocketProxy {
     proxy_server_request: mpsc::Receiver<ClientConnection>,
-    response_channels: HashMap<ClientId, mpsc::UnboundedSender<HostCallbackResult>>,
+    response_channels: HashMap<ClientId, ResponseChannel>,
     /// Abort guard for the detached `axum::serve` server task(s) and the
     /// token-cleanup loop spawned by `serve_client_api_in_impl`. Held here so
     /// that when the node tears down its client-events task (which owns this
@@ -738,12 +762,13 @@ impl WebSocketProxy {
 
     /// Sets up a subscription notification channel and builds the `OpenRequest`.
     ///
-    /// Returns `None` if the client has already disconnected (response channel
-    /// closed or missing). Returning `None` instead of an error prevents
-    /// transient disconnects from killing `client_fn` (#3479).
+    /// Returns `None` if the client has already disconnected or its bounded
+    /// response queue is full (slow reader). Returning `None` instead of an
+    /// error prevents transient disconnects or slow readers from killing
+    /// `client_fn` (#3479).
     #[allow(clippy::too_many_arguments)]
     fn setup_subscription(
-        &self,
+        &mut self,
         client_id: ClientId,
         key: String,
         req: Box<ClientRequest<'static>>,
@@ -755,16 +780,27 @@ impl WebSocketProxy {
         let (tx, rx) =
             tokio::sync::mpsc::channel(crate::contract::SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
         let ch = self.response_channels.get(&client_id)?;
-        if ch
-            .send(HostCallbackResult::SubscriptionChannel {
-                key,
-                id: client_id,
-                callback: rx,
-            })
-            .is_err()
-        {
-            tracing::debug!(%client_id, "Client channel closed during subscription setup");
-            return None;
+        match ch.tx.try_send(HostCallbackResult::SubscriptionChannel {
+            key,
+            id: client_id,
+            callback: rx,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    %client_id,
+                    "Dropping slow WebSocket client: response queue full during subscription setup"
+                );
+                if let Some(entry) = self.response_channels.remove(&client_id) {
+                    entry.evict();
+                }
+                return None;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!(%client_id, "Client channel closed during subscription setup");
+                self.response_channels.remove(&client_id);
+                return None;
+            }
         }
         Some(
             OpenRequest::new(client_id, req)
@@ -781,20 +817,26 @@ impl WebSocketProxy {
         msg: ClientConnection,
     ) -> Result<Option<OpenRequest<'_>>, ClientError> {
         match msg {
-            ClientConnection::NewConnection { callbacks, .. } => {
+            ClientConnection::NewConnection {
+                callbacks, evict, ..
+            } => {
                 let cli_id = ClientId::next();
                 if callbacks
-                    .send(HostCallbackResult::NewId { id: cli_id })
+                    .try_send(HostCallbackResult::NewId { id: cli_id })
                     .is_err()
                 {
+                    if let Some(tok) = evict {
+                        tok.cancel();
+                    }
                     // Client disconnected before ID assignment -- normal under load (#3479).
                     tracing::debug!(
                         %cli_id,
-                        "NewConnection callback closed -- client disconnected before ID assignment"
+                        "NewConnection callback closed or full -- client disconnected before ID assignment"
                     );
                     return Ok(None);
                 }
-                self.response_channels.insert(cli_id, callbacks);
+                self.response_channels
+                    .insert(cli_id, ResponseChannel::new(callbacks, evict));
                 Ok(None)
             }
             ClientConnection::Request {
@@ -848,9 +890,23 @@ impl WebSocketProxy {
                 // A forwarded `Disconnect` is the client's last message and the
                 // node never answers it, so `send()` (the only other place an
                 // entry is removed) would never run: drop the response channel
-                // here or it stays until the process exits.
-                if matches!(&*req, ClientRequest::Disconnect { .. }) {
+                // here or it stays until the process exits. Always forward
+                // `Disconnect` even if the client was already evicted, so
+                // `ClientEventsCombinator` and `sweep_disconnected_client` clean
+                // up node-side subscriptions and delegate registrations.
+                let is_disconnect = matches!(&*req, ClientRequest::Disconnect { .. });
+                if is_disconnect {
                     self.response_channels.remove(&client_id);
+                } else if !self.response_channels.contains_key(&client_id) {
+                    // Reject requests from clients that were already evicted
+                    // (e.g. slow reader whose bounded queue filled) so they
+                    // cannot keep injecting work whose responses cannot be
+                    // delivered.
+                    tracing::debug!(
+                        %client_id,
+                        "Dropping request from evicted or disconnected WebSocket client"
+                    );
+                    return Ok(None);
                 }
 
                 let open_req = if let Some(key) = sub_key {
@@ -1451,8 +1507,12 @@ async fn websocket_commands(
         let (auth_and_instance, token_check) = if let Some(token) = auth_token.as_ref() {
             // Tokens are credentials: never log them (`AuthToken`'s Debug is
             // redacted, and nothing here prints the raw value).
-            let grant = if let Some(entry) = origin_contracts.get(token) {
-                let origin = entry.value();
+            let grant = if let Some(mut entry) = origin_contracts.get_mut(token) {
+                let origin = entry.value_mut();
+                // Real-clock WebSocket/HTTP gateway boundary (matches
+                // `OriginContract::last_accessed: tokio::time::Instant` and
+                // `server.rs` token cleanup; outside DST simulation).
+                origin.last_accessed = tokio::time::Instant::now();
                 tracing::trace!(contract_id = ?origin.contract_id, "Found token in origin_contracts map");
                 Ok(origin.contract_id)
             } else {
@@ -1609,7 +1669,7 @@ async fn notify_disconnect(
 #[allow(clippy::too_many_arguments)]
 async fn websocket_interface(
     request_sender: WebSocketRequest,
-    mut auth_token: Option<(AuthToken, ContractInstanceId)>,
+    auth_token: Option<(AuthToken, ContractInstanceId)>,
     // Per-connection user secret context (hosted mode). Derived once at upgrade
     // and immutable for the life of this connection; cloned into each
     // `ClientConnection::Request` so every request from this connection (and
@@ -1638,7 +1698,7 @@ async fn websocket_interface(
     api_version: ApiVersion,
     ws: WebSocket,
 ) -> anyhow::Result<()> {
-    let (mut response_rx, client_id) =
+    let (mut response_rx, client_id, evicted) =
         new_client_connection(&request_sender, auth_token.clone()).await?;
     let (mut server_sink, mut client_stream) = ws.split();
 
@@ -1714,8 +1774,15 @@ async fn websocket_interface(
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))?
                 }
             };
-            send_response_message(&mut server_sink, serialized_error, &mut conn_state, None)
-                .await?;
+            send_response_message(
+                &mut server_sink,
+                serialized_error,
+                &mut conn_state,
+                None,
+                &evicted,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await?;
             tracing::debug!(
                 prefix,
                 "Sent auth token error to client, closing connection"
@@ -1740,14 +1807,16 @@ async fn websocket_interface(
         send_result?;
         // Close with the trusted application code (not a bare close) so the shell
         // can distinguish a stale-token rejection from any other disconnect and
-        // recover autonomously — see AUTH_TOKEN_INVALID_CLOSE_CODE. The serialized
+        // recover autonomously -- see AUTH_TOKEN_INVALID_CLOSE_CODE. The serialized
         // error above is still sent first (unchanged) for clients that decode it.
-        if let Err(e) = server_sink
-            .send(Message::Close(Some(CloseFrame {
+        if let Err(e) = send_ws_close(
+            &mut server_sink,
+            Some(CloseFrame {
                 code: close_code,
                 reason: prefix.into(),
-            })))
-            .await
+            }),
+        )
+        .await
         {
             tracing::debug!(error = %e, "Failed to send WebSocket close frame after auth error");
         }
@@ -1792,7 +1861,7 @@ async fn websocket_interface(
                     Err(err) => {
                         tracing::debug!(err = %err, "client channel closed");
                         notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                        if let Err(e) = server_sink.send(Message::Close(None)).await {
+                        if let Err(e) = send_ws_close(&mut server_sink, None).await {
                             tracing::debug!(error = %e, "Failed to send WebSocket close frame");
                         }
                         return Ok(());
@@ -1800,29 +1869,29 @@ async fn websocket_interface(
                     Ok(v) => v,
                 };
                 // The select is unbiased, so a request already pipelined behind
-                // a revocation can win the race against the revoked arm. Never
-                // act on it: the grant it would run under is gone.
-                if grant_revoked.is_cancelled() {
-                    tracing::info!(%client_id, "Dropping a request on a connection whose app grant was revoked");
+                // a revocation or slow-reader eviction can win the race. Never
+                // act on it.
+                if evicted.is_cancelled() {
+                    tracing::warn!(%client_id, "Dropping a request on a WebSocket connection evicted as slow reader");
                     notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                    if let Err(e) = server_sink
-                        .send(Message::Close(Some(CloseFrame {
-                            code: AUTH_TOKEN_INVALID_CLOSE_CODE,
-                            reason: "app grant revoked".into(),
-                        })))
-                        .await
-                    {
-                        tracing::debug!(error = %e, "Failed to send WebSocket close frame after grant revocation");
+                    if let Err(e) = send_ws_close(&mut server_sink, None).await {
+                        tracing::debug!(error = %e, "Failed to send WebSocket close frame after slow-reader eviction");
                     }
                     return Ok(());
                 }
-                // Process the request outside the select — runs to completion
+                if grant_revoked.is_cancelled() {
+                    tracing::info!(%client_id, "Dropping a request on a connection whose app grant was revoked");
+                    notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                    close_revoked_grant(&mut server_sink).await;
+                    return Ok(());
+                }
+                // Process the request outside the select -- runs to completion
                 match process_client_request(
                     client_id,
                     next_msg,
                     &request_sender,
-                    &mut auth_token.as_mut().map(|t| t.0.clone()),
-                    auth_token.as_mut().map(|t| t.1),
+                    auth_token.as_ref().map(|t| &t.0),
+                    auth_token.as_ref().map(|t| t.1),
                     connection_scope,
                     user_context.as_ref(),
                     op_rate_limiter.as_ref(),
@@ -1834,17 +1903,17 @@ async fn websocket_interface(
                 .await
                 {
                     Ok(Some(error)) => {
-                        if let Err(err) = server_sink.send(error).await {
+                        if let Err(err) = send_ws_frame(&mut server_sink, error, &evicted, &grant_revoked).await {
                             tracing::debug!(err = %err, "error sending error response to client");
                             notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                            return Err(err.into());
+                            return finish_send_error(&mut server_sink, &evicted, &grant_revoked, err).await;
                         }
                     }
                     Ok(None) => continue,
                     Err(None) => {
                         tracing::debug!(%client_id, "client channel closed during request processing");
                         notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                        if let Err(e) = server_sink.send(Message::Close(None)).await {
+                        if let Err(e) = send_ws_close(&mut server_sink, None).await {
                             tracing::debug!(error = %e, "Failed to send WebSocket close frame");
                         }
                         return Ok(())
@@ -1859,11 +1928,21 @@ async fn websocket_interface(
             msg = response_rx.recv() => {
                 // process_host_response runs in the branch handler (not the select future)
                 // so it cannot be cancelled by other branches resolving first.
-                let msg = match process_host_response(msg, client_id, &mut server_sink, &mut delegate_rate_limiter, &mut conn_state).await {
+                let msg = match process_host_response(
+                    msg,
+                    client_id,
+                    &mut server_sink,
+                    &mut delegate_rate_limiter,
+                    &mut conn_state,
+                    &evicted,
+                    &grant_revoked,
+                )
+                .await
+                {
                     Ok(msg) => msg,
                     Err(err) => {
                         notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                        return Err(err);
+                        return finish_send_error(&mut server_sink, &evicted, &grant_revoked, err).await;
                     }
                 };
                 if let Some(NewSubscription { key, callback }) = msg {
@@ -1907,11 +1986,32 @@ async fn websocket_interface(
                         }
                     },
                 };
-                if let Err(err) = send_response_message(&mut server_sink, serialized_res, &mut conn_state, stream_content).await {
+                if let Err(err) = send_response_message(
+                    &mut server_sink,
+                    serialized_res,
+                    &mut conn_state,
+                    stream_content,
+                    &evicted,
+                    &grant_revoked,
+                )
+                .await
+                {
                     tracing::debug!(err = %err, "error sending notification to client");
                     notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                    return Err(err.into());
+                    return finish_send_error(&mut server_sink, &evicted, &grant_revoked, err).await;
                 }
+            }
+            // The proxy evicted this connection because its bounded response
+            // queue filled (slow reader). Break out immediately so buffered
+            // responses are released and node-side subscriptions are cleaned up
+            // via `notify_disconnect` rather than waiting for the queue to drain.
+            _ = evicted.cancelled() => {
+                tracing::warn!(%client_id, "Closing WebSocket connection evicted as slow reader");
+                notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                if let Err(e) = send_ws_close(&mut server_sink, None).await {
+                    tracing::debug!(error = %e, "Failed to send WebSocket close frame after slow-reader eviction");
+                }
+                return Ok(());
             }
             // The native app grant this connection was opened with was revoked
             // (#5264). Close with the same trusted code as an invalid token: the
@@ -1920,32 +2020,158 @@ async fn websocket_interface(
             _ = grant_revoked.cancelled() => {
                 tracing::info!(%client_id, "Closing a connection whose app grant was revoked");
                 notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                if let Err(e) = server_sink
-                    .send(Message::Close(Some(CloseFrame {
-                        code: AUTH_TOKEN_INVALID_CLOSE_CODE,
-                        reason: "app grant revoked".into(),
-                    })))
-                    .await
-                {
-                    tracing::debug!(error = %e, "Failed to send WebSocket close frame after grant revocation");
-                }
+                close_revoked_grant(&mut server_sink).await;
                 return Ok(());
             }
             // Send periodic pings to keep connection alive and prevent idle timeout
             _ = ping_interval.tick() => {
                 tracing::trace!(%client_id, "sending WebSocket ping to keep connection alive");
-                if let Err(err) = server_sink.send(Message::Ping(vec![].into())).await {
+                if let Err(err) = send_ws_frame(&mut server_sink, Message::Ping(vec![].into()), &evicted, &grant_revoked).await {
                     tracing::debug!(%client_id, %err, "ping failed, connection dead");
                     notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                    return Err(err.into());
+                    return finish_send_error(&mut server_sink, &evicted, &grant_revoked, err).await;
                 }
             }
         }
     }
 }
 
+/// Send the documented 4401/`app grant revoked` close frame (best-effort,
+/// bounded by [`WS_CLOSE_TIMEOUT`]).
+async fn close_revoked_grant<S, E>(tx: &mut S)
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    if let Err(e) = send_ws_close(
+        tx,
+        Some(CloseFrame {
+            code: AUTH_TOKEN_INVALID_CLOSE_CODE,
+            reason: "app grant revoked".into(),
+        }),
+    )
+    .await
+    {
+        tracing::debug!(error = %e, "Failed to send WebSocket close frame after grant revocation");
+    }
+}
+
+/// Finalize an outbound send error in `websocket_interface`.
+///
+/// When an app grant revocation interrupts an outgoing send, preserve the
+/// documented 4401/`app grant revoked` close frame so native clients can
+/// distinguish revocation from a transient network drop. When slow-reader
+/// eviction interrupts a send, attempt a short bounded close frame and exit
+/// cleanly. Otherwise propagate the underlying send error.
+async fn finish_send_error<S, E>(
+    tx: &mut S,
+    evicted: &tokio_util::sync::CancellationToken,
+    grant_revoked: &tokio_util::sync::CancellationToken,
+    err: anyhow::Error,
+) -> anyhow::Result<()>
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    if grant_revoked.is_cancelled() {
+        close_revoked_grant(tx).await;
+        return Ok(());
+    }
+    if evicted.is_cancelled() {
+        if let Err(e) = send_ws_close(tx, None).await {
+            tracing::debug!(error = %e, "Failed to send WebSocket close frame after slow-reader eviction");
+        }
+        return Ok(());
+    }
+    Err(err)
+}
+
+/// Per-frame deadline when writing to a client WebSocket.
+///
+/// Without a send timeout, a client that stops reading TCP data (a slow reader)
+/// fills the kernel send buffer and stalls `SplitSink::send().await` forever,
+/// leaking the connection task and backing up its bounded response queue.
+pub(crate) const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Total deadline across a single multi-chunk response transfer.
+///
+/// Prevents a slow-drip reader consuming one chunk every ~29s (just under
+/// [`WS_SEND_TIMEOUT`]) from pinning a connection task and holding a large
+/// response buffer open for hours.
+const WS_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Shorter deadline for best-effort teardown frames (close frames and
+/// channel-closed error notices).
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn send_ws_frame_with_timeout<S, E>(
+    tx: &mut S,
+    msg: Message,
+    timeout: Duration,
+) -> anyhow::Result<()>
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    match tokio::time::timeout(timeout, tx.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(anyhow::anyhow!(
+            "WebSocket send timed out after {}s (slow reader)",
+            timeout.as_secs()
+        )),
+    }
+}
+
+async fn send_ws_frame_cancellable<S, E>(
+    tx: &mut S,
+    msg: Message,
+    timeout: Duration,
+    evicted: &tokio_util::sync::CancellationToken,
+    grant_revoked: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()>
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    if evicted.is_cancelled() {
+        return Err(anyhow::anyhow!(
+            "WebSocket send aborted: client evicted as slow reader"
+        ));
+    }
+    if grant_revoked.is_cancelled() {
+        return Err(anyhow::anyhow!("WebSocket send aborted: app grant revoked"));
+    }
+    tokio::select! {
+        res = send_ws_frame_with_timeout(tx, msg, timeout) => res,
+        _ = evicted.cancelled() => Err(anyhow::anyhow!(
+            "WebSocket send aborted: client evicted as slow reader"
+        )),
+        _ = grant_revoked.cancelled() => Err(anyhow::anyhow!(
+            "WebSocket send aborted: app grant revoked"
+        )),
+    }
+}
+
+async fn send_ws_frame(
+    tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    msg: Message,
+    evicted: &tokio_util::sync::CancellationToken,
+    grant_revoked: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    send_ws_frame_cancellable(tx, msg, WS_SEND_TIMEOUT, evicted, grant_revoked).await
+}
+
+async fn send_ws_close<S, E>(tx: &mut S, frame: Option<CloseFrame>) -> anyhow::Result<()>
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    send_ws_frame_with_timeout(tx, Message::Close(frame), WS_CLOSE_TIMEOUT).await
+}
+
 /// Maximum chunks to send before yielding to the tokio runtime.
-/// Prevents starving pings, subscriptions, and other select arms when
+/// Prevents starving other tokio tasks on the same worker thread when
 /// sending large chunked responses (e.g., 200 chunks for a 50 MiB payload).
 const MAX_CHUNKS_PER_BATCH: usize = 64;
 
@@ -1996,81 +2222,126 @@ fn prepare_response_messages(
     }
 }
 
-async fn send_response_message(
-    tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+async fn send_response_message<S, E>(
+    tx: &mut S,
     serialized: Vec<u8>,
     conn_state: &mut ConnectionState,
     stream_content: Option<freenet_stdlib::client_api::StreamContent>,
-) -> Result<(), axum::Error> {
+    evicted: &tokio_util::sync::CancellationToken,
+    grant_revoked: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()>
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
     use freenet_stdlib::client_api::streaming::{CHUNK_THRESHOLD, chunk_response};
 
     if serialized.len() > CHUNK_THRESHOLD {
         let stream_id = conn_state.next_stream_id;
         conn_state.next_stream_id = conn_state.next_stream_id.wrapping_add(1);
 
-        // Send StreamHeader before chunks if content type is known.
-        // StreamHeader is only supported over Native encoding (bincode), since
-        // flatbuffers clients use transparent reassembly via StreamChunk only.
-        if let Some(content) = stream_content {
-            if conn_state.encoding_protoc == EncodingProtocol::Native {
+        let stream_future = async {
+            // Send StreamHeader before chunks if content type is known.
+            // StreamHeader is only supported over Native encoding (bincode), since
+            // flatbuffers clients use transparent reassembly via StreamChunk only.
+            if let Some(content) = stream_content
+                && conn_state.encoding_protoc == EncodingProtocol::Native
+            {
                 let header: HostResponse = HostResponse::StreamHeader {
                     stream_id,
                     total_bytes: serialized.len() as u64,
                     content,
                 };
-                let header_bytes =
-                    bincode::serialize(&Ok::<_, ClientError>(header)).map_err(axum::Error::new)?;
-                tx.send(Message::Binary(header_bytes.into())).await?;
+                let header_bytes = bincode::serialize(&Ok::<_, ClientError>(header))?;
+                send_ws_frame_cancellable(
+                    tx,
+                    Message::Binary(header_bytes.into()),
+                    WS_SEND_TIMEOUT,
+                    evicted,
+                    grant_revoked,
+                )
+                .await?;
             }
-        }
 
-        // Serialize and send each chunk individually to avoid materializing
-        // all chunks in memory at once (which would roughly double peak memory
-        // for large payloads).
-        let chunks = chunk_response(serialized, stream_id);
-        for (i, chunk) in chunks.into_iter().enumerate() {
-            let b = match conn_state.encoding_protoc {
-                EncodingProtocol::Flatbuffers => {
-                    chunk.into_fbs_bytes().map_err(axum::Error::new)?
-                }
-                EncodingProtocol::Native => {
-                    bincode::serialize(&Ok::<_, ClientError>(chunk)).map_err(axum::Error::new)?
-                }
-            };
-            tx.send(Message::Binary(b.into())).await?;
+            // Serialize and send each chunk individually to avoid materializing
+            // all chunks in memory at once (which would roughly double peak memory
+            // for large payloads).
+            let chunks = chunk_response(serialized, stream_id);
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                let b = match conn_state.encoding_protoc {
+                    EncodingProtocol::Flatbuffers => chunk.into_fbs_bytes()?,
+                    EncodingProtocol::Native => bincode::serialize(&Ok::<_, ClientError>(chunk))?,
+                };
+                send_ws_frame_cancellable(
+                    tx,
+                    Message::Binary(b.into()),
+                    WS_SEND_TIMEOUT,
+                    evicted,
+                    grant_revoked,
+                )
+                .await?;
 
-            // Yield to the tokio runtime periodically so pings, subscriptions,
-            // and other control flow in the connection's select loop can proceed.
-            if (i + 1) % MAX_CHUNKS_PER_BATCH == 0 {
-                tokio::task::yield_now().await;
+                // Yield to the tokio runtime periodically so other tasks on this
+                // worker thread can make progress during large chunked transfers.
+                if (i + 1) % MAX_CHUNKS_PER_BATCH == 0 {
+                    tokio::task::yield_now().await;
+                }
             }
+            Ok(())
+        };
+
+        match tokio::time::timeout(WS_STREAM_TIMEOUT, stream_future).await {
+            Ok(res) => res,
+            Err(_) => Err(anyhow::anyhow!(
+                "WebSocket send timed out after {}s streaming chunked response (slow reader)",
+                WS_STREAM_TIMEOUT.as_secs()
+            )),
         }
-        Ok(())
     } else {
-        tx.send(Message::Binary(serialized.into())).await
+        send_ws_frame_cancellable(
+            tx,
+            Message::Binary(serialized.into()),
+            WS_SEND_TIMEOUT,
+            evicted,
+            grant_revoked,
+        )
+        .await
     }
 }
 
 async fn new_client_connection(
     request_sender: &WebSocketRequest,
     assigned_token: Option<(AuthToken, ContractInstanceId)>,
-) -> Result<(mpsc::UnboundedReceiver<HostCallbackResult>, ClientId), ClientError> {
-    let (response_sender, mut response_recv) = mpsc::unbounded_channel();
+) -> Result<
+    (
+        mpsc::Receiver<HostCallbackResult>,
+        ClientId,
+        tokio_util::sync::CancellationToken,
+    ),
+    ClientError,
+> {
+    let (response_sender, mut response_recv) =
+        mpsc::channel(crate::server::CLIENT_RESPONSE_CHANNEL_CAPACITY);
+    let evicted = tokio_util::sync::CancellationToken::new();
     tracing::debug!(?assigned_token, "sending new client connection request");
     request_sender
         .send(ClientConnection::NewConnection {
             callbacks: response_sender,
             assigned_token,
+            evict: Some(evicted.clone()),
         })
         .await
         .map_err(|_| ErrorKind::NodeUnavailable)?;
     match response_recv.recv().await {
-        Some(HostCallbackResult::NewId { id: client_id, .. }) => Ok((response_recv, client_id)),
+        Some(HostCallbackResult::NewId { id: client_id, .. }) => {
+            Ok((response_recv, client_id, evicted))
+        }
         None => Err(ErrorKind::NodeUnavailable.into()),
         other => unreachable!("received unexpected message after NewConnection: {other:?}"),
     }
 }
 
+#[derive(Debug)]
 struct NewSubscription {
     /// Display label for the notification source (contract instance id or, for
     /// delegate app-message routing #3275, a delegate key). Logging only.
@@ -2254,12 +2525,34 @@ fn rate_limited_target(req: &ClientRequest<'_>) -> Option<String> {
     }
 }
 
+/// Encode a [`ClientError`] as a Flatbuffers `HostResponse` tagged with
+/// `HostResponseType::Error` (discriminant `5`) and an `Error { msg }` table.
+///
+/// `freenet-stdlib` 0.12.1's `ClientError::into_fbs_bytes()` tags the union
+/// with `HostResponseType::Ok` (`4`), causing Flatbuffers clients to ignore
+/// the frame instead of dispatching `onErr`.
+fn encode_client_error_fbs(error: &ClientError) -> Vec<u8> {
+    const HOST_RESPONSE_TYPE_ERROR: u8 = 5;
+    let mut fbb = flatbuffers::FlatBufferBuilder::new();
+    let msg = fbb.create_string(&error.to_string());
+    let err_start = fbb.start_table();
+    fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(4, msg); // Error::VT_MSG
+    let err = fbb.end_table(err_start);
+
+    let resp_start = fbb.start_table();
+    fbb.push_slot::<u8>(4, HOST_RESPONSE_TYPE_ERROR, 0); // HostResponse::VT_RESPONSE_TYPE
+    fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, err); // HostResponse::VT_RESPONSE
+    let resp = fbb.end_table(resp_start);
+    fbb.finish(resp, None);
+    fbb.finished_data().to_vec()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_client_request(
     client_id: ClientId,
     msg: Result<Message, axum::Error>,
     request_sender: &mpsc::Sender<ClientConnection>,
-    auth_token: &mut Option<AuthToken>,
+    auth_token: Option<&AuthToken>,
     origin_contract: Option<ContractInstanceId>,
     connection_scope: ConnectionScope,
     user_context: Option<&UserSecretContext>,
@@ -2349,13 +2642,20 @@ async fn process_client_request(
                 tracing::warn!(%client_id, error = %e, "streaming reassembly error");
                 // Send error response to client instead of killing the connection.
                 // A single malformed chunk (duplicate, out-of-range, etc.) should not
-                // terminate the entire session.
-                let error_msg = match bincode::serialize(&Err::<HostResponse, ClientError>(
-                    ErrorKind::Unhandled {
-                        cause: format!("stream reassembly error: {e}").into(),
+                // terminate the entire session. Match the connection's negotiated
+                // encoding protocol so Flatbuffers clients do not receive bincode.
+                let error: ClientError = ErrorKind::Unhandled {
+                    cause: format!("stream reassembly error: {e}").into(),
+                }
+                .into();
+                let serialized = match conn_state.encoding_protoc {
+                    EncodingProtocol::Flatbuffers => Ok(encode_client_error_fbs(&error)),
+                    EncodingProtocol::Native => {
+                        bincode::serialize(&Err::<HostResponse, ClientError>(error))
+                            .map_err(|ser_err| ser_err.to_string())
                     }
-                    .into(),
-                )) {
+                };
+                let error_msg = match serialized {
                     Ok(b) => Some(Message::Binary(b.into())),
                     Err(ser_err) => {
                         tracing::error!("failed to serialize reassembly error: {ser_err}");
@@ -2534,16 +2834,19 @@ async fn process_client_request(
         return Err(None); // Signal graceful closure to websocket_interface
     }
 
-    if let ClientRequest::Authenticate { token } = &req {
-        *auth_token = Some(AuthToken::from(token.clone()));
-    }
+    // Do not let an in-band `ClientRequest::Authenticate` overwrite the
+    // connection's auth token. Connection identity (`auth_token`,
+    // `origin_contract`, `user_context`, `connection_scope`) is bound once at
+    // WebSocket upgrade from verified credentials (GHSA-824h-7x5x-wfmf).
+    // The request is still forwarded so older stdlib clients receive no
+    // unexpected error (client_events.rs treats Authenticate as a no-op).
 
     tracing::debug!(req = %req, "received client request");
     request_sender
         .send(ClientConnection::Request {
             client_id,
             req: Box::new(req),
-            auth_token: auth_token.clone(),
+            auth_token: auth_token.cloned(),
             origin_contract,
             connection_scope,
             // Clone the connection's user context into this request. Every
@@ -2557,13 +2860,19 @@ async fn process_client_request(
     Ok(None)
 }
 
-async fn process_host_response(
+async fn process_host_response<S, E>(
     msg: Option<HostCallbackResult>,
     client_id: ClientId,
-    tx: &mut SplitSink<WebSocket, Message>,
+    tx: &mut S,
     rate_limiter: &mut DelegateRateLimiter,
     conn_state: &mut ConnectionState,
-) -> anyhow::Result<Option<NewSubscription>> {
+    evicted: &tokio_util::sync::CancellationToken,
+    grant_revoked: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<Option<NewSubscription>>
+where
+    S: futures::Sink<Message, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
     let encoding_protoc = conn_state.encoding_protoc;
     match msg {
         Some(HostCallbackResult::Result { id, result }) => {
@@ -2693,8 +3002,15 @@ async fn process_host_response(
                 );
             }
 
-            let send_result =
-                send_response_message(tx, serialized_res, conn_state, stream_content).await;
+            let send_result = send_response_message(
+                tx,
+                serialized_res,
+                conn_state,
+                stream_content,
+                evicted,
+                grant_revoked,
+            )
+            .await;
 
             // Log WebSocket send result for UPDATE responses
             if let Some(key) = is_update_response {
@@ -2738,14 +3054,34 @@ async fn process_host_response(
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))?
                 }
             };
-            send_response_message(tx, result_error, conn_state, None).await?;
-            tx.send(Message::Close(None)).await?;
+            // Best-effort short teardown deadline (WS_CLOSE_TIMEOUT) so a
+            // stalled client whose response channel closed does not hold the
+            // task open for the full 30s frame timeout.
+            if let Err(err) = send_ws_frame_with_timeout(
+                tx,
+                Message::Binary(result_error.into()),
+                WS_CLOSE_TIMEOUT,
+            )
+            .await
+            {
+                tracing::debug!(
+                    client_id = %client_id,
+                    error = %err,
+                    "Failed to send disconnect error before closing WebSocket"
+                );
+            } else if let Err(err) = send_ws_close(tx, None).await {
+                tracing::debug!(
+                    client_id = %client_id,
+                    error = %err,
+                    "Failed to send WebSocket close frame on response channel closure"
+                );
+            }
             tracing::warn!(
                 client_id = %client_id,
-                "Node shut down while handling responses"
+                "Response channel closed while handling responses"
             );
             Err(anyhow::anyhow!(
-                "node shut down while handling responses for client {}",
+                "response channel closed while handling responses for client {}",
                 client_id
             ))
         }
@@ -2832,7 +3168,7 @@ impl ClientEventsProxy for WebSocketProxy {
                     .err()
                     .unwrap_or(false);
 
-                let send_result = ch.send(HostCallbackResult::Result { id, result });
+                let send_result = ch.tx.try_send(HostCallbackResult::Result { id, result });
 
                 // Log UPDATE response send result
                 if let Some(key) = update_key {
@@ -2856,14 +3192,30 @@ impl ClientEventsProxy for WebSocketProxy {
                     }
                 }
 
-                if send_result.is_ok() && !should_rm {
-                    // still alive connection, keep it
-                    self.response_channels.insert(id, ch);
-                } else {
-                    tracing::info!(
-                        client_id = %id,
-                        "Dropped connection to client"
-                    );
+                match send_result {
+                    Ok(()) if !should_rm => {
+                        // still alive connection, keep it
+                        self.response_channels.insert(id, ch);
+                    }
+                    Ok(()) => {
+                        tracing::info!(
+                            client_id = %id,
+                            "Dropped connection to client"
+                        );
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(
+                            client_id = %id,
+                            "Dropping slow WebSocket client: response queue full"
+                        );
+                        ch.evict();
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::info!(
+                            client_id = %id,
+                            "Dropped connection to client (response channel closed)"
+                        );
+                    }
                 }
             } else {
                 // Log when client is not found for UPDATE responses
@@ -3695,16 +4047,15 @@ mod tests {
         let (req_tx, mut req_rx) = mpsc::channel::<ClientConnection>(4);
         tokio::spawn(async move {
             while let Some(conn) = req_rx.recv().await {
-                if let ClientConnection::NewConnection { callbacks, .. } = conn {
-                    if callbacks
-                        .send(HostCallbackResult::NewId {
+                if let ClientConnection::NewConnection { callbacks, .. } = conn
+                    && callbacks
+                        .try_send(HostCallbackResult::NewId {
                             id: ClientId::next(),
                         })
                         .is_err()
-                    {
-                        // The connection under test hung up; nothing left to serve.
-                        break;
-                    }
+                {
+                    // The connection under test hung up; nothing left to serve.
+                    break;
                 }
             }
         });
@@ -4174,16 +4525,15 @@ mod tests {
         let (req_tx, mut req_rx) = mpsc::channel::<ClientConnection>(4);
         tokio::spawn(async move {
             while let Some(conn) = req_rx.recv().await {
-                if let ClientConnection::NewConnection { callbacks, .. } = conn {
-                    if callbacks
-                        .send(HostCallbackResult::NewId {
+                if let ClientConnection::NewConnection { callbacks, .. } = conn
+                    && callbacks
+                        .try_send(HostCallbackResult::NewId {
                             id: ClientId::next(),
                         })
                         .is_err()
-                    {
-                        // The connection under test hung up; nothing left to serve.
-                        break;
-                    }
+                {
+                    // The connection under test hung up; nothing left to serve.
+                    break;
                 }
             }
         });
@@ -5678,13 +6028,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<ClientConnection>(64);
         let mut delegate_rate_limiter = DelegateRateLimiter::new();
         let mut conn_state = test_conn_state(EncodingProtocol::Native);
-        let mut auth_token: Option<AuthToken> = None;
 
         let out = process_client_request(
             ClientId::next(),
             Ok(msg),
             &tx,
-            &mut auth_token,
+            None,
             None,
             ConnectionScope::Local,
             user_context,
@@ -5740,12 +6089,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<ClientConnection>(64);
         let mut delegate_rate_limiter = DelegateRateLimiter::new();
         let mut conn_state = test_conn_state(EncodingProtocol::Native);
-        let mut auth_token: Option<AuthToken> = None;
         let out = process_client_request(
             ClientId::next(),
             Ok(msg),
             &tx,
-            &mut auth_token,
+            None,
             None,
             ConnectionScope::Local,
             Some(&ctx),
@@ -6075,11 +6423,14 @@ mod tests {
         const N: usize = 25;
         let mut keep_open = vec![];
         for _ in 0..N {
-            let (cb_tx, mut cb_rx) = mpsc::unbounded_channel::<HostCallbackResult>();
+            let (cb_tx, mut cb_rx) = mpsc::channel::<HostCallbackResult>(
+                crate::server::CLIENT_RESPONSE_CHANNEL_CAPACITY,
+            );
             let none = proxy
                 .internal_proxy_recv(ClientConnection::NewConnection {
                     callbacks: cb_tx,
                     assigned_token: None,
+                    evict: None,
                 })
                 .await
                 .expect("NewConnection must not error");
@@ -6139,8 +6490,11 @@ mod tests {
         // does — this is where a delegate app-message subscription callback is
         // delivered so the client's WS reader can forward routed replies.
         let client_id = ClientId::next();
-        let (cb_tx, mut cb_rx) = mpsc::unbounded_channel::<HostCallbackResult>();
-        proxy.response_channels.insert(client_id, cb_tx);
+        let (cb_tx, mut cb_rx) =
+            mpsc::channel::<HostCallbackResult>(crate::server::CLIENT_RESPONSE_CHANNEL_CAPACITY);
+        proxy
+            .response_channels
+            .insert(client_id, ResponseChannel::new(cb_tx, None));
 
         let delegate_key = DelegateKey::new([3u8; 32], CodeHash::new([3u8; 32]));
         let req = Box::new(ClientRequest::DelegateOp(
@@ -6383,7 +6737,7 @@ mod tests {
     struct WsHarness {
         client: TestWsClient,
         client_id: ClientId,
-        callbacks: mpsc::UnboundedSender<HostCallbackResult>,
+        callbacks: mpsc::Sender<HostCallbackResult>,
         forwarded: mpsc::UnboundedReceiver<ClientRequest<'static>>,
     }
 
@@ -6393,7 +6747,7 @@ mod tests {
 
         let (req_tx, mut req_rx) = mpsc::channel::<ClientConnection>(4);
         let (callbacks_tx, callbacks_rx) =
-            oneshot::channel::<(ClientId, mpsc::UnboundedSender<HostCallbackResult>)>();
+            oneshot::channel::<(ClientId, mpsc::Sender<HostCallbackResult>)>();
         let (forwarded_tx, forwarded) = mpsc::unbounded_channel::<ClientRequest<'static>>();
         tokio::spawn(async move {
             let mut callbacks_tx = Some(callbacks_tx);
@@ -6402,7 +6756,7 @@ mod tests {
                     ClientConnection::NewConnection { callbacks, .. } => {
                         let id = ClientId::next();
                         callbacks
-                            .send(HostCallbackResult::NewId { id })
+                            .try_send(HostCallbackResult::NewId { id })
                             .expect("connection under test is waiting for its id");
                         if let Some(tx) = callbacks_tx.take() {
                             tx.send((id, callbacks))
@@ -6474,7 +6828,7 @@ mod tests {
         fn subscribe(&self, label: &str) -> mpsc::Sender<HostResult> {
             let (tx, rx) = mpsc::channel(4);
             self.callbacks
-                .send(HostCallbackResult::SubscriptionChannel {
+                .try_send(HostCallbackResult::SubscriptionChannel {
                     key: label.to_string(),
                     id: self.client_id,
                     callback: rx,
@@ -6687,5 +7041,1162 @@ mod tests {
             disconnect_seen,
             "the node must be told the client went away"
         );
+    }
+
+    #[tokio::test]
+    async fn slow_reader_full_response_queue_drops_client_without_blocking() {
+        let (mut proxy, _router) = WebSocketProxy::create_router(axum::Router::new());
+
+        // Small bounded channel that is never drained (simulating a stalled WS reader).
+        let client_id = ClientId::next();
+        let (cb_tx, mut cb_rx) = mpsc::channel::<HostCallbackResult>(2);
+        let evict_tok = tokio_util::sync::CancellationToken::new();
+        proxy.response_channels.insert(
+            client_id,
+            ResponseChannel::new(cb_tx, Some(evict_tok.clone())),
+        );
+
+        // Fill the 2 buffered slots via ClientEventsProxy::send.
+        for _ in 0..2 {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                proxy.send(client_id, Ok(HostResponse::Ok)),
+            )
+            .await
+            .expect("send within capacity must not block")
+            .expect("send within capacity must succeed");
+            assert!(
+                proxy.response_channels.contains_key(&client_id),
+                "client should remain registered while queue has room"
+            );
+            assert!(
+                !evict_tok.is_cancelled(),
+                "evict token must not fire while queue has room"
+            );
+        }
+
+        // The 3rd send hits a full channel: it must return immediately without
+        // blocking, drop the slow client from response_channels, and cancel its
+        // eviction token immediately.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            proxy.send(client_id, Ok(HostResponse::Ok)),
+        )
+        .await
+        .expect("full response queue must not block proxy send")
+        .expect("dropping a slow reader must not error the proxy loop");
+        assert!(
+            !proxy.response_channels.contains_key(&client_id),
+            "slow reader with full response queue must be evicted"
+        );
+        assert!(
+            evict_tok.is_cancelled(),
+            "slow reader eviction must cancel its eviction token immediately"
+        );
+
+        // Once evicted, non-Disconnect zombie requests from the evicted client
+        // must be dropped by internal_proxy_recv, while Disconnect still forwards
+        // so node-side cleanup runs.
+        let key = ContractInstanceId::new([7u8; 32]);
+        let zombie = tokio::time::timeout(
+            Duration::from_secs(1),
+            proxy.internal_proxy_recv(ClientConnection::Request {
+                client_id,
+                req: Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                    key,
+                    return_contract_code: false,
+                    subscribe: false,
+                    blocking_subscribe: false,
+                })),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: ConnectionScope::Local,
+                user_context: None,
+                api_version: ApiVersion::V1,
+            }),
+        )
+        .await
+        .expect("dropping zombie request must not block")
+        .expect("dropping zombie request must not error proxy");
+        assert!(
+            zombie.is_none(),
+            "non-Disconnect request from evicted client must be dropped"
+        );
+
+        let disc = tokio::time::timeout(
+            Duration::from_secs(1),
+            proxy.internal_proxy_recv(ClientConnection::Request {
+                client_id,
+                req: Box::new(ClientRequest::Disconnect { cause: None }),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: ConnectionScope::Local,
+                user_context: None,
+                api_version: ApiVersion::V1,
+            }),
+        )
+        .await
+        .expect("Disconnect must not block")
+        .expect("Disconnect must not error proxy")
+        .expect("Disconnect from evicted client must still forward for node cleanup");
+        assert!(matches!(*disc.request, ClientRequest::Disconnect { .. }));
+
+        // Drain the 2 buffered items and confirm the sender was dropped (channel closed).
+        assert!(cb_rx.recv().await.is_some());
+        assert!(cb_rx.recv().await.is_some());
+        assert!(
+            cb_rx.recv().await.is_none(),
+            "evicted client receiver must observe closure after draining buffered responses"
+        );
+
+        // Verify setup_subscription also drops a slow reader and cancels its token without blocking.
+        let sub_client = ClientId::next();
+        let (sub_tx, _sub_rx) = mpsc::channel::<HostCallbackResult>(1);
+        let sub_evict = tokio_util::sync::CancellationToken::new();
+        sub_tx
+            .try_send(HostCallbackResult::NewId { id: sub_client })
+            .expect("fill single slot");
+        proxy.response_channels.insert(
+            sub_client,
+            ResponseChannel::new(sub_tx, Some(sub_evict.clone())),
+        );
+
+        let open_req = tokio::time::timeout(
+            Duration::from_secs(1),
+            proxy.internal_proxy_recv(ClientConnection::Request {
+                client_id: sub_client,
+                req: Box::new(ClientRequest::ContractOp(ContractRequest::Subscribe {
+                    key,
+                    summary: None,
+                })),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: ConnectionScope::Local,
+                user_context: None,
+                api_version: ApiVersion::V1,
+            }),
+        )
+        .await
+        .expect("setup_subscription on full queue must not block")
+        .expect("setup_subscription on full queue must not error proxy");
+        assert!(
+            open_req.is_none(),
+            "subscription setup for a slow reader must return None"
+        );
+        assert!(
+            !proxy.response_channels.contains_key(&sub_client),
+            "slow reader must be removed when setup_subscription hits a full queue"
+        );
+        assert!(
+            sub_evict.is_cancelled(),
+            "setup_subscription Full eviction must cancel the eviction token"
+        );
+
+        // Verify setup_subscription also removes closed channels cleanly.
+        let closed_client = ClientId::next();
+        let (closed_tx, closed_rx) = mpsc::channel::<HostCallbackResult>(1);
+        drop(closed_rx);
+        proxy
+            .response_channels
+            .insert(closed_client, ResponseChannel::new(closed_tx, None));
+        let closed_req = tokio::time::timeout(
+            Duration::from_secs(1),
+            proxy.internal_proxy_recv(ClientConnection::Request {
+                client_id: closed_client,
+                req: Box::new(ClientRequest::ContractOp(ContractRequest::Subscribe {
+                    key,
+                    summary: None,
+                })),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: ConnectionScope::Local,
+                user_context: None,
+                api_version: ApiVersion::V1,
+            }),
+        )
+        .await
+        .expect("setup_subscription on closed channel must not block")
+        .expect("setup_subscription on closed channel must not error proxy");
+        assert!(closed_req.is_none());
+        assert!(
+            !proxy.response_channels.contains_key(&closed_client),
+            "closed client must be removed when setup_subscription sees Closed"
+        );
+    }
+
+    struct ReadySink {
+        sent: Vec<Message>,
+    }
+    impl futures::Sink<Message> for ReadySink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.push(item);
+            Ok(())
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct StalledSink;
+    impl futures::Sink<Message> for StalledSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+        fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            unreachable!("poll_ready never becomes ready")
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+    }
+
+    struct FailingSink;
+    impl futures::Sink<Message> for FailingSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            )))
+        }
+        fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            unreachable!("poll_ready returned Err")
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Sink that accepts `accept_limit` frames and then stalls forever on subsequent frames.
+    struct StallAfterSink {
+        accept_limit: usize,
+        sent: Vec<Message>,
+    }
+    impl futures::Sink<Message> for StallAfterSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.sent.len() < self.accept_limit {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.push(item);
+            Ok(())
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Sink that sleeps `per_frame_delay` on every frame (simulating a slow-drip reader
+    /// staying just below `WS_SEND_TIMEOUT` per frame).
+    struct SlowDripSink {
+        per_frame_delay: Duration,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        sent_count: usize,
+    }
+    impl futures::Sink<Message> for SlowDripSink {
+        type Error = std::io::Error;
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let delay = self.per_frame_delay;
+            let sleep = self
+                .sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(()) => {
+                    self.sleep = None;
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+        fn start_send(mut self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            self.sent_count += 1;
+            Ok(())
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_ws_frame_times_out_on_stalled_sink() {
+        let mut ready = ReadySink { sent: Vec::new() };
+        send_ws_frame_with_timeout(
+            &mut ready,
+            Message::Binary(vec![1, 2, 3].into()),
+            WS_SEND_TIMEOUT,
+        )
+        .await
+        .expect("ready sink must deliver frame");
+        assert_eq!(ready.sent.len(), 1);
+
+        // Sink error propagation (Ok(Err(err)) branch).
+        let mut failing = FailingSink;
+        let err = send_ws_frame_with_timeout(
+            &mut failing,
+            Message::Binary(vec![7, 8, 9].into()),
+            WS_SEND_TIMEOUT,
+        )
+        .await
+        .expect_err("failing sink must propagate error");
+        assert!(err.to_string().contains("broken pipe"), "got: {err}");
+
+        // Stalled sink times out after WS_SEND_TIMEOUT.
+        let mut stalled = StalledSink;
+        let start = tokio::time::Instant::now();
+        let err = send_ws_frame_with_timeout(
+            &mut stalled,
+            Message::Binary(vec![4, 5, 6].into()),
+            WS_SEND_TIMEOUT,
+        )
+        .await
+        .expect_err("stalled sink must time out");
+        assert!(
+            start.elapsed() >= WS_SEND_TIMEOUT,
+            "stalled send must wait at least WS_SEND_TIMEOUT, elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(
+            err.to_string().contains("WebSocket send timed out"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            is_client_disconnect_error(&err),
+            "slow-reader send timeout must classify as a client disconnect"
+        );
+
+        // Close frame uses the shorter WS_CLOSE_TIMEOUT.
+        let start = tokio::time::Instant::now();
+        let close_err = send_ws_close(&mut stalled, None)
+            .await
+            .expect_err("stalled close must time out");
+        assert!(
+            start.elapsed() >= WS_CLOSE_TIMEOUT && start.elapsed() < WS_SEND_TIMEOUT,
+            "close timeout must be WS_CLOSE_TIMEOUT ({WS_CLOSE_TIMEOUT:?}), elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(is_client_disconnect_error(&close_err));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_response_message_bounds_chunked_stalls_and_cancellation() {
+        use freenet_stdlib::client_api::StreamContent;
+        use freenet_stdlib::client_api::streaming::CHUNK_THRESHOLD;
+
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+
+        // 1. Mid-stream stall on chunk #2 (after StreamHeader + chunk #1) times out in WS_SEND_TIMEOUT.
+        let payload = vec![0xAB; CHUNK_THRESHOLD + 512 * 1024]; // 3+ chunks
+        let mut conn_state = test_conn_state(EncodingProtocol::Native);
+        let mut stall_after = StallAfterSink {
+            accept_limit: 2, // accepts StreamHeader + chunk #1, stalls on chunk #2
+            sent: Vec::new(),
+        };
+        let start = tokio::time::Instant::now();
+        let err = send_response_message(
+            &mut stall_after,
+            payload.clone(),
+            &mut conn_state,
+            Some(StreamContent::GetResponse {
+                key: ContractKey::from_id_and_code(
+                    ContractInstanceId::new([1u8; 32]),
+                    CodeHash::new([2u8; 32]),
+                ),
+                includes_contract: false,
+            }),
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .expect_err("chunked transfer stalling on chunk #2 must time out");
+        assert_eq!(
+            stall_after.sent.len(),
+            2,
+            "StreamHeader and chunk #1 should have been sent before stalling"
+        );
+        assert!(
+            start.elapsed() >= WS_SEND_TIMEOUT && start.elapsed() < WS_STREAM_TIMEOUT,
+            "mid-stream stall should time out at WS_SEND_TIMEOUT, elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(is_client_disconnect_error(&err));
+
+        // 2. Slow-drip reader reading 1 chunk every 25s (under WS_SEND_TIMEOUT = 30s)
+        // across 16 chunks (400s > WS_STREAM_TIMEOUT = 300s) hits WS_STREAM_TIMEOUT.
+        let big_payload = vec![0xCD; 4 * 1024 * 1024]; // 16 chunks at 256 KiB each
+        let mut slow_drip = SlowDripSink {
+            per_frame_delay: Duration::from_secs(25),
+            sleep: None,
+            sent_count: 0,
+        };
+        let start = tokio::time::Instant::now();
+        let err = send_response_message(
+            &mut slow_drip,
+            big_payload.clone(),
+            &mut conn_state,
+            None,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .expect_err("slow-drip chunked transfer must hit WS_STREAM_TIMEOUT");
+        assert!(
+            start.elapsed() >= WS_STREAM_TIMEOUT && start.elapsed() < Duration::from_secs(330),
+            "slow-drip stream must time out at WS_STREAM_TIMEOUT, elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(
+            slow_drip.sent_count > 0 && slow_drip.sent_count < 16,
+            "stream should abort partway through slow-drip transfer, sent={}",
+            slow_drip.sent_count
+        );
+        assert!(is_client_disconnect_error(&err));
+
+        // 3. Grant revocation aborts a stalled chunked transfer immediately (not waiting 30s).
+        let revoked_tok = tokio_util::sync::CancellationToken::new();
+        let revoke_trigger = revoked_tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            revoke_trigger.cancel();
+        });
+        let mut stalled = StalledSink;
+        let start = tokio::time::Instant::now();
+        let err = send_response_message(
+            &mut stalled,
+            payload.clone(),
+            &mut conn_state,
+            None,
+            &evicted,
+            &revoked_tok,
+        )
+        .await
+        .expect_err("grant revocation must abort in-flight chunked send");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "grant revocation must abort immediately, elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(err.to_string().contains("app grant revoked"), "got: {err}");
+        assert!(is_client_disconnect_error(&err));
+
+        // 4. Slow-reader eviction aborts a stalled send immediately.
+        let evict_tok = tokio_util::sync::CancellationToken::new();
+        let evict_trigger = evict_tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            evict_trigger.cancel();
+        });
+        let start = tokio::time::Instant::now();
+        let err = send_response_message(
+            &mut stalled,
+            vec![1, 2, 3],
+            &mut conn_state,
+            None,
+            &evict_tok,
+            &grant_revoked,
+        )
+        .await
+        .expect_err("eviction must abort in-flight send");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "eviction must abort immediately, elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(
+            err.to_string().contains("client evicted as slow reader"),
+            "got: {err}"
+        );
+        assert!(is_client_disconnect_error(&err));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn process_host_response_none_uses_short_teardown_timeout() {
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+        let mut rate_limiter = DelegateRateLimiter::new();
+        let mut conn_state = test_conn_state(EncodingProtocol::Native);
+
+        // 1. Live sink receives NodeUnavailable + Close frame and returns disconnect error.
+        let mut ready = ReadySink { sent: Vec::new() };
+        let err = process_host_response(
+            None,
+            ClientId::next(),
+            &mut ready,
+            &mut rate_limiter,
+            &mut conn_state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .expect_err("closed response channel must return Err");
+        assert!(
+            is_client_disconnect_error(&err),
+            "closed response channel must classify as client disconnect: {err}"
+        );
+        assert_eq!(
+            ready.sent.len(),
+            2,
+            "live sink should receive NodeUnavailable binary frame plus Close frame"
+        );
+        assert!(matches!(ready.sent[0], Message::Binary(_)));
+        assert!(matches!(ready.sent[1], Message::Close(None)));
+
+        // 2. Stalled sink times out in WS_CLOSE_TIMEOUT (5s, not 30s) and skips Close.
+        let mut stalled = StalledSink;
+        let start = tokio::time::Instant::now();
+        let err = process_host_response(
+            None,
+            ClientId::next(),
+            &mut stalled,
+            &mut rate_limiter,
+            &mut conn_state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .expect_err("closed response channel on stalled sink must return Err");
+        assert!(
+            start.elapsed() >= WS_CLOSE_TIMEOUT && start.elapsed() < 2 * WS_CLOSE_TIMEOUT,
+            "stalled teardown must use a single WS_CLOSE_TIMEOUT ({WS_CLOSE_TIMEOUT:?}) and skip Close, elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(is_client_disconnect_error(&err));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_send_error_preserves_4401_close_frame_on_grant_revocation() {
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+        grant_revoked.cancel();
+
+        let mut ready = ReadySink { sent: Vec::new() };
+        finish_send_error(
+            &mut ready,
+            &evicted,
+            &grant_revoked,
+            anyhow::anyhow!("WebSocket send aborted: app grant revoked"),
+        )
+        .await
+        .expect("grant revocation close must return Ok(())");
+        assert_eq!(ready.sent.len(), 1);
+        let Message::Close(Some(frame)) = &ready.sent[0] else {
+            panic!(
+                "expected 4401 grant-revoked CloseFrame, got {:?}",
+                ready.sent[0]
+            );
+        };
+        assert_eq!(frame.code, AUTH_TOKEN_INVALID_CLOSE_CODE);
+        assert_eq!(frame.reason.as_str(), "app grant revoked");
+
+        // Evicted-only cancellation sends a bare Close(None) and returns Ok(()).
+        let evicted_only = tokio_util::sync::CancellationToken::new();
+        evicted_only.cancel();
+        let unrevoked = tokio_util::sync::CancellationToken::new();
+        let mut ready_evict = ReadySink { sent: Vec::new() };
+        finish_send_error(
+            &mut ready_evict,
+            &evicted_only,
+            &unrevoked,
+            anyhow::anyhow!("WebSocket send aborted: client evicted as slow reader"),
+        )
+        .await
+        .expect("eviction close must return Ok(())");
+        assert_eq!(ready_evict.sent.len(), 1);
+        assert!(matches!(ready_evict.sent[0], Message::Close(None)));
+
+        // Plain send error without cancellation propagates Err without writing Close.
+        let mut ready2 = ReadySink { sent: Vec::new() };
+        let err = finish_send_error(
+            &mut ready2,
+            &evicted,
+            &unrevoked,
+            anyhow::anyhow!("WebSocket send timed out after 30s (slow reader)"),
+        )
+        .await
+        .expect_err("non-cancelled send error must propagate Err");
+        assert!(err.to_string().contains("timed out"));
+        assert!(ready2.sent.is_empty());
+    }
+
+    fn decode_fbs_host_error(bytes: &[u8]) -> (u8, String) {
+        assert!(bytes.len() >= 8, "Flatbuffers frame too short");
+        let root_off = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert!(root_off < bytes.len(), "invalid Flatbuffers root offset");
+        // SAFETY: Test-only helper reading a Flatbuffers HostResponse frame
+        // generated in-process (`HostResponse::VT_RESPONSE_TYPE = 4`,
+        // `HostResponse::VT_RESPONSE = 6`, `Error::VT_MSG = 4`), whose root
+        // offset was checked against `bytes.len()`.
+        unsafe {
+            let root = flatbuffers::Table::new(bytes, root_off);
+            let response_type = root.get::<u8>(4, Some(0)).unwrap();
+            let err_table = root
+                .get::<flatbuffers::ForwardsUOffset<flatbuffers::Table<'_>>>(6, None)
+                .expect("HostResponse must carry response table");
+            let msg = err_table
+                .get::<flatbuffers::ForwardsUOffset<&str>>(4, None)
+                .expect("Error table must carry msg string");
+            (response_type, msg.to_string())
+        }
+    }
+
+    fn build_fbs_stream_chunk(stream_id: u32, index: u32, total: u32, payload: &[u8]) -> Vec<u8> {
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let data = fbb.create_vector(payload);
+        let chunk_start = fbb.start_table();
+        fbb.push_slot::<u32>(4, stream_id, 0);
+        fbb.push_slot::<u32>(6, index, 0);
+        fbb.push_slot::<u32>(8, total, 0);
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(10, data);
+        let chunk = fbb.end_table(chunk_start);
+
+        let req_start = fbb.start_table();
+        fbb.push_slot::<u8>(4, 5, 0); // ClientRequestType::StreamChunk = 5
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, chunk);
+        let req = fbb.end_table(req_start);
+        fbb.finish(req, None);
+        fbb.finished_data().to_vec()
+    }
+
+    #[tokio::test]
+    async fn stream_chunk_reassembly_error_matches_negotiated_encoding() {
+        // Cross-check our Flatbuffers HostResponse decoder against stdlib's WsApiError.
+        let stdlib_probe =
+            freenet_stdlib::client_api::WsApiError::deserialization("probe".to_string())
+                .into_fbs_bytes();
+        let (probe_type, probe_msg) = decode_fbs_host_error(&stdlib_probe);
+        assert_eq!(
+            probe_type, 5,
+            "HostResponseType::Error discriminant must be 5"
+        );
+        assert!(
+            probe_msg.contains("probe"),
+            "unexpected probe msg: {probe_msg}"
+        );
+
+        let malformed_chunk = ClientRequest::StreamChunk {
+            stream_id: 42,
+            index: 0,
+            total: 0, // invalid: total must be >= 1
+            data: vec![1, 2, 3].into(),
+        };
+
+        // 1. Native encoding returns a bincode-encoded ClientError.
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(4);
+        let mut delegate_rl = DelegateRateLimiter::new();
+        let mut native_state = test_conn_state(EncodingProtocol::Native);
+        let native_raw = bincode::serialize(&malformed_chunk).unwrap();
+        let native_resp = process_client_request(
+            ClientId::next(),
+            Ok(Message::Binary(native_raw.into())),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut delegate_rl,
+            &mut native_state,
+        )
+        .await
+        .expect("malformed chunk must return an error message, not kill connection")
+        .expect("malformed chunk must yield a response frame");
+        let Message::Binary(native_bytes) = native_resp else {
+            panic!("expected binary error frame for native encoding");
+        };
+        let native_err = bincode::deserialize::<Result<HostResponse, ClientError>>(&native_bytes)
+            .expect("native reassembly error must be valid bincode")
+            .expect_err("native reassembly response must be Err");
+        assert!(
+            native_err.to_string().contains("stream reassembly error"),
+            "unexpected native error: {native_err}"
+        );
+        assert!(rx.try_recv().is_err(), "malformed chunk must not forward");
+
+        // 2. Flatbuffers encoding returns a Flatbuffers HostResponse with
+        // HostResponseType::Error (5) and the error message, NOT bincode.
+        let mut fbs_state = test_conn_state(EncodingProtocol::Flatbuffers);
+        let fbs_raw = build_fbs_stream_chunk(42, 0, 0, &[1, 2, 3]);
+        assert!(
+            matches!(
+                ClientRequest::try_decode_fbs(&fbs_raw),
+                Ok(ClientRequest::StreamChunk {
+                    stream_id: 42,
+                    index: 0,
+                    total: 0,
+                    ..
+                })
+            ),
+            "test fixture must decode as a valid Flatbuffers StreamChunk"
+        );
+        let fbs_resp = process_client_request(
+            ClientId::next(),
+            Ok(Message::Binary(fbs_raw.into())),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut delegate_rl,
+            &mut fbs_state,
+        )
+        .await
+        .expect("malformed chunk must return an error message, not kill connection")
+        .expect("malformed chunk must yield a response frame");
+        let Message::Binary(fbs_bytes) = fbs_resp else {
+            panic!("expected binary error frame for Flatbuffers encoding");
+        };
+        assert!(
+            bincode::deserialize::<Result<HostResponse, ClientError>>(&fbs_bytes).is_err(),
+            "Flatbuffers reassembly error must not be bincode-encoded"
+        );
+        let (fbs_type, fbs_msg) = decode_fbs_host_error(&fbs_bytes);
+        assert_eq!(
+            fbs_type, 5,
+            "Flatbuffers reassembly error must use HostResponseType::Error (5), not Ok (4)"
+        );
+        assert!(
+            fbs_msg.contains("stream reassembly error"),
+            "Flatbuffers reassembly error message mismatch: {fbs_msg}"
+        );
+        assert!(rx.try_recv().is_err(), "malformed chunk must not forward");
+
+        // 3. Reassembled payload that fails inner decoding also matches encoding.
+        let corrupt_native_chunk = ClientRequest::StreamChunk {
+            stream_id: 99,
+            index: 0,
+            total: 1,
+            data: vec![0xFF, 0xFF, 0xFF, 0xFF].into(),
+        };
+        let corrupt_native_resp = process_client_request(
+            ClientId::next(),
+            Ok(Message::Binary(
+                bincode::serialize(&corrupt_native_chunk).unwrap().into(),
+            )),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut delegate_rl,
+            &mut native_state,
+        )
+        .await
+        .expect("corrupt inner payload must not kill connection")
+        .expect("corrupt inner payload must yield error frame");
+        let Message::Binary(corrupt_native_bytes) = corrupt_native_resp else {
+            panic!("expected binary error frame");
+        };
+        let corrupt_native_err =
+            bincode::deserialize::<Result<HostResponse, ClientError>>(&corrupt_native_bytes)
+                .expect("corrupt inner native error must be valid bincode")
+                .expect_err("must be Err");
+        assert!(matches!(
+            corrupt_native_err.kind(),
+            ErrorKind::DeserializationError { .. }
+        ));
+
+        let corrupt_fbs_raw = build_fbs_stream_chunk(99, 0, 1, &[0xFF, 0xFF, 0xFF, 0xFF]);
+        let corrupt_fbs_resp = process_client_request(
+            ClientId::next(),
+            Ok(Message::Binary(corrupt_fbs_raw.into())),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut delegate_rl,
+            &mut fbs_state,
+        )
+        .await
+        .expect("corrupt inner FBS payload must not kill connection")
+        .expect("corrupt inner FBS payload must yield error frame");
+        let Message::Binary(corrupt_fbs_bytes) = corrupt_fbs_resp else {
+            panic!("expected binary error frame");
+        };
+        let (corrupt_type, corrupt_msg) = decode_fbs_host_error(&corrupt_fbs_bytes);
+        assert_eq!(
+            corrupt_type, 5,
+            "decode error must carry HostResponseType::Error"
+        );
+        assert!(!corrupt_msg.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn authenticate_request_does_not_overwrite_connection_auth_token() {
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(4);
+        let mut delegate_rl = DelegateRateLimiter::new();
+        let mut conn_state = test_conn_state(EncodingProtocol::Native);
+
+        let original_token = AuthToken::generate();
+        let forged = bincode::serialize(&ClientRequest::Authenticate {
+            token: "forged-in-band-token".to_string(),
+        })
+        .unwrap();
+
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(Message::Binary(forged.clone().into())),
+            &tx,
+            Some(&original_token),
+            None,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut delegate_rl,
+            &mut conn_state,
+        )
+        .await
+        .expect("Authenticate must not fail");
+        assert!(out.is_none());
+
+        match rx.try_recv().expect("Authenticate must be forwarded") {
+            ClientConnection::Request { auth_token, .. } => {
+                assert_eq!(
+                    auth_token.as_ref(),
+                    Some(&original_token),
+                    "in-band Authenticate must not replace the connection's verified auth token"
+                );
+            }
+            other => panic!("unexpected ClientConnection: {other:?}"),
+        }
+
+        // Tokenless connection must stay tokenless after in-band Authenticate.
+        let out = process_client_request(
+            ClientId::next(),
+            Ok(Message::Binary(forged.into())),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut delegate_rl,
+            &mut conn_state,
+        )
+        .await
+        .expect("Authenticate must not fail");
+        assert!(out.is_none());
+
+        match rx.try_recv().expect("Authenticate must be forwarded") {
+            ClientConnection::Request { auth_token, .. } => {
+                assert!(
+                    auth_token.is_none(),
+                    "in-band Authenticate must not inject an auth token on a tokenless connection"
+                );
+            }
+            other => panic!("unexpected ClientConnection: {other:?}"),
+        }
+    }
+
+    /// End-to-end WebSocket regression test covering:
+    /// 1. In-band `ClientRequest::Authenticate` does not alter `auth_token` or
+    ///    `origin_contract` on subsequent requests in `websocket_interface`
+    ///    (both for an upgrade-bound token and a tokenless connection).
+    /// 2. Slow-reader eviction via the connection's `evict` CancellationToken
+    ///    terminates `websocket_interface` immediately even with unread items
+    ///    still buffered in `callbacks`, emitting `Disconnect` for cleanup.
+    #[tokio::test]
+    async fn ws_interface_preserves_upgrade_identity_and_closes_immediately_on_eviction() {
+        use axum::{Extension, Router, response::IntoResponse, routing::get};
+        use tokio::sync::oneshot;
+
+        type ObservedReq = (
+            ClientRequest<'static>,
+            Option<AuthToken>,
+            Option<ContractInstanceId>,
+        );
+
+        async fn spawn_conn(
+            upgrade_auth: Option<(AuthToken, ContractInstanceId)>,
+        ) -> (
+            TestWsClient,
+            ClientId,
+            mpsc::Sender<HostCallbackResult>,
+            tokio_util::sync::CancellationToken,
+            mpsc::UnboundedReceiver<ObservedReq>,
+        ) {
+            let (req_tx, mut req_rx) = mpsc::channel::<ClientConnection>(8);
+            let (meta_tx, meta_rx) = oneshot::channel::<(
+                ClientId,
+                mpsc::Sender<HostCallbackResult>,
+                tokio_util::sync::CancellationToken,
+            )>();
+            let (obs_tx, obs_rx) = mpsc::unbounded_channel::<ObservedReq>();
+
+            tokio::spawn(async move {
+                let mut meta_tx = Some(meta_tx);
+                while let Some(conn) = req_rx.recv().await {
+                    match conn {
+                        ClientConnection::NewConnection {
+                            callbacks, evict, ..
+                        } => {
+                            let id = ClientId::next();
+                            callbacks
+                                .try_send(HostCallbackResult::NewId { id })
+                                .expect("connection waiting for id");
+                            if let Some(tx) = meta_tx.take() {
+                                tx.send((
+                                    id,
+                                    callbacks,
+                                    evict.expect("WS must supply evict token"),
+                                ))
+                                .expect("test waiting for meta");
+                            }
+                        }
+                        ClientConnection::Request {
+                            req,
+                            auth_token,
+                            origin_contract,
+                            ..
+                        } => {
+                            drop(obs_tx.send((*req, auth_token, origin_contract)));
+                        }
+                    }
+                }
+            });
+
+            async fn ws_handler(
+                ws: WebSocketUpgrade,
+                Extension(rs): Extension<WebSocketRequest>,
+                Extension(auth): Extension<Option<(AuthToken, ContractInstanceId)>>,
+            ) -> impl IntoResponse {
+                configure_upgrade(ws).on_upgrade(move |socket| async move {
+                    drop(
+                        websocket_interface(
+                            rs,
+                            auth,
+                            None,
+                            ConnectionScope::Local,
+                            None,
+                            None,
+                            TokenCheck::Valid,
+                            None,
+                            EncodingProtocol::Native,
+                            ApiVersion::V1,
+                            socket,
+                        )
+                        .await,
+                    );
+                })
+            }
+
+            let app = Router::new()
+                .route("/ws", get(ws_handler))
+                .layer(Extension(WebSocketRequest(req_tx)))
+                .layer(Extension(upgrade_auth));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                drop(axum::serve(listener, app).await);
+            });
+
+            let (client, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+                .await
+                .expect("ws connect");
+            let (id, callbacks, evict) = tokio::time::timeout(WS_STEP, meta_rx)
+                .await
+                .expect("meta timeout")
+                .expect("meta channel");
+            (client, id, callbacks, evict, obs_rx)
+        }
+
+        let forged_auth = bincode::serialize(&ClientRequest::Authenticate {
+            token: "forged-token".to_string(),
+        })
+        .unwrap();
+        let follow_up_get = bincode::serialize(&ClientRequest::ContractOp(ContractRequest::Get {
+            key: ContractInstanceId::new([9u8; 32]),
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }))
+        .unwrap();
+
+        // Case 1: Upgrade-bound (AuthToken, ContractInstanceId) persists across Authenticate + Get.
+        let orig_token = AuthToken::generate();
+        let orig_contract = ContractInstanceId::new([3u8; 32]);
+        let (mut client, id, callbacks, evict, mut obs_rx) =
+            spawn_conn(Some((orig_token.clone(), orig_contract))).await;
+
+        client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                forged_auth.clone().into(),
+            ))
+            .await
+            .unwrap();
+        client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                follow_up_get.clone().into(),
+            ))
+            .await
+            .unwrap();
+
+        let (req1, tok1, origin1) = tokio::time::timeout(WS_STEP, obs_rx.recv())
+            .await
+            .expect("recv auth")
+            .expect("auth forwarded");
+        assert!(matches!(req1, ClientRequest::Authenticate { .. }));
+        assert_eq!(tok1.as_ref(), Some(&orig_token));
+        assert_eq!(origin1, Some(orig_contract));
+
+        let (req2, tok2, origin2) = tokio::time::timeout(WS_STEP, obs_rx.recv())
+            .await
+            .expect("recv get")
+            .expect("get forwarded");
+        assert!(matches!(
+            req2,
+            ClientRequest::ContractOp(ContractRequest::Get { .. })
+        ));
+        assert_eq!(
+            tok2.as_ref(),
+            Some(&orig_token),
+            "subsequent Get must keep the upgrade-bound auth token"
+        );
+        assert_eq!(
+            origin2,
+            Some(orig_contract),
+            "subsequent Get must keep the upgrade-bound origin contract"
+        );
+
+        // Buffer unread responses in `callbacks` and cancel `evict` (without draining):
+        // websocket_interface must still tear down immediately and emit Disconnect.
+        for _ in 0..4 {
+            callbacks
+                .try_send(HostCallbackResult::Result {
+                    id,
+                    result: Ok(HostResponse::Ok),
+                })
+                .expect("buffer responses");
+        }
+        evict.cancel();
+        let saw_disconnect = tokio::time::timeout(WS_STEP, async {
+            while let Some((req, _, _)) = obs_rx.recv().await {
+                if matches!(req, ClientRequest::Disconnect { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("eviction must emit Disconnect promptly");
+        assert!(saw_disconnect, "eviction must notify node of Disconnect");
+        drop(client);
+
+        // Case 2: Tokenless upgrade stays tokenless after in-band Authenticate + Get.
+        let (mut client2, _id2, _callbacks2, evict2, mut obs_rx2) = spawn_conn(None).await;
+        client2
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                forged_auth.into(),
+            ))
+            .await
+            .unwrap();
+        client2
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                follow_up_get.into(),
+            ))
+            .await
+            .unwrap();
+        let (_r1, tok1, origin1) = tokio::time::timeout(WS_STEP, obs_rx2.recv())
+            .await
+            .expect("recv auth")
+            .expect("auth forwarded");
+        assert!(tok1.is_none() && origin1.is_none());
+        let (_r2, tok2, origin2) = tokio::time::timeout(WS_STEP, obs_rx2.recv())
+            .await
+            .expect("recv get")
+            .expect("get forwarded");
+        assert!(
+            tok2.is_none() && origin2.is_none(),
+            "tokenless connection must remain tokenless after Authenticate"
+        );
+        evict2.cancel();
+        drop(client2);
     }
 }

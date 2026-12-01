@@ -1796,6 +1796,13 @@ impl super::contract::ContractStoreBridge for Runtime {
         self.contract_store.code_blob_stored(code_hash)
     }
 
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        self.contract_store.fetch_code_by_hash(code_hash)
+    }
+
     fn store_contract(&mut self, contract: ContractContainer) -> Result<(), anyhow::Error> {
         self.contract_store.store_contract(contract)?;
         Ok(())

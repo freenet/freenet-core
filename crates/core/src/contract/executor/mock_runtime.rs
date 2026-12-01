@@ -372,6 +372,9 @@ where
                 .update(key, incoming_state.clone())
                 .await
                 .map_err(ExecutorError::other)?;
+            if let Some(op_manager) = &self.op_manager {
+                op_manager.ring.invalidate_state_blake3(key);
+            }
             Ok(UpsertResult::Updated(incoming_state.clone()))
         } else if incoming_version == current_version
             && incoming_state.as_ref() == current_state.as_ref()
@@ -460,6 +463,9 @@ where
                 .update(key, new_state.clone())
                 .await
                 .map_err(ExecutorError::other)?;
+            if let Some(op_manager) = &self.op_manager {
+                op_manager.ring.invalidate_state_blake3(key);
+            }
 
             tracing::debug!(
                 contract = %key,
@@ -493,6 +499,13 @@ where
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey> {
         let code_hash = self.runtime.contract_store.code_hash_from_id(instance_id)?;
         Some(ContractKey::from_id_and_code(*instance_id, code_hash))
+    }
+
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        self.runtime.contract_store.fetch_code_by_hash(code_hash)
     }
 
     async fn fetch_contract(
@@ -715,6 +728,15 @@ where
                 }
             }
         };
+
+        // Invalidate the per-contract BLAKE3 hash cache on any persisted write
+        // before emitting BroadcastStateChange so outbound and inbound
+        // OfferState negotiation cannot reuse a stale pre-update digest.
+        if matches!(result, Ok(UpsertResult::Updated(_)))
+            && let Some(op_manager) = &self.op_manager
+        {
+            op_manager.ring.invalidate_state_blake3(&key);
+        }
 
         // Emit BroadcastStateChange for Updated and CurrentWon cases.
         // Echo-back prevention is handled by summary comparison in p2p_protoc.

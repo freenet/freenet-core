@@ -743,7 +743,11 @@ impl RuntimePool {
         // rest inherit the same live `Arc`. Created here (before the caches)
         // because the contract cache's interest predicate resolves instances
         // through it — see `InUseCodeHashes`.
-        let shared_stores = SharedStores::new(super::SOURCE_CODE_CACHE_MAX_BYTES);
+        let shared_stores = SharedStores::with_contract_code(
+            super::SOURCE_CODE_CACHE_MAX_BYTES,
+            op_manager.contract_code_cache.clone(),
+        );
+        op_manager.set_contract_code_dir(config.contracts_dir());
         // Interest predicate for the CONTRACT cache only: code is "of interest"
         // while some contract running it satisfies `Ring::contract_in_use` (a
         // live local client subscription OR a downstream peer subscriber —
@@ -1306,6 +1310,20 @@ impl ContractExecutor for RuntimePool {
 
     fn delegate_subscription_store(&self) -> Option<Storage> {
         Some(self.shared_state_store.inner().clone())
+    }
+
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        // Read directly from the shared code cache and contracts directory
+        // without checking out a pooled executor (mirrors
+        // `registered_delegate_params` above).
+        crate::wasm_runtime::ContractStore::fetch_code_by_hash_from(
+            &self.shared_stores.contract_code,
+            &self.config.contracts_dir(),
+            code_hash,
+        )
     }
 
     async fn fetch_contract(

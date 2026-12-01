@@ -16,6 +16,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::message::{NetMessage, NodeEvent};
 
+pub(crate) mod broadcast_budget;
 pub(crate) mod broadcast_payload_mix;
 pub(crate) mod broadcast_queue;
 pub(crate) mod broadcast_queue_metrics;

@@ -1107,16 +1107,23 @@ async fn v1_put_defer_related_rolls_back_wasm_and_init_tracker_and_allows_resume
         "DeferRelated must not leave an orphan params row"
     );
 
-    // Resuming with the fetched related state must now succeed cleanly.
-    let related = RelatedContracts::from(std::collections::HashMap::from([(
-        missing_related_id,
-        Some(State::from(vec![0xAAu8; 4])),
-    )]));
+    // The deferred fetch stores the related contract in this node's own
+    // store; validation reads related state from there, never from a map
+    // supplied with the request. Resuming after that must succeed cleanly.
+    executor
+        .upsert_contract_state(
+            test_contract(b"missing_related_contract").key(),
+            Either::Left(WrappedState::new(vec![0xAAu8; 4])),
+            RelatedContracts::default(),
+            Some(test_contract(b"missing_related_contract")),
+        )
+        .await
+        .expect("the fetched related contract is stored locally");
     let resumed = executor
         .upsert_contract_state_deferrable(
             key,
             Either::Left(WrappedState::new(vec![6u8; 16])),
-            related,
+            RelatedContracts::default(),
             Some(contract),
         )
         .await
@@ -1662,5 +1669,184 @@ async fn verify_and_store_contract_rolls_back_on_budget_and_preserves_hosted_and
             .wasm_bytes,
         wasm_before + blob_len,
         "failed second instance must preserve shared wasm disk charge"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn executor_rejects_oversized_delta_and_drops_oversized_queued_replays_at_boundary() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::contract::executor::init_tracker::QueuedOperation;
+    use crate::contract::executor::mock_wasm_runtime::UpdateOverride;
+    use crate::wasm_runtime::MAX_STATE_SIZE;
+    use freenet_stdlib::prelude::{Parameters, StateDelta};
+
+    let mut executor = Executor::new_mock_wasm(
+        "oversized-delta-boundary",
+        MockStateStorage::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("build mock-wasm executor");
+
+    let contract = test_contract(b"oversized_delta_boundary_contract");
+    let key = contract.key();
+    let initial = WrappedState::new(b"initial".to_vec());
+    executor
+        .upsert_contract_state(
+            key,
+            Either::Left(initial.clone()),
+            RelatedContracts::default(),
+            Some(contract),
+        )
+        .await
+        .expect("install initial contract state");
+
+    // Count every WASM `update_state` call so each oversized check proves the
+    // pre-WASM guard fired rather than falling through to `commit_state_update`.
+    let wasm_calls = Arc::new(AtomicU64::new(0));
+    executor
+        .mock_runtime_mut()
+        .update_overrides
+        .insert(*key.id(), UpdateOverride::NonIdempotent(wasm_calls.clone()));
+
+    // 1. `upsert_contract_state` Either::Right(delta): MAX_STATE_SIZE + 1 rejected before WASM.
+    let err = executor
+        .upsert_contract_state(
+            key,
+            Either::Right(StateDelta::from(vec![0xAA; MAX_STATE_SIZE + 1])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await
+        .expect_err("delta of MAX_STATE_SIZE + 1 must be rejected");
+    assert!(
+        err.to_string().contains("delta size")
+            && err.to_string().contains("exceeds maximum allowed"),
+        "oversized delta error must come from pre-WASM delta guard, got: {err}"
+    );
+    assert_eq!(
+        wasm_calls.load(Ordering::SeqCst),
+        0,
+        "oversized delta must be rejected before invoking WASM update_state"
+    );
+    assert_eq!(
+        executor
+            .state_store
+            .get(&key)
+            .await
+            .expect("read stored state")
+            .as_ref(),
+        initial.as_ref(),
+        "rejected oversized delta must leave stored state untouched"
+    );
+
+    // 2. Exact boundary: delta of MAX_STATE_SIZE passes the pre-WASM guard and invokes WASM.
+    executor
+        .upsert_contract_state(
+            key,
+            Either::Right(StateDelta::from(vec![0xBB; MAX_STATE_SIZE])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await
+        .expect("delta of exact MAX_STATE_SIZE must pass pre-WASM guard");
+    let calls_after_step2 = wasm_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        calls_after_step2, 1,
+        "exact MAX_STATE_SIZE delta must reach WASM update_state once"
+    );
+
+    // 3. `replay_queued_ops`: oversized queued state (MAX_STATE_SIZE + 1) and
+    //    oversized queued delta (MAX_STATE_SIZE + 1) are both dropped BEFORE WASM.
+    let params = Parameters::from(vec![]);
+    let mut installed = WrappedState::new(b"replay-base".to_vec());
+    let committed_over = executor
+        .replay_queued_ops(
+            key,
+            &params,
+            &mut installed,
+            vec![
+                QueuedOperation {
+                    update: Either::Left(WrappedState::new(vec![0xCC; MAX_STATE_SIZE + 1])),
+                    related_contracts: RelatedContracts::default(),
+                    queued_at_nanos: 0,
+                },
+                QueuedOperation {
+                    update: Either::Right(StateDelta::from(vec![0xDD; MAX_STATE_SIZE + 1])),
+                    related_contracts: RelatedContracts::default(),
+                    queued_at_nanos: 0,
+                },
+            ],
+            0,
+        )
+        .await;
+    assert!(
+        !committed_over,
+        "oversized queued state and delta must both be dropped"
+    );
+    assert_eq!(
+        wasm_calls.load(Ordering::SeqCst),
+        calls_after_step2,
+        "oversized queued state and delta must be dropped before invoking WASM"
+    );
+    assert_eq!(installed.as_ref(), b"replay-base");
+
+    // 4. Exact boundary in `replay_queued_ops`: leading oversized op is skipped
+    //    pre-WASM while exact MAX_STATE_SIZE state and delta invoke WASM and commit.
+    let committed_boundary_state = executor
+        .replay_queued_ops(
+            key,
+            &params,
+            &mut installed,
+            vec![
+                QueuedOperation {
+                    update: Either::Left(WrappedState::new(vec![0xEE; MAX_STATE_SIZE + 1])),
+                    related_contracts: RelatedContracts::default(),
+                    queued_at_nanos: 0,
+                },
+                QueuedOperation {
+                    update: Either::Left(WrappedState::new(vec![0xE1; MAX_STATE_SIZE])),
+                    related_contracts: RelatedContracts::default(),
+                    queued_at_nanos: 0,
+                },
+            ],
+            0,
+        )
+        .await;
+    assert!(
+        committed_boundary_state,
+        "exact MAX_STATE_SIZE queued state must pass replay guard and commit after dropped op"
+    );
+    assert_eq!(
+        wasm_calls.load(Ordering::SeqCst),
+        calls_after_step2 + 1,
+        "leading oversized queued state must be skipped pre-WASM while exact MAX_STATE_SIZE runs once"
+    );
+    assert_eq!(installed.as_ref().len(), MAX_STATE_SIZE);
+
+    let committed_boundary_delta = executor
+        .replay_queued_ops(
+            key,
+            &params,
+            &mut installed,
+            vec![QueuedOperation {
+                update: Either::Right(StateDelta::from(vec![0xE2; MAX_STATE_SIZE])),
+                related_contracts: RelatedContracts::default(),
+                queued_at_nanos: 0,
+            }],
+            0,
+        )
+        .await;
+    assert!(
+        committed_boundary_delta,
+        "exact MAX_STATE_SIZE queued delta must pass replay guard and commit"
+    );
+    assert_eq!(
+        wasm_calls.load(Ordering::SeqCst),
+        calls_after_step2 + 2,
+        "exact MAX_STATE_SIZE queued delta must invoke WASM once"
     );
 }
