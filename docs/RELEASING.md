@@ -461,13 +461,13 @@ Current wire-gated floors:
   `crates/core/src/node/network_bridge/p2p_protoc.rs` (streamed large broadcast
   deltas via `UpdateMsg::BroadcastToDeltaStreaming`, index 10).
 
-  Set to **`(0, 2, 171)`**, the first release expected to carry
+  Set to **`(0, 2, 171)`**, the first release that shipped
   `UpdateMsg::BroadcastToDeltaStreaming`. Below this floor, a peer cannot decode
   variant index 10 and would close the connection; senders fall back to
   streaming full state (`FullLargeDeltaStreamed`) or inline `BroadcastTo[V2]`.
 
-  Guarded by `STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)>` (currently `None`
-  until `0.2.171` ships), checked by
+  Guarded by `STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)>` (set to
+  `Some((0, 2, 171))`: 0.2.171 ships streamed large broadcast deltas), checked by
   `connection_manager.rs::stream_delta_floor_tracks_the_shipping_release`. When
   a release bump raises `Cargo.toml` to `(0, 2, 171)`, that test fails until the
   releaser explicitly chooses:
