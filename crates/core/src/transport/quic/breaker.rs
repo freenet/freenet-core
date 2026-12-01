@@ -254,12 +254,14 @@ pub(crate) use short_runs::QuicCode;
 /// QUIC path (`path::QuicPathLimits::effective_udp_fallback`): a send the path
 /// cannot carry is given up for the operation layer to retry, a quiet path is
 /// never suspect, and a route whose path ended or whose queue is full drops
-/// what it cannot take. It does
-/// not remove the connection's own UDP session: a connection with no route
-/// (no path, or the path closed) still sends on UDP, and so does the
-/// connect-time UDP dial (`udp_fallback_dial`). Those go with the UDP deletion
-/// (D-8), so a simulation or soak with this constant false is a partial check
-/// and cannot show what a network with no UDP costs.
+/// what it cannot take. It also disables legacy UDP fallback and failure
+/// cooldown for gateway native joins (`handshake::connect_outbound` and
+/// `operations::connect::native::NativeConnectState`). It does not remove the
+/// connection's own UDP session: a connection with no route (no path, or the
+/// path closed) still sends on UDP, and so does the peer-to-peer connect-time
+/// UDP dial (`udp_fallback_dial`). Those go with the UDP deletion (D-8), so a
+/// simulation or soak with this constant false is a partial check and cannot
+/// show what a network with no UDP costs.
 ///
 /// Flipping it also turns on `fatal_exit` (the update check before a
 /// transport-fatal exit, and a failed bind ending the process). That check
@@ -275,8 +277,9 @@ pub const UDP_FALLBACK: bool = true;
 /// [`run_with_no_udp_fallback`]) or `FREENET_TEST_BREAKER_NO_UDP_FALLBACK` (the
 /// `quic-panic-injection` feature, which cannot be built without debug
 /// assertions), so a real-process test can run the post-UDP path. The one
-/// reader of the constant outside this module: every path, the breaker and the
-/// fatal-exit rules take the value from here (D-3). Each variable is read once
+/// reader of the constant outside this module: every path, the breaker, the
+/// fatal-exit rules, and gateway native-join fallback/cooldown take the value
+/// from here (D-3). Each variable is read once
 /// per process, and nothing in a process sets it, so a test cannot change what
 /// another test in the same process sees. No simulation harness sets either
 /// variable: a run that wants the false value starts the process with it. Any
@@ -2350,9 +2353,11 @@ mod tests {
 
     /// Every read of the UDP-fallback constant in production code, by file and
     /// kind, with exact counts (D-3: one constant, one accessor):
-    /// - `accessor`: `breaker::udp_fallback()`, called by `fatal_exit` (2),
-    ///   `liveness` (2) and `path.rs` (1, `QuicPathLimits::effective_udp_fallback`,
-    ///   through which every path reads it);
+    /// - `accessor`: `breaker::udp_fallback()`, called by `handshake.rs` (1,
+    ///   gateway native-join fallback), `operations/connect/native.rs` (2,
+    ///   gateway native-join cooldown), `fatal_exit` (2), `liveness` (2) and
+    ///   `path.rs` (1, `QuicPathLimits::effective_udp_fallback`, through which
+    ///   every path reads it);
     /// - `bare`: a call of the accessor after a `use`, only in `breaker.rs`;
     /// - `effective`: `effective_udp_fallback()`, the two build sites in `path.rs`;
     /// - `path method`: a path's own value, `.udp_fallback()`, in `data_route.rs`;
@@ -2478,6 +2483,8 @@ mod tests {
 
     const EXPECTED_READERS: &[(&str, &str, usize)] = &[
         ("lib.rs", "constant", 1),
+        ("node/network_bridge/handshake.rs", "accessor", 1),
+        ("operations/connect/native.rs", "accessor", 2),
         ("transport/peer_connection.rs", "queue_short caller", 1),
         ("transport/quic/breaker.rs", "bare", 3),
         ("transport/quic/breaker.rs", "constant", 2),

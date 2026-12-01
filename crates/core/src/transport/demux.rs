@@ -704,7 +704,17 @@ impl QuicIngress {
     /// The listener is the only sender, so the free slots read here cannot
     /// shrink before the `try_reserve` below; the receiver can only add some.
     fn queue_from(&self, datagram: &[u8], from: SocketAddr) -> QuicIngressOutcome {
-        let joiner = self.shared.joiners.contains_key(&from);
+        // Count a source against the shared joiner pool only while it holds no
+        // non-joiner (established) source permits: an overlapping or rejoining
+        // attempt from an address with an already-established connection keeps
+        // its established tier and cannot drain `joiner_queued`.
+        let marks = self.shared.joiners.get(&from).map_or(0, |n| *n);
+        let joiner = marks > 0
+            && self
+                .shared
+                .allowed
+                .get(&from)
+                .is_some_and(|permits| *permits <= marks);
         {
             let mut queued = self.shared.queued.entry(from).or_insert(0);
             if *queued >= QUIC_INGRESS_PER_SOURCE_DATAGRAMS {
@@ -1762,6 +1772,49 @@ mod tests {
         assert_eq!(socket.joiner_queued_for_test(), 0, "no joiner slot leaked");
         let shared = &socket.ingress_for_test().unwrap().shared;
         assert!(!shared.queued.contains_key(&joiner), "no share leaked");
+    }
+
+    /// When an address already holds an established (non-joiner) source permit
+    /// and a concurrent native join also marks it via `allow_quic_joiner`
+    /// (`permits > marks`), its datagrams stay on the established share rather
+    /// than being capped at `QUIC_INGRESS_JOINER_DATAGRAMS` or draining
+    /// `joiner_queued`. Once the established permit drops (`permits <= marks`),
+    /// the joiner share re-engages.
+    #[tokio::test]
+    async fn a_joiner_mark_beside_an_established_permit_keeps_the_established_share() {
+        let addr: SocketAddr = "10.252.2.1:8300".parse().unwrap();
+        let burst = QUIC_INGRESS_JOINER_DATAGRAMS + 10;
+        let script: Vec<Step> = (0..=burst)
+            .map(|i| Step::Packet(addr, quic((i & 0xff) as u8)))
+            .collect();
+        let socket = DemuxSocket::wrap(ScriptedSocket::new(script), None);
+        let mut queue = socket.enable_quic_ingress().expect("first enable");
+        let established = socket.allow_quic_source(addr).expect("established permit");
+        let _joiner = socket.allow_quic_joiner(addr).expect("joiner permit");
+        let mut buf = [0u8; 64];
+        for _ in 0..burst {
+            socket.recv_classified(&mut buf).await.unwrap();
+        }
+        assert_eq!(
+            outcomes(&socket)[0],
+            burst as u64,
+            "all burst datagrams forwarded on established share, above joiner cap"
+        );
+        assert_eq!(
+            socket.joiner_queued_for_test(),
+            0,
+            "established traffic must not drain the global joiner pool"
+        );
+
+        // Drain the burst and drop the established permit; now `permits == marks == 1`.
+        while queue.try_recv().is_ok() {}
+        drop(established);
+        socket.recv_classified(&mut buf).await.unwrap();
+        assert_eq!(
+            socket.joiner_queued_for_test(),
+            1,
+            "once only the joiner permit remains, datagrams take the joiner share"
+        );
     }
 
     /// While one joiner keeps the joiners' share full, an honest joiner's

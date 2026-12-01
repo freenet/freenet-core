@@ -2753,3 +2753,83 @@ pub(in crate::transport) async fn route_attempts_queued_before_a_driver_panic() 
     );
     failed.abort();
 }
+
+/// After a server-side upgrade `Session` builds its QUIC path (`build_path`),
+/// it drops `Attempt::allow` (`QuicPeerPermit`) while the established
+/// `QuicConnection` keeps `KeyHold` and its source permit. On an admitting
+/// gateway, a native rejoin from the same peer address then falls through to
+/// `EndpointAttempt::Joiner` instead of being routed to `Session::on_incoming`
+/// and ignored as `AttemptUnrouted`.
+#[test]
+fn a_live_server_upgrade_session_drops_its_peer_permit_and_admits_native_rejoins() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let h = Harness::server("quic-driver-rejoin-over-live-upgrade").await;
+        let rig = RetryRig::of(&h);
+        assert!(rig.ours.enable_gateway_admission(rig.time.clone()));
+        let (session, inbox) = h.session();
+        let _attempt = offered(&h, &session);
+        let up = path_up(&h, &session, inbox);
+        let (ours, theirs, our_addr, our_key, time) = (
+            rig.ours.clone(),
+            rig.theirs.clone(),
+            rig.our_addr,
+            rig.our_key.clone(),
+            rig.time.clone(),
+        );
+        let remote = h.remote;
+        let session_for_task = Arc::clone(&session);
+        let rejoin_peer = drive(&rig.time, Duration::from_secs(60), async move {
+            let (_peer_path, _peer_inbound, _inbox) = up.await;
+            {
+                let state = session_for_task.state.lock();
+                let held = state.attempt.as_ref().expect("live upgrade attempt");
+                assert!(held.path.is_some(), "upgrade path installed");
+                assert!(
+                    held.allow.is_none(),
+                    "handshake-time QuicPeerPermit dropped once path is built"
+                );
+            }
+
+            // The live connection still holds `KeyHold`, so another key is refused.
+            let other_key = TransportKeypair::new().public().clone();
+            assert!(matches!(
+                ours.allow_peer(remote, &other_key),
+                Err(crate::transport::quic::QuicAllowError::KeyConflict)
+            ));
+
+            // A native rejoin from the same peer address must be admitted as a
+            // gateway joiner rather than routed to the live upgrade session.
+            let t = theirs.clone();
+            let o = ours.clone();
+            let k = our_key.clone();
+            let (client, server) = tokio::join!(
+                time.timeout(Duration::from_secs(10), async move {
+                    t.dial_native_for_test(our_addr, &k).await
+                }),
+                time.timeout(Duration::from_secs(10), async move {
+                    match o.accept_attempt().await {
+                        Some(crate::transport::quic::EndpointAttempt::Joiner(joiner)) => {
+                            joiner.establish().await
+                        }
+                        Some(crate::transport::quic::EndpointAttempt::Allowed(_)) | None => {
+                            panic!("expected Joiner over live server upgrade session")
+                        }
+                    }
+                })
+            );
+            let _client = client
+                .expect("native rejoin client did not time out")
+                .expect("native rejoin client connected");
+            let (server, _charge) = server
+                .expect("native rejoin server did not time out")
+                .expect("native rejoin server established");
+            server.peer_key().clone()
+        })
+        .await;
+        assert_eq!(
+            rejoin_peer,
+            crate::transport::quic::identity::PeerKey::of(&h.peer).unwrap()
+        );
+    });
+}

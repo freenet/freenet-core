@@ -7213,3 +7213,313 @@ fn a_native_join_refuses_a_gateway_that_proves_another_key() {
         );
     })
 }
+
+/// A gateway admits a native rejoin from an address that is already on its
+/// demux allow-set (for example, when the previous native join connection is
+/// still open on the gateway and has no `QuicPeerPermit` in `expected_clients`).
+#[test]
+fn a_gateway_admits_a_native_rejoin_from_an_address_already_in_the_allow_set() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-native-rejoin-allowed", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let expected_client = PeerKey::of(pair.a_keys.public()).unwrap();
+        let (a, b, b_addr, b_key, b_socket, a_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.b_keys.public().clone(),
+            pair.b_socket.clone(),
+            pair.a_addr,
+            pair.time.clone(),
+        );
+        let (first_peer, second_peer) = drive(&pair.time, Duration::from_secs(60), async move {
+            let (cfg1, server_peer1) = native_client_config(&a, &b_key);
+            let (client1, server1) =
+                tokio::join!(a.connect_with(b_addr, cfg1, server_peer1), async {
+                    match b.accept_attempt().await {
+                        Some(super::EndpointAttempt::Joiner(joiner)) => joiner.establish().await,
+                        Some(super::EndpointAttempt::Allowed(_)) | None => {
+                            panic!("expected first native joiner")
+                        }
+                    }
+                });
+            let _client1 = client1.expect("first client connected");
+            let (server1, _charge1) = server1.expect("first server established");
+            let first_peer = server1.peer_key().clone();
+            assert!(
+                b_socket.is_quic_source_allowed(a_addr),
+                "premise: first joiner keeps the address on the allow-set"
+            );
+
+            // Wait past the per-address admission interval (1 s) while the
+            // first connection remains open.
+            time.sleep(super::admission::PER_ADDRESS_INTERVAL + Duration::from_millis(100))
+                .await;
+
+            let (cfg2, server_peer2) = native_client_config(&a, &b_key);
+            let a2 = a.clone();
+            let b2 = b.clone();
+            let (client2, server2) = tokio::join!(
+                time.timeout(Duration::from_secs(10), async move {
+                    a2.connect_with(b_addr, cfg2, server_peer2).await
+                }),
+                time.timeout(Duration::from_secs(10), async move {
+                    match b2.accept_attempt().await {
+                        Some(super::EndpointAttempt::Joiner(joiner)) => joiner.establish().await,
+                        Some(super::EndpointAttempt::Allowed(_)) | None => {
+                            panic!("expected second native joiner")
+                        }
+                    }
+                })
+            );
+            let _client2 = client2
+                .expect("second client did not time out")
+                .expect("second client connected");
+            let (server2, _charge2) = server2
+                .expect("second server did not time out")
+                .expect("second server established");
+            let second_peer = server2.peer_key().clone();
+            drop(server1);
+            drop(server2);
+            (first_peer, second_peer)
+        })
+        .await;
+        assert_eq!(first_peer, expected_client);
+        assert_eq!(second_peer, expected_client);
+    })
+}
+
+/// While a joiner's first native attempt is still admitted on the gateway (and
+/// therefore already holds a source permit on the allow-set), the gateway
+/// still admits `join_native`'s overlapping second attempt instead of ignoring
+/// it.
+#[test]
+fn a_gateways_admission_admits_an_overlapping_second_native_join_attempt() {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, join_native};
+    use super::upgrade::driver::join_gateway;
+    use crate::transport::metrics::GatewayAdmission;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-native-overlap-join", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let (a, b, b_addr, b_key, b_socket, a_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.b_keys.public().clone(),
+            pair.b_socket.clone(),
+            pair.a_addr,
+            pair.time.clone(),
+        );
+        let (joined, second_outcome) = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let budget = PunchBudget::default();
+                let peer = NativePeer {
+                    addr: b_addr,
+                    key: &b_key,
+                    is_gateway: false,
+                };
+                let deadline = time.now() + Duration::from_secs(20);
+                join_native(&a, &budget, peer, 0, &time, deadline).await
+            };
+            let server = async {
+                // Admitted first attempt is held without establishing, keeping
+                // `a_addr` on the allow-set while the client stalls until its
+                // overlapping second dial starts.
+                let Some(super::EndpointAttempt::Joiner(first)) = b.accept_attempt().await else {
+                    panic!("expected first admitted joiner");
+                };
+                assert!(
+                    b_socket.is_quic_source_allowed(a_addr),
+                    "premise: first joiner puts address on allow-set"
+                );
+                let b2 = b.clone();
+                let second = time
+                    .timeout(
+                        Duration::from_secs(15),
+                        async move { b2.accept_attempt().await },
+                    )
+                    .await
+                    .expect("overlapping second attempt must be admitted, not ignored");
+                let outcome = match second {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        join_gateway(joiner, &time).await
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("expected overlapping joiner")
+                    }
+                };
+                first.ignore();
+                outcome
+            };
+            tokio::join!(client, server)
+        })
+        .await;
+        let joined = joined.expect("join_native succeeded via overlapping second attempt");
+        drop(joined);
+        assert_eq!(second_outcome, GatewayAdmission::Joined);
+    })
+}
+
+/// On an admitting gateway:
+/// 1. An active `allow_peer` permit (`permits > 0`) still routes attempts to
+///    `EndpointAttempt::Allowed`.
+/// 2. Once that `QuicPeerPermit` is dropped while its established connection
+///    still holds `KeyHold` (`permits == 0, holds == 1`) and a source permit,
+///    a native join from the same address falls through to gateway admission.
+/// 3. An existing outbound connection from the gateway (`connect`, holding a
+///    source permit with no `expected_clients` entry) also lets a native join
+///    from that address fall through to gateway admission.
+#[test]
+fn a_gateway_admits_a_native_join_over_an_existing_upgrade_or_outbound_permit_but_keeps_active_allow_peer()
+ {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let mut pair = pair("quic-join-over-permits", net.addr(1), net.addr(2), None).await;
+        let c_addr = net.addr(3);
+        let (c, c_keys) = pair.third(c_addr).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let expected_a = PeerKey::of(pair.a_keys.public()).unwrap();
+        let expected_c = PeerKey::of(c_keys.public()).unwrap();
+        let (a, b, a_addr, b_addr, a_key, b_key, c_key, b_socket, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.a_addr,
+            pair.b_addr,
+            pair.a_keys.public().clone(),
+            pair.b_keys.public().clone(),
+            c_keys.public().clone(),
+            pair.b_socket.clone(),
+            pair.time.clone(),
+        );
+        let (active_allowed, join_after_upgrade_permit, join_over_outbound) =
+            drive(&pair.time, Duration::from_secs(60), async move {
+                // 1. Active `allow_peer` permit routes to `Allowed`.
+                let permit = b.allow_peer(a_addr, &a_key).expect("allow_peer");
+                let (client_upgrade, server_upgrade) =
+                    tokio::join!(a.connect(b_addr, &b_key), async {
+                        match b.accept_attempt().await {
+                            Some(super::EndpointAttempt::Allowed(incoming)) => {
+                                incoming.establish().await
+                            }
+                            Some(super::EndpointAttempt::Joiner(_)) | None => {
+                                panic!("active allow_peer must route to Allowed, not Joiner")
+                            }
+                        }
+                    });
+                let _client_upgrade = client_upgrade.expect("upgrade client");
+                let server_upgrade = server_upgrade.expect("upgrade server");
+                let active_allowed = server_upgrade.peer_key().clone();
+
+                // 2. Drop the `QuicPeerPermit` (`permits == 0`), keeping the
+                // established connection alive (`holds == 1` + source permit).
+                drop(permit);
+                assert!(
+                    b_socket.is_quic_source_allowed(a_addr),
+                    "premise: established upgrade keeps source on allow-set"
+                );
+                assert!(
+                    b.expected_clients.get(a_addr).is_none(),
+                    "premise: QuicPeerPermit dropped so permits == 0"
+                );
+                assert!(
+                    matches!(
+                        b.allow_peer(a_addr, &c_key),
+                        Err(QuicAllowError::KeyConflict)
+                    ),
+                    "premise: established connection still holds KeyHold (holds == 1)"
+                );
+                let (cfg_a, server_peer_a) = native_client_config(&a, &b_key);
+                let a2 = a.clone();
+                let b2 = b.clone();
+                let (client_join_a, server_join_a) = tokio::join!(
+                    time.timeout(Duration::from_secs(10), async move {
+                        a2.connect_with(b_addr, cfg_a, server_peer_a).await
+                    }),
+                    time.timeout(Duration::from_secs(10), async move {
+                        match b2.accept_attempt().await {
+                            Some(super::EndpointAttempt::Joiner(joiner)) => {
+                                joiner.establish().await
+                            }
+                            Some(super::EndpointAttempt::Allowed(_)) | None => {
+                                panic!("expected Joiner once QuicPeerPermit dropped")
+                            }
+                        }
+                    })
+                );
+                let _client_join_a = client_join_a
+                    .expect("join over upgrade did not time out")
+                    .expect("join over upgrade connected");
+                let (server_join_a, _charge_a) = server_join_a
+                    .expect("server join over upgrade did not time out")
+                    .expect("server join over upgrade established");
+                let join_after_upgrade_permit = server_join_a.peer_key().clone();
+
+                // 3. Outbound connection from gateway `b` to `c` puts `c_addr`
+                // on `b`'s allow-set with no `expected_clients` entry; a native
+                // join from `c` must still be admitted.
+                let c_permit = c.allow_peer(b_addr, &b_key).expect("c allows b");
+                let (b_outbound, c_inbound) = tokio::join!(b.connect(c_addr, &c_key), async {
+                    match c.accept_attempt().await {
+                        Some(super::EndpointAttempt::Allowed(incoming)) => {
+                            incoming.establish().await
+                        }
+                        Some(super::EndpointAttempt::Joiner(_)) | None => {
+                            panic!("expected c to accept b's outbound connect")
+                        }
+                    }
+                });
+                let b_outbound = b_outbound.expect("b outbound connect");
+                let _c_inbound = c_inbound.expect("c accepted b");
+                drop(c_permit);
+                assert!(
+                    b_socket.is_quic_source_allowed(c_addr),
+                    "premise: outbound connection keeps c on b's allow-set"
+                );
+                let (cfg_c, server_peer_c) = native_client_config(&c, &b_key);
+                let c2 = c.clone();
+                let b3 = b.clone();
+                let (client_join_c, server_join_c) = tokio::join!(
+                    time.timeout(Duration::from_secs(10), async move {
+                        c2.connect_with(b_addr, cfg_c, server_peer_c).await
+                    }),
+                    time.timeout(Duration::from_secs(10), async move {
+                        match b3.accept_attempt().await {
+                            Some(super::EndpointAttempt::Joiner(joiner)) => {
+                                joiner.establish().await
+                            }
+                            Some(super::EndpointAttempt::Allowed(_)) | None => {
+                                panic!("expected Joiner over outbound permit")
+                            }
+                        }
+                    })
+                );
+                let _client_join_c = client_join_c
+                    .expect("join over outbound did not time out")
+                    .expect("join over outbound connected");
+                let (server_join_c, _charge_c) = server_join_c
+                    .expect("server join over outbound did not time out")
+                    .expect("server join over outbound established");
+                let join_over_outbound = server_join_c.peer_key().clone();
+
+                drop(server_upgrade);
+                drop(server_join_a);
+                drop(b_outbound);
+                drop(server_join_c);
+                (
+                    active_allowed,
+                    join_after_upgrade_permit,
+                    join_over_outbound,
+                )
+            })
+            .await;
+        assert_eq!(active_allowed, expected_a);
+        assert_eq!(join_after_upgrade_permit, expected_a);
+        assert_eq!(join_over_outbound, expected_c);
+    })
+}

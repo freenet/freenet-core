@@ -647,11 +647,11 @@ impl GatewayJoinPolicy {
 
 /// A native join to the gateway `peer` at `addr`, within the native setup's
 /// own window (8 s). Every end is counted as `gateway_native_join_<label>`
-/// (and a failure's cause as `gateway_native_join_failure_<label>`), and
-/// starts or ends the gateway's failure cooldown.
+/// (and a failure's cause as `gateway_native_join_failure_<label>`). Cooldown
+/// updates happen in `connect_outbound` once the join (and any UDP fallback)
+/// finishes.
 async fn join_gateway_native(
     outbound: &dyn OutboundConnector,
-    policy: &GatewayJoinPolicy,
     peer: &PeerKeyLocation,
     addr: SocketAddr,
 ) -> Result<Box<dyn PeerConnectionApi>, crate::transport::NativeSetupOutcome> {
@@ -668,7 +668,6 @@ async fn join_gateway_native(
             Ok(result) => result,
             Err(_) => Err(crate::transport::NativeSetupOutcome::TimedOut),
         };
-    policy.native.record_gateway_join(addr, result.is_ok());
     #[cfg(any(test, feature = "testing"))]
     crate::operations::connect::native_wire_trace::record_at(
         addr,
@@ -683,7 +682,7 @@ async fn join_gateway_native(
             tracing::debug!(
                 %addr,
                 label = outcome.label(),
-                "native gateway join gave no connection; joining over UDP"
+                "native gateway join gave no connection"
             );
             crate::transport::TRANSPORT_METRICS
                 .record_gateway_native_join(GatewayNativeJoin::Failed, addr);
@@ -697,10 +696,12 @@ async fn join_gateway_native(
 /// emits. Sets `peer_ready` only on success.
 ///
 /// A UDP dial to a gateway may first try a native join
-/// ([`GatewayJoinPolicy`]); however that attempt ends, a failure runs the
-/// UDP dial at once, as if the native attempt had not happened. The event
-/// names the transport that connected, so a native join reaches the event
-/// loop as a native connection.
+/// ([`GatewayJoinPolicy`]). While `breaker::udp_fallback()` is true, a native
+/// failure runs the UDP dial at once and cools the gateway down only if that
+/// UDP fallback succeeds; a failed UDP dial during cooldown clears the stale
+/// cooldown. With `breaker::udp_fallback()` false, a failed native join fails
+/// directly without dialling UDP. The event names the transport that
+/// connected, so a native join reaches the event loop as a native connection.
 async fn connect_outbound(
     outbound: &dyn OutboundConnector,
     dial: OutboundDial,
@@ -721,21 +722,36 @@ async fn connect_outbound(
     let mut native_outcome = None;
     let result: Result<Box<dyn PeerConnectionApi>, ConnectionError> = match transport {
         crate::operations::connect::native::DialTransport::Udp => {
-            let native_first = gateway_join.filter(|policy| {
-                join && policy.plan(origin, addr, peer.pub_key())
-                    == crate::operations::connect::native::GatewayJoinPlan::NativeFirst
-            });
+            use crate::operations::connect::native::GatewayJoinPlan;
+            let plan = match gateway_join {
+                Some(policy) if join => Some((policy, policy.plan(origin, addr, peer.pub_key()))),
+                _ => None,
+            };
             let started = tokio::time::Instant::now();
-            let joined = match native_first {
-                Some(policy) => Some(join_gateway_native(outbound, policy, &peer, addr).await),
-                None => None,
+            let joined = match plan {
+                Some((_, GatewayJoinPlan::NativeFirst)) => {
+                    Some(join_gateway_native(outbound, &peer, addr).await)
+                }
+                Some((_, GatewayJoinPlan::Legacy | GatewayJoinPlan::LegacyCoolingDown)) | None => {
+                    None
+                }
             };
             match joined {
                 Some(Ok(connection)) => {
+                    if let Some((policy, _)) = plan {
+                        policy.native.record_gateway_join(addr, true);
+                    }
                     crate::transport::TRANSPORT_METRICS
                         .record_gateway_native_join_time(started.elapsed(), addr);
                     transport = crate::operations::connect::native::DialTransport::native_now();
                     Ok(connection)
+                }
+                Some(Err(outcome)) if !crate::transport::quic::breaker::udp_fallback() => {
+                    if outcome == crate::transport::NativeSetupOutcome::TimedOut {
+                        Err(ConnectionError::Timeout)
+                    } else {
+                        Err(ConnectionError::FailedConnectOp)
+                    }
                 }
                 joined => {
                     let connect_future = outbound.connect(peer.pub_key.clone(), addr, origin).await;
@@ -753,8 +769,13 @@ async fn connect_outbound(
                     if joined.is_some() {
                         use crate::transport::metrics::GatewayNativeJoin;
                         if result.is_ok() {
+                            if let Some((policy, _)) = plan {
+                                policy.native.record_gateway_join(addr, false);
+                            }
                             crate::transport::TRANSPORT_METRICS
                                 .record_gateway_native_join_time(started.elapsed(), addr);
+                        } else if let Some((policy, _)) = plan {
+                            policy.native.clear_gateway_cooldown(addr);
                         }
                         #[cfg(any(test, feature = "testing"))]
                         crate::operations::connect::native_wire_trace::record_at(
@@ -771,6 +792,10 @@ async fn connect_outbound(
                             },
                             addr,
                         );
+                    } else if let Some((policy, GatewayJoinPlan::LegacyCoolingDown)) = plan
+                        && result.is_err()
+                    {
+                        policy.native.clear_gateway_cooldown(addr);
                     }
                     result
                 }
@@ -1876,6 +1901,7 @@ mod tests {
     /// connection or fails as scripted, and every call is recorded.
     struct GatewayConnector {
         native_ok: bool,
+        native_err: crate::transport::NativeSetupOutcome,
         /// How long the native setup takes before it ends.
         native_takes: Duration,
         udp: Handshake,
@@ -1887,6 +1913,7 @@ mod tests {
         fn new(native_ok: bool, udp: Handshake) -> Self {
             Self {
                 native_ok,
+                native_err: crate::transport::NativeSetupOutcome::TimedOut,
                 native_takes: Duration::ZERO,
                 udp,
                 native_dials: Default::default(),
@@ -1929,13 +1956,13 @@ mod tests {
         ) -> crate::transport::NativeConnectFuture<'_> {
             let addr = dial.addr;
             self.native_dials.lock().push(dial);
-            let (ok, takes) = (self.native_ok, self.native_takes);
+            let (ok, err, takes) = (self.native_ok, self.native_err, self.native_takes);
             Box::pin(async move {
                 tokio::time::sleep(takes).await;
                 if ok {
                     Ok(Box::new(NullConnection(addr)) as Box<dyn PeerConnectionApi>)
                 } else {
-                    Err(crate::transport::NativeSetupOutcome::TimedOut)
+                    Err(err)
                 }
             })
         }
@@ -2068,6 +2095,19 @@ mod tests {
             gateway_join_events(&gateway)[4..],
             ["SkippedCooldown"],
             "a skipped join is counted, and only that"
+        );
+        // A successful UDP dial during cooldown keeps the cooldown intact.
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(!connected_transport(&event).is_native());
+        assert_eq!(
+            connector.native_dials.lock().len(),
+            1,
+            "still cooling down after successful UDP dial"
+        );
+        assert_eq!(connector.udp_origins.lock().len(), 3);
+        assert_eq!(
+            gateway_join_events(&gateway)[4..],
+            ["SkippedCooldown", "SkippedCooldown"]
         );
     }
 
@@ -2295,5 +2335,175 @@ mod tests {
             "a join to a marked gateway dials native first"
         );
         assert!(connector.udp_origins.lock().is_empty(), "no UDP dial");
+    }
+
+    /// With no UDP fallback (phase D), a failed native gateway join fails
+    /// directly without dialling UDP or cooling the gateway down: the event
+    /// reports `DialTransport::Udp` and `native_outcome: None` (so lifecycle
+    /// peer backoff still runs without polluting P2P connect metrics), maps
+    /// `TimedOut` to `ConnectionError::Timeout` and other outcomes to
+    /// `ConnectionError::FailedConnectOp`, and the next join retries native
+    /// immediately.
+    #[tokio::test(start_paused = true)]
+    async fn with_no_udp_fallback_a_failed_native_gateway_join_does_not_dial_udp_or_cool_down() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "with_no_udp_fallback_a_failed_native_gateway_join_does_not_dial_udp_or_cool_down",
+        ) {
+            return;
+        }
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4312);
+        let (policy, _endpoint) = gateway_policy(&[gateway.socket_addr().unwrap()]);
+        let mut connector = GatewayConnector::new(false, Handshake::Succeeds);
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        let Event::OutboundFailed {
+            error,
+            transport,
+            native_outcome,
+            ..
+        } = event
+        else {
+            panic!("expected OutboundFailed");
+        };
+        assert!(matches!(error, ConnectionError::Timeout), "{error:?}");
+        assert!(!transport.is_native());
+        assert!(native_outcome.is_none());
+        assert!(
+            connector.udp_origins.lock().is_empty(),
+            "no legacy UDP dial when UDP fallback is off"
+        );
+        assert_eq!(connector.native_dials.lock().len(), 1);
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut"],
+            "no FallbackConnected/FallbackFailed metric"
+        );
+
+        // Non-timeout native failure maps to `FailedConnectOp`, still skips
+        // UDP, and retries native immediately with no cooldown.
+        connector.native_err = crate::transport::NativeSetupOutcome::HandshakeFailed;
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        let Event::OutboundFailed {
+            error,
+            transport,
+            native_outcome,
+            ..
+        } = event
+        else {
+            panic!("expected OutboundFailed");
+        };
+        assert!(
+            matches!(error, ConnectionError::FailedConnectOp),
+            "{error:?}"
+        );
+        assert!(!transport.is_native());
+        assert!(native_outcome.is_none());
+        assert!(connector.udp_origins.lock().is_empty());
+        assert_eq!(
+            connector.native_dials.lock().len(),
+            2,
+            "no cooldown: second join retried native immediately"
+        );
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut", "Failed", "HandshakeFailed"]
+        );
+    }
+
+    /// While UDP fallback is enabled, a failed native gateway join whose UDP
+    /// fallback ALSO fails (gateway restarting, transient outage, or a phase D
+    /// gateway rejecting legacy UDP) must not cool the gateway down: the next
+    /// join retries native immediately.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_udp_fallback_does_not_cool_the_gateway_down() {
+        use crate::operations::connect::native::GatewayJoinPlan;
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4313);
+        let addr = gateway.socket_addr().unwrap();
+        let (policy, _endpoint) = gateway_policy(&[addr]);
+        let connector = GatewayConnector::new(false, Handshake::Fails);
+
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert_eq!(connector.native_dials.lock().len(), 1);
+        assert_eq!(*connector.udp_origins.lock(), vec![Gateway]);
+        assert_eq!(
+            policy.plan(Gateway, addr, gateway.pub_key()),
+            GatewayJoinPlan::NativeFirst,
+            "failed UDP fallback must not enter cooldown"
+        );
+
+        // Next join retries native immediately instead of skipping on cooldown.
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert_eq!(connector.native_dials.lock().len(), 2);
+        assert_eq!(
+            gateway_join_events(&gateway),
+            [
+                "Failed",
+                "TimedOut",
+                "FallbackFailed",
+                "Failed",
+                "TimedOut",
+                "FallbackFailed"
+            ]
+        );
+
+        // Even if a concurrent link-close inserted a cooldown while a
+        // `NativeFirst` dial was in flight, failing UDP fallback clears it.
+        let mut slow = GatewayConnector::new(false, Handshake::Fails);
+        slow.native_takes = Duration::from_secs(2);
+        let policy_ref = &policy;
+        let dial_fut = dial_gateway(&slow, &gateway, Gateway, Some(policy_ref));
+        let inject_fut = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            policy_ref.native.gateway_link_closed(addr, true, false);
+        };
+        let (event, ()) = tokio::join!(dial_fut, inject_fut);
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert_eq!(
+            policy.plan(Gateway, addr, gateway.pub_key()),
+            GatewayJoinPlan::NativeFirst,
+            "failed UDP fallback clears a concurrently inserted cooldown"
+        );
+    }
+
+    /// When a gateway is cooling down and a UDP dial during that cooldown
+    /// fails (for example, a gateway upgraded to phase D rejecting legacy
+    /// UDP), the failure clears the stale cooldown so the very next join
+    /// retries QUIC native immediately.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_udp_dial_during_cooldown_clears_cooldown_for_the_next_join() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4314);
+        let addr = gateway.socket_addr().unwrap();
+        let (policy, _endpoint) = gateway_policy(&[addr]);
+
+        // Enter cooldown via a native failure rescued by UDP.
+        let rescue_connector = GatewayConnector::new(false, Handshake::Succeeds);
+        let event = dial_gateway(&rescue_connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(!connected_transport(&event).is_native());
+
+        // Now legacy UDP fails (e.g. phase D legacy responder), while QUIC
+        // native works. The cooling-down dial tries UDP, fails, and clears the
+        // cooldown.
+        let phase_d_connector = GatewayConnector::new(true, Handshake::Fails);
+        let event = dial_gateway(&phase_d_connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert!(
+            phase_d_connector.native_dials.lock().is_empty(),
+            "cooldown skipped native on this attempt"
+        );
+        assert_eq!(*phase_d_connector.udp_origins.lock(), vec![Gateway]);
+
+        // The next join retries QUIC native immediately and succeeds.
+        let event = dial_gateway(&phase_d_connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(
+            connected_transport(&event).is_native(),
+            "cleared cooldown lets the next join connect natively"
+        );
+        assert_eq!(phase_d_connector.native_dials.lock().len(), 1);
+        assert_eq!(phase_d_connector.udp_origins.lock().len(), 1);
     }
 }
