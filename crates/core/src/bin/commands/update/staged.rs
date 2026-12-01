@@ -201,7 +201,7 @@ const MAX_UNKNOWN_DOWNLOAD: u64 = 128 * 1024 * 1024;
 /// expected to bring, then reconciled to what actually arrived when it ends.
 /// A run killed mid-download (systemd's `TimeoutStopSec` on the updater) has
 /// therefore already paid for it.
-pub(super) struct ByteMeter<'a> {
+pub(in crate::commands) struct ByteMeter<'a> {
     allowance: u64,
     received: std::sync::atomic::AtomicU64,
     /// Bytes charged to the ledger for this meter: `received`, plus what has
@@ -241,7 +241,7 @@ impl<'a> ByteMeter<'a> {
     }
 
     #[cfg(test)]
-    fn unlimited() -> Self {
+    pub(in crate::commands) fn unlimited() -> Self {
         Self::new(u64::MAX)
     }
 
@@ -917,7 +917,7 @@ where
     {
         Ok(tag) => tag,
         Err(e) => {
-            tracing::warn!(error = %e, "Could not resolve the release to download in advance; staying on the current version (#5799)");
+            tracing::warn!(error = %format!("{e:#}"), "Could not resolve the release to download in advance; staying on the current version (#5799)");
             // Counted even when the trigger knew no version, so a node that
             // cannot reach GitHub still walks to the fallback.
             let version = lookup_failure_target(root, current_version, target, &blocked);
@@ -1512,21 +1512,34 @@ fn remove_quietly(path: &Path) {
 /// the node's download budget: a slow transfer that keeps making progress
 /// is allowed to finish, one that passes the budget is stopped (the bytes
 /// kept, so a later attempt resumes them).
-async fn download_resumable(url: &str, part: &Path, meter: &ByteMeter<'_>) -> Result<bool> {
+pub(in crate::commands) async fn download_resumable(
+    url: &str,
+    part: &Path,
+    meter: &ByteMeter<'_>,
+) -> Result<bool> {
     use reqwest::StatusCode;
     use reqwest::header::{CONTENT_RANGE, RANGE};
 
     meter.check()?;
     let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-    let client = reqwest::Client::builder()
-        .user_agent(super::super::auto_update::GITHUB_USER_AGENT)
-        .read_timeout(super::STALLED_TRANSFER_TIMEOUT)
-        .build()?;
+    let (builder, os_trust) = freenet::util::os_trust::add_os_root_certificates(
+        reqwest::Client::builder()
+            .user_agent(super::super::auto_update::GITHUB_USER_AGENT)
+            .redirect(super::super::auto_update::update_redirect_policy())
+            .read_timeout(super::STALLED_TRANSFER_TIMEOUT),
+    );
+    let client = builder.build()?;
     let mut request = client.get(url);
     if have > 0 {
         request = request.header(RANGE, format!("bytes={have}-"));
     }
-    let response = request.send().await.context("Failed to download file")?;
+    let response = request.send().await.map_err(|error| {
+        super::super::auto_update::send_error_with_os_trust(
+            error,
+            &os_trust,
+            "Failed to download file",
+        )
+    })?;
     let status = response.status();
     if super::super::auto_update::is_rate_limited_status(status) {
         return Err(super::rate_limited(&response).into());
@@ -1568,7 +1581,8 @@ async fn download_resumable(url: &str, part: &Path, meter: &ByteMeter<'_>) -> Re
     // Charged before the body, so a run killed mid-download has paid for it;
     // reconciled to what arrived once the download ends, however it ends.
     meter.precharge(response.content_length());
-    let received = receive_into(response, file, part, meter).await;
+    let initial_len = if resumed { have } else { 0 };
+    let received = receive_into(response, file, part, initial_len, meter).await;
     meter.flush();
     received.map(|()| resumed)
 }
@@ -1581,6 +1595,7 @@ async fn receive_into(
     response: reqwest::Response,
     mut file: tokio::fs::File,
     part: &Path,
+    initial_len: u64,
     meter: &ByteMeter<'_>,
 ) -> Result<()> {
     use futures::StreamExt;
@@ -1588,8 +1603,15 @@ async fn receive_into(
     let mut stream = response.bytes_stream();
     let mut write_failure = None;
     let mut over_budget = None;
+    let mut over_cap = false;
+    let mut total_written = initial_len;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Error while downloading")?;
+        total_written = total_written.saturating_add(chunk.len() as u64);
+        if total_written > super::MAX_ARCHIVE_BYTES {
+            over_cap = true;
+            break;
+        }
         if let Err(e) = file.write_all(&chunk).await {
             write_failure = Some(("writing the download", e));
             break;
@@ -1598,6 +1620,14 @@ async fn receive_into(
             over_budget = Some(e);
             break;
         }
+    }
+    if over_cap {
+        drop(file);
+        remove_quietly(part);
+        anyhow::bail!(
+            "release archive exceeds the {}-byte cap",
+            super::MAX_ARCHIVE_BYTES
+        );
     }
     if write_failure.is_none() {
         if let Err(e) = file.flush().await {
@@ -1708,7 +1738,7 @@ async fn live_manifest_differs(release: &Release, cached: &[u8], timeout: Durati
         Ok(Some(live)) => live != cached,
         Ok(None) => false,
         Err(e) => {
-            tracing::info!(error = %e, "Could not re-check the release manifest; using the verified staged copy");
+            tracing::info!(error = %format!("{e:#}"), "Could not re-check the release manifest; using the verified staged copy");
             false
         }
     }
