@@ -4747,34 +4747,6 @@ fn test_crdt_convergence(
     #[case] gateways: usize,
     #[case] nodes: usize,
 ) {
-    crdt_convergence(name, seed, gateways, nodes, false);
-}
-
-/// [`test_crdt_convergence`] with every gateway unmarked, as the published
-/// index is today: joiners reach the gateway over UDP and connect natively
-/// only to peers. The simulation default is that shape today; this pins it,
-/// so the field's current join path stays covered by a multi-node
-/// convergence sim when the default marks gateways.
-#[rstest::rstest]
-#[case::n5_g1_s2("crdt-unmarked-5n-1gw-s2", 0x2773_0005_0012, 1, 5)]
-#[case::n6_g2_s5("crdt-unmarked-6n-2gw-s5", 0x2773_0006_1005, 2, 6)]
-#[case::n8_g1_s1("crdt-unmarked-8n-1gw-s1", 0x2773_0008_0001, 1, 8)]
-fn test_crdt_convergence_with_unmarked_gateways(
-    #[case] name: &'static str,
-    #[case] seed: u64,
-    #[case] gateways: usize,
-    #[case] nodes: usize,
-) {
-    crdt_convergence(name, seed, gateways, nodes, true);
-}
-
-fn crdt_convergence(
-    name: &'static str,
-    seed: u64,
-    gateways: usize,
-    nodes: usize,
-    unmarked_gateways: bool,
-) {
     GlobalTestMetrics::reset();
 
     setup_deterministic_state(seed);
@@ -4782,10 +4754,7 @@ fn crdt_convergence(
     let rt = create_runtime();
 
     let (sim, logs_handle) = rt.block_on(async {
-        let mut sim = SimNetwork::new(name, gateways, nodes, 7, 3, 10, 4, seed).await;
-        if unmarked_gateways {
-            sim.with_unmarked_gateways();
-        }
+        let sim = SimNetwork::new(name, gateways, nodes, 7, 3, 10, 4, seed).await;
         let logs_handle = sim.event_logs_handle();
         (sim, logs_handle)
     });
@@ -24646,30 +24615,13 @@ fn test_quic_native_broken_acceptor_keeps_deciding_native() {
 /// the receiver has sent toward its sender).
 #[test_log::test]
 fn test_quic_native_connections_form_behind_each_nat_class() {
-    native_connections_form_behind_each_nat_class("native-nat", false);
-}
-
-/// [`test_quic_native_connections_form_behind_each_nat_class`] with every
-/// gateway unmarked, as the published index is today: joiners reach the
-/// gateways over UDP and connect natively only to peers. The simulation
-/// default is that shape today; this pins it, so the field's current join
-/// path stays covered behind every NAT class when the default marks gateways.
-#[test_log::test]
-fn test_quic_native_connections_form_behind_each_nat_class_with_unmarked_gateways() {
-    native_connections_form_behind_each_nat_class("native-nat-unmarked", true);
-}
-
-fn native_connections_form_behind_each_nat_class(prefix: &str, unmarked_gateways: bool) {
     use freenet::dev_tool::{NatFiltering, SimNat};
     const SEED: u64 = 0x0059_40A5_00C1;
     for filtering in NatFiltering::ALL {
-        let name = format!("{prefix}-{}", filtering.label());
+        let name = format!("native-nat-{}", filtering.label());
         let run =
             run_native_connect_sim_with(&name, SEED, 80, Some(SimNat::all(filtering)), |sim| {
                 sim.with_native_connect(100);
-                if unmarked_gateways {
-                    sim.with_unmarked_gateways();
-                }
             });
         log_native_connect(&name, &run);
         let t = &run.wire.trace;
