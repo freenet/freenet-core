@@ -2027,15 +2027,16 @@ fn count_receiver_skip(
     super::propagation_stats::record_received_event(op_manager, key, ev);
 }
 
-/// Inner driver for `BroadcastTo`. Mirrors `update.rs:595-825`.
+/// Inner driver for inline `BroadcastTo` / `BroadcastToV2` and streamed
+/// `BroadcastToDeltaStreaming` deltas. Mirrors `update.rs:595-825`.
 ///
-/// 1. Update sender's cached summary in `interest_manager`.
-/// 2. Telemetry: `update_broadcast_received`.
-/// 3. Dedup cache check (skip merge if seen) — MUST run before WASM merge.
-/// 4. WASM merge via `update_contract`. On delta failure → ResyncRequest;
-///    on full-state failure → `try_auto_fetch_contract`.
-/// 5. Telemetry: `update_broadcast_applied`.
-/// 6. Spawn proactive summary notification background task.
+/// 1. Reject oversized payloads (`> MAX_STATE_SIZE`) before summary/dedup/WASM.
+/// 2. Update sender's cached summary in `interest_manager`.
+/// 3. Dedup / already-applied / merge-backoff gates BEFORE cloning telemetry
+///    or calling WASM.
+/// 4. Telemetry (`update_broadcast_received`) + WASM merge via `update_contract`.
+///    On delta failure -> ResyncRequest; on full-state failure -> `try_auto_fetch_contract`.
+/// 5. Telemetry (`update_broadcast_applied`) + proactive summary notification.
 #[allow(clippy::too_many_arguments)]
 async fn drive_relay_broadcast_to(
     op_manager: &OpManager,
@@ -2058,11 +2059,6 @@ async fn drive_relay_broadcast_to(
         return Ok(());
     }
 
-    // ── Step 1: update sender's cached summary ────────────────────────────
-    // Empty bytes mean the sender could not summarize itself, NOT that its
-    // summary is empty — see `seed_sender_summary_from_broadcast`.
-    seed_sender_summary_from_broadcast(op_manager, &key, &sender_summary_bytes, sender_addr);
-
     let (is_delta, payload_bytes) = match payload {
         DeltaOrFullState::Delta(bytes) => {
             tracing::debug!(
@@ -2083,6 +2079,28 @@ async fn drive_relay_broadcast_to(
             (false, bytes)
         }
     };
+
+    if payload_bytes.len() > crate::wasm_runtime::MAX_STATE_SIZE
+        || sender_summary_bytes.len() > crate::wasm_runtime::MAX_STATE_SIZE
+    {
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            payload_bytes = payload_bytes.len(),
+            summary_bytes = sender_summary_bytes.len(),
+            limit_bytes = crate::wasm_runtime::MAX_STATE_SIZE,
+            is_delta,
+            is_streaming,
+            sender = %sender_addr,
+            "UPDATE relay: rejecting oversized broadcast payload before dedup/WASM"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
+    // ── Step 1: update sender's cached summary ────────────────────────────
+    // Empty bytes mean the sender could not summarize itself, NOT that its
+    // summary is empty; see `seed_sender_summary_from_broadcast`.
+    seed_sender_summary_from_broadcast(op_manager, &key, &sender_summary_bytes, sender_addr);
     let mut receiver_terminal = op_manager
         .payload_mix
         .receiver_terminal_guard(is_delta, payload_bytes.len());
@@ -3205,6 +3223,7 @@ async fn drive_relay_broadcast_to_streaming(
             data
         }
         Err(e) => {
+            stream_handle.cancel();
             tracing::error!(
                 tx = %incoming_tx,
                 %stream_id,
@@ -3231,11 +3250,12 @@ async fn drive_relay_broadcast_to_streaming(
         return Err(OpError::invalid_transition(incoming_tx));
     }
 
-    // Step 3: bounded bincode deserialize, then drop `stream_data` immediately
-    // so the raw wire buffer is not retained on this async frame across merge.
+    // Step 3: bounded bincode deserialize (rejecting trailing garbage), then
+    // drop `stream_data` immediately so the raw wire buffer is not retained on
+    // this async frame across merge.
     let payload: BroadcastStreamingPayload = match bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .allow_trailing_bytes()
+        .reject_trailing_bytes()
         .with_limit(stream_data.len() as u64)
         .deserialize(&stream_data)
     {
@@ -3335,9 +3355,9 @@ async fn apply_streaming_broadcast(
     seed_sender_summary_from_broadcast(op_manager, &key, &sender_summary_bytes, sender_addr);
 
     // Step 5: dedup cache BEFORE merge (mirrors non-streaming slice A
-    // ordering — skipping WASM merge on duplicate broadcast is the key
-    // amplifier mitigation). Streaming broadcasts are always full state
-    // (`is_delta = false`).
+    // ordering; skipping WASM merge on duplicate broadcast is the key
+    // amplifier mitigation). This helper handles full-state streams only
+    // (`is_delta = false`); streamed deltas delegate to `drive_relay_broadcast_to`.
     if op_manager.broadcast_dedup_cache.check_and_insert(
         &key,
         &state_bytes,
@@ -5697,6 +5717,128 @@ mod tests {
             res_inner.is_err(),
             "inner state_bytes > MAX_STATE_SIZE must be rejected before WASM"
         );
+
+        // 5. Inner sender_summary_bytes.len() > MAX_STATE_SIZE rejected before WASM.
+        let oversized_summary_wire = bincode::serialize(&BroadcastStreamingPayload {
+            state_bytes: vec![0xE2u8; 64],
+            sender_summary_bytes: vec![0xE3u8; crate::wasm_runtime::MAX_STATE_SIZE + 1],
+        })
+        .expect("serialize oversized summary payload");
+        let sid_summary = crate::transport::peer_connection::StreamId::next();
+        let handle_summary = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid_summary,
+            oversized_summary_wire.len() as u64,
+        );
+        for (i, chunk) in oversized_summary_wire.chunks(chunk_size).enumerate() {
+            handle_summary
+                .push_fragment((i + 1) as u32, bytes::Bytes::copy_from_slice(chunk))
+                .expect("push fragment");
+        }
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_summary,
+            handle_summary,
+        );
+        let res_summary = drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            hosted_key,
+            sid_summary,
+            oversized_summary_wire.len() as u64,
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await;
+        assert!(
+            res_summary.is_err(),
+            "inner sender_summary_bytes > MAX_STATE_SIZE must be rejected before WASM"
+        );
+
+        // 6. Crafted bincode length prefix (u64::MAX) in tiny stream rejected without OOM.
+        let crafted = [0xFFu8; 16];
+        let sid_crafted = crate::transport::peer_connection::StreamId::next();
+        let handle_crafted = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid_crafted,
+            crafted.len() as u64,
+        );
+        handle_crafted
+            .push_fragment(1, bytes::Bytes::copy_from_slice(&crafted))
+            .expect("push crafted fragment");
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_crafted,
+            handle_crafted,
+        );
+        let res_crafted = drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            hosted_key,
+            sid_crafted,
+            crafted.len() as u64,
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await;
+        assert!(
+            res_crafted.is_err(),
+            "crafted oversized bincode length prefix must be rejected without OOM"
+        );
+
+        // 7. Valid payload padded with trailing garbage bytes rejected.
+        let mut padded = bincode::serialize(&BroadcastStreamingPayload {
+            state_bytes: vec![0xE4u8; 64],
+            sender_summary_bytes: vec![0xAA; 8],
+        })
+        .expect("serialize valid payload");
+        padded.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let sid_padded = crate::transport::peer_connection::StreamId::next();
+        let handle_padded = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid_padded,
+            padded.len() as u64,
+        );
+        handle_padded
+            .push_fragment(1, bytes::Bytes::copy_from_slice(&padded))
+            .expect("push padded fragment");
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_padded,
+            handle_padded,
+        );
+        let res_padded = drive_relay_broadcast_to_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            hosted_key,
+            sid_padded,
+            padded.len() as u64,
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            true,
+        )
+        .await;
+        assert!(
+            res_padded.is_err(),
+            "stream payload with trailing garbage bytes must be rejected"
+        );
+
+        // 8. Inline oversized delta in drive_relay_broadcast_to rejected before WASM.
+        let res_inline = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            hosted_key,
+            DeltaOrFullState::Delta(vec![0xE5u8; crate::wasm_runtime::MAX_STATE_SIZE + 1]),
+            Vec::new(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(
+            res_inline.is_err(),
+            "inline delta > MAX_STATE_SIZE must be rejected before dedup/WASM"
+        );
+
         assert_eq!(
             update_queries.load(Ordering::Relaxed),
             0,

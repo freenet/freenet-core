@@ -1169,29 +1169,38 @@ impl P2pConnManager {
                 }
             }
 
-            // Compute delta if we have their summary (uses memoization cache)
-            // Track whether we successfully computed a delta vs sent full state
-            let peer_supports_stream_delta = op_manager
-                .ring
-                .connection_manager
-                .supports_stream_delta(peer_addr);
+            // Compute delta if we have their summary (uses memoization cache).
+            // Track whether we successfully computed a delta vs sent full state.
             let (payload, sent_delta) = match (&our_summary, &their_summary) {
                 (Some(ours), Some(theirs)) => {
-                    match op_manager
+                    let delta_res = op_manager
                         .interest_manager
                         .compute_delta(op_manager, &key, theirs, ours, new_state.size())
-                        .await
-                    {
+                        .await;
+                    // Sample peer capability AFTER `compute_delta.await` so a
+                    // mid-leg version downgrade cannot bypass fallback and ship
+                    // an oversized delta inline. Mirrors production
+                    // `broadcast_to_single_peer`.
+                    let peer_supports_stream_delta = op_manager
+                        .ring
+                        .connection_manager
+                        .supports_stream_delta(peer_addr);
+                    let state_is_large = new_state.size()
+                        >= super::super::broadcast_queue::LARGE_STATE_LANE_THRESHOLD
+                        && crate::operations::should_use_streaming(
+                            op_manager.streaming_threshold,
+                            new_state.size(),
+                        );
+                    match delta_res {
                         Ok(Some(delta))
-                            if peer_supports_stream_delta
-                                && crate::operations::should_use_streaming(
-                                    op_manager.streaming_threshold,
-                                    delta.as_ref().len(),
-                                )
-                                && (delta.as_ref().len() >= new_state.size()
-                                    || (new_state.size()
-                                        >= super::super::broadcast_queue::LARGE_STATE_LANE_THRESHOLD
-                                        && delta.as_ref().len() >= new_state.size() / 2)) =>
+                            if crate::operations::should_use_streaming(
+                                op_manager.streaming_threshold,
+                                delta.as_ref().len(),
+                            ) && ((peer_supports_stream_delta
+                                && delta.as_ref().len() >= new_state.size())
+                                || (state_is_large
+                                    && (!peer_supports_stream_delta
+                                        || delta.as_ref().len() >= new_state.size() / 2))) =>
                         {
                             // Fall back BEFORE the #5842 `full_state_snapshot` block
                             // below so the full-state leg gets a paired (state, summary)

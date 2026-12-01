@@ -6611,7 +6611,12 @@ pub(super) async fn broadcast_to_single_peer(
     if !matches!(&payload, LegPayload::FullState(_))
         && crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_size)
         && !peer_supports_stream_delta_now
-        && peer_supports_stream_delta
+        && (peer_supports_stream_delta
+            || delta_sent_as_full_state(
+                payload_size,
+                leg_state_size,
+                op_manager.streaming_threshold,
+            ))
     {
         tracing::debug!(
             tx = %update_tx,
@@ -6620,6 +6625,7 @@ pub(super) async fn broadcast_to_single_peer(
             payload_size,
             "Skipping large delta broadcast: peer downgraded below STREAM_DELTA_MIN_VERSION mid-leg"
         );
+        record_propagation_event(op_manager, key.id(), PropagationEvent::SendFailed);
         return;
     }
 
@@ -6892,6 +6898,15 @@ pub(super) async fn broadcast_to_single_peer(
                 // v0.2.73 incident.
                 BROADCAST_STREAM_METRICS.record_attempt(delivered);
                 if delivered {
+                    // Refresh delta attribution on delivery so slow streamed
+                    // deltas (> 60s transfer) still attribute a prompt
+                    // `ResyncRequest` after the receiver assembles and rejects.
+                    if sent_delta {
+                        op_manager
+                            .ring
+                            .delta_incompat
+                            .record_delta_sent(*key.id(), peer_addr);
+                    }
                     if forced_leg.take().is_some_and(|leg| leg.delivered()) {
                         record_propagation_event(
                             op_manager,
@@ -7035,9 +7050,10 @@ pub(super) async fn broadcast_to_single_peer(
                 tracked_missing_reason,
             );
             // Delta-incompat attribution (HQk7 resync loop): remember that we
-            // just delivered a DELTA to this peer so a prompt `ResyncRequest`
-            // from it can be attributed to the delta failing to apply (deltas
-            // only ever take this inline path — streaming is full-state-only).
+            // just delivered an inline DELTA to this peer so a prompt
+            // `ResyncRequest` from it can be attributed to the delta failing
+            // to apply (streamed deltas record at dispatch and refresh on
+            // delivery in the streaming branch above).
             // See `crate::ring::delta_incompat`.
             if sent_delta {
                 op_manager
@@ -7996,8 +8012,8 @@ mod tests {
         //    sends must NOT create attributions).
         assert_eq!(
             body.matches(".record_delta_sent(").count(),
-            2,
-            "both streaming and inline delta paths must call record_delta_sent"
+            3,
+            "streaming dispatch, streaming delivery refresh, and inline delta paths must call record_delta_sent"
         );
         let record_pos = body
             .find(".record_delta_sent(")
@@ -11729,9 +11745,24 @@ mod tests {
                 Arc::new(vec![node.target.pub_key().clone()]),
             );
             tokio::pin!(leg);
+            // Poll deterministically until the leg has sampled the initial
+            // version, run summary + delta queries, and parked on `large_pool`.
+            let wait_until_parked = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while node.queries.load(Ordering::Relaxed) < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "leg did not reach summary + delta queries before parking"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Let the leg advance from delta return into `ensure_capacity_for`.
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
             tokio::select! {
                 () = &mut leg => panic!("leg must park while large_pool is held"),
-                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+                () = wait_until_parked => {}
             }
 
             // Peer reconnects/downgrades below STREAM_DELTA_MIN_VERSION before

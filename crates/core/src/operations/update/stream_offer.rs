@@ -1085,14 +1085,10 @@ pub(crate) async fn apply_offer_decision(
                 }
                 Ok(Some(delta))
                     if delta.as_ref().len() < sent_state_size
-                        && (op_manager
-                            .ring
-                            .connection_manager
-                            .supports_stream_delta(peer_addr)
-                            || !crate::operations::should_use_streaming(
-                                op_manager.streaming_threshold,
-                                delta.as_ref().len(),
-                            )) =>
+                        && !crate::operations::should_use_streaming(
+                            op_manager.streaming_threshold,
+                            delta.as_ref().len(),
+                        ) =>
                 {
                     tracing::debug!(
                         tx = %update_tx,
@@ -1100,7 +1096,7 @@ pub(crate) async fn apply_offer_decision(
                         peer = %peer_addr,
                         delta_bytes = delta.as_ref().len(),
                         full_state_bytes = sent_state_size,
-                        "Downgraded large stream broadcast to delta via OfferResponse summary"
+                        "Downgraded large stream broadcast to inline delta via OfferResponse summary"
                     );
                     StreamOfferOutcome::SendInlineDelta(delta.into_bytes())
                 }
