@@ -1757,20 +1757,25 @@ async fn read_sanitized_api_error_body(mut response: reqwest::Response) -> Strin
 /// Reads a release JSON response body up to [`MAX_RELEASE_JSON_BYTES`].
 /// Bounds memory against oversized captive-portal or proxy responses.
 async fn read_capped_release_json(response: reqwest::Response) -> Result<Vec<u8>> {
+    read_capped_release_json_with_cap(response, MAX_RELEASE_JSON_BYTES).await
+}
+
+async fn read_capped_release_json_with_cap(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     use futures::StreamExt;
     if let Some(len) = response.content_length() {
-        if len > MAX_RELEASE_JSON_BYTES as u64 {
-            anyhow::bail!(
-                "release metadata is {len} bytes, exceeding the {MAX_RELEASE_JSON_BYTES}-byte cap"
-            );
+        if len > max_bytes as u64 {
+            anyhow::bail!("release metadata is {len} bytes, exceeding the {max_bytes}-byte cap");
         }
     }
     let mut buf = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Failed to read release info body")?;
-        if buf.len() + chunk.len() > MAX_RELEASE_JSON_BYTES {
-            anyhow::bail!("release metadata exceeds the {MAX_RELEASE_JSON_BYTES}-byte cap");
+        if buf.len() + chunk.len() > max_bytes {
+            anyhow::bail!("release metadata exceeds the {max_bytes}-byte cap");
         }
         buf.extend_from_slice(&chunk);
     }
@@ -7900,6 +7905,72 @@ done
             format!("{err:#}").contains("exceeding") || format!("{err:#}").contains("exceeds"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_capped_release_json_enforces_streaming_cap_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_chunked_json_server(
+            chunks: &'static [&'static [u8]],
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut req = Vec::with_capacity(512);
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    tcp.write_all(hdr.as_bytes()).await.ok();
+                    for chunk in chunks {
+                        let ch = format!("{:x}\r\n", chunk.len());
+                        tcp.write_all(ch.as_bytes()).await.ok();
+                        tcp.write_all(chunk).await.ok();
+                        tcp.write_all(b"\r\n").await.ok();
+                    }
+                    tcp.write_all(b"0\r\n\r\n").await.ok();
+                    tcp.shutdown().await.ok();
+                }
+            });
+            (port, handle)
+        }
+
+        let max_bytes = 16usize;
+
+        // Exact boundary (10 + 6 == 16) with no Content-Length succeeds.
+        let (ok_port, ok_srv) = spawn_chunked_json_server(&[b"0123456789", b"abcdef"]).await;
+        let ok_resp = fetch_release_assets_response(&format!("http://127.0.0.1:{ok_port}/ok"))
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.content_length(), None);
+        let body = read_capped_release_json_with_cap(ok_resp, max_bytes)
+            .await
+            .expect("chunked body == max_bytes must succeed");
+        ok_srv.await.unwrap();
+        assert_eq!(body, b"0123456789abcdef");
+
+        // Over boundary (10 + 7 == 17) with no Content-Length hits the streaming branch.
+        let (over_port, over_srv) = spawn_chunked_json_server(&[b"0123456789", b"abcdefg"]).await;
+        let over_resp =
+            fetch_release_assets_response(&format!("http://127.0.0.1:{over_port}/over"))
+                .await
+                .unwrap();
+        assert_eq!(over_resp.content_length(), None);
+        let err = read_capped_release_json_with_cap(over_resp, max_bytes)
+            .await
+            .expect_err("chunked body > max_bytes must fail");
+        assert!(
+            format!("{err:#}").contains("exceeds"),
+            "expected streaming cap error, got: {err:#}"
+        );
+        over_srv.await.unwrap();
     }
 
     #[tokio::test]

@@ -5069,5 +5069,74 @@ mod tests {
             !over_part.exists(),
             "over_cap breach must delete the partial download file"
         );
+
+        // Server ignores Range and replies 200 OK (!resumed, initial_len resets
+        // to 0 even though a 10-byte .part file already exists on disk).
+        async fn spawn_full_200_chunked_server(
+            body: &'static [u8],
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut req = Vec::with_capacity(512);
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    tcp.write_all(hdr.as_bytes()).await.ok();
+                    let chunk_hdr = format!("{:x}\r\n", body.len());
+                    tcp.write_all(chunk_hdr.as_bytes()).await.ok();
+                    tcp.write_all(body).await.ok();
+                    tcp.write_all(b"\r\n0\r\n\r\n").await.ok();
+                    tcp.shutdown().await.ok();
+                }
+            });
+            (port, handle)
+        }
+
+        // 200 OK boundary pass: 10-byte .part exists, replacement body is 16 == max_bytes.
+        let reset_ok_part = tmp.path().join("reset_ok.part");
+        fs::write(&reset_ok_part, b"0123456789").unwrap();
+        let (reset_ok_port, reset_ok_srv) =
+            spawn_full_200_chunked_server(b"ABCDEFGHIJKLMNOP").await;
+        let resumed = download_resumable_within_cap(
+            &format!("http://127.0.0.1:{reset_ok_port}/asset"),
+            &reset_ok_part,
+            &ByteMeter::unlimited(),
+            max_bytes,
+        )
+        .await
+        .expect("200 OK reset with body == max_bytes must succeed");
+        reset_ok_srv.await.unwrap();
+        assert!(!resumed, "200 OK response must report resumed == false");
+        assert_eq!(fs::read(&reset_ok_part).unwrap(), b"ABCDEFGHIJKLMNOP");
+
+        // 200 OK boundary fail: 10-byte .part exists, replacement body is 17 == max_bytes + 1.
+        let reset_over_part = tmp.path().join("reset_over.part");
+        fs::write(&reset_over_part, b"0123456789").unwrap();
+        let (reset_over_port, reset_over_srv) =
+            spawn_full_200_chunked_server(b"ABCDEFGHIJKLMNOPQ").await;
+        let err = download_resumable_within_cap(
+            &format!("http://127.0.0.1:{reset_over_port}/asset"),
+            &reset_over_part,
+            &ByteMeter::unlimited(),
+            max_bytes,
+        )
+        .await
+        .expect_err("200 OK reset with body > max_bytes must fail");
+        assert!(
+            format!("{err:#}").contains("exceeds"),
+            "unexpected error: {err:#}"
+        );
+        reset_over_srv.await.unwrap();
+        assert!(
+            !reset_over_part.exists(),
+            "200 OK over_cap breach must delete the partial download file"
+        );
     }
 }
