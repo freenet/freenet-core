@@ -6633,13 +6633,18 @@ pub(super) async fn broadcast_to_single_peer(
     // A verify-soon escalation always streams full state, whatever its size.
     // Large deltas (`> streaming_threshold`) stream via `BroadcastToDeltaStreaming`
     // only to peers at or above `STREAM_DELTA_MIN_VERSION`.
-    let use_streaming = if matches!(&payload, LegPayload::FullState(_)) {
-        forced_full
-            || crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_size)
-    } else {
-        peer_supports_stream_delta_now
-            && crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_size)
-    };
+    let use_streaming = (matches!(&payload, LegPayload::FullState(_))
+        && (forced_full
+            || crate::operations::should_use_streaming(
+                op_manager.streaming_threshold,
+                payload_size,
+            )))
+        || (!matches!(&payload, LegPayload::FullState(_))
+            && peer_supports_stream_delta_now
+            && crate::operations::should_use_streaming(
+                op_manager.streaming_threshold,
+                payload_size,
+            ));
     if forced_full {
         record_propagation_event(op_manager, key.id(), PropagationEvent::VerifyForcedFullSent);
         #[cfg(any(test, feature = "testing"))]
@@ -6887,17 +6892,6 @@ pub(super) async fn broadcast_to_single_peer(
                     sent_state_size,
                     payload_size,
                 );
-                // Telemetry gauge (#4440): post-dispatch outcome — a drop,
-                // dropped completion oneshot, or completion timeout is the
-                // stream-assembly / transfer failure (`!delivered`). Together
-                // with the two earlier exits above, exactly one
-                // `record_attempt` fires per streaming broadcast invocation,
-                // covering initial-send failure, stream-dispatch failure, and
-                // post-dispatch drop/timeout/dropped-oneshot. Process-global
-                // counter, read on the router_snapshot cadence — NOT a
-                // per-failure event. This is the exact signal that flagged the
-                // v0.2.73 incident.
-                BROADCAST_STREAM_METRICS.record_attempt(delivered);
                 // Finalize in-flight streamed delta attribution: on delivery,
                 // stamp a fresh 60s window for unconsumed entries; on drop,
                 // clear `pending_until` so periodic cleanup reaps it normally.
@@ -6908,6 +6902,17 @@ pub(super) async fn broadcast_to_single_peer(
                         delivered,
                     );
                 }
+                // Telemetry gauge (#4440): post-dispatch outcome: a drop,
+                // dropped completion oneshot, or completion timeout is the
+                // stream-assembly / transfer failure (`!delivered`). Together
+                // with the two earlier exits above, exactly one
+                // `record_attempt` fires per streaming broadcast invocation,
+                // covering initial-send failure, stream-dispatch failure, and
+                // post-dispatch drop/timeout/dropped-oneshot. Process-global
+                // counter, read on the router_snapshot cadence (NOT a
+                // per-failure event). This is the exact signal that flagged the
+                // v0.2.73 incident.
+                BROADCAST_STREAM_METRICS.record_attempt(delivered);
                 if delivered {
                     if forced_leg.take().is_some_and(|leg| leg.delivered()) {
                         record_propagation_event(

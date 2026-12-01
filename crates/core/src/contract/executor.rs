@@ -3573,6 +3573,12 @@ mod tests {
                 "per-file transient decode ceiling for offline conformance replay bundles \
                  (conformance::bundle), not a resident node cache",
             ),
+            (
+                "MAX_BROADCAST_STREAM_BYTES",
+                "per-stream wire admission ceiling on one BroadcastStreamingPayload \
+                 (operations::update::op_ctx_task), bounded in aggregate by \
+                 InboundStreamBudget, not a resident node cache",
+            ),
         ];
 
         // WHAT THE SUM ACTUALLY CONSUMED, not what its source text mentions.
