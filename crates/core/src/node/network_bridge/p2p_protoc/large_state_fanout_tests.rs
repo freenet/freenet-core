@@ -171,16 +171,16 @@ fn fan_out_with_version(
                                     }
                                 });
                             }
-                            P2pBridgeEvent::Message(peer, msg) => match *msg {
+                            P2pBridgeEvent::Message(peer, msg) => match msg.as_ref() {
                                 NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
                                     id,
                                     key,
                                     ..
                                 })) => {
                                     op_manager.stream_offers.resolve_ref(
-                                        id,
+                                        *id,
                                         peer.socket_addr().expect("peer addr"),
-                                        key,
+                                        *key,
                                         &crate::operations::update::stream_offer::OfferDecision::WantState {
                                             receiver_summary: None,
                                         },
@@ -193,9 +193,9 @@ fn fan_out_with_version(
                                 }
                                 // A streaming leg's metadata message carries no
                                 // payload; an inline broadcast carries all of it.
-                                other if is_inline_broadcast(&other) => {
+                                other if is_inline_broadcast(other) => {
                                     inline += 1;
-                                    held_inline.push(Box::new(other));
+                                    held_inline.push(msg);
                                 }
                                 _ => {}
                             },
