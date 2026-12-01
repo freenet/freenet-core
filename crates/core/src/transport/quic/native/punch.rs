@@ -133,10 +133,24 @@ pub(crate) enum PunchRefusal {
 enum Destination {
     V4([u8; 4]),
     V6([u8; 8]),
+    /// Test builds only: a loopback or unspecified address, counted per
+    /// socket address, since a simulation or local test network runs every
+    /// node on one such address and one shared budget would refuse most
+    /// native setups there. A release counts it as one host, like any other
+    /// address (the same rule as `connect::native::SetupSource`).
+    #[cfg(any(test, feature = "testing"))]
+    Exact(SocketAddr),
 }
 
 impl Destination {
     fn of(to: SocketAddr) -> Self {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let ip = normalize_mapped_addr(to).ip().to_canonical();
+            if ip.is_loopback() || ip.is_unspecified() {
+                return Destination::Exact(normalize_mapped_addr(to));
+            }
+        }
         match normalize_mapped_addr(to).ip() {
             IpAddr::V4(ip) => Destination::V4(ip.octets()),
             IpAddr::V6(ip) => {
@@ -1144,6 +1158,31 @@ mod tests {
             budget.charge(to("198.51.100.1"), 1, now),
             Err(PunchRefusal::Destination)
         );
+    }
+
+    /// In a test build each loopback socket address has its own budget, as
+    /// each simulated node (all on `::1`) is its own host; one port's spent
+    /// budget does not refuse another port. A release build counts the
+    /// loopback address as one host.
+    #[test]
+    fn test_builds_count_each_loopback_socket_address_as_a_destination() {
+        let budget = PunchBudget::default();
+        let now = Duration::ZERO;
+        for ip in ["::1", "127.0.0.1"] {
+            let first = SocketAddr::new(ip.parse().unwrap(), 50001);
+            let second = SocketAddr::new(ip.parse().unwrap(), 50002);
+            assert_eq!(budget.charge(first, PUNCH_BUDGET_BYTES, now), Ok(()));
+            assert_eq!(
+                budget.charge(first, 1, now),
+                Err(PunchRefusal::Destination),
+                "{first}"
+            );
+            assert_eq!(
+                budget.charge(second, PUNCH_BUDGET_BYTES, now),
+                Ok(()),
+                "{second}"
+            );
+        }
     }
 
     /// Every address in one IPv6 /64 shares one budget; another /64 has its

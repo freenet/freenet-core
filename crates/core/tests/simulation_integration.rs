@@ -21852,10 +21852,12 @@ fn run_quic_shadow_sim_waiting(
         // These tests exercise the post-connect UDP-to-QUIC upgrade offers.
         // Since A+ step 1 production decides some connects native, which
         // never go through an upgrade offer, so which pairs meet in an offer
-        // would depend on the seed's native draws. Native at 0% keeps the
-        // native wire fields but decides none, isolating the upgrade path;
-        // native connects are covered by the `test_quic_native_*` sims.
-        sim.with_native_connect(0);
+        // would depend on the seed's native draws, and a gateway join made
+        // natively never reaches one either. UDP connects keep the native
+        // wire fields but decide none and join every gateway over UDP,
+        // isolating the upgrade path; native connects and joins are covered
+        // by the `test_quic_native_*` sims.
+        sim.with_udp_connect();
         // These runs exercise the negotiation itself, so every node starts with
         // QUIC off and `set_up` turns it on where the test wants it. The harness
         // default is `prefer` at 100%.
@@ -22050,6 +22052,9 @@ fn test_quic_data_carries_a_stream_end_to_end() {
     let rt = create_runtime();
     let (sim, trace, nodes) = rt.block_on(async {
         let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
+        // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
+        // or native gateway join never reaches.
+        sim.with_udp_connect();
         sim.enable_gateway_ack_version();
         sim.with_streaming_threshold(64 * 1024);
         sim.with_controlled_op_interval(Duration::from_secs(40));
@@ -22162,6 +22167,9 @@ fn run_quic_data_ramp(
     let rt = create_runtime();
     let (sim, trace, nodes) = rt.block_on(async {
         let mut sim = SimNetwork::new(network, 1, 3, 7, 3, 10, 2, seed).await;
+        // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
+        // or native gateway join never reaches.
+        sim.with_udp_connect();
         sim.enable_gateway_ack_version();
         let trace = sim.quic_upgrade_trace();
         sim.with_transport_quic("prefer")
@@ -22540,6 +22548,9 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     let rt = create_runtime();
     let (sim, trace, nodes) = rt.block_on(async {
         let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
+        // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
+        // or native gateway join never reaches.
+        sim.with_udp_connect();
         sim.enable_gateway_ack_version();
         sim.with_streaming_threshold(64 * 1024);
         sim.with_controlled_op_interval(Duration::from_secs(40));
@@ -22703,6 +22714,9 @@ fn test_quic_data_refused_by_the_peer_closes_the_path_and_falls_back_to_udp() {
     let rt = create_runtime();
     let (sim, trace, nodes) = rt.block_on(async {
         let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
+        // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
+        // or native gateway join never reaches.
+        sim.with_udp_connect();
         sim.enable_gateway_ack_version();
         sim.with_streaming_threshold(64 * 1024);
         sim.with_controlled_op_interval(Duration::from_secs(40));
