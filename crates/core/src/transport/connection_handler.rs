@@ -207,9 +207,9 @@ const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// Allows in-flight packets to drain without triggering asymmetric decryption.
 const RECENTLY_CLOSED_DURATION: Duration = Duration::from_secs(2);
 
-/// Gateway connection acceptance rate limiting after restart: see
-/// [`super::ramp`], whose single [`RestartRamp`] this path shares with the
-/// QUIC endpoint's native admission.
+// Gateway connection acceptance rate limiting after restart: see
+// `super::ramp`, whose single `RestartRamp` this path shares with the
+// QUIC endpoint's native admission.
 
 /// Duration to keep outdated peer entries before cleanup.
 /// Peers with incompatible protocol versions are ignored for this duration.
@@ -589,6 +589,7 @@ fn admit_native_joins_if_on(
 /// key, with the same admission, replacing the socket's QUIC ingress
 /// (`QuicEndpoint::rebuild`). The test-only faults of the first build (the
 /// endpoint-down variable, the trace's `fail_endpoint_at`) are not set again.
+#[allow(clippy::too_many_arguments)]
 fn endpoint_rebuilder<S: Socket>(
     socket: Arc<DemuxSocket<S>>,
     bind_addr: SocketAddr,
