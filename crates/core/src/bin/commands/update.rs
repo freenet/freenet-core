@@ -111,36 +111,25 @@ static FREENET_REVOCATION_PUBKEY: [u8; 32] = [
 /// Whether a release MUST carry a valid `SHA256SUMS.txt.sig` for the install
 /// to proceed.
 ///
-/// Two-release transition (do NOT flip this in the same release that first
-/// ships signing):
-///   * **false (now):** when the signature asset is PRESENT it is always
-///     verified and an invalid/mismatched signature refuses the install
-///     (fail-closed); when it is ABSENT the install is still allowed (with a
-///     warning) so a node can keep updating to/from older, unsigned release
-///     lineages that predate signing.
-///   * **true (a later release):** an absent signature ALSO refuses the
-///     install. Only flip this once every release a live node could be
-///     updating from publishes a signature — i.e. after the signed floor is
-///     established — otherwise nodes on the unsigned lineage brick their own
-///     auto-update.
+/// The two-release transition is complete: every release from `v0.2.116`
+/// onward publishes `SHA256SUMS.txt.sig` (well below
+/// `min-compatible-version = "0.2.122"`), so every live node updating along a
+/// compatible lineage has a signed release manifest. An absent, malformed, or
+/// mismatched signature now refuses the install (fail-closed).
 ///
-/// While this is false, update fetches must trust only the bundled webpki
-/// roots, so they fail behind TLS-intercepting proxies. Once it is true they
-/// may be able to opt in to the OS trust store via `freenet::util::os_trust`
-/// (see #5815 for what else that decision depends on).
-const REQUIRE_RELEASE_SIGNATURE: bool = false;
+/// Update fetches still trust only the bundled webpki roots for now; whether
+/// to opt them in to the OS trust store via `freenet::util::os_trust` is
+/// tracked in #5815.
+const REQUIRE_RELEASE_SIGNATURE: bool = true;
 
-// Tripwire for the two-release rollout, checked at compile time so flipping
-// the constant fails the build immediately rather than only when the test
-// suite happens to run. Flipping this to `true` makes an ABSENT signature
-// refuse the install, which bricks auto-update for any node still updating
-// from an unsigned older release. Only flip it (and then update this
-// assertion) once every release a live node could be updating from publishes
-// SHA256SUMS.txt.sig. See REQUIRE_RELEASE_SIGNATURE's doc comment above.
+// Compile-time tripwire preventing regression back to unsigned releases.
+// Every release since v0.2.116 (below min-compatible-version = "0.2.122")
+// publishes SHA256SUMS.txt.sig, so an absent signature must always refuse
+// the install.
 const _: () = assert!(
-    !REQUIRE_RELEASE_SIGNATURE,
-    "do not require signatures until the signed floor is established; \
-     see the two-release transition note on REQUIRE_RELEASE_SIGNATURE"
+    REQUIRE_RELEASE_SIGNATURE,
+    "release signatures are mandatory once the signed floor is established; \
+     do not flip REQUIRE_RELEASE_SIGNATURE back to false"
 );
 
 /// Exit code returned when the binary is already up to date (no update performed).
@@ -1186,22 +1175,23 @@ impl UpdateCommand {
         Ok(InstallOutcome::Installed)
     }
 
-    /// Download `SHA256SUMS.txt` and, when the release published it,
-    /// `SHA256SUMS.txt.sig`, returning the parsed checksums only after the
-    /// manifest has been authenticated against [`FREENET_RELEASE_PUBKEY`].
+    /// Download `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`, returning the parsed
+    /// checksums only after the manifest has been authenticated against
+    /// [`FREENET_RELEASE_PUBKEY`] (`REQUIRE_RELEASE_SIGNATURE = true`).
     ///
     /// Returns:
-    ///   * `Ok(Some(checksums))` — manifest downloaded and (per the
-    ///     transition policy) authenticated; callers feed this into the
-    ///     fail-closed `required_checksum` gate.
-    ///   * `Ok(None)` — the manifest asset is absent, or its download failed.
+    ///   * `Ok(Some(checksums))` when the manifest and signature were downloaded
+    ///     and authenticated; callers feed this into the fail-closed
+    ///     `required_checksum` gate.
+    ///   * `Ok(None)` when the manifest asset is absent, or its download failed.
     ///     The caller's `required_checksum` gate turns this into a fail-closed
     ///     refusal for the freenet binary (and a skip for best-effort fdev).
-    ///   * `Err` — a signature was present but INVALID (tampering / wrong
-    ///     key), the signature asset existed but could not be downloaded, or
-    ///     a signature was required ([`REQUIRE_RELEASE_SIGNATURE`]) but
-    ///     absent. All are fail-closed refusals; because this runs before
-    ///     `replace_binary`, they are retryable `OtherFailure`s, not lockouts.
+    ///   * `Err` when the signature is invalid (tampering / wrong key), the
+    ///     signature asset could not be downloaded, or `SHA256SUMS.txt.sig` is
+    ///     absent. All are fail-closed refusals; a missing signature stays a
+    ///     plain retryable error (not a `ReleaseVerificationError`) so a
+    ///     release-propagation race retries under cooldown instead of gating
+    ///     the version permanently.
     ///
     /// The signature is verified over the EXACT bytes the checksums are parsed
     /// from (same in-memory buffer), so there is no time-of-check/time-of-use
@@ -1776,8 +1766,10 @@ async fn download_bytes(url: &str) -> Result<Vec<u8>> {
 }
 
 /// [`download_bytes`], but a `404` is `Ok(None)` rather than an error. Used
-/// where an asset may legitimately be absent, such as `SHA256SUMS.txt.sig`
-/// when downloading by URL without the release's asset list (#5790).
+/// when downloading `SHA256SUMS.txt.sig` by URL without the release's asset
+/// list (#5790) so a release-propagation 404 yields a transient retryable
+/// refusal from `verify_release_manifest_signature` rather than a permanent
+/// version gate.
 async fn download_optional_bytes(url: &str) -> Result<Option<Vec<u8>>> {
     download_optional_bytes_within(url, MANIFEST_DOWNLOAD_TIMEOUT).await
 }
@@ -1854,20 +1846,35 @@ fn rate_limited(response: &reqwest::Response) -> super::auto_update::GithubRateL
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Per-task public key override used by end-to-end updater tests so they
+    /// can exercise `download_and_install` with a throwaway ed25519 key while
+    /// keeping `REQUIRE_RELEASE_SIGNATURE = true`.
+    static TEST_RELEASE_PUBKEY: [u8; 32];
+}
+
 /// Authenticate the raw bytes of `SHA256SUMS.txt` against the baked-in
-/// [`FREENET_RELEASE_PUBKEY`], applying the [`REQUIRE_RELEASE_SIGNATURE`]
-/// transition policy. Thin wrapper over [`verify_manifest_signature_with`] so
-/// the policy core (pubkey + require flag injectable) is unit-testable without
-/// the real signing key and on every target OS.
+/// [`FREENET_RELEASE_PUBKEY`], applying [`REQUIRE_RELEASE_SIGNATURE`].
+/// Thin wrapper over [`verify_manifest_signature_with`] so the policy core
+/// (pubkey + require flag injectable) is unit-testable without the real
+/// signing key and on every target OS.
 fn verify_release_manifest_signature(
     manifest_bytes: &[u8],
     signature: Option<&[u8]>,
     quiet: bool,
 ) -> Result<()> {
+    #[cfg(test)]
+    let pubkey = TEST_RELEASE_PUBKEY
+        .try_with(|key| *key)
+        .unwrap_or(FREENET_RELEASE_PUBKEY);
+    #[cfg(not(test))]
+    let pubkey = FREENET_RELEASE_PUBKEY;
+
     verify_manifest_signature_with(
         manifest_bytes,
         signature,
-        &FREENET_RELEASE_PUBKEY,
+        &pubkey,
         REQUIRE_RELEASE_SIGNATURE,
         quiet,
     )
@@ -6250,31 +6257,60 @@ done
     }
 
     /// The container image verifies the release manifest at build time and
-    /// mirrors this crate's signing-transition policy: a signature that is
-    /// PRESENT must verify, an ABSENT one warns and proceeds. That mirroring is
-    /// a copy of a decision made here, so it rots the moment the decision
-    /// changes: flipping [`REQUIRE_RELEASE_SIGNATURE`] to `true` would leave the
-    /// Dockerfile silently permissive, building images from unsigned manifests
-    /// long after the node itself refused to.
+    /// mirrors this crate's signing policy (`REQUIRE_RELEASE_SIGNATURE = true`):
+    /// every release must carry a valid `SHA256SUMS.txt.sig`, and any non-200
+    /// fetch status (including 404) must abort the image build.
     #[test]
     fn docker_image_signature_policy_matches_require_release_signature() {
         let dockerfile = include_str!("../../../../../docker/freenet-node/Dockerfile");
+        let code_only: String = dockerfile
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
 
-        let tolerates_absent_signature = dockerfile.contains("echo absent > /tmp/signature-status");
+        let case_start = code_only
+            .find("case \"${sig_status}\" in")
+            .expect("Dockerfile must inspect sig_status in a case block");
+        let rest = &code_only[case_start..];
+        let case_end = rest
+            .find("esac;")
+            .expect("Dockerfile sig_status case block must end with esac;");
+        let sig_case = &rest[..case_end];
+
+        let tolerates_absent_signature = sig_case.contains("echo absent > /tmp/signature-status");
         assert_eq!(
             tolerates_absent_signature, !REQUIRE_RELEASE_SIGNATURE,
             "docker/freenet-node/Dockerfile tolerates a missing release signature = {}, \
-             but REQUIRE_RELEASE_SIGNATURE = {}. When the signed floor is established \
-             and that constant flips, the Dockerfile's 404 branch must go with it.",
+             but REQUIRE_RELEASE_SIGNATURE = {}. The Dockerfile policy must match \
+             REQUIRE_RELEASE_SIGNATURE.",
             tolerates_absent_signature, REQUIRE_RELEASE_SIGNATURE
         );
 
-        // The whole point of the branch split: only a 404 may skip verification.
-        // Any other status has to abort, or a rate limit or TLS blip produces an
-        // unverified image that exits 0 and looks identical to a verified one.
         assert!(
-            dockerfile.contains("refusing to build an unverified image"),
-            "the Dockerfile must abort on a signature fetch failure that is not a 404"
+            !sig_case.contains("404"),
+            "the Dockerfile sig_status case block must not special-case HTTP 404: {sig_case}"
+        );
+
+        let verify_pos = sig_case
+            .find("openssl pkeyutl -verify")
+            .expect("Dockerfile 200) arm must run openssl pkeyutl -verify");
+        let verified_marker_pos = sig_case
+            .find("echo verified > /tmp/signature-status")
+            .expect("Dockerfile 200) arm must record verified status");
+        assert!(
+            verify_pos < verified_marker_pos,
+            "Dockerfile must verify the signature before writing /tmp/signature-status"
+        );
+
+        let fallback_start = sig_case
+            .find("*)")
+            .expect("Dockerfile sig_status case block must have a *) fail-closed arm");
+        let fallback_arm = &sig_case[fallback_start..];
+        assert!(
+            fallback_arm.contains("refusing to build an unverified image")
+                && fallback_arm.contains("exit 1"),
+            "Dockerfile *) arm must refuse to build an unverified image and exit 1: {fallback_arm}"
         );
     }
 
@@ -6296,10 +6332,9 @@ done
             .expect("baked-in revocation public key must be a valid ed25519 point");
     }
 
-    // transition_flag_is_false_until_signed_floor_established: superseded by
-    // the `const _: () = assert!(...)` compile-time tripwire next to
-    // REQUIRE_RELEASE_SIGNATURE's definition, which catches the flip at
-    // build time instead of only when this test happens to run.
+    // The compile-time `const _: () = assert!(REQUIRE_RELEASE_SIGNATURE, ...)`
+    // tripwire next to REQUIRE_RELEASE_SIGNATURE's definition guards against
+    // regressing the flag back to false at build time.
 
     #[test]
     fn valid_signature_accepted() {
@@ -6355,7 +6390,10 @@ done
 
     #[test]
     fn absent_signature_refused_when_required() {
-        // Post-transition behaviour: no .sig published -> refuse.
+        // Production policy (REQUIRE_RELEASE_SIGNATURE = true): no .sig
+        // published -> refuse, while staying a plain retryable error (not a
+        // ReleaseVerificationError) so release-propagation lag retries instead
+        // of permanently gating the version.
         let err = verify_manifest_signature_with(
             SAMPLE_MANIFEST,
             None,
@@ -6365,6 +6403,23 @@ done
         )
         .expect_err("absent signature must be refused once signatures are required");
         assert!(err.to_string().contains("refusing to install"));
+        assert!(
+            !is_release_verification_failure(&err),
+            "absent signature must stay transient/retryable, not a ReleaseVerificationError"
+        );
+
+        // Production wrapper must also refuse absent signatures directly.
+        let prod_err = verify_release_manifest_signature(SAMPLE_MANIFEST, None, true)
+            .expect_err("verify_release_manifest_signature must refuse absent signatures");
+        assert!(
+            prod_err
+                .to_string()
+                .contains("Release is missing SHA256SUMS.txt.sig")
+        );
+        assert!(
+            !is_release_verification_failure(&prod_err),
+            "production absent-signature refusal must stay transient/retryable"
+        );
     }
 
     /// Committed openssl-produced fixture: a raw ed25519 signature generated by
@@ -7135,13 +7190,15 @@ done
             "expected asset lookup error under --force, got: {forced_err:#}"
         );
 
-        // End-to-end mock-release test (when unsigned transition manifests are
-        // permitted on Unix): serve a valid SHA256SUMS.txt and a real tarball
-        // whose binary reports `0.2.167` under release tag `v99.99.99`.
-        // Confirms `download_and_install` passes `Some(&expected_version)` from
-        // `release.tag_name` all the way into `extract_binary`/`verify_binary`.
+        // End-to-end mock-release test on Unix: first verify that omitting
+        // SHA256SUMS.txt.sig fails closed, then sign SHA256SUMS.txt with a
+        // throwaway ed25519 key (scoped via TEST_RELEASE_PUBKEY) and serve a
+        // real tarball whose binary reports `0.2.167` under tag `v99.99.99`.
+        // Confirms `download_and_install` requires a valid signature and passes
+        // `Some(&expected_version)` from `release.tag_name` all the way into
+        // `extract_binary`/`verify_binary`.
         #[cfg(unix)]
-        if !REQUIRE_RELEASE_SIGNATURE {
+        {
             use sha2::Digest;
 
             let dir = tempfile::tempdir().expect("tempdir");
@@ -7166,6 +7223,8 @@ done
             let digest = hex::encode(sha2::Sha256::digest(&archive_bytes));
             let asset_name = staged::freenet_asset_name();
             let sums_body = format!("{digest}  {asset_name}\n");
+            let (sk, vk) = test_signing_key(99);
+            let sig_bytes = dalek_sign(&sk, sums_body.as_bytes());
 
             let server = httptest::Server::run();
             server.expect(
@@ -7179,10 +7238,49 @@ done
             server.expect(
                 httptest::Expectation::matching(httptest::matchers::request::method_path(
                     "GET",
+                    "/SHA256SUMS.txt.sig",
+                ))
+                .times(1..)
+                .respond_with(httptest::responders::status_code(200).body(sig_bytes.to_vec())),
+            );
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET",
                     "/freenet.tar.gz",
                 ))
                 .times(1..)
                 .respond_with(httptest::responders::status_code(200).body(archive_bytes)),
+            );
+
+            let unsigned_release = Release {
+                tag_name: "v99.99.99".to_string(),
+                assets: vec![
+                    Asset {
+                        name: "SHA256SUMS.txt".to_string(),
+                        browser_download_url: server.url_str("/SHA256SUMS.txt"),
+                    },
+                    Asset {
+                        name: asset_name.clone(),
+                        browser_download_url: server.url_str("/freenet.tar.gz"),
+                    },
+                ],
+            };
+            let missing_sig_err = TEST_RELEASE_PUBKEY
+                .scope(vk, async {
+                    cmd.download_and_install(&unsigned_release, "0.2.167", &meter)
+                        .await
+                })
+                .await
+                .expect_err("release omitting SHA256SUMS.txt.sig must fail closed");
+            assert!(
+                missing_sig_err
+                    .to_string()
+                    .contains("Release is missing SHA256SUMS.txt.sig"),
+                "expected missing-signature refusal, got: {missing_sig_err:#}"
+            );
+            assert!(
+                !is_release_verification_failure(&missing_sig_err),
+                "missing signature must stay a transient error (CoolDown), not a permanent gate"
             );
 
             let mock_release = Release {
@@ -7193,36 +7291,62 @@ done
                         browser_download_url: server.url_str("/SHA256SUMS.txt"),
                     },
                     Asset {
+                        name: "SHA256SUMS.txt.sig".to_string(),
+                        browser_download_url: server.url_str("/SHA256SUMS.txt.sig"),
+                    },
+                    Asset {
                         name: asset_name,
                         browser_download_url: server.url_str("/freenet.tar.gz"),
                     },
                 ],
             };
 
+            // Outside TEST_RELEASE_PUBKEY.scope, verification falls back to
+            // FREENET_RELEASE_PUBKEY and rejects the throwaway-key signature as
+            // a deterministic ReleaseVerificationError.
+            let wrong_key_err = cmd
+                .download_and_install(&mock_release, "0.2.167", &meter)
+                .await
+                .expect_err("signature by an untrusted key must fail closed outside test scope");
+            assert!(
+                wrong_key_err
+                    .to_string()
+                    .contains("Release signature verification failed"),
+                "expected untrusted-key signature refusal, got: {wrong_key_err:#}"
+            );
+            assert!(
+                is_release_verification_failure(&wrong_key_err),
+                "invalid signature must be classified as ReleaseVerificationError"
+            );
+
             let mut tries = 0;
-            let err = loop {
-                let res = cmd
-                    .download_and_install(&mock_release, "0.2.167", &meter)
-                    .await;
-                match res {
-                    Err(e)
-                        if tries < 50
-                            && e.chain().any(|cause| {
-                                cause
-                                    .downcast_ref::<io::Error>()
-                                    .and_then(|io_err| io_err.raw_os_error())
-                                    == Some(libc::ETXTBSY)
-                            }) =>
-                    {
-                        tries += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let err = TEST_RELEASE_PUBKEY
+                .scope(vk, async {
+                    loop {
+                        let res = cmd
+                            .download_and_install(&mock_release, "0.2.167", &meter)
+                            .await;
+                        match res {
+                            Err(e)
+                                if tries < 50
+                                    && e.chain().any(|cause| {
+                                        cause
+                                            .downcast_ref::<io::Error>()
+                                            .and_then(|io_err| io_err.raw_os_error())
+                                            == Some(libc::ETXTBSY)
+                                    }) =>
+                            {
+                                tries += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                            Err(e) => break e,
+                            Ok(outcome) => panic!(
+                                "binary reporting 0.2.167 under tag v99.99.99 must be rejected, got {outcome:?}"
+                            ),
+                        }
                     }
-                    Err(e) => break e,
-                    Ok(outcome) => panic!(
-                        "binary reporting 0.2.167 under tag v99.99.99 must be rejected, got {outcome:?}"
-                    ),
-                }
-            };
+                })
+                .await;
             assert!(
                 err.to_string()
                     .contains("Downloaded binary version mismatch: expected 99.99.99, got 0.2.167"),

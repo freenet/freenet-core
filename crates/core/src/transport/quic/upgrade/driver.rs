@@ -954,11 +954,17 @@ impl QuicUpgrades {
     }
 
     /// The peer's version as the machine reads it.
-    fn peer_version(&self, reported: Option<(u8, u8, u16)>) -> Option<(u8, u8, u16)> {
+    fn peer_version(
+        &self,
+        peer: SocketAddr,
+        reported: Option<(u8, u8, u16)>,
+    ) -> Option<(u8, u8, u16)> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(trace) = &self.trace {
-            return trace.peer_version(reported);
+            return trace.peer_version(peer, reported);
         }
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = peer;
         reported
     }
 
@@ -1761,7 +1767,7 @@ impl Session {
                 &mut state,
                 Event::Promoted {
                     peer_key: key,
-                    remote_version: self.hub.peer_version(self.remote_version),
+                    remote_version: self.hub.peer_version(self.remote, self.remote_version),
                     backoff,
                     own_caps,
                 },

@@ -1838,6 +1838,25 @@ impl HostingManager {
         }
     }
 
+    /// Drop a lingering upstream lease for a zero-subscriber evicted contract
+    /// while `hosting_cache.write()` is held.
+    ///
+    /// Lock order: `hosting_cache` -> `active_subscriptions` shard ->
+    /// (`client_subscriptions` shard, dropped) -> (`downstream_subscribers`
+    /// shard, dropped). Evaluating `!self.contract_in_use(contract)` inside
+    /// `DashMap::remove_if` serializes against concurrent `subscribe` calls on
+    /// the same shard so a subscriber that registered and then subscribed
+    /// cannot lose its lease.
+    fn unsubscribe_if_unused_under_cache_lock(&self, contract: &ContractKey) {
+        if self
+            .active_subscriptions
+            .remove_if(contract, |_, _| !self.contract_in_use(contract))
+            .is_some()
+        {
+            debug!(%contract, "unsubscribe: removed active subscription on eviction");
+        }
+    }
+
     /// Check if we have an active (non-expired) subscription to a contract.
     pub fn is_subscribed(&self, contract: &ContractKey) -> bool {
         self.active_subscriptions
@@ -3110,15 +3129,36 @@ impl HostingManager {
         // before the hosting-cache write lock is taken (no nested lock order).
         let (distance, predicted_demand) = self.distance_and_demand(&key);
 
-        let mut result = self.hosting_cache.write().record_access_with_demand(
-            key,
-            size_bytes,
-            access_type,
-            current_generation,
-            predicted_demand,
-            cause,
-            |k: &ContractKey| self.local_and_downstream_counts(k),
-        );
+        let mut result = {
+            let mut cache = self.hosting_cache.write();
+            let result = cache.record_access_with_demand(
+                key,
+                size_bytes,
+                access_type,
+                current_generation,
+                predicted_demand,
+                cause,
+                |k: &ContractKey| self.local_and_downstream_counts(k),
+            );
+            // Hold the hosting_cache write guard across `active_subscriptions.remove_if`
+            // so a concurrent re-host or post-eviction SUBSCRIBE cannot race with
+            // dropping zero-subscriber pre-eviction leases. `evicted_in_use`
+            // victims are torn down separately right after the cache lock drops.
+            if result.evicted_in_use.is_empty() {
+                for (evicted_key, _) in &result.evicted {
+                    self.unsubscribe_if_unused_under_cache_lock(evicted_key);
+                }
+            } else {
+                let in_use_set: HashSet<&ContractKey> = result.evicted_in_use.iter().collect();
+                for (evicted_key, _) in &result.evicted {
+                    if !in_use_set.contains(evicted_key) {
+                        self.unsubscribe_if_unused_under_cache_lock(evicted_key);
+                    }
+                }
+            }
+            drop(cache);
+            result
+        };
 
         // Subscriber-primary eviction (#4642, invariant 3) can now shed a
         // still-in-use contract as a last resort. For each such victim tear down
@@ -3658,7 +3698,9 @@ impl HostingManager {
         };
 
         // Phase 3: atomic write lock combining confirmed idle-TTL, over-budget,
-        // and cost-pressure eviction.
+        // and cost-pressure eviction, plus zero-subscriber lease cleanup so no
+        // post-lock re-host or SUBSCRIBE can race with dropping pre-eviction
+        // leases.
         let evicted = {
             let mut cache_guard = self.hosting_cache.write();
             let mut evicted = cache_guard.sweep_expired_with_idle_confirmed(
@@ -3672,6 +3714,15 @@ impl HostingManager {
                     cost_axes,
                 ));
             }
+            // Hold the hosting_cache write guard across `active_subscriptions.remove_if`
+            // so a concurrent re-host or post-eviction SUBSCRIBE cannot race with
+            // dropping zero-subscriber pre-eviction leases.
+            for e in &evicted {
+                if !e.was_in_use {
+                    self.unsubscribe_if_unused_under_cache_lock(&e.key);
+                }
+            }
+            drop(cache_guard);
             evicted
         };
 
@@ -7734,6 +7785,199 @@ mod tests {
             !renewal.contains(&victim),
             "a torn-down eviction must not be re-driven by contracts_needing_renewal, \
              got {renewal:?}"
+        );
+    }
+
+    #[test]
+    fn zero_subscriber_insert_eviction_drops_upstream_lease() {
+        for access_type in [AccessType::Get, AccessType::Put] {
+            let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+            {
+                let mut cache = manager.hosting_cache.write();
+                *cache = cache::HostingCache::new(
+                    200,
+                    std::sync::Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                );
+            }
+
+            let victim = make_contract_key(10);
+            let pinned = make_contract_key(11);
+            let trigger = make_contract_key(12);
+
+            // Victim has a live upstream lease but zero local/downstream subscribers.
+            manager.record_contract_access(victim, 100, AccessType::Put, HostingCause::Other);
+            manager.subscribe(victim);
+            assert!(manager.is_hosting_contract(&victim));
+            assert!(!manager.contract_in_use(&victim));
+            assert!(manager.is_subscribed(&victim));
+            assert!(manager.is_receiving_updates(&victim));
+
+            // Pinned sibling has a local client subscription and an upstream lease.
+            let client = crate::client_events::ClientId::next();
+            manager.record_contract_access(pinned, 100, AccessType::Get, HostingCause::Other);
+            manager.add_client_subscription(pinned.id(), client);
+            manager.subscribe(pinned);
+
+            // Insert trigger over budget: zero-subscriber victim is evicted, pinned stays.
+            let result =
+                manager.record_contract_access(trigger, 100, access_type, HostingCause::Other);
+            assert!(
+                result.evicted.iter().any(|(k, _)| *k == victim),
+                "{access_type:?}: expected zero-subscriber victim to be evicted, got {:?}",
+                result.evicted
+            );
+            assert!(
+                result.evicted_in_use.is_empty(),
+                "{access_type:?}: zero-subscriber victim must not be marked evicted_in_use"
+            );
+            assert!(
+                !manager.is_hosting_contract(&victim),
+                "{access_type:?}: evicted victim must leave the hosting cache"
+            );
+            assert!(
+                !manager.is_subscribed(&victim),
+                "{access_type:?}: insert eviction must drop the victim's upstream lease immediately"
+            );
+            assert!(
+                !manager.is_receiving_updates(&victim),
+                "{access_type:?}: evicted zero-subscriber victim must stop reporting is_receiving_updates"
+            );
+            assert!(
+                manager.is_hosting_contract(&pinned) && manager.is_subscribed(&pinned),
+                "{access_type:?}: surviving in-use contract must keep its lease"
+            );
+        }
+
+        // Sweep eviction of a zero-subscriber leased contract must also drop its
+        // upstream lease inside HostingManager without waiting for caller cleanup.
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        {
+            let mut cache = manager.hosting_cache.write();
+            *cache = cache::HostingCache::new(
+                200,
+                std::sync::Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            );
+        }
+        let victim = make_contract_key(20);
+        let survivor = make_contract_key(21);
+        let client = crate::client_events::ClientId::next();
+        manager.record_contract_access(victim, 100, AccessType::Put, HostingCause::Other);
+        manager.subscribe(victim);
+        manager.record_contract_access(survivor, 100, AccessType::Get, HostingCause::Other);
+        manager.add_client_subscription(survivor.id(), client);
+        manager.subscribe(survivor);
+        // Push over budget via state write growth so sweep_expired_hosting_with_cost_and_idle evicts victim.
+        manager.refresh_cache_after_write(&survivor, 1, 150);
+
+        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], |_| HashSet::new());
+        assert!(
+            swept.expired.iter().any(|(k, _)| *k == victim),
+            "sweep must evict zero-subscriber victim, got {:?}",
+            swept.expired
+        );
+        assert!(
+            swept.evicted_in_use_teardown.is_empty(),
+            "zero-subscriber sweep victim must take the zero-subscriber lease-drop path, not \
+             teardown_evicted_in_use_contract"
+        );
+        assert!(
+            !manager.is_hosting_contract(&victim),
+            "sweep-evicted victim must leave the hosting cache"
+        );
+        assert!(
+            !manager.is_subscribed(&victim),
+            "sweep eviction must drop the victim's upstream lease immediately"
+        );
+        assert!(
+            !manager.is_receiving_updates(&victim),
+            "sweep-evicted zero-subscriber victim must stop reporting is_receiving_updates"
+        );
+        assert!(
+            manager.is_hosting_contract(&survivor) && manager.is_subscribed(&survivor),
+            "surviving in-use contract must keep its lease after sweep"
+        );
+    }
+
+    #[test]
+    fn eviction_lease_drop_preserves_rehosted_or_in_use_contracts() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        {
+            let mut cache = manager.hosting_cache.write();
+            *cache = cache::HostingCache::new(
+                200,
+                std::sync::Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            );
+        }
+
+        // (1) Unhosted contract with a local WebSocket client subscriber:
+        // atomic `remove_if` guard preserves its lease.
+        let client_in_use = make_contract_key(31);
+        let client = crate::client_events::ClientId::next();
+        manager.add_client_subscription(client_in_use.id(), client);
+        manager.subscribe(client_in_use);
+        assert!(!manager.is_hosting_contract(&client_in_use));
+        assert!(manager.contract_in_use(&client_in_use));
+        manager.unsubscribe_if_unused_under_cache_lock(&client_in_use);
+        assert!(
+            manager.is_subscribed(&client_in_use),
+            "a client-subscribed contract must keep its upstream lease"
+        );
+
+        // (2) Unhosted contract with a delegate subscriber (#4669):
+        // atomic `remove_if` guard preserves its lease.
+        let delegate_in_use = make_contract_key(32);
+        manager.add_delegate_subscription(&delegate_in_use);
+        manager.subscribe(delegate_in_use);
+        assert!(!manager.is_hosting_contract(&delegate_in_use));
+        assert!(manager.contract_in_use(&delegate_in_use));
+        manager.unsubscribe_if_unused_under_cache_lock(&delegate_in_use);
+        assert!(
+            manager.is_subscribed(&delegate_in_use),
+            "a delegate-subscribed contract must keep its upstream lease"
+        );
+
+        // (3) Unhosted contract with a downstream subscriber:
+        // atomic `remove_if` guard preserves its lease.
+        let downstream_in_use = make_contract_key(33);
+        let peer = crate::ring::interest::PeerKey(
+            crate::transport::TransportPublicKey::from_bytes([8u8; 32]),
+        );
+        assert!(!matches!(
+            manager.add_downstream_subscriber(&downstream_in_use, peer),
+            AddSubscriberOutcome::Rejected
+        ));
+        manager.subscribe(downstream_in_use);
+        assert!(!manager.is_hosting_contract(&downstream_in_use));
+        assert!(manager.contract_in_use(&downstream_in_use));
+        manager.unsubscribe_if_unused_under_cache_lock(&downstream_in_use);
+        assert!(
+            manager.is_subscribed(&downstream_in_use),
+            "a downstream-subscribed contract must keep its upstream lease"
+        );
+
+        // (4) Evicted zero-subscriber contract: drops its lease.
+        let evicted_unused = make_contract_key(34);
+        manager.subscribe(evicted_unused);
+        assert!(!manager.is_hosting_contract(&evicted_unused));
+        assert!(!manager.contract_in_use(&evicted_unused));
+        manager.unsubscribe_if_unused_under_cache_lock(&evicted_unused);
+        assert!(
+            !manager.is_subscribed(&evicted_unused),
+            "an evicted zero-subscriber contract must lose its upstream lease"
+        );
+
+        // (5) Re-hosted zero-subscriber contract: once re-hosted, an unrelated
+        // non-evicting access or sweep leaves its lease intact.
+        let rehosted = make_contract_key(35);
+        manager.record_contract_access(rehosted, 100, AccessType::Put, HostingCause::Other);
+        manager.subscribe(rehosted);
+        assert!(manager.is_hosting_contract(&rehosted));
+        assert!(!manager.contract_in_use(&rehosted));
+        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], |_| HashSet::new());
+        assert!(swept.expired.is_empty());
+        assert!(
+            manager.is_hosting_contract(&rehosted) && manager.is_subscribed(&rehosted),
+            "a hosted contract that is not evicted must keep its upstream lease"
         );
     }
 

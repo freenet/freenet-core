@@ -805,11 +805,6 @@ pub(in crate::node) struct P2pConnManager {
     /// loop) with the node's background-task monitor. Used to open the
     /// transport, which happens after the monitor has started waiting.
     task_registrar: crate::node::background_task_monitor::LateRegistrar,
-    /// The gateway restart join ramp, built when the node is, before the
-    /// transport binds, so it starts at node start and outlives the UDP
-    /// listener and every QUIC endpoint. Handed to the transport, which
-    /// shares it between the listener and native admission.
-    restart_ramp: std::sync::Arc<crate::transport::ramp::RestartRamp>,
     /// Whether the open transport has a QUIC endpoint
     /// (`TransportHandle::quic_endpoint`). Only then is a connection's
     /// transport given its peer key at promotion. False until the transport
@@ -1642,12 +1637,6 @@ impl P2pConnManager {
             ack_version_floor_override: config.ack_version_floor_override,
             advertised_version_override: config.advertised_version_override,
             task_registrar: task_monitor.late_registrar(),
-            restart_ramp: crate::transport::ramp::RestartRamp::new(
-                crate::simulation::RealTime::new(),
-                crate::transport::in_memory_socket::get_socket_virtual_time(
-                    &std::net::SocketAddr::new(listener_ip, listen_port),
-                ),
-            ),
             transport_has_quic: false,
             bandwidth_limit: config.config.network_api.transport_bandwidth_limit(),
             global_bandwidth: config
@@ -1788,7 +1777,6 @@ impl P2pConnManager {
                 quic_policy: Some(self.quic_policy),
                 advertised_version_override: self.advertised_version_override,
                 task_registrar: Some(self.task_registrar.clone()),
-                restart_ramp: Some(self.restart_ramp.clone()),
             },
         )
         .await?;
@@ -1844,7 +1832,6 @@ impl P2pConnManager {
             quic_policy,
             advertised_version_override,
             task_registrar,
-            restart_ramp,
             transport_has_quic: _,
             blocked_addresses,
             broadcast_retries,
@@ -1961,7 +1948,6 @@ impl P2pConnManager {
             quic_policy,
             advertised_version_override,
             task_registrar,
-            restart_ramp,
             transport_has_quic,
             blocked_addresses,
             broadcast_retries,

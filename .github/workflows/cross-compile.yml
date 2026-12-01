@@ -748,12 +748,11 @@ jobs:
             exit 1
           fi
           if [ -z "${FREENET_RELEASE_SIGNING_KEY:-}" ]; then
-            # Refuse. Every release since #4587 is signed, so an unsigned one is
-            # a regression, not a transition state: clients still accept it
-            # (REQUIRE_RELEASE_SIGNATURE=false) but verify nothing, and
-            # docker-publish.yml requires a verified signature, so it would fail
-            # only after the release is public. The release is still a draft
-            # here; restore the secret and re-run the job.
+            # Refuse. Every release since #4587 is signed, and clients require
+            # signatures (REQUIRE_RELEASE_SIGNATURE=true) alongside Docker image
+            # builds and installers, so an unsigned release would be refused
+            # everywhere. The release is still a draft here; restore the secret
+            # and re-run the job.
             echo "::error::FREENET_RELEASE_SIGNING_KEY is not set; refusing to publish an UNSIGNED release. Restore the secret and re-run this job."
             exit 1
           fi
@@ -803,20 +802,13 @@ jobs:
             [ -f "$f" ] && ASSETS="$ASSETS $f"
           done
           ASSETS="$ASSETS SHA256SUMS.txt"
-          # Attach the detached signature. The signing step now refuses without
-          # a key, so the unsigned branch below is a backstop for a run that
-          # somehow skipped it.
-          if [ -f SHA256SUMS.txt.sig ]; then
-            ASSETS="$ASSETS SHA256SUMS.txt.sig"
-          else
-            # No signature this run. `--clobber` only replaces the assets we
-            # list, so a stale SHA256SUMS.txt.sig from a prior signed run for
-            # this tag would survive and be verified against the (possibly
-            # changed) manifest — making the release uninstallable instead of
-            # gracefully unsigned. Proactively delete any leftover signature.
-            gh release delete-asset "$TAG_NAME" SHA256SUMS.txt.sig \
-              --repo ${{ github.repository }} --yes 2>/dev/null || true
+          # Attach the detached signature. Clients, Docker builds, and installers
+          # require a signed manifest, so refuse to upload if the signature is missing.
+          if [ ! -s SHA256SUMS.txt.sig ]; then
+            echo "::error::SHA256SUMS.txt.sig is missing or empty; refusing to upload unsigned release assets."
+            exit 1
           fi
+          ASSETS="$ASSETS SHA256SUMS.txt.sig"
 
           # Upload all available archives and checksums to the release
           gh release upload "$TAG_NAME" $ASSETS \

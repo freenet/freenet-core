@@ -212,7 +212,6 @@ pub(crate) mod join_versions;
 /// A NAT for the in-memory network (filtering only), used by NAT simulations.
 pub mod nat_model;
 pub(crate) mod quic;
-pub(crate) mod ramp;
 #[cfg(test)]
 pub(crate) mod test_net;
 

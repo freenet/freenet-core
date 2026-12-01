@@ -2326,6 +2326,18 @@ impl SimNetwork {
         crate::transport::in_memory_socket::egress_cap_take(&self.name, addr, bytes)
     }
 
+    /// Returns whether `version` is a valid advertised override for a binary
+    /// whose compatibility floor is `min` and whose real version is `real`.
+    /// Cross-series floors (e.g. `1.0.0` with floor `0.2.157`) are supported.
+    #[cfg(any(test, feature = "testing"))]
+    fn is_advertisable_version(
+        version: (u8, u8, u16),
+        min: (u8, u8, u16),
+        real: (u8, u8, u16),
+    ) -> bool {
+        min <= version && version <= real
+    }
+
     /// Makes the node `label` advertise `version` in its transport
     /// handshakes instead of this binary's version, so its peers treat it as
     /// that (older) release in every version gate, e.g. `(0, 2, 148)` for a
@@ -2334,10 +2346,11 @@ impl SimNetwork {
     ///
     /// # Panics
     /// Unless `version` lies between [`Self::min_compatible_protocol_version`]
-    /// and [`Self::real_protocol_version`] (so it has this binary's major
-    /// and minor). The advertised bytes keep this binary's min-compatible
-    /// patch: a version below it would be refused by every peer, and one
-    /// above the real version would make a peer believe it must update.
+    /// and [`Self::real_protocol_version`] inclusive (including across series
+    /// boundaries when the floor is carried in wire format 2). The advertised
+    /// bytes keep this binary's min-compatible floor: a version below it would
+    /// be refused by every peer, and one above the real version would make a
+    /// peer believe it must update.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_node_advertised_version(
         &mut self,
@@ -2349,7 +2362,7 @@ impl SimNetwork {
             Self::real_protocol_version(),
         );
         assert!(
-            (version.0, version.1) == (real.0, real.1) && min <= version && version <= real,
+            Self::is_advertisable_version(version, min, real),
             "advertised version {version:?} must lie between {min:?} and {real:?}"
         );
         self.node_config_mut(label).advertised_version_override = Some(version);
@@ -8922,14 +8935,41 @@ mod tests {
             sim.with_node_advertised_version(&label, (real.0, real.1 + 1, 0));
         });
         let min = SimNetwork::min_compatible_protocol_version();
-        if min.2 > 0 {
+        let below_min = if min.2 > 0 {
+            Some((min.0, min.1, min.2 - 1))
+        } else if min.1 > 0 {
+            Some((min.0, min.1 - 1, u16::MAX))
+        } else if min.0 > 0 {
+            Some((min.0 - 1, u8::MAX, u16::MAX))
+        } else {
+            None
+        };
+        if let Some(below_min) = below_min {
             assert_panics_with("must lie between", || {
-                sim.with_node_advertised_version(&label, (min.0, min.1, min.2 - 1));
+                sim.with_node_advertised_version(&label, below_min);
             });
         }
         sim.with_transport_quic(" PREFER ")
             .with_node_advertised_version(&label, real)
             .with_node_advertised_version(&label, min);
+    }
+
+    /// Cross-series floors (for example `1.0.0` with floor `0.2.157`) allow
+    /// advertising any version in `[min, real]`, including earlier series, and
+    /// reject anything outside that range.
+    #[test]
+    fn quic_harness_knobs_advertised_version_range_supports_cross_series() {
+        let min = (0, 2, 157);
+        let real = (1, 0, 0);
+        assert!(!SimNetwork::is_advertisable_version((0, 2, 156), min, real));
+        assert!(!SimNetwork::is_advertisable_version((0, 1, 255), min, real));
+        assert!(SimNetwork::is_advertisable_version((0, 2, 157), min, real));
+        assert!(SimNetwork::is_advertisable_version((0, 2, 170), min, real));
+        assert!(SimNetwork::is_advertisable_version((0, 3, 0), min, real));
+        assert!(SimNetwork::is_advertisable_version((1, 0, 0), min, real));
+        assert!(!SimNetwork::is_advertisable_version((1, 0, 1), min, real));
+        assert!(!SimNetwork::is_advertisable_version((1, 1, 0), min, real));
+        assert!(!SimNetwork::is_advertisable_version((2, 0, 0), min, real));
     }
 
     /// `drop_quic_datagrams_between` drops QUIC-class datagrams between its

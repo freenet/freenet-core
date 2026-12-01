@@ -156,7 +156,23 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
     let addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 47_511).into();
     let socket = MockSocket::new(Default::default(), Default::default(), addr, channels).await;
     let global = Arc::new(GlobalBandwidthManager::new(1_000_000, None));
-    let ramp = crate::transport::ramp::RestartRamp::with_clock(|| 0);
+    let override_version = if version_cmp::OWN_FLOOR < version_cmp::OWN_VERSION {
+        version_cmp::OWN_FLOOR
+    } else {
+        (
+            version_cmp::OWN_VERSION.0,
+            version_cmp::OWN_VERSION.1,
+            version_cmp::OWN_VERSION
+                .2
+                .checked_add(1)
+                .expect("OWN_VERSION.2 == u16::MAX with OWN_FLOOR == OWN_VERSION has no distinct encodable override"),
+        )
+    };
+    assert_ne!(
+        override_version,
+        version_cmp::OWN_VERSION,
+        "override version must differ from OWN_VERSION so the test proves the override took effect"
+    );
     let (listener, _outbound, _inbound) = OutboundConnectionHandler::new_listener(
         Arc::new(socket),
         TransportKeypair::new(),
@@ -171,14 +187,12 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
             legacy_responder_override: None,
             quic: None,
             quic_policy: None,
-            advertised_version_override: Some((0, 2, 148)),
+            advertised_version_override: Some(override_version),
             task_registrar: None,
-            restart_ramp: Some(ramp.clone()),
         },
         None,
         None,
     );
-    assert!(Arc::ptr_eq(&listener.gw_rate_limiter.ramp, &ramp));
     assert_eq!(listener.bandwidth_limit, Some(1_111));
     assert_eq!(listener.ledbat_min_ssthresh, Some(2_222));
     assert!(Arc::ptr_eq(
@@ -189,44 +203,13 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
         &global
     ));
     assert_eq!(listener.ack_version_floor_override, Some((9, 8, 7)));
-    assert_eq!(
-        version_cmp::parse_version_bytes(&listener.advertised_version).version,
-        (0, 2, 148)
-    );
+    let advertised = version_cmp::parse_version_bytes(&listener.advertised_version);
+    assert_eq!(advertised.version, override_version);
+    assert_eq!(advertised.min_compatible, Some(version_cmp::OWN_FLOOR));
     assert!(
         listener.congestion_config.is_some(),
         "an unset congestion config defaults, as before"
     );
-}
-
-/// The listener spends the ramp it is given: with native joins asking, the
-/// UDP share taken through the listener is gone from the ramp's native budget.
-#[tokio::test]
-async fn the_listener_spends_the_restart_ramp_it_is_given() {
-    let channels = Arc::new(dashmap::DashMap::new());
-    let addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 47_512).into();
-    let socket = MockSocket::new(Default::default(), Default::default(), addr, channels).await;
-    let ramp = crate::transport::ramp::RestartRamp::with_clock(|| 0);
-    let (mut listener, _outbound, _inbound) = OutboundConnectionHandler::new_listener(
-        Arc::new(socket),
-        TransportKeypair::new(),
-        true,
-        addr,
-        UdpTransportConfig {
-            restart_ramp: Some(ramp.clone()),
-            ..UdpTransportConfig::default()
-        },
-        None,
-        None,
-    );
-    let first = ramp.try_admit_native().is_ok();
-    assert!(first, "a native join asks, and gets a slot");
-    let udp = (0..10)
-        .filter(|_| listener.gw_rate_limiter.try_accept())
-        .count();
-    assert_eq!(udp, 3, "UDP's share of phase 1's five");
-    let native = (0..10).filter(|_| ramp.try_admit_native().is_ok()).count();
-    assert_eq!(native, 1, "native keeps the rest, nothing more");
 }
 
 /// A death the breaker marker recorded.

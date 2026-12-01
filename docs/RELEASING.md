@@ -106,7 +106,7 @@ published.
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
-| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. It used to publish an UNSIGNED release with only a warning; clients accept one (`REQUIRE_RELEASE_SIGNATURE = false`) but verify nothing, and docker-publish.yml then fails after publication because it requires a verified signature. PEM-encoded ed25519 private key. Its public half has three copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), `docker/freenet-node/release-signing-key.der` (image builds), and `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts, which refuse an unsigned or mis-signed release outright). Tests fail if they drift. |
+| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has six in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), `docker/freenet-node/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
@@ -1324,11 +1324,12 @@ the checklist below; the next release from `main` ships it. `build.rs` requires
 an `X.Y.Z` value no higher than the package version. A floor in the same
 major.minor series is carried as a patch number (wire format 1). A floor in a different series (for example a
 1.0.0 build keeping floor 0.2.N) uses wire format 2 and is accepted only if
-its major is at most one below the package's, its minor is below 64 and its
-patch is below 256; `build.rs` fails the build otherwise. Releases before the
-version-floor bridge (0.2.156 and earlier) cannot read format 2: they reject
-such a peer and take the update path, so a cross-series floor only becomes
-safe once the bridge release is on the fleet.
+its major is at most one below the package's, its minor is below 64, its
+patch is below 256, and it is at least `0.2.157` (`FORMAT_2_BRIDGE_MIN_FLOOR`,
+the first release that decodes wire format 2); `build.rs` fails the build
+otherwise. Releases before the version-floor bridge (0.2.156 and earlier)
+cannot read format 2: they reject such a peer and take the update path, so a
+cross-series floor only becomes safe once the bridge release is on the fleet.
 
 Raise it only to cut off versions that cannot rejoin by themselves, such as
 0.2.120 and 0.2.121, which cannot detect updates (#5221). Set it to the first

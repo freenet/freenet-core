@@ -21900,6 +21900,42 @@ fn run_as_first_negotiating_release(trace: &freenet::dev_tool::QuicUpgradeTrace)
     trace.run_as_release(real, real.max(QUIC_FIRST_NEGOTIATING_RELEASE));
 }
 
+/// Makes `node` read as `target` in the QUIC upgrade machine.
+///
+/// When `target` is directly advertisable on the wire (`min <= target < real`),
+/// `node` advertises `target` itself. Once the crate's handshake floor passes
+/// `target` (for example `>= 0.2.157` for `1.0.0`), `node` advertises `min` so
+/// the transport handshake still succeeds and `trace` remaps `(node_addr, min)`
+/// to `target` at the upgrade machine's version read.
+fn advertise_quic_peer_as(
+    sim: &mut SimNetwork,
+    trace: &freenet::dev_tool::QuicUpgradeTrace,
+    node: &freenet::dev_tool::NodeLabel,
+    target: (u8, u8, u16),
+) {
+    let (min, real) = (
+        SimNetwork::min_compatible_protocol_version(),
+        SimNetwork::real_protocol_version(),
+    );
+    assert_ne!(
+        min, real,
+        "no older version can be advertised, so this test would check nothing"
+    );
+    assert!(
+        target < real,
+        "target {target:?} must be strictly below real {real:?}"
+    );
+    if min <= target {
+        sim.with_node_advertised_version(node, target);
+    } else {
+        let addr = sim
+            .node_address(node)
+            .unwrap_or_else(|| panic!("unknown node label {node}"));
+        sim.with_node_advertised_version(node, min);
+        trace.remap_peer_version(addr, min, target);
+    }
+}
+
 /// Each node's data bit, end to end over a real QUIC connection: a pair negotiates
 /// data only with both bits, a mismatch stays in shadow, and shadow or a share of 0
 /// sets no bit. A pair without both bits sends nothing on its path.
@@ -23016,19 +23052,10 @@ fn test_quic_off_nodes_exchange_no_upgrade_messages() {
 /// count as ineligible on the node that would have offered.
 #[test_log::test]
 fn test_quic_old_peers_are_never_offered() {
-    let (min, real) = (
-        SimNetwork::min_compatible_protocol_version(),
-        SimNetwork::real_protocol_version(),
-    );
     for (version, label) in [
         ((0, 2, 148), "decoder-floor"),
         ((0, 2, 149), "answer-floor"),
     ] {
-        assert!(
-            min <= version && version <= real,
-            "{version:?} is no longer advertisable ({min:?} to {real:?}): \
-             move this test's versions"
-        );
         let mut ineligible = 0;
         for old_index in [0, 1] {
             let run = run_quic_shadow_sim(
@@ -23038,7 +23065,7 @@ fn test_quic_old_peers_are_never_offered() {
                 3,
                 |sim, trace, labels| {
                     sim.with_node_transport_quic(&labels[1 - old_index], "shadow");
-                    sim.with_node_advertised_version(&labels[old_index], version);
+                    advertise_quic_peer_as(sim, trace, &labels[old_index], version);
                     run_as_first_negotiating_release(trace);
                 },
             );
@@ -23058,6 +23085,38 @@ fn test_quic_old_peers_are_never_offered() {
             "{version:?}: the side with the higher key counts it, once"
         );
     }
+
+    // End-to-end non-vacuous check of `QuicUpgradeTrace::remap_peer_version`:
+    // the old peer advertises `real` (which is eligible and would be offered
+    // without the remap), and only that peer's `(addr, real)` is remapped below
+    // the decoder floor. Exercises the driver remap path even when `min <= 0.2.148`.
+    let real = SimNetwork::real_protocol_version();
+    let mut remapped_ineligible = 0;
+    for old_index in [0, 1] {
+        let run = run_quic_shadow_sim(
+            &format!("quic-old-peer-remapped-{old_index}"),
+            0x5940_E5B0_0004,
+            (1, 1),
+            3,
+            |sim, trace, labels| {
+                sim.with_node_transport_quic(&labels[1 - old_index], "shadow");
+                let old_addr = sim
+                    .node_address(&labels[old_index])
+                    .expect("old peer has an address");
+                trace.remap_peer_version(old_addr, real, (0, 2, 148));
+                run_as_first_negotiating_release(trace);
+            },
+        );
+        let old = run.nodes[old_index];
+        let shadow = run.nodes[1 - old_index];
+        assert_eq!(run.whats(old, "received"), 0, "remapped: {}", run.dump());
+        assert_eq!(run.whats(shadow, "Offered"), 0, "remapped: {}", run.dump());
+        remapped_ineligible += run.whats(shadow, "IneligibleVersion");
+    }
+    assert_eq!(
+        remapped_ineligible, 1,
+        "remapped peer must be counted ineligible once by the higher-key shadow node"
+    );
 }
 
 /// QUIC datagrams between the two nodes are dropped from the start: the
@@ -23579,7 +23638,7 @@ fn test_quic_mixed_modes_form_paths_only_between_shadow_nodes() {
         for label in &labels[..4] {
             sim.with_node_transport_quic(label, "shadow");
         }
-        sim.with_node_advertised_version(&labels[5], ANSWER_FLOOR);
+        advertise_quic_peer_as(sim, trace, &labels[5], ANSWER_FLOOR);
         run_as_first_negotiating_release(trace);
     });
     let (shadow, off, below) = (&mixed.nodes[..4], mixed.nodes[4], mixed.nodes[5]);
@@ -25892,9 +25951,18 @@ fn run_verify_scenario(scenario: VerifyScenario) -> VerifyOutcome {
     let originator = NodeLabel::node(network_name, 1);
     let node3 = NodeLabel::node(network_name, 3);
     if node3_pre_floor {
-        // Every node but node 3 is at or above (0, 2, 151); node 3 says 150.
-        sim.with_hash_first_summaries_floor((0, 2, 151));
-        sim.with_node_advertised_version(&node3, (0, 2, 150));
+        let (min, real) = (
+            SimNetwork::min_compatible_protocol_version(),
+            SimNetwork::real_protocol_version(),
+        );
+        assert_ne!(
+            min, real,
+            "no older version can be advertised, so this test would check nothing"
+        );
+        // Every node except node 3 advertises `real` (at the floor); node 3
+        // advertises `min` (strictly below `real`).
+        sim.with_hash_first_summaries_floor(real);
+        sim.with_node_advertised_version(&node3, min);
     }
     let originator_addr = sim
         .node_address(&originator)

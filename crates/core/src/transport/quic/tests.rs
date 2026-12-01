@@ -3597,87 +3597,6 @@ async fn rebuilding_listener(
     (outbound, listener, monitor, clock, registered)
 }
 
-/// A gateway's first endpoint and the one the node rebuilds after it dies
-/// both spend the restart ramp the node handed to `bind_udp_listener`: not a
-/// ramp of their own, and not a restarted one.
-#[test]
-fn the_first_and_a_rebuilt_endpoint_spend_the_nodes_restart_ramp() {
-    bounded(|| async move {
-        use super::admission::tests::{DecideKept, Verdict};
-        use crate::node::background_task_monitor::BackgroundTaskMonitor;
-        use crate::transport::connection_handler::{UdpTransportConfig, bind_udp_listener};
-        use crate::transport::quic::breaker::BreakerOutcome;
-        use crate::transport::quic::upgrade::policy::QuicPolicyConfig;
-        use crate::transport::ramp::RestartRamp;
-        let network = "quic-rebuild-ramp";
-        let time = VirtualTime::new();
-        let _clock = Registration::time_source(network, time.clone());
-        let trace = crate::transport::in_memory_socket::quic_upgrade_trace(network);
-        let net = crate::transport::test_net::subnet();
-        let local = net.addr_port(1, 5020);
-        let _registered = Registration::address(local, network);
-        trace.rebuild_endpoint(local);
-        crate::transport::in_memory_socket::force_gateway_native_admission(network, local);
-        let monitor = BackgroundTaskMonitor::new();
-        let mut config: crate::config::NetworkApiConfig =
-            toml::from_str("").expect("default config");
-        config.transport_quic = Some("prefer".to_string());
-        let (ramp_time, start) = (time.clone(), time.now_nanos());
-        let ramp = RestartRamp::with_clock(move || ramp_time.now_nanos().saturating_sub(start));
-        let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
-            crate::transport::TransportKeypair::new(),
-            local.ip(),
-            5020,
-            true,
-            UdpTransportConfig {
-                quic: Some(settings()),
-                quic_policy: Some(QuicPolicyConfig::new(&config, BreakerOutcome::NotConsulted)),
-                task_registrar: Some(monitor.late_registrar()),
-                restart_ramp: Some(ramp.clone()),
-                ..UdpTransportConfig::default()
-            },
-        )
-        .await
-        .unwrap();
-        let first = outbound.current_quic_endpoint().expect("an endpoint");
-        let gate = |endpoint: &QuicEndpoint| {
-            endpoint
-                .admission
-                .get()
-                .expect("a gateway admits native joins")
-                .decisions
-                .clone()
-        };
-        assert!(
-            Arc::ptr_eq(gate(&first).ramp(), &ramp),
-            "the first endpoint spends the node's ramp"
-        );
-        let mut availability = outbound.quic_availability();
-        first.fail_driver();
-        tokio::time::timeout(Duration::from_secs(30), availability.not_up())
-            .await
-            .expect("the death is reported");
-        advance_until_up(&time, availability.clone()).await;
-        let rebuilt = outbound.current_quic_endpoint().expect("an endpoint");
-        assert!(!rebuilt.same_endpoint(&first), "a new endpoint");
-        let decisions = gate(&rebuilt);
-        assert!(
-            Arc::ptr_eq(decisions.ramp(), &ramp),
-            "the rebuilt endpoint spends the same ramp, not a new one"
-        );
-        // Behaviourally: the ramp is long past its start on the virtual clock
-        // (the rebuild took seconds), yet it is the same one, so this window's
-        // slots spent elsewhere are spent here too.
-        let slots: Vec<_> = (0..5).map_while(|_| ramp.try_admit_native().ok()).collect();
-        let from = SocketAddr::from(([192, 0, 2, 9], 4000));
-        if slots.len() == 5 {
-            assert_eq!(decisions.decide_kept(from, true), Verdict::ThrottledRamp);
-        }
-        listener.abort();
-        crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
-    })
-}
-
 /// Move the clock in 100 ms steps until the node's view reads `Up`; panics
 /// after ten virtual minutes.
 async fn advance_until_up(time: &VirtualTime, availability: QuicAvailabilityWatch) {
@@ -6234,7 +6153,7 @@ fn a_proven_server_config_accepts_each_client_by_its_own_key() {
 /// joiners, as the hub does with the node's path permits.
 fn enable_admission(endpoint: &QuicEndpoint, time: VirtualTime) -> bool {
     endpoint.attach_joiner_cap(super::upgrade::policy::QuicPathPermits::new(64));
-    endpoint.enable_gateway_admission(time, crate::transport::ramp::RestartRamp::already_over())
+    endpoint.enable_gateway_admission(time)
 }
 
 /// What a client's native dial to `server` gave, and what `server`'s
@@ -6408,47 +6327,6 @@ fn a_gateways_admission_decides_on_the_endpoints_clock() {
             Verdict::Admit,
             "a second on the endpoint's virtual clock"
         );
-    })
-}
-
-/// The endpoint spends the restart ramp it is given, not one of its own: a
-/// join the UDP listener took slots for leaves fewer for native joins, and
-/// the refusal is a ramp refusal (`Refusal::ThrottledRamp`, counted
-/// `throttled_ramp` by the accept loop).
-#[test]
-fn the_endpoint_spends_the_restart_ramp_it_was_given() {
-    bounded(|| async move {
-        let _seed = GlobalRng::seed_guard(SEED);
-        let net = crate::transport::test_net::subnet();
-        let pair = pair("quic-admission-ramp", net.addr(1), net.addr(2), None).await;
-        let ramp_time = pair.time.clone();
-        let start = ramp_time.now_nanos();
-        let ramp = crate::transport::ramp::RestartRamp::with_clock(move || {
-            ramp_time.now_nanos().saturating_sub(start)
-        });
-        pair.b
-            .attach_joiner_cap(super::upgrade::policy::QuicPathPermits::new(64));
-        assert!(
-            pair.b
-                .enable_gateway_admission(pair.time.clone(), ramp.clone())
-        );
-        use super::admission::tests::{DecideKept, Verdict};
-        let admission = &pair.b.admission.get().expect("enabled").decisions;
-        let net_addr = |port: u16| SocketAddr::from(([192, 0, 2, 7], port));
-        // A native join asks first, so the UDP path is held to its share.
-        assert_eq!(admission.decide_kept(net_addr(1), true), Verdict::Admit);
-        for _ in 0..3 {
-            ramp.try_admit_udp().expect("a slot");
-        }
-        assert!(ramp.try_admit_udp().is_err(), "UDP is held to its share");
-        assert_eq!(admission.decide_kept(net_addr(2), true), Verdict::Admit);
-        assert_eq!(
-            admission.decide_kept(net_addr(3), true),
-            Verdict::ThrottledRamp,
-            "the window's five slots are spent"
-        );
-        pair.time.advance(Duration::from_secs(1));
-        assert_eq!(admission.decide_kept(net_addr(4), true), Verdict::Admit);
     })
 }
 
@@ -6744,10 +6622,7 @@ fn a_joiner_is_charged_from_admission_and_released_at_each_exit() {
             let pair = pair("quic-joiner-cap-exits", net.addr(1), net.addr(2), None).await;
             let cap = QuicPathPermits::new(3);
             assert!(pair.b.attach_joiner_cap(cap.clone()));
-            assert!(pair.b.enable_gateway_admission(
-                pair.time.clone(),
-                crate::transport::ramp::RestartRamp::already_over()
-            ));
+            assert!(pair.b.enable_gateway_admission(pair.time.clone()));
             let wrong_key = TransportKeypair::new();
             let dialed_key = if exit == "handshake_failed" {
                 wrong_key.public().clone()
@@ -6856,10 +6731,7 @@ fn the_join_window_counts_from_queueing() {
             let pair = pair("quic-joiner-window", net.addr(1), net.addr(2), None).await;
             let cap = QuicPathPermits::new(3);
             assert!(pair.b.attach_joiner_cap(cap.clone()));
-            assert!(pair.b.enable_gateway_admission(
-                pair.time.clone(),
-                crate::transport::ramp::RestartRamp::already_over()
-            ));
+            assert!(pair.b.enable_gateway_admission(pair.time.clone()));
             let (client_config, server_peer) = native_client_config(&pair.a, pair.b_keys.public());
             let (a, b, b_addr, time) = (
                 pair.a.clone(),
@@ -6914,10 +6786,7 @@ fn a_joiner_with_no_room_in_the_cap_is_ignored_until_one_is_released() {
         let _ = c_keys;
         let cap = QuicPathPermits::new(3);
         assert!(pair.b.attach_joiner_cap(cap.clone()));
-        assert!(pair.b.enable_gateway_admission(
-            pair.time.clone(),
-            crate::transport::ramp::RestartRamp::already_over()
-        ));
+        assert!(pair.b.enable_gateway_admission(pair.time.clone()));
         let (a_config, server_peer) = native_client_config(&pair.a, pair.b_keys.public());
         let (c_config, _) = native_client_config(&c, pair.b_keys.public());
         let (a, b, b_addr, time) = (

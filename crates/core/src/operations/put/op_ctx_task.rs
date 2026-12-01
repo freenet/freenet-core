@@ -6642,8 +6642,8 @@ where
 /// Mirrors [`start_relay_put`]'s dispatch shape (dedup via the shared
 /// `active_relay_put_txs` set, RAII inflight guard constructed before
 /// spawn, spawn), but the probe driver itself
-/// ([`drive_relay_probe`]) is much simpler: pure routing plus an
-/// `is_receiving_updates` check, never a local store. Gated by the same
+/// ([`drive_relay_probe`]) is much simpler: pure routing plus
+/// `is_receiving_updates` and `may_merge_relayed_update` checks, never a local store. Gated by the same
 /// dispatch site in `node.rs::handle_pure_network_message_v1` and by the
 /// version-gated emission at the send side
 /// (`ConnectionManager::supports_summary_first_put`) — a pre-floor peer
@@ -7016,8 +7016,12 @@ async fn drive_relay_probe(
     // which `HostingManager` tests pin to agree with `is_receiving_updates`),
     // so the source logged below always matches the decision: a lease expiring
     // during the summary await cannot log holder_found=true with no source.
+    // Also require `may_merge_relayed_update` (matching
+    // `drive_relay_probe_reconcile`): an evicted copy awaiting reclamation
+    // cannot accept the follow-up reconcile merge, so it must not claim to be
+    // a holder and short-circuit the probe.
     let receiving_source = op_manager.ring.receiving_updates_source(&key);
-    if receiving_source.is_receiving() {
+    if receiving_source.is_receiving() && op_manager.ring.may_merge_relayed_update(&key) {
         let holder_summary = op_manager
             .interest_manager
             .get_contract_summary(op_manager, &key)
@@ -11706,6 +11710,131 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drive_relay_probe_gates_holder_claim_on_may_merge_relayed_update() {
+        /// Strip `//` line comments, `/* ... */` block comments (including nested
+        /// Rust block comments), and string literals so non-code text cannot
+        /// satisfy or confuse the gate pin.
+        fn strip_comments_and_strings(src: &str) -> String {
+            let bytes = src.as_bytes();
+            let mut out = String::with_capacity(src.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i < bytes.len() && depth > 0 {
+                        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                            depth += 1;
+                            i += 2;
+                        } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    out.push(' ');
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    out.push(' ');
+                    continue;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            out
+        }
+
+        let code = strip_comments_and_strings(extract_fn_body(
+            production_source(),
+            "async fn drive_relay_probe(",
+        ));
+        let summary_pos = code
+            .find("get_contract_summary(")
+            .expect("drive_relay_probe must call get_contract_summary");
+        let before_summary = &code[..summary_pos];
+
+        // Walk backward from `get_contract_summary(` to find the directly
+        // enclosing `{` (matching any nested `{ ... }` pairs), then extract its
+        // `if <cond>` header.
+        let mut depth = 0i32;
+        let mut open_brace = None;
+        for (idx, ch) in before_summary.char_indices().rev() {
+            match ch {
+                '}' => depth += 1,
+                '{' => {
+                    if depth == 0 {
+                        open_brace = Some(idx);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let open_brace = open_brace
+            .expect("get_contract_summary must sit directly inside the holder-claim `if` block");
+        let header_slice = &before_summary[..open_brace];
+        let if_pos = header_slice
+            .rfind("if ")
+            .or_else(|| header_slice.rfind("if\n"))
+            .expect("holder-claim block enclosing get_contract_summary must be an `if`");
+        // No statement terminator may sit between that `if` and its `{`.
+        let cond_raw = header_slice[if_pos + 2..].trim();
+        assert!(
+            !cond_raw.contains(';'),
+            "expected `if <cond> {{` directly enclosing get_contract_summary, got `{cond_raw}`"
+        );
+        assert!(
+            !cond_raw.contains("||"),
+            "holder-claim `if` must not use `||`, got `{cond_raw}`"
+        );
+
+        let terms: Vec<String> = cond_raw
+            .split("&&")
+            .map(|t| t.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+            .collect();
+        for term in &terms {
+            assert!(
+                !matches!(term.as_str(), "true" | "false" | "0" | "1"),
+                "holder-claim `if` must not contain literal term `{term}` in `{cond_raw}`"
+            );
+        }
+        assert!(
+            terms.iter().any(|t| t == "receiving_source.is_receiving()"),
+            "holder-claim `if` must have exact conjunct `receiving_source.is_receiving()`, \
+             got {terms:?}"
+        );
+        assert!(
+            terms
+                .iter()
+                .any(|t| t == "op_manager.ring.may_merge_relayed_update(&key)"),
+            "holder-claim `if` must have exact conjunct \
+             `op_manager.ring.may_merge_relayed_update(&key)`, got {terms:?}"
+        );
+    }
+
     /// Pin: the probe forward decrements htl (mirroring `drive_relay_put`)
     /// and both holder-found and no-holder replies are reachable — the
     /// driver must be able to answer `ProbeResponse` with `holder_found`
@@ -13701,6 +13830,130 @@ mod relay_probe_failure_tests {
             probe_round_trip_timeout(usize::MAX, max_htl),
             probe_round_trip_timeout(max_htl, max_htl),
             "a wire-supplied HTL must not stretch the wait"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_probe_forwards_instead_of_claiming_holder_for_evicted_leased_copy() {
+        use crate::operations::route_attempt::driver_test_support::{
+            answer_summaries, op_manager_with_peers_and_store,
+        };
+
+        let label = "relay-probe-evicted-leased-copy";
+        answer_summaries(label);
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        let next_hop = peers[0].socket_addr().expect("peer address");
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(next_hop, Some(PROBE_CAPABLE_VERSION));
+
+        // Model an evicted copy whose bytes are still on disk awaiting reclamation
+        // and whose upstream lease is still live, with no cache entry and no subscribers.
+        *store.lock() = Some((key(), WrappedState::new(vec![9u8; 32])));
+        op_manager.ring.subscribe(key());
+        assert!(
+            op_manager.ring.is_subscribed(&key()),
+            "precondition: upstream lease is live"
+        );
+        assert!(
+            op_manager.ring.is_receiving_updates(&key()),
+            "precondition: lease-only copy satisfies is_receiving_updates"
+        );
+        assert!(
+            !op_manager.ring.may_merge_relayed_update(&key()),
+            "precondition: unhosted, zero-subscriber copy is not mergeable"
+        );
+
+        let sent = stub_event_loop(rx, Downstream::SendFails);
+        let tx = Transaction::new::<PutMsg>();
+        drive_relay_probe(
+            &op_manager,
+            tx,
+            key(),
+            StateSummary::from(vec![1u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream(),
+            false,
+        )
+        .await
+        .expect("answering upstream is the relay's success path");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert_eq!(
+            forwarded_htl(&sent, tx),
+            Some(RELAY_HTL - 1),
+            "relay must forward the probe downstream instead of claiming holder for a \
+             lease-only unhosted copy"
+        );
+        assert_single_no_holder("evicted leased copy", &upstream_replies(&sent, tx));
+
+        // Positive control: once the same contract is genuinely hosted (with the
+        // same live lease and on-disk state), `drive_relay_probe` must claim
+        // holder locally with `holder_found = true` and not forward downstream.
+        let _ = op_manager.ring.host_contract(
+            key(),
+            32,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(
+            op_manager.ring.may_merge_relayed_update(&key()),
+            "precondition: hosted copy is mergeable"
+        );
+        let tx_hosted = Transaction::new::<PutMsg>();
+        drive_relay_probe(
+            &op_manager,
+            tx_hosted,
+            key(),
+            StateSummary::from(vec![1u8; 16]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream(),
+            false,
+        )
+        .await
+        .expect("answering upstream as holder is the relay's success path");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert_eq!(
+            forwarded_htl(&sent, tx_hosted),
+            None,
+            "a hosted, leased holder must answer directly without forwarding downstream"
+        );
+        let hosted_replies = upstream_replies(&sent, tx_hosted);
+        assert_eq!(
+            hosted_replies.len(),
+            1,
+            "hosted holder must send one ProbeResponse upstream, got {hosted_replies:?}"
+        );
+        let PutMsg::ProbeResponse {
+            holder_found,
+            hop_count,
+            holder_summary,
+            ..
+        } = &hosted_replies[0]
+        else {
+            panic!(
+                "expected ProbeResponse from local holder, got {:?}",
+                hosted_replies[0]
+            );
+        };
+        assert!(
+            *holder_found,
+            "hosted, leased holder must report holder_found = true"
+        );
+        assert_eq!(
+            *hop_count,
+            op_manager.ring.max_hops_to_live.saturating_sub(RELAY_HTL),
+            "local holder answers at this relay's hop_count (max_htl - htl)"
+        );
+        assert_eq!(
+            holder_summary.as_ref(),
+            Some(&StateSummary::from(vec![9u8; 32])),
+            "holder_summary must come from the local summary query"
         );
     }
 }

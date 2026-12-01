@@ -108,18 +108,11 @@ pub(super) fn encode_version(version: (u8, u8, u16)) -> [u8; 8] {
     encode_version_from(PROTOC_VERSION, version)
 }
 
-fn encode_version_from(base: [u8; 8], (major, minor, patch): (u8, u8, u16)) -> [u8; 8] {
-    if base[7] == FORMAT_CROSS_SERIES {
-        let floor = parse_version_bytes(&base)
-            .min_compatible
-            .expect("format 2 always carries a floor");
-        return encode_wire((major, minor, patch), floor);
-    }
-    let mut bytes = base;
-    bytes[1] = major;
-    bytes[2] = minor;
-    bytes[3..5].copy_from_slice(&patch.to_be_bytes());
-    bytes
+fn encode_version_from(base: [u8; 8], version: (u8, u8, u16)) -> [u8; 8] {
+    let floor = parse_version_bytes(&base)
+        .min_compatible
+        .expect("new-format base always carries a floor");
+    encode_wire(version, floor)
 }
 
 /// Parse "X.Y.Z" or "X.Y.Z-prerelease" into (major, minor, patch as u16).
@@ -554,15 +547,17 @@ mod tests {
     #[test]
     fn encode_version_keeps_min_compatible_and_round_trips() {
         let ours = parse_version_bytes(&PROTOC_VERSION);
-        let older = parse_version_bytes(&encode_version((0, 2, 148)));
-        assert_eq!(older.version, (0, 2, 148));
-        assert_eq!(older.min_compatible, ours.min_compatible);
+        let at_floor = parse_version_bytes(&encode_version(OWN_FLOOR));
+        assert_eq!(at_floor.version, OWN_FLOOR);
+        assert_eq!(at_floor.min_compatible, ours.min_compatible);
         assert_eq!(encode_version(ours.version), PROTOC_VERSION);
+        let high_patch = (OWN_VERSION.0, OWN_VERSION.1, OWN_VERSION.2.max(300));
+        let encoded_high = parse_version_bytes(&encode_version(high_patch));
         assert_eq!(
-            parse_version_bytes(&encode_version((0, 2, 300))).version,
-            (0, 2, 300),
+            encoded_high.version, high_patch,
             "a patch above 255 uses both bytes"
         );
+        assert_eq!(encoded_high.min_compatible, ours.min_compatible);
     }
 
     #[test]
@@ -581,9 +576,15 @@ mod tests {
             PROTOC_VERSION[0], NEW_FORMAT_MARKER,
             "byte 0 must be 0xFF marker"
         );
+        let expected_format = if (OWN_VERSION.0, OWN_VERSION.1) == (OWN_FLOOR.0, OWN_FLOOR.1) {
+            FORMAT_VERSION
+        } else {
+            FORMAT_CROSS_SERIES
+        };
         assert_eq!(
-            PROTOC_VERSION[7], FORMAT_VERSION,
-            "byte 7 must be format version"
+            PROTOC_VERSION[7], expected_format,
+            "byte 7 must match the series relationship between OWN_VERSION ({OWN_VERSION:?}) \
+             and OWN_FLOOR ({OWN_FLOOR:?})"
         );
     }
 
@@ -804,7 +805,9 @@ mod tests {
         }
     }
 
-    /// Same-series floors keep emitting today's exact bytes (format 1).
+    /// Same-series floors keep emitting today's exact bytes (format 1), and
+    /// `PROTOC_VERSION` selects format 1 or 2 strictly by whether `OWN_FLOOR`
+    /// shares `OWN_VERSION`'s major.minor series.
     #[test]
     fn same_series_floor_bytes_are_frozen() {
         assert_eq!(
@@ -815,9 +818,14 @@ mod tests {
             encode_new_format("0.2.300", "0.2.256"),
             [0xFF, 0, 2, 1, 44, 1, 0, 1]
         );
+        let expected_format = if (OWN_VERSION.0, OWN_VERSION.1) == (OWN_FLOOR.0, OWN_FLOOR.1) {
+            FORMAT_VERSION
+        } else {
+            FORMAT_CROSS_SERIES
+        };
         assert_eq!(
-            PROTOC_VERSION[7], 1,
-            "this release must not change the wire format"
+            PROTOC_VERSION[7], expected_format,
+            "same-series builds must stay on format 1; cross-series builds must use format 2"
         );
     }
 
@@ -894,6 +902,54 @@ mod tests {
         assert!(check_floor((0, 200, 60000), (0, 200, 59999)).is_ok());
     }
 
+    /// `build.rs` uses `check_build_floor` so a cross-series build (such as
+    /// `1.0.0`) cannot ship with a floor below `0.2.157`, the first release
+    /// that decodes wire format 2.
+    #[test]
+    fn check_build_floor_boundaries() {
+        use version_floor::{FORMAT_2_BRIDGE_MIN_FLOOR, check_build_floor};
+
+        assert_eq!(FORMAT_2_BRIDGE_MIN_FLOOR, (0, 2, 157));
+        // Same-series builds below the bridge stay valid (they emit format 1).
+        assert!(check_build_floor((0, 2, 170), (0, 2, 122)).is_ok());
+        assert!(check_build_floor((0, 2, 156), (0, 2, 122)).is_ok());
+        assert!(check_build_floor((1, 0, 0), (1, 0, 0)).is_ok());
+        // Cross-series builds below 0.2.157 are rejected.
+        let err = check_build_floor((1, 0, 0), (0, 2, 122)).unwrap_err();
+        assert!(err.contains("0.2.157"), "unexpected error: {err}");
+        assert!(check_build_floor((1, 0, 0), (0, 2, 156)).is_err());
+        assert!(check_build_floor((0, 3, 0), (0, 2, 156)).is_err());
+        assert!(check_build_floor((1, 0, 0), (0, 1, 200)).is_err());
+        assert!(check_build_floor((1, 0, 0), (0, 1, 255)).is_err());
+        // Cross-series builds at or above 0.2.157 are accepted when representable.
+        assert!(check_build_floor((1, 0, 0), (0, 2, 157)).is_ok());
+        assert!(check_build_floor((1, 0, 0), (0, 2, 255)).is_ok());
+        assert!(check_build_floor((1, 0, 0), (0, 3, 0)).is_ok());
+        assert!(check_build_floor((0, 3, 0), (0, 2, 157)).is_ok());
+        assert!(check_build_floor((2, 0, 0), (1, 0, 0)).is_ok());
+        // Wire-format representability errors still propagate with their own messages.
+        assert!(
+            check_build_floor((1, 0, 0), (1, 0, 1))
+                .unwrap_err()
+                .contains("must not exceed")
+        );
+        assert!(
+            check_build_floor((1, 0, 0), (0, 2, 256))
+                .unwrap_err()
+                .contains("patch < 256")
+        );
+        assert!(
+            check_build_floor((1, 0, 0), (0, 64, 0))
+                .unwrap_err()
+                .contains("minor < 64")
+        );
+        assert!(
+            check_build_floor((2, 0, 0), (0, 2, 157))
+                .unwrap_err()
+                .contains("at most one below")
+        );
+    }
+
     /// A future format byte (3+) with the high bit set is read as format 1:
     /// a floor above any real patch, so today's binaries reject it as
     /// "requires newer" rather than accept it.
@@ -905,17 +961,61 @@ mod tests {
         assert!(remote_requires_newer_than_us(&local, &b));
     }
 
-    /// `encode_version` keeps the floor when the base bytes are format 2, and
-    /// rejects an override below the floor instead of emitting a bad floor.
+    /// `encode_version_from` preserves the floor across both format-1 and
+    /// format-2 bases, switches wire format automatically when crossing series,
+    /// and panics on out-of-range overrides instead of emitting invalid bytes.
     #[test]
     fn encode_version_preserves_cross_series_floor() {
-        let base = encode_wire((1, 0, 0), (0, 2, 158));
-        let b = encode_version_from(base, (0, 2, 160));
-        assert_eq!(parse_version_bytes(&b).version, (0, 2, 160));
-        assert_eq!(parse_version_bytes(&b).min_compatible, Some((0, 2, 158)));
-        let at = encode_version_from(base, (0, 2, 158));
-        assert_eq!(parse_version_bytes(&at).min_compatible, Some((0, 2, 158)));
-        assert!(std::panic::catch_unwind(|| encode_version_from(base, (0, 2, 157))).is_err());
+        let base_v2 = encode_wire((1, 0, 0), (0, 2, 158));
+        let same_as_floor = encode_version_from(base_v2, (0, 2, 160));
+        assert_eq!(same_as_floor[7], FORMAT_VERSION);
+        assert_eq!(parse_version_bytes(&same_as_floor).version, (0, 2, 160));
+        assert_eq!(
+            parse_version_bytes(&same_as_floor).min_compatible,
+            Some((0, 2, 158))
+        );
+        let at_floor = encode_version_from(base_v2, (0, 2, 158));
+        assert_eq!(at_floor[7], FORMAT_VERSION);
+        assert_eq!(
+            parse_version_bytes(&at_floor).min_compatible,
+            Some((0, 2, 158))
+        );
+        let higher_v2 = encode_version_from(base_v2, (1, 0, 5));
+        assert_eq!(higher_v2[7], FORMAT_CROSS_SERIES);
+        assert_eq!(parse_version_bytes(&higher_v2).version, (1, 0, 5));
+        assert_eq!(
+            parse_version_bytes(&higher_v2).min_compatible,
+            Some((0, 2, 158))
+        );
+        // Below floor or two majors above floor must panic.
+        assert!(std::panic::catch_unwind(|| encode_version_from(base_v2, (0, 2, 157))).is_err());
+        assert!(std::panic::catch_unwind(|| encode_version_from(base_v2, (2, 0, 0))).is_err());
+
+        // Format-1 base must also validate via `check_floor` and switch to
+        // format 2 when the requested version is in a newer series.
+        let base_v1 = encode_wire((0, 2, 170), (0, 2, 122));
+        let same_series = encode_version_from(base_v1, (0, 2, 150));
+        assert_eq!(same_series[7], FORMAT_VERSION);
+        assert_eq!(parse_version_bytes(&same_series).version, (0, 2, 150));
+        assert_eq!(
+            parse_version_bytes(&same_series).min_compatible,
+            Some((0, 2, 122))
+        );
+        let promoted = encode_version_from(base_v1, (1, 0, 0));
+        assert_eq!(promoted[7], FORMAT_CROSS_SERIES);
+        assert_eq!(parse_version_bytes(&promoted).version, (1, 0, 0));
+        assert_eq!(
+            parse_version_bytes(&promoted).min_compatible,
+            Some((0, 2, 122))
+        );
+        assert!(std::panic::catch_unwind(|| encode_version_from(base_v1, (0, 2, 121))).is_err());
+        assert!(std::panic::catch_unwind(|| encode_version_from(base_v1, (2, 0, 0))).is_err());
+
+        // A format-1 base whose floor patch >= 256 cannot cross series.
+        let high_patch_floor = encode_wire((0, 2, 300), (0, 2, 256));
+        assert!(
+            std::panic::catch_unwind(|| encode_version_from(high_patch_floor, (1, 0, 0))).is_err()
+        );
     }
 
     /// Legacy format 1 and bridge format 2 interoperate in every direction
@@ -1425,11 +1525,11 @@ async fn test_try_send_nat_traversal_never_blocks_when_full() {
 
 #[test]
 fn test_gateway_connection_rate_limiter() {
-    use super::GatewayConnectionRateLimiter;
-    use crate::simulation::VirtualTime;
-    use crate::transport::ramp::{
+    use super::{
         GW_RAMP_PHASE1_DURATION, GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_DURATION, GW_RAMP_PHASE2_RATE,
+        GatewayConnectionRateLimiter,
     };
+    use crate::simulation::VirtualTime;
     use std::time::Duration;
 
     let time = VirtualTime::new();
@@ -1506,18 +1606,16 @@ fn test_gateway_connection_rate_limiter() {
 /// real-driven half, pure-real fails the virtual-driven half.
 #[test]
 fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
-    use super::GatewayConnectionRateLimiter;
+    use super::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE, GatewayConnectionRateLimiter};
     use crate::simulation::VirtualTime;
-    use crate::transport::ramp::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE};
     use std::time::Duration;
 
     // Drives the ramp through phase 1 -> reset -> phase 2 by advancing only the
     // named clock, asserting the OTHER clock staying frozen does not matter.
-    fn drive(advance: impl Fn(&VirtualTime, &VirtualTime, &mut GatewayConnectionRateLimiter)) {
+    fn drive(advance: impl Fn(&mut GatewayConnectionRateLimiter<VirtualTime>)) {
         let real = VirtualTime::new();
         let virtual_clock = VirtualTime::new();
-        let mut limiter =
-            GatewayConnectionRateLimiter::new(real.clone(), Some(virtual_clock.clone()));
+        let mut limiter = GatewayConnectionRateLimiter::new(real, Some(virtual_clock));
         // Phase 1: exactly GW_RAMP_PHASE1_RATE admits, then throttled.
         for _ in 0..GW_RAMP_PHASE1_RATE {
             assert!(limiter.try_accept(), "phase 1 admits within rate");
@@ -1526,22 +1624,22 @@ fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
             !limiter.try_accept(),
             "phase 1 rate exhausted (no clock advanced)"
         );
-        advance(&real, &virtual_clock, &mut limiter);
+        advance(&mut limiter);
     }
 
     // Helpers to advance one clock of the limiter under test.
-    fn adv_virtual(v: &VirtualTime, d: Duration) {
-        v.advance(d);
+    fn adv_virtual(l: &mut GatewayConnectionRateLimiter<VirtualTime>, d: Duration) {
+        l.virtual_clock.as_ref().unwrap().advance(d);
     }
-    fn adv_real(r: &VirtualTime, d: Duration) {
-        r.advance(d);
+    fn adv_real(l: &mut GatewayConnectionRateLimiter<VirtualTime>, d: Duration) {
+        l.time_source.advance(d);
     }
 
     // Virtual-time-driven: advancing ONLY the virtual clock ramps the limiter.
-    drive(|_, v, l| {
-        adv_virtual(v, Duration::from_millis(1001));
+    drive(|l| {
+        adv_virtual(l, Duration::from_millis(1001));
         assert!(l.try_accept(), "virtual-clock advance resets the window");
-        adv_virtual(v, Duration::from_secs(31));
+        adv_virtual(l, Duration::from_secs(31));
         assert_eq!(
             l.current_rate_limit(),
             Some(GW_RAMP_PHASE2_RATE),
@@ -1551,10 +1649,10 @@ fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
 
     // Real-time-driven (the case that regressed under a virtual-only clock):
     // advancing ONLY the real clock, with the virtual clock frozen, ramps it too.
-    drive(|r, _, l| {
-        adv_real(r, Duration::from_millis(1001));
+    drive(|l| {
+        adv_real(l, Duration::from_millis(1001));
         assert!(l.try_accept(), "real-clock advance resets the window");
-        adv_real(r, Duration::from_secs(31));
+        adv_real(l, Duration::from_secs(31));
         assert_eq!(
             l.current_rate_limit(),
             Some(GW_RAMP_PHASE2_RATE),
@@ -1566,9 +1664,9 @@ fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
     // effective elapsed at max(20s, 20s) = 20s, still phase 1. A sum would reach
     // 40s and report phase 2, a min would report phase 1 only because one term is
     // frozen — this both-clocks case distinguishes max from sum.
-    drive(|r, v, l| {
-        adv_real(r, Duration::from_secs(20));
-        adv_virtual(v, Duration::from_secs(20));
+    drive(|l| {
+        adv_real(l, Duration::from_secs(20));
+        adv_virtual(l, Duration::from_secs(20));
         assert_eq!(
             l.current_rate_limit(),
             Some(GW_RAMP_PHASE1_RATE),

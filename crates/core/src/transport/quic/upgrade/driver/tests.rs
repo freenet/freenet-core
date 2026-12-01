@@ -2314,10 +2314,7 @@ fn a_gateway_join_through_the_hub_dials_as_the_client() {
                 crate::transport::quic::upgrade::policy::QuicPathPermits::new(64)
             )
         );
-        assert!(rig.theirs.enable_gateway_admission(
-            rig.time.clone(),
-            crate::transport::ramp::RestartRamp::already_over()
-        ));
+        assert!(rig.theirs.enable_gateway_admission(rig.time.clone()));
         let (theirs, time) = (rig.theirs.clone(), h.time());
         let gateway = tokio::spawn(async move {
             match theirs.accept_attempt().await {
@@ -2370,10 +2367,7 @@ fn a_completed_gateway_join_is_handed_to_the_node_with_its_charge() {
         let rig = RetryRig::of(&h);
         let permits = QuicPathPermits::new(64);
         assert!(rig.theirs.attach_joiner_cap(permits.clone()));
-        assert!(rig.theirs.enable_gateway_admission(
-            rig.time.clone(),
-            crate::transport::ramp::RestartRamp::already_over()
-        ));
+        assert!(rig.theirs.enable_gateway_admission(rig.time.clone()));
         // `rig.ours` joins `rig.theirs` natively, with a fresh punch budget
         // each time (one budget charges each destination); the gateway's half
         // of the join comes back for the test to hand off, with the joiner's

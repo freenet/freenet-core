@@ -3831,16 +3831,20 @@ impl Ring {
                 }
             }
 
-            // Clean up local subscription state for each expired contract.
+            // Clean up local interest and reclaim disk state for each expired contract.
             // Note: under the subscriber-primary ordering (#4642, invariant 3) a
             // contract with subscribers is ordered LAST but NOT hard-pinned, so
             // `sweep_expired_hosting()` CAN shed a still-in-use contract as a last
-            // resort — and when it does, it has already torn down that contract's
+            // resort, and when it does it has already torn down that contract's
             // subscription state (downstream + client subscriptions + upstream
-            // lease) so `contract_in_use` is false before we reclaim it. The
-            // `ring.unsubscribe(&key)` below is therefore a belt-and-suspenders
-            // no-op for those (its lease is already gone) and, for a
-            // zero-subscriber eviction, drops any lingering upstream lease.
+            // lease) so `contract_in_use` is false before we reclaim it. For
+            // zero-subscriber evictions, `HostingManager` already dropped any
+            // pre-eviction upstream lease atomically under `hosting_cache.write()`
+            // before returning. Do NOT call `ring.unsubscribe(&key)` again here:
+            // any lease present after `sweep_expired_get_subscriptions()` returned
+            // belongs to a concurrent post-eviction re-subscribe (which may be
+            // lease-only before `add_client_subscription` or `host_contract` runs)
+            // and must be preserved for `retract_advertisement_for_evicted_contract`.
             // The `expected_generation` snapshot is captured atomically with
             // the eviction decision in `HostingCache::record_access` /
             // `sweep_expired`; it is re-checked at deletion time by
@@ -3857,7 +3861,6 @@ impl Ring {
             // subscribed contracts are sweep-evictable under invariant 3.
             let mut removed_contracts = Vec::new();
             for (key, expected_generation) in expired {
-                ring.unsubscribe(&key);
                 tracing::info!(
                     %key,
                     "Cleaned up expired hosting subscription from local state"
@@ -8801,6 +8804,13 @@ mod k_closest_source_tests {
             retract < broadcast,
             "retract before broadcasting lost interest"
         );
+        // Pre-eviction leases are dropped inside HostingManager under the
+        // hosting-cache write lock; calling `ring.unsubscribe(` again after
+        // the sweep returns can wipe a concurrent lease-only re-subscribe.
+        assert!(
+            !code.contains("ring.unsubscribe("),
+            "sweep_get_subscription_cache must not call ring.unsubscribe after the sweep returns"
+        );
     }
 
     /// #5647: the periodic hosting sweep must re-read the memory limit and
@@ -12803,18 +12813,15 @@ mod cost_pressure_seam_tests {
         retracted
     }
 
-    /// Run the maintenance loop's post-sweep step for one sweep result, in the
-    /// same order as `Ring::sweep_get_subscription_cache`: drop the upstream lease
-    /// for each expired key, THEN reclaim it. The order is load-bearing now that
-    /// the retraction treats a live lease as "still a host" — a helper that
-    /// skipped the unsubscribe would suppress the very retraction under test and
-    /// pass for the wrong reason.
+    /// Run the maintenance loop's post-sweep reclamation step for one sweep
+    /// result, mirroring `Ring::sweep_get_subscription_cache`. `HostingManager`
+    /// already drops pre-eviction leases atomically during the sweep, so this
+    /// helper must not call `ring.unsubscribe` manually.
     fn reclaim_swept(
         op_manager: &crate::node::OpManager,
         swept: crate::ring::hosting::HostingSweepResult,
     ) {
         for (key, expected_generation) in swept.expired {
-            op_manager.ring.unsubscribe(&key);
             crate::operations::reclaim_evicted_contract(op_manager, key, expected_generation);
         }
     }
@@ -13036,6 +13043,71 @@ mod cost_pressure_seam_tests {
             op_manager.neighbor_hosting.is_hosted_locally(&resubscribed),
             "a contract holding a live upstream lease keeps its advertisement — it \
              is in the update mesh, so it is a host under invariant 1"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn insert_eviction_retracts_advertisement_for_leased_zero_subscriber_victim() {
+        let mut fixture = seam_fixture("insert-eviction-retraction").await;
+        let op_manager = fixture.op_manager.clone();
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:14103".parse().unwrap());
+        let ring = &op_manager.ring;
+
+        let budget = ring.hosting_manager.hosting_cache_stats().budget_bytes;
+        let half_plus_one = budget / 2 + 1;
+        let victim = seam_key(20);
+        let trigger = seam_key(21);
+
+        let _ = ring.host_contract(
+            victim,
+            half_plus_one,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+        ring.subscribe(victim);
+        op_manager.neighbor_hosting.on_contract_hosted(&victim);
+        assert!(ring.is_hosting_contract(&victim));
+        assert!(ring.is_subscribed(&victim));
+        assert!(!ring.contract_in_use(&victim));
+        assert!(op_manager.neighbor_hosting.is_hosted_locally(&victim));
+
+        let _ = drain_retracted_ids(&mut fixture);
+
+        // Insert a second contract over budget so `host_contract` evicts `victim`.
+        let res = ring.host_contract(
+            trigger,
+            half_plus_one,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        let evicted_gen = res
+            .evicted
+            .iter()
+            .find_map(|(k, g)| (*k == victim).then_some(*g))
+            .expect("host_contract must evict the zero-subscriber victim");
+        assert!(
+            !ring.is_hosting_contract(&victim),
+            "victim must leave the hosting cache on insert eviction"
+        );
+        assert!(
+            !ring.is_subscribed(&victim),
+            "insert eviction must drop the zero-subscriber victim's lease"
+        );
+
+        crate::operations::reclaim_evicted_contract(&op_manager, victim, evicted_gen);
+
+        let retracted = drain_retracted_ids(&mut fixture);
+        assert!(
+            retracted.contains(victim.id()),
+            "insert eviction + reclaim_evicted_contract must immediately retract the \
+             advertisement for a leased zero-subscriber victim; got {retracted:?}"
+        );
+        assert!(
+            !op_manager.neighbor_hosting.is_hosted_locally(&victim),
+            "evicted victim must leave neighbor_hosting local advertisements"
         );
     }
 
