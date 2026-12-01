@@ -236,8 +236,11 @@ impl DeltaIncompat {
                 if self.sends_size.load(Ordering::Relaxed) >= MAX_TRACKED_DELTA_SENDS {
                     return;
                 }
-                e.insert(attr);
+                // Increment while holding the VacantEntry shard lock (matching
+                // `note_failure`) so concurrent `cleanup()` cannot observe the
+                // inserted entry before `sends_size` accounts for it.
                 self.sends_size.fetch_add(1, Ordering::Relaxed);
+                e.insert(attr);
             }
         }
     }
@@ -727,32 +730,52 @@ mod tests {
 
     /// Streamed delta attribution survives `cleanup()` and pre-FIN rejections
     /// across slow (> 60s) transfers bounded by `transfer_timeout`, refreshes
-    /// cleanly on delivery without re-arming a consumed entry, and clears its
-    /// pending deadline on drop so `cleanup()` reaps it.
+    /// `sent_at` and clears `pending_until` on delivery without re-arming a
+    /// consumed entry, and clears `pending_until` on drop or timeout expiry so
+    /// `cleanup()` reaps the map and `sends_size`.
     #[test]
     fn streamed_delta_attribution_survives_slow_transfer_and_cleanup() {
         let (ts, memo) = setup();
         let c = contract(11);
         let p_slow = peer(7001);
-        let p_pre_fin = peer(7002);
-        let p_drop = peer(7003);
+        let p_fast_deliver = peer(7002);
+        let p_pre_fin = peer(7003);
+        let p_drop = peer(7004);
+        let p_abandoned = peer(7005);
 
         // 1. Slow stream (> 60s transfer) with cleanup() firing mid-transfer:
-        //    dispatched at t=0 (180s timeout), cleanup at t=70s keeps entry,
-        //    delivered at t=100s (fresh 60s window), rejected at t=140s -> attributed.
-        memo.record_delta_stream_dispatched(c, p_slow, Duration::from_secs(180));
+        //    dispatched at t=0 (120s timeout), cleanup at t=70s keeps entry,
+        //    delivered at t=100s (refreshes sent_at to t=100s), rejected at
+        //    t=140s (> 120s original timeout, <= 100s + 60s) -> attributed.
+        //    Fails if finish_delta_stream(..., true) does not refresh sent_at.
+        memo.record_delta_stream_dispatched(c, p_slow, Duration::from_secs(120));
         ts.advance_time(Duration::from_secs(70));
         memo.cleanup();
+        assert_eq!(memo.recent_delta_sends.len(), 1);
         ts.advance_time(Duration::from_secs(30));
         memo.finish_delta_stream(c, p_slow, true);
         ts.advance_time(Duration::from_secs(40));
         assert!(
             memo.note_resync_request(c, p_slow),
-            "slow streamed delta (>60s with mid-transfer cleanup) must still attribute after delivery"
+            "slow streamed delta (>60s with mid-transfer cleanup) must still attribute past original transfer_timeout after delivery"
         );
+        assert_eq!(memo.sends_size.load(Ordering::Relaxed), 0);
 
-        // 2. Slow stream where receiver rejects at t=90s BEFORE FIN ACK arrives:
-        //    cleanup at t=70s keeps entry, pre-FIN rejection consumes it at t=90s,
+        // 2. Delivered stream clears pending_until: dispatched with 180s timeout,
+        //    delivered at +10s, then 61s later (+71s < 180s) cleanup() must reap it.
+        memo.record_delta_stream_dispatched(c, p_fast_deliver, Duration::from_secs(180));
+        ts.advance_time(Duration::from_secs(10));
+        memo.finish_delta_stream(c, p_fast_deliver, true);
+        ts.advance_time(DELTA_ATTRIBUTION_WINDOW + Duration::from_secs(1));
+        memo.cleanup();
+        assert!(
+            memo.recent_delta_sends.is_empty(),
+            "delivered stream must clear pending_until so it expires after DELTA_ATTRIBUTION_WINDOW"
+        );
+        assert_eq!(memo.sends_size.load(Ordering::Relaxed), 0);
+
+        // 3. Slow stream where receiver rejects BEFORE FIN ACK arrives:
+        //    cleanup at +70s keeps entry, pre-FIN rejection consumes it at +90s,
         //    and finish_delta_stream on delivery does NOT re-arm it.
         memo.record_delta_stream_dispatched(c, p_pre_fin, Duration::from_secs(180));
         ts.advance_time(Duration::from_secs(70));
@@ -767,15 +790,28 @@ mod tests {
             !memo.note_resync_request(c, p_pre_fin),
             "finish_delta_stream must not re-arm an already-consumed attribution"
         );
+        assert_eq!(memo.sends_size.load(Ordering::Relaxed), 0);
 
-        // 3. Dropped stream clears pending_until so cleanup() reaps past 60s.
+        // 4. Dropped stream clears pending_until so cleanup() reaps past 60s.
         memo.record_delta_stream_dispatched(c, p_drop, Duration::from_secs(180));
         ts.advance_time(Duration::from_secs(70));
         memo.finish_delta_stream(c, p_drop, false);
         memo.cleanup();
         assert!(
-            !memo.note_resync_request(c, p_drop),
+            memo.recent_delta_sends.is_empty(),
             "dropped stream attribution older than DELTA_ATTRIBUTION_WINDOW must be swept by cleanup"
         );
+        assert_eq!(memo.sends_size.load(Ordering::Relaxed), 0);
+        assert!(!memo.note_resync_request(c, p_drop));
+
+        // 5. Unfinished/abandoned stream is bounded by transfer_timeout and reaped once past it.
+        memo.record_delta_stream_dispatched(c, p_abandoned, Duration::from_secs(120));
+        ts.advance_time(Duration::from_secs(121));
+        memo.cleanup();
+        assert!(
+            memo.recent_delta_sends.is_empty(),
+            "unfinished stream attribution must be reaped once transfer_timeout elapses"
+        );
+        assert_eq!(memo.sends_size.load(Ordering::Relaxed), 0);
     }
 }

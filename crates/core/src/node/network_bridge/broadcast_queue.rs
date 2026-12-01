@@ -8045,8 +8045,8 @@ mod tests {
                 .rfind("if sent_delta {")
                 .unwrap_or_else(|| panic!("{method} must be preceded by `if sent_delta {{`"));
             assert!(
-                call_pos - gate_pos < 200,
-                "{method} must sit directly inside an `if sent_delta {{` guard"
+                call_pos - gate_pos < 200 && !body[gate_pos..call_pos].contains('}'),
+                "{method} must sit directly inside an unclosed `if sent_delta {{` guard"
             );
         }
     }
