@@ -987,6 +987,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Test install.ps1 (Windows PowerShell 5.1)
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1
+
+      - name: Test install.ps1 (PowerShell 7)
+        shell: cmd
+        run: pwsh -NoProfile -File scripts/test-install-ps1.ps1
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
