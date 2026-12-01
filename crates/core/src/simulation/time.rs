@@ -322,18 +322,14 @@ impl WakeupQueue {
         }
     }
 
-    /// Records `waker` for `id` if it is still pending, and says whether it
-    /// is.
-    fn register_waker(&mut self, id: WakeupId, waker: &Waker) -> bool {
-        match self.live.get_mut(&id) {
-            Some(slot) => {
-                match slot {
-                    Some(existing) if existing.will_wake(waker) => {}
-                    Some(_) | None => *slot = Some(waker.clone()),
-                }
-                true
-            }
-            None => false,
+    /// Records `waker` for `id` if it is still pending. `None` if it is not;
+    /// otherwise the waker it replaced, if any, for the caller to drop after
+    /// releasing the lock (a waker's drop can run arbitrary code).
+    fn register_waker(&mut self, id: WakeupId, waker: &Waker) -> Option<Option<Waker>> {
+        let slot = self.live.get_mut(&id)?;
+        match slot {
+            Some(existing) if existing.will_wake(waker) => Some(None),
+            Some(_) | None => Some(std::mem::replace(slot, Some(waker.clone()))),
         }
     }
 
@@ -513,11 +509,13 @@ impl VirtualTime {
     /// Registers a waker for a wakeup ID.
     #[allow(dead_code)]
     fn register_waker(&self, id: WakeupId, waker: Waker) {
-        self.state
+        let replaced = self
+            .state
             .pending_wakeups
             .lock()
             .unwrap()
             .register_waker(id, &waker);
+        drop(replaced);
     }
 
     /// Checks if a wakeup has been triggered (no longer pending).
@@ -668,16 +666,19 @@ impl Future for VirtualSleep {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // The check and the waker registration are one step under the one
         // lock, so advance_to() cannot run between them and miss the waker.
-        if self
+        // A replaced waker is dropped after the lock is released.
+        let registered = self
             .state
             .pending_wakeups
             .lock()
             .unwrap()
-            .register_waker(self.id, cx.waker())
-        {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
+            .register_waker(self.id, cx.waker());
+        match registered {
+            Some(replaced) => {
+                drop(replaced);
+                Poll::Pending
+            }
+            None => Poll::Ready(()),
         }
     }
 }
@@ -847,6 +848,65 @@ mod tests {
             .values()
             .filter(|waker| waker.is_some())
             .count()
+    }
+
+    /// A sleep re-polled with a different waker wakes the LATEST waker when
+    /// it fires, not the one it was first polled with: a task that moved (or
+    /// a select that re-polled through another context) must not be left
+    /// waiting. Keeping the stale waker would pass every other test and show
+    /// only as a simulation that hangs.
+    #[test]
+    fn a_repolled_sleep_wakes_the_latest_waker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let vt = VirtualTime::new();
+        let first = Arc::new(Count(AtomicUsize::new(0)));
+        let second = Arc::new(Count(AtomicUsize::new(0)));
+        let waker_a = Waker::from(first.clone());
+        let waker_b = Waker::from(second.clone());
+        for cancelable in [false, true] {
+            // Made per round: the first round's advance would fire a sleep
+            // made before it.
+            let mut sleep = if cancelable {
+                vt.sleep_cancelable(Duration::from_secs(1))
+            } else {
+                vt.sleep(Duration::from_secs(1))
+            };
+            assert!(
+                sleep
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker_a))
+                    .is_pending()
+            );
+            assert!(
+                sleep
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker_b))
+                    .is_pending()
+            );
+            vt.advance(Duration::from_secs(1));
+            assert!(
+                sleep
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker_b))
+                    .is_ready()
+            );
+        }
+        assert_eq!(
+            second.0.load(Ordering::SeqCst),
+            2,
+            "B, the latest waker, is woken"
+        );
+        assert_eq!(
+            first.0.load(Ordering::SeqCst),
+            0,
+            "A, the replaced waker, is not"
+        );
     }
 
     /// Cancelling sleeps does not disturb the ones left: they fire in
