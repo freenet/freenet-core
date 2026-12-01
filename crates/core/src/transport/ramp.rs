@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(udp_share(5), 3);
         assert_eq!(udp_share(20), 10);
         let (now, ramp) = ramp();
-        let _ = ramp.try_admit_native();
+        ramp.try_admit_native().ok();
         let (mut at_30s, mut at_120s, mut udp) = (0, 0, 0u64);
         for tick in 1..=1250u64 {
             now.store(tick * SECOND / 10, Ordering::Relaxed);
@@ -283,7 +283,7 @@ mod tests {
             }
             // A native join asks once a second, taking a slot when one is left.
             if tick % 10 == 0 {
-                let _ = ramp.try_admit_native();
+                ramp.try_admit_native().ok();
             }
             for _ in 0..40 {
                 if ramp.try_admit_udp().is_ok() {
