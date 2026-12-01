@@ -480,12 +480,12 @@ pub(super) async fn bind_udp_listener<S: Socket>(
     }
 
     // Native joins carry application data at once, which `shadow` promises to
-    // keep on UDP, so only a node whose configured mode is `prefer` admits
-    // them (a shadow or off node is never native-ready, gateway joins included).
+    // keep on UDP, and respect `quic-max-paths` and the crash-loop breaker.
+    // Only a node whose policy allows native connections admits them.
     let admits_native = config
         .quic_policy
         .as_ref()
-        .is_some_and(|policy| policy.mode() == super::quic::QuicMode::Prefer);
+        .is_some_and(|policy| policy.allows_native());
     // Gateway admission of native joins from sources nobody named (#5940
     // A7b), on the endpoint's clock. On for every gateway since the floor
     // release (`admission::enabled_at`; a test can turn it off or on for one
@@ -552,17 +552,17 @@ pub(super) async fn bind_udp_listener<S: Socket>(
 }
 
 /// Admit native joins from sources nobody named on `endpoint`, on the
-/// endpoint's clock, when this gateway does (`quic::admission`) and its mode is
-/// `prefer` (`prefer`): native joins carry application data, which `shadow`
-/// keeps on UDP.
+/// endpoint's clock, when this gateway does (`quic::admission`) and its policy
+/// allows native connections (`allows_native`: `prefer` mode,
+/// `quic-max-paths > 0`, and unsuppressed breaker).
 fn admit_native_joins_if_on(
     endpoint: Option<&super::quic::QuicEndpoint>,
     is_gateway: bool,
-    prefer: bool,
+    allows_native: bool,
     bind_addr: SocketAddr,
     quic_virtual_time: Option<VirtualTime>,
 ) {
-    if let Some(endpoint) = endpoint.filter(|_| prefer) {
+    if let Some(endpoint) = endpoint.filter(|_| allows_native) {
         if super::quic::admission::enabled_at(is_gateway, bind_addr) {
             let enabled = match quic_virtual_time {
                 Some(time) => endpoint.enable_gateway_admission(time),
@@ -584,7 +584,7 @@ fn endpoint_rebuilder<S: Socket>(
     bind_addr: SocketAddr,
     keypair: TransportKeypair,
     is_gateway: bool,
-    prefer: bool,
+    allows_native: bool,
     settings: super::quic::QuicSettings,
     quic_virtual_time: Option<VirtualTime>,
 ) -> super::quic::rebuild::EndpointFactory {
@@ -612,7 +612,7 @@ fn endpoint_rebuilder<S: Socket>(
         admit_native_joins_if_on(
             Some(&endpoint),
             is_gateway,
-            prefer,
+            allows_native,
             bind_addr,
             quic_virtual_time.clone(),
         );
@@ -1178,6 +1178,10 @@ pub struct InboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
 /// upgrades close one that finds the queue full (`handoff_full`).
 const NATIVE_JOIN_HANDOFF: usize = 64;
 
+/// Completed inbound UDP gateway handshakes waiting for the node to take them;
+/// the listener drops one that finds the queue full without stalling.
+const INBOUND_CONNECTION_HANDOFF: usize = 64;
+
 impl<S: Send + Sync, TS: TimeSource> InboundConnectionHandler<S, TS> {
     pub async fn next_connection(&mut self) -> Option<PeerConnection<S, TS>> {
         self.new_connection_notifier.recv().await
@@ -1360,7 +1364,8 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             task_registrar,
         } = config;
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
-        let (new_connection_sender, new_connection_notifier) = mpsc::channel(10);
+        let (new_connection_sender, new_connection_notifier) =
+            mpsc::channel(INBOUND_CONNECTION_HANDOFF);
         let expected_non_gateway = Arc::new(DashSet::new());
         let endpoint_availability = quic_endpoint.as_ref().map_or_else(
             super::quic::QuicAvailabilityWatch::disabled,
@@ -1753,12 +1758,9 @@ impl super::InboundExpectations for ExpectedInboundTracker {
 #[cfg(any(test, feature = "bench"))]
 #[allow(private_bounds)]
 impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
-    /// Configure listener with VirtualTime for instant benchmark execution.
-    ///
-    /// The time_source is passed through to UdpPacketsListener, RemoteConnection,
-    /// and PeerConnection so all timing operations use the same source.
-    #[allow(clippy::too_many_arguments)]
-    fn config_listener_with_virtual_time(
+    /// Build the VirtualTime listener (not yet running) and its handles.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn new_listener_with_virtual_time(
         socket: Arc<S>,
         keypair: TransportKeypair,
         is_gateway: bool,
@@ -1768,18 +1770,17 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
         ledbat_min_ssthresh: Option<usize>,
         time_source: crate::simulation::VirtualTime,
         congestion_config: Option<CongestionControlConfig>,
-    ) -> Result<
-        (
-            Self,
-            mpsc::Receiver<PeerConnection<S, crate::simulation::VirtualTime>>,
-        ),
-        TransportError,
-    > {
+    ) -> (
+        UdpPacketsListener<S, crate::simulation::VirtualTime>,
+        Self,
+        mpsc::Receiver<PeerConnection<S, crate::simulation::VirtualTime>>,
+    ) {
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
-        let (new_connection_sender, new_connection_notifier) = mpsc::channel(10);
+        let (new_connection_sender, new_connection_notifier) =
+            mpsc::channel(INBOUND_CONNECTION_HANDOFF);
         let expected_non_gateway = Arc::new(DashSet::new());
 
-        let mut transport = UdpPacketsListener {
+        let transport = UdpPacketsListener {
             accepted_keys: AcceptedKeys::default(),
             is_gateway,
             socket_listener: socket,
@@ -1822,6 +1823,43 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
             #[cfg(test)]
             quic_stack: std::sync::Weak::new(),
         };
+        (transport, connection_handler, new_connection_notifier)
+    }
+
+    /// Configure listener with VirtualTime for instant benchmark execution.
+    ///
+    /// The time_source is passed through to UdpPacketsListener, RemoteConnection,
+    /// and PeerConnection so all timing operations use the same source.
+    #[allow(clippy::too_many_arguments)]
+    fn config_listener_with_virtual_time(
+        socket: Arc<S>,
+        keypair: TransportKeypair,
+        is_gateway: bool,
+        socket_addr: SocketAddr,
+        bandwidth_limit: Option<usize>,
+        global_bandwidth: Option<Arc<GlobalBandwidthManager>>,
+        ledbat_min_ssthresh: Option<usize>,
+        time_source: crate::simulation::VirtualTime,
+        congestion_config: Option<CongestionControlConfig>,
+    ) -> Result<
+        (
+            Self,
+            mpsc::Receiver<PeerConnection<S, crate::simulation::VirtualTime>>,
+        ),
+        TransportError,
+    > {
+        let (mut transport, connection_handler, new_connection_notifier) =
+            Self::new_listener_with_virtual_time(
+                socket,
+                keypair,
+                is_gateway,
+                socket_addr,
+                bandwidth_limit,
+                global_bandwidth,
+                ledbat_min_ssthresh,
+                time_source,
+                congestion_config,
+            );
 
         // Packets are now sent directly to socket from each connection,
         // bypassing the centralized rate limiter that was causing serialization bottlenecks.
@@ -3079,29 +3117,55 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         // first data packet (see `FIRST_DATA_PACKET_ID`).
                         Ok((outbound_remote_conn, inbound_remote_connection)) => {
                             let remote_addr = outbound_remote_conn.remote_addr;
-
-                            if self.connections.complete_gateway_handshake(remote_addr, inbound_remote_connection.inbound_packet_sender) {
-                                // `join_versions` (#5940): count the join here, where
-                                // the joiner has proved it holds the session key, never
-                                // at intro receipt (an intro is spoofable). Gateways
-                                // only: a non-gateway also completes this handshake when
-                                // it accepts a restarted peer's intro.
-                                if self.is_gateway {
-                                    super::join_versions::record_gateway_join(
-                                        self.this_addr,
-                                        super::join_versions::JoinTransport::LegacyIntro,
-                                        outbound_remote_conn.remote_protoc_version,
+                            // Reserve a notifier slot before transitioning state to Established:
+                            // blocking on `.send().await` here stalls the entire UDP/QUIC
+                            // listener loop, and completing state before checking capacity
+                            // would leave a zombie Established/RecentlyClosed entry and spawn
+                            // and drop a QUIC upgrade driver on Full.
+                            match self.new_connection_notifier.try_reserve() {
+                                Ok(permit) => {
+                                    if self.connections.complete_gateway_handshake(
+                                        remote_addr,
+                                        inbound_remote_connection.inbound_packet_sender,
+                                    ) {
+                                        // `join_versions` (#5940): count the join here, where
+                                        // the joiner has proved it holds the session key, never
+                                        // at intro receipt (an intro is spoofable). Gateways
+                                        // only: a non-gateway also completes this handshake when
+                                        // it accepts a restarted peer's intro.
+                                        if self.is_gateway {
+                                            super::join_versions::record_gateway_join(
+                                                self.this_addr,
+                                                super::join_versions::JoinTransport::LegacyIntro,
+                                                outbound_remote_conn.remote_protoc_version,
+                                            );
+                                        }
+                                        permit.send(
+                                            PeerConnection::new(outbound_remote_conn)
+                                                .with_upgrade_site(&self.upgrade_site),
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            peer_addr = %remote_addr,
+                                            "Connection state changed during handshake"
+                                        );
+                                    }
+                                }
+                                Err(mpsc::error::TrySendError::Full(())) => {
+                                    self.connections.fail_gateway_handshake(&remote_addr);
+                                    tracing::warn!(
+                                        peer_addr = %remote_addr,
+                                        "Inbound connection notifier queue full; dropping completed gateway handshake"
                                     );
                                 }
-                                if self.new_connection_notifier
-                                    .send(PeerConnection::new(outbound_remote_conn).with_upgrade_site(&self.upgrade_site))
-                                    .await
-                                    .is_err() {
-                                    tracing::error!(peer_addr = %remote_addr, "Failed to notify new gateway connection");
+                                Err(mpsc::error::TrySendError::Closed(())) => {
+                                    self.connections.fail_gateway_handshake(&remote_addr);
+                                    tracing::error!(
+                                        peer_addr = %remote_addr,
+                                        "Failed to notify new gateway connection"
+                                    );
                                     break 'outer TransportError::ConnectionClosed(self.this_addr);
                                 }
-                            } else {
-                                tracing::debug!(peer_addr = %remote_addr, "Connection state changed during handshake");
                             }
                         }
                         // Failed gateway connection

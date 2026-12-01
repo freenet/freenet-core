@@ -696,6 +696,11 @@ labelled_counters! {
         /// The node has no QUIC upgrades hub (no endpoint, policy or task
         /// registrar), so it cannot set one up.
         Unavailable => "unavailable",
+        /// QUIC-native connections are disabled by local policy (mode,
+        /// breaker, `quic-max-paths = 0`, or endpoint unavailable).
+        Disabled => "disabled",
+        /// Every QUIC path permit (`quic-max-paths`) is held.
+        PathsFull => "paths_full",
     }
 }
 
@@ -852,9 +857,9 @@ labelled_counters! {
 impl NativeSetupOutcome {
     /// Whether this end says native does not work on the path to that peer,
     /// so a UDP connection to the same peer after it is a rescue. A refusal
-    /// by this node's own limits (budget, setup cap, allow-set, window left,
-    /// no hub) says nothing about the path, nor does a Hello the peer
-    /// answered: the connection worked.
+    /// by this node's own limits or policy (disabled, path cap, budget, setup
+    /// cap, allow-set, window left, no hub) says nothing about the path, nor
+    /// does a Hello the peer answered: the connection worked.
     pub(crate) fn says_native_failed_on_path(self) -> bool {
         match self {
             Self::TimedOut | Self::HandshakeFailed | Self::HelloLost => true,
@@ -870,7 +875,9 @@ impl NativeSetupOutcome {
             | Self::UnusableKey
             | Self::HelloRefused
             | Self::HelloVersion
-            | Self::Unavailable => false,
+            | Self::Unavailable
+            | Self::Disabled
+            | Self::PathsFull => false,
         }
     }
 }

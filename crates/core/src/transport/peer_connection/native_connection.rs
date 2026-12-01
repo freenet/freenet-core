@@ -93,6 +93,11 @@ pub(crate) struct NativePeerConnection {
     /// A gateway's admitted native joiner (#5940, phase B): what it holds
     /// against the node's connection cap. `None` for any other connection.
     joiner: Option<JoinerHold>,
+    /// Path permit held by an outbound or peer-to-peer native connection
+    /// against `QuicPathPermits` (`quic-max-paths`), released on drop. Kept
+    /// separate from `joiner`, which is exclusively for inbound
+    /// gateway-admitted joiners so `native_joiner_key()` stays `None`.
+    _path_permit: Option<crate::transport::quic::upgrade::policy::QuicPathPermit>,
 }
 
 /// What a native joiner at a gateway holds while its connection lives:
@@ -173,6 +178,7 @@ impl NativePeerConnection {
             close_reason: None,
             global_bandwidth,
             joiner: None,
+            _path_permit: None,
         }
     }
 
@@ -182,7 +188,27 @@ impl NativePeerConnection {
         mut self,
         charge: crate::transport::quic::JoinerCharge,
     ) -> Self {
+        debug_assert!(
+            self._path_permit.is_none(),
+            "a native connection cannot hold both a joiner charge and a path permit"
+        );
         self.joiner = Some(JoinerHold::Joiner(charge));
+        self
+    }
+
+    /// Attach the `QuicPathPermit` acquired for a peer-to-peer or outbound
+    /// native connection, held until the connection drops. Kept separate from
+    /// [`Self::with_joiner_charge`] so [`PeerConnectionApi::native_joiner_key`]
+    /// stays `None`.
+    pub(crate) fn with_path_permit(
+        mut self,
+        permit: crate::transport::quic::upgrade::policy::QuicPathPermit,
+    ) -> Self {
+        debug_assert!(
+            self.joiner.is_none(),
+            "a native connection cannot hold both a joiner charge and a path permit"
+        );
+        self._path_permit = Some(permit);
         self
     }
 
