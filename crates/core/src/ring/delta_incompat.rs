@@ -227,6 +227,19 @@ impl DeltaIncompat {
         }
     }
 
+    /// Refresh the timestamp of an existing, unconsumed delta-send attribution
+    /// without re-inserting one that `note_resync_request` already consumed.
+    ///
+    /// Used when a slow streamed delta completes delivery (> 60s transfer) so a
+    /// prompt post-assembly `ResyncRequest` is still attributed while preserving
+    /// one-shot consumption if the receiver already sent `ResyncRequest` before
+    /// FIN ACK reached the sender.
+    pub fn refresh_delta_sent(&self, contract: ContractInstanceId, peer: SocketAddr) {
+        if let Some(mut entry) = self.recent_delta_sends.get_mut(&(contract, peer)) {
+            *entry = self.time_source.now();
+        }
+    }
+
     /// A `ResyncRequest` for `contract` arrived from `peer`. If we delivered
     /// a delta to that peer within [`DELTA_ATTRIBUTION_WINDOW`], count it as
     /// a delta-incompatibility failure signal (consuming the attribution so a
@@ -648,6 +661,38 @@ mod tests {
         assert!(
             !memo.contracts.contains_key(&idle),
             "idle unarmed entry must be swept"
+        );
+    }
+
+    /// `refresh_delta_sent` extends an unconsumed slow-stream attribution past
+    /// the original window without re-arming one that `note_resync_request`
+    /// already consumed.
+    #[test]
+    fn refresh_delta_sent_extends_unconsumed_without_rearming_consumed() {
+        let (ts, memo) = setup();
+        let c = contract(11);
+        let p_slow = peer(7001);
+        let p_fast = peer(7002);
+
+        // Slow stream: dispatched at t=0, delivered at t=50s (refreshed),
+        // receiver rejects at t=90s (40s after delivery, >60s after dispatch).
+        memo.record_delta_sent(c, p_slow);
+        ts.advance_time(Duration::from_secs(50));
+        memo.refresh_delta_sent(c, p_slow);
+        ts.advance_time(Duration::from_secs(40));
+        assert!(
+            memo.note_resync_request(c, p_slow),
+            "refreshed unconsumed attribution must still match 40s after delivery"
+        );
+
+        // Fast stream: dispatched at t=90s, receiver rejects before FIN ACK,
+        // delivery refresh arrives later and must NOT re-insert the entry.
+        memo.record_delta_sent(c, p_fast);
+        assert!(memo.note_resync_request(c, p_fast));
+        memo.refresh_delta_sent(c, p_fast);
+        assert!(
+            !memo.note_resync_request(c, p_fast),
+            "refresh_delta_sent must not re-arm an already-consumed attribution"
         );
     }
 }

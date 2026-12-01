@@ -6203,12 +6203,12 @@ pub(super) async fn broadcast_to_single_peer(
     // smaller than the state), so the ratio of these two inputs field-checks
     // the old pre-compute proxy rather than restating the trigger. See #3335.
     let mut not_efficient_gate_inputs: Option<(usize, usize)> = None;
-    // #4961: WHY a tracked peer has no cached summary. Set only on the
-    // `FullNoTheirSummaryTracked` arm below, where the entry exists to be read.
     let peer_supports_stream_delta = op_manager
         .ring
         .connection_manager
         .supports_stream_delta(peer_addr);
+    // #4961: WHY a tracked peer has no cached summary. Set only on the
+    // `FullNoTheirSummaryTracked` arm below, where the entry exists to be read.
     let (payload, sent_delta, payload_arm) = match (&our_summary, &their_summary) {
         // #6143 verify-soon escalation: full state whatever the summaries say.
         // Checked first so it is attributed to its own arm.
@@ -6898,14 +6898,15 @@ pub(super) async fn broadcast_to_single_peer(
                 // v0.2.73 incident.
                 BROADCAST_STREAM_METRICS.record_attempt(delivered);
                 if delivered {
-                    // Refresh delta attribution on delivery so slow streamed
-                    // deltas (> 60s transfer) still attribute a prompt
-                    // `ResyncRequest` after the receiver assembles and rejects.
+                    // Refresh unconsumed delta attribution on delivery so slow
+                    // streamed deltas (> 60s transfer) still attribute a prompt
+                    // `ResyncRequest` after assembly without re-arming one that
+                    // already fired before FIN ACK arrived.
                     if sent_delta {
                         op_manager
                             .ring
                             .delta_incompat
-                            .record_delta_sent(*key.id(), peer_addr);
+                            .refresh_delta_sent(*key.id(), peer_addr);
                     }
                     if forced_leg.take().is_some_and(|leg| leg.delivered()) {
                         record_propagation_event(
@@ -7338,7 +7339,6 @@ mod stream_completion_timeout_tests {
         );
         for drop_call in [
             "drop(state);",
-            "drop(delta);",
             "drop(new_state);",
             "drop(our_summary);",
             "drop(their_summary);",
@@ -7352,6 +7352,19 @@ mod stream_completion_timeout_tests {
                  a private copy of the state for the whole wait"
             );
         }
+        // Pin `drop(delta);` specifically inside the streaming serialization arm
+        // (`LegPayload::Delta(delta)=>`), not an earlier fallback arm.
+        let delta_stream_arm = compact
+            .find("LegPayload::Delta(delta)=>{")
+            .expect("streaming LegPayload::Delta(delta) arm is missing");
+        let delta_drop_rel = compact[delta_stream_arm..]
+            .find("drop(delta);")
+            .expect("drop(delta); is missing inside streaming LegPayload::Delta arm");
+        let delta_drop_at = delta_stream_arm + delta_drop_rel;
+        assert!(
+            delta_drop_at < wait_at,
+            "streaming arm drop(delta); must come before the completion wait"
+        );
     }
 
     /// Never shorter than the flat 120 s it replaced, and never shorter for a
@@ -8012,8 +8025,13 @@ mod tests {
         //    sends must NOT create attributions).
         assert_eq!(
             body.matches(".record_delta_sent(").count(),
-            3,
-            "streaming dispatch, streaming delivery refresh, and inline delta paths must call record_delta_sent"
+            2,
+            "streaming dispatch and inline delta paths must call record_delta_sent"
+        );
+        assert_eq!(
+            body.matches(".refresh_delta_sent(").count(),
+            1,
+            "streaming delivery must call refresh_delta_sent for slow (>60s) delta streams"
         );
         let record_pos = body
             .find(".record_delta_sent(")
@@ -11409,10 +11427,22 @@ mod tests {
             tokio::pin!(leg);
             // Leg computes the 128 KiB delta under Small permit, then must park
             // in `ensure_capacity_for(128 KiB)` until `large_pool` is released.
+            let wait_until_parked_5a = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while node.queries.load(Ordering::Relaxed) < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "leg did not reach summary + delta queries before parking"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
             tokio::select! {
                 () = &mut leg => panic!("leg must park while large_pool is held"),
                 _ = rx.recv() => panic!("leg must not emit wire bytes before acquiring large_pool"),
-                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+                () = wait_until_parked_5a => {}
             }
             assert!(
                 node.queries.load(Ordering::Relaxed) >= 2,
@@ -11787,6 +11817,14 @@ mod tests {
             assert!(
                 tokens_after >= tokens_before,
                 "fail-closed mid-leg downgrade must not debit BroadcastBudget"
+            );
+            let evs = op_manager
+                .update_propagation_stats
+                .events_for_test(node.key.id());
+            assert_eq!(
+                evs.get(Ev::SendFailed),
+                1,
+                "fail-closed mid-leg downgrade must record PropagationEvent::SendFailed"
             );
             node.handler.abort();
         }
