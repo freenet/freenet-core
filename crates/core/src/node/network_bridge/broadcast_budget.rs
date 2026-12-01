@@ -985,7 +985,8 @@ mod tests {
             }
         }
 
-        // Reducing burst clamps existing tokens down even at elapsed == 0.
+        // Reducing burst clamps existing tokens down even at elapsed == 0
+        // inside `ContractBucket::refill` (not merely `projected_tokens`).
         let c_clamp = cid(7);
         mgr.set_total_limit(0);
         let claim = match budget.try_acquire(&c_clamp, 100, &ns, &nl) {
@@ -1001,10 +1002,18 @@ mod tests {
         );
         mgr.set_total_limit(10_000);
         let expected_smaller_burst = 2_000.0 * BURST_SECONDS;
-        assert_eq!(
-            budget.tokens_for_test(&c_clamp),
-            Some(expected_smaller_burst)
-        );
+        let clamp_claim = match budget.try_acquire(&c_clamp, 100, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("expected ready after cap reduction")
+            }
+        };
+        // Commit 1 byte more than the reduced burst at elapsed == 0; if
+        // `refill` failed to clamp `self.tokens` down to `burst`, tokens would
+        // remain positive (~1 MiB) instead of -1.0.
+        clamp_claim.commit_wire_bytes(expected_smaller_burst as usize + 1);
+        assert!(budget.is_deferred(&c_clamp));
+        assert_eq!(budget.tokens_for_test(&c_clamp), Some(-1.0));
     }
 
     #[test]

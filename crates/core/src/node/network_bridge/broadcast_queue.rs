@@ -1372,16 +1372,25 @@ mod queue {
         /// permit. Drops the entry if a newer state for `(key, target)` was
         /// already enqueued (free coalescing) or if the queue is already at
         /// capacity.
-        fn reinsert_unsent(&mut self, entry: BroadcastEntry, max_depth: usize, now: Instant) {
+        fn reinsert_unsent(
+            &mut self,
+            entry: BroadcastEntry,
+            max_depth: usize,
+            now: Instant,
+        ) -> ReinsertOutcome {
             let key = (entry.key, entry.target.clone());
-            if self.entries.contains_key(&key) || self.entries.len() >= max_depth {
-                return;
+            if self.entries.contains_key(&key) {
+                return ReinsertOutcome::Superseded;
+            }
+            if self.entries.len() >= max_depth {
+                return ReinsertOutcome::Evicted;
             }
             let lane = entry.lane;
             self.push_new(key, entry);
             if matches!(lane, QueuedPayloadClass::Small) {
                 self.set_small_queued(self.small_queued + 1, now);
             }
+            ReinsertOutcome::Reinserted
         }
 
         /// Drop the globally oldest entry across both lanes (capacity eviction).
@@ -1530,6 +1539,12 @@ mod queue {
         }
     }
 
+    enum ReinsertOutcome {
+        Reinserted,
+        Superseded,
+        Evicted,
+    }
+
     struct ActiveSendGuard {
         queue: Arc<Mutex<QueueState>>,
         key: DedupeKey,
@@ -1581,23 +1596,38 @@ mod queue {
 
         /// Re-queue an entry that was deferred by `#5057` after its lane
         /// permit was acquired. Untracks `active` and reinserts atomically
-        /// without stamping `#5842` spacing since nothing was sent.
+        /// without stamping `#5842` spacing since nothing was sent, then wakes
+        /// the sibling lane so a newer update queued in the sibling lane while
+        /// this pair was in `active` cannot stay stranded.
         async fn cancel_unsent_and_reinsert(
             mut self,
             entry: BroadcastEntry,
             max_depth: usize,
-            now: Instant,
-        ) {
+        ) -> ReinsertOutcome {
+            let entry_lane = entry.lane;
             // Disarm `Drop` before awaiting the lock: even if cancelled, we
             // must not stamp `#5842` spacing for a send that never happened.
             self.spaced = true;
-            let mut q = self.queue.lock().await;
-            if self.tracked {
-                q.untrack_active(&self.key);
-                self.tracked = false;
+            let outcome = {
+                let mut q = self.queue.lock().await;
+                let now = Instant::now();
+                if self.tracked {
+                    q.untrack_active(&self.key);
+                    self.tracked = false;
+                }
+                let outcome = q.reinsert_unsent(entry, max_depth, now);
+                crate::transport::shadow_demand::record_broadcast_queue_depth(q.len());
+                outcome
+            };
+            // Wake the sibling lane after dropping the queue lock: if a newer
+            // entry for the same `(contract, peer)` arrived in the sibling lane
+            // while this entry was in `active`, the sibling lane parked on
+            // `active.contains_key` with `wake_in: None` and needs this notify.
+            match entry_lane {
+                QueuedPayloadClass::Small => self.group.large_notify.notify_one(),
+                QueuedPayloadClass::Large => self.group.small_notify.notify_one(),
             }
-            q.reinsert_unsent(entry, max_depth, now);
-            crate::transport::shadow_demand::record_broadcast_queue_depth(q.len());
+            outcome
         }
     }
 
@@ -2108,7 +2138,10 @@ mod queue {
                                 wake_in = next;
                                 (None, newly_paced)
                             }
-                            PopReady::Empty => (None, Vec::new()),
+                            PopReady::Empty => {
+                                wake_in = None;
+                                (None, Vec::new())
+                            }
                         };
                     let active_tracked = popped.as_ref().is_none_or(|entry| {
                         let tracked = q.track_active((entry.key, entry.target.clone()));
@@ -2183,36 +2216,64 @@ mod queue {
                         newly_paced,
                     } => {
                         drop(permit);
+                        let entry_cid = *entry.key.id();
                         if newly_paced && let Some(sink) = &group.propagation_sink {
-                            sink.record(entry.key.id(), PropagationEvent::BudgetDeferred);
+                            sink.record(&entry_cid, PropagationEvent::BudgetDeferred);
                         }
                         if let Some((blocked_millis, small_entry_millis)) = hol_metrics {
                             crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
                                 .record_large_head_block(blocked_millis, small_entry_millis);
                         }
-                        active_guard
-                            .cancel_unsent_and_reinsert(
-                                entry,
-                                group.max_queue_depth,
-                                Instant::now(),
-                            )
-                            .await;
+                        match active_guard
+                            .cancel_unsent_and_reinsert(entry, group.max_queue_depth)
+                            .await
+                        {
+                            ReinsertOutcome::Reinserted => {}
+                            ReinsertOutcome::Superseded => {
+                                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                    .record_dedup_replacement();
+                                if let Some(sink) = &group.propagation_sink {
+                                    sink.record(&entry_cid, PropagationEvent::SkipSuperseded);
+                                }
+                            }
+                            ReinsertOutcome::Evicted => {
+                                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                    .record_capacity_eviction();
+                                if let Some(sink) = &group.propagation_sink {
+                                    sink.record(&entry_cid, PropagationEvent::SkipEvicted);
+                                }
+                            }
+                        }
                         wake_in = Some(wake_in.map_or(wait, |w| w.min(wait)));
                         continue;
                     }
                     BudgetDecision::InFlightSerialized => {
                         drop(permit);
+                        let entry_cid = *entry.key.id();
                         if let Some((blocked_millis, small_entry_millis)) = hol_metrics {
                             crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
                                 .record_large_head_block(blocked_millis, small_entry_millis);
                         }
-                        active_guard
-                            .cancel_unsent_and_reinsert(
-                                entry,
-                                group.max_queue_depth,
-                                Instant::now(),
-                            )
-                            .await;
+                        match active_guard
+                            .cancel_unsent_and_reinsert(entry, group.max_queue_depth)
+                            .await
+                        {
+                            ReinsertOutcome::Reinserted => {}
+                            ReinsertOutcome::Superseded => {
+                                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                    .record_dedup_replacement();
+                                if let Some(sink) = &group.propagation_sink {
+                                    sink.record(&entry_cid, PropagationEvent::SkipSuperseded);
+                                }
+                            }
+                            ReinsertOutcome::Evicted => {
+                                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                    .record_capacity_eviction();
+                                if let Some(sink) = &group.propagation_sink {
+                                    sink.record(&entry_cid, PropagationEvent::SkipEvicted);
+                                }
+                            }
+                        }
                         continue;
                     }
                 };
@@ -2470,6 +2531,7 @@ mod queue {
                 "large_pool: large_semaphore",
                 "small_notify: self.small_notify",
                 "large_notify: self.large_notify",
+                "propagation_sink: Some(PropagationSink::of(&op_manager))",
             ] {
                 assert!(
                     body.contains(wiring),
@@ -3166,6 +3228,7 @@ mod queue {
         /// refill, the paced contract wakes via timer and sends the latest
         /// state, recording `BudgetDeferred` once for the pacing episode.
         #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
         async fn budget_paced_contract_coalesces_without_blocking_healthy_contract() {
             let spacing = test_spacing();
             let budget = Arc::new(BroadcastBudget::with_limits(
@@ -3321,6 +3384,7 @@ mod queue {
         /// wait, `finish_claim` must wake the lane so leg 2 arms its refill
         /// timer and delivers on refill even while leg 1 is still open.
         #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
         async fn in_flight_serialized_wakes_and_arms_refill_timer_when_probe_commits_into_debt() {
             let spacing = test_spacing();
             let budget = Arc::new(BroadcastBudget::with_limits(
@@ -3456,6 +3520,7 @@ mod queue {
         /// must NOT hold `BroadcastBudget::in_flight` across the permit wait
         /// and cross-lane stall Small-lane deltas for the same contract.
         #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
         async fn large_lane_permit_wait_does_not_cross_lane_stall_small_delta() {
             let spacing = test_spacing();
             let budget = Arc::new(BroadcastBudget::with_limits(
@@ -3463,6 +3528,7 @@ mod queue {
                 4096.0,
                 8192.0,
             ));
+            let (sink, stats, mix) = PropagationSink::for_test();
             let queue =
                 BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
             let large_pool = Arc::new(Semaphore::new(1));
@@ -3476,7 +3542,7 @@ mod queue {
                 large_notify: queue.large_notify.clone(),
                 spacing,
                 budget,
-                propagation_sink: None,
+                propagation_sink: Some(sink),
                 max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
 
@@ -3558,6 +3624,158 @@ mod queue {
                 .expect("Large entry must deliver once 1s debt refills")
                 .expect("channel open");
             assert_eq!(second, (QueuedPayloadClass::Large, 16 * 1024));
+            assert_eq!(
+                stats
+                    .events_for_test(cid_key.id())
+                    .get(PropagationEvent::BudgetDeferred),
+                1,
+                "post-permit try_acquire deferral must record BudgetDeferred in UpdatePropagationStats"
+            );
+            assert_eq!(
+                mix.propagation_event_for_test(PropagationEvent::BudgetDeferred),
+                1,
+                "post-permit try_acquire deferral must record BudgetDeferred in PayloadMix"
+            );
+
+            group.shutdown();
+            w_large.await.expect("large worker stopped");
+            w_small.await.expect("small worker stopped");
+        }
+
+        /// #5057 regression: when Large lane is waiting on `large_pool` for
+        /// `(C, P)` while a superseding update for `(C, P)` arrives in Small
+        /// lane (so Small lane parks on `active.contains_key` with `wake_in: None`),
+        /// and another leg pushes `C` into debt before `large_pool` frees up,
+        /// `cancel_unsent_and_reinsert` removes `(C, P)` from `active` and
+        /// discards the stale Large entry. It MUST wake Small lane so the
+        /// superseding Small entry arms its refill timer and delivers instead
+        /// of staying stranded forever.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn cancel_unsent_wakes_sibling_lane_holding_superseding_update() {
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                4096.0,
+                8192.0,
+            ));
+            let (sink, stats, mix) = PropagationSink::for_test();
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let large_pool = Arc::new(Semaphore::new(1));
+            let held_large_permit = large_pool.clone().acquire_owned().await.expect("open");
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool,
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget,
+                propagation_sink: Some(sink),
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let cid_key = contract(0xF2);
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let p_same = distinct(47541);
+            let p_other = distinct(47542);
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                QueuedPayloadClass,
+                PeerKeyLocation,
+                usize,
+            )>();
+            let spawn_worker = |lane: QueuedPayloadClass| {
+                let tx = tx.clone();
+                tokio::spawn(drain_lane(
+                    lane,
+                    queue.queue.clone(),
+                    group.clone(),
+                    move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                        let tx = tx.clone();
+                        async move {
+                            scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                            drop(tx.send((lane, entry.target, entry.state_size)));
+                        }
+                    },
+                ))
+            };
+            let w_large = spawn_worker(QueuedPayloadClass::Large);
+            let w_small = spawn_worker(QueuedPayloadClass::Small);
+
+            // 1. Large lane pops (C, p_same), marks it `active`, and blocks on large_pool.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    cid_key,
+                    p_same.clone(),
+                    WrappedState::new(vec![1u8; 16 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // 2. Newer update for the SAME (C, p_same) arrives in Small lane.
+            //    Small lane sees `active.contains_key(&(C, p_same))` and parks
+            //    with `wake_in: None`!
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    p_same.clone(),
+                    WrappedState::new(vec![2u8; 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(rx.try_recv().is_err());
+
+            // 3. Another leg for (C, p_other) in Small lane sends 12 KiB, pushing
+            //    C into 4 KiB debt (1s). Small lane re-scans (C, p_same), STILL
+            //    sees it in `active`, and parks with `wake_in: None`.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    p_other.clone(),
+                    WrappedState::new(vec![3u8; 12 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .expect("p_other leg sends immediately")
+                .expect("channel open");
+            assert_eq!(first, (QueuedPayloadClass::Small, p_other, 12 * 1024));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // 4. Release large_pool: Large lane sees Deferred, calls
+            //    `cancel_unsent_and_reinsert` (untracking `active` and dropping
+            //    stale Large entry because Small's newer entry is queued), and
+            //    MUST wake Small lane so Small arms its 1s refill timer and
+            //    delivers the 1024 B superseding state!
+            drop(held_large_permit);
+            let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("Small lane must wake and deliver superseding update after Large cancel")
+                .expect("channel open");
+            assert_eq!(second, (QueuedPayloadClass::Small, p_same, 1024));
+            assert_eq!(
+                stats
+                    .events_for_test(cid_key.id())
+                    .get(PropagationEvent::SkipSuperseded),
+                1
+            );
+            assert_eq!(
+                mix.propagation_event_for_test(PropagationEvent::SkipSuperseded),
+                1
+            );
 
             group.shutdown();
             w_large.await.expect("large worker stopped");
