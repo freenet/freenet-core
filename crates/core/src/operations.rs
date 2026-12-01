@@ -487,10 +487,12 @@ pub(crate) fn announce_contract_unhosted(op_manager: &OpManager, key: &ContractK
 /// and then have the pending-reclamation retry retract it right back out — leaving
 /// the node subscribed, holding the body, and unadvertised.
 ///
-/// This does not weaken the eviction retraction, because the sweep drops the lease
-/// (`ring.unsubscribe`) before calling into here. It only makes the GET/PUT
-/// insert-eviction funnels defer a lease-holding victim's retraction to the
-/// reclamation-side path, which is where it happened before this fix anyway.
+/// This does not weaken the eviction retraction, because `HostingManager` drops
+/// zero-subscriber leases at eviction time for both periodic sweeps
+/// (`sweep_expired_hosting_with_cost_and_idle`) and GET/PUT insert-eviction
+/// (`record_contract_access`) before callers invoke reclamation. A live lease
+/// seen here therefore reflects a concurrent re-subscribe (such as one landing
+/// during pending reclamation), which must keep its advertisement.
 ///
 /// The check runs AFTER the removal — see
 /// `NeighborHostingManager::on_contract_unhosted_unless_rehosted` for why that
