@@ -66,6 +66,10 @@ pub(crate) const GATEWAY_NATIVE_JOIN_PERCENT: u8 = 100;
 /// without this, a marked gateway that stops answering native joins would
 /// cost every join to it a whole native window before the fallback. Only
 /// lowers: it never makes a join try native.
+///
+/// A gateway's native restart-ramp refusal (`transport::ramp`) is a native
+/// failure like any other and starts this cooldown, so after a gateway restart
+/// native adoption can be delayed by up to this long.
 pub(crate) const GATEWAY_NATIVE_FAILURE_COOLDOWN: Duration = Duration::from_secs(600);
 
 /// Whether a join to a gateway tries a native connection first: this node
