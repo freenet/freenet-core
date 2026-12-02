@@ -2363,8 +2363,10 @@ impl SimNetwork {
 
     /// Makes the node `label` advertise `version` in its transport
     /// handshakes instead of this binary's version, so its peers treat it as
-    /// that (older) release in every version gate, e.g. `(0, 2, 148)` for a
-    /// peer that cannot decode a QUIC upgrade message. The node itself still
+    /// that (older) release in every version gate, e.g. `(0, 2, 157)` for a
+    /// peer below a higher feature floor (for versions below
+    /// [`Self::min_compatible_protocol_version`], advertise the floor and use
+    /// `QuicUpgradeTrace::remap_peer_version`). The node itself still
     /// runs this binary's code; only what its peers learn changes.
     ///
     /// # Panics

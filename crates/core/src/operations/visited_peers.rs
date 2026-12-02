@@ -74,8 +74,16 @@ const CHECK_REPAIRED_INDICES: bool = repaired_check_enabled(
 /// unrepaired indices have left the network. Read only by a test: the floor
 /// alone decides [`CHECK_REPAIRED_INDICES`], and the test stops the floor
 /// reaching it as a side effect of a raise made for another reason.
+///
+/// Confirmed on 2026-12-01 when `min-compatible-version` was raised to `0.2.157`
+/// (`FORMAT_2_BRIDGE_MIN_FLOOR`): fleet telemetry showed 96.24% of active peers
+/// (1,153 of 1,198) already at or above `0.2.157`. Among the newly refused
+/// peers (28 active peers, 2.34%, observed in `0.2.123..=0.2.156`; all 28 have
+/// working auto-update so handshake refusal triggers their upgrade), 22 (1.84%)
+/// were in `0.2.123..=0.2.150` below [`REPAIRED_INDICES_MIN_VERSION`] and 6
+/// (0.50%) were in `0.2.152..=0.2.156`.
 #[cfg_attr(not(test), allow(dead_code))]
-const REPAIRED_CHECK_FLOOR_CONFIRMED: bool = false;
+const REPAIRED_CHECK_FLOOR_CONFIRMED: bool = true;
 
 const fn repaired_check_enabled(
     shipped: Option<(u8, u8, u16)>,
@@ -102,8 +110,9 @@ const fn version_at_least(version: (u8, u8, u16), floor: (u8, u8, u16)) -> bool 
 /// # False Positive Rates (k=4 hash functions, m=512 bits)
 ///
 /// Measured per check over random transaction ids (#5994), checking the
-/// unrepaired indices (today) and the repaired ones (once
-/// [`CHECK_REPAIRED_INDICES`] is on):
+/// unrepaired indices (before [`CHECK_REPAIRED_INDICES`]) and the repaired ones
+/// (active since `min-compatible-version` passed [`REPAIRED_INDICES_MIN_VERSION`]
+/// at `0.2.157`):
 ///
 /// | peers marked | unrepaired   | repaired     |
 /// |--------------|--------------|--------------|
@@ -522,14 +531,28 @@ mod tests {
     #[test]
     fn repaired_check_is_a_decision_not_a_side_effect() {
         let floor = parse_crate_version(MIN_COMPATIBLE_VERSION);
-        assert!(
-            REPAIRED_CHECK_FLOOR_CONFIRMED
-                || !version_at_least(floor, REPAIRED_INDICES_MIN_VERSION),
-            "min-compatible-version {floor:?} reaches REPAIRED_INDICES_MIN_VERSION \
-             {REPAIRED_INDICES_MIN_VERSION:?}, which switches visited-peers lookups to \
-             the repaired bloom indices. If releases before it have left the network, \
-             set REPAIRED_CHECK_FLOOR_CONFIRMED = true; otherwise lower the floor."
-        );
+        let floor_reaches_repaired = version_at_least(floor, REPAIRED_INDICES_MIN_VERSION);
+        if REPAIRED_CHECK_FLOOR_CONFIRMED {
+            assert!(
+                floor_reaches_repaired,
+                "REPAIRED_CHECK_FLOOR_CONFIRMED is true, so min-compatible-version \
+                 {floor:?} must stay at or above REPAIRED_INDICES_MIN_VERSION \
+                 {REPAIRED_INDICES_MIN_VERSION:?} (reset REPAIRED_CHECK_FLOOR_CONFIRMED \
+                 to false if intentionally lowering the floor)"
+            );
+            assert_eq!(
+                CHECK_REPAIRED_INDICES, floor_reaches_repaired,
+                "CHECK_REPAIRED_INDICES must be active once confirmed"
+            );
+        } else {
+            assert!(
+                !floor_reaches_repaired,
+                "min-compatible-version {floor:?} reaches REPAIRED_INDICES_MIN_VERSION \
+                 {REPAIRED_INDICES_MIN_VERSION:?}, which switches visited-peers lookups to \
+                 the repaired bloom indices. If releases before it have left the network, \
+                 set REPAIRED_CHECK_FLOOR_CONFIRMED = true; otherwise lower the floor."
+            );
+        }
     }
 
     /// Mirrors `ack_version_floor_tracks_the_shipping_release`: a release bump
@@ -763,13 +786,13 @@ mod tests {
             }
         }
 
-        // With 20 elements in 512-bit filter with k=4, the measured FP rate is
-        // ~0.09% (see the `VisitedPeers` docs). Allow up to 0.5% (50 out of
-        // 10,000) for test stability.
+        // With 20 elements in 512-bit filter with k=4, the measured FP rate
+        // with repaired indices is ~0.06% (1 in ~1,600; see the `VisitedPeers`
+        // docs). Allow up to 0.5% (50 out of 10,000) for test stability.
         let fp_rate = false_positives as f64 / 10000.0 * 100.0;
         assert!(
             false_positives <= 50,
-            "False positive rate too high: {}/10000 = {:.3}% (expected ~0.04%)",
+            "False positive rate too high: {}/10000 = {:.3}% (expected ~0.06%)",
             false_positives,
             fp_rate
         );
