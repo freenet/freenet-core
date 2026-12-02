@@ -65,13 +65,13 @@ MUST:
 ### WHEN configuring bandwidth
 
 ```
-Per-connection mode (gateways by default, or explicit `total-bandwidth-limit = 0` / explicit `bandwidth-limit`):
+Per-connection mode (gateways and hosted nodes by default, or explicit `total-bandwidth-limit = 0` / explicit `bandwidth-limit`):
   → Each connection is paced independently; no node-wide cap
   → Default: 10 Mbps (1,250,000 bytes/sec); see DEFAULT_RATE_BYTES_PER_SEC in fixed_rate/controller.rs
   → bandwidth-limit caps each connection's rate (unset by default)
 
 Global pool mode (default on regular peers at 1 MB/s per #6045; can be toggled live via LiveBandwidthControl / POST /v{1,2}/config/bandwidth-limit):
-  → total-bandwidth-limit defaults to DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT (1 MB/s) on non-gateway peers unless bandwidth-limit is set; gateways default to unlimited; 0 explicitly disables the cap (persisted as total_bandwidth_limit = 0 when choosing "Unlimited" in the dashboard)
+  → total-bandwidth-limit defaults to DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT (1 MB/s) on non-gateway, non-hosted peers unless bandwidth-limit is set; gateways and `--hosted-mode` servers default to unlimited; 0 explicitly disables the cap (persisted as total_bandwidth_limit = 0 and clearing bandwidth_limit when choosing "Unlimited" in the dashboard)
   → Formula: rate = max(total/connections, min_per_connection)
   → min_per_connection prevents starvation; clamped to the total
   → total-bandwidth-limit is ALSO a node-wide egress cap (egress_cap.rs)
@@ -290,7 +290,7 @@ Intro packet rate limiting:
 
 - `paced_rate`: `min(cc_rate, global_pool_rate)` with `total-bandwidth-limit`, else `min(cc_rate, bandwidth_limit)`, else `cc_rate`. A limit only lowers the rate, never raises it above `cc_rate` (#6047).
 - The bucket's INITIAL rate (`initial_paced_rate`) fixes its capacity for the connection's life, so a `bandwidth-limit` above `cc_rate` must NOT raise it (#3702). Only stream fragments draw on the bucket.
-- A `total-bandwidth-limit` of 0 explicitly disables the cap for BOTH transports; omitted `total-bandwidth-limit` defaults to 1 MB/s (`DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT`) on non-gateway peers (unless `bandwidth-limit` is set) and stays uncapped on gateways (`a_total_of_zero_paces_neither_transport`, #6045).
+- A `total-bandwidth-limit` of 0 explicitly disables the cap for BOTH transports; omitted `total-bandwidth-limit` defaults to 1 MB/s (`DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT`) on regular peers (unless `bandwidth-limit` is set) and stays uncapped on gateways and `--hosted-mode` servers (`a_total_of_zero_paces_neither_transport`, #6045).
 - A configured `bandwidth-limit` is raised to `MIN_BANDWIDTH_LIMIT` (64 KiB/s): near the receiver's age-limit rate long streams fail. `total-bandwidth-limit` has no such floor.
 - QUIC window cap (`recycle::CappedCubic`): window = min(Cubic, max(rate x RTT, `window_floor`)); `window_floor` = 2401 B (two datagrams + 1 byte; quinn refuses a send at in_flight + bytes >= window, so 2400 would admit one datagram), NEVER lower. No limit or before the first ack = Cubic's window.
 - QUIC path pacer (`LimitPacer`): NOT the UDP stream bucket (FixedRate would pace QUIC below a higher limit). One-packet Shorts and control frames are not charged.

@@ -1663,11 +1663,11 @@ impl P2pConnManager {
             bandwidth_limit: config
                 .config
                 .network_api
-                .transport_bandwidth_limit(config.is_gateway),
+                .transport_bandwidth_limit(config.is_gateway, config.config.ws_api.hosted_mode),
             global_bandwidth: config
                 .config
                 .network_api
-                .global_bandwidth_manager(config.is_gateway)
+                .global_bandwidth_manager(config.is_gateway, config.config.ws_api.hosted_mode)
                 .inspect(|manager| {
                     // The transport builds a node-wide egress cap from the
                     // same total (`transport::egress_cap`); say so at startup,

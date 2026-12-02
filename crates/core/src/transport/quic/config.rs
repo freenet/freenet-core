@@ -630,11 +630,16 @@ impl QuicRateLimit {
             .global
             .as_ref()
             .and_then(|global| global.effective_per_connection_rate());
-        match crate::transport::peer_connection::paced_rate(
-            usize::MAX,
-            global,
-            self.bandwidth_limit,
-        ) {
+        let per_conn_limit = if self
+            .global
+            .as_ref()
+            .is_some_and(|global| global.is_per_connection_limit_cleared())
+        {
+            None
+        } else {
+            self.bandwidth_limit
+        };
+        match crate::transport::peer_connection::paced_rate(usize::MAX, global, per_conn_limit) {
             usize::MAX => None,
             rate => Some(rate as u64),
         }

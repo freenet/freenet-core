@@ -514,6 +514,13 @@ mod tests {
         assert_eq!(body.upload_cap_bytes_per_sec, None);
         assert_eq!(gbm.total_limit(), 0);
         assert!(!cap.is_enabled());
+        let disk = std::fs::read_to_string(&config_path).unwrap();
+        let parsed: toml::Table = toml::from_str(&disk).unwrap();
+        assert_eq!(
+            parsed["total_bandwidth_limit"].as_integer(),
+            Some(0),
+            "HTTP null cap must persist total_bandwidth_limit = 0 so Unlimited survives restart"
+        );
 
         // 5. Persist failure returns 500 with generic message and leaves cap unchanged.
         std::fs::remove_file(&config_path).unwrap();

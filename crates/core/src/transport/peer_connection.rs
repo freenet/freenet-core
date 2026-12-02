@@ -263,17 +263,17 @@ pub(crate) fn effective_bandwidth_limit(
     let floor = MIN_BANDWIDTH_LIMIT;
     match configured {
         None => None,
+        Some(0) => {
+            tracing::warn!(
+                "bandwidth-limit = 0 is ignored (unset); use total-bandwidth-limit = 0 to \
+                 disable the node-wide cap"
+            );
+            None
+        }
         Some(limit) if total_limit_set => {
             tracing::warn!(
                 bandwidth_limit = limit,
                 "bandwidth-limit is ignored because total-bandwidth-limit is set"
-            );
-            None
-        }
-        Some(0) => {
-            tracing::warn!(
-                "bandwidth-limit = 0 is ignored; set total-bandwidth-limit to limit \
-                 what the node sends"
             );
             None
         }
@@ -3800,7 +3800,16 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             .global_bandwidth
             .as_ref()
             .and_then(|global| global.effective_per_connection_rate());
-        let new_rate = paced_rate(cc_rate, global_limit, remote_conn.bandwidth_limit);
+        let per_conn_limit = if remote_conn
+            .global_bandwidth
+            .as_ref()
+            .is_some_and(|global| global.is_per_connection_limit_cleared())
+        {
+            None
+        } else {
+            remote_conn.bandwidth_limit
+        };
+        let new_rate = paced_rate(cc_rate, global_limit, per_conn_limit);
 
         let since_last_update_ms = last_rate_update_nanos
             .map(|last| Duration::from_nanos(now_nanos.saturating_sub(last)).as_millis())
@@ -3821,7 +3830,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             new_rate_mbps = (new_rate as f64) / 1_000_000.0,
             cc_rate_mbps = (cc_rate as f64) / 1_000_000.0,
             global_limit_mbps = global_limit.map(|r| (r as f64) / 1_000_000.0),
-            bandwidth_limit = ?remote_conn.bandwidth_limit,
+            bandwidth_limit = ?per_conn_limit,
             // Congestion controller state
             cwnd_bytes = cwnd,
             cwnd_packets = cwnd / MAX_DATA_SIZE,

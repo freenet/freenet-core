@@ -562,7 +562,11 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Presets offered in the local dashboard's upload limit control (#6375).
 const BANDWIDTH_PRESETS: &[(&str, &str, Option<u64>)] = &[
     ("Unlimited", "No cap", None),
-    ("Home", "1 MB/s", Some(1_000_000)),
+    (
+        "Home",
+        "1 MB/s",
+        Some(crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT as u64),
+    ),
     ("Shared / Slow", "500 KB/s", Some(500_000)),
     ("Mobile / Metered", "250 KB/s", Some(250_000)),
 ];

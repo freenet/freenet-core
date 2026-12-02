@@ -581,9 +581,9 @@ by the 1Hz aggregator tasks:
 - **Global-bandwidth handle** (`register_global_bandwidth`): a `Weak`
   to the node's `GlobalBandwidthManager`, registered at construction
   in `p2p_protoc.rs`, so the demand aggregator can read the effective
-  aggregate rate `R` — present only in global-pool mode
-  (`total_bandwidth_limit` set); null under the default per-connection
-  FixedRate mode.
+  aggregate rate `R`: present whenever a node-wide cap is active
+  (including the 1 MB/s peer default, #6045); null when uncapped
+  (gateways, hosted nodes, or `total_bandwidth_limit = 0`).
 
 Two always-on 1Hz tasks (spawned from `p2p_impl.rs`, registered with
 `BackgroundTaskMonitor` as `shadow_demand_aggregator` /
@@ -794,7 +794,10 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   A configured limit only lowers the rate, never raises it above cc_rate.
   bandwidth_limit is the config after NetworkApiConfig::transport_bandwidth_limit
   (effective_bandwidth_limit, called once in p2p_protoc and pinned there by a
-  config.rs test): 0 = unset, ignored under any non-zero total-bandwidth-limit (a total of 0 is unset), and
+  config.rs test): 0 = unset, ignored when an explicit non-zero
+  total-bandwidth-limit is set (0 explicitly disables the node-wide cap; omitted
+  total-bandwidth-limit defaults to 1 MB/s on regular peers unless
+  bandwidth-limit is set, and stays uncapped on gateways and hosted nodes), and
   raised to MIN_BANDWIDTH_LIMIT (2 x MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC,
   64 KiB/s) if lower: near the receiver's age-limit rate, long streams fail.
   The bucket's INITIAL rate comes from peer_connection::initial_paced_rate at
@@ -858,8 +861,9 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   the cap for both transports (NetworkApiConfig::effective_total_bandwidth_limit:
   no global pool, so no UDP share, no QUIC pacer, no window cap, and a
   bandwidth-limit beside it applies to both); omitted total-bandwidth-limit
-  defaults to 1 MB/s (DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT) on non-gateway peers
-  unless bandwidth-limit is set, and stays uncapped on gateways (#6045). Bytes taken for a write not
+  defaults to 1 MB/s (DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT) on regular peers
+  unless bandwidth-limit is set, and stays uncapped on gateways and hosted
+  nodes (#6045). Bytes taken for a write not
   made go back. A refusal is never a timeout for the stall count (route.rs
   timed_out); a pacer wait is NOT progress, so a dark paced path still goes
   suspect and closes. Residual, accepted (lead, 2026-11-06; the design-B

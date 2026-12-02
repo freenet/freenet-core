@@ -137,6 +137,7 @@ impl LiveBandwidthControl {
         // `cap.set_rate` (which may wake queued admission wakers).
         let cap = {
             let slot = self.egress_cap.lock();
+            self.global_bandwidth.clear_per_connection_limit();
             self.global_bandwidth.set_total_limit(raw_usize);
             slot.clone()
         };
@@ -177,7 +178,7 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(
             &config_path,
-            "mode = \"network\"\nmax_connections = 64\ntotal-bandwidth-limit = 999999\n",
+            "mode = \"network\"\nmax_connections = 64\nbandwidth_limit = 500000\ntotal-bandwidth-limit = 999999\n",
         )
         .unwrap();
 
@@ -204,6 +205,9 @@ mod tests {
         assert_eq!(parsed["max_connections"].as_integer(), Some(64));
         assert_eq!(parsed["total_bandwidth_limit"].as_integer(), Some(500_000));
         assert!(!parsed.contains_key("total-bandwidth-limit"));
+        assert!(!parsed.contains_key("bandwidth_limit"));
+        assert!(!parsed.contains_key("bandwidth-limit"));
+        assert!(gbm.is_per_connection_limit_cleared());
 
         // Disable cap (Some(0) normalizes to None).
         let state = ctrl.set_limit(Some(0)).unwrap();
@@ -296,8 +300,8 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let seq = [
                     Some(250_000 + tid * 10_000),
-                    None,
                     Some(500_000 + tid * 10_000),
+                    None,
                 ];
                 for i in 0..12 {
                     ctrl.set_limit(seq[i % seq.len()])
@@ -319,13 +323,15 @@ mod tests {
         }
 
         // Disk, GlobalBandwidthManager, and EgressCap must all agree on the
-        // exact same final rate.
+        // exact same final rate, and `total_bandwidth_limit` must be persisted
+        // as an explicit integer (0 when unlimited, never omitted).
         let disk = std::fs::read_to_string(&config_path).unwrap();
         let parsed: toml::Table = toml::from_str(&disk).unwrap();
-        let disk_limit = parsed
+        let raw_disk = parsed
             .get("total_bandwidth_limit")
             .and_then(|v| v.as_integer())
-            .and_then(|v| (v > 0).then_some(v as u64));
+            .expect("total_bandwidth_limit must be persisted as an integer");
+        let disk_limit = (raw_disk > 0).then_some(raw_disk as u64);
         let live_limit = ctrl.snapshot().upload_cap_bytes_per_sec;
         assert_eq!(
             disk_limit, live_limit,

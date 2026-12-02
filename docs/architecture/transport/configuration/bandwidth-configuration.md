@@ -40,8 +40,8 @@ freenet --bandwidth-limit 500000  # 500 KB/s per connection
 
 | Argument | Description | Default |
 |----------|-------------|---------|
-| `--bandwidth-limit <bytes/sec>` | Per-connection cap on the congestion controller's rate for streamed transfers (0 = unset; values below 64 KiB/s are raised to it; ignored when `--total-bandwidth-limit` is explicitly set and non-zero) | None (the congestion controller's rate: 1,250,000 (1.25 MB/s) for `fixedrate`) |
-| `--total-bandwidth-limit <bytes/sec>` | Cap on everything the node sends over UDP, across ALL connections (`0` disables the cap) | 1,000,000 (1 MB/s) for regular peers (unless `--bandwidth-limit` is set); None (uncapped) for gateways |
+| `--bandwidth-limit <bytes/sec>` | Per-connection cap on the congestion controller's rate for streamed transfers (0 = unset; values below 64 KiB/s are raised to it; ignored when `--total-bandwidth-limit` is explicitly set and non-zero) | None (regular peers default to the 1 MB/s `--total-bandwidth-limit`; on gateways, hosted nodes, or `--total-bandwidth-limit 0`, each connection paces at 1.25 MB/s for `fixedrate`) |
+| `--total-bandwidth-limit <bytes/sec>` | Cap on everything the node sends over UDP, across ALL connections (`0` disables the cap) | 1,000,000 (1 MB/s) for regular peers (unless `--bandwidth-limit` is set); None (uncapped) for gateways and `--hosted-mode` servers |
 | `--min-bandwidth-per-connection <bytes/sec>` | Minimum per-connection pacing rate inside the total (clamped to the total) | 1,000,000 (1 MB/s) |
 | `--congestion-control <algorithm>` | Congestion control algorithm (`fixedrate`, `ledbat`, `bbr`) | `fixedrate` |
 | `--ledbat-min-ssthresh <bytes>` | Minimum LEDBAT ssthresh floor (for high-latency paths) | None (~5.7KB algorithm default) |
@@ -62,7 +62,7 @@ total-bandwidth-limit = 50000000           # 50 MB/s total
 min-bandwidth-per-connection = 1000000     # 1 MB/s minimum
 ```
 
-**Note**: If `total-bandwidth-limit` is set, it overrides `bandwidth-limit`.
+**Note**: If `total-bandwidth-limit` is explicitly set to a non-zero value, it overrides `bandwidth-limit`.
 
 ## LEDBAT Tuning Parameters
 
@@ -170,7 +170,7 @@ bbr-startup-rate = 10000000  # 10 MB/s for moderate startup
 
 ## Global Pool Mode Details
 
-When `total-bandwidth-limit` is configured, two things happen.
+When `total-bandwidth-limit` is active (the 1 MB/s default on regular peers, or any explicit non-zero value), two things happen.
 
 Each connection is paced at:
 
@@ -415,10 +415,9 @@ min-bandwidth-per-connection = 500000      # 500 KB/s minimum
 
 ```toml
 [network-api]
-# Higher throughput for local testing. A connection's rate is the congestion
-# controller's rate capped by the configured limit, so neither a large
-# bandwidth-limit nor a large total-bandwidth-limit raises it above
-# fixedrate's 1.25 MB/s. Use a controller that adapts its rate instead:
+# Higher throughput for local testing: disable the 1 MB/s default peer cap and
+# use a controller that adapts its rate instead of fixedrate's 1.25 MB/s ceiling:
+total-bandwidth-limit = 0
 congestion-control = "bbr"
 ```
 
