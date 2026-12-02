@@ -1416,6 +1416,7 @@ impl P2pConnManager {
                                 sid,
                                 bytes::Bytes::from(payload_bytes),
                                 metadata,
+                                crate::node::network_bridge::outbound_message_mix::OutboundStreamKind::Update,
                             )
                             .await
                             .inspect_err(|err| {

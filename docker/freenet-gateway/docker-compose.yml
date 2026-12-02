@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        FREENET_VERSION: ${FREENET_VERSION:-latest}
     image: freenet-gateway:latest
     environment:
       # The client API binds LOOPBACK by default (GHSA-824h-7x5x-wfmf). This
@@ -13,14 +15,23 @@ services:
       # FREENET_WS_API_ADDRESS=:: only if you deliberately need to drive this
       # gateway's API from another machine, and put an authenticating proxy in
       # front of it.
-      TRANSPORT_KEYPAIR: /root/.cache/freenet/keys/transport-keypair.pem
-      PUBLIC_NETWORK_ADDRESS: 0.0.0.0
-      PUBLIC_NETWORK_PORT: 31337
-      NETWORK_PORT: 31337
+      TRANSPORT_KEYPAIR: /data/keys/transport-keypair.pem
+      # Must be an IP address (IPv4 or IPv6), not a hostname.
+      # 0.0.0.0 is a local smoke-test placeholder; set your routable public IP
+      # in production so peers can reach this gateway.
+      PUBLIC_NETWORK_ADDRESS: ${PUBLIC_NETWORK_ADDRESS:-0.0.0.0}
+      PUBLIC_NETWORK_PORT: ${PUBLIC_NETWORK_PORT:-${NETWORK_PORT:-31337}}
+      NETWORK_PORT: ${NETWORK_PORT:-31337}
     network_mode: host
     volumes:
-      - freenet-gateway-data:/root/.cache/freenet
+      # Runs as non-root uid/gid 1000 (freenet). Fresh named volumes inherit
+      # 1000:1000 ownership automatically; pre-existing root-owned volumes or
+      # host bind-mounts must be chowned to 1000:1000 before starting.
+      - freenet-gateway-data:/data
     restart: unless-stopped
+    # The gateway drains in-flight operations for up to shutdown_drain_secs
+    # (30s by default) when it receives SIGTERM.
+    stop_grace_period: 45s
 
 volumes:
   freenet-gateway-data:

@@ -1251,3 +1251,208 @@ fn a_pipe_whose_source_stalls_before_first_chunk_is_not_retried() {
         },
     );
 }
+
+/// Real QUIC `NativePeerConnection` invokes `StreamDeliveryCallback` with
+/// post-zstd wire bytes on `send_stream_data_with_delivery` and forwarded
+/// bytes on `pipe_stream_data_with_delivery`, and never invokes it on a
+/// refused stream or a stalled pipe (#6171).
+#[test]
+fn stream_delivery_callback_reports_post_zstd_wire_bytes_on_success_and_skips_failure() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 1. Compressible send_stream_data_with_delivery and successful pipe_stream_data_with_delivery.
+    run(
+        "native-conn-delivery-callback-ok",
+        QuicPathLimits::DEFAULT,
+        None,
+        |mut rig| async move {
+            // Enable wire zstd negotiation so send_stream_data compresses the payload.
+            rig.conn.remote_version = crate::transport::wire_compression::WIRE_ZSTD_MIN_VERSION;
+
+            let uncompressed_len = 32 * 1024usize;
+            let compressible = Bytes::from(vec![0x41u8; uncompressed_len]);
+            let send_bytes = Arc::new(AtomicU64::new(0));
+            let send_calls = Arc::new(AtomicU64::new(0));
+            let sb = Arc::clone(&send_bytes);
+            let sc = Arc::clone(&send_calls);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            rig.conn
+                .send_stream_data_with_delivery(
+                    StreamId::next(),
+                    compressible,
+                    None,
+                    Some(done_tx),
+                    None,
+                    Some(Box::new(move |n| {
+                        sb.fetch_add(n, Ordering::Relaxed);
+                        sc.fetch_add(1, Ordering::Relaxed);
+                    })),
+                )
+                .await
+                .unwrap();
+
+            let arrival = rig
+                .peer
+                .peer_inbound
+                .streams
+                .recv()
+                .await
+                .expect("compressed stream arrived");
+            assert_eq!(
+                arrival.handle.assemble().await.unwrap().len(),
+                uncompressed_len
+            );
+            assert!(matches!(done_rx.await, Ok(StreamSendOutcome::Delivered)));
+            rig.settle(Duration::from_millis(200)).await;
+            assert!(rig.recv_soon().await.is_none());
+
+            let delivered = send_bytes.load(Ordering::Relaxed);
+            assert_eq!(send_calls.load(Ordering::Relaxed), 1);
+            assert!(
+                delivered > 0 && delivered < uncompressed_len as u64,
+                "expected post-zstd wire bytes in (0, {uncompressed_len}), got {delivered}"
+            );
+
+            // Successful pipe_stream_data_with_delivery reports actual forwarded bytes.
+            let inbound_id = StreamId::next();
+            let piped = bytes_of(6000);
+            rig.peer_sends_stream(inbound_id, Some(b"pipe-cb"), piped.clone())
+                .await;
+            assert_eq!(rig.conn.recv().await.unwrap(), b"pipe-cb");
+            let source = rig
+                .registry
+                .claim_or_wait(rig.conn.remote_addr(), inbound_id, Duration::from_secs(1))
+                .await
+                .expect("registered");
+
+            let pipe_bytes = Arc::new(AtomicU64::new(0));
+            let pipe_calls = Arc::new(AtomicU64::new(0));
+            let pb = Arc::clone(&pipe_bytes);
+            let pc = Arc::clone(&pipe_calls);
+            rig.conn
+                .pipe_stream_data_with_delivery(
+                    StreamId::next(),
+                    source,
+                    None,
+                    None,
+                    Some(Box::new(move |n| {
+                        pb.fetch_add(n, Ordering::Relaxed);
+                        pc.fetch_add(1, Ordering::Relaxed);
+                    })),
+                )
+                .await
+                .unwrap();
+            let piped_arrival = rig
+                .peer
+                .peer_inbound
+                .streams
+                .recv()
+                .await
+                .expect("piped stream arrived");
+            assert_eq!(
+                piped_arrival.handle.assemble().await.unwrap(),
+                piped.to_vec()
+            );
+            rig.settle(Duration::from_millis(200)).await;
+            assert!(rig.recv_soon().await.is_none());
+            assert_eq!(pipe_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(pipe_bytes.load(Ordering::Relaxed), 6000);
+        },
+    );
+
+    // 2. Refused stream under SHADOW limits must NOT invoke the delivery callback.
+    run(
+        "native-conn-delivery-callback-refused",
+        QuicPathLimits::SHADOW,
+        None,
+        |mut rig| async move {
+            let refused_calls = Arc::new(AtomicU64::new(0));
+            let rc = Arc::clone(&refused_calls);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            rig.conn
+                .send_stream_data_with_delivery(
+                    StreamId::next(),
+                    bytes_of(3 * 1024 * 1024),
+                    None,
+                    Some(done_tx),
+                    None,
+                    Some(Box::new(move |_| {
+                        rc.fetch_add(1, Ordering::Relaxed);
+                    })),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(done_rx.await, Ok(StreamSendOutcome::Dropped)));
+            assert!(matches!(
+                rig.conn.recv().await,
+                Err(TransportError::ConnectionClosed(_))
+            ));
+            // Drain any remaining outbound task if `recv` did not already reap it.
+            while let Some(outbound_res) = rig.conn.outbound.next().await {
+                assert!(
+                    matches!(outbound_res, Ok(Err(_))),
+                    "refused QUIC stream task must complete with Err, got {outbound_res:?}"
+                );
+            }
+            assert!(rig.conn.outbound.is_empty());
+            assert_eq!(rig.sends(SendKind::Stream, QuicSendResult::Dropped), 1);
+            assert_eq!(
+                refused_calls.load(Ordering::Relaxed),
+                0,
+                "refused QUIC stream must not invoke delivery callback"
+            );
+        },
+    );
+
+    // 3. Stalled pipe must NOT invoke the delivery callback.
+    run(
+        "native-conn-delivery-callback-pipe-stall",
+        QuicPathLimits::DEFAULT,
+        None,
+        |mut rig| async move {
+            let inbound_id = StreamId::next();
+            let mut held = rig
+                .peer
+                .peer
+                .connection()
+                .inner()
+                .open_uni()
+                .await
+                .expect("open");
+            let header = FrameHeader::stream(inbound_id, 10_000, 0).expect("valid header");
+            held.write_all(&header.encode()).await.expect("header");
+            while rig.registry.orphan_count() < 1 {
+                assert!(rig.recv_soon().await.is_none());
+                rig.settle(Duration::from_millis(100)).await;
+            }
+            let source = rig
+                .registry
+                .claim_or_wait(rig.conn.remote_addr(), inbound_id, Duration::from_secs(1))
+                .await
+                .expect("registered");
+
+            let stalled_calls = Arc::new(AtomicU64::new(0));
+            let sc = Arc::clone(&stalled_calls);
+            rig.conn
+                .pipe_stream_data_with_delivery(
+                    StreamId::next(),
+                    source,
+                    None,
+                    None,
+                    Some(Box::new(move |_| {
+                        sc.fetch_add(1, Ordering::Relaxed);
+                    })),
+                )
+                .await
+                .unwrap();
+            rig.settle(Duration::from_secs(30)).await;
+            assert_eq!(rig.sends(SendKind::Pipe, QuicSendResult::Dropped), 1);
+            assert_eq!(
+                stalled_calls.load(Ordering::Relaxed),
+                0,
+                "stalled QUIC pipe must not invoke delivery callback"
+            );
+            drop(held);
+        },
+    );
+}

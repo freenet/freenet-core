@@ -1510,6 +1510,29 @@ fn derive_peer_seed(master_seed: u64, peer_index: usize) -> u64 {
     seed
 }
 
+/// The share of joins a default simulation decides native: this release's
+/// [`QUIC_NATIVE_PERCENT`](crate::operations::connect::native::QUIC_NATIVE_PERCENT),
+/// what production runs. A configuration value only: a default simulation
+/// makes no native connect until it turns on the version ack
+/// (`enable_gateway_ack_version`, #5161), which `SimNetwork` pins off;
+/// `test_simulation_with_the_version_ack_connects_natively` pins the
+/// behaviour.
+pub(crate) const SIM_NATIVE_CONNECT_PERCENT: u8 =
+    crate::operations::connect::native::QUIC_NATIVE_PERCENT;
+/// The share of joiner-gateway pairs a default simulation dials native first:
+/// this release's
+/// [`GATEWAY_NATIVE_JOIN_PERCENT`](crate::operations::connect::native::GATEWAY_NATIVE_JOIN_PERCENT).
+pub(crate) const SIM_NATIVE_GATEWAY_JOIN_PERCENT: u8 =
+    crate::operations::connect::native::GATEWAY_NATIVE_JOIN_PERCENT;
+/// Whether a default simulation marks every gateway native in its nodes'
+/// gateway lists, as the published index marks a gateway that admits native
+/// joins. Without the mark no joiner dials a gateway natively, whatever
+/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is. Off, as in the published index
+/// today, which marks no gateway: the field joins every gateway over UDP and
+/// connects natively only between peers. `SimNetwork::with_marked_gateways`
+/// runs the marked shape.
+pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = false;
+
 /// Band of loopback ports [`SimNetwork`] derives peer ports from.
 const SIM_PORT_BASE: u16 = 50000;
 const SIM_PORT_RANGE: u16 = 10000;
@@ -2465,6 +2488,56 @@ impl SimNetwork {
         self
     }
 
+    /// Leaves every gateway unmarked in each node's gateway list, as the
+    /// published index is today: it marks no gateway native, so production
+    /// joins every gateway over UDP and goes native only between peers. The
+    /// simulation default today ([`SIM_GATEWAYS_MARKED_NATIVE`]); a test that
+    /// depends on that join path says so with this, so it keeps its shape if
+    /// the default ever marks gateways. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_unmarked_gateways(&mut self) -> &mut Self {
+        self.mark_gateways(false)
+    }
+
+    /// Marks every gateway native in each node's gateway list, as the
+    /// published index marks a gateway that admits native joins, so joiners
+    /// try a native join first at this release's `GATEWAY_NATIVE_JOIN_PERCENT`.
+    /// The shape of a network once gateways are marked again (the native
+    /// gateway join trial, then UDP removal). Call before the simulation
+    /// starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_marked_gateways(&mut self) -> &mut Self {
+        self.mark_gateways(true)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn mark_gateways(&mut self, native: bool) -> &mut Self {
+        for label in self.pending_labels() {
+            for gateway in &mut self.node_config_mut(&label).gateways {
+                gateway.native = native;
+            }
+        }
+        self
+    }
+
+    /// Turns QUIC-native connects off on every node (both shares 0, every
+    /// gateway unmarked), so every connect and gateway join takes the legacy
+    /// UDP path: what a simulation ran by default before it matched the
+    /// release. Only for a test of UDP-connect behaviour; say why at the call
+    /// site. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_udp_connect(&mut self) -> &mut Self {
+        for label in self.pending_labels() {
+            let config = self.node_config_mut(&label);
+            config.native_connect_override = Some(0);
+            config.native_gateway_join_override = Some(0);
+            for gateway in &mut config.gateways {
+                gateway.native = false;
+            }
+        }
+        self
+    }
+
     /// As [`Self::with_native_connect`], for the node `label` only.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_node_native_connect(&mut self, label: &NodeLabel, percent: u8) -> &mut Self {
@@ -2581,9 +2654,11 @@ impl SimNetwork {
     }
 
     /// Clears the native connect and native gateway join shares on every
-    /// node, so each runs this release's own (`QUIC_NATIVE_PERCENT`,
-    /// `GATEWAY_NATIVE_JOIN_PERCENT`) instead of the simulation default of 0%.
-    /// For a test of the shipped defaults. Call before the simulation starts.
+    /// node, so each resolves this release's own as production does
+    /// (`NATIVE_DIAL_READY` with `QUIC_NATIVE_PERCENT` and
+    /// `GATEWAY_NATIVE_JOIN_PERCENT`) instead of the simulation default, which
+    /// pins the two percents. For a test of the shipped resolution. Call
+    /// before the simulation starts.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_release_native_share(&mut self) -> &mut Self {
         for label in self.pending_labels() {
@@ -4077,12 +4152,15 @@ impl SimNetwork {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
-            // Pinned, like the QUIC mode and data share above: a default
-            // simulation decides no connect native, whatever this release's
-            // `QUIC_NATIVE_PERCENT` and `GATEWAY_NATIVE_JOIN_PERCENT` are. A test
-            // turns native on with `with_native_connect` / `with_native_gateway_join`.
-            config.native_connect_override = Some(0);
-            config.native_gateway_join_override = Some(0);
+            // Pinned to the release's own shares, like the QUIC mode and data
+            // share above: a default simulation runs the native connect
+            // configuration production runs. Pinned to the constants (not left
+            // `None`) so a change to how a node resolves its default does not
+            // move simulations, while a deliberate release change to
+            // `QUIC_NATIVE_PERCENT` / `GATEWAY_NATIVE_JOIN_PERCENT` does. A test
+            // of the legacy UDP connect opts out with `with_udp_connect`.
+            config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
+            config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
             config.key_pair = keypair;
             config.network_listener_ip = ip.into();
             config.network_listener_port = port;
@@ -4197,16 +4275,22 @@ impl SimNetwork {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
-            // Pinned like the gateway site above: no native connect by default.
-            config.native_connect_override = Some(0);
-            config.native_gateway_join_override = Some(0);
+            // Pinned like the gateway site above: the release's native shares.
+            config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
+            config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
             for GatewayConfig {
                 peer_key_location,
                 location,
                 ..
             } in &gateways
             {
-                config.add_gateway(InitPeerNode::new(peer_key_location.clone(), *location));
+                // Unmarked, as in today's published index: a default joiner
+                // joins the gateway over UDP. `with_marked_gateways` marks
+                // them.
+                config.add_gateway(
+                    InitPeerNode::new(peer_key_location.clone(), *location)
+                        .with_native(SIM_GATEWAYS_MARKED_NATIVE),
+                );
             }
             // Use an explicit per-node port when the test requested specific
             // ring locations (see `new_with_node_locations`); otherwise the
@@ -5060,8 +5144,10 @@ impl SimNetwork {
     }
 
     /// Handle to every node's state store, populated by
-    /// [`Self::run_simulation`]. Take it before the run (the run consumes the
-    /// network) and pass it to [`check_convergence_from_logs_and_state`].
+    /// [`Self::run_simulation`], [`Self::run_controlled_simulation`] and
+    /// [`Self::run_simulation_direct`]. Take it before the run (the run
+    /// consumes the network) and pass it to
+    /// [`check_convergence_from_logs_and_state`].
     pub fn final_state_handle(&self) -> FinalStateHandle {
         self.final_states.clone()
     }
@@ -5807,7 +5893,7 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             self.final_states
-                .register(self.node_addresses.get(&label), &shared_storage);
+                .register(&self.node_addresses[&label], &shared_storage);
 
             let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                 receiver_ch,
@@ -5875,7 +5961,7 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             self.final_states
-                .register(self.node_addresses.get(&label), &shared_storage);
+                .register(&self.node_addresses[&label], &shared_storage);
 
             let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                 receiver_ch,
@@ -6291,6 +6377,8 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             node_storages.insert(label.clone(), shared_storage.clone());
+            self.final_states
+                .register(&self.node_addresses[&label], &shared_storage);
 
             // Create MemoryEventsGen without RNG (deterministic mode)
             // Clone receiver_ch so each node gets its own subscription
@@ -6386,6 +6474,8 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             node_storages.insert(label.clone(), shared_storage.clone());
+            self.final_states
+                .register(&self.node_addresses[&label], &shared_storage);
 
             // Create MemoryEventsGen without RNG (deterministic mode)
             // Clone receiver_ch so each node gets its own subscription
@@ -7140,6 +7230,7 @@ impl SimNetwork {
                 let addr = *self.node_addresses.get(&label).expect("gateway address");
 
                 let shared_storage = crate::wasm_runtime::MockStateStorage::new();
+                self.final_states.register(&addr, &shared_storage);
 
                 let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                     receiver_ch,
@@ -7193,6 +7284,7 @@ impl SimNetwork {
                 let addr = *self.node_addresses.get(&label).expect("node address");
 
                 let shared_storage = crate::wasm_runtime::MockStateStorage::new();
+                self.final_states.register(&addr, &shared_storage);
 
                 let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                     receiver_ch,
@@ -7390,6 +7482,7 @@ impl SimNetwork {
                 .expect("user_ev_controller should be set");
             let labels: Vec<_> = self.labels.clone();
             let event_logs = self.event_listener.logs.clone();
+            let final_states = self.final_states.clone();
 
             // Give nodes time to start and establish connections
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -7439,7 +7532,8 @@ impl SimNetwork {
             } else {
                 let converged = 'convergence: {
                     for round in 0..30u32 {
-                        let result = check_convergence_from_logs(&event_logs).await;
+                        let result =
+                            check_convergence_from_logs_and_state(&event_logs, &final_states).await;
                         let total = result.converged.len() + result.diverged.len();
                         if total > 0 && result.diverged.is_empty() {
                             tracing::info!(
@@ -8136,32 +8230,58 @@ pub struct FinalStateHandle(
     Arc<std::sync::Mutex<BTreeMap<SocketAddr, crate::wasm_runtime::MockStateStorage>>>,
 );
 
+/// What a node's registered store says about one contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoredCopy {
+    /// No store is registered for this address.
+    Unregistered,
+    /// The store is registered but holds no copy of the contract.
+    Absent,
+    /// The store holds the contract; `state_hash_full` of its state.
+    Hash(String),
+}
+
 impl FinalStateHandle {
-    fn register(&self, addr: Option<&SocketAddr>, storage: &crate::wasm_runtime::MockStateStorage) {
-        if let Some(addr) = addr {
-            self.0
-                .lock()
-                .expect("final-state map poisoned")
-                .insert(*addr, storage.clone());
-        }
+    /// Register a node's store under the address its event-log entries carry.
+    /// Callers index `node_addresses` directly, so a node with no address
+    /// panics instead of being silently left out of the state-based check.
+    fn register(&self, addr: &SocketAddr, storage: &crate::wasm_runtime::MockStateStorage) {
+        self.0
+            .lock()
+            .expect("final-state map poisoned")
+            .insert(*addr, storage.clone());
     }
 
-    fn final_hash(&self, addr: &SocketAddr, key: &ContractKey) -> Option<String> {
+    fn stored_copy(&self, addr: &SocketAddr, key: &ContractKey) -> StoredCopy {
         let map = self.0.lock().expect("final-state map poisoned");
-        map.get(addr)
-            .and_then(|storage| storage.get_stored_state(key))
-            .map(|state| crate::tracing::state_hash_full(&state))
+        match map.get(addr) {
+            None => StoredCopy::Unregistered,
+            Some(storage) => match storage.get_stored_state(key) {
+                None => StoredCopy::Absent,
+                Some(state) => StoredCopy::Hash(crate::tracing::state_hash_full(&state)),
+            },
+        }
     }
 }
 
 /// [`check_convergence_from_logs`], but each peer's state is read from its
 /// store at the end of the run instead of from its last logged hash.
 ///
-/// The PEER SET is unchanged: a peer is checked for a contract iff it logged a
-/// stored-state hash for it, exactly as before, so this cannot pull in copies
-/// the old check never compared. Only the value moves from "the last hash it
-/// logged" to "the state it actually holds". A peer whose store no longer has
-/// the contract (evicted) keeps its last logged hash, the old behaviour.
+/// The candidate peer set is the old one: a peer is considered for a contract
+/// iff it logged a stored-state hash for it, so this cannot pull in copies the
+/// old check never compared. For each candidate:
+///
+/// - store registered and holding the contract: compared by the
+///   `state_hash_full` of the state it holds;
+/// - store registered but WITHOUT the contract (evicted, or never stored):
+///   EXCLUDED from the comparison. Its last logged hash cannot stand in, because
+///   logged hashes are not all in the `state_hash_full` format (an
+///   `InterestSync` `StateConfirmed` logs the hex of a summary), so it would
+///   always read as diverged next to re-hashed stores. Holding no copy is not a
+///   divergence; a contract left with fewer than two compared peers is skipped,
+///   as in the log-only check;
+/// - no store registered for the address: keeps its last logged hash, the
+///   log-only behaviour.
 pub async fn check_convergence_from_logs_and_state(
     logs: &Arc<tokio::sync::Mutex<Vec<crate::tracing::NetLogMessage>>>,
     final_states: &FinalStateHandle,
@@ -8184,14 +8304,21 @@ pub async fn check_convergence_from_logs_and_state(
 
     let mut converged = Vec::new();
     let mut diverged = Vec::new();
-    for (contract_key, (key, mut peer_states)) in contract_states {
+    for (contract_key, (key, logged)) in contract_states {
+        let mut peer_states: BTreeMap<SocketAddr, String> = BTreeMap::new();
+        for (addr, logged_hash) in logged {
+            match final_states.stored_copy(&addr, &key) {
+                StoredCopy::Unregistered => {
+                    peer_states.insert(addr, logged_hash);
+                }
+                StoredCopy::Absent => {}
+                StoredCopy::Hash(actual) => {
+                    peer_states.insert(addr, actual);
+                }
+            }
+        }
         if peer_states.len() < 2 {
             continue;
-        }
-        for (addr, hash) in peer_states.iter_mut() {
-            if let Some(actual) = final_states.final_hash(addr, &key) {
-                *hash = actual;
-            }
         }
         let unique_states: HashSet<&String> = peer_states.values().collect();
         if unique_states.len() == 1 {
@@ -8343,6 +8470,215 @@ mod tests {
         assert_eq!(next_free_sim_port(last, &taken), SIM_PORT_BASE);
     }
 
+    /// Every runner whose callers read [`FinalStateHandle`] must register every
+    /// node's store with it. `check_convergence_from_logs_and_state` keeps a
+    /// peer's last LOGGED hash when its store is not registered, so a runner
+    /// that skips registration silently turns the state-based check back into
+    /// the log-only one, which reports the originator of a run's last write as
+    /// diverged (#5172). `run_controlled_simulation` and
+    /// `run_simulation_direct` both skipped it.
+    fn assert_every_node_registered(
+        runner: &str,
+        finals: &FinalStateHandle,
+        addrs: &HashMap<NodeLabel, SocketAddr>,
+    ) {
+        let expected: std::collections::BTreeSet<SocketAddr> = addrs.values().copied().collect();
+        assert_eq!(expected.len(), 3, "test setup: one gateway and two nodes");
+        let registered: std::collections::BTreeSet<SocketAddr> = finals
+            .0
+            .lock()
+            .expect("final-state map poisoned")
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            registered, expected,
+            "{runner}: a node's store is missing from FinalStateHandle"
+        );
+    }
+
+    fn small_sim(name: &str, seed: u64) -> SimNetwork {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(SimNetwork::new(name, 1, 2, 7, 3, 10, 2, seed))
+    }
+
+    /// The registry is keyed on `node_addresses`, while each log entry carries
+    /// the node's own `socket_addr()`. If the two ever differ, every lookup
+    /// misses and the state-based check silently degrades to the log-only one
+    /// while the key-set check above stays green. So in a real run, every
+    /// logged `(peer, contract)` must resolve to a stored copy. This also
+    /// catches a registered store the node never writes to.
+    async fn assert_logged_pairs_resolve(
+        runner: &str,
+        logs: &Arc<tokio::sync::Mutex<Vec<crate::tracing::NetLogMessage>>>,
+        finals: &FinalStateHandle,
+    ) {
+        let pairs: BTreeMap<(SocketAddr, String), ContractKey> = logs
+            .lock()
+            .await
+            .iter()
+            .filter(|log| log.kind.stored_state_hash().is_some())
+            .filter_map(|log| {
+                let key = log.kind.contract_key()?;
+                Some(((log.peer_id.socket_addr(), format!("{key:?}")), key))
+            })
+            .collect();
+        let peers: std::collections::BTreeSet<SocketAddr> =
+            pairs.keys().map(|(addr, _)| *addr).collect();
+        assert!(
+            peers.len() >= 2,
+            "{runner}: test setup: at least two peers must log a stored state, got {peers:?}"
+        );
+        for ((addr, _), key) in &pairs {
+            assert!(
+                matches!(finals.stored_copy(addr, key), StoredCopy::Hash(_)),
+                "{runner}: logged peer {addr} has no stored copy of {key} in FinalStateHandle \
+                 ({:?})",
+                finals.stored_copy(addr, key)
+            );
+        }
+    }
+
+    #[test]
+    fn run_controlled_simulation_registers_every_node_store() {
+        const SEED: u64 = 0xF15A_7E00_0001;
+        const NAME: &str = "final-state-controlled";
+        let sim = small_sim(NAME, SEED);
+        let finals = sim.final_state_handle();
+        let logs = sim.event_logs_handle();
+        let addrs = sim.node_addresses.clone();
+        let contract = SimOperation::create_test_contract(0x51);
+        let contract_id = *contract.key().id();
+        let mut operations = vec![ScheduledOperation::new(
+            NodeLabel::gateway(NAME, 0),
+            SimOperation::Put {
+                contract,
+                state: vec![1, 2, 3, 4],
+                subscribe: true,
+            },
+        )];
+        for i in 1..=2 {
+            operations.push(ScheduledOperation::new(
+                NodeLabel::node(NAME, i),
+                SimOperation::Subscribe { contract_id },
+            ));
+        }
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "run_controlled_simulation failed: {:?}",
+            result.turmoil_result.err()
+        );
+        assert_every_node_registered("run_controlled_simulation", &finals, &addrs);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(assert_logged_pairs_resolve(
+            "run_controlled_simulation",
+            &logs,
+            &finals,
+        ));
+    }
+
+    #[test]
+    fn run_simulation_direct_registers_every_node_store() {
+        const SEED: u64 = 0xF15A_7E00_0002;
+        let sim = small_sim("final-state-direct", SEED);
+        let finals = sim.final_state_handle();
+        let addrs = sim.node_addresses.clone();
+        let result =
+            sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 1, 1, Duration::from_secs(1));
+        assert!(result.is_ok(), "run_simulation_direct failed: {result:?}");
+        assert_every_node_registered("run_simulation_direct", &finals, &addrs);
+    }
+
+    /// A registered store with no copy of a contract is EXCLUDED from the
+    /// comparison. Its last logged hash may be a `StateConfirmed` summary hex,
+    /// not a `state_hash_full`, so keeping it would report a divergence next to
+    /// re-hashed stores even when nothing differs.
+    #[tokio::test]
+    async fn convergence_from_state_excludes_registered_peer_without_a_copy() {
+        use crate::message::Transaction;
+        use crate::tracing::{EventKind, NetLogMessage, event_kind::UpdateEvent};
+
+        let contract = SimOperation::create_test_contract(8);
+        let key = contract.key();
+        let state = WrappedState::new(vec![4, 4, 4]);
+        let hash = crate::tracing::state_hash_full(&state);
+
+        let peer = |port: u16| {
+            let addr: SocketAddr = (Ipv6Addr::LOCALHOST, port).into();
+            let pkl = PeerKeyLocation::new(TransportKeypair::new().public().clone(), addr);
+            (addr, pkl)
+        };
+        let (a_addr, a) = peer(41_011);
+        let (b_addr, b) = peer(41_012);
+        let (evicted_addr, evicted) = peer(41_013);
+        let applied = |pkl: &PeerKeyLocation, hash: &str| NetLogMessage {
+            tx: *Transaction::NULL,
+            datetime: chrono::Utc::now(),
+            peer_id: crate::node::PeerId::new(pkl.pub_key().clone(), pkl.socket_addr().unwrap()),
+            kind: EventKind::Update(UpdateEvent::UpdateSuccess {
+                id: *Transaction::NULL,
+                requester: pkl.clone(),
+                target: pkl.clone(),
+                key,
+                timestamp: 0,
+                state_hash_before: None,
+                state_hash_after: Some(hash.to_string()),
+                state_size: None,
+            }),
+        };
+        // The evicted peer's last logged value is in another format (a summary
+        // hex), as a `StateConfirmed` would log.
+        let logs = Arc::new(tokio::sync::Mutex::new(vec![
+            applied(&a, &hash),
+            applied(&b, &hash),
+            applied(&evicted, "0badc0de"),
+        ]));
+
+        let a_store = crate::wasm_runtime::MockStateStorage::new();
+        let b_store = crate::wasm_runtime::MockStateStorage::new();
+        let evicted_store = crate::wasm_runtime::MockStateStorage::new();
+        a_store.seed_state(key, state.clone());
+        b_store.seed_state(key, state.clone());
+        let finals = FinalStateHandle::default();
+        finals.register(&a_addr, &a_store);
+        finals.register(&b_addr, &b_store);
+        finals.register(&evicted_addr, &evicted_store);
+
+        let result = check_convergence_from_logs_and_state(&logs, &finals).await;
+        assert_eq!(
+            (result.converged.len(), result.diverged.len()),
+            (1, 0),
+            "a registered peer with no stored copy must not count as diverged"
+        );
+        assert_eq!(
+            result.converged[0].replica_count, 2,
+            "only the two peers holding a copy are compared"
+        );
+
+        // With only one peer left holding a copy, the contract is skipped,
+        // as the log-only check skips a contract logged by one peer.
+        b_store.clear();
+        let result = check_convergence_from_logs_and_state(&logs, &finals).await;
+        assert_eq!((result.converged.len(), result.diverged.len()), (0, 0));
+
+        // A held copy that really differs is still a divergence.
+        b_store.seed_state(key, WrappedState::new(vec![5, 5, 5]));
+        let result = check_convergence_from_logs_and_state(&logs, &finals).await;
+        assert_eq!((result.converged.len(), result.diverged.len()), (0, 1));
+    }
+
     /// #5864: two peers of one network were given the same loopback port, so
     /// the later bind took every packet and the other node never got a ring
     /// connection. The cold-burst scenario's network (3 gateways, 100 nodes,
@@ -8478,8 +8814,8 @@ mod tests {
         let reader_store = crate::wasm_runtime::MockStateStorage::new();
         reader_store.seed_state(key, new_state.clone());
         let finals = FinalStateHandle::default();
-        finals.register(Some(&writer_addr), &writer_store);
-        finals.register(Some(&reader_addr), &reader_store);
+        finals.register(&writer_addr, &writer_store);
+        finals.register(&reader_addr, &reader_store);
 
         assert_eq!(
             check_convergence_from_logs(&logs).await.diverged.len(),
@@ -8912,6 +9248,96 @@ mod tests {
             assert_eq!(
                 config.quic_settings().map(|settings| settings.idle_timeout),
                 quic.then_some(Some(Duration::from_secs(5))),
+                "{label}"
+            );
+        }
+    }
+
+    /// A default simulation carries the release's native connect configuration
+    /// (config fields only; the behaviour is pinned by
+    /// `test_simulation_with_the_version_ack_connects_natively`, since a
+    /// default simulation makes no native connect without the version ack):
+    /// both shares pinned to the release constants (not 0, which hid every
+    /// native-only bug from the suite, and not `None`, which would let a
+    /// change to how a node resolves its default move simulations), and no
+    /// gateway marked native, as in today's published index. The helpers
+    /// reach the configs they name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn default_simulation_runs_the_release_native_connect_config() {
+        use crate::operations::connect::native::{
+            GATEWAY_NATIVE_JOIN_PERCENT, QUIC_NATIVE_PERCENT,
+        };
+        let mut sim =
+            SimNetwork::new("native-defaults-6401", 1, 2, 7, 3, 6, 2, 0x6401_0000_0001).await;
+        let labels = labels_in_order(&sim);
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert_eq!(
+                config.native_connect_override,
+                Some(QUIC_NATIVE_PERCENT),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_gateway_join_override,
+                Some(GATEWAY_NATIVE_JOIN_PERCENT),
+                "{label}"
+            );
+            assert!(
+                config.gateways.iter().all(|gateway| !gateway.native),
+                "{label}: no gateway is marked native by default"
+            );
+        }
+        let regular = &labels[1];
+        assert!(
+            !sim.node_config_mut(regular).gateways.is_empty(),
+            "a regular node lists the gateway, so the mark check above is not vacuous"
+        );
+
+        sim.with_marked_gateways();
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert!(
+                config.gateways.iter().all(|gateway| gateway.native),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_gateway_join_override,
+                Some(GATEWAY_NATIVE_JOIN_PERCENT),
+                "{label}: marking gateways keeps the release's join percent"
+            );
+        }
+        sim.with_unmarked_gateways();
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert!(
+                config.gateways.iter().all(|gateway| !gateway.native),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_connect_override,
+                Some(QUIC_NATIVE_PERCENT),
+                "{label}: unmarking gateways leaves peer-to-peer native on"
+            );
+        }
+
+        let mut udp = SimNetwork::new(
+            "native-defaults-udp-6401",
+            1,
+            2,
+            7,
+            3,
+            6,
+            2,
+            0x6401_0000_0002,
+        )
+        .await;
+        udp.with_udp_connect();
+        for label in &labels_in_order(&udp) {
+            let config = udp.node_config_mut(label);
+            assert_eq!(config.native_connect_override, Some(0), "{label}");
+            assert_eq!(config.native_gateway_join_override, Some(0), "{label}");
+            assert!(
+                config.gateways.iter().all(|gateway| !gateway.native),
                 "{label}"
             );
         }

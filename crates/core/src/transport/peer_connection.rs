@@ -324,6 +324,7 @@ struct TelemetryTestCounts {
     transfers_acked: u32,
     abandoned: u32,
     retransmissions: u32,
+    retransmitted_bytes: u64,
     /// RTO resends the egress cap deferred.
     retransmits_deferred: u32,
     /// RTO resends sent uncapped after their deferral limit.
@@ -2515,10 +2516,12 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                         };
                         match sent {
                             Ok(_) => {
-                                super::TRANSPORT_METRICS.record_retransmission_sent();
+                                let resent_bytes = packet.len() as u64;
+                                super::TRANSPORT_METRICS.record_retransmission_sent(resent_bytes);
                                 #[cfg(test)]
                                 {
                                     self.telemetry_test_counts.retransmissions += 1;
+                                    self.telemetry_test_counts.retransmitted_bytes += resent_bytes;
                                 }
                                 // Refresh the packet's send timestamp to the actual
                                 // post-send instant. Since #4345 get_resend KEEPS the
@@ -3784,6 +3787,28 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
         progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
     ) {
+        self.outbound_stream_with_id_observed(
+            stream_id,
+            data,
+            metadata,
+            completion_tx,
+            progress,
+            None,
+        )
+        .await;
+    }
+
+    /// Spawn an outbound stream transfer with an optional transport-level
+    /// delivery callback invoked only upon acknowledged completion.
+    async fn outbound_stream_with_id_observed(
+        &mut self,
+        stream_id: StreamId,
+        data: bytes::Bytes,
+        metadata: Option<bytes::Bytes>,
+        completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
+        progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+        on_delivered: Option<super::StreamDeliveryCallback>,
+    ) {
         let udp = self.udp_stream_sender();
         let allow_zstd =
             crate::transport::wire_compression::version_supports_wire_zstd(self.remote_version());
@@ -3798,28 +3823,56 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     progress,
                     udp,
                     allow_zstd,
+                    on_delivered,
                 )
                 .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
             ),
             None => GlobalExecutor::spawn(
-                udp.send_stream(stream_id, data, metadata, completion_tx, progress)
-                    .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
+                async move {
+                    let result = udp
+                        .send_stream(stream_id, data, metadata, completion_tx, progress)
+                        .await;
+                    if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                        cb(stats.bytes_transferred);
+                    }
+                    result
+                }
+                .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
             ),
         };
         self.outbound_stream_futures.push(task);
     }
 
-    /// Pipe an inbound stream to an outbound connection.
-    ///
-    /// This forwards fragments from `inbound_handle` to the remote peer as they arrive,
-    /// without waiting for full reassembly. Used by intermediate nodes for low-latency
-    /// stream forwarding.
+    #[cfg(test)]
     async fn pipe_stream_to_remote(
         &mut self,
         outbound_stream_id: StreamId,
         inbound_handle: super::IncomingStream,
         metadata: Option<bytes::Bytes>,
         progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+    ) {
+        self.pipe_stream_to_remote_observed(
+            outbound_stream_id,
+            inbound_handle,
+            metadata,
+            progress,
+            None,
+        )
+        .await;
+    }
+
+    /// Pipe an inbound stream to an outbound connection.
+    ///
+    /// This forwards fragments from `inbound_handle` to the remote peer as they arrive,
+    /// without waiting for full reassembly. Used by intermediate nodes for low-latency
+    /// stream forwarding. Invokes `on_delivered` only upon acknowledged completion.
+    async fn pipe_stream_to_remote_observed(
+        &mut self,
+        outbound_stream_id: StreamId,
+        inbound_handle: super::IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+        on_delivered: Option<super::StreamDeliveryCallback>,
     ) {
         let udp = self.udp_stream_sender();
         let task = match self.quic_data_route() {
@@ -3831,12 +3884,21 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     metadata,
                     progress,
                     udp,
+                    on_delivered,
                 )
                 .instrument(span!(tracing::Level::DEBUG, "pipe_stream")),
             ),
             None => GlobalExecutor::spawn(
-                udp.pipe_stream(outbound_stream_id, inbound_handle, metadata, progress)
-                    .instrument(span!(tracing::Level::DEBUG, "pipe_stream")),
+                async move {
+                    let result = udp
+                        .pipe_stream(outbound_stream_id, inbound_handle, metadata, progress)
+                        .await;
+                    if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                        cb(stats.bytes_transferred);
+                    }
+                    result
+                }
+                .instrument(span!(tracing::Level::DEBUG, "pipe_stream")),
             ),
         };
         self.outbound_stream_futures.push(task);
@@ -4272,9 +4334,37 @@ impl<S: super::Socket> super::PeerConnectionApi for PeerConnection<S> {
     ) -> std::pin::Pin<
         Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
     > {
+        self.send_stream_data_with_delivery(
+            stream_id,
+            data,
+            metadata,
+            completion_tx,
+            progress,
+            None,
+        )
+    }
+
+    fn send_stream_data_with_delivery(
+        &mut self,
+        stream_id: StreamId,
+        data: bytes::Bytes,
+        metadata: Option<bytes::Bytes>,
+        completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
+        progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+        on_delivered: Option<super::StreamDeliveryCallback>,
+    ) -> std::pin::Pin<
+        Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
+    > {
         Box::pin(async move {
-            self.outbound_stream_with_id(stream_id, data, metadata, completion_tx, progress)
-                .await;
+            self.outbound_stream_with_id_observed(
+                stream_id,
+                data,
+                metadata,
+                completion_tx,
+                progress,
+                on_delivered,
+            )
+            .await;
             Ok(())
         })
     }
@@ -4288,9 +4378,34 @@ impl<S: super::Socket> super::PeerConnectionApi for PeerConnection<S> {
     ) -> std::pin::Pin<
         Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
     > {
+        self.pipe_stream_data_with_delivery(
+            outbound_stream_id,
+            inbound_handle,
+            metadata,
+            progress,
+            None,
+        )
+    }
+
+    fn pipe_stream_data_with_delivery(
+        &mut self,
+        outbound_stream_id: StreamId,
+        inbound_handle: super::IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+        on_delivered: Option<super::StreamDeliveryCallback>,
+    ) -> std::pin::Pin<
+        Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
+    > {
         Box::pin(async move {
-            self.pipe_stream_to_remote(outbound_stream_id, inbound_handle, metadata, progress)
-                .await;
+            self.pipe_stream_to_remote_observed(
+                outbound_stream_id,
+                inbound_handle,
+                metadata,
+                progress,
+                on_delivered,
+            )
+            .await;
             Ok(())
         })
     }

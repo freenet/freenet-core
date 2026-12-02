@@ -309,6 +309,9 @@ tower = { version = "0.5", features = ["util"] }
 # tests. Already in the graph via hyper-rustls; ring only, since default
 # features would add aws-lc-rs.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# Cross-platform tests for Windows setup_wizard::installer zip extraction and
+# signature/checksum verification (production dep stays Windows-only above).
+zip = { workspace = true }
 
 # CI-optimized benchmark suite (~5 min, deterministic)
 [[bench]]

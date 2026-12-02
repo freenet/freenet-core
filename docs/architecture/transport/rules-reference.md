@@ -360,8 +360,8 @@ always-on; only reference-ping is gated.
 ### Transport-redesign baseline telemetry (`transport_snapshot`)
 
 `TRANSPORT_METRICS` carries period counters for loss and ACK overhead
-(`packets_sent`, `packets_retransmitted`, `packets_abandoned`,
-`rto_expiries`, `tlp_probes`, `standalone_ack_*`), NAT failure causes
+(`packets_sent`, `packets_retransmitted`, `bytes_retransmitted`,
+`packets_abandoned`, `rto_expiries`, `tlp_probes`, `standalone_ack_*`), NAT failure causes
 (`nat_fail_*`, which sum to `nat_traversal_failed_error + _version` with a
 different version/non-version split, plus up to 8 per-attempt
 `nat_fail_samples` per period with the sub-reason and what the attempt saw;
@@ -1883,7 +1883,17 @@ rustls's key exchange and the XEdDSA nonce use the OS RNG.
 In SimNetwork: `with_transport_quic` / `with_node_transport_quic` set the
 config value per node (`prefer` at a 100% data share unless set, whatever the
 node default: the harness writes both into every node's config and pins native
-connect and native gateway join at 0%; `"off"` opts a test back to legacy UDP,
+connect and native gateway join to the release's own percents
+(`QUIC_NATIVE_PERCENT`, `GATEWAY_NATIVE_JOIN_PERCENT`) with no gateway marked
+native, as in today's index (gateway joins over UDP); `with_marked_gateways`
+marks them, so joiners try native gateway joins,
+`with_udp_connect` turns native connects off for a test of the UDP connect.
+Default simulations still connect over UDP because SimNetwork pins the
+version ack (#5161) off; call `enable_gateway_ack_version()` for native
+connects. In a test build a loopback punch destination is counted per socket
+address, since every simulated node is `::1` and one shared per-host budget
+would refuse most native setups;
+`"off"` opts a test back to legacy UDP,
 `with_release_quic_data_share` reads the release's own share instead; an unknown value panics;
 tests that start nodes outside SimNetwork, in `crates/core/tests` and through
 freenet-test-network, get the platform default on purpose, as production does,

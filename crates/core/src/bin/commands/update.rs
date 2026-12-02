@@ -1543,28 +1543,40 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// SHA256 checksums parsed from SHA256SUMS.txt
-struct Checksums {
-    entries: std::collections::HashMap<String, String>,
+/// SHA256 checksums parsed from SHA256SUMS.txt.
+///
+/// Accepts standard `sha256sum` lines (`<64-hex>  <filename>` or binary-mode
+/// `<64-hex> *<filename>`), normalizes uppercase hex and an optional leading
+/// UTF-8 BOM, ignores malformed lines, and marks duplicate entries for the
+/// same filename as ambiguous (`None`) so `required_checksum` fails closed.
+pub(super) struct Checksums {
+    entries: std::collections::HashMap<String, Option<String>>,
 }
 
 impl Checksums {
-    fn parse(content: &str) -> Self {
+    pub(super) fn parse(content: &str) -> Self {
         let mut entries = std::collections::HashMap::new();
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         for line in content.lines() {
-            // Format: "hash  filename" or "hash filename"
+            // Format: "<64-hex>  <filename>" or "<64-hex> *<filename>"
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let hash = parts[0].to_string();
-                let filename = parts[1].to_string();
-                entries.insert(filename, hash);
+            if parts.len() == 2
+                && parts[0].len() == 64
+                && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                let hash = parts[0].to_ascii_lowercase();
+                let filename = parts[1].strip_prefix('*').unwrap_or(parts[1]).to_string();
+                entries
+                    .entry(filename)
+                    .and_modify(|slot: &mut Option<String>| *slot = None)
+                    .or_insert_with(|| Some(hash));
             }
         }
         Self { entries }
     }
 
-    fn get(&self, filename: &str) -> Option<&str> {
-        self.entries.get(filename).map(|s| s.as_str())
+    pub(super) fn get(&self, filename: &str) -> Option<&str> {
+        self.entries.get(filename).and_then(|s| s.as_deref())
     }
 }
 
@@ -1869,7 +1881,7 @@ fn validate_release_tag(release: &Release, requested_tag: &str) -> Result<()> {
 /// updater by streaming an unbounded body in place of a tiny manifest /
 /// signature. Exceeding the cap is treated as a (retryable) download failure,
 /// never a lockout.
-async fn download_bytes(url: &str) -> Result<Vec<u8>> {
+pub(super) async fn download_bytes(url: &str) -> Result<Vec<u8>> {
     download_optional_bytes(url)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Download failed: {}", reqwest::StatusCode::NOT_FOUND))
@@ -1880,7 +1892,7 @@ async fn download_bytes(url: &str) -> Result<Vec<u8>> {
 /// list (#5790) so a release-propagation 404 yields a transient retryable
 /// refusal from `verify_release_manifest_signature` rather than a permanent
 /// version gate.
-async fn download_optional_bytes(url: &str) -> Result<Option<Vec<u8>>> {
+pub(super) async fn download_optional_bytes(url: &str) -> Result<Option<Vec<u8>>> {
     download_optional_bytes_within(url, MANIFEST_DOWNLOAD_TIMEOUT).await
 }
 
@@ -1969,12 +1981,20 @@ tokio::task_local! {
     static TEST_RELEASE_PUBKEY: [u8; 32];
 }
 
+#[cfg(test)]
+pub(super) async fn with_test_release_pubkey<F: std::future::Future>(
+    pubkey: [u8; 32],
+    fut: F,
+) -> F::Output {
+    TEST_RELEASE_PUBKEY.scope(pubkey, fut).await
+}
+
 /// Authenticate the raw bytes of `SHA256SUMS.txt` against the baked-in
 /// [`FREENET_RELEASE_PUBKEY`], applying [`REQUIRE_RELEASE_SIGNATURE`].
 /// Thin wrapper over [`verify_manifest_signature_with`] so the policy core
 /// (pubkey + require flag injectable) is unit-testable without the real
 /// signing key and on every target OS.
-fn verify_release_manifest_signature(
+pub(super) fn verify_release_manifest_signature(
     manifest_bytes: &[u8],
     signature: Option<&[u8]>,
     quiet: bool,
@@ -2090,7 +2110,10 @@ fn verify_manifest_signature_with(
 ///
 /// Pure (no I/O) so the fail-closed contract is unit-testable on every CI
 /// runner regardless of target OS.
-fn required_checksum<'a>(checksums: Option<&'a Checksums>, asset_name: &str) -> Result<&'a str> {
+pub(super) fn required_checksum<'a>(
+    checksums: Option<&'a Checksums>,
+    asset_name: &str,
+) -> Result<&'a str> {
     checksums.and_then(|c| c.get(asset_name)).ok_or_else(|| {
         anyhow::anyhow!(
             "No SHA256 checksum available for {asset_name}; refusing to install an \
@@ -2100,7 +2123,7 @@ fn required_checksum<'a>(checksums: Option<&'a Checksums>, asset_name: &str) -> 
     })
 }
 
-fn verify_checksum(file_path: &Path, expected_hash: &str) -> Result<()> {
+pub(super) fn verify_checksum(file_path: &Path, expected_hash: &str) -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
@@ -2200,6 +2223,15 @@ pub(super) async fn download_file(
     let result = download_file_counted(url, dest, quiet, meter, MAX_ARCHIVE_BYTES).await;
     meter.flush();
     result
+}
+
+/// Download a release archive up to `max_bytes` using the updater's hardened
+/// HTTP client (OS root certificates, redirect policy, stall timeout, and
+/// streaming byte cap) without charging a node's daily auto-update meter.
+#[cfg(any(target_os = "windows", test))]
+pub(super) async fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<()> {
+    let meter = staged::ByteMeter::new(u64::MAX);
+    download_file_counted(url, dest, true, &meter, max_bytes).await
 }
 
 async fn download_file_counted(
@@ -5469,6 +5501,48 @@ done
     }
 
     #[test]
+    fn required_checksum_duplicate_entry_is_fail_closed() {
+        let manifest = Checksums::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  fdev-x86_64-pc-windows-msvc.zip\n\
+             bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  fdev-x86_64-pc-windows-msvc.zip\n",
+        );
+        let err = required_checksum(Some(&manifest), "fdev-x86_64-pc-windows-msvc.zip")
+            .expect_err("duplicate entries for the same asset must fail closed");
+        assert!(
+            err.to_string().contains("refusing to install"),
+            "error must state the install was refused, got: {err}"
+        );
+
+        // Plain filename and binary-mode `*filename` refer to the same asset
+        // and must also collide as ambiguous.
+        let mixed_dup = Checksums::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  fdev-x86_64-pc-windows-msvc.zip\n\
+             bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *fdev-x86_64-pc-windows-msvc.zip\n",
+        );
+        required_checksum(Some(&mixed_dup), "fdev-x86_64-pc-windows-msvc.zip")
+            .expect_err("mixed text/binary duplicate entries must fail closed");
+    }
+
+    #[test]
+    fn checksums_parse_normalizes_bom_case_and_binary_prefix_and_rejects_malformed_lines() {
+        let hash_upper = "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF";
+        let hash_lower = hash_upper.to_ascii_lowercase();
+        let manifest = Checksums::parse(&format!(
+            "\u{feff}{hash_upper} *fdev-x86_64-pc-windows-msvc.zip\r\n\
+             not-a-valid-hex-hash  short.zip\r\n\
+             {hash_lower}  extra.zip trailing_garbage\r\n"
+        ));
+        assert_eq!(
+            required_checksum(Some(&manifest), "fdev-x86_64-pc-windows-msvc.zip").unwrap(),
+            hash_lower
+        );
+        required_checksum(Some(&manifest), "short.zip")
+            .expect_err("non-64-hex hash must be ignored");
+        required_checksum(Some(&manifest), "extra.zip")
+            .expect_err("line with trailing tokens must be ignored");
+    }
+
+    #[test]
     fn required_checksum_present_entry_returns_hash() {
         // Happy path: a listed entry resolves to its hash so verification
         // can proceed. Guards against the gate refusing valid installs.
@@ -6344,102 +6418,126 @@ done
             .expect("baked-in release public key must be a valid ed25519 point");
     }
 
-    /// The container image verifies the release manifest at BUILD time, before
-    /// the node binary is ever in the image, so it cannot reuse
-    /// [`FREENET_RELEASE_PUBKEY`] and carries its own DER copy of the same key.
+    /// The container images verify the release manifest at BUILD time, before
+    /// the freenet binary is ever in the image, so they cannot reuse
+    /// [`FREENET_RELEASE_PUBKEY`] and carry their own DER copies of the same
+    /// key (`docker/freenet-node/` and `docker/freenet-gateway/`).
     ///
-    /// Two copies of a key is exactly the shape that rots: rotating the signing
-    /// key and updating only this file would leave every image build failing
+    /// Multiple copies of a key are exactly the shape that rots: rotating the
+    /// signing key and updating only this file would leave image builds failing
     /// signature verification, with an error that points at the download rather
     /// than at the stale key. Pin them together so the rotation fails here, in
     /// CI, instead.
     #[test]
     fn release_pubkey_matches_docker_image_key() {
-        let der: &[u8] =
-            include_bytes!("../../../../../docker/freenet-node/release-signing-key.der");
+        let docker_keys: &[(&str, &[u8])] = &[
+            (
+                "docker/freenet-node/release-signing-key.der",
+                include_bytes!("../../../../../docker/freenet-node/release-signing-key.der"),
+            ),
+            (
+                "docker/freenet-gateway/release-signing-key.der",
+                include_bytes!("../../../../../docker/freenet-gateway/release-signing-key.der"),
+            ),
+        ];
 
         // SubjectPublicKeyInfo for ed25519: a fixed 12-byte header (the
         // AlgorithmIdentifier for id-Ed25519) followed by the raw 32-byte key.
         // Stored as DER rather than PEM so this comparison is a plain byte
         // check with no base64 dependency, and so `openssl pkeyutl -keyform
-        // DER` in the Dockerfile can read the very same file.
+        // DER` in the Dockerfiles can read the very same file.
         const ED25519_SPKI_PREFIX: [u8; 12] = [
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
         ];
-        assert_eq!(
-            der.len(),
-            ED25519_SPKI_PREFIX.len() + FREENET_RELEASE_PUBKEY.len(),
-            "docker release-signing-key.der must be an ed25519 SubjectPublicKeyInfo"
-        );
-        assert_eq!(
-            &der[..ED25519_SPKI_PREFIX.len()],
-            &ED25519_SPKI_PREFIX,
-            "docker release-signing-key.der must carry the ed25519 SPKI header"
-        );
-        assert_eq!(
-            &der[ED25519_SPKI_PREFIX.len()..],
-            FREENET_RELEASE_PUBKEY.as_slice(),
-            "docker/freenet-node/release-signing-key.der does not match the release \
-             key compiled into the node; a key rotation missed one of the two copies"
-        );
+        for (path, der) in docker_keys {
+            assert_eq!(
+                der.len(),
+                ED25519_SPKI_PREFIX.len() + FREENET_RELEASE_PUBKEY.len(),
+                "{path} must be an ed25519 SubjectPublicKeyInfo"
+            );
+            assert_eq!(
+                &der[..ED25519_SPKI_PREFIX.len()],
+                &ED25519_SPKI_PREFIX,
+                "{path} must carry the ed25519 SPKI header"
+            );
+            assert_eq!(
+                &der[ED25519_SPKI_PREFIX.len()..],
+                FREENET_RELEASE_PUBKEY.as_slice(),
+                "{path} does not match the release key compiled into the node; \
+                 a key rotation missed one of the copies"
+            );
+        }
     }
 
-    /// The container image verifies the release manifest at build time and
-    /// mirrors this crate's signing policy (`REQUIRE_RELEASE_SIGNATURE = true`):
+    /// The container images verify the release manifest at build time and
+    /// mirror this crate's signing policy (`REQUIRE_RELEASE_SIGNATURE = true`):
     /// every release must carry a valid `SHA256SUMS.txt.sig`, and any non-200
     /// fetch status (including 404) must abort the image build.
     #[test]
     fn docker_image_signature_policy_matches_require_release_signature() {
-        let dockerfile = include_str!("../../../../../docker/freenet-node/Dockerfile");
-        let code_only: String = dockerfile
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let dockerfiles: &[(&str, &str)] = &[
+            (
+                "docker/freenet-node/Dockerfile",
+                include_str!("../../../../../docker/freenet-node/Dockerfile"),
+            ),
+            (
+                "docker/freenet-gateway/Dockerfile",
+                include_str!("../../../../../docker/freenet-gateway/Dockerfile"),
+            ),
+        ];
 
-        let case_start = code_only
-            .find("case \"${sig_status}\" in")
-            .expect("Dockerfile must inspect sig_status in a case block");
-        let rest = &code_only[case_start..];
-        let case_end = rest
-            .find("esac;")
-            .expect("Dockerfile sig_status case block must end with esac;");
-        let sig_case = &rest[..case_end];
+        for (path, dockerfile) in dockerfiles {
+            let code_only: String = dockerfile
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
 
-        let tolerates_absent_signature = sig_case.contains("echo absent > /tmp/signature-status");
-        assert_eq!(
-            tolerates_absent_signature, !REQUIRE_RELEASE_SIGNATURE,
-            "docker/freenet-node/Dockerfile tolerates a missing release signature = {}, \
-             but REQUIRE_RELEASE_SIGNATURE = {}. The Dockerfile policy must match \
-             REQUIRE_RELEASE_SIGNATURE.",
-            tolerates_absent_signature, REQUIRE_RELEASE_SIGNATURE
-        );
+            let case_start = code_only
+                .find("case \"${sig_status}\" in")
+                .unwrap_or_else(|| panic!("{path} must inspect sig_status in a case block"));
+            let rest = &code_only[case_start..];
+            let case_end = rest
+                .find("esac;")
+                .unwrap_or_else(|| panic!("{path} sig_status case block must end with esac;"));
+            let sig_case = &rest[..case_end];
 
-        assert!(
-            !sig_case.contains("404"),
-            "the Dockerfile sig_status case block must not special-case HTTP 404: {sig_case}"
-        );
+            let tolerates_absent_signature =
+                sig_case.contains("echo absent > /tmp/signature-status");
+            assert_eq!(
+                tolerates_absent_signature, !REQUIRE_RELEASE_SIGNATURE,
+                "{path} tolerates a missing release signature = {}, \
+                 but REQUIRE_RELEASE_SIGNATURE = {}. The Dockerfile policy must match \
+                 REQUIRE_RELEASE_SIGNATURE.",
+                tolerates_absent_signature, REQUIRE_RELEASE_SIGNATURE
+            );
 
-        let verify_pos = sig_case
-            .find("openssl pkeyutl -verify")
-            .expect("Dockerfile 200) arm must run openssl pkeyutl -verify");
-        let verified_marker_pos = sig_case
-            .find("echo verified > /tmp/signature-status")
-            .expect("Dockerfile 200) arm must record verified status");
-        assert!(
-            verify_pos < verified_marker_pos,
-            "Dockerfile must verify the signature before writing /tmp/signature-status"
-        );
+            assert!(
+                !sig_case.contains("404"),
+                "{path} sig_status case block must not special-case HTTP 404: {sig_case}"
+            );
 
-        let fallback_start = sig_case
-            .find("*)")
-            .expect("Dockerfile sig_status case block must have a *) fail-closed arm");
-        let fallback_arm = &sig_case[fallback_start..];
-        assert!(
-            fallback_arm.contains("refusing to build an unverified image")
-                && fallback_arm.contains("exit 1"),
-            "Dockerfile *) arm must refuse to build an unverified image and exit 1: {fallback_arm}"
-        );
+            let verify_pos = sig_case
+                .find("openssl pkeyutl -verify")
+                .unwrap_or_else(|| panic!("{path} 200) arm must run openssl pkeyutl -verify"));
+            let verified_marker_pos = sig_case
+                .find("echo verified > /tmp/signature-status")
+                .unwrap_or_else(|| panic!("{path} 200) arm must record verified status"));
+            assert!(
+                verify_pos < verified_marker_pos,
+                "{path} must verify the signature before writing /tmp/signature-status"
+            );
+
+            let fallback_start = sig_case.find("*)").unwrap_or_else(|| {
+                panic!("{path} sig_status case block must have a *) fail-closed arm")
+            });
+            let fallback_arm = &sig_case[fallback_start..];
+            assert!(
+                fallback_arm.contains("refusing to build an unverified image")
+                    && fallback_arm.contains("exit 1"),
+                "{path} *) arm must refuse to build an unverified image and exit 1: {fallback_arm}"
+            );
+        }
     }
 
     #[test]
