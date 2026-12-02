@@ -1098,107 +1098,70 @@ fn test_simulation_uses_no_blocking_pool_thread() {
 #[test_log::test]
 fn test_same_seed_same_trace_in_one_process_past_four_minutes() {
     const SEED: u64 = 0xD15C_6123;
-    const NODES: usize = 9;
-    const CONTRACTS: u8 = 4;
     const ROUNDS: usize = 36;
+    // Four PUTs, nine SUBSCRIBEs and three operations a round, 2 s apart.
+    let op_seconds = (4 + 9 + 3 * ROUNDS) * 2;
+    assert!(op_seconds > 220, "operations must outlast the third walk");
+    let trace = |name: &str| busy_sim_trace(name, SEED, ROUNDS, |_| {}).0;
+    assert_same_traces(
+        trace,
+        &[
+            "disk-det-run1",
+            "disk-det-run2",
+            "disk-det-run3",
+            "disk-det-run4",
+            "disk-det-run5",
+        ],
+    );
+}
 
-    fn run_and_trace(name: &str) -> Vec<String> {
-        setup_deterministic_state(SEED);
-        let rt = create_runtime();
-        let (mut sim, logs_handle) = rt.block_on(async {
-            let sim = SimNetwork::new(name, 1, NODES, 10, 3, 8, 3, SEED).await;
-            let logs_handle = sim.event_logs_handle();
-            (sim, logs_handle)
+/// The same check with QUIC-native connects on, as production runs them: the
+/// gateway version ack on (the sims pin it off by default, and without it no
+/// pair is native) and this release's native share. Default simulations
+/// connect over UDP, so the test above never reaches the native setup path.
+///
+/// Native setups first made a seed's trace depend on tokio's runtime RNG,
+/// which a simulation does not seed: unbiased selects on the inbound side
+/// picked their first arm from it (see `every_quic_select_is_biased`).
+/// Thirty runs, each compared with the first. Measured with the selects
+/// unbiased: 6 of 131 comparisons diverged (about 1 in 22), and 4 of 6
+/// thirty-run processes of this test failed, so one CI run catches a
+/// regression of that size about three times in four; one that diverges 1
+/// run in 8 (the four-minute workload above with native connects on) is
+/// missed about 2% of the time. With the fix, 180 runs in 6 processes gave
+/// one trace. About 7 s a run; see `.config/nextest.toml` for its cap and why
+/// it is not retried.
+#[test_log::test]
+fn test_same_seed_same_trace_with_native_connects() {
+    const SEED: u64 = 0xD15C_6124;
+    const ROUNDS: usize = 8;
+    const RUNS: usize = 30;
+    let trace = |name: &str| {
+        let (trace, native) = busy_sim_trace(name, SEED, ROUNDS, |sim| {
+            sim.enable_gateway_ack_version();
+            sim.with_quic_native_floor(native_floor_for_tests());
+            sim.with_transport_quic("prefer");
+            sim.with_release_native_share();
         });
+        assert!(native > 0, "{name}: premise: native connections formed");
+        trace
+    };
+    let names: Vec<String> = (1..=RUNS).map(|i| format!("native-det-run{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_same_traces(trace, &names);
+}
 
-        let contracts: Vec<_> = (0..CONTRACTS)
-            .map(|i| SimOperation::create_test_contract(0x60 + i))
-            .collect();
-        let mut operations = Vec::new();
-        for (i, contract) in contracts.iter().enumerate() {
-            operations.push(ScheduledOperation::new(
-                NodeLabel::gateway(name, 0),
-                SimOperation::Put {
-                    contract: contract.clone(),
-                    state: SimOperation::create_test_state(i as u8),
-                    subscribe: true,
-                },
-            ));
-        }
-        for node in 1..=NODES {
-            let contract = &contracts[node % contracts.len()];
-            operations.push(ScheduledOperation::new(
-                NodeLabel::node(name, node),
-                SimOperation::Subscribe {
-                    contract_id: *contract.key().id(),
-                },
-            ));
-        }
-        for round in 0..ROUNDS {
-            let contract = &contracts[round % contracts.len()];
-            operations.push(ScheduledOperation::new(
-                NodeLabel::node(name, 1 + round % NODES),
-                SimOperation::Update {
-                    key: contract.key(),
-                    data: SimOperation::create_test_state(16 + round as u8),
-                },
-            ));
-            operations.push(ScheduledOperation::new(
-                NodeLabel::node(name, 1 + (round * 5 + 3) % NODES),
-                SimOperation::Get {
-                    contract_id: *contract.key().id(),
-                    return_contract_code: false,
-                    subscribe: false,
-                },
-            ));
-            operations.push(ScheduledOperation::new(
-                NodeLabel::node(name, 1 + (round * 7 + 1) % NODES),
-                SimOperation::Get {
-                    contract_id: *contracts[(round + 1) % contracts.len()].key().id(),
-                    return_contract_code: false,
-                    subscribe: false,
-                },
-            ));
-        }
-        let op_interval = Duration::from_secs(2);
-        let op_seconds = operations.len() as u64 * op_interval.as_secs();
-        assert!(op_seconds > 220, "operations must outlast the third walk");
-        sim.with_controlled_op_interval(op_interval);
-
-        let result = sim.run_controlled_simulation(
-            SEED,
-            operations,
-            Duration::from_secs(op_seconds + 60),
-            Duration::from_secs(30),
-        );
-        assert!(
-            result.turmoil_result.is_ok(),
-            "{name}: simulation failed: {:?}",
-            result.turmoil_result.err()
-        );
-        rt.block_on(async {
-            logs_handle
-                .lock()
-                .await
-                .iter()
-                .map(|log| format!("{} {} {}", log.kind.variant_name(), log.tx, log.peer_id))
-                .collect()
-        })
-    }
-
-    let first = run_and_trace("disk-det-run1");
+/// Runs `trace` for each of `names` and asserts every trace equals the first.
+fn assert_same_traces(trace: impl Fn(&str) -> Vec<String>, names: &[&str]) {
+    let (first_name, rest) = names.split_first().expect("at least one run");
+    let first = trace(first_name);
     assert!(
         first.len() > 100,
         "the run produced too few events ({}) to compare",
         first.len()
     );
-    for name in [
-        "disk-det-run2",
-        "disk-det-run3",
-        "disk-det-run4",
-        "disk-det-run5",
-    ] {
-        let other = run_and_trace(name);
+    for name in rest {
+        let other = trace(name);
         let diverges_at = first.iter().zip(&other).position(|(a, b)| a != b);
         assert!(
             diverges_at.is_none() && first.len() == other.len(),
@@ -1211,6 +1174,102 @@ fn test_same_seed_same_trace_in_one_process_past_four_minutes() {
             diverges_at.map(|i| &other[i]),
         );
     }
+}
+
+/// One gateway and 9 nodes on the turmoil runner, `configure` applied: four
+/// contracts PUT and subscribed, then `rounds` rounds of an UPDATE and two
+/// GETs, one operation every 2 s. Returns every event's kind, transaction and
+/// peer in order, and how many native connections formed.
+fn busy_sim_trace(
+    name: &str,
+    seed: u64,
+    rounds: usize,
+    configure: impl FnOnce(&mut SimNetwork),
+) -> (Vec<String>, u64) {
+    const NODES: usize = 9;
+    const CONTRACTS: u8 = 4;
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let (mut sim, logs_handle, native) = rt.block_on(async {
+        let mut sim = SimNetwork::new(name, 1, NODES, 10, 3, 8, 3, seed).await;
+        configure(&mut sim);
+        let logs_handle = sim.event_logs_handle();
+        let native = sim.native_wire_trace();
+        (sim, logs_handle, native)
+    });
+    let contracts: Vec<_> = (0..CONTRACTS)
+        .map(|i| SimOperation::create_test_contract(0x60 + i))
+        .collect();
+    let mut operations = Vec::new();
+    for (i, contract) in contracts.iter().enumerate() {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::gateway(name, 0),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_test_state(i as u8),
+                subscribe: true,
+            },
+        ));
+    }
+    for node in 1..=NODES {
+        let contract = &contracts[node % contracts.len()];
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(name, node),
+            SimOperation::Subscribe {
+                contract_id: *contract.key().id(),
+            },
+        ));
+    }
+    for round in 0..rounds {
+        let contract = &contracts[round % contracts.len()];
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(name, 1 + round % NODES),
+            SimOperation::Update {
+                key: contract.key(),
+                data: SimOperation::create_test_state(16 + round as u8),
+            },
+        ));
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(name, 1 + (round * 5 + 3) % NODES),
+            SimOperation::Get {
+                contract_id: *contract.key().id(),
+                return_contract_code: false,
+                subscribe: false,
+            },
+        ));
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(name, 1 + (round * 7 + 1) % NODES),
+            SimOperation::Get {
+                contract_id: *contracts[(round + 1) % contracts.len()].key().id(),
+                return_contract_code: false,
+                subscribe: false,
+            },
+        ));
+    }
+    let op_interval = Duration::from_secs(2);
+    let op_seconds = operations.len() as u64 * op_interval.as_secs();
+    sim.with_controlled_op_interval(op_interval);
+
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(op_seconds + 60),
+        Duration::from_secs(30),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "{name}: simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let trace = rt.block_on(async {
+        logs_handle
+            .lock()
+            .await
+            .iter()
+            .map(|log| format!("{} {} {}", log.kind.variant_name(), log.tx, log.peer_id))
+            .collect()
+    });
+    (trace, native.native_established())
 }
 
 /// **STRICT** determinism test: verifies that same seed produces EXACTLY identical events.

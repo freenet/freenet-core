@@ -1594,7 +1594,14 @@ impl QuicConnection {
                     std::future::pending::<()>().await;
                 }
             };
+            // Biased: an unbiased select takes its first arm from tokio's
+            // runtime RNG, which a simulation does not seed (see
+            // `every_quic_select_is_biased`). A connection already closed
+            // first: closing it again would be a no-op at best. A single turn,
+            // so nothing starves. Cancellation: `close_now` holds only watch
+            // receivers, and dropping it closes nothing.
             tokio::select! {
+                biased;
                 _ = watched.closed() => {}
                 _ = close_now => {
                     down_closer.close(QuicCloseCode::Downgrade);

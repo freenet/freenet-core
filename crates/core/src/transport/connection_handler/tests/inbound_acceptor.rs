@@ -20,6 +20,7 @@ async fn acceptor_yields_the_joiners_connection_and_survives_cancellation() -> a
     let mut handler = InboundConnectionHandler {
         new_connection_notifier: gw_inbound,
         native_joins: None,
+        native_first: false,
     };
     let acceptor: &mut dyn InboundAcceptor = &mut handler;
 
@@ -57,6 +58,7 @@ async fn acceptor_yields_none_once_the_transport_stops() {
     let mut handler = InboundConnectionHandler {
         new_connection_notifier: receiver,
         native_joins: None,
+        native_first: false,
     };
     let acceptor: &mut dyn InboundAcceptor = &mut handler;
     assert!(acceptor.next_connection().await.is_none());
@@ -88,6 +90,7 @@ async fn acceptor_keeps_a_connection_that_arrives_while_a_dropped_call_waited() 
     let mut handler = InboundConnectionHandler {
         new_connection_notifier: rx,
         native_joins: None,
+        native_first: false,
     };
     let acceptor: &mut dyn InboundAcceptor = &mut handler;
     let mut waiting = acceptor.next_connection();
@@ -375,6 +378,134 @@ async fn closed_new_connection_notifier_exits_listener_cleanly() -> anyhow::Resu
     assert!(
         matches!(exit, TransportError::ConnectionClosed(addr) if addr == gw_addr),
         "expected ConnectionClosed({gw_addr}), got {exit:?}"
+    );
+    Ok(())
+}
+
+/// With both channels holding connections, `next_of_two` alternates between
+/// them, starting from the preferred one: a steady stream on one channel
+/// cannot keep the other waiting.
+#[tokio::test]
+async fn next_of_two_alternates_between_two_busy_channels() {
+    let (udp_tx, mut udp) = mpsc::channel::<u32>(8);
+    let (native_tx, native_rx) = mpsc::channel::<u32>(8);
+    let mut native = Some(native_rx);
+    for i in 0..3 {
+        udp_tx.try_send(10 + i).unwrap();
+        native_tx.try_send(20 + i).unwrap();
+    }
+    let mut native_first = false;
+    let mut got = Vec::new();
+    for _ in 0..6 {
+        got.push(
+            next_of_two(&mut udp, &mut native, &mut native_first)
+                .await
+                .expect("a connection"),
+        );
+    }
+    assert_eq!(
+        got,
+        vec![
+            Delivered::Udp(10),
+            Delivered::Native(20),
+            Delivered::Udp(11),
+            Delivered::Native(21),
+            Delivered::Udp(12),
+            Delivered::Native(22),
+        ]
+    );
+}
+
+/// The preference changes only when a connection is delivered: a call
+/// dropped before it delivers (its caller chose another arm) leaves it as it
+/// was, so whether the caller polled it does not move the order.
+#[tokio::test]
+async fn next_of_two_changes_preference_only_on_delivery() {
+    let (_udp_tx, mut udp) = mpsc::channel::<u32>(1);
+    let (_native_tx, native_rx) = mpsc::channel::<u32>(1);
+    let mut native = Some(native_rx);
+    let mut native_first = false;
+    {
+        let mut call = std::pin::pin!(next_of_two(&mut udp, &mut native, &mut native_first));
+        assert!(
+            futures::poll!(&mut call).is_pending(),
+            "premise: nothing yet"
+        );
+    }
+    assert!(!native_first, "a dropped call changed nothing");
+}
+
+/// A closed native channel falls through to the UDP listener: the wait goes
+/// on with UDP alone, and the handle to the gone channel is dropped.
+#[tokio::test]
+async fn next_of_two_falls_through_to_udp_when_native_closes() {
+    let (udp_tx, mut udp) = mpsc::channel::<u32>(1);
+    let (native_tx, native_rx) = mpsc::channel::<u32>(1);
+    drop(native_tx);
+    let mut native = Some(native_rx);
+    udp_tx.try_send(7).unwrap();
+    let mut native_first = true;
+    assert_eq!(
+        next_of_two(&mut udp, &mut native, &mut native_first).await,
+        Some(Delivered::Udp(7))
+    );
+    assert!(native.is_none(), "the closed channel is dropped");
+    drop(udp_tx);
+    assert_eq!(
+        next_of_two(&mut udp, &mut native, &mut native_first).await,
+        None,
+        "UDP gone ends the acceptor"
+    );
+}
+
+/// The acceptor itself: with the native hand-off closed it falls through to
+/// UDP, and yields `None` once UDP is gone too.
+#[tokio::test]
+async fn acceptor_with_a_closed_native_hand_off_falls_through_to_udp() {
+    let (sender, receiver) = mpsc::channel::<PeerConnection<MockSocket>>(1);
+    drop(sender);
+    let (native_tx, native_rx) = mpsc::channel(1);
+    drop(native_tx);
+    let mut handler = InboundConnectionHandler {
+        new_connection_notifier: receiver,
+        native_joins: Some(native_rx),
+        native_first: true,
+    };
+    let acceptor: &mut dyn InboundAcceptor = &mut handler;
+    assert!(acceptor.next_connection().await.is_none());
+    assert!(handler.native_joins.is_none());
+}
+
+/// The acceptor keeps the preference `next_of_two` sets: after it hands out a
+/// UDP connection, the handler itself prefers the native hand-off next. A
+/// handler that passed a copy of its flag would keep preferring UDP.
+#[tokio::test]
+async fn acceptor_prefers_native_after_handing_out_a_udp_connection() -> anyhow::Result<()> {
+    let channels = Arc::new(DashMap::new());
+    let (_peer_pub, mut peer, peer_addr) =
+        create_mock_peer(Default::default(), channels.clone()).await?;
+    let (gw_pub, (_gw_out, gw_inbound), gw_addr) =
+        create_mock_gateway(Default::default(), channels).await?;
+    let (_native_tx, native_rx) = mpsc::channel(1);
+    let mut handler = InboundConnectionHandler {
+        new_connection_notifier: gw_inbound,
+        native_joins: Some(native_rx),
+        native_first: false,
+    };
+    let joiner = GlobalExecutor::spawn(async move {
+        let pending = peer.connect(gw_pub, gw_addr).await;
+        let conn = tokio::time::timeout(Duration::from_secs(60), pending).await??;
+        Ok::<_, anyhow::Error>(conn)
+    });
+    let acceptor: &mut dyn InboundAcceptor = &mut handler;
+    let conn = tokio::time::timeout(Duration::from_secs(10), acceptor.next_connection())
+        .await?
+        .expect("the gateway accepts the joiner");
+    let _joiner_side = joiner.await??;
+    assert_eq!(conn.remote_addr(), peer_addr);
+    assert!(
+        handler.native_first,
+        "after a UDP delivery the handler prefers native"
     );
     Ok(())
 }

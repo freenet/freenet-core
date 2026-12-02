@@ -7745,3 +7745,419 @@ fn a_gateway_admits_a_native_join_over_an_existing_upgrade_or_outbound_permit_bu
         assert_eq!(join_over_outbound, expected_c);
     })
 }
+
+/// The sources the select scan reads: every non-test file under
+/// `transport/quic`, plus the module root `quic.rs` and
+/// `connection_handler.rs` (the native join hand-off), with their paths
+/// relative to `src/transport`.
+fn quic_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("the quic source directory is readable")
+            .map(|entry| entry.expect("a readable entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if name != "tests" {
+                    walk(&path, root, out);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                push(&path, root, out);
+            }
+        }
+    }
+    fn push(path: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let source = std::fs::read_to_string(path).expect("a readable source file");
+        let rel = path
+            .strip_prefix(root)
+            .expect("under the root")
+            .display()
+            .to_string();
+        out.push((rel, source));
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/transport");
+    let mut out = Vec::new();
+    walk(&root.join("quic"), &root, &mut out);
+    push(&root.join("quic.rs"), &root, &mut out);
+    push(&root.join("connection_handler.rs"), &root, &mut out);
+    out
+}
+
+/// Whether `line` starts with an attribute that compiles its item only into
+/// test builds: `#[cfg(test)]`, `#[cfg(all(test, ...))]`, or the mock
+/// transport's `#[cfg(any(test, feature = "bench"))]`. Items under
+/// `cfg(any(test, feature = "testing"))` are scanned: simulations build with
+/// `testing`, so that code runs in them.
+fn test_only_attribute(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    for attr in ["#[cfg(test)]", "#[cfg(any(test, feature = \"bench\"))]"] {
+        if let Some(rest) = line.strip_prefix(attr) {
+            return Some(rest);
+        }
+    }
+    if line.starts_with("#[cfg(all(test") {
+        let end = line.find(")]").map_or(line.len(), |at| at + 2);
+        return Some(&line[end..]);
+    }
+    None
+}
+
+/// `source` with every comment and the contents of every string and char
+/// literal replaced by spaces, byte for byte (newlines kept), so brackets and
+/// `select!` are counted in code only and line and byte positions still match
+/// `source`. Handles `//` and nested `/* */` comments, `"..."` with escapes,
+/// raw strings `r#"..."#` (and `b`/`br` forms), and tells a char literal
+/// (`'{'`, `'\''`) from a lifetime (`'a`).
+fn code_only(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for b in &mut out[from..to] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    };
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let end = source[i..].find('\n').map_or(bytes.len(), |at| i + at);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let (mut depth, mut j) = (1, i + 2);
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                        depth += 1;
+                        j += 2;
+                    } else if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                blank(&mut out, i, j);
+                i = j;
+            }
+            b'r' | b'b' if i == 0 || !ident(bytes[i - 1]) => {
+                // A raw string: `r`, `br`, then hashes, then `"`.
+                let mut j = i + 1;
+                if bytes[i] == b'b' && bytes.get(j) == Some(&b'r') {
+                    j += 1;
+                }
+                let raw = bytes[i] == b'r' || j == i + 2;
+                let hashes_from = j;
+                while raw && bytes.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if raw && bytes.get(j) == Some(&b'"') {
+                    let close: String = std::iter::once('"')
+                        .chain((hashes_from..j).map(|_| '#'))
+                        .collect();
+                    let body = j + 1;
+                    let end = source[body..]
+                        .find(&close)
+                        .map_or(bytes.len(), |at| body + at);
+                    blank(&mut out, body, end);
+                    i = (end + close.len()).min(bytes.len());
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                blank(&mut out, i + 1, j.min(bytes.len()));
+                i = j + 1;
+            }
+            b'\'' => {
+                // A char literal closes within a few bytes; a lifetime does not.
+                let end = if bytes.get(i + 1) == Some(&b'\\') {
+                    source[i + 2..].find('\'').map(|at| i + 2 + at)
+                } else {
+                    source[i + 1..]
+                        .chars()
+                        .next()
+                        .map(|c| i + 1 + c.len_utf8())
+                        .filter(|&at| bytes.get(at) == Some(&b'\''))
+                };
+                match end {
+                    Some(end) => {
+                        blank(&mut out, i + 1, end);
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    String::from_utf8(out).expect("only ASCII bytes were replaced, whole characters at a time")
+}
+
+/// The index of the first line after the item that starts at `lines[start]`
+/// (attributes before it already passed), or `None` if the file ends first.
+/// `lines` hold code only ([`code_only`]). An item is one line when it ends
+/// with `,` or `;` and opens nothing (a field, a struct-literal field, a
+/// `use`, an out-of-line `mod x;`); otherwise it runs until its brackets
+/// balance. A closing bracket of the enclosing item ends it too, so an
+/// attribute on a last field without a trailing comma cannot run past it.
+fn item_end(lines: &[&str], start: usize) -> Option<usize> {
+    let mut depth = 0i64;
+    let mut opened = false;
+    let mut j = start;
+    while j < lines.len() {
+        let code = lines[j];
+        for c in code.chars() {
+            match c {
+                '{' | '(' | '[' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' | ')' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        j += 1;
+        let tail = code.trim_end();
+        if depth < 0
+            || (opened && depth == 0)
+            || (!opened && (tail.ends_with(',') || tail.ends_with(';')))
+        {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// The select sites in the non-test code of `source`, and those not allowed,
+/// as `file:line`: a `tokio::select!` whose next non-blank line is not
+/// `biased;`, and any other `select!` but `crate::deterministic_select!`
+/// (a bare `select!` after `use tokio::select`, or `futures::select!`, which
+/// is random by default), reported as unknown. Comments and literals are
+/// blanked first ([`code_only`]). Items compiled only into tests
+/// ([`test_only_attribute`]) are skipped whole ([`item_end`]), and only they:
+/// an attribute on a field skips the field, an attribute on the same line as
+/// its item skips that item, and an out-of-line `mod tests;` skips only
+/// itself. A skipped item that never closes is reported, so a miscount
+/// cannot hide the rest of a file. Limit: a select generated by another
+/// macro is not seen.
+fn unbiased_selects(file: &str, source: &str) -> (usize, Vec<String>) {
+    let stripped = code_only(source);
+    let raw: Vec<&str> = source.lines().collect();
+    let lines: Vec<&str> = stripped.lines().collect();
+    assert_eq!(raw.len(), lines.len(), "blanking keeps every line");
+    let mut sites = 0;
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(rest) = test_only_attribute(raw[i]) {
+            // The item starts on this line when code follows the attribute,
+            // else after any further attributes.
+            let rest = &lines[i][raw[i].len() - rest.len()..];
+            let end = if rest.trim().is_empty() {
+                let mut j = i + 1;
+                while j < lines.len() && lines[j].trim().starts_with("#[") {
+                    j += 1;
+                }
+                item_end(&lines, j)
+            } else {
+                // Count from after the attribute, so its own brackets do
+                // not open the item.
+                let mut tail = vec![rest];
+                tail.extend_from_slice(&lines[i + 1..]);
+                item_end(&tail, 0).map(|n| i + n)
+            };
+            match end {
+                Some(end) => i = end,
+                None => {
+                    found.push(format!("{file}:{} (test-only item never closes)", i + 1));
+                    break;
+                }
+            }
+            continue;
+        }
+        let code = lines[i];
+        if code.contains("select!") && !code.contains("deterministic_select!") {
+            sites += 1;
+            if code.contains("tokio::select!") {
+                let next = lines[i + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty());
+                if next != Some("biased;") {
+                    found.push(format!("{file}:{}", i + 1));
+                }
+            } else {
+                found.push(format!("{file}:{} (unknown select)", i + 1));
+            }
+        }
+        i += 1;
+    }
+    (sites, found)
+}
+
+/// The select sites [`every_quic_select_is_biased`] must see, per file.
+const EXPECTED_SELECT_SITES: &[(&str, usize)] = &[
+    ("connection_handler.rs", 2),
+    ("quic.rs", 2),
+    ("quic/native/setup.rs", 4),
+    ("quic/path.rs", 9),
+    ("quic/path/bounded.rs", 1),
+    ("quic/path/inbound.rs", 6),
+    ("quic/rebuild.rs", 3),
+    ("quic/upgrade/driver.rs", 1),
+];
+
+/// Every `tokio::select!` in the QUIC transport's non-test code, and in
+/// `quic.rs` and `connection_handler.rs`, is `biased;`, and no other
+/// non-deterministic select appears there. An unbiased one picks its first
+/// arm from tokio's runtime RNG, which a simulation does not seed (turmoil
+/// seeds it only under `tokio_unstable`), so one seed then takes different
+/// paths from run to run: five such selects on the inbound path made
+/// `test_same_seed_same_trace_in_one_process_past_four_minutes` diverge in
+/// about one run in seven once peers connected natively. A biased select
+/// states its arm order, and why no arm starves, at the site. See
+/// [`unbiased_selects`] for what the scan does not see.
+#[test]
+fn every_quic_select_is_biased() {
+    let sources = quic_sources();
+    for expected in ["quic/path/inbound.rs", "quic.rs", "connection_handler.rs"] {
+        assert!(
+            sources.iter().any(|(file, _)| file == expected),
+            "the walk found {expected} ({} files)",
+            sources.len()
+        );
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    let mut found = Vec::new();
+    for (file, source) in &sources {
+        let (n, unbiased) = unbiased_selects(file, source);
+        if n > 0 {
+            counts.insert(file.as_str(), n);
+        }
+        found.extend(unbiased);
+    }
+    // Exact, per file: a scan that silently stopped reading a file (or a
+    // whole file gone from the walk) changes a count. A select added or
+    // removed on purpose changes it too; update the table with the change.
+    let expected: std::collections::BTreeMap<&str, usize> =
+        EXPECTED_SELECT_SITES.iter().copied().collect();
+    assert_eq!(
+        counts, expected,
+        "select sites per file: after adding or removing a select on purpose \
+         (biased, with its arm order stated), update EXPECTED_SELECT_SITES to \
+         the new count; otherwise the scan stopped reading part of a file"
+    );
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "a `tokio::select!` in the QUIC transport must be `biased;` with its \
+         arm order and starvation argument stated (see path/inbound.rs `receive`)"
+    );
+}
+
+/// The scan reports an unbiased select and an unknown one, accepts a biased
+/// one and `deterministic_select!`, skips only items compiled into tests
+/// alone (an inline test module, a `cfg(any(test, feature = "bench"))`
+/// module, a test-only struct field and struct-literal field, an attribute on
+/// the same line as its item, a mid-file test module whose strings, char
+/// literals and comments hold brackets) and reads
+/// `cfg(any(test, feature = "testing"))`
+/// code and everything after an out-of-line `mod tests;`, so
+/// `every_quic_select_is_biased` cannot pass by not looking.
+#[test]
+fn the_select_scan_tells_biased_from_unbiased() {
+    let source = "\
+fn a() {
+    tokio::select! {
+        biased;
+        _ = x => {}
+    }
+    crate::deterministic_select! { _ = w => {} }
+}
+#[cfg(test)]
+mod tests;
+fn b() {
+    tokio::select! {
+        _ = y => {}
+    }
+    futures::select! { _ = v => {} }
+    // tokio::select! in a comment
+}
+struct S {
+    #[cfg(test)]
+    probe: u32,
+    real: u32,
+}
+fn c() {
+    let s = S {
+        #[cfg(test)]
+        probe: 0,
+        real: 1,
+    };
+    tokio::select! {
+        _ = u => {}
+    }
+}
+#[cfg(test)] fn same_line() { tokio::select! { _ = t => {} } }
+fn d() {
+    tokio::select! {
+        _ = s => {}
+    }
+}
+#[cfg(any(test, feature = \"testing\"))]
+fn sim_only() {
+    tokio::select! {
+        _ = r => {}
+    }
+}
+#[cfg(any(test, feature = \"bench\"))]
+pub mod mock {
+    fn m() { tokio::select! { _ = z => {} } }
+}
+#[cfg(test)]
+mod strings {
+    fn s() { let _ = (\"mod tests {\", '{', '\\'', \"(\\\"setup\\\"\"); /* { */ }
+    fn l<'a>(x: &'a str) -> &'a str { x }
+}
+fn e() {
+    let _ = \"tokio::select! {\";
+    tokio::select! {
+        _ = q => {}
+    }
+}
+#[cfg(test)]
+mod tests {
+    fn t() { tokio::select! { _ = z => {} } }
+}
+";
+    assert_eq!(
+        unbiased_selects("f.rs", source),
+        (
+            7,
+            vec![
+                "f.rs:11".to_string(),
+                "f.rs:14 (unknown select)".to_string(),
+                "f.rs:28".to_string(),
+                "f.rs:34".to_string(),
+                "f.rs:40".to_string(),
+                "f.rs:55".to_string(),
+            ]
+        )
+    );
+    // A test-only item whose brackets never balance fails the scan instead
+    // of hiding the rest of the file.
+    assert_eq!(
+        unbiased_selects("g.rs", "#[cfg(test)]\nmod t {\n    fn x() {}\n"),
+        (0, vec!["g.rs:1 (test-only item never closes)".to_string()])
+    );
+}

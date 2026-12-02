@@ -628,15 +628,56 @@ pub(in crate::transport::quic) async fn receive<T: TimeSource>(
     // peer's stream grant.
     let mut refusal_close: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> =
         None;
+    let mut turns = ReceiveTurns::default();
     loop {
         if refusal_close.is_none() && receiver.refused_data.load(Ordering::Relaxed) {
             refusal_close = Some(receiver.time.sleep(REFUSAL_CLOSE_DELAY));
+        }
+        // The cap that keeps the busy arms from starving send progress (see
+        // the order below): after `SENDING_TURN_AFTER` accept or reader turns
+        // in a row, send progress is checked first, once, whatever else is
+        // ready ([`take_due_send_progress`]).
+        let took = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(take_due_send_progress(
+                &mut turns,
+                sending.as_mut(),
+                cx,
+                || evaluate_send_progress(&meter, &receiver),
+                || send_progress(&meter),
+            ))
+        })
+        .await;
+        if took {
+            continue;
         }
         #[cfg(test)]
         receiver
             .readers_peak
             .fetch_max(readers.len(), Ordering::Relaxed);
+        // Biased, in a fixed order: unbiased, tokio picks the first arm from
+        // its runtime RNG, which a simulation does not seed, so a seed did not
+        // fix the order of this path's work and runs diverged.
+        // Order, and why no arm starves (reasoned from the bounds below, not
+        // measured under load):
+        // 1. The refusal close: one-shot (it disarms itself), so it can take
+        //    at most one turn.
+        // 2. Accepting a stream: ready only while the peer has opened streams
+        //    not yet accepted, which its stream limit bounds (`MAX_UNI_STREAMS`,
+        //    64, plus whatever a limit raise grants a round trip later).
+        // 3. A reader finishing: ready at most once per accepted stream.
+        // Arms 2 and 3 refill each other: a finished reader returns stream
+        // credit, which lets the peer open another stream. Under sustained
+        // small-stream traffic they can stay ready on every turn, so they
+        // alone are not bounded; `turns` caps them (above).
+        // 4. Send progress (window evaluation): last, as the one arm whose
+        //    readiness this loop does not bound (every send re-arms it). It
+        //    runs when the arms above are pending, and at least once every
+        //    `SENDING_TURN_AFTER` busy turns through the cap.
+        // Cancellation: `accept` and `sending` are pinned outside the loop and
+        // kept across iterations, so an arm that loses a turn loses nothing;
+        // `readers` is a `FuturesUnordered` polled in place.
         tokio::select! {
+            biased;
             // The precondition makes this arm run only while a close is armed,
             // and `select!` evaluates it before polling the arm, so the
             // `expect` cannot fire.
@@ -644,14 +685,9 @@ pub(in crate::transport::quic) async fn receive<T: TimeSource>(
                 refusal_close = Some(Box::pin(std::future::pending()));
                 receiver.close_refusing_data();
             }
-            () = &mut sending => {
-                if let Some(meter) = &meter {
-                    meter.maybe_evaluate(receiver.time.now_nanos());
-                }
-                sending.set(send_progress(&meter));
-            }
             accepted = &mut accept => match accepted {
                 Ok(recv) => {
+                    turns.busy();
                     let ticket = receiver.stream_limit.open();
                     readers.push(read_one(recv, receiver.clone(), ticket));
                     receiver.stats.node().record_streams_open(
@@ -665,10 +701,76 @@ pub(in crate::transport::quic) async fn receive<T: TimeSource>(
                     break;
                 }
             },
-            Some(()) = readers.next(), if !readers.is_empty() => {}
+            Some(()) = readers.next(), if !readers.is_empty() => turns.busy(),
+            () = &mut sending => {
+                evaluate_send_progress(&meter, &receiver);
+                sending.set(send_progress(&meter));
+                turns.sending_ran();
+            }
         }
     }
     while readers.next().await.is_some() {}
+}
+
+/// Accept or reader turns in a row after which [`receive`] gives send
+/// progress a turn first. Each busy turn is one stream accepted or finished,
+/// so a window evaluation waits at most this many streams.
+const SENDING_TURN_AFTER: u32 = 32;
+
+/// Counts [`receive`]'s busy turns (an accept or a finished reader) since
+/// send progress last had a turn, so the busy arms cannot starve it.
+#[derive(Debug, Default)]
+struct ReceiveTurns {
+    busy_since_sending: u32,
+}
+
+impl ReceiveTurns {
+    fn busy(&mut self) {
+        self.busy_since_sending = self.busy_since_sending.saturating_add(1);
+    }
+
+    /// Whether send progress is to be checked first this turn.
+    fn sending_due(&self) -> bool {
+        self.busy_since_sending >= SENDING_TURN_AFTER
+    }
+
+    /// Send progress had its turn (or was checked and not ready).
+    fn sending_ran(&mut self) {
+        self.busy_since_sending = 0;
+    }
+}
+
+/// The cap step of [`receive`]: when send progress is due
+/// ([`ReceiveTurns::sending_due`]), poll `sending` once. Ready: `evaluate`,
+/// re-arm `sending` with `rearm`, and return `true`, so the caller skips its
+/// select this turn. Not ready: nothing is taken and the caller
+/// goes on. Either way the count restarts. Not due: `sending` is not polled.
+fn take_due_send_progress<F: std::future::Future<Output = ()>>(
+    turns: &mut ReceiveTurns,
+    mut sending: std::pin::Pin<&mut F>,
+    cx: &mut std::task::Context<'_>,
+    evaluate: impl FnOnce(),
+    rearm: impl FnOnce() -> F,
+) -> bool {
+    if !turns.sending_due() {
+        return false;
+    }
+    turns.sending_ran();
+    match sending.as_mut().poll(cx) {
+        std::task::Poll::Ready(()) => {
+            evaluate();
+            sending.set(rearm());
+            true
+        }
+        std::task::Poll::Pending => false,
+    }
+}
+
+/// One window evaluation after a send made progress.
+fn evaluate_send_progress<T: TimeSource>(meter: &Option<Arc<ConnMeter>>, receiver: &Receiver<T>) {
+    if let Some(meter) = meter {
+        meter.maybe_evaluate(receiver.time.now_nanos());
+    }
 }
 
 /// Completes when a send on the path made progress; never without a meter.
@@ -1078,7 +1180,14 @@ impl<T: TimeSource> BodyReader<T> {
                 self.timer_at = self.age_deadline;
                 self.timer = self.time.sleep_until(self.timer_at);
             }
+            // Biased (an unbiased select took its order from tokio's unseeded
+            // RNG, so simulations diverged). `ready` first: it is one-shot and
+            // ends the loop, so it cannot starve the timer, and a wait that
+            // ended at its deadline delivers rather than fails. Cancellation:
+            // `ready` is pinned outside the loop and the timer is a field, so
+            // neither loses anything when the other wins.
             tokio::select! {
+                biased;
                 out = &mut ready => break out,
                 () = &mut self.timer => {
                     if !self.extend_age(self.time.now_nanos()) {
@@ -1108,7 +1217,16 @@ impl<T: TimeSource> BodyReader<T> {
                 Ready(O),
                 Read(Result<Option<(u64, Bytes)>, ReadFailure>),
             }
+            // Biased (an unbiased select took its order from tokio's unseeded
+            // RNG, so simulations diverged). `ready` first, as in the sibling
+            // waits: when the room comes free on the tick the read's own
+            // idle or age timer fires, the stream is delivered rather than
+            // failed. A byte past the declared end is still `Overlong` on any
+            // turn the read wins, and a single turn starves nothing.
+            // Cancellation: `next_piece` is cancel-safe (`read_piece`), and
+            // `ready` is pinned by the caller.
             let next = tokio::select! {
+                biased;
                 out = &mut ready => Next::Ready(out),
                 read = self.next_piece() => Next::Read(read),
             };
@@ -2599,7 +2717,15 @@ impl<T: TimeSource> Receiver<T> {
                         Room(P),
                         Piece(Result<Option<(u64, Bytes)>, ReadFailure>),
                     }
+                    // Biased (an unbiased select took its order from tokio's
+                    // unseeded RNG, so simulations diverged). Room first: it is
+                    // one-shot and ends the loop, so it cannot starve the read,
+                    // and the read cannot starve it either, since the pieces
+                    // are bounded by the declared length (`all_read` leaves the
+                    // loop). Cancellation: `reserve` is pinned outside the
+                    // loop, and `next_piece` is cancel-safe (`read_piece`).
                     let next = tokio::select! {
+                        biased;
                         room = &mut reserve => Next::Room(room),
                         piece = reader.next_piece() => Next::Piece(piece),
                     };
@@ -2885,7 +3011,15 @@ impl<T: TimeSource> Receiver<T> {
                         Room(P),
                         Piece(Result<Option<(u64, Bytes)>, ReadFailure>),
                     }
+                    // Biased (an unbiased select took its order from tokio's
+                    // unseeded RNG, so simulations diverged). Room first: it is
+                    // one-shot and ends the loop, so it cannot starve the read,
+                    // and the read cannot starve it either, since the pieces
+                    // are bounded by the declared length (`all_read` leaves the
+                    // loop). Cancellation: `reserve` is pinned outside the
+                    // loop, and `next_piece` is cancel-safe (`read_piece`).
                     let next = tokio::select! {
+                        biased;
                         room = &mut reserve => Next::Room(room),
                         piece = reader.next_piece() => Next::Piece(piece),
                     };
@@ -3870,5 +4004,124 @@ mod tests {
         drop(b);
         drop(c);
         assert_eq!(*told.lock(), vec![63, 62, 63, 62, 63, 64]);
+    }
+
+    /// Send progress gets a turn after `SENDING_TURN_AFTER` busy turns in a
+    /// row and not before, and its turn restarts the count: under accepts
+    /// and reader completions that keep each other ready, a window
+    /// evaluation waits at most that many streams.
+    #[test]
+    fn busy_receive_turns_give_send_progress_a_turn() {
+        let mut turns = ReceiveTurns::default();
+        for _ in 1..SENDING_TURN_AFTER {
+            turns.busy();
+            assert!(!turns.sending_due());
+        }
+        turns.busy();
+        assert!(turns.sending_due(), "due after the cap");
+        turns.sending_ran();
+        assert!(!turns.sending_due(), "the turn restarts the count");
+        for _ in 0..SENDING_TURN_AFTER {
+            turns.busy();
+        }
+        assert!(turns.sending_due());
+    }
+
+    /// The cap step with a future the test controls: below the cap it is not
+    /// polled; at the cap and not ready, the count restarts and nothing is
+    /// evaluated; at the cap and ready, exactly one evaluation runs and the
+    /// future is re-armed.
+    #[test]
+    fn the_cap_step_polls_send_progress_once_and_rearms_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        struct Gate {
+            ready: Arc<AtomicBool>,
+            polls: Arc<AtomicUsize>,
+            generation: usize,
+        }
+        impl std::future::Future for Gate {
+            type Output = ();
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                if self.ready.load(Ordering::SeqCst) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        }
+        let ready = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut sending = std::pin::pin!(Gate {
+            ready: ready.clone(),
+            polls: polls.clone(),
+            generation: 0,
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut turns = ReceiveTurns::default();
+        let mut evaluations = 0usize;
+        let mut step = |turns: &mut ReceiveTurns,
+                        sending: std::pin::Pin<&mut Gate>,
+                        evaluations: &mut usize| {
+            let polls = sending.polls.clone();
+            take_due_send_progress(
+                turns,
+                sending,
+                &mut cx,
+                || *evaluations += 1,
+                || Gate {
+                    ready: Arc::new(AtomicBool::new(false)),
+                    polls,
+                    generation: 1,
+                },
+            )
+        };
+
+        for _ in 1..SENDING_TURN_AFTER {
+            turns.busy();
+        }
+        assert!(!step(&mut turns, sending.as_mut(), &mut evaluations));
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "not polled below the cap");
+
+        turns.busy();
+        assert!(!step(&mut turns, sending.as_mut(), &mut evaluations));
+        assert_eq!(polls.load(Ordering::SeqCst), 1, "polled once at the cap");
+        assert_eq!(evaluations, 0, "not ready: nothing evaluated");
+        assert!(!turns.sending_due(), "the count restarts either way");
+
+        for _ in 0..SENDING_TURN_AFTER {
+            turns.busy();
+        }
+        ready.store(true, Ordering::SeqCst);
+        assert!(step(&mut turns, sending.as_mut(), &mut evaluations));
+        assert_eq!(evaluations, 1, "ready: exactly one evaluation");
+        assert_eq!(sending.generation, 1, "the future is re-armed");
+        assert!(!turns.sending_due());
+    }
+
+    /// `receive` counts both busy arms and checks the cap before its
+    /// select, so the cap is not left defined and unused.
+    #[test]
+    fn the_receive_loop_applies_the_send_progress_cap() {
+        let source = include_str!("inbound.rs");
+        let start = source
+            .find("pub(in crate::transport::quic) async fn receive<")
+            .expect("receive is declared");
+        let end = start + source[start..].find("\n}\n").expect("receive ends");
+        let body = &source[start..end];
+        let due = body
+            .find("take_due_send_progress(")
+            .expect("the cap is checked");
+        let select = body.find("tokio::select!").expect("the select");
+        assert!(due < select, "the cap is checked before the select");
+        assert_eq!(
+            body.matches("turns.busy()").count(),
+            2,
+            "both busy arms count"
+        );
     }
 }
