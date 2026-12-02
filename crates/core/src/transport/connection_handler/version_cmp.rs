@@ -678,6 +678,39 @@ mod tests {
         );
     }
 
+    /// 0.2.156 and earlier cannot decode cross-series wire format 2
+    /// (`FORMAT_2_BRIDGE_MIN_FLOOR = 0.2.157`). Once the floor was raised to
+    /// 0.2.157 in preparation for 1.0.0, pin that it does not silently regress
+    /// below the bridge release while still on 0.2.x.
+    #[test]
+    fn shipped_floor_refuses_pre_format_2_bridge_releases() {
+        let floor = parse_version_bytes(&PROTOC_VERSION)
+            .min_compatible
+            .expect("PROTOC_VERSION always carries a floor");
+        assert!(
+            ver_ge(floor, version_floor::FORMAT_2_BRIDGE_MIN_FLOOR),
+            "shipped floor {floor:?} regressed below FORMAT_2_BRIDGE_MIN_FLOOR {:?}",
+            version_floor::FORMAT_2_BRIDGE_MIN_FLOOR
+        );
+        let pre_bridge = encode_new_format("0.2.156", "0.2.122");
+        assert!(
+            is_compatible(&PROTOC_VERSION, &pre_bridge).is_err(),
+            "pre-bridge 0.2.156 must be refused by floor {MIN_COMPATIBLE_VERSION}"
+        );
+        assert!(
+            remote_requires_newer_than_us(&pre_bridge, &PROTOC_VERSION),
+            "a refused 0.2.156 peer must learn it is below our floor"
+        );
+        assert!(
+            !frozen_legacy::is_compatible(&pre_bridge, &PROTOC_VERSION),
+            "0.2.156's frozen parser must reject our handshake bytes"
+        );
+        assert!(
+            frozen_legacy::requires_newer(&pre_bridge, &PROTOC_VERSION),
+            "0.2.156's frozen parser must trigger its update path"
+        );
+    }
+
     /// parse_semver with adversarial/malformed input.
     #[test]
     fn test_parse_semver_malformed() {
