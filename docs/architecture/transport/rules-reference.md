@@ -584,7 +584,8 @@ by the 1Hz aggregator tasks:
   in `p2p_protoc.rs`, so the demand aggregator can read the effective
   aggregate rate `R`: present whenever a node-wide cap is active
   (including the 1 MB/s peer default, #6045); null when uncapped
-  (gateways, hosted nodes, or `total_bandwidth_limit = 0`).
+  (gateways, hosted nodes, explicit `bandwidth-limit`, or
+  `total_bandwidth_limit = 0`).
 
 Two always-on 1Hz tasks (spawned from `p2p_impl.rs`, registered with
 `BackgroundTaskMonitor` as `shadow_demand_aggregator` /
@@ -831,8 +832,10 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   any round trip under about 37 ms; pinned by
   the_floor_keeps_two_datagrams_in_flight_both_ways). On loopback a path ran
   at 3.4 to 34 MB/s with 500 kB/s set.
-  Path pacer (quic/path/pacer.rs): with bandwidth-limit or
-  total-bandwidth-limit set (PeerConnection::path_rate_limit), the session
+  Path pacer (quic/path/pacer.rs): whenever an effective cap applies
+  (including the 1 MB/s default on regular peers via
+  `effective_total_bandwidth_limit`, or explicit `bandwidth-limit` /
+  `total-bandwidth-limit`; `PeerConnection::path_rate_limit`), the session
   builds a LimitPacer on the path's clock (the one the send deadlines run
   on), and every path of the connection draws its data writes from it: a
   token bucket of the connection's QUIC side at QuicRateLimit::rate (the
@@ -913,7 +916,9 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   and a 300 kB transfer took 0.74 s (0.21 s); no losses or congestion events.
   No ACK priority: quinn does not mark ACK-only transmits and the poller does
   not know a transmit's size when it polls, so a size rule would be a guess.
-  Only nodes with total-bandwidth-limit are affected.
+  Applies to every node running an active node-wide cap (including regular peers
+  under the 1 MB/s default, #6045); gateways, hosted nodes, and nodes with
+  `total-bandwidth-limit = 0` or explicit `bandwidth-limit` are exempt.
   CappedCubic::metrics reports the capped window as congestion_window.
   The transport sets the rate when it binds (bind_udp_listener, pinned by
   the_transport_gives_the_endpoint_its_bandwidth_settings); QuicSettings

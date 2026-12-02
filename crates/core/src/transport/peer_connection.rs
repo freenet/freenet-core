@@ -3810,15 +3810,16 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             .global_bandwidth
             .as_ref()
             .and_then(|global| global.effective_per_connection_rate());
+        let per_conn_limit = remote_conn
+            .global_bandwidth
+            .as_ref()
+            .map_or(remote_conn.bandwidth_limit, |global| {
+                global.mask_bandwidth_limit(remote_conn.bandwidth_limit)
+            });
         let per_conn_cleared = remote_conn
             .global_bandwidth
             .as_ref()
             .is_some_and(|global| global.is_per_connection_limit_cleared());
-        let per_conn_limit = if per_conn_cleared {
-            None
-        } else {
-            remote_conn.bandwidth_limit
-        };
         let new_rate = paced_rate(cc_rate, global_limit, per_conn_limit);
 
         let since_last_update_ms = last_rate_update_nanos

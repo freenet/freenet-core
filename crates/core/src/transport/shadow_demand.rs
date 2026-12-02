@@ -239,7 +239,8 @@ pub(crate) fn record_broadcast_queue_depth(depth: usize) {
 /// Weak handle to the node's global bandwidth manager. `OnceLock` because
 /// it is registered exactly once at construction; `Weak` so the shadow
 /// side never extends the manager's lifetime. Reports `null` for `R` fields
-/// while the node is uncapped (gateways, hosted nodes, or `total-bandwidth-limit = 0`).
+/// while the node is uncapped (gateways, hosted nodes, explicit
+/// `bandwidth-limit`, or `total-bandwidth-limit = 0`).
 static GLOBAL_BANDWIDTH: OnceLock<Weak<GlobalBandwidthManager>> = OnceLock::new();
 
 /// Register the node's `GlobalBandwidthManager` so the demand aggregator
@@ -430,7 +431,8 @@ fn demand_rollup_json(window: &DemandWindow) -> serde_json::Value {
         "broadcast_queue_depth_max": window.broadcast_queue_depth.max(),
         // Effective aggregate rate R: present whenever a node-wide cap is
         // active (including the 1 MB/s peer default, #6045); null when uncapped
-        // (gateways, hosted nodes, or `total_bandwidth_limit = 0`).
+        // (gateways, hosted nodes, explicit `bandwidth-limit`, or
+        // `total_bandwidth_limit = 0`).
         "global_total_limit_bytes": window.global_total_limit_bytes.mean(),
         "global_per_connection_rate_bytes": window.global_per_connection_rate_bytes.mean(),
         "global_active_connections": window.global_active_connections.mean(),

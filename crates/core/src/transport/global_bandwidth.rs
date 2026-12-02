@@ -110,6 +110,16 @@ impl GlobalBandwidthManager {
         self.per_connection_limit_cleared.load(Ordering::Acquire)
     }
 
+    /// Mask a startup per-connection `bandwidth_limit` to `None` once a live
+    /// dashboard update has superseded it.
+    pub fn mask_bandwidth_limit(&self, bandwidth_limit: Option<usize>) -> Option<usize> {
+        if self.is_per_connection_limit_cleared() {
+            None
+        } else {
+            bandwidth_limit
+        }
+    }
+
     /// Register a new connection and return its initial per-connection rate.
     ///
     /// Call this when a new connection is established.
@@ -168,7 +178,8 @@ impl GlobalBandwidthManager {
 
     /// Get the effective per-connection cap, or `None` when uncapped (`total_limit == 0`).
     ///
-    /// Costs a single relaxed atomic load on the uncapped fast path.
+    /// Costs a single `Acquire` atomic load on the uncapped fast path (pairing
+    /// with `Release` in `set_total_limit` / `clear_per_connection_limit`).
     pub fn effective_per_connection_rate(&self) -> Option<usize> {
         let total = self.total_limit.load(Ordering::Acquire);
         if total == 0 {

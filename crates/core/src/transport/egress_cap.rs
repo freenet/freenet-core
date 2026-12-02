@@ -4,8 +4,9 @@
 //! Whenever `global_bandwidth` is present, [`DemuxSocket`](super::DemuxSocket)
 //! holds one shared [`EgressCap`], starting at the default 1 MB/s cap on
 //! regular peers (#6045) or disabled (`rate == 0`) on gateways, hosted nodes,
-//! or explicit `total-bandwidth-limit = 0` so the local dashboard can toggle a
-//! cap live (#6375). When disabled, there is no cap and no cost beyond one
+//! explicit `bandwidth-limit`, or explicit `total-bandwidth-limit = 0` so the
+//! local dashboard can toggle a cap live (#6375). When disabled, there is no
+//! cap and no cost beyond one
 //! `Option` check and one relaxed atomic load per send. When enabled
 //! (`rate > 0`), it charges every datagram it sends: handshakes, ACKs,
 //! keepalives, retransmissions, short messages and stream fragments. It counts
