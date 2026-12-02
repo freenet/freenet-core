@@ -3174,6 +3174,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.packets_retransmitted),
             );
             m.insert(
+                "bytes_retransmitted".into(),
+                serde_json::json!(snapshot.bytes_retransmitted),
+            );
+            m.insert(
                 "packets_abandoned".into(),
                 serde_json::json!(snapshot.packets_abandoned),
             );
@@ -8855,6 +8859,25 @@ mod tests {
         ] {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(json[key], reference[key], "serde value for {key}");
+        }
+    }
+
+    /// The event-log JSON and `upload_json()` carry distinct values for
+    /// `packets_retransmitted` and `bytes_retransmitted` (#6171).
+    #[test]
+    fn transport_snapshot_json_carries_retransmitted_bytes_values() {
+        let snapshot = crate::transport::metrics::TransportSnapshot {
+            packets_retransmitted: 7,
+            bytes_retransmitted: 8400,
+            ..Default::default()
+        };
+        let uploaded = snapshot.upload_json().unwrap();
+        let json = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
+            snapshot,
+        )));
+        for (key, expected) in [("packets_retransmitted", 7), ("bytes_retransmitted", 8400)] {
+            assert_eq!(json[key], expected, "event-log value for {key}");
+            assert_eq!(uploaded[key], expected, "upload_json value for {key}");
         }
     }
 

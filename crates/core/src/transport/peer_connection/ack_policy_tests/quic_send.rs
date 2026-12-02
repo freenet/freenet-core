@@ -4,6 +4,7 @@
 //! directly, and UDP is the connection's wire. The connection runs on `RealTime`,
 //! which barely moves here, so only the path's deadlines come due.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -850,6 +851,7 @@ fn a_charged_stream_that_stalls_on_the_path_returns_its_charge() {
                 to,
                 rig.e.conn.time_source.clone(),
                 false,
+                None,
             ));
 
             // Both are in flight and stalled, well before any deadline:
@@ -1211,9 +1213,20 @@ fn messages_whose_ack_is_lost_arrive_once_and_a_stream_reports_dropped() {
             rig.e.conn.send_serialized(large.clone()).await.unwrap();
             let id = StreamId::next();
             let (done, heard) = oneshot::channel();
+            let stream_cb_calls = Arc::new(AtomicUsize::new(0));
+            let s_calls = Arc::clone(&stream_cb_calls);
             rig.e
                 .conn
-                .outbound_stream_with_id(id, bytes_of(30_000), None, Some(done), None)
+                .outbound_stream_with_id_observed(
+                    id,
+                    bytes_of(30_000),
+                    None,
+                    Some(done),
+                    None,
+                    Some(Box::new(move |_| {
+                        s_calls.fetch_add(1, Ordering::Relaxed);
+                    })),
+                )
                 .await;
             let piped_id = StreamId::next();
             let piped = StreamHandle::new(StreamId::next(), 2000);
@@ -1223,13 +1236,18 @@ fn messages_whose_ack_is_lost_arrive_once_and_a_stream_reports_dropped() {
             piped
                 .push_fragment(2, bytes_of(2000).slice(FRAGMENT_PAYLOAD_SIZE..))
                 .unwrap();
+            let pipe_cb_calls = Arc::new(AtomicUsize::new(0));
+            let p_calls = Arc::clone(&pipe_cb_calls);
             rig.e
                 .conn
-                .pipe_stream_to_remote(
+                .pipe_stream_to_remote_observed(
                     piped_id,
                     crate::transport::IncomingStream::from(piped),
                     None,
                     None,
+                    Some(Box::new(move |_| {
+                        p_calls.fetch_add(1, Ordering::Relaxed);
+                    })),
                 )
                 .await;
             rig.path.settle(Duration::from_secs(2)).await;
@@ -1241,6 +1259,16 @@ fn messages_whose_ack_is_lost_arrive_once_and_a_stream_reports_dropped() {
             rig.collect_tasks().await;
 
             assert_eq!(heard.await.unwrap(), StreamSendOutcome::Dropped);
+            assert_eq!(
+                stream_cb_calls.load(Ordering::Relaxed),
+                0,
+                "MaybeDelivered QUIC stream must not invoke delivery callback"
+            );
+            assert_eq!(
+                pipe_cb_calls.load(Ordering::Relaxed),
+                0,
+                "MaybeDelivered QUIC pipe must not invoke delivery callback"
+            );
             assert!(rig.udp_data().ids.is_empty(), "nothing went again on UDP");
             for kind in [SendKind::LargeShort, SendKind::Stream, SendKind::Pipe] {
                 assert_eq!(
@@ -2185,6 +2213,10 @@ fn stream_zstd_delivers_on_quic_and_falls_back_uncompressed_to_udp() {
             let before = crate::transport::wire_compression::wire_zstd_stats();
             let sid = StreamId::next();
             let (done_tx, done_rx) = oneshot::channel();
+            let quic_delivered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let quic_calls = Arc::new(AtomicUsize::new(0));
+            let qd = Arc::clone(&quic_delivered);
+            let qc = Arc::clone(&quic_calls);
             let udp = rig.e.conn.udp_stream_sender();
             let task = tokio::spawn(super::super::quic_send::send_stream_on_path(
                 rig.route.clone(),
@@ -2195,10 +2227,21 @@ fn stream_zstd_delivers_on_quic_and_falls_back_uncompressed_to_udp() {
                 None,
                 udp,
                 true,
+                Some(Box::new(move |n| {
+                    qd.fetch_add(n, Ordering::Relaxed);
+                    qc.fetch_add(1, Ordering::Release);
+                })),
             ));
             rig.path.settle(Duration::from_millis(500)).await;
             assert!(task.await.expect("send task").is_ok());
             assert_eq!(done_rx.await.unwrap(), StreamSendOutcome::Delivered);
+            assert_eq!(quic_calls.load(Ordering::Acquire), 1);
+            let delivered = quic_delivered.load(Ordering::Relaxed);
+            assert!(
+                delivered > 0 && delivered < raw.len() as u64,
+                "upgraded QUIC zstd stream callback must report post-zstd wire bytes in (0, {}), got {delivered}",
+                raw.len()
+            );
             let after = crate::transport::wire_compression::wire_zstd_stats();
             assert!(
                 after.frames_compressed > before.frames_compressed,
@@ -2230,6 +2273,10 @@ fn stream_zstd_delivers_on_quic_and_falls_back_uncompressed_to_udp() {
             let raw = Bytes::from(b"quic-send-zstd-udp-fallback-body\n".repeat(128));
             let sid = StreamId::next();
             let (done_tx, done_rx) = oneshot::channel();
+            let fallback_delivered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let fd = Arc::clone(&fallback_delivered);
+            let fc = Arc::clone(&fallback_calls);
             let udp = rig.e.conn.udp_stream_sender();
             let task = tokio::spawn(super::super::quic_send::send_stream_on_path(
                 rig.route.clone(),
@@ -2240,10 +2287,20 @@ fn stream_zstd_delivers_on_quic_and_falls_back_uncompressed_to_udp() {
                 None,
                 udp,
                 true,
+                Some(Box::new(move |n| {
+                    fd.fetch_add(n, Ordering::Relaxed);
+                    fc.fetch_add(1, Ordering::Release);
+                })),
             ));
             rig.path.settle(Duration::from_secs(3)).await;
             tokio::task::yield_now().await;
             assert!(task.await.expect("send task").is_ok());
+            assert_eq!(fallback_calls.load(Ordering::Acquire), 1);
+            assert_eq!(
+                fallback_delivered.load(Ordering::Relaxed),
+                raw.len() as u64,
+                "QUIC-to-UDP fallback callback must report uncompressed UDP bytes once"
+            );
             let udp_sent = rig.udp_data();
             assert!(udp_sent.stream_ids.iter().all(|sent| *sent == sid));
             assert_eq!(

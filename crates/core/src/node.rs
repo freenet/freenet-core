@@ -120,6 +120,7 @@ mod network_bridge;
 /// `operations::update` has to name it to declare its provenance, and
 /// `network_bridge` is private outside this module.
 pub(crate) use network_bridge::broadcast_payload_mix::{ApplyOrigin, PayloadMix};
+pub(crate) use network_bridge::outbound_message_mix::OutboundStreamKind;
 
 // Re-export fault injection types for test infrastructure.
 // No cfg gate: underlying items are unconditionally compiled and integration

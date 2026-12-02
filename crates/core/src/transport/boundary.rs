@@ -669,6 +669,14 @@ impl From<StreamHandle> for IncomingStream {
     }
 }
 
+/// Callback invoked once when an operations-level stream transfer finishes with
+/// acknowledged delivery at the transport layer, carrying the actual
+/// `bytes_transferred` (post-zstd wire bytes on QUIC `send_stream`, actual
+/// forwarded bytes on QUIC `pipe_stream` and UDP). Never called when the stream
+/// fails, is dropped, stalls, or ends `MaybeDelivered` without peer
+/// acknowledgement (#6171).
+pub(crate) type StreamDeliveryCallback = Box<dyn FnOnce(u64) + Send>;
+
 /// Observer of an outbound stream's progress, passed into
 /// [`PeerConnectionApi::send_stream_data`] and
 /// [`PeerConnectionApi::pipe_stream_data`].
@@ -884,6 +892,22 @@ pub(crate) trait PeerConnectionApi: Send {
         progress: Option<std::sync::Arc<dyn StreamProgressObserver>>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>>;
 
+    /// Like [`Self::send_stream_data`], plus a delivery callback invoked once
+    /// when the stream transfer finishes cleanly at the transport layer with
+    /// `TransferStats::bytes_transferred` (#6171). The default delegates to
+    /// [`Self::send_stream_data`] (dropping the callback) for test mocks.
+    fn send_stream_data_with_delivery(
+        &mut self,
+        stream_id: StreamId,
+        data: bytes::Bytes,
+        metadata: Option<bytes::Bytes>,
+        completion_tx: Option<tokio::sync::oneshot::Sender<StreamSendOutcome>>,
+        progress: Option<std::sync::Arc<dyn StreamProgressObserver>>,
+        _on_delivered: Option<StreamDeliveryCallback>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+        self.send_stream_data(stream_id, data, metadata, completion_tx, progress)
+    }
+
     /// Pipes an inbound stream to the remote peer, forwarding its data as it
     /// arrives.
     ///
@@ -900,6 +924,21 @@ pub(crate) trait PeerConnectionApi: Send {
         metadata: Option<bytes::Bytes>,
         progress: Option<std::sync::Arc<dyn StreamProgressObserver>>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>>;
+
+    /// Like [`Self::pipe_stream_data`], plus a delivery callback invoked once
+    /// when the piped stream transfer finishes cleanly at the transport layer
+    /// with `TransferStats::bytes_transferred` (#6171). The default delegates
+    /// to [`Self::pipe_stream_data`] (dropping the callback) for test mocks.
+    fn pipe_stream_data_with_delivery(
+        &mut self,
+        outbound_stream_id: StreamId,
+        inbound_handle: IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<std::sync::Arc<dyn StreamProgressObserver>>,
+        _on_delivered: Option<StreamDeliveryCallback>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+        self.pipe_stream_data(outbound_stream_id, inbound_handle, metadata, progress)
+    }
 }
 
 #[cfg(test)]

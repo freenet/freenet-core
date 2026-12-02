@@ -3692,6 +3692,7 @@ where
                     bytes::Bytes::from(payload_bytes),
                     None,
                     progress.clone(),
+                    crate::node::OutboundStreamKind::Put,
                 )
                 .await
             {
@@ -3839,6 +3840,7 @@ where
                     stream_id,
                     bytes::Bytes::from(payload_bytes),
                     None,
+                    crate::node::OutboundStreamKind::PutRelay,
                 );
                 if let Err(err) = stream_fut.await {
                     tracing::warn!(
@@ -6185,7 +6187,13 @@ where
             };
             if rx_opt.is_some() {
                 if let Err(err) = conn_manager
-                    .pipe_stream(next_addr, outbound_sid, forked_handle, embedded_metadata)
+                    .pipe_stream(
+                        next_addr,
+                        outbound_sid,
+                        forked_handle,
+                        embedded_metadata,
+                        crate::node::OutboundStreamKind::PutRelay,
+                    )
                     .await
                 {
                     tracing::warn!(
