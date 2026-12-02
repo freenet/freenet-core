@@ -1123,13 +1123,14 @@ fn test_same_seed_same_trace_in_one_process_past_four_minutes() {
 /// Native setups first made a seed's trace depend on tokio's runtime RNG,
 /// which a simulation does not seed: unbiased selects on the inbound side
 /// picked their first arm from it (see `every_quic_select_is_biased`).
-/// Thirty runs: before the inbound selects were biased, 2 of 24 two-run
-/// processes of this test diverged (about 1 in 12; the four-minute workload
-/// above, with native connects on, diverged in about 1 in 7 to 1 in 9 runs).
-/// Each run is compared with the first, so 29 comparisons miss a 1-in-12
-/// divergence with probability (11/12)^29, about 8%, and a 1-in-7 one about
-/// 1%. About 7 s a run; see `.config/nextest.toml` for its cap and why it is
-/// not retried.
+/// Thirty runs, each compared with the first. Measured with the selects
+/// unbiased: 6 of 131 comparisons diverged (about 1 in 22), and 4 of 6
+/// thirty-run processes of this test failed, so one CI run catches a
+/// regression of that size about three times in four; one that diverges 1
+/// run in 7 (the four-minute workload above with native connects on) is
+/// missed about 1% of the time. With the fix, 180 runs in 6 processes gave
+/// one trace. About 7 s a run; see `.config/nextest.toml` for its cap and why
+/// it is not retried.
 #[test_log::test]
 fn test_same_seed_same_trace_with_native_connects() {
     const SEED: u64 = 0xD15C_6124;
