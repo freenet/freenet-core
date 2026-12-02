@@ -636,19 +636,34 @@ pub(in crate::transport::quic) async fn receive<T: TimeSource>(
         receiver
             .readers_peak
             .fetch_max(readers.len(), Ordering::Relaxed);
+        // Biased, in a fixed order: unbiased, tokio picks the first arm from
+        // its runtime RNG, which a simulation does not seed, so a seed did not
+        // fix the order of this path's work and runs diverged.
+        // Order and why no arm starves:
+        // 1. The refusal close: one-shot (it disarms itself), so it can take
+        //    at most one turn.
+        // 2. Accepting a stream: ready only while the peer has opened streams
+        //    not yet accepted, which its stream credit bounds; the credit
+        //    comes back only as readers finish, so accepts alone cannot keep
+        //    this arm ready.
+        // 3. A reader finishing: ready at most once per accepted stream, so it
+        //    too runs out without new accepts.
+        // 4. Send progress (window evaluation): last, as the one arm whose
+        //    readiness this loop does not bound (every send re-arms it). It
+        //    runs whenever the arms above are pending, which they are once
+        //    their bounded work is done; a delayed evaluation only delays
+        //    window growth.
+        // Cancellation: `accept` and `sending` are pinned outside the loop and
+        // kept across iterations, so an arm that loses a turn loses nothing;
+        // `readers` is a `FuturesUnordered` polled in place.
         tokio::select! {
+            biased;
             // The precondition makes this arm run only while a close is armed,
             // and `select!` evaluates it before polling the arm, so the
             // `expect` cannot fire.
             () = async { refusal_close.as_mut().expect("the precondition checks it is armed").await }, if refusal_close.is_some() => {
                 refusal_close = Some(Box::pin(std::future::pending()));
                 receiver.close_refusing_data();
-            }
-            () = &mut sending => {
-                if let Some(meter) = &meter {
-                    meter.maybe_evaluate(receiver.time.now_nanos());
-                }
-                sending.set(send_progress(&meter));
             }
             accepted = &mut accept => match accepted {
                 Ok(recv) => {
@@ -666,6 +681,12 @@ pub(in crate::transport::quic) async fn receive<T: TimeSource>(
                 }
             },
             Some(()) = readers.next(), if !readers.is_empty() => {}
+            () = &mut sending => {
+                if let Some(meter) = &meter {
+                    meter.maybe_evaluate(receiver.time.now_nanos());
+                }
+                sending.set(send_progress(&meter));
+            }
         }
     }
     while readers.next().await.is_some() {}
@@ -1078,7 +1099,14 @@ impl<T: TimeSource> BodyReader<T> {
                 self.timer_at = self.age_deadline;
                 self.timer = self.time.sleep_until(self.timer_at);
             }
+            // Biased (an unbiased select took its order from tokio's unseeded
+            // RNG, so simulations diverged). `ready` first: it is one-shot and
+            // ends the loop, so it cannot starve the timer, and a wait that
+            // ended at its deadline delivers rather than fails. Cancellation:
+            // `ready` is pinned outside the loop and the timer is a field, so
+            // neither loses anything when the other wins.
             tokio::select! {
+                biased;
                 out = &mut ready => break out,
                 () = &mut self.timer => {
                     if !self.extend_age(self.time.now_nanos()) {
@@ -1108,9 +1136,16 @@ impl<T: TimeSource> BodyReader<T> {
                 Ready(O),
                 Read(Result<Option<(u64, Bytes)>, ReadFailure>),
             }
+            // Biased (an unbiased select took its order from tokio's unseeded
+            // RNG, so simulations diverged). The read first: a byte past the
+            // declared end is `Overlong` at once and reading the end frees
+            // quinn's slot, as the reader rules require; a single turn, so
+            // nothing can starve. Cancellation: `next_piece` is cancel-safe
+            // (`read_piece`), and `ready` is pinned by the caller.
             let next = tokio::select! {
-                out = &mut ready => Next::Ready(out),
+                biased;
                 read = self.next_piece() => Next::Read(read),
+                out = &mut ready => Next::Ready(out),
             };
             match next {
                 Next::Ready(out) => return Ok(out),
@@ -2599,7 +2634,15 @@ impl<T: TimeSource> Receiver<T> {
                         Room(P),
                         Piece(Result<Option<(u64, Bytes)>, ReadFailure>),
                     }
+                    // Biased (an unbiased select took its order from tokio's
+                    // unseeded RNG, so simulations diverged). Room first: it is
+                    // one-shot and ends the loop, so it cannot starve the read,
+                    // and the read cannot starve it either, since the pieces
+                    // are bounded by the declared length (`all_read` leaves the
+                    // loop). Cancellation: `reserve` is pinned outside the
+                    // loop, and `next_piece` is cancel-safe (`read_piece`).
                     let next = tokio::select! {
+                        biased;
                         room = &mut reserve => Next::Room(room),
                         piece = reader.next_piece() => Next::Piece(piece),
                     };
@@ -2885,7 +2928,15 @@ impl<T: TimeSource> Receiver<T> {
                         Room(P),
                         Piece(Result<Option<(u64, Bytes)>, ReadFailure>),
                     }
+                    // Biased (an unbiased select took its order from tokio's
+                    // unseeded RNG, so simulations diverged). Room first: it is
+                    // one-shot and ends the loop, so it cannot starve the read,
+                    // and the read cannot starve it either, since the pieces
+                    // are bounded by the declared length (`all_read` leaves the
+                    // loop). Cancellation: `reserve` is pinned outside the
+                    // loop, and `next_piece` is cancel-safe (`read_piece`).
                     let next = tokio::select! {
+                        biased;
                         room = &mut reserve => Next::Room(room),
                         piece = reader.next_piece() => Next::Piece(piece),
                     };

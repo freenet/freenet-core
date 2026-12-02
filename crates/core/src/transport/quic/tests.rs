@@ -7745,3 +7745,104 @@ fn a_gateway_admits_a_native_join_over_an_existing_upgrade_or_outbound_permit_bu
         assert_eq!(join_over_outbound, expected_c);
     })
 }
+
+/// The source of every non-test file under `transport/quic`, with its path
+/// relative to that directory.
+fn quic_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("the quic source directory is readable")
+            .map(|entry| entry.expect("a readable entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if name != "tests" {
+                    walk(&path, root, out);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                let source = std::fs::read_to_string(&path).expect("a readable source file");
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("under the root")
+                    .display()
+                    .to_string();
+                out.push((rel, source));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/transport/quic");
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out
+}
+
+/// The `tokio::select!` sites in `source` (before its inline test module)
+/// whose next non-blank line is not `biased;`, as `file:line`.
+fn unbiased_selects(file: &str, source: &str) -> (usize, Vec<String>) {
+    let lines: Vec<&str> = source.lines().collect();
+    let end = lines
+        .windows(2)
+        .position(|w| w[0].trim() == "#[cfg(test)]" && w[1].trim_start().starts_with("mod tests"))
+        .unwrap_or(lines.len());
+    let mut sites = 0;
+    let mut unbiased = Vec::new();
+    for (i, line) in lines[..end].iter().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        if !code.contains("tokio::select!") {
+            continue;
+        }
+        sites += 1;
+        let next = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty() && !l.starts_with("//"));
+        if next != Some("biased;") {
+            unbiased.push(format!("{file}:{}", i + 1));
+        }
+    }
+    (sites, unbiased)
+}
+
+/// Every `tokio::select!` in the QUIC transport's non-test code is `biased;`.
+/// An unbiased one picks its first arm from tokio's runtime RNG, which a
+/// simulation does not seed (turmoil seeds it only under `tokio_unstable`), so
+/// one seed then takes different paths from run to run: five such selects on
+/// the inbound path made `test_same_seed_same_trace_in_one_process_past_four_minutes`
+/// diverge in about one run in seven once peers connected natively. A biased
+/// select states its arm order, and why no arm starves, at the site.
+#[test]
+fn every_quic_select_is_biased() {
+    let sources = quic_sources();
+    assert!(
+        sources.iter().any(|(file, _)| file == "path/inbound.rs"),
+        "the walk found the QUIC sources ({} files)",
+        sources.len()
+    );
+    let mut sites = 0;
+    let mut unbiased = Vec::new();
+    for (file, source) in &sources {
+        let (n, found) = unbiased_selects(file, source);
+        sites += n;
+        unbiased.extend(found);
+    }
+    assert!(sites >= 10, "the scan saw the selects ({sites})");
+    assert_eq!(
+        unbiased,
+        Vec::<String>::new(),
+        "a `tokio::select!` in transport/quic must be `biased;` with its arm \
+         order and starvation argument stated (see path/inbound.rs `receive`)"
+    );
+}
+
+/// The scan reports an unbiased select and accepts a biased one, so
+/// `every_quic_select_is_biased` cannot pass by not looking.
+#[test]
+fn the_select_scan_tells_biased_from_unbiased() {
+    let source = "fn a() {\n    tokio::select! {\n        biased;\n        _ = x => {}\n    }\n    tokio::select! {\n        _ = y => {}\n    }\n    // tokio::select! in a comment\n}\n#[cfg(test)]\nmod tests {\n    fn t() { tokio::select! { _ = z => {} } }\n}\n";
+    assert_eq!(
+        unbiased_selects("f.rs", source),
+        (2, vec!["f.rs:6".to_string()])
+    );
+}
