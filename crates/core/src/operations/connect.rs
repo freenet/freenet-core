@@ -317,6 +317,12 @@ impl fmt::Display for ConnectMsg {
 /// 8 candidates give P(at least one success) ≈ 1 - 0.84^8 ≈ 72%.
 pub(crate) const DEFAULT_UPHILL_BUDGET: u8 = 8;
 
+/// Maximum total downstream forwards a single relay may attempt for one
+/// CONNECT transaction (1 initial forward + up to 2 retries on `Rejected` or
+/// `ConnectFailed`). Bounds DFS branching factor per relay so dead-end
+/// joiner transactions cannot explode combinatorially across the ring (#6512).
+pub(crate) const MAX_RELAY_FORWARDS_PER_TX: usize = 3;
+
 /// Two-message request payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ConnectRequest {
@@ -403,6 +409,9 @@ pub(crate) struct RelayState {
     /// Prevents false "uphill route timed out" logging in GC, and preserves
     /// `forwarded_to` for ConnectFailed downstream propagation.
     pub response_forwarded: bool,
+    /// Number of downstream forwards already attempted by this relay for this
+    /// transaction. Capped at [`MAX_RELAY_FORWARDS_PER_TX`] (#6512).
+    pub forward_count: usize,
 }
 
 /// Abstractions required to evaluate an inbound connect request at an
@@ -518,6 +527,9 @@ pub(crate) enum RejectReason {
     /// At terminus, cannot accept, and the TTL is spent. The request ran
     /// out of network reach; the knob is `max_hops_to_live`.
     TtlExhausted,
+    /// This relay already attempted [`MAX_RELAY_FORWARDS_PER_TX`] downstream
+    /// forwards for this transaction and cannot accept locally (#6512).
+    RetryLimitReached,
 }
 
 impl RejectReason {
@@ -544,6 +556,7 @@ impl RejectReason {
             Self::NoUphillPeers => "no uphill peers available",
             Self::UphillBudgetExhausted => "uphill budget exhausted",
             Self::TtlExhausted => "TTL exhausted",
+            Self::RetryLimitReached => "relay retry limit reached",
         }
     }
 }
@@ -743,6 +756,14 @@ impl RelayState {
         // Note: self_addr is already marked as visited in handle_request() before
         // forward_to_peer is called, so no need to mark it again here.
         let forward_snapshot = forward_req.clone();
+        // Record the chosen downstream peer in this relay's own visited set
+        // after cloning `forward_snapshot` so retries on Rejected or
+        // ConnectFailed never re-pick it and subsequent retry hops also learn
+        // that this peer was already tried (#6512).
+        if let Some(peer_addr) = peer.socket_addr() {
+            forward_req.visited.mark_visited(peer_addr);
+        }
+        self.forward_count = self.forward_count.saturating_add(1);
         self.forwarded_to = Some(peer.clone());
         self.forwarded_at = Some(now);
         self.request = forward_req;
@@ -825,7 +846,8 @@ impl RelayState {
         // This prevents early relays (gateway, first hops) from accepting connections far
         // from the requested target, which would defeat the joiner's target selection.
 
-        let can_forward = self.forwarded_to.is_none() && self.request.ttl > 0;
+        let within_forward_cap = self.forward_count < MAX_RELAY_FORWARDS_PER_TX;
+        let can_forward = self.forwarded_to.is_none() && self.request.ttl > 0 && within_forward_cap;
         let next_hop = if can_forward {
             ctx.select_next_hop(
                 self.request.desired_location,
@@ -969,7 +991,17 @@ impl RelayState {
             //
             // With DEFAULT_UPHILL_BUDGET=8 and ~84% NAT failure rate, peers get
             // enough candidates for ~72% chance of finding a reachable acceptor.
-            if self.request.uphill_budget > 0 && self.request.ttl >= 2 {
+            if !within_forward_cap {
+                tracing::debug!(
+                    target = %self.request.desired_location,
+                    ttl = self.request.ttl,
+                    uphill_budget = self.request.uphill_budget,
+                    forward_count = self.forward_count,
+                    visited = ?self.request.visited,
+                    "connect: at terminus, cannot accept, relay retry limit reached: rejecting"
+                );
+                actions.rejected = Some(RejectReason::RetryLimitReached);
+            } else if self.request.uphill_budget > 0 && self.request.ttl >= 2 {
                 let uphill_hop = ctx.select_uphill_hop(
                     self.request.desired_location,
                     &self.request.visited,
@@ -1492,6 +1524,7 @@ impl ConnectOp {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         }));
         Self {
             id,
@@ -1550,6 +1583,7 @@ impl ConnectOp {
                 observed_sent: false,
                 accepted_locally: false,
                 response_forwarded: false,
+                forward_count: 0,
             })));
         }
 
@@ -4314,6 +4348,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc.clone());
@@ -4360,6 +4395,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         }
     }
 
@@ -4668,6 +4704,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc.clone());
@@ -4718,6 +4755,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc)
@@ -4772,6 +4810,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // should_accept() returns true, but we have a next_hop - so we're NOT at terminus
@@ -4842,6 +4881,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc);
@@ -4914,6 +4954,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc);
@@ -5107,6 +5148,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(relay.clone());
@@ -5278,6 +5320,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // First call: should forward (next_hop available)
@@ -5374,6 +5417,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // Terminus (next_hop=None) with should_accept=true — every condition
@@ -5522,6 +5566,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // No next hop available (we're at terminus)
@@ -5572,6 +5617,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // Next hop exists, but TTL is 0
@@ -5637,6 +5683,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // At terminus (no next_hop), cannot accept, but uphill_hop available
@@ -5706,6 +5753,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // At terminus, cannot accept, no uphill peers
@@ -5761,6 +5809,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // At terminus, cannot accept, uphill peer exists but TTL is 0
@@ -5815,6 +5864,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc)
@@ -6022,6 +6072,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc)
@@ -6067,6 +6118,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc).accept(false);
@@ -6111,6 +6163,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc)
@@ -6164,6 +6217,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // Step 1: Initial forward to peer_a
@@ -6230,6 +6284,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // Step 1: Initial forward to peer_a
@@ -6303,6 +6358,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
 
         // Step 1: Initial forward to peer_a (matches what process_message does
@@ -6675,6 +6731,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: true,
+            forward_count: 0,
         };
 
         // With response_forwarded=true, even though forwarded_to is Some,
@@ -6892,6 +6949,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
         let ctx = TestRelayContext::new(self_loc)
             .accept(false)
@@ -6925,6 +6983,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
         let ctx = TestRelayContext::new(self_loc).accept(false);
         state.handle_request(
@@ -6956,6 +7015,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
         let ctx = TestRelayContext::new(self_loc)
             .accept(false)
@@ -6991,6 +7051,7 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            forward_count: 0,
         };
         let ctx = TestRelayContext::new(self_loc)
             .accept(false)
@@ -7078,12 +7139,19 @@ mod tests {
              have DIFFERENT remedies and must not be merged (#5335 F2)"
         );
 
-        // All three distinct: a merge would make one indistinguishable from
+        // All four distinct: a merge would make one indistinguishable from
         // another in production, which is the whole failure mode here.
+        let retry_limit = RejectReason::RetryLimitReached;
+        assert_eq!(
+            retry_limit.as_event_reason(),
+            "relay retry limit reached",
+            "the retry-limit cause must carry its own event reason (#6512)"
+        );
         let reasons = [
             no_uphill.as_event_reason(),
             budget_spent.as_event_reason(),
             ttl_spent.as_event_reason(),
+            retry_limit.as_event_reason(),
         ];
         let unique: std::collections::HashSet<_> = reasons.iter().collect();
         assert_eq!(
@@ -7118,6 +7186,10 @@ mod tests {
                 "uphill budget exhausted",
             ),
             ("RejectReason::TtlExhausted", "TTL exhausted"),
+            (
+                "RejectReason::RetryLimitReached",
+                "relay retry limit reached",
+            ),
         ] {
             let assignment = format!("actions.rejected = Some({variant});");
             let occurrences = body.matches(assignment.as_str()).count();
@@ -7307,6 +7379,7 @@ mod tests {
             "\"connect: at terminus, cannot accept, no uphill peers available",
             "\"connect: at terminus, cannot accept, uphill budget exhausted",
             "\"connect: at terminus, cannot accept, TTL exhausted",
+            "\"connect: at terminus, cannot accept, relay retry limit reached",
         ] {
             let occurrences = body.matches(marker).count();
             assert_eq!(
@@ -7329,5 +7402,184 @@ mod tests {
                  Found `{found}`."
             );
         }
+    }
+
+    #[test]
+    fn relay_caps_retries_and_marks_forwarded_peer_visited() {
+        // #6512: a relay must mark each forwarded peer visited on its own state
+        // (so retries never re-pick it) and stop forwarding after a bounded
+        // retry budget instead of walking its entire neighbor table.
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let candidates: Vec<PeerKeyLocation> = (0..8).map(|i| make_peer(6100 + i)).collect();
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: candidates[0].location().expect("candidate has location"),
+                joiner: joiner.clone(),
+                ttl: 10,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            forward_count: 0,
+        };
+
+        let mut forward_attempts = HashMap::new();
+        let estimator = ConnectForwardEstimator::new();
+        let recency = HashMap::new();
+        let mut forwarded = 0usize;
+
+        for candidate in &candidates {
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .accept(false)
+                .next_hop(Some(candidate.clone()));
+            let actions = state.handle_request(
+                &ctx,
+                &recency,
+                &mut forward_attempts,
+                &estimator,
+                Instant::now(),
+            );
+            if let Some((fwd_peer, _)) = actions.forward {
+                forwarded += 1;
+                let fwd_addr = fwd_peer.socket_addr().expect("candidate has addr");
+                assert!(
+                    state.request.visited.probably_visited(fwd_addr),
+                    "forwarded peer must be marked visited in relay state so retries never re-pick it"
+                );
+                // Simulate downstream Rejected arriving and resetting forwarded_to.
+                state.forwarded_to = None;
+                state.forwarded_at = None;
+            } else {
+                assert_eq!(
+                    actions.rejected,
+                    Some(RejectReason::RetryLimitReached),
+                    "relay must reject with RetryLimitReached once forward cap is reached"
+                );
+                break;
+            }
+        }
+
+        assert_eq!(
+            forwarded, MAX_RELAY_FORWARDS_PER_TX,
+            "relay must cap total forwards per tx (1 initial + 2 retries), got {forwarded}"
+        );
+        assert_eq!(state.forward_count, MAX_RELAY_FORWARDS_PER_TX);
+    }
+
+    #[test]
+    fn relay_still_accepts_locally_when_retry_limit_reached() {
+        // #6512: once a relay reaches MAX_RELAY_FORWARDS_PER_TX it must stop
+        // forwarding, while still allowing local strict-terminus acceptance if
+        // `should_accept` permits.
+        let self_loc = make_peer(4001);
+        let joiner = make_peer(5001);
+        let candidate = make_peer(6200);
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: candidate.location().expect("candidate has location"),
+                joiner: joiner.clone(),
+                ttl: 10,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            forward_count: MAX_RELAY_FORWARDS_PER_TX,
+        };
+
+        let ctx = TestRelayContext::new(self_loc)
+            .accept(true)
+            .next_hop(Some(candidate));
+        let actions = state.handle_request(
+            &ctx,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &ConnectForwardEstimator::new(),
+            Instant::now(),
+        );
+        assert!(
+            actions.forward.is_none(),
+            "relay at forward cap must not forward again"
+        );
+        assert!(
+            actions.accept.is_some(),
+            "relay at forward cap should still accept locally when eligible"
+        );
+        assert!(actions.rejected.is_none());
+    }
+
+    #[test]
+    fn relay_caps_uphill_retries_at_forward_limit() {
+        // #6512: uphill retries share the same per-relay forward cap as greedy
+        // forwards so a relay cannot walk all uphill neighbors either.
+        let self_loc = make_peer(4002);
+        let joiner = make_peer(5002);
+        let uphill_peers: Vec<PeerKeyLocation> = (0..6).map(|i| make_peer(6300 + i)).collect();
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: Location::new(0.25),
+                joiner: joiner.clone(),
+                ttl: 10,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            forward_count: 0,
+        };
+
+        let mut forward_attempts = HashMap::new();
+        let estimator = ConnectForwardEstimator::new();
+        let recency = HashMap::new();
+        let mut forwarded = 0usize;
+
+        for uphill in &uphill_peers {
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .accept(false)
+                .next_hop(None)
+                .uphill_hop(Some(uphill.clone()));
+            let actions = state.handle_request(
+                &ctx,
+                &recency,
+                &mut forward_attempts,
+                &estimator,
+                Instant::now(),
+            );
+            if let Some((fwd_peer, _)) = actions.forward {
+                forwarded += 1;
+                let fwd_addr = fwd_peer.socket_addr().expect("uphill has addr");
+                assert!(
+                    state.request.visited.probably_visited(fwd_addr),
+                    "uphill forwarded peer must be marked visited in relay state"
+                );
+                state.forwarded_to = None;
+                state.forwarded_at = None;
+            } else {
+                assert_eq!(actions.rejected, Some(RejectReason::RetryLimitReached));
+                break;
+            }
+        }
+
+        assert_eq!(forwarded, MAX_RELAY_FORWARDS_PER_TX);
     }
 }

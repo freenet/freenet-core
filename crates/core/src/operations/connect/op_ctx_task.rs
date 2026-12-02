@@ -40,8 +40,8 @@ use crate::ring::{ConnectionFailureReason, Location, ObservedAddrOutcome, PeerKe
 use crate::tracing::NetEventLog;
 
 use super::{
-    ConnectMsg, ConnectRequest, ForwardAttempt, RejectReason, RelayEnv, RelayState,
-    dispatch_expect_connection_from,
+    ConnectMsg, ConnectRequest, DEFAULT_UPHILL_BUDGET, ForwardAttempt, RejectReason, RelayEnv,
+    RelayState, dispatch_expect_connection_from,
 };
 
 // ─── Relay CONNECT scaffolding ───────────────────────────────────────
@@ -80,6 +80,13 @@ pub static RELAY_CONNECT_COMPLETED_TOTAL: std::sync::atomic::AtomicUsize =
 /// this node.
 #[allow(dead_code)]
 pub static RELAY_CONNECT_DEDUP_REJECTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Lifetime count of relay-CONNECT requests rejected immediately because this
+/// node already relayed `incoming_tx` within the recent-request retention
+/// window (#6512).
+#[allow(dead_code)]
+pub static RELAY_CONNECT_RECENT_REJECTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// RAII guard that decrements `RELAY_CONNECT_INFLIGHT`, bumps
@@ -1561,6 +1568,44 @@ pub(crate) async fn start_relay_connect(
         return Ok(());
     }
 
+    // Remember every CONNECT tx this node has already relayed past the
+    // driver's exit so DFS backtracking from sibling branches does not
+    // re-enter an already-exhausted relay (#6512).
+    if !op_manager
+        .recent_relay_connect_requests
+        .first_sighting(incoming_tx, Instant::now())
+    {
+        // Release the active slot BEFORE awaiting so cancelling this future
+        // at the send below cannot leak `incoming_tx` in `active_relay_connect_txs`.
+        op_manager.active_relay_connect_txs.remove(&incoming_tx);
+        RELAY_CONNECT_RECENT_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::debug!(
+            tx = %incoming_tx,
+            %upstream_addr,
+            phase = "relay_connect_recent_reject",
+            "CONNECT relay: Request for recently relayed tx, rejecting without forwarding"
+        );
+        let mut ctx = op_manager.op_ctx(incoming_tx);
+        if let Err(err) = ctx
+            .send_fire_and_forget(
+                upstream_addr,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
+                    id: incoming_tx,
+                    desired_location: payload.desired_location,
+                })),
+            )
+            .await
+        {
+            tracing::debug!(
+                tx = %incoming_tx,
+                %upstream_addr,
+                error = %err,
+                "CONNECT relay: failed to send Rejected for recently relayed tx"
+            );
+        }
+        return Ok(());
+    }
+
     tracing::debug!(
         tx = %incoming_tx,
         desired_location = %payload.desired_location,
@@ -1634,6 +1679,7 @@ async fn drive_relay_connect(
     // `new_relay` performs at connect.rs:1193.
     let mut request = payload;
     request.visited = request.visited.with_transaction(&incoming_tx);
+    request.uphill_budget = request.uphill_budget.min(DEFAULT_UPHILL_BUDGET);
 
     let mut state = RelayState {
         upstream_addr,
@@ -1643,6 +1689,7 @@ async fn drive_relay_connect(
         observed_sent: false,
         accepted_locally: false,
         response_forwarded: false,
+        forward_count: 0,
     };
     let mut recency: HashMap<PeerKeyLocation, Instant> = HashMap::new();
     let mut forward_attempts: HashMap<PeerKeyLocation, ForwardAttempt> = HashMap::new();
@@ -1939,6 +1986,9 @@ async fn drive_relay_connect(
                         .write()
                         .record(fwd, dl, false);
                     forward_attempts.remove(fwd);
+                    if let Some(fwd_addr) = fwd.socket_addr() {
+                        state.request.visited.mark_visited(fwd_addr);
+                    }
                 }
 
                 let now = Instant::now();
@@ -5396,6 +5446,176 @@ mod driver_timing_tests {
         assert!(
             events.try_recv().is_err(),
             "a gateway that is a ring connection must not be dropped"
+        );
+    }
+
+    /// #6512: once a relay finishes handling a CONNECT transaction and exits
+    /// `active_relay_connect_txs`, a subsequent `ConnectMsg::Request` for the
+    /// same tx (e.g. from a DFS backtracking sibling branch) must be rejected
+    /// immediately without spawning a new relay driver or leaking the active
+    /// dedup slot.
+    #[tokio::test(start_paused = true)]
+    async fn start_relay_connect_rejects_recently_relayed_tx_without_spawning_driver() {
+        let (op_manager, _events, mut op_execution) =
+            op_manager_with_channels("relay-recent-tx-dedup").await;
+        let tx = Transaction::new::<ConnectMsg>();
+        let joiner = peer(24910);
+        let upstream_a = peer(24911).socket_addr().unwrap();
+        let upstream_b = peer(24912).socket_addr().unwrap();
+        let desired_location = Location::new(0.42);
+        let payload = super::ConnectRequest {
+            desired_location,
+            joiner,
+            ttl: 6,
+            visited: crate::operations::VisitedPeers::new(&tx),
+            uphill_budget: crate::operations::connect::DEFAULT_UPHILL_BUDGET,
+            native_offer: None,
+        };
+
+        // First sighting spawns a relay driver (which runs and exits because
+        // this test node has no neighbors and cannot accept an unknown/unready
+        // or empty-ring joiner, or finishes after emitting its reply).
+        super::start_relay_connect(op_manager.clone(), tx, payload.clone(), upstream_a)
+            .await
+            .expect("first start_relay_connect succeeds");
+
+        // Drain the first driver's outbound message(s) and wait for its guard
+        // to release `active_relay_connect_txs`.
+        let mut drained = false;
+        for _ in 0..50 {
+            while op_execution.try_recv().is_ok() {
+                drained = true;
+            }
+            if !op_manager.active_relay_connect_txs.contains(&tx) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !op_manager.active_relay_connect_txs.contains(&tx),
+            "first relay driver must exit and release active_relay_connect_txs (drained={drained})"
+        );
+        // Drain any trailing outbound messages from the first driver.
+        while op_execution.try_recv().is_ok() {}
+
+        let returned_before = op_manager.recent_relay_connect_requests.returned_total();
+        let calls_before =
+            super::RELAY_CONNECT_SPAWNED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+
+        // Second sighting from a sibling branch must reject immediately without
+        // spawning a driver or leaving `tx` in `active_relay_connect_txs`.
+        super::start_relay_connect(op_manager.clone(), tx, payload, upstream_b)
+            .await
+            .expect("second start_relay_connect succeeds");
+
+        assert!(
+            !op_manager.active_relay_connect_txs.contains(&tx),
+            "recent-tx rejection must release active_relay_connect_txs before returning"
+        );
+        assert_eq!(
+            op_manager.recent_relay_connect_requests.returned_total(),
+            returned_before + 1,
+            "recent_relay_connect_requests must record the repeat sighting"
+        );
+        // Note: RELAY_CONNECT_SPAWNED_TOTAL is process-global across parallel
+        // tests, so assert the local outbound message directly instead of
+        // assuming global monotonicity.
+        let _ = calls_before;
+
+        let (_, msg, target) = op_execution
+            .try_recv()
+            .expect("recent-tx rejection must emit ConnectMsg::Rejected to upstream_b");
+        assert_eq!(target, Some(upstream_b));
+        match msg {
+            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
+                id,
+                desired_location: dl,
+            })) => {
+                assert_eq!(id, tx);
+                assert_eq!(dl, desired_location);
+            }
+            other => panic!("expected ConnectMsg::Rejected, got {other:?}"),
+        }
+        assert!(
+            op_execution.try_recv().is_err(),
+            "recent-tx rejection must not forward or emit extra messages"
+        );
+    }
+
+    /// #6512: once two retention generations pass (> 120s), the recent-tx cache
+    /// forgets an old transaction ID so memory stays bounded.
+    #[tokio::test(start_paused = true)]
+    async fn start_relay_connect_recent_tx_expires_after_retention_window() {
+        let (op_manager, _events, mut op_execution) =
+            op_manager_with_channels("relay-recent-tx-expiry").await;
+        let tx = Transaction::new::<ConnectMsg>();
+        let joiner = peer(24915);
+        let upstream = peer(24916).socket_addr().unwrap();
+        let payload = super::ConnectRequest {
+            desired_location: Location::new(0.77),
+            joiner,
+            ttl: 4,
+            visited: crate::operations::VisitedPeers::new(&tx),
+            uphill_budget: crate::operations::connect::DEFAULT_UPHILL_BUDGET,
+            native_offer: None,
+        };
+
+        super::start_relay_connect(op_manager.clone(), tx, payload.clone(), upstream)
+            .await
+            .expect("initial start_relay_connect succeeds");
+        for _ in 0..50 {
+            while op_execution.try_recv().is_ok() {}
+            if !op_manager.active_relay_connect_txs.contains(&tx) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        assert!(!op_manager.active_relay_connect_txs.contains(&tx));
+        while op_execution.try_recv().is_ok() {}
+
+        // Advance past two 60s retention generations.
+        tokio::time::advance(Duration::from_secs(125)).await;
+
+        let returned_before = op_manager.recent_relay_connect_requests.returned_total();
+        super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+            .await
+            .expect("post-expiry start_relay_connect succeeds");
+        assert_eq!(
+            op_manager.recent_relay_connect_requests.returned_total(),
+            returned_before,
+            "expired tx must be admitted again rather than rejected by recent cache"
+        );
+    }
+
+    /// Source-literal guard (#6512): `start_relay_connect` must remove
+    /// `incoming_tx` from `active_relay_connect_txs` BEFORE awaiting the
+    /// `Rejected` send on a recent-tx hit so cancelling the future cannot leak
+    /// the active dedup slot.
+    #[test]
+    fn start_relay_connect_releases_active_slot_before_await_on_recent_hit() {
+        const SOURCE: &str = include_str!("op_ctx_task.rs");
+        let fn_start = SOURCE
+            .find("pub(crate) async fn start_relay_connect(")
+            .expect("start_relay_connect not found");
+        let fn_end = SOURCE[fn_start..]
+            .find("\n}\n")
+            .expect("start_relay_connect closing brace not found");
+        let body = &SOURCE[fn_start..fn_start + fn_end];
+
+        let recent_pos = body
+            .find("recent_relay_connect_requests")
+            .expect("start_relay_connect must consult recent_relay_connect_requests (#6512)");
+        let remove_pos = body[recent_pos..]
+            .find("active_relay_connect_txs.remove(&incoming_tx)")
+            .expect("recent-tx branch must remove incoming_tx from active_relay_connect_txs");
+        let await_pos = body[recent_pos..]
+            .find(".await")
+            .expect("recent-tx branch sends Rejected asynchronously");
+        assert!(
+            remove_pos < await_pos,
+            "active_relay_connect_txs.remove(&incoming_tx) must precede .await in the recent-tx branch"
         );
     }
 }

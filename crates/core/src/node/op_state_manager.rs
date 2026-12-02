@@ -404,6 +404,12 @@ pub(crate) struct OpManager {
     /// downstream propagation stay on legacy `process_message`, gated
     /// by the dedup set's absence on those branches.
     pub(crate) active_relay_connect_txs: Arc<DashSet<Transaction>>,
+    /// CONNECT transactions this node has already relayed, remembered past the
+    /// driver's lifetime so DFS backtracking branches that reach an already
+    /// exhausted relay reject immediately instead of spawning a new relay
+    /// driver and re-exploring the neighbor table (#6512).
+    pub(crate) recent_relay_connect_requests:
+        Arc<crate::operations::update::recent_requests::RecentRelayedRequests>,
     /// Count of client-originated operation drivers currently running.
     /// Bumped by `ClientOpGuard::new` (held inside each `run_client_*`
     /// task) and decremented when the guard is dropped. Read by the
@@ -493,6 +499,7 @@ impl Clone for OpManager {
             related_fetches: self.related_fetches.clone(),
             active_relay_subscribe_txs: self.active_relay_subscribe_txs.clone(),
             active_relay_connect_txs: self.active_relay_connect_txs.clone(),
+            recent_relay_connect_requests: self.recent_relay_connect_requests.clone(),
             inflight_client_ops: self.inflight_client_ops.clone(),
             inflight_client_op_deadlines: self.inflight_client_op_deadlines.clone(),
             shutting_down: self.shutting_down.clone(),
@@ -1001,6 +1008,12 @@ impl OpManager {
             related_fetches: Arc::new(crate::contract::related_fetch::RelatedFetches::default()),
             active_relay_subscribe_txs,
             active_relay_connect_txs,
+            recent_relay_connect_requests: Arc::new(
+                crate::operations::update::recent_requests::RecentRelayedRequests::with_limits(
+                    Duration::from_secs(60),
+                    16_384,
+                ),
+            ),
             inflight_client_ops: Arc::new(AtomicUsize::new(0)),
             inflight_client_op_deadlines: Arc::new(ClientOpDeadlines::default()),
             shutting_down: Arc::new(AtomicBool::new(false)),
