@@ -440,8 +440,8 @@ fn build_workload(
 /// `GlobalSimulationTime` is a deterministic monotonic counter incremented once
 /// per ULID generated: an ordering proxy, NOT a virtual-clock reading (its own
 /// rustdoc says so). The returned latency IS virtual milliseconds: `elapsed_ms`
-/// comes from `Transaction::elapsed`, which reads
-/// `GlobalSimulationTime::read_time_ms`. The log's `datetime` field is
+/// comes from `Ring::tx_elapsed_ms`, which reads `ring.time_source.now()`
+/// (virtual tokio time under Turmoil). The log's `datetime` field is
 /// `Utc::now()` and is deliberately not used anywhere here, so nothing in this
 /// module depends on wall-clock time.
 ///

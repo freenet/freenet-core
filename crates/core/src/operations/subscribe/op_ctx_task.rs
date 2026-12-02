@@ -694,6 +694,10 @@ async fn drive_client_subscribe_inner(
     is_renewal: bool,
     first_hop: Option<PeerKeyLocation>,
 ) -> Result<DriverOutcome, OpError> {
+    // Anchor monotonic local start time on `client_tx` at driver entry so
+    // `SubscribeSuccess`, `SubscribeNotFound`, and `SubscribeTimeout` measure
+    // the full client subscribe duration (#6514).
+    op_manager.ring.record_tx_start(client_tx);
     // Decide: local-completion, give up, or send to the network.
     // `prepare_initial_request` uses `client_tx` for its visited-peers
     // bloom filter seed and telemetry; this is fine because the bloom

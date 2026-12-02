@@ -176,6 +176,7 @@ async fn drive_client_update(
     update_data: UpdateData<'static>,
     related_contracts: RelatedContracts<'static>,
 ) -> Result<DriverOutcome, OpError> {
+    op_manager.ring.record_tx_start(client_tx);
     let sender_addr = op_manager.ring.connection_manager.peer_addr()?;
 
     // Whether this client update is a pure DELTA — the only convergence-proving

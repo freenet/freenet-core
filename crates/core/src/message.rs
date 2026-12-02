@@ -75,6 +75,19 @@ impl Transaction {
         Self::update(ty.0, id, None)
     }
 
+    /// Construct a transaction carrying a caller-chosen ULID millisecond
+    /// timestamp (simulating a remote peer whose wall clock is skewed ahead or
+    /// behind the local host).
+    #[cfg(test)]
+    pub(crate) fn new_with_timestamp_ms_for_test<T: TxType>(timestamp_ms: u64) -> Self {
+        let ty = <T as TxType>::tx_type_id();
+        let id = crate::config::GlobalSimulationTime::new_ulid();
+        const RANDOM_MASK: u128 = 0x0000_0000_0000_FFFF_FFFF_FFFF_FFFF_FFFF;
+        let shifted_ts = ((timestamp_ms as u128) & 0xFFFF_FFFF_FFFF) << 80;
+        let skewed = Ulid(shifted_ts | (id.0 & RANDOM_MASK));
+        Self::update(ty.0, skewed, None)
+    }
+
     /// Creates a child transaction with the specified type, linked to the parent
     /// for atomicity tracking in composite operations.
     pub(crate) fn new_child_of<T: TxType>(parent: &Transaction) -> Self {
