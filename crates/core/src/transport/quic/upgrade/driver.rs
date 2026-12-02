@@ -369,6 +369,16 @@ impl TimeSource for PathClock {
         }
     }
 
+    fn sleep_until_cancelable(
+        &self,
+        deadline_nanos: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        match self {
+            Self::Real(time) => time.sleep_until_cancelable(deadline_nanos),
+            Self::Virtual(time) => time.sleep_until_cancelable(deadline_nanos),
+        }
+    }
+
     fn timeout<F, T>(
         &self,
         duration: Duration,

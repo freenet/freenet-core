@@ -56,6 +56,11 @@ impl Cap {
 /// with this module's own salt, so a seed shared with R1 is a different run.
 fn block_on_seeded<F: Future>(seed: u64, f: F) -> F::Output {
     let _rng = GlobalRng::seed_guard(seed ^ 0x36_31_30_30);
+    // Reset thread-local nonce prefix/counter so the first run in the process
+    // and every subsequent run with the same seed consume the exact same
+    // GlobalRng sequence (otherwise Run #1 draws 4 extra bytes for
+    // `NONCE_RANDOM_PREFIX` and diverges from Run #2 on the same seed).
+    crate::transport::reset_nonce_counter();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)

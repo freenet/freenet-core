@@ -529,6 +529,15 @@ impl crate::simulation::TimeSource for LateTime {
         self.inner.sleep_cancelable(duration + self.late())
     }
 
+    fn sleep_until_cancelable(
+        &self,
+        deadline_nanos: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let late_ns = u64::try_from(self.late().as_nanos()).unwrap_or(u64::MAX);
+        self.inner
+            .sleep_until_cancelable(deadline_nanos.saturating_add(late_ns))
+    }
+
     fn timeout<F, T>(
         &self,
         duration: Duration,
@@ -2666,4 +2675,57 @@ fn concurrent_set_rate_and_hot_path_charges_stay_consistent() {
         -max_debt,
         max_burst
     );
+}
+
+#[test]
+fn retx_deferral_is_active_and_uncapped_deadline_saturates() {
+    let time = VirtualTime::with_initial_time(5_000);
+    let cap = EgressCap::new(100_000, time.clone());
+    // Drain the burst window so the next RTO is deferred.
+    while let Ok(take) = cap.try_take_retransmit(1_200) {
+        take.sent(1_200);
+        time.advance(Duration::from_millis(15));
+    }
+
+    let mut def = RetxDeferral::default();
+    assert!(!def.is_active());
+    assert_eq!(def.uncapped_deadline_nanos(Duration::from_secs(1)), None);
+
+    let now = time.now_nanos();
+    let rto = Duration::from_millis(500);
+    let admit = def.admit(&cap, ResendKind::Rto, 1_200, rto, now);
+    assert!(
+        matches!(admit, RetxAdmit::Defer(_)),
+        "expected Defer after draining share, got {admit:?}"
+    );
+    assert!(def.is_active());
+    assert_eq!(
+        def.uncapped_deadline_nanos(rto),
+        Some(now.saturating_add(rto.saturating_mul(RETX_DEFER_LIMIT_RTOS).as_nanos() as u64))
+    );
+    // Choose an overflowing duration whose low 64 bits are NOT u64::MAX
+    // (Duration::MAX ends in 0xffff_ffff_ffff_ffff so `as u64` would match
+    // vacuously); 18_446_744_074 s truncates to 290_448_384 under `as u64`.
+    let overflowing_non_max = Duration::from_secs(u64::MAX / 1_000_000_000 + 1);
+    assert_ne!(overflowing_non_max.as_nanos() as u64, u64::MAX);
+    assert_eq!(
+        def.uncapped_deadline_nanos(overflowing_non_max),
+        Some(u64::MAX),
+        "overflowing duration must saturate to u64::MAX instead of truncating"
+    );
+
+    def.end_run(Some(&cap));
+    assert!(!def.is_active());
+    assert_eq!(def.uncapped_deadline_nanos(rto), None);
+
+    // Also verify `since.saturating_add(limit_nanos)` saturates near u64::MAX.
+    let mut high_def = RetxDeferral::default();
+    let high_admit = high_def.admit(&cap, ResendKind::Rto, 1_200, rto, u64::MAX - 10);
+    assert!(matches!(high_admit, RetxAdmit::Defer(_)));
+    assert_eq!(
+        high_def.uncapped_deadline_nanos(rto),
+        Some(u64::MAX),
+        "refused_since + limit_nanos must saturate to u64::MAX"
+    );
+    high_def.end_run(Some(&cap));
 }

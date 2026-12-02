@@ -121,6 +121,20 @@ pub trait TimeSource: Send + Sync + Clone + 'static {
         self.sleep(duration)
     }
 
+    /// Like [`sleep_until`](Self::sleep_until), but dropping the future before
+    /// it fires leaves nothing behind on the clock.
+    ///
+    /// Prefer this over computing `deadline - now` and calling
+    /// [`sleep_cancelable`](Self::sleep_cancelable), which has a TOCTOU window
+    /// if the clock advances between reading `now_nanos()` and registering the
+    /// sleep.
+    fn sleep_until_cancelable(
+        &self,
+        deadline_nanos: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.sleep_until(deadline_nanos)
+    }
+
     /// Wraps a future with a timeout, returning None if the timeout expires.
     fn timeout<F, T>(
         &self,
@@ -189,11 +203,12 @@ impl TimeSource for RealTime {
     }
 
     fn sleep_until(&self, deadline_nanos: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let now = self.now_nanos();
-        if deadline_nanos <= now {
+        if deadline_nanos <= self.now_nanos() {
             Box::pin(std::future::ready(()))
+        } else if let Some(target) = self.epoch.checked_add(Duration::from_nanos(deadline_nanos)) {
+            Box::pin(tokio::time::sleep_until(target))
         } else {
-            let duration = Duration::from_nanos(deadline_nanos - now);
+            let duration = Duration::from_nanos(deadline_nanos.saturating_sub(self.now_nanos()));
             Box::pin(tokio::time::sleep(duration))
         }
     }
@@ -611,8 +626,16 @@ impl TimeSource for VirtualTime {
     }
 
     fn sleep_cancelable(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let deadline = self.now_nanos().saturating_add(duration.as_nanos() as u64);
-        let Some(id) = self.register_future_wakeup(deadline) else {
+        let dur_nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let deadline = self.now_nanos().saturating_add(dur_nanos);
+        self.sleep_until_cancelable(deadline)
+    }
+
+    fn sleep_until_cancelable(
+        &self,
+        deadline_nanos: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let Some(id) = self.register_future_wakeup(deadline_nanos) else {
             return Box::pin(std::future::ready(()));
         };
         let state = self.state.clone();
@@ -1221,5 +1244,31 @@ mod tests {
 
         // Verify we got all 5 wakeups
         assert_eq!(fired.len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_real_time_sleep_until_past_and_overflow_boundaries() {
+        let rt = RealTime::new();
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let now = rt.now_nanos();
+        assert!(now >= 20_000_000);
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // Strictly past deadlines (0 and now/2) and equal deadline (now) must
+        // resolve Ready on the very first poll with zero clock advance.
+        for deadline in [0, now / 2, now] {
+            let mut fut = rt.sleep_until_cancelable(deadline);
+            assert!(
+                fut.as_mut().poll(&mut cx).is_ready(),
+                "deadline {deadline} <= now {now} must be immediately ready"
+            );
+        }
+
+        // Extreme u64::MAX deadline must not panic on Instant overflow and stays
+        // pending until dropped.
+        let mut far = rt.sleep_until_cancelable(u64::MAX);
+        assert!(far.as_mut().poll(&mut cx).is_pending());
     }
 }
