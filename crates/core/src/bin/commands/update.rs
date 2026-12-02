@@ -23,6 +23,8 @@ macro_rules! stderr_line {
 }
 
 mod staged;
+#[cfg(test)]
+pub(super) use staged::{ByteMeter, download_resumable};
 pub(crate) use staged::{
     discard_stale as discard_stale_staged, download_budget_blocks_at, stage_latest_release,
 };
@@ -45,6 +47,18 @@ const MANIFEST_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// Idle (between-bytes) timeout for the release archive. Bounds a stalled
 /// connection without capping a slow-but-progressing download.
 const STALLED_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Hard per-archive download cap (512 MiB, well above any shipped archive or
+/// macOS DMG). Prevents a hostile or broken proxy from filling disk on manual
+/// or `--force` runs where the daily byte meter is unlimited.
+pub(super) const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum bytes read for a GitHub release API JSON response.
+const MAX_RELEASE_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum bytes read from a non-2xx GitHub API error response before
+/// sanitizing and truncating it for operator display.
+const MAX_API_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 const GITHUB_API_TAG_URL_PREFIX: &str =
     "https://api.github.com/repos/freenet/freenet-core/releases/tags/";
@@ -117,9 +131,10 @@ static FREENET_REVOCATION_PUBKEY: [u8; 32] = [
 /// compatible lineage has a signed release manifest. An absent, malformed, or
 /// mismatched signature now refuses the install (fail-closed).
 ///
-/// Update fetches still trust only the bundled webpki roots for now; whether
-/// to opt them in to the OS trust store via `freenet::util::os_trust` is
-/// tracked in #5815.
+/// Because release signatures are mandatory, update and auto-update fetches opt
+/// into the OS trust store via `freenet::util::os_trust` (#5815) so they work
+/// behind TLS-intercepting proxies while release integrity remains protected by
+/// the Ed25519 manifest signature and SHA-256 checksums.
 const REQUIRE_RELEASE_SIGNATURE: bool = true;
 
 // Compile-time tripwire preventing regression back to unsigned releases.
@@ -284,10 +299,14 @@ fn install_record(result: &Result<InstallOutcome>) -> InstallRecord {
         Ok(InstallOutcome::Installed) => InstallRecord::Clear,
         Ok(InstallOutcome::BundleSkipped {
             verification_failure: true,
+            ..
         }) => InstallRecord::Gate,
         Ok(InstallOutcome::BundleSkipped {
             verification_failure: false,
-        }) => InstallRecord::CoolDown("the app bundle update could not be downloaded".to_string()),
+            reason,
+        }) => InstallRecord::CoolDown(format!(
+            "the app bundle update could not be downloaded: {reason}"
+        )),
         Err(e) if is_release_verification_failure(e) => InstallRecord::Gate,
         Err(e) if e.downcast_ref::<staged::BudgetSpent>().is_some() => {
             InstallRecord::Hold(format!("{e:#}"))
@@ -455,7 +474,7 @@ fn is_release_verification_failure(err: &anyhow::Error) -> bool {
 /// deliberately swallowed to avoid corrupting the signed bundle. The caller must
 /// not treat the latter as a success (which would clear the gate and let a
 /// failing DMG retry forever), so we distinguish them explicitly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum InstallOutcome {
     /// A new binary/bundle was actually installed: clear the install-failure gate.
     Installed,
@@ -468,7 +487,10 @@ enum InstallOutcome {
     /// Only constructed on macOS; the variant exists on all targets so the
     /// caller's match is uniform.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    BundleSkipped { verification_failure: bool },
+    BundleSkipped {
+        verification_failure: bool,
+        reason: String,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
@@ -830,13 +852,13 @@ impl UpdateCommand {
                     // and return so the user stays on the working old
                     // version; the next auto-update cycle can retry.
                     tracing::warn!(
-                        "DMG-swap bundle update failed for {}: {}. Skipping update to preserve code signature.",
+                        "DMG-swap bundle update failed for {}: {:#}. Skipping update to preserve code signature.",
                         release.tag_name,
                         e
                     );
                     if !self.quiet {
                         stderr_line!(
-                            "Bundle update failed: {e}. Skipping update to avoid corrupting the signed bundle. Next attempt will retry."
+                            "Bundle update failed: {e:#}. Skipping update to avoid corrupting the signed bundle. Next attempt will retry."
                         );
                     }
                     // No update was installed. Surface as a bundle-skip carrying
@@ -848,6 +870,7 @@ impl UpdateCommand {
                     let verification_failure = is_release_verification_failure(&e);
                     return Ok(InstallOutcome::BundleSkipped {
                         verification_failure,
+                        reason: format!("{e:#}"),
                     });
                 }
                 Err(e) => {
@@ -856,7 +879,7 @@ impl UpdateCommand {
                     // diagnosability; continue with the standard path.
                     if !self.quiet {
                         stderr_line!(
-                            "Bundle update check failed ({e}); continuing with in-place binary replacement."
+                            "Bundle update check failed ({e:#}); continuing with in-place binary replacement."
                         );
                     }
                 }
@@ -1210,8 +1233,9 @@ impl UpdateCommand {
         let manifest_bytes = match download_bytes(&checksums_asset.browser_download_url).await {
             Ok(bytes) => bytes,
             Err(e) => {
+                tracing::warn!("Failed to download checksums: {e:#}");
                 if !self.quiet {
-                    stderr_line!("Warning: Failed to download checksums: {}.", e);
+                    stderr_line!("Warning: Failed to download checksums: {e:#}.");
                 }
                 return Ok(None);
             }
@@ -1262,8 +1286,7 @@ impl UpdateCommand {
                 {
                     if !self.quiet {
                         stderr_line!(
-                            "Warning: Failed to download fdev: {}. Skipping fdev update.",
-                            e
+                            "Warning: Failed to download fdev: {e:#}. Skipping fdev update."
                         );
                     }
                     return;
@@ -1657,23 +1680,7 @@ async fn fetch_release_assets(tag: &str, quiet: bool) -> Result<Release> {
     // `tag` is verbatim from the redirect, so it is used as-is — no `v` is
     // re-added. See `version_from_tag` for why the round trip was removed.
     let url = format!("{GITHUB_API_TAG_URL_PREFIX}{tag}");
-
-    let client = reqwest::Client::builder()
-        .user_agent(super::auto_update::GITHUB_USER_AGENT)
-        // Bound the request. The broadened post-stop ExecStopPost reaches the
-        // update path on every committed crash's Proceed path, so a hung GitHub
-        // connection during a crash must not stall the post-stop updater (only
-        // loosely bounded by TimeoutStopSec on systemd, and worse under the
-        // mac/in-process wrapper).
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-
-    let response = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .context("Failed to fetch release info")?;
+    let response = fetch_release_assets_response(&url).await?;
 
     let status = response.status();
     if super::auto_update::is_rate_limited_status(status) {
@@ -1719,19 +1726,122 @@ async fn fetch_release_assets(tag: &str, quiet: bool) -> Result<Release> {
     }
 
     if !status.is_success() {
-        anyhow::bail!(
-            "GitHub API returned error: {} {}",
-            status,
-            response.text().await.unwrap_or_default()
-        );
+        let shown = read_sanitized_api_error_body(response).await;
+        anyhow::bail!("GitHub API returned error: {} {}", status, shown);
     }
 
-    let release = response
-        .json::<Release>()
-        .await
-        .context("Failed to parse release info")?;
+    let body = read_capped_release_json(response).await?;
+    let release: Release = serde_json::from_slice(&body).context("Failed to parse release info")?;
     validate_release_tag(&release, tag)?;
+    validate_release_asset_urls(&release)?;
     Ok(release)
+}
+
+/// Reads at most [`MAX_API_ERROR_BODY_BYTES`] from a non-2xx GitHub API
+/// response and sanitizes it for terminal/log display (stripping escape
+/// sequences, bidi overrides, and line breaks, and truncating length).
+async fn read_sanitized_api_error_body(mut response: reqwest::Response) -> String {
+    let mut raw = Vec::new();
+    while raw.len() < MAX_API_ERROR_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_API_ERROR_BODY_BYTES - raw.len();
+                raw.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    super::report::printable_error_body(&String::from_utf8_lossy(&raw))
+}
+
+/// Reads a release JSON response body up to [`MAX_RELEASE_JSON_BYTES`].
+/// Bounds memory against oversized captive-portal or proxy responses.
+async fn read_capped_release_json(response: reqwest::Response) -> Result<Vec<u8>> {
+    read_capped_release_json_with_cap(response, MAX_RELEASE_JSON_BYTES).await
+}
+
+async fn read_capped_release_json_with_cap(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    use futures::StreamExt;
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            anyhow::bail!("release metadata is {len} bytes, exceeding the {max_bytes}-byte cap");
+        }
+    }
+    let mut buf = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Failed to read release info body")?;
+        if buf.len() + chunk.len() > max_bytes {
+            anyhow::bail!("release metadata exceeds the {max_bytes}-byte cap");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Sends the release-asset lookup request for [`fetch_release_assets`].
+///
+/// Split out so tests can exercise the real HTTP client and TLS trust wiring
+/// against a local HTTPS server while keeping `fetch_release_assets` intact.
+pub(super) async fn fetch_release_assets_response(url: &str) -> Result<reqwest::Response> {
+    let (builder, os_trust) = freenet::util::os_trust::add_os_root_certificates(
+        reqwest::Client::builder()
+            .user_agent(super::auto_update::GITHUB_USER_AGENT)
+            .redirect(super::auto_update::update_redirect_policy())
+            // Bound the request. The broadened post-stop ExecStopPost reaches the
+            // update path on every committed crash's Proceed path, so a hung GitHub
+            // connection during a crash must not stall the post-stop updater (only
+            // loosely bounded by TimeoutStopSec on systemd, and worse under the
+            // mac/in-process wrapper).
+            .timeout(std::time::Duration::from_secs(10)),
+    );
+    let client = builder.build()?;
+
+    client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|error| {
+            super::auto_update::send_error_with_os_trust(
+                error,
+                &os_trust,
+                "Failed to fetch release info",
+            )
+        })
+}
+
+/// Verify that every asset download URL returned by the release API uses HTTPS
+/// on an allowed GitHub host without embedded credentials. Prevents an
+/// OS-trusted intercepting proxy from steering updater downloads onto loopback,
+/// LAN, or arbitrary hosts.
+fn validate_release_asset_urls(release: &Release) -> Result<()> {
+    for asset in &release.assets {
+        let parsed = reqwest::Url::parse(&asset.browser_download_url).with_context(|| {
+            format!(
+                "Release asset '{}' has invalid download URL '{}'",
+                super::report::printable_error_body(&asset.name),
+                super::report::printable_error_body(&asset.browser_download_url),
+            )
+        })?;
+        let allowed = parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed
+                .host_str()
+                .is_some_and(super::auto_update::is_allowed_github_release_host);
+        if !allowed {
+            anyhow::bail!(
+                "Release asset '{}' download URL leaves allowed GitHub HTTPS hosts: {}",
+                super::report::printable_error_body(&asset.name),
+                super::report::printable_error_body(&asset.browser_download_url),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Verify that a fetched release's `tag_name` matches the exact tag requested.
@@ -1775,7 +1885,7 @@ async fn download_optional_bytes(url: &str) -> Result<Option<Vec<u8>>> {
 }
 
 /// [`download_optional_bytes`] with a caller-chosen total deadline.
-async fn download_optional_bytes_within(
+pub(super) async fn download_optional_bytes_within(
     url: &str,
     timeout: std::time::Duration,
 ) -> Result<Option<Vec<u8>>> {
@@ -1784,21 +1894,26 @@ async fn download_optional_bytes_within(
     const MAX_ASSET_BYTES: usize = 4 * 1024 * 1024;
     use futures::StreamExt;
 
-    let client = reqwest::Client::builder()
-        .user_agent(super::auto_update::GITHUB_USER_AGENT)
-        // A TOTAL deadline is right here: these assets are a manifest of a few
-        // hundred bytes and a 64-byte signature, so there is no legitimate slow
-        // transfer to protect. Unbounded, a half-open connection would hang until
-        // systemd SIGKILLs the post-stop updater — the exact hazard the sibling
-        // timeout on the asset-list fetch was added to prevent.
-        .timeout(timeout)
-        .build()?;
+    let (builder, os_trust) = freenet::util::os_trust::add_os_root_certificates(
+        reqwest::Client::builder()
+            .user_agent(super::auto_update::GITHUB_USER_AGENT)
+            .redirect(super::auto_update::update_redirect_policy())
+            // A TOTAL deadline is right here: these assets are a manifest of a few
+            // hundred bytes and a 64-byte signature, so there is no legitimate slow
+            // transfer to protect. Unbounded, a half-open connection would hang until
+            // systemd SIGKILLs the post-stop updater, the exact hazard the sibling
+            // timeout on the asset-list fetch was added to prevent.
+            .timeout(timeout),
+    );
+    let client = builder.build()?;
 
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .context("Failed to download release asset")?;
+    let response = client.get(url).send().await.map_err(|error| {
+        super::auto_update::send_error_with_os_trust(
+            error,
+            &os_trust,
+            "Failed to download release asset",
+        )
+    })?;
 
     // Typed, so a caller that retries (#5790's staging) can stop instead of
     // knocking on a limit. Not recorded as a cooldown here: that is the
@@ -2076,13 +2191,13 @@ fn get_archive_extension() -> &'static str {
 /// spent, charged for its Content-Length before the body arrives, stopped
 /// once the budget runs out, and reconciled to the bytes received whatever
 /// the outcome.
-async fn download_file(
+pub(super) async fn download_file(
     url: &str,
     dest: &Path,
     quiet: bool,
     meter: &staged::ByteMeter<'_>,
 ) -> Result<()> {
-    let result = download_file_counted(url, dest, quiet, meter).await;
+    let result = download_file_counted(url, dest, quiet, meter, MAX_ARCHIVE_BYTES).await;
     meter.flush();
     result
 }
@@ -2092,27 +2207,34 @@ async fn download_file_counted(
     dest: &Path,
     quiet: bool,
     meter: &staged::ByteMeter<'_>,
+    max_bytes: u64,
 ) -> Result<()> {
     meter.check()?;
-    let client = reqwest::Client::builder()
-        .user_agent(super::auto_update::GITHUB_USER_AGENT)
-        // A READ timeout, deliberately NOT a total one: this is the release
-        // archive (tens of MB), so a total deadline would abort a legitimately
-        // slow connection. `read_timeout` bounds time between bytes, which is
-        // what actually distinguishes "slow link" from "stalled connection" —
-        // and it is the stall that would otherwise hang until SIGKILL on the
-        // ExecStopPost path.
-        .read_timeout(STALLED_TRANSFER_TIMEOUT)
-        .build()?;
+    let (builder, os_trust) = freenet::util::os_trust::add_os_root_certificates(
+        reqwest::Client::builder()
+            .user_agent(super::auto_update::GITHUB_USER_AGENT)
+            .redirect(super::auto_update::update_redirect_policy())
+            // A READ timeout, deliberately NOT a total one: this is the release
+            // archive (tens of MB), so a total deadline would abort a legitimately
+            // slow connection. `read_timeout` bounds time between bytes, which is
+            // what actually distinguishes "slow link" from "stalled connection",
+            // and it is the stall that would otherwise hang until SIGKILL on the
+            // ExecStopPost path.
+            .read_timeout(STALLED_TRANSFER_TIMEOUT),
+    );
+    let client = builder.build()?;
 
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .context("Failed to download file")?;
+    let response = client.get(url).send().await.map_err(|error| {
+        super::auto_update::send_error_with_os_trust(error, &os_trust, "Failed to download file")
+    })?;
 
     if !response.status().is_success() {
         anyhow::bail!("Download failed: {}", response.status());
+    }
+    if let Some(len) = response.content_length() {
+        if len > max_bytes {
+            anyhow::bail!("release archive is {len} bytes, exceeding the {max_bytes}-byte cap");
+        }
     }
     // Charged before the body, so a run that systemd kills mid-download has
     // paid for it; `download_file` reconciles to what arrived.
@@ -2127,8 +2249,11 @@ async fn download_file_counted(
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Error while downloading")?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > max_bytes {
+            anyhow::bail!("release archive exceeds the {max_bytes}-byte cap");
+        }
         file.write_all(&chunk)?;
-        downloaded += chunk.len() as u64;
         meter.spend(chunk.len())?;
 
         if !quiet && total_size > 0 {
@@ -6018,15 +6143,18 @@ done
         );
         assert_eq!(
             install_record(&Ok(InstallOutcome::BundleSkipped {
-                verification_failure: true
+                verification_failure: true,
+                reason: "checksum mismatch".into(),
             })),
             InstallRecord::Gate
         );
         assert!(matches!(
             install_record(&Ok(InstallOutcome::BundleSkipped {
-                verification_failure: false
+                verification_failure: false,
+                reason: "Failed to download file: UnknownIssuer".into(),
             })),
-            InstallRecord::CoolDown(e) if e.contains("app bundle")
+            InstallRecord::CoolDown(e)
+                if e.contains("app bundle") && e.contains("UnknownIssuer")
         ));
         let bad = anyhow::Error::new(ReleaseVerificationError("checksum mismatch".into()))
             .context("installing");
@@ -7694,5 +7822,270 @@ done
         filetime::set_file_mtime(&primary, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
         let tied = find_binary_backup_candidates(&dest);
         assert_eq!(tied, vec![rotated_multi, primary, rotated_older]);
+    }
+
+    #[test]
+    fn validate_release_asset_urls_allows_only_github_https_hosts() {
+        let make_release = |url: &str| Release {
+            tag_name: "v0.2.170".to_string(),
+            assets: vec![Asset {
+                name: "freenet.tar.gz".to_string(),
+                browser_download_url: url.to_string(),
+            }],
+        };
+
+        for good in [
+            "https://github.com/freenet/freenet-core/releases/download/v0.2.170/freenet.tar.gz",
+            "https://objects.githubusercontent.com/github-production-release-asset/1234",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1234",
+            "https://codeload.github.com/freenet/freenet-core/tar.gz/v0.2.170",
+        ] {
+            validate_release_asset_urls(&make_release(good))
+                .unwrap_or_else(|e| panic!("expected allowed URL `{good}`, got: {e:#}"));
+        }
+
+        for bad in [
+            "http://github.com/freenet/freenet-core/releases/download/v0.2.170/freenet.tar.gz",
+            "https://127.0.0.1:7509/api",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://evilgithub.com/freenet.tar.gz",
+            "https://github.com.evil.example/freenet.tar.gz",
+            "https://user:pass@github.com/freenet/freenet-core/releases/download/v0.2.170/freenet.tar.gz",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_release_asset_urls(&make_release(bad)).is_err(),
+                "expected rejected URL `{bad}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn release_api_response_readers_bound_size_and_sanitize_errors() {
+        use httptest::{Expectation, Server, matchers::*, responders::*};
+
+        let server = Server::run();
+        let hostile_error = format!(
+            "\x1b[31mProxy Block\x1b[0m\u{202e}\n{}\n",
+            "A".repeat(MAX_API_ERROR_BODY_BYTES + 4096)
+        );
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/err"))
+                .respond_with(status_code(502).body(hostile_error)),
+        );
+        let err_resp = fetch_release_assets_response(&server.url_str("/err"))
+            .await
+            .unwrap();
+        let shown = read_sanitized_api_error_body(err_resp).await;
+        assert!(!shown.contains('\x1b'), "ANSI escape kept: {shown:?}");
+        assert!(!shown.contains('\u{202e}'), "bidi override kept: {shown:?}");
+        assert!(!shown.contains('\n'), "newline kept: {shown:?}");
+        assert!(
+            shown.ends_with('…'),
+            "oversized error body should be truncated: {shown:?}"
+        );
+        assert!(
+            shown.chars().count() <= 501,
+            "len={}",
+            shown.chars().count()
+        );
+
+        let huge_json = vec![b'x'; MAX_RELEASE_JSON_BYTES + 1];
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/huge"))
+                .respond_with(status_code(200).body(huge_json)),
+        );
+        let huge_resp = fetch_release_assets_response(&server.url_str("/huge"))
+            .await
+            .unwrap();
+        let err = read_capped_release_json(huge_resp)
+            .await
+            .expect_err("oversized release metadata must be rejected");
+        assert!(
+            format!("{err:#}").contains("exceeding") || format!("{err:#}").contains("exceeds"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_capped_release_json_enforces_streaming_cap_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_chunked_json_server(
+            chunks: &'static [&'static [u8]],
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut req = Vec::with_capacity(512);
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    tcp.write_all(hdr.as_bytes()).await.ok();
+                    for chunk in chunks {
+                        let ch = format!("{:x}\r\n", chunk.len());
+                        tcp.write_all(ch.as_bytes()).await.ok();
+                        tcp.write_all(chunk).await.ok();
+                        tcp.write_all(b"\r\n").await.ok();
+                    }
+                    tcp.write_all(b"0\r\n\r\n").await.ok();
+                    tcp.shutdown().await.ok();
+                }
+            });
+            (port, handle)
+        }
+
+        let max_bytes = 16usize;
+
+        // Exact boundary (10 + 6 == 16) with no Content-Length succeeds.
+        let (ok_port, ok_srv) = spawn_chunked_json_server(&[b"0123456789", b"abcdef"]).await;
+        let ok_resp = fetch_release_assets_response(&format!("http://127.0.0.1:{ok_port}/ok"))
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.content_length(), None);
+        let body = read_capped_release_json_with_cap(ok_resp, max_bytes)
+            .await
+            .expect("chunked body == max_bytes must succeed");
+        ok_srv.await.unwrap();
+        assert_eq!(body, b"0123456789abcdef");
+
+        // Over boundary (10 + 7 == 17) with no Content-Length hits the streaming branch.
+        let (over_port, over_srv) = spawn_chunked_json_server(&[b"0123456789", b"abcdefg"]).await;
+        let over_resp =
+            fetch_release_assets_response(&format!("http://127.0.0.1:{over_port}/over"))
+                .await
+                .unwrap();
+        assert_eq!(over_resp.content_length(), None);
+        let err = read_capped_release_json_with_cap(over_resp, max_bytes)
+            .await
+            .expect_err("chunked body > max_bytes must fail");
+        assert!(
+            format!("{err:#}").contains("exceeds"),
+            "expected streaming cap error, got: {err:#}"
+        );
+        over_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_file_rejects_archive_exceeding_max_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut tcp, _)) = listener.accept().await {
+                let mut req = Vec::with_capacity(512);
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                    match tcp.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_ARCHIVE_BYTES + 1
+                );
+                tcp.write_all(hdr.as_bytes()).await.ok();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("huge.tar.gz");
+        let meter = ByteMeter::unlimited();
+        let err = download_file(
+            &format!("http://127.0.0.1:{port}/huge"),
+            &dest,
+            true,
+            &meter,
+        )
+        .await
+        .expect_err("archive over MAX_ARCHIVE_BYTES must be rejected");
+        assert!(
+            format!("{err:#}").contains("exceeding"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!dest.exists(), "rejected archive must not create temp file");
+    }
+
+    #[tokio::test]
+    async fn download_file_counted_enforces_streaming_cap_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_chunked_server(
+            chunks: &'static [&'static [u8]],
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut req = Vec::with_capacity(512);
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    tcp.write_all(hdr.as_bytes()).await.ok();
+                    for chunk in chunks {
+                        let ch = format!("{:x}\r\n", chunk.len());
+                        tcp.write_all(ch.as_bytes()).await.ok();
+                        tcp.write_all(chunk).await.ok();
+                        tcp.write_all(b"\r\n").await.ok();
+                    }
+                    tcp.write_all(b"0\r\n\r\n").await.ok();
+                    tcp.shutdown().await.ok();
+                }
+            });
+            (port, handle)
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let meter = ByteMeter::unlimited();
+        let max_bytes: u64 = 16;
+
+        // Exact boundary: 10 + 6 == 16 bytes with no Content-Length must succeed.
+        let ok_dest = tmp.path().join("exact.tar.gz");
+        let (ok_port, ok_srv) = spawn_chunked_server(&[b"0123456789", b"abcdef"]).await;
+        download_file_counted(
+            &format!("http://127.0.0.1:{ok_port}/exact"),
+            &ok_dest,
+            true,
+            &meter,
+            max_bytes,
+        )
+        .await
+        .expect("streamed body == max_bytes must succeed");
+        ok_srv.await.unwrap();
+        assert_eq!(fs::read(&ok_dest).unwrap(), b"0123456789abcdef");
+
+        // Over boundary: 10 + 7 == 17 bytes with no Content-Length must fail.
+        let over_dest = tmp.path().join("over.tar.gz");
+        let (over_port, over_srv) = spawn_chunked_server(&[b"0123456789", b"abcdefg"]).await;
+        let err = download_file_counted(
+            &format!("http://127.0.0.1:{over_port}/over"),
+            &over_dest,
+            true,
+            &meter,
+            max_bytes,
+        )
+        .await
+        .expect_err("streamed body > max_bytes must fail");
+        over_srv.await.unwrap();
+        assert!(
+            format!("{err:#}").contains("exceeds"),
+            "unexpected error: {err:#}"
+        );
     }
 }
