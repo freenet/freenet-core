@@ -542,6 +542,9 @@ impl NetworkBridge for P2pBridge {
         metadata: Option<bytes::Bytes>,
         stream_kind: super::outbound_message_mix::OutboundStreamKind,
     ) -> super::ConnResult<()> {
+        // channel-safety: ok - pipe_stream is called from spawned operation
+        // tasks (GET/PUT relay), not from the event loop; the event loop drains
+        // ev_listener_tx so this send cannot self-stall it.
         self.ev_listener_tx
             .send(P2pBridgeEvent::PipeStream {
                 target_addr,
@@ -5438,26 +5441,9 @@ pub(crate) mod tests {
         });
         let addr: std::net::SocketAddr = "192.0.2.1:4000".parse().unwrap();
 
-        // Successful StreamSend with metadata: Some and non-monotonic sizes.
-        super::handle_peer_channel_message(
-            &mut ok_conn,
-            either::Right(super::ConnEvent::StreamSend {
-                target_addr: addr,
-                stream_id: StreamId::next(),
-                data: bytes::Bytes::from(vec![0u8; 4096]),
-                metadata: Some(bytes::Bytes::from(vec![1u8; 128])),
-                completion_tx: None,
-                progress: None,
-                stream_kind: OutboundStreamKind::Update,
-            }),
-            &mix,
-            &sink,
-            super::NativeWire::new(None, false),
-        )
-        .await
-        .expect("ok stream send succeeds");
-
-        // Successful StreamSend with metadata: None and smaller size.
+        // Successful StreamSend sequence with true non-monotonic sizes
+        // (1024 -> 4096 -> 512) and both metadata: Some and metadata: None so
+        // stream_update_max_bytes cannot pass by keeping first or last size.
         super::handle_peer_channel_message(
             &mut ok_conn,
             either::Right(super::ConnEvent::StreamSend {
@@ -5474,7 +5460,43 @@ pub(crate) mod tests {
             super::NativeWire::new(None, false),
         )
         .await
-        .expect("ok stream send without metadata succeeds");
+        .expect("first ok stream send succeeds");
+
+        super::handle_peer_channel_message(
+            &mut ok_conn,
+            either::Right(super::ConnEvent::StreamSend {
+                target_addr: addr,
+                stream_id: StreamId::next(),
+                data: bytes::Bytes::from(vec![0u8; 4096]),
+                metadata: Some(bytes::Bytes::from(vec![1u8; 128])),
+                completion_tx: None,
+                progress: None,
+                stream_kind: OutboundStreamKind::Update,
+            }),
+            &mix,
+            &sink,
+            super::NativeWire::new(None, false),
+        )
+        .await
+        .expect("second ok stream send with metadata succeeds");
+
+        super::handle_peer_channel_message(
+            &mut ok_conn,
+            either::Right(super::ConnEvent::StreamSend {
+                target_addr: addr,
+                stream_id: StreamId::next(),
+                data: bytes::Bytes::from(vec![0u8; 512]),
+                metadata: None,
+                completion_tx: None,
+                progress: None,
+                stream_kind: OutboundStreamKind::Update,
+            }),
+            &mix,
+            &sink,
+            super::NativeWire::new(None, false),
+        )
+        .await
+        .expect("third ok stream send without metadata succeeds");
 
         // Successful 0-byte StreamSend with metadata: None.
         super::handle_peer_channel_message(
@@ -5578,10 +5600,10 @@ pub(crate) mod tests {
         let rollup = mix.rollup_body_for_test();
         assert_eq!(rollup["total_msgs"], 0);
         assert_eq!(rollup["total_bytes"], 0);
-        assert_eq!(rollup["stream_total_streams"], 5);
-        assert_eq!(rollup["stream_total_bytes"], 4096 + 1024 + 2048 + 512);
-        assert_eq!(rollup["stream_update_streams"], 2);
-        assert_eq!(rollup["stream_update_bytes"], 4096 + 1024);
+        assert_eq!(rollup["stream_total_streams"], 6);
+        assert_eq!(rollup["stream_total_bytes"], 1024 + 4096 + 512 + 2048 + 512);
+        assert_eq!(rollup["stream_update_streams"], 3);
+        assert_eq!(rollup["stream_update_bytes"], 1024 + 4096 + 512);
         assert_eq!(rollup["stream_update_max_bytes"], 4096);
         assert_eq!(rollup["stream_get_serve_streams"], 1);
         assert_eq!(rollup["stream_get_serve_bytes"], 0);

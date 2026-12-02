@@ -669,6 +669,12 @@ impl From<StreamHandle> for IncomingStream {
     }
 }
 
+/// Callback invoked once when an operations-level stream transfer finishes
+/// cleanly at the transport layer, carrying the actual `bytes_transferred`
+/// (post-zstd wire bytes on QUIC, actual forwarded bytes on UDP). Never called
+/// when the stream fails, is dropped, or stalls before completion (#6171).
+pub(crate) type StreamDeliveryCallback = Box<dyn FnOnce(u64) + Send>;
+
 /// Observer of an outbound stream's progress, passed into
 /// [`PeerConnectionApi::send_stream_data`] and
 /// [`PeerConnectionApi::pipe_stream_data`].
@@ -679,12 +685,6 @@ impl From<StreamHandle> for IncomingStream {
 /// time reads its OWN clock, so the transport's clock (with its own epoch)
 /// never mixes with the observer's (#4001 single-epoch invariant). It runs on
 /// the send path once per fragment, so it must not block.
-/// Callback invoked once when an operations-level stream transfer finishes
-/// cleanly at the transport layer, carrying the actual `bytes_transferred`
-/// (post-zstd wire bytes on QUIC, actual forwarded bytes on UDP). Never called
-/// when the stream fails, is dropped, or stalls before completion (#6171).
-pub(crate) type StreamDeliveryCallback = Box<dyn FnOnce(u64) + Send>;
-
 pub(crate) trait StreamProgressObserver: Send + Sync {
     /// One more fragment of the stream was handed to the packet sender.
     fn on_fragment_sent(&self);

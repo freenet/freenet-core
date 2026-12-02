@@ -3484,19 +3484,30 @@ mod tests {
 
     #[test]
     fn stream_arms_have_unique_indices_and_stems() {
+        let all_variants = [
+            OutboundStreamKind::Update,
+            OutboundStreamKind::GetServe,
+            OutboundStreamKind::GetRelay,
+            OutboundStreamKind::Put,
+            OutboundStreamKind::PutRelay,
+        ];
+        assert_eq!(all_variants.len(), OutboundStreamKind::COUNT);
         let mut indices = std::collections::HashSet::new();
         let mut stems = std::collections::HashSet::new();
-        for kind in OutboundStreamKind::ALL {
-            // Exhaustive match (no wildcard) so adding a variant forces an
-            // explicit check that `ALL` lists it and cannot out-of-bounds panic.
-            let listed = match kind {
+        for kind in all_variants {
+            // Exhaustive match (no wildcard) so adding a variant fails to
+            // compile unless `all_variants` and `ALL` are both updated.
+            match kind {
                 OutboundStreamKind::Update
                 | OutboundStreamKind::GetServe
                 | OutboundStreamKind::GetRelay
                 | OutboundStreamKind::Put
-                | OutboundStreamKind::PutRelay => OutboundStreamKind::ALL.contains(&kind),
-            };
-            assert!(listed, "{kind:?} must be listed in OutboundStreamKind::ALL");
+                | OutboundStreamKind::PutRelay => {}
+            }
+            assert!(
+                OutboundStreamKind::ALL.contains(&kind),
+                "{kind:?} must be listed in OutboundStreamKind::ALL"
+            );
             assert!(
                 indices.insert(kind.index()),
                 "duplicate stream index for {kind:?}"

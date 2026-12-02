@@ -1507,8 +1507,10 @@ async fn forced_retransmit_increments_loss_counters() {
         "the retransmission must be recorded"
     );
     assert!(
-        e.conn.telemetry_test_counts.retransmitted_bytes > 0,
-        "the retransmitted packet's on-wire byte length must be recorded"
+        e.conn.telemetry_test_counts.retransmitted_bytes >= b"needs-ack".len() as u64,
+        "the retransmitted packet's on-wire byte length ({}) must be at least the payload size ({})",
+        e.conn.telemetry_test_counts.retransmitted_bytes,
+        b"needs-ack".len(),
     );
 }
 
@@ -3899,4 +3901,151 @@ async fn charged_stream_bytes_are_returned_when_the_stream_ends() {
         "returned after the connection dropped"
     );
     assert_eq!(budget.charged_to(to), 0);
+}
+
+/// Real UDP `PeerConnection` invokes `StreamDeliveryCallback` with actual
+/// transferred bytes when `send_stream_data_with_delivery` or
+/// `pipe_stream_data_with_delivery` completes, and does not invoke it when
+/// the wire closes mid-stream or the inbound pipe source is cancelled (#6171).
+#[tokio::test(start_paused = true)]
+async fn peer_connection_delivery_callback_fires_on_udp_stream_and_pipe_success_not_failure() {
+    use crate::transport::{IncomingStream, PeerConnectionApi, StreamHandle, StreamSendOutcome};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::oneshot;
+
+    async fn pump_until(pred: impl Fn() -> bool) {
+        for _ in 0..2000 {
+            if pred() {
+                return;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // 1. Successful UDP send_stream_data_with_delivery fires with exact payload bytes.
+    let mut e = single(CAPABLE);
+    let delivered = Arc::new(AtomicU64::new(0));
+    let calls = Arc::new(AtomicU64::new(0));
+    let (done_tx, done_rx) = oneshot::channel();
+    let d = Arc::clone(&delivered);
+    let c = Arc::clone(&calls);
+    PeerConnectionApi::send_stream_data_with_delivery(
+        &mut e.conn,
+        StreamId::next(),
+        bytes::Bytes::from(vec![0x5Au8; 200_000]),
+        None,
+        Some(done_tx),
+        None,
+        Some(Box::new(move |n| {
+            d.fetch_add(n, Ordering::Relaxed);
+            c.fetch_add(1, Ordering::Relaxed);
+        })),
+    )
+    .await
+    .unwrap();
+    pump_until(|| calls.load(Ordering::Relaxed) >= 1).await;
+    assert_eq!(done_rx.await.unwrap(), StreamSendOutcome::Delivered);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 200_000);
+
+    // 2. Wire closed mid-stream: callback must NOT fire.
+    let mut e = single(CAPABLE);
+    let failed_calls = Arc::new(AtomicU64::new(0));
+    let fc = Arc::clone(&failed_calls);
+    let (done_tx, done_rx) = oneshot::channel();
+    PeerConnectionApi::send_stream_data_with_delivery(
+        &mut e.conn,
+        StreamId::next(),
+        bytes::Bytes::from(vec![0x33u8; 2_000_000]),
+        None,
+        Some(done_tx),
+        None,
+        Some(Box::new(move |_| {
+            fc.fetch_add(1, Ordering::Relaxed);
+        })),
+    )
+    .await
+    .unwrap();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    drop(e.wire);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::pin!(done_rx);
+        loop {
+            tokio::select! {
+                res = &mut done_rx => break res,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    })
+    .await
+    .expect("aborted stream resolves completion");
+    assert_ne!(outcome.ok(), Some(StreamSendOutcome::Delivered));
+    assert_eq!(
+        failed_calls.load(Ordering::Relaxed),
+        0,
+        "aborted UDP stream must not invoke delivery callback"
+    );
+
+    // 3. Successful UDP pipe_stream_data_with_delivery fires with exact forwarded bytes.
+    let mut e = single(CAPABLE);
+    let pipe_payload = vec![0x77u8; 4096];
+    let inbound_ok = StreamHandle::new(StreamId::next(), pipe_payload.len() as u64);
+    for (idx, chunk) in pipe_payload
+        .chunks(super::streaming_buffer::FRAGMENT_PAYLOAD_SIZE)
+        .enumerate()
+    {
+        inbound_ok
+            .push_fragment((idx + 1) as u32, bytes::Bytes::copy_from_slice(chunk))
+            .unwrap();
+    }
+    let pipe_delivered = Arc::new(AtomicU64::new(0));
+    let pipe_calls = Arc::new(AtomicU64::new(0));
+    let pd = Arc::clone(&pipe_delivered);
+    let pc = Arc::clone(&pipe_calls);
+    PeerConnectionApi::pipe_stream_data_with_delivery(
+        &mut e.conn,
+        StreamId::next(),
+        IncomingStream::from(inbound_ok),
+        None,
+        None,
+        Some(Box::new(move |n| {
+            pd.fetch_add(n, Ordering::Relaxed);
+            pc.fetch_add(1, Ordering::Relaxed);
+        })),
+    )
+    .await
+    .unwrap();
+    pump_until(|| pipe_calls.load(Ordering::Relaxed) >= 1).await;
+    assert_eq!(pipe_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(pipe_delivered.load(Ordering::Relaxed), 4096);
+
+    // 4. Cancelled inbound pipe source: callback must NOT fire.
+    let mut e = single(CAPABLE);
+    let inbound_cancelled = StreamHandle::new(StreamId::next(), 4096);
+    inbound_cancelled.cancel();
+    let cancelled_calls = Arc::new(AtomicU64::new(0));
+    let cc = Arc::clone(&cancelled_calls);
+    PeerConnectionApi::pipe_stream_data_with_delivery(
+        &mut e.conn,
+        StreamId::next(),
+        IncomingStream::from(inbound_cancelled),
+        None,
+        None,
+        Some(Box::new(move |_| {
+            cc.fetch_add(1, Ordering::Relaxed);
+        })),
+    )
+    .await
+    .unwrap();
+    for _ in 0..50 {
+        tokio::time::advance(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        cancelled_calls.load(Ordering::Relaxed),
+        0,
+        "cancelled UDP pipe must not invoke delivery callback"
+    );
 }

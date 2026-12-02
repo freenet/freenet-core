@@ -1874,10 +1874,10 @@ impl TransportMetrics {
     /// A retransmission (RTO resend or TLP probe) of `bytes` on-wire bytes was
     /// handed to the socket on a legacy UDP established connection.
     pub(crate) fn record_retransmission_sent(&self, bytes: u64) {
-        // Increment bytes before packets so a concurrent snapshot that sees the
-        // packet increment already observes its bytes (mirroring
-        // `transfer_ack_time_sum_ms`), and `SnapshotExtras::has_activity()`
-        // checks `bytes_retransmitted` too so a split write never drops bytes.
+        // Uses `Ordering::Relaxed` like the other `LossCounters` fields; the
+        // two swaps in `snapshot_and_reset` are independent, so
+        // `SnapshotExtras::has_activity()` checks `bytes_retransmitted` too to
+        // ensure a split snapshot never drops recorded bytes.
         self.loss
             .bytes_retransmitted
             .fetch_add(bytes, Ordering::Relaxed);

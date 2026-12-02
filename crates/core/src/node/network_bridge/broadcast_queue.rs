@@ -6801,14 +6801,14 @@ pub(super) async fn broadcast_to_single_peer(
             // when the actual stream transfer finishes.
             let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
 
-            // channel-safety: ok — broadcast_to_single_peer runs on the detached
+            // The stream's declared length, which the receiver sizes its age
+            // limit from: the state plus the sender summary plus framing.
+            let stream_bytes = payload_bytes.len() as u64;
+            // channel-safety: ok - broadcast_to_single_peer runs on the detached
             // broadcast-queue task, not the event loop; the StreamSend this
             // enqueues is drained by the loop, so it cannot self-stall it. The
             // #4001 `None` progress arg that brought this statement into the diff
             // does not change the send path.
-            // The stream's declared length, which the receiver sizes its age
-            // limit from: the state plus the sender summary plus framing.
-            let stream_bytes = payload_bytes.len() as u64;
             if let Err(err) = bridge
                 .send_stream_with_completion(
                     peer_addr,
