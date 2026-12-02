@@ -275,6 +275,8 @@ mod tests {
         // Miss does not insert, does not bump returned_total, and does not
         // evict t_old from previous even though current is full.
         assert!(!recent.is_seen(t_miss, start));
+        assert!(!recent.is_seen(t_miss, start));
+        assert_eq!(recent.len(), 4);
         assert_eq!(recent.returned_total(), 0);
         assert!(recent.is_seen(t_old, start));
         assert_eq!(recent.returned_total(), 1);

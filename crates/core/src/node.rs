@@ -12282,8 +12282,14 @@ mod tests {
             let dispatch_pos = window
                 .find("start_relay_connect(")
                 .expect("start_relay_connect not found in Connect branch");
+            let strip_comments = |s: &str| -> String {
+                s.lines()
+                    .map(|line| line.split("//").next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             let gate_start = dispatch_pos.saturating_sub(500);
-            let gate_window = &window[gate_start..dispatch_pos];
+            let gate_window = strip_comments(&window[gate_start..dispatch_pos]);
             assert!(
                 gate_window.contains("active_relay_connect_txs"),
                 "CONNECT relay dispatch is not guarded by \
@@ -12291,8 +12297,11 @@ mod tests {
                  duplicate Request retransmission could spawn a second \
                  driver before the first inserts into the dedup map."
             );
+            // Slice AFTER `start_relay_connect(` so the reply bypass above
+            // cannot vacuously satisfy this assertion (#6512).
+            let dispatch_tail = strip_comments(&window[dispatch_pos..]);
             assert!(
-                window.contains("ConnectMsg::Rejected"),
+                dispatch_tail.contains("ConnectMsg::Rejected"),
                 "CONNECT relay dispatch must send ConnectMsg::Rejected to \
                  distinct-upstream siblings when a driver is already active (#6512)"
             );

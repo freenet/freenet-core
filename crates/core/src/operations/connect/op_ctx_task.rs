@@ -6176,10 +6176,11 @@ mod driver_timing_tests {
         );
     }
 
-    /// #6512: two concurrent `start_relay_connect` calls for the same tx from
-    /// the SAME upstream serialize under `active_relay_connect_txs.entry` so
-    /// the second drops silently instead of racing into `is_seen` and sending
-    /// a spurious `Rejected` to the active upstream.
+    /// #6512: two `start_relay_connect` calls for the same tx from the SAME
+    /// upstream drop the second silently instead of sending a spurious
+    /// `Rejected` to the active upstream. (Cross-thread serialization of
+    /// `Entry::Vacant -> is_seen -> entry.insert` is pinned structurally by
+    /// `start_relay_connect_inserts_into_dedup_set`.)
     #[tokio::test(start_paused = true)]
     async fn concurrent_same_upstream_requests_never_emit_spurious_rejected() {
         let (op_manager, _events, mut op_execution) =
