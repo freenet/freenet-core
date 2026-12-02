@@ -21,8 +21,8 @@
 //! [`QuicPolicy::own_caps`] is this node's half of the data negotiation: the
 //! data bit for a peer in the slice, in `prefer` mode only.
 //!
-//! [`super::driver`] reads the policy for each decision. [`log_startup`] runs
-//! at node startup.
+//! [`super::driver`] reads the policy for each decision.
+//! [`log_startup_with_memory`] runs at node startup.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -198,7 +198,7 @@ impl QuicPolicyConfig {
     /// breaker decided `breaker` ([`breaker::gate`]).
     ///
     /// [`breaker::gate`]: crate::transport::quic::breaker::gate
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new(config: &NetworkApiConfig, breaker: BreakerOutcome) -> Self {
         Self {
             mode: configured_mode(config),
@@ -367,8 +367,8 @@ impl QuicJoinerPermit {
 impl QuicPolicy {
     /// The policy for a node configured by `config`, whose crash-loop
     /// breaker decided `breaker` ([`breaker::gate`]) and whose endpoint
-    /// reports `availability`. Logs nothing: [`log_startup`] reports the
-    /// configuration once.
+    /// reports `availability`. Logs nothing: [`log_startup_with_memory`]
+    /// reports the configuration once.
     ///
     /// [`breaker::gate`]: crate::transport::quic::breaker::gate
     #[cfg(test)]
@@ -717,7 +717,7 @@ fn set_to_off(config: &NetworkApiConfig) -> bool {
 /// that aborts on panic QUIC stays off whatever the
 /// configuration (`QuicEndpoint::bind` refuses), and after the mode line only
 /// that is reported (WARN).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn log_startup(config: &NetworkApiConfig) {
     let max_connections = config.connection_limit().max;
     log_startup_with_max_connections(config, max_connections);

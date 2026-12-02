@@ -693,6 +693,16 @@ fn loopback_listener_with_remote_gateways(listener_ip: IpAddr, gateways: &[Socke
 }
 
 impl NodeConfig {
+    /// Effective resident memory profile for this node, honoring both
+    /// `NodeConfig.is_gateway` (set by simulations via [`Self::is_gateway`])
+    /// and `Config.is_gateway` / `Config.ws_api.hosted_mode`.
+    pub(crate) fn memory_profile(&self) -> crate::config::MemoryProfile {
+        crate::config::MemoryProfile::from_roles(
+            self.is_gateway || self.config.is_gateway,
+            self.config.ws_api.hosted_mode,
+        )
+    }
+
     /// The QUIC endpoint settings the transport is opened with: those of
     /// `transport-quic` (`None` when it is off), with the simulation's idle
     /// timeout ([`Self::quic_idle_timeout_override`]) when one is set.
@@ -972,7 +982,7 @@ impl NodeConfig {
             tracing::info!("Node external address: {}", own_addr.socket_addr());
         }
         let connection_limit = config.connection_limit();
-        connection_limit.log(config.is_gateway);
+        connection_limit.log(config.is_gateway, config.memory_profile());
         let location = config
             .location
             .map(Location::try_from)
@@ -1108,6 +1118,10 @@ impl NodeConfig {
 
     pub fn is_gateway(&mut self) -> &mut Self {
         self.is_gateway = true;
+        // Keep the embedded Config in sync so downstream consumers (Ring,
+        // OpManager, RuntimePool, QUIC settings/policy) resolve
+        // MemoryProfile::Server for simulated gateways too.
+        Arc::make_mut(&mut self.config).is_gateway = true;
         self
     }
 

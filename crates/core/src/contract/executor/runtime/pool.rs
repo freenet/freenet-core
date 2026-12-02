@@ -282,6 +282,10 @@ struct ExecutorFactory {
     shared_delta_cache: super::SharedDeltaCache,
     /// Sender for delegate notifications (cloned into each executor and replacements).
     delegate_notification_tx: super::DelegateNotificationSender,
+    /// Actual pool size this factory builds executors for, so replacement
+    /// executors divide the Store arena envelope by the same divisor as the
+    /// initial pool workers.
+    pool_size: NonZeroUsize,
 }
 
 impl ExecutorFactory {
@@ -320,6 +324,7 @@ impl ExecutorFactory {
             self.shared_inherited_origins.clone(),
             Some(self.shared_backend_engine.clone()),
             stores,
+            self.pool_size,
         )
         .await?;
         executor.set_shared_notifications(
@@ -874,6 +879,7 @@ impl RuntimePool {
             shared_inherited_origins.clone(),
             None, // No shared backend yet — this executor creates the engine
             shared_stores.clone(),
+            pool_size,
         )
         .await?;
         let shared_backend_engine = first_executor.runtime.clone_backend_engine();
@@ -901,6 +907,7 @@ impl RuntimePool {
                 shared_inherited_origins.clone(),
                 Some(shared_backend_engine.clone()),
                 shared_stores.clone(),
+                pool_size,
             )
             .await?;
 
@@ -993,6 +1000,7 @@ impl RuntimePool {
             shared_summary_cache: shared_summary_cache.clone(),
             shared_delta_cache: shared_delta_cache.clone(),
             delegate_notification_tx: delegate_notification_tx.clone(),
+            pool_size,
         };
         let delegate_runner = Arc::new(PooledDelegateRunner {
             executor: tokio::sync::Mutex::new(factory.create_delegate_executor().await?),

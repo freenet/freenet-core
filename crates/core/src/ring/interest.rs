@@ -390,7 +390,7 @@ pub(crate) fn interest_delta_cache_budget_bytes() -> usize {
     )
 }
 
-/// Pure sizing math behind [`interest_delta_cache_budget_bytes`], split out so
+/// Pure sizing math for the interest manager's delta cache, split out so
 /// the aggregate-commitment tests can ask what a hypothetical host would get
 /// instead of depending on the test machine's own RAM.
 ///
@@ -1426,7 +1426,7 @@ pub struct InterestManager<T: TimeSource> {
     /// Avoids recomputing the same delta for multiple peers with identical summaries.
     ///
     /// Bounded by BOTH a count target ([`DELTA_CACHE_SIZE`]) and a hard byte
-    /// budget ([`interest_delta_cache_budget_bytes`]) — the values are
+    /// budget ([`interest_delta_budget_for`]): the values are
     /// contract-produced `StateDelta`s, so the count alone bounds no amount of
     /// RAM (#4805). See the byte-backstop comment near [`DELTA_CACHE_SIZE`].
     delta_cache: Mutex<ByteBoundedLruCache<DeltaCacheKey, StateDelta<'static>>>,
@@ -9191,19 +9191,54 @@ mod tests {
             let our_summary = vec![0u8; 8];
             let peer_summary = vec![1u8; 8];
 
-            // A 5 MiB delta would fit a 16 MiB server budget, but must be
-            // refused under the 4 MiB desktop budget.
+            // Positive control 1: a delta within the 4 MiB desktop budget IS cached.
+            let fits_payload = vec![0xABu8; 4096];
             manager.cache_delta(
                 &contract,
                 &peer_summary,
                 &our_summary,
-                StateDelta::from(vec![0u8; desktop_budget + 1]),
+                StateDelta::from(fits_payload.clone()),
+            );
+            assert_eq!(
+                manager
+                    .get_cached_delta(&contract, &peer_summary, &our_summary)
+                    .map(|d| d.as_ref().to_vec()),
+                Some(fits_payload),
+                "desktop InterestManager must cache a delta within the 4 MiB desktop budget"
+            );
+
+            // A 4 MiB + 1 delta exceeds the desktop budget and must be refused.
+            let oversized_key = make_contract_key(8);
+            let oversized_payload = vec![0u8; desktop_budget + 1];
+            manager.cache_delta(
+                &oversized_key,
+                &peer_summary,
+                &our_summary,
+                StateDelta::from(oversized_payload.clone()),
             );
             assert!(
                 manager
-                    .get_cached_delta(&contract, &peer_summary, &our_summary)
+                    .get_cached_delta(&oversized_key, &peer_summary, &our_summary)
                     .is_none(),
                 "desktop InterestManager must refuse a delta exceeding the 4 MiB desktop budget"
+            );
+
+            // Positive control 2: the same 4 MiB + 1 delta IS cached under a Server memory limit.
+            let server_manager = InterestManager::new_with_memory_limit(
+                crate::util::time_source::InstantTimeSrc::new(),
+                64 * 1024 * 1024 * 1024,
+            );
+            server_manager.cache_delta(
+                &oversized_key,
+                &peer_summary,
+                &our_summary,
+                StateDelta::from(oversized_payload),
+            );
+            assert!(
+                server_manager
+                    .get_cached_delta(&oversized_key, &peer_summary, &our_summary)
+                    .is_some(),
+                "server InterestManager must accept a delta that fits the 16 MiB server budget"
             );
         }
 

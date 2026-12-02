@@ -275,6 +275,10 @@ fn synthetic_key(instance_id: ContractInstanceId) -> ContractKey {
 // ============================================================================
 
 impl ContractExecutor for Executor<Runtime> {
+    fn memory_profile(&self) -> crate::config::MemoryProfile {
+        self.memory_profile
+    }
+
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey> {
         self.bridged_lookup_key(instance_id)
     }
@@ -473,6 +477,9 @@ impl Executor<Runtime> {
         let runtime_config = RuntimeConfig {
             module_cache_budget_bytes: config.module_cache_budget_bytes,
             store_arena_budget_bytes: Some(store_arena_budget),
+            delegate_context_memory_limit_bytes: Some(config.effective_memory_limit_bytes(
+                crate::wasm_runtime::DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES,
+            )),
             ..RuntimeConfig::default()
         };
         let mut rt = Runtime::build_with_config(
@@ -486,6 +493,7 @@ impl Executor<Runtime> {
         // Backs the read-only `local_contract_state` delegate host function.
         rt.set_state_store_db(state_store.storage());
         let hosted_mode = config.ws_api.hosted_mode;
+        let memory_profile = config.memory_profile();
         let effective_ram =
             config.effective_memory_limit_bytes(super::SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES);
         let mut executor = Executor::new(
@@ -514,6 +522,7 @@ impl Executor<Runtime> {
             ),
         );
         executor.hosted_mode = hosted_mode;
+        executor.memory_profile = memory_profile;
         Ok(executor)
     }
 
@@ -538,6 +547,7 @@ impl Executor<Runtime> {
         inherited_origins: crate::wasm_runtime::SharedInheritedOrigins,
         shared_backend: Option<BackendEngine>,
         shared_stores: SharedStores,
+        pool_size: NonZeroUsize,
     ) -> anyhow::Result<Self> {
         let db = shared_state_store.storage();
         // Pool executors all share ONE contract instance index (#4218), so a
@@ -582,7 +592,7 @@ impl Executor<Runtime> {
             config.effective_memory_limit_bytes(
                 crate::wasm_runtime::STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES,
             ),
-            config.runtime_pool_size().get(),
+            pool_size.get(),
         );
         let runtime_config = RuntimeConfig {
             offload_compilation: production_offload_compilation(),
@@ -646,6 +656,7 @@ impl Executor<Runtime> {
         )
         .await?;
         executor.hosted_mode = config.ws_api.hosted_mode;
+        executor.memory_profile = config.memory_profile();
         Ok(executor)
     }
 
@@ -1585,6 +1596,14 @@ mod executor_pin_tests {
         assert!(
             body.contains("module_cache_budget_bytes: config.module_cache_budget_bytes"),
             "must thread the operator-configured byte budget into the runtime config"
+        );
+        assert!(
+            body.contains("store_arena_budget_bytes: Some(store_arena_budget)"),
+            "must thread the profile-capped store arena budget into the runtime config"
+        );
+        assert!(
+            body.contains("pool_size.get()"),
+            "must divide the store arena envelope by the pool's actual pool_size"
         );
         // The hardcoded default that previously dropped offload must be gone:
         // the backend engine is now built from `runtime_config`, not a fresh

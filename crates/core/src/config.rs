@@ -225,11 +225,13 @@ pub struct ConfigArgs {
 
     /// Fraction (0.0 to 1.0) of this node's memory limit that hosted contracts
     /// may hold in RAM (mainly the summaries neighbours send so the node can
-    /// keep each hosted contract up to date). The limit is physical RAM, or a
-    /// smaller cgroup / systemd `MemoryMax` limit when one applies; the budget
-    /// is never below 64 MiB. Past it, the node stops hosting its
-    /// least-demanded contracts. A separate axis from `--max-hosting-storage`,
-    /// which bounds state bytes on disk. Default: 0.125.
+    /// keep each hosted contract up to date). For gateways and hosted-mode
+    /// nodes, the limit is physical RAM (or a smaller cgroup / systemd
+    /// `MemoryMax` limit); for desktop peers, the effective limit is capped at
+    /// 512 MiB. The budget is never below 64 MiB. Past it, the node stops
+    /// hosting its least-demanded contracts. A separate axis from
+    /// `--max-hosting-storage`, which bounds state bytes on disk. Default:
+    /// 0.125.
     // Internal (#5647): before #5647 this was a share of LIVE spare memory added
     // to current RSS, applied to a count-based estimate; a persisted
     // non-default value now means a share of the whole limit. The 1/8 default
@@ -277,7 +279,9 @@ pub struct ConfigArgs {
     /// cache gets a quarter of this on top, so the combined ceiling is about
     /// 1.25 times the value you set. When a cache would exceed its budget on
     /// insert, least-recently-used modules are dropped until it fits. When
-    /// unset, the default scales with system RAM: total RAM / 8, clamped to
+    /// unset, desktop peers (`!is_gateway && !hosted_mode`) cap effective RAM
+    /// scaling at 512 MiB (yielding 64 MiB), while gateways and hosted-mode
+    /// nodes scale with full system/cgroup RAM: total RAM / 8, clamped to
     /// between 64 MiB and 4 GiB.
     // Internal (#4441): the delegate fraction is
     // `DELEGATE_MODULE_CACHE_BUDGET_DIVISOR`, currently 1/4. Bounding by bytes
@@ -1226,21 +1230,38 @@ impl ConfigArgs {
             //    full-RAM auto-derived default (`default_module_cache_budget_bytes()`).
             //    Omitting the key in config.toml also deserializes to that serde
             //    default before merge.
-            // Treat both auto-derived values as unset during file merge so build()
-            // re-derives them for the node's effective MemoryProfile. CLI/env
-            // explicit values are parsed into `self` BEFORE this file merge, so
-            // they always win. Any other persisted value is an explicit operator
-            // choice and is preserved unchanged.
+            // 3. A desktop peer (or `freenet local` run) promoted to a gateway or
+            //    hosted-mode server carries the persisted Desktop auto-default
+            //    (`64 MiB`) alongside `!cfg.is_gateway && !cfg.ws_api.hosted_mode`.
+            // Treat these auto-derived sentinels as unset during file merge so
+            // build() re-derives them for the node's effective MemoryProfile.
+            // CLI/env explicit values are parsed into `self` BEFORE this file
+            // merge, so they always win. Any other persisted value is an explicit
+            // operator choice and is preserved unchanged. Accepted edge (same
+            // trade-off as #4864): an operator who explicitly persists the exact
+            // old auto-default byte value on a Desktop peer (e.g. 4 GiB on a
+            // >=32 GiB workstation) without passing CLI/env on restart is
+            // indistinguishable from an upgrading pre-profile peer and will be
+            // re-derived.
+            let persisted_profile =
+                MemoryProfile::from_roles(cfg.is_gateway, cfg.ws_api.hosted_mode);
             let effective_profile = MemoryProfile::from_roles(
                 self.network_api.is_gateway,
                 self.ws_api.hosted_mode.unwrap_or(false),
             );
             const OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL: usize = 1_610_612_736;
+            let desktop_auto_default =
+                crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                    MemoryProfile::Desktop,
+                );
             let is_old_auto_default = cfg.module_cache_budget_bytes
                 == OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL
                 || (effective_profile == MemoryProfile::Desktop
                     && cfg.module_cache_budget_bytes
-                        == crate::wasm_runtime::default_module_cache_budget_bytes());
+                        == crate::wasm_runtime::default_module_cache_budget_bytes())
+                || (persisted_profile == MemoryProfile::Desktop
+                    && effective_profile == MemoryProfile::Server
+                    && cfg.module_cache_budget_bytes == desktop_auto_default);
             if !is_old_auto_default {
                 self.module_cache_budget_bytes
                     .get_or_insert(cfg.module_cache_budget_bytes);
@@ -2102,9 +2123,10 @@ pub struct Config {
     /// operator override survives a flag-less restart.
     #[serde(default = "default_max_hosting_disk", rename = "max-hosting-disk")]
     pub max_hosting_disk: u64,
-    /// Fraction (0.0-1.0) of the node's memory limit (cgroup-aware) that hosted
-    /// contracts may hold in RAM (#5647). Default 0.125 (1/8). Persisted so an
-    /// operator override survives a flag-less restart.
+    /// Fraction (0.0-1.0) of the node's effective memory limit (cgroup-aware,
+    /// capped at 512 MiB for desktop peers) that hosted contracts may hold in
+    /// RAM (#5647). Default 0.125 (1/8). Persisted so an operator override
+    /// survives a flag-less restart.
     #[serde(default = "default_hosting_mem_share", rename = "hosting-mem-share")]
     pub hosting_mem_share: f64,
     /// Per-user secret-storage quota in bytes for hosted mode (#4561, P5 of
@@ -2141,9 +2163,10 @@ pub struct Config {
     /// (`DELEGATE_MODULE_CACHE_BUDGET_DIVISOR`), so the combined ceiling is
     /// ~1.25× this value. Bounds the cache by total compiled bytes rather than
     /// entry count, so a node hosting many contracts doesn't thrash (issue
-    /// #4441). When unset, the default scales with system RAM
-    /// (`clamp(total_ram / 8, 64 MiB, 4 GiB)`) so a small VPS doesn't OOM and
-    /// a big gateway still caches a large working set.
+    /// #4441). When unset, desktop peers (`!is_gateway && !hosted_mode`) cap
+    /// effective RAM scaling at 512 MiB (yielding 64 MiB), while gateways and
+    /// hosted-mode servers scale with full system/cgroup RAM
+    /// (`clamp(total_ram / 8, 64 MiB, 4 GiB)`).
     #[serde(
         default = "default_module_cache_budget_bytes",
         rename = "module-cache-budget-bytes"
@@ -2240,12 +2263,6 @@ fn default_shutdown_drain_secs() -> u64 {
     30
 }
 
-/// Number of `Executor<Runtime>` workers the `RuntimePool` runs.
-///
-/// Reserve one logical core for the Tokio event loop and OS scheduling. WASM
-/// execution is CPU-bound, so the pool naturally can't exceed useful
-/// parallelism. Capped at 16 to stay well within the max_blocking_threads limit
-/// (see [`default_max_blocking_threads`]), preventing the executor pool from
 /// Per-node resident memory profile.
 ///
 /// A background desktop peer (`!is_gateway && !ws_api.hosted_mode`) shares a
@@ -2369,9 +2386,12 @@ pub(crate) fn runtime_pool_size() -> NonZeroUsize {
     runtime_pool_size_for_profile(MemoryProfile::Server)
 }
 
-/// Resolve the runtime executor pool size for `profile`: `available_parallelism() - 1`
-/// clamped to `[1, profile.max_runtime_pool_size()]`. `FREENET_RUNTIME_POOL_SIZE`
-/// still overrides up to [`MAX_RUNTIME_POOL_SIZE`] for tests and benchmarks.
+/// Resolve the runtime executor pool size for `profile`: reserve one logical
+/// core for the Tokio event loop and OS scheduling (`available_parallelism() - 1`),
+/// clamped to `[1, profile.max_runtime_pool_size()]` (2 on desktop peers, 16 on
+/// gateways/hosted servers to stay well within [`default_max_blocking_threads`]).
+/// `FREENET_RUNTIME_POOL_SIZE` still overrides up to [`MAX_RUNTIME_POOL_SIZE`]
+/// for tests and benchmarks.
 pub(crate) fn runtime_pool_size_for_profile(profile: MemoryProfile) -> NonZeroUsize {
     let cores = std::thread::available_parallelism().map(|n| n.get()).ok();
     let override_value = std::env::var(RUNTIME_POOL_SIZE_ENV)
@@ -2394,7 +2414,7 @@ const MAX_RUNTIME_POOL_SIZE: usize = 16;
 ///
 /// `cores` is `None` when the OS cannot report parallelism; `override_value` is
 /// the parsed env var when set.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn resolve_pool_size(cores: Option<usize>, override_value: Option<usize>) -> NonZeroUsize {
     resolve_pool_size_for_profile(cores, override_value, MemoryProfile::Server)
 }
@@ -2874,10 +2894,12 @@ pub struct NetworkArgs {
     ///
     /// While this node carries data on QUIC (`transport-quic` prefer with a
     /// data share above 0), it is lowered to what QUIC's per-connection memory
-    /// fits in an eighth of the host's memory (about 48 at 1 GiB, 80 at 2 GiB,
-    /// 161 at 4 GiB; 64 is kept from 2 GiB up and 200 from about 5 GiB up),
-    /// with a line in the log, but never below min-number-of-connections. The
-    /// configured value is kept.
+    /// fits in an eighth of the node's effective QUIC memory limit (about 48 at
+    /// 1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC
+    /// memory at 2 GiB so 64 is kept while explicit values above 80 are capped
+    /// at 80; gateways and hosted-mode servers scale with full RAM, keeping 200
+    /// from about 5 GiB up), with a line in the log, but never below
+    /// min-number-of-connections. The configured value is kept.
     #[arg(long = "max-number-of-connections", env = "MAX_NUMBER_OF_CONNECTIONS")]
     #[serde(
         rename = "max-number-of-connections",
@@ -3464,13 +3486,14 @@ impl NetworkApiConfig {
     /// default is off, or a value this binary does not know (which logs a
     /// warning). Reads the node's memory limit, since the
     /// endpoint's flow-control windows are sized from it.
+    #[cfg(test)]
     pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
         self.quic_settings_with_memory(
             crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
         )
     }
 
-    /// [`Self::quic_settings`] sized against an explicit `memory_limit` in
+    /// QUIC endpoint settings sized against an explicit `memory_limit` in
     /// bytes (used by [`Config::quic_settings`] so desktop peers cap their QUIC
     /// memory envelope without changing server behavior).
     pub(crate) fn quic_settings_with_memory(
@@ -3504,14 +3527,14 @@ impl NetworkApiConfig {
     /// default the limit rarely binds: a connection has at most one path, but
     /// a permit is held from the offer, so a path still closing can briefly
     /// hold a slot.
+    #[cfg(test)]
     pub(crate) fn quic_max_paths(&self) -> usize {
         self.quic_max_paths_with_memory(
             crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
         )
     }
 
-    /// [`Self::quic_max_paths`] sized against an explicit `memory` limit in
-    /// bytes.
+    /// Maximum QUIC paths sized against an explicit `memory` limit in bytes.
     pub(crate) fn quic_max_paths_with_memory(&self, memory: usize) -> usize {
         let max_connections = self.connection_limit_with_memory(memory).max;
         match self.quic_max_paths_setting() {
@@ -3525,20 +3548,21 @@ impl NetworkApiConfig {
     /// ([`connection_limit_for`]). The host's memory is read as for the QUIC
     /// endpoint ([`Self::quic_settings`]). The configured value is not
     /// changed, so config.toml keeps it.
+    #[cfg(test)]
     pub(crate) fn connection_limit(&self) -> ConnectionLimit {
         self.connection_limit_with_memory(
             crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
         )
     }
 
-    /// [`Self::connection_limit`] on a host with `memory` bytes.
+    /// Connection limit on a host or profile with `memory` bytes.
     pub(crate) fn connection_limit_with_memory(&self, memory: usize) -> ConnectionLimit {
         // `quic-max-paths` 0 turns QUIC paths off, so no connection holds QUIC
         // memory. Whether QUIC actually runs (the crash-loop breaker, a failed
         // bind) is not known here; a node that turns out to run without QUIC
         // keeps the lower limit, the conservative side.
         let carries_data = crate::transport::quic::upgrade::policy::may_carry_data(self)
-            && self.quic_settings().is_some()
+            && self.quic_settings_with_memory(memory).is_some()
             && !matches!(self.quic_max_paths_setting(), QuicMaxPathsSetting::Set(0));
         connection_limit_for(
             self.max_connections,
@@ -3765,11 +3789,18 @@ impl ConnectionLimit {
     /// ([`DEFAULT_GATEWAY_MAX_CONNECTIONS`] for gateways,
     /// [`DEFAULT_MAX_CONNECTIONS`] for regular peers), which is logged at
     /// INFO; any other value was set by the operator and is a WARN.
-    pub(crate) fn log(&self, is_gateway: bool) {
+    pub(crate) fn log(&self, is_gateway: bool, profile: MemoryProfile) {
         let Some(cap) = self.cap else {
             return;
         };
         let memory_mib = self.memory / (1024 * 1024);
+        let scope = if profile == MemoryProfile::Desktop
+            && self.memory == DESKTOP_QUIC_MEMORY_LIMIT_BYTES
+        {
+            "under the desktop memory profile"
+        } else {
+            "on this host"
+        };
         let role_default = if is_gateway {
             DEFAULT_GATEWAY_MAX_CONNECTIONS
         } else {
@@ -3779,8 +3810,9 @@ impl ConnectionLimit {
             Some(configured) if configured == role_default => tracing::info!(
                 max_connections = self.max,
                 memory_mib,
+                memory_profile = ?profile,
                 "Connection limit lowered from {configured} (the default value) to {} for \
-                 QUIC memory on this host",
+                 QUIC memory {scope}",
                 self.max
             ),
             Some(configured) => tracing::warn!(
@@ -3788,8 +3820,9 @@ impl ConnectionLimit {
                 configured,
                 quic_connection_cap = cap,
                 memory_mib,
+                memory_profile = ?profile,
                 "max-number-of-connections {configured} is more than QUIC's memory fits \
-                 on this host ({memory_mib} MiB); running with {}",
+                 {scope} ({memory_mib} MiB); running with {}",
                 self.max
             ),
             None => {}
@@ -3800,8 +3833,9 @@ impl ConnectionLimit {
             tracing::warn!(
                 max_connections = self.max,
                 quic_connection_cap = cap,
+                memory_profile = ?profile,
                 "min-number-of-connections keeps the limit above what QUIC's memory fits \
-                 on this host; QUIC may use more than an eighth of its memory"
+                 {scope}; QUIC may use more than an eighth of its memory"
             );
         }
     }
@@ -12073,12 +12107,77 @@ shutdown-drain-secs = 42
             "an absent field on a desktop peer must resolve to the Desktop default"
         );
 
-        // 6. Server (gateway): old 1.5 GiB sentinel re-derives to the full Server default.
-        let server_from_sentinel = rebuilt_budget(Some(1_610_612_736), true, None).await;
-        assert_eq!(
-            server_from_sentinel, server_default,
-            "gateway with old 1.5 GiB sentinel must re-derive to the Server default"
-        );
+        // 6. Server (gateway): old 1.5 GiB sentinel re-derives to the full Server default
+        //    even on a bare restart where `is_gateway = true` comes only from config.toml.
+        {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut gw_args = clap_bare_args(temp_dir.path());
+            gw_args.network_api.is_gateway = true;
+            gw_args.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+            gw_args.network_api.public_port = Some(31337);
+            gw_args.network_api.location = Some(0.5);
+            let mut base = gw_args.build().await.unwrap();
+            base.module_cache_budget_bytes = 1_610_612_736;
+            std::fs::write(
+                temp_dir.path().join("config.toml"),
+                toml::to_string(&base).unwrap(),
+            )
+            .unwrap();
+            let bare_rebuilt = clap_bare_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(bare_rebuilt.memory_profile(), MemoryProfile::Server);
+            assert_eq!(
+                bare_rebuilt.module_cache_budget_bytes, server_default,
+                "bare restart of a persisted gateway must re-derive the Server default"
+            );
+        }
+
+        // 7. Bare restart of a persisted hosted-mode node keeps the Server default.
+        {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut hosted_args = clap_bare_args(temp_dir.path());
+            hosted_args.ws_api.hosted_mode = Some(true);
+            let built = hosted_args.build().await.unwrap();
+            assert_eq!(built.module_cache_budget_bytes, server_default);
+            let bare_rebuilt = clap_bare_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(bare_rebuilt.memory_profile(), MemoryProfile::Server);
+            assert_eq!(
+                bare_rebuilt.module_cache_budget_bytes, server_default,
+                "bare restart of a persisted hosted-mode server must keep the Server default"
+            );
+        }
+
+        // 8. Promoting a Desktop peer to Gateway or Hosted mode must re-derive the
+        //    Server budget instead of staying pinned at the 64 MiB Desktop auto-default.
+        {
+            let gw_dir = tempfile::tempdir().unwrap();
+            let desktop = clap_bare_args(gw_dir.path()).build().await.unwrap();
+            assert_eq!(desktop.module_cache_budget_bytes, desktop_default);
+
+            let mut promote_gw = clap_bare_args(gw_dir.path());
+            promote_gw.network_api.is_gateway = true;
+            promote_gw.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+            promote_gw.network_api.public_port = Some(31337);
+            promote_gw.network_api.location = Some(0.5);
+            let promoted_gw = promote_gw.build().await.unwrap();
+            assert_eq!(promoted_gw.memory_profile(), MemoryProfile::Server);
+            assert_eq!(
+                promoted_gw.module_cache_budget_bytes, server_default,
+                "promoting a Desktop peer to Gateway must re-derive the Server budget"
+            );
+
+            let hosted_dir = tempfile::tempdir().unwrap();
+            let desktop = clap_bare_args(hosted_dir.path()).build().await.unwrap();
+            assert_eq!(desktop.module_cache_budget_bytes, desktop_default);
+
+            let mut promote_hosted = clap_bare_args(hosted_dir.path());
+            promote_hosted.ws_api.hosted_mode = Some(true);
+            let promoted_hosted = promote_hosted.build().await.unwrap();
+            assert_eq!(promoted_hosted.memory_profile(), MemoryProfile::Server);
+            assert_eq!(
+                promoted_hosted.module_cache_budget_bytes, server_default,
+                "promoting a Desktop peer to hosted mode must re-derive the Server budget"
+            );
+        }
     }
 
     #[test]
@@ -12193,6 +12292,17 @@ shutdown-drain-secs = 42
             DEFAULT_MAX_CONNECTIONS,
             "desktop QUIC cap must not lower DEFAULT_MAX_CONNECTIONS"
         );
+
+        // Verify NodeConfig::quic_settings() threads the capped desktop limit
+        // and NodeConfig::is_gateway() flips both NodeConfig and Config to Server.
+        let mut node = NodeConfig::new(desktop_cfg).await.unwrap();
+        assert_eq!(node.memory_profile(), MemoryProfile::Desktop);
+        let node_quic = node.quic_settings().expect("NodeConfig QUIC enabled");
+        assert!(node_quic.memory_limit <= DESKTOP_QUIC_MEMORY_LIMIT_BYTES);
+
+        node.is_gateway();
+        assert_eq!(node.memory_profile(), MemoryProfile::Server);
+        assert_eq!(node.config().memory_profile(), MemoryProfile::Server);
     }
 
     #[tokio::test]

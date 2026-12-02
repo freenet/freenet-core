@@ -5141,10 +5141,18 @@ mod tests {
         let pool_size = crate::config::DESKTOP_MAX_RUNTIME_POOL_SIZE;
         let caches = crate::contract::declared_cache_ceiling(limit as usize, pool_size) as u64;
         let hosting = resident_overhead_budget_for(limit, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE);
+        let transport = crate::transport::quic::config::quic_memory_ceiling(
+            crate::config::DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
+        ) as u64;
         assert_eq!(hosting, 64 * MIB);
         assert!(
             caches + hosting <= 350 * MIB,
             "desktop caches ({caches}) + hosting ({hosting}) must stay within 350 MiB"
+        );
+        assert!(
+            caches + hosting + transport <= 620 * MIB,
+            "desktop caches ({caches}) + hosting ({hosting}) + QUIC transport ({transport}) \
+             must stay within 620 MiB"
         );
     }
 

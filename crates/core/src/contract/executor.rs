@@ -2020,6 +2020,9 @@ pub struct Executor<R = Runtime, S: StateStorage = Storage> {
     /// registrations, and is refused for a client with no user token. Set by the
     /// constructors that read the node config.
     hosted_mode: bool,
+    /// Resident memory profile of the node owning this executor (`Desktop` vs
+    /// `Server`), set by constructors that read `Config`.
+    memory_profile: crate::config::MemoryProfile,
     /// Tracks contracts that are being initialized and operations queued for them
     init_tracker: ContractInitTracker,
 
@@ -2123,6 +2126,7 @@ where
             subscriber_summaries: HashMap::default(),
             delegate_origin_ids: HashMap::default(),
             hosted_mode: false,
+            memory_profile: crate::config::MemoryProfile::Server,
             init_tracker: ContractInitTracker::new(),
             op_manager,
             shared_notifications: None,
@@ -3801,6 +3805,39 @@ mod tests {
             caches < declared_cache_ceiling(64 * 1024 * MIB, 16),
             "desktop cache ceiling must be strictly smaller than an uncapped 64 GiB server"
         );
+    }
+
+    #[cfg(feature = "redb")]
+    #[tokio::test]
+    async fn get_stores_wires_desktop_memory_profile_to_redb_page_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let desktop_cfg = args.build().await.unwrap();
+        assert_eq!(
+            desktop_cfg.memory_profile(),
+            crate::config::MemoryProfile::Desktop
+        );
+        let (_, _, _, state_store) = Executor::<Runtime>::get_stores(&desktop_cfg)
+            .await
+            .expect("open desktop stores");
+        assert_eq!(
+            state_store.storage().page_cache_bytes(),
+            crate::contract::storages::redb::page_cache_size_for(
+                desktop_cfg.effective_memory_limit_bytes(
+                    crate::contract::storages::redb::PAGE_CACHE_FALLBACK_TOTAL_RAM_BYTES,
+                )
+            ),
+            "Executor::get_stores must wire the desktop memory profile into ReDb's page cache"
+        );
+        assert_eq!(state_store.storage().page_cache_bytes(), 16 * 1024 * 1024);
     }
 
     /// Below roughly a 1 GiB limit the aggregate is dominated by floors this PR

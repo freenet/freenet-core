@@ -880,24 +880,32 @@ impl Ring {
                 .with_max_connections(max_connections),
         ));
         crate::node::network_status::set_router(router.clone());
+        let memory_profile = config.memory_profile();
+        let hosting_manager = hosting::HostingManager::with_time_source(
+            config.config.max_hosting_storage,
+            config
+                .hosting_time_source_override
+                .clone()
+                .unwrap_or_else(|| time_source.clone()),
+        );
+        // Apply the node's configured hosting memory share and profile-capped
+        // resident-overhead budget immediately at startup so admission,
+        // telemetry, and `attach_op_manager`'s neighbour-summary budget see the
+        // effective desktop/server ceiling from boot rather than waiting 70-90s
+        // for the first sweep tick.
+        hosting_manager.configure_resident_overhead_mem_share(config.config.hosting_mem_share);
+        let initial_ram =
+            memory_profile.effective_memory_limit_u64(crate::ring::hosting::total_ram_or_fallback(
+                crate::wasm_runtime::read_total_ram_bytes(),
+            ));
+        hosting_manager.recompute_resident_overhead_budget(initial_ram);
         let ring = Ring {
             max_hops_to_live,
             router,
             route_failure_causes: RouteFailureCauseCounts::default(),
             timeout_label_window: parking_lot::Mutex::new(TimeoutLabelWindow::default()),
             connection_manager,
-            // Production passes the Ring's default `Arc<InstantTimeSrc>`
-            // (wall clock). Simulation tests can inject a controllable clock via
-            // `NodeConfig::hosting_time_source_override` so hosting-cache TTL /
-            // eviction is deterministic (#4642 piece A). Same `Arc` clone as the
-            // rest of the Ring when no override is set.
-            hosting_manager: hosting::HostingManager::with_time_source(
-                config.config.max_hosting_storage,
-                config
-                    .hosting_time_source_override
-                    .clone()
-                    .unwrap_or_else(|| time_source.clone()),
-            ),
+            hosting_manager,
             broken_invariants: BrokenInvariantsTracker::new(time_source.clone()),
             broken_invariant_detections: std::sync::atomic::AtomicU64::new(0),
             governance,
@@ -951,7 +959,7 @@ impl Ring {
             event_register: Box::new(event_register),
             op_manager: RwLock::new(None),
             is_gateway,
-            memory_profile: config.config.memory_profile(),
+            memory_profile,
             connection_backoff: Arc::new(Mutex::new(ConnectionBackoff::new())),
             contract_connect_backoff: Mutex::new(HashMap::new()),
             time_source,
@@ -4236,10 +4244,25 @@ impl Ring {
 
     /// Install the operator-configurable share of the node's memory limit
     /// that hosted contracts may hold in RAM (`--hosting-mem-share`, #5333,
-    /// #5647). Called once at startup; the 60s sweep's recompute reads it.
+    /// #5647). Immediately recomputes the resident-overhead budget under this
+    /// ring's memory profile and refreshes the attached interest manager's
+    /// neighbour-summary budget; the 60s sweep also recomputes on every tick.
     pub fn configure_resident_overhead_mem_share(&self, mem_share: f64) {
         self.hosting_manager
             .configure_resident_overhead_mem_share(mem_share);
+        let total_ram =
+            self.memory_profile.effective_memory_limit_u64(
+                crate::ring::hosting::total_ram_or_fallback(
+                    crate::wasm_runtime::read_total_ram_bytes(),
+                ),
+            );
+        self.hosting_manager
+            .recompute_resident_overhead_budget(total_ram);
+        if let Some(op_manager) = self.upgrade_op_manager() {
+            op_manager
+                .interest_manager
+                .set_neighbour_summary_budget(self.neighbour_summary_budget());
+        }
     }
 
     /// Drop the ring's clones of the redb `Storage` handle (hosting metadata +
@@ -8836,16 +8859,19 @@ mod k_closest_source_tests {
         let (_, loop_body) = body
             .split_once("loop {")
             .expect("sweep_get_subscription_cache must have its tick loop");
-        let code: String = loop_body
+        // Strip whitespace and rustfmt trailing commas before `)` so line-wrap
+        // reflows do not break this structural pin.
+        let code = loop_body
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .flat_map(|line| line.chars())
             .filter(|c| !c.is_whitespace())
-            .collect();
+            .collect::<String>()
+            .replace(",)", ")");
         let needle = concat!(
             "lettotal_ram=ring.memory_profile.effective_memory_limit_u64(",
             "crate::ring::hosting::total_ram_or_fallback(",
-            "crate::wasm_runtime::read_total_ram_bytes(),));",
+            "crate::wasm_runtime::read_total_ram_bytes()));",
             "ring.hosting_manager.recompute_resident_overhead_budget(total_ram);"
         );
         let recompute_at = code.find(needle).unwrap_or_else(|| {
@@ -8861,6 +8887,50 @@ mod k_closest_source_tests {
             recompute_at < sweep_at,
             "the budget must be recomputed before the sweep uses it"
         );
+    }
+
+    #[tokio::test]
+    async fn ring_new_initializes_desktop_resident_overhead_budget_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let cfg = args.build().await.unwrap();
+        let node_cfg = crate::node::NodeConfig::new(cfg).await.unwrap();
+        let (_event_loop_rx, event_loop_tx) = crate::node::event_loop_notification_channel();
+        let conn_mgr = crate::ring::ConnectionManager::new(&node_cfg);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let ring = crate::ring::Ring::new(
+            &node_cfg,
+            event_loop_tx,
+            crate::tracing::DynamicRegister::new(vec![]),
+            false,
+            conn_mgr,
+            &task_monitor,
+        )
+        .expect("build Ring");
+        const MIB: u64 = 1024 * 1024;
+        // Desktop profile caps effective RAM at 512 MiB; at the default 0.125
+        // share that yields a 64 MiB resident-overhead budget and 16 MiB
+        // neighbour-summary budget immediately at startup (before the first 60s
+        // sweep tick).
+        assert_eq!(
+            ring.hosting_manager.resident_overhead_budget_bytes(),
+            64 * MIB,
+            "Ring::new must install the desktop resident-overhead budget immediately at startup"
+        );
+        assert_eq!(
+            ring.neighbour_summary_budget(),
+            16 * MIB,
+            "Ring::new must derive neighbour_summary_budget from the desktop startup budget"
+        );
+        ring.trigger_shutdown();
     }
 
     /// PR #4734 Fix 1: the periodic hosting sweep must retract the local hosting
