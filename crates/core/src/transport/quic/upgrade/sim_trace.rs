@@ -54,8 +54,12 @@ struct TraceData {
     no_ramp: Mutex<BTreeSet<SocketAddr>>,
     /// Nodes that build their paths to refuse data while they advertise the bit.
     refuse_data: Mutex<BTreeSet<SocketAddr>>,
-    /// The version a peer reports, and the release it then reads as.
-    release: Mutex<Option<(Version, Version)>>,
+    /// Version remappings applied when the upgrade machine reads a peer's
+    /// reported version: `reported -> as_version`.
+    version_remaps: Mutex<BTreeMap<Version, Version>>,
+    /// Per-peer version remappings checked before `version_remaps`:
+    /// `(peer_addr, reported) -> as_version`.
+    peer_version_remaps: Mutex<BTreeMap<(SocketAddr, Version), Version>>,
     /// Nodes that rebuild their QUIC endpoint when it dies
     /// ([`QuicUpgradeTrace::rebuild_endpoint`]).
     rebuild: Mutex<BTreeSet<SocketAddr>>,
@@ -157,13 +161,52 @@ impl QuicUpgradeTrace {
         self.data.refuse_data.lock().insert(node);
     }
 
+    /// A peer at `peer` that reports `reported` is treated as running
+    /// `as_version` when the upgrade machine reads its version. Scoped to
+    /// `(peer, reported)` so multiple peers in the same simulation can remap
+    /// the same wire-advertised version (for example `min`) to different
+    /// targets without colliding, and a broken wire override that fails to
+    /// advertise `reported` still does not match.
+    ///
+    /// # Panics
+    /// If `(peer, reported)` is already mapped to a different version.
+    pub fn remap_peer_version(&self, peer: SocketAddr, reported: Version, as_version: Version) {
+        let mut remaps = self.data.peer_version_remaps.lock();
+        if let Some(&prev) = remaps.get(&(peer, reported)) {
+            assert_eq!(
+                prev, as_version,
+                "conflicting remap for peer {peer} reporting {reported:?}: \
+                 {prev:?} vs {as_version:?}"
+            );
+        }
+        remaps.insert((peer, reported), as_version);
+    }
+
+    /// Any peer that reports `reported` is treated as running `as_version`
+    /// when the upgrade machine reads its version (unless a per-peer entry
+    /// from [`Self::remap_peer_version`] matches first). Distinct `reported`
+    /// versions can be remapped independently.
+    ///
+    /// # Panics
+    /// If `reported` is already mapped to a different version.
+    pub fn remap_version(&self, reported: Version, as_version: Version) {
+        let mut remaps = self.data.version_remaps.lock();
+        if let Some(&prev) = remaps.get(&reported) {
+            assert_eq!(
+                prev, as_version,
+                "conflicting remap for reported version {reported:?}: {prev:?} vs {as_version:?}"
+            );
+        }
+        remaps.insert(reported, as_version);
+    }
+
     /// A peer that reports `real` is treated as running `release` when the machine
     /// reads its version. Only for what the crate's version cannot yet show: this
     /// tree carries the negotiation and reports the last release, which is below
     /// the floor until the release bump. A peer advertising an older version is
     /// not affected.
     pub fn run_as_release(&self, real: Version, release: Version) {
-        *self.data.release.lock() = Some((real, release));
+        self.remap_version(real, release);
     }
 
     /// `node`'s QUIC endpoint driver fails `at` after its transport opens, on the
@@ -234,12 +277,24 @@ impl NodeTrace {
         });
     }
 
-    /// The version the machine reads for a peer that reports `reported`.
-    pub(crate) fn peer_version(&self, reported: Option<Version>) -> Option<Version> {
-        match *self.trace.data.release.lock() {
-            Some((real, release)) if reported == Some(real) => Some(release),
-            Some(_) | None => reported,
+    /// The version the machine reads for `peer` when it reports `reported`.
+    pub(crate) fn peer_version(
+        &self,
+        peer: SocketAddr,
+        reported: Option<Version>,
+    ) -> Option<Version> {
+        let reported = reported?;
+        if let Some(&mapped) = self
+            .trace
+            .data
+            .peer_version_remaps
+            .lock()
+            .get(&(peer, reported))
+        {
+            return Some(mapped);
         }
+        let remaps = self.trace.data.version_remaps.lock();
+        Some(remaps.get(&reported).copied().unwrap_or(reported))
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
@@ -301,5 +356,88 @@ impl NodeTrace {
 
     pub(crate) fn register_permits(&self, permits: QuicPathPermits) {
         self.trace.data.permits.lock().insert(self.addr, permits);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remap_version_supports_multiple_non_identity_remaps_and_peer_isolation() {
+        let trace = QuicUpgradeTrace::default();
+        let node = trace.node(([127, 0, 0, 1], 30000).into());
+        let peer_a: SocketAddr = ([127, 0, 0, 1], 30001).into();
+        let peer_b: SocketAddr = ([127, 0, 0, 1], 30002).into();
+        let peer_c: SocketAddr = ([127, 0, 0, 1], 30003).into();
+
+        // No remaps configured: versions pass through unchanged.
+        assert_eq!(node.peer_version(peer_a, None), None);
+        assert_eq!(node.peer_version(peer_a, Some((1, 0, 0))), Some((1, 0, 0)));
+
+        // Two distinct non-identity global remaps coexist (neither could pass
+        // by falling back to the unmapped input).
+        trace.run_as_release((0, 2, 153), (0, 2, 154));
+        trace.remap_version((0, 2, 157), (0, 2, 148));
+        assert_eq!(
+            node.peer_version(peer_a, Some((0, 2, 153))),
+            Some((0, 2, 154))
+        );
+        assert_eq!(
+            node.peer_version(peer_a, Some((0, 2, 157))),
+            Some((0, 2, 148))
+        );
+        assert_eq!(
+            node.peer_version(peer_a, Some((0, 2, 160))),
+            Some((0, 2, 160))
+        );
+        assert_eq!(node.peer_version(peer_a, None), None);
+
+        // Per-peer remaps isolate two peers reporting the same version and
+        // take precedence over global remaps without affecting other peers.
+        trace.remap_peer_version(peer_a, (0, 2, 157), (0, 2, 147));
+        trace.remap_peer_version(peer_b, (0, 2, 157), (0, 2, 149));
+        assert_eq!(
+            node.peer_version(peer_a, Some((0, 2, 157))),
+            Some((0, 2, 147))
+        );
+        assert_eq!(
+            node.peer_version(peer_b, Some((0, 2, 157))),
+            Some((0, 2, 149))
+        );
+        assert_eq!(
+            node.peer_version(peer_c, Some((0, 2, 157))),
+            Some((0, 2, 148)),
+            "peer without a per-peer entry falls back to the global remap"
+        );
+        // If peer_a reports a different version than expected, its per-peer
+        // entry does not match.
+        assert_eq!(node.peer_version(peer_a, Some((1, 0, 0))), Some((1, 0, 0)));
+        // Non-identity global `run_as_release` entry is still intact.
+        assert_eq!(
+            node.peer_version(peer_b, Some((0, 2, 153))),
+            Some((0, 2, 154))
+        );
+
+        // Re-inserting the same mapping is idempotent.
+        trace.remap_version((0, 2, 157), (0, 2, 148));
+        trace.remap_peer_version(peer_a, (0, 2, 157), (0, 2, 147));
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting remap for reported version")]
+    fn remap_version_rejects_conflicting_overwrite() {
+        let trace = QuicUpgradeTrace::default();
+        trace.remap_version((0, 2, 157), (0, 2, 148));
+        trace.remap_version((0, 2, 157), (0, 2, 149));
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting remap for peer")]
+    fn remap_peer_version_rejects_conflicting_overwrite() {
+        let trace = QuicUpgradeTrace::default();
+        let peer: SocketAddr = ([127, 0, 0, 1], 30001).into();
+        trace.remap_peer_version(peer, (0, 2, 157), (0, 2, 148));
+        trace.remap_peer_version(peer, (0, 2, 157), (0, 2, 149));
     }
 }

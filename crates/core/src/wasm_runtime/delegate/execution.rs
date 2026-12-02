@@ -63,10 +63,10 @@ pub(crate) const MAX_OUTBOUND_MSGS_PER_RUN: usize = 4096;
 
 /// Largest serialized result accepted from one `process()` call.
 ///
-/// Only the top-level message count is checked before decoding. Collections
-/// nested inside a message (payloads, contract code and state) are bounded by
-/// bytes alone, so the real ceiling on their size is this cap together with
-/// the guest's 256 MiB linear memory limit.
+/// Enforced alongside the top-level message count check and
+/// [`BoundedDelegateDeserializer`]'s recursive sequence/map pre-allocation
+/// bounds (`MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG` and
+/// `MAX_USER_INPUT_RESPONSES_PER_MSG`).
 pub(crate) const MAX_OUTBOUND_BYTES_PER_RUN: usize = 128 * 1024 * 1024;
 
 /// Most serialized bytes of results kept across all inbound messages of one
@@ -74,6 +74,16 @@ pub(crate) const MAX_OUTBOUND_BYTES_PER_RUN: usize = 128 * 1024 * 1024;
 /// contract code and state (each up to `MAX_STATE_SIZE`), so several legitimate
 /// PUTs in one request must fit.
 pub(crate) const MAX_OUTBOUND_BYTES_PER_REQUEST: usize = 256 * 1024 * 1024;
+
+/// Maximum number of related contracts permitted in a single outbound
+/// `PutContractRequest::related_contracts` map. Prevents a delegate from
+/// packing millions of empty map entries into a valid-sized buffer and
+/// amplifying host HashMap allocations.
+pub(crate) const MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG: usize = 256;
+
+/// Maximum number of candidate `ClientResponse` choices permitted in a single
+/// outbound `RequestUserInput`.
+pub(crate) const MAX_USER_INPUT_RESPONSES_PER_MSG: usize = 256;
 
 /// Mirror of stdlib's private `DelegateInterfaceResult` layout:
 /// `#[repr(C)] { ptr: i64, size: u32 }`. The `descriptor_layout_matches_stdlib`
@@ -149,13 +159,28 @@ pub(crate) fn check_run_budget(
     Ok(())
 }
 
+fn outbound_context_len(msg: &OutboundDelegateMsg) -> usize {
+    match msg {
+        OutboundDelegateMsg::ApplicationMessage(m) => m.context.as_ref().len(),
+        OutboundDelegateMsg::ContextUpdated(ctx) => ctx.as_ref().len(),
+        OutboundDelegateMsg::GetContractRequest(r) => r.context.as_ref().len(),
+        OutboundDelegateMsg::PutContractRequest(r) => r.context.as_ref().len(),
+        OutboundDelegateMsg::UpdateContractRequest(r) => r.context.as_ref().len(),
+        OutboundDelegateMsg::SubscribeContractRequest(r) => r.context.as_ref().len(),
+        OutboundDelegateMsg::UnsubscribeContractRequest(r) => r.context.as_ref().len(),
+        OutboundDelegateMsg::SendDelegateMessage(m) => m.context.as_ref().len(),
+        OutboundDelegateMsg::RequestUserInput(_) => 0,
+    }
+}
+
 /// Decode the serialized `Result<Vec<OutboundDelegateMsg>, DelegateError>` a
 /// delegate returned, refusing it BEFORE allocation if it is too large or
-/// claims too many messages.
+/// claims too many messages, and refusing any outbound context at or above
+/// `DelegateContext::MAX_SIZE`.
 pub(crate) fn decode_delegate_result(
     serialized: &[u8],
 ) -> Result<Vec<OutboundDelegateMsg>, DelegateExecError> {
-    use freenet_stdlib::prelude::DelegateError;
+    use freenet_stdlib::prelude::{DelegateContext, DelegateError};
     let refuse = |msg: String| DelegateExecError::from(DelegateError::Other(msg));
 
     if serialized.len() > MAX_OUTBOUND_BYTES_PER_RUN {
@@ -178,9 +203,528 @@ pub(crate) fn decode_delegate_result(
             )));
         }
     }
+    // Zero-copy slice reader with recursive sequence/map pre-allocation bounds:
+    // enforces bincode `SizeLimit` on byte/string fields AND checks every
+    // nested `deserialize_seq` / `deserialize_map` count against remaining wire
+    // bytes (plus per-message collection caps on `RelatedContracts` maps and
+    // `UserInputRequest::responses`) BEFORE serde allocates.
     let value: Result<Vec<OutboundDelegateMsg>, DelegateError> =
-        bincode::deserialize(serialized).map_err(|e| refuse(format!("{e}")))?;
-    value.map_err(DelegateExecError::from)
+        deserialize_delegate_result_bounded(serialized).map_err(|e| refuse(format!("{e}")))?;
+    let msgs = value.map_err(DelegateExecError::from)?;
+    for msg in &msgs {
+        let ctx_len = outbound_context_len(msg);
+        if ctx_len >= DelegateContext::MAX_SIZE {
+            return Err(refuse(format!(
+                "delegate outbound context of {ctx_len} bytes meets or exceeds the {} byte limit",
+                DelegateContext::MAX_SIZE
+            )));
+        }
+    }
+    Ok(msgs)
+}
+
+/// Zero-copy [`bincode::de::read::BincodeRead`] over a byte slice that keeps
+/// `remaining` updated on every read so [`BoundedDelegateDeserializer`] can
+/// reject forged sequence/map counts exceeding remaining wire bytes before
+/// serde pre-allocates.
+struct CountingSliceReader<'a, 'de> {
+    slice: &'de [u8],
+    remaining: &'a std::cell::Cell<usize>,
+}
+
+impl<'a, 'de> CountingSliceReader<'a, 'de> {
+    fn new(slice: &'de [u8], remaining: &'a std::cell::Cell<usize>) -> Self {
+        remaining.set(slice.len());
+        Self { slice, remaining }
+    }
+
+    fn take_slice(&mut self, length: usize) -> bincode::Result<&'de [u8]> {
+        if length > self.slice.len() {
+            return Err(Box::new(bincode::ErrorKind::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "",
+            ))));
+        }
+        let (head, tail) = self.slice.split_at(length);
+        self.slice = tail;
+        self.remaining.set(tail.len());
+        Ok(head)
+    }
+}
+
+impl std::io::Read for CountingSliceReader<'_, '_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.len() > self.slice.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        let (head, tail) = self.slice.split_at(out.len());
+        out.copy_from_slice(head);
+        self.slice = tail;
+        self.remaining.set(tail.len());
+        Ok(out.len())
+    }
+
+    fn read_exact(&mut self, out: &mut [u8]) -> std::io::Result<()> {
+        self.read(out).map(|_| ())
+    }
+}
+
+impl<'de> bincode::de::read::BincodeRead<'de> for CountingSliceReader<'_, 'de> {
+    fn forward_read_str<V>(&mut self, length: usize, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let s = std::str::from_utf8(self.take_slice(length)?)
+            .map_err(|e| Box::new(bincode::ErrorKind::InvalidUtf8Encoding(e)))?;
+        visitor.visit_borrowed_str(s)
+    }
+
+    fn get_byte_buffer(&mut self, length: usize) -> bincode::Result<Vec<u8>> {
+        self.take_slice(length).map(<[u8]>::to_vec)
+    }
+
+    fn forward_read_bytes<V>(&mut self, length: usize, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_borrowed_bytes(self.take_slice(length)?)
+    }
+}
+
+/// Wrapper around `bincode::Deserializer` that intercepts `deserialize_seq`,
+/// `deserialize_map`, and `deserialize_struct` recursively so forged sequence
+/// or map lengths (including plain `Vec<u8>` payloads, `RelatedContracts` maps,
+/// and `UserInputRequest::responses`) are rejected with `SizeLimit` BEFORE
+/// serde allocates.
+///
+/// `freenet-stdlib` wire-layout assumptions:
+/// - `PutContractRequest::related_contracts` (`RelatedContracts`) is the only
+///   `Map`-serialized type inside `OutboundDelegateMsg`, so `deserialize_map`
+///   applies `MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG` uniformly.
+/// - `UserInputRequest` uses serde struct name `"UserInputRequest"` and its
+///   only `Seq`-serialized field is `responses` (`NotificationMessage` and
+///   `ClientResponse` use `serde_with::Bytes` -> `deserialize_bytes`).
+///   `decode_delegate_result_rejects_forged_nested_lengths_and_oversized_collections`
+///   pins the `PutContractRequest::related_contracts` `deserialize_map`
+///   boundary, the `"UserInputRequest"` struct name match, the
+///   `deserialize_bytes` path for >256-byte `NotificationMessage`/`ClientResponse`
+///   payloads, and the exact-limit / limit+1 boundaries.
+struct BoundedDelegateDeserializer<'a, 'de, O: bincode::Options> {
+    inner: bincode::Deserializer<CountingSliceReader<'a, 'de>, O>,
+    remaining: &'a std::cell::Cell<usize>,
+    active_seq_cap: Option<usize>,
+}
+
+struct BoundedSeqAccess<'b, 'a, 'de, O: bincode::Options> {
+    de: &'b mut BoundedDelegateDeserializer<'a, 'de, O>,
+    remaining_items: usize,
+}
+
+impl<'de, O: bincode::Options> serde::de::SeqAccess<'de> for BoundedSeqAccess<'_, '_, 'de, O> {
+    type Error = bincode::Error;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> bincode::Result<Option<T::Value>>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        if self.remaining_items == 0 {
+            return Ok(None);
+        }
+        self.remaining_items -= 1;
+        seed.deserialize(&mut *self.de).map(Some)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.remaining_items)
+    }
+}
+
+struct BoundedMapAccess<'b, 'a, 'de, O: bincode::Options> {
+    de: &'b mut BoundedDelegateDeserializer<'a, 'de, O>,
+    remaining_entries: usize,
+}
+
+impl<'de, O: bincode::Options> serde::de::MapAccess<'de> for BoundedMapAccess<'_, '_, 'de, O> {
+    type Error = bincode::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> bincode::Result<Option<K::Value>>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        if self.remaining_entries == 0 {
+            return Ok(None);
+        }
+        self.remaining_entries -= 1;
+        seed.deserialize(&mut *self.de).map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        seed.deserialize(&mut *self.de)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.remaining_entries)
+    }
+}
+
+impl<'de, O: bincode::Options> serde::de::EnumAccess<'de>
+    for &mut BoundedDelegateDeserializer<'_, 'de, O>
+{
+    type Error = bincode::Error;
+    type Variant = Self;
+
+    fn variant_seed<V>(self, seed: V) -> bincode::Result<(V::Value, Self::Variant)>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        use serde::Deserialize;
+        use serde::de::IntoDeserializer;
+        let idx = u32::deserialize(&mut self.inner)?;
+        let val: bincode::Result<_> = seed.deserialize(idx.into_deserializer());
+        Ok((val?, self))
+    }
+}
+
+impl<'de, O: bincode::Options> serde::de::VariantAccess<'de>
+    for &mut BoundedDelegateDeserializer<'_, 'de, O>
+{
+    type Error = bincode::Error;
+
+    fn unit_variant(self) -> bincode::Result<()> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T>(self, seed: T) -> bincode::Result<T::Value>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        seed.deserialize(self)
+    }
+
+    fn tuple_variant<V>(self, len: usize, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        serde::Deserializer::deserialize_tuple(self, len, visitor)
+    }
+
+    fn struct_variant<V>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        serde::Deserializer::deserialize_tuple(self, fields.len(), visitor)
+    }
+}
+
+impl<'de, O: bincode::Options> serde::Deserializer<'de>
+    for &mut BoundedDelegateDeserializer<'_, 'de, O>
+{
+    type Error = bincode::Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_any(visitor)
+    }
+
+    fn deserialize_bool<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_bool(visitor)
+    }
+
+    fn deserialize_i8<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_i8(visitor)
+    }
+
+    fn deserialize_i16<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_i16(visitor)
+    }
+
+    fn deserialize_i32<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_i32(visitor)
+    }
+
+    fn deserialize_i64<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_i64(visitor)
+    }
+
+    fn deserialize_i128<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_i128(visitor)
+    }
+
+    fn deserialize_u8<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_u8(visitor)
+    }
+
+    fn deserialize_u16<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_u16(visitor)
+    }
+
+    fn deserialize_u32<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_u32(visitor)
+    }
+
+    fn deserialize_u64<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_u64(visitor)
+    }
+
+    fn deserialize_u128<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_u128(visitor)
+    }
+
+    fn deserialize_f32<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_f32(visitor)
+    }
+
+    fn deserialize_f64<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_f64(visitor)
+    }
+
+    fn deserialize_char<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_char(visitor)
+    }
+
+    fn deserialize_str<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_str(visitor)
+    }
+
+    fn deserialize_string<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_string(visitor)
+    }
+
+    fn deserialize_bytes<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_byte_buf<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_byte_buf(visitor)
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        use serde::Deserialize;
+        match u8::deserialize(&mut self.inner)? {
+            0 => visitor.visit_none(),
+            1 => visitor.visit_some(self),
+            v => Err(Box::new(bincode::ErrorKind::InvalidTagEncoding(v as usize))),
+        }
+    }
+
+    fn deserialize_unit<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_unit_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        use serde::Deserialize;
+        let len = u64::deserialize(&mut self.inner)?;
+        if len > self.remaining.get() as u64 {
+            return Err(Box::new(bincode::ErrorKind::SizeLimit));
+        }
+        if let Some(cap) = self.active_seq_cap
+            && len > cap as u64
+        {
+            return Err(Box::new(bincode::ErrorKind::SizeLimit));
+        }
+        let len = usize::try_from(len).map_err(|_| Box::new(bincode::ErrorKind::SizeLimit))?;
+        self.deserialize_tuple(len, visitor)
+    }
+
+    fn deserialize_tuple<V>(self, len: usize, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_seq(BoundedSeqAccess {
+            de: self,
+            remaining_items: len,
+        })
+    }
+
+    fn deserialize_tuple_struct<V>(
+        self,
+        _name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_tuple(len, visitor)
+    }
+
+    fn deserialize_map<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        use serde::Deserialize;
+        let len = u64::deserialize(&mut self.inner)?;
+        if len > self.remaining.get() as u64 || len > MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG as u64
+        {
+            return Err(Box::new(bincode::ErrorKind::SizeLimit));
+        }
+        let len = usize::try_from(len).map_err(|_| Box::new(bincode::ErrorKind::SizeLimit))?;
+        visitor.visit_map(BoundedMapAccess {
+            de: self,
+            remaining_entries: len,
+        })
+    }
+
+    fn deserialize_struct<V>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let prev = self.active_seq_cap;
+        if name == "UserInputRequest" {
+            self.active_seq_cap = Some(MAX_USER_INPUT_RESPONSES_PER_MSG);
+        }
+        let res = self.deserialize_tuple(fields.len(), visitor);
+        self.active_seq_cap = prev;
+        res
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_enum(self)
+    }
+
+    fn deserialize_identifier<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_identifier(visitor)
+    }
+
+    fn deserialize_ignored_any<V>(self, visitor: V) -> bincode::Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_ignored_any(visitor)
+    }
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+}
+
+fn deserialize_delegate_result_bounded(
+    serialized: &[u8],
+) -> bincode::Result<Result<Vec<OutboundDelegateMsg>, freenet_stdlib::prelude::DelegateError>> {
+    use bincode::Options;
+    use serde::Deserialize;
+    let remaining = std::cell::Cell::new(serialized.len());
+    let reader = CountingSliceReader::new(serialized, &remaining);
+    let options = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(serialized.len() as u64);
+    let mut de = BoundedDelegateDeserializer {
+        inner: bincode::Deserializer::with_bincode_read(reader, options),
+        remaining: &remaining,
+        active_seq_cap: None,
+    };
+    Result::<Vec<OutboundDelegateMsg>, freenet_stdlib::prelude::DelegateError>::deserialize(&mut de)
 }
 
 /// Drain every message remaining after a terminal arm of `process_outbound`,
@@ -211,12 +755,15 @@ fn drain_remaining_with_attestation(
 ) {
     for remaining in outbound_msgs.drain(..) {
         match remaining {
+            OutboundDelegateMsg::ApplicationMessage(mut m) => {
+                m.context = freenet_stdlib::prelude::DelegateContext::default();
+                results.push(OutboundDelegateMsg::ApplicationMessage(m));
+            }
             OutboundDelegateMsg::SendDelegateMessage(mut m) if !m.processed => {
                 m.sender = delegate_key.clone();
                 results.push(OutboundDelegateMsg::SendDelegateMessage(m));
             }
-            msg @ (OutboundDelegateMsg::ApplicationMessage(_)
-            | OutboundDelegateMsg::RequestUserInput(_)
+            msg @ (OutboundDelegateMsg::RequestUserInput(_)
             | OutboundDelegateMsg::ContextUpdated(_)
             | OutboundDelegateMsg::GetContractRequest(_)
             | OutboundDelegateMsg::PutContractRequest(_)
@@ -637,9 +1184,7 @@ impl Runtime {
                 }
 
                 OutboundDelegateMsg::ContextUpdated(new_context) => {
-                    // avoid alloc churn — buffer reuse instead of to_vec
-                    context.clear();
-                    context.extend_from_slice(new_context.as_ref());
+                    replace_context_bounded(delegate_key, context, new_context.as_ref());
                 }
                 OutboundDelegateMsg::GetContractRequest(req) if !req.processed => {
                     tracing::debug!(
@@ -655,8 +1200,7 @@ impl Runtime {
                     ..
                 }) => {
                     tracing::debug!("GetContractRequest processed");
-                    context.clear();
-                    context.extend_from_slice(ctx.as_ref());
+                    replace_context_bounded(delegate_key, context, ctx.as_ref());
                 }
                 OutboundDelegateMsg::PutContractRequest(req) if !req.processed => {
                     tracing::debug!(
@@ -672,8 +1216,7 @@ impl Runtime {
                     ..
                 }) => {
                     tracing::debug!("PutContractRequest processed");
-                    context.clear();
-                    context.extend_from_slice(ctx.as_ref());
+                    replace_context_bounded(delegate_key, context, ctx.as_ref());
                 }
                 OutboundDelegateMsg::UpdateContractRequest(req) if !req.processed => {
                     tracing::debug!(
@@ -689,8 +1232,7 @@ impl Runtime {
                     ..
                 }) => {
                     tracing::debug!("UpdateContractRequest processed");
-                    context.clear();
-                    context.extend_from_slice(ctx.as_ref());
+                    replace_context_bounded(delegate_key, context, ctx.as_ref());
                 }
                 OutboundDelegateMsg::SubscribeContractRequest(req) if !req.processed => {
                     tracing::debug!(
@@ -706,8 +1248,7 @@ impl Runtime {
                     ..
                 }) => {
                     tracing::debug!("SubscribeContractRequest processed");
-                    context.clear();
-                    context.extend_from_slice(ctx.as_ref());
+                    replace_context_bounded(delegate_key, context, ctx.as_ref());
                 }
                 // freenet-stdlib 0.10.0 added this variant (freenet/freenet-stdlib#98);
                 // core has no unsubscribe path behind it yet (tracked in #5600).
@@ -749,12 +1290,31 @@ impl Runtime {
                     context: ctx, ..
                 }) => {
                     tracing::debug!("SendDelegateMessage processed");
-                    context.clear();
-                    context.extend_from_slice(ctx.as_ref());
+                    replace_context_bounded(delegate_key, context, ctx.as_ref());
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// Replaces `context` with `next` if it strictly fits under
+/// `DelegateContext::MAX_SIZE`; otherwise clears `context` so a subsequent
+/// `DelegateContext::new` call within the same batch or on a later call cannot
+/// panic.
+fn replace_context_bounded(delegate_key: &DelegateKey, context: &mut Vec<u8>, next: &[u8]) {
+    if next.len() < freenet_stdlib::prelude::DelegateContext::MAX_SIZE {
+        // avoid alloc churn: buffer reuse instead of to_vec
+        context.clear();
+        context.extend_from_slice(next);
+    } else {
+        tracing::warn!(
+            delegate_key = %delegate_key,
+            bytes = next.len(),
+            max = freenet_stdlib::prelude::DelegateContext::MAX_SIZE,
+            "Delegate outbound context met or exceeded DelegateContext::MAX_SIZE; dropping context"
+        );
+        context.clear();
     }
 }
 
@@ -820,6 +1380,205 @@ mod bound_tests {
             err.to_string().contains("per-request message budget"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn replace_context_bounded_drops_at_and_above_max_size() {
+        let key = DelegateKey::new(
+            [1u8; 32],
+            freenet_stdlib::prelude::CodeHash::from_code(b"test-delegate"),
+        );
+        let mut ctx = b"initial".to_vec();
+
+        let max_valid = vec![0xAB; DelegateContext::MAX_SIZE - 1];
+        replace_context_bounded(&key, &mut ctx, &max_valid);
+        assert_eq!(ctx.len(), DelegateContext::MAX_SIZE - 1);
+
+        let at_limit = vec![0xCD; DelegateContext::MAX_SIZE];
+        replace_context_bounded(&key, &mut ctx, &at_limit);
+        assert!(ctx.is_empty(), "MAX_SIZE must be dropped");
+
+        replace_context_bounded(&key, &mut ctx, b"ok");
+        assert_eq!(ctx, b"ok");
+
+        let over_limit = vec![0xEF; DelegateContext::MAX_SIZE + 1];
+        replace_context_bounded(&key, &mut ctx, &over_limit);
+        assert!(ctx.is_empty(), "MAX_SIZE + 1 must be dropped");
+    }
+
+    #[test]
+    fn decode_delegate_result_rejects_oversize_outbound_context() {
+        // Forge a raw bincode `Ok(vec![OutboundDelegateMsg::ContextUpdated(bytes)])`
+        // bypassing `DelegateContext::new`'s length assertion.
+        // Layout: Result::Ok (u32 = 0), Vec len (u64 = 1),
+        // OutboundDelegateMsg::ContextUpdated tag (u32 = 2), Vec<u8> len (u64), bytes.
+        let encode_context_updated = |len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(24 + len);
+            out.extend_from_slice(&0u32.to_le_bytes()); // Result::Ok
+            out.extend_from_slice(&1u64.to_le_bytes()); // Vec len = 1
+            out.extend_from_slice(&2u32.to_le_bytes()); // ContextUpdated discriminant
+            out.extend_from_slice(&(len as u64).to_le_bytes());
+            out.resize(out.len() + len, 0x42);
+            out
+        };
+
+        let ok = decode_delegate_result(&encode_context_updated(DelegateContext::MAX_SIZE - 1))
+            .expect("MAX_SIZE - 1 context must decode");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(outbound_context_len(&ok[0]), DelegateContext::MAX_SIZE - 1);
+
+        for bad_len in [DelegateContext::MAX_SIZE, DelegateContext::MAX_SIZE + 1] {
+            let err = decode_delegate_result(&encode_context_updated(bad_len))
+                .expect_err("context >= MAX_SIZE must be rejected");
+            assert!(
+                err.to_string().contains("meets or exceeds"),
+                "unexpected error for {bad_len}: {err}"
+            );
+        }
+    }
+
+    fn forge_delegate_context(len: usize) -> DelegateContext {
+        let raw = bincode::serialize(&vec![0x5Au8; len]).expect("serialize raw vec");
+        bincode::deserialize(&raw).expect("deserialize forged DelegateContext")
+    }
+
+    #[test]
+    fn decode_delegate_result_checks_every_outbound_variant_at_max_size() {
+        use freenet_stdlib::prelude::{
+            ApplicationMessage, ClientResponse, CodeHash, ContractCode, ContractContainer,
+            ContractInstanceId, ContractWasmAPIVersion, DelegateMessage, GetContractRequest,
+            Parameters, PutContractRequest, RelatedContracts, SubscribeContractRequest,
+            UnsubscribeContractRequest, UpdateContractRequest, UpdateData, UserInputRequest,
+            WrappedContract, WrappedState,
+        };
+
+        let contract_id = ContractInstanceId::new([0x11; 32]);
+        let contract = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(ContractCode::from(b"wasm".to_vec())),
+            Parameters::from(Vec::new()),
+        )));
+        let sender = DelegateKey::new([1u8; 32], CodeHash::from_code(b"sender"));
+        let target = DelegateKey::new([2u8; 32], CodeHash::from_code(b"target"));
+
+        let build_variants = |len: usize| -> Vec<(&'static str, OutboundDelegateMsg)> {
+            let ctx = || forge_delegate_context(len);
+            let mut app_msg = ApplicationMessage::new(b"hi".to_vec());
+            app_msg.context = ctx();
+            let mut dm = DelegateMessage::new(target.clone(), sender.clone(), b"body".to_vec());
+            dm.context = ctx();
+            vec![
+                (
+                    "ApplicationMessage",
+                    OutboundDelegateMsg::ApplicationMessage(app_msg),
+                ),
+                ("ContextUpdated", OutboundDelegateMsg::ContextUpdated(ctx())),
+                (
+                    "GetContractRequest",
+                    OutboundDelegateMsg::GetContractRequest(GetContractRequest {
+                        contract_id,
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "PutContractRequest",
+                    OutboundDelegateMsg::PutContractRequest(PutContractRequest {
+                        contract: contract.clone(),
+                        state: WrappedState::new(b"s".to_vec()),
+                        related_contracts: RelatedContracts::default(),
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "UpdateContractRequest",
+                    OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest {
+                        contract_id,
+                        update: UpdateData::State(freenet_stdlib::prelude::State::from(
+                            b"u".to_vec(),
+                        )),
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "SubscribeContractRequest",
+                    OutboundDelegateMsg::SubscribeContractRequest(SubscribeContractRequest {
+                        contract_id,
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "UnsubscribeContractRequest",
+                    OutboundDelegateMsg::UnsubscribeContractRequest(UnsubscribeContractRequest {
+                        contract_id,
+                        context: ctx(),
+                        processed: false,
+                    }),
+                ),
+                (
+                    "SendDelegateMessage",
+                    OutboundDelegateMsg::SendDelegateMessage(dm),
+                ),
+            ]
+        };
+
+        for (name, msg) in build_variants(DelegateContext::MAX_SIZE - 1) {
+            let encoded = bincode::serialize(&Ok::<_, DelegateError>(vec![msg]))
+                .expect("serialize ok variant");
+            let decoded = decode_delegate_result(&encoded)
+                .unwrap_or_else(|e| panic!("{name} at MAX_SIZE - 1 must decode, got: {e}"));
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(
+                outbound_context_len(&decoded[0]),
+                DelegateContext::MAX_SIZE - 1
+            );
+        }
+
+        for (name, msg) in build_variants(DelegateContext::MAX_SIZE) {
+            let encoded = bincode::serialize(&Ok::<_, DelegateError>(vec![msg]))
+                .expect("serialize oversize variant");
+            let Err(err) = decode_delegate_result(&encoded) else {
+                panic!("{name} at MAX_SIZE must be rejected");
+            };
+            assert!(
+                err.to_string().contains("meets or exceeds"),
+                "unexpected error for {name}: {err}"
+            );
+        }
+
+        // RequestUserInput has no context field and must decode cleanly.
+        let ui_msg = OutboundDelegateMsg::RequestUserInput(UserInputRequest {
+            request_id: 1,
+            message: freenet_stdlib::prelude::NotificationMessage::try_from(&serde_json::json!({
+                "message": "allow?"
+            }))
+            .expect("notification message"),
+            responses: vec![ClientResponse::new(b"ok".to_vec())],
+        });
+        let encoded_ui = bincode::serialize(&Ok::<_, DelegateError>(vec![ui_msg]))
+            .expect("serialize RequestUserInput");
+        let decoded_ui = decode_delegate_result(&encoded_ui).expect("RequestUserInput must decode");
+        assert_eq!(outbound_context_len(&decoded_ui[0]), 0);
+    }
+
+    #[test]
+    fn drain_remaining_strips_application_message_context() {
+        let key = DelegateKey::new(
+            [2u8; 32],
+            freenet_stdlib::prelude::CodeHash::from_code(b"test-delegate"),
+        );
+        let msg = freenet_stdlib::prelude::ApplicationMessage::new(b"hi".to_vec())
+            .with_context(DelegateContext::new(b"secret-ctx".to_vec()));
+        let mut queue = VecDeque::from(vec![OutboundDelegateMsg::ApplicationMessage(msg)]);
+        let mut results = Vec::new();
+        drain_remaining_with_attestation(&key, &mut queue, &mut results);
+        assert_eq!(results.len(), 1);
+        let OutboundDelegateMsg::ApplicationMessage(drained) = &results[0] else {
+            panic!("expected ApplicationMessage, got {:?}", results[0]);
+        };
+        assert!(drained.context.as_ref().is_empty());
     }
 
     #[test]
@@ -1002,6 +1761,161 @@ mod pins {
              still live on an abandoned blocking thread, racing `context_write` on \
              a `RefCell` that `unsafe impl Sync` has stripped the protection from \
              (#5480, #5593). Nothing but this pin would catch the move."
+        );
+    }
+
+    #[test]
+    fn decode_delegate_result_rejects_forged_nested_lengths_and_oversized_collections() {
+        use super::{
+            MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG, MAX_USER_INPUT_RESPONSES_PER_MSG,
+            OutboundDelegateMsg, PutContractRequest, decode_delegate_result,
+        };
+        use freenet_stdlib::prelude::{
+            ApplicationMessage, ClientResponse, ContractCode, ContractContainer,
+            ContractInstanceId, ContractWasmAPIVersion, DelegateError, NotificationMessage,
+            Parameters, RelatedContracts, UserInputRequest, WrappedContract, WrappedState,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        // 1. Forged String length inside Err(DelegateError::Other(..)) hits SizeLimit.
+        let mut forged_err = Vec::new();
+        forged_err.extend_from_slice(&1u32.to_le_bytes()); // Result::Err
+        forged_err.extend_from_slice(&0u32.to_le_bytes()); // DelegateError::Other
+        forged_err.extend_from_slice(&u64::MAX.to_le_bytes()); // forged String len
+        let err = decode_delegate_result(&forged_err).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("size limit"),
+            "expected SizeLimit on forged DelegateError string, got: {err}"
+        );
+
+        // 2. Forged plain Vec<u8> payload length inside ApplicationMessage hits SizeLimit
+        // BEFORE serde pre-allocates 1 MiB.
+        let sample_app = ApplicationMessage::new(vec![0xAB, 0xCD]);
+        let mut raw_app = bincode::serialize(&Ok::<_, DelegateError>(vec![
+            OutboundDelegateMsg::ApplicationMessage(sample_app),
+        ]))
+        .unwrap();
+        // Verify legitimate roundtrip first.
+        assert_eq!(decode_delegate_result(&raw_app).unwrap().len(), 1);
+        // Locate the 2-byte payload length prefix (`2u64` followed by `[0xAB, 0xCD]`)
+        // and overwrite it with `u64::MAX`.
+        let needle = [2u8, 0, 0, 0, 0, 0, 0, 0, 0xAB, 0xCD];
+        let pos = raw_app
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("must locate ApplicationMessage payload length prefix");
+        raw_app[pos..pos + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let err = decode_delegate_result(&raw_app).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("size limit"),
+            "expected SizeLimit on forged ApplicationMessage payload, got: {err}"
+        );
+
+        // 3. Exact-limit UserInputRequest.responses decodes cleanly, while
+        // limit + 1 is rejected with SizeLimit (pins `name == "UserInputRequest"`,
+        // guards against off-by-one `>` vs `>=`, and uses >256-byte
+        // NotificationMessage and ClientResponse payloads to pin that both
+        // take `deserialize_bytes` rather than `deserialize_seq`).
+        let long_prompt = "x".repeat(MAX_USER_INPUT_RESPONSES_PER_MSG + 1);
+        let at_limit_ui = UserInputRequest {
+            request_id: 7,
+            message: NotificationMessage::try_from(&serde_json::json!({"message": long_prompt}))
+                .unwrap(),
+            responses: (0..MAX_USER_INPUT_RESPONSES_PER_MSG)
+                .map(|i| {
+                    if i == 0 {
+                        ClientResponse::new(vec![0x42; MAX_USER_INPUT_RESPONSES_PER_MSG + 1])
+                    } else {
+                        ClientResponse::new(vec![(i & 0xff) as u8])
+                    }
+                })
+                .collect(),
+        };
+        let raw_at_limit_ui = bincode::serialize(&Ok::<_, DelegateError>(vec![
+            OutboundDelegateMsg::RequestUserInput(at_limit_ui),
+        ]))
+        .unwrap();
+        let decoded_ui = decode_delegate_result(&raw_at_limit_ui)
+            .expect("exact-limit UserInputRequest.responses must decode");
+        assert!(matches!(
+            decoded_ui.as_slice(),
+            [OutboundDelegateMsg::RequestUserInput(req)]
+                if req.request_id == 7 && req.responses.len() == MAX_USER_INPUT_RESPONSES_PER_MSG
+        ));
+
+        let oversized_ui = UserInputRequest {
+            request_id: 1,
+            message: NotificationMessage::try_from(&serde_json::json!({"message": "prompt"}))
+                .unwrap(),
+            responses: (0..=MAX_USER_INPUT_RESPONSES_PER_MSG)
+                .map(|_| ClientResponse::new(Vec::new()))
+                .collect(),
+        };
+        let raw_ui = bincode::serialize(&Ok::<_, DelegateError>(vec![
+            OutboundDelegateMsg::RequestUserInput(oversized_ui),
+        ]))
+        .unwrap();
+        let err = decode_delegate_result(&raw_ui).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("size limit"),
+            "expected SizeLimit on oversized UserInputRequest.responses, got: {err}"
+        );
+
+        // 4. Exact-limit PutContractRequest.related_contracts decodes cleanly,
+        // while limit + 1 is rejected with SizeLimit.
+        let mut at_limit_related = HashMap::new();
+        for i in 0u32..(MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG as u32) {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..4].copy_from_slice(&i.to_le_bytes());
+            at_limit_related.insert(ContractInstanceId::new(id_bytes), None);
+        }
+        let at_limit_put = PutContractRequest {
+            contract: ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                Arc::new(ContractCode::from(b"code".to_vec())),
+                Parameters::from(vec![]),
+            ))),
+            state: WrappedState::new(vec![1, 2, 3]),
+            related_contracts: RelatedContracts::from(at_limit_related),
+            context: Default::default(),
+            processed: false,
+        };
+        let raw_at_limit_put = bincode::serialize(&Ok::<_, DelegateError>(vec![
+            OutboundDelegateMsg::PutContractRequest(at_limit_put),
+        ]))
+        .unwrap();
+        let decoded_put = decode_delegate_result(&raw_at_limit_put)
+            .expect("exact-limit PutContractRequest.related_contracts must decode");
+        assert!(matches!(
+            decoded_put.as_slice(),
+            [OutboundDelegateMsg::PutContractRequest(req)]
+                if req.related_contracts.states().count() == MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG
+        ));
+
+        let mut related_map = HashMap::new();
+        for i in 0u32..=(MAX_OUTBOUND_RELATED_CONTRACTS_PER_MSG as u32) {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..4].copy_from_slice(&i.to_le_bytes());
+            related_map.insert(ContractInstanceId::new(id_bytes), None);
+        }
+        let put_req = PutContractRequest {
+            contract: ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                Arc::new(ContractCode::from(b"code".to_vec())),
+                Parameters::from(vec![]),
+            ))),
+            state: WrappedState::new(vec![1, 2, 3]),
+            related_contracts: RelatedContracts::from(related_map),
+            context: Default::default(),
+            processed: false,
+        };
+        let raw_put = bincode::serialize(&Ok::<_, DelegateError>(vec![
+            OutboundDelegateMsg::PutContractRequest(put_req),
+        ]))
+        .unwrap();
+        let err = decode_delegate_result(&raw_put).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("size limit"),
+            "expected SizeLimit on oversized PutContractRequest.related_contracts, got: {err}"
         );
     }
 }

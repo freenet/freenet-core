@@ -31,6 +31,11 @@ stalling the entire event loop. This has caused 6+ production deadlocks:
   offline (#3959). #3960 replaced it with `tokio::sync::mpsc` so
   `try_send` is guaranteed non-blocking. #3961 closed the remaining
   `.send().await` site on the listener path (`send_nat_traversal`).
+  `new_connection_notifier` in `UdpPacketsListener::listen` also uses
+  non-blocking `try_reserve()` (with capacity 64, matching `NATIVE_JOIN_HANDOFF`)
+  before `complete_gateway_handshake`, calling `fail_gateway_handshake` on
+  `Full` or `Closed` so a slow inbound acceptor cannot stall the UDP/QUIC
+  listener loop.
   The recv-loop forwarding from `PeerConnection::recv` into the
   per-stream `inbound_streams` channel was investigated and *kept* as
   `.send().await`: the receiver there is the freenet-spawned
@@ -156,7 +161,7 @@ guards against *new* offenders.
 
 Watched senders (the identifier allowlist): `ev_listener_tx`,
 `bridge_sender`, `handshake_cmd_sender`, `handshake_commands`,
-`events_tx`, `result_router_tx`. It also matches the **wrapper form**
+`events_tx`, `result_router_tx`, `new_connection_notifier`. It also matches the **wrapper form**
 `bridge.send(...).await` (`P2pBridge::send`, which enqueues onto the
 bounded `ev_listener_tx` — the most common way an on-loop caller hits
 the channel). These are the senders that are drained by — or feed — the

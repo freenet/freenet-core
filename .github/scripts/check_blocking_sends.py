@@ -74,6 +74,7 @@ WATCHED_SENDERS = [
     "handshake_commands",
     "events_tx",
     "result_router_tx",
+    "new_connection_notifier",
 ]
 
 # Wrapper receivers whose enqueue methods ultimately put a message onto a watched
@@ -394,11 +395,15 @@ GOOD = [
     "+        let b = self.bridge.clone();",
     # the non-blocking wrapper variant must NOT trip
     "+        if let Err(e) = self.bridge.try_send(target, msg) {",
+    # non-blocking reserve on new_connection_notifier must NOT trip
+    "+        if let Ok(permit) = self.new_connection_notifier.try_reserve() { permit.send(conn); }",
 ]
 
 BAD = [
     # direct blocking send on a watched sender
     "+        ctx.bridge.ev_listener_tx.send(P2pBridgeEvent::Message(t, m)).await?;",
+    # blocking send on new_connection_notifier inside the UDP listener loop
+    "+        self.new_connection_notifier.send(conn).await?;",
     # multi-line blocking send (the blind spot)
     "+        handshake_commands\n+            .send(HandshakeCommand::Connect { peer })\n+            .await;",
     # wrapper form: bridge.send(...).await inline

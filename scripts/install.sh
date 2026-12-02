@@ -33,6 +33,14 @@
 
 set -eu
 
+# Ed25519 public key that signs every release's SHA256SUMS.txt, as 64 lowercase
+# hex characters (raw 32-byte key). MUST equal FREENET_RELEASE_PUBKEY in
+# crates/core/src/bin/commands/update.rs, docker/freenet-node/release-signing-key.der,
+# scripts/gateway-auto-update.sh, scripts/install.ps1, and EXPECTED_PUBKEY_HEX
+# in .github/workflows/cross-compile.yml.
+# Assigned unconditionally, never from the environment.
+RELEASE_PUBKEY_HEX="eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336f8664"
+
 # Colors for output (if terminal supports it)
 if [ -t 1 ]; then
     RED='\033[0;31m'
@@ -149,7 +157,7 @@ download() {
     dest=$2
 
     if has_cmd curl; then
-        curl -fsSL "$url" -o "$dest"
+        curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$dest"
     elif has_cmd wget; then
         wget -q "$url" -O "$dest"
     else
@@ -163,7 +171,7 @@ try_download() {
     dest=$2
 
     if has_cmd curl; then
-        curl -fsSL "$url" -o "$dest" 2>/dev/null
+        curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$dest" 2>/dev/null
     elif has_cmd wget; then
         wget -q "$url" -O "$dest" 2>/dev/null
     else
@@ -171,19 +179,78 @@ try_download() {
     fi
 }
 
-# Verify SHA256 checksum of a file
+# Validate and normalize a Freenet version string. Strips at most one leading
+# 'v' and enforces strict semver so FREENET_VERSION cannot traverse URL paths.
+# Uses ENVIRON (not `awk -v`) because POSIX awk unescapes backslash sequences
+# in `-v` assignments.
+validate_version() {
+    raw_ver=$1
+    norm_ver=${raw_ver#v}
+    if [ -z "$norm_ver" ]; then
+        error "Invalid version: empty version string."
+    fi
+    if ! LC_ALL=C FREENET_VER="$norm_ver" awk 'BEGIN { exit (ENVIRON["FREENET_VER"] ~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.-]+)?$/ ? 0 : 1) }'; then
+        error "Invalid version '$raw_ver': expected strict semver X.Y.Z."
+    fi
+    printf '%s\n' "$norm_ver"
+}
+
+# Verify the extracted freenet binary reports the requested release version
+# before moving it into install_dir. Stops cross-release replay/downgrade
+# (archive filenames in SHA256SUMS.txt carry no version number).
+verify_extracted_version() {
+    bin_path=$1
+    expected_ver=${2%%+*}
+
+    if ! ver_out=$("$bin_path" --version 2>&1); then
+        error "Extracted freenet binary failed to run --version; refusing to install."
+    fi
+    reported_ver=$(printf '%s\n' "$ver_out" \
+        | LC_ALL=C grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?' \
+        | head -n1 || true)
+    if [ "$reported_ver" != "$expected_ver" ]; then
+        error "Extracted freenet binary reported version '${reported_ver:-unknown}', expected '$expected_ver'; refusing to install."
+    fi
+}
+
+# Verify SHA256 checksum of a file (fail closed if no tool is available or on mismatch)
 verify_checksum() {
     file=$1
-    expected_hash=$2
+    expected_hash=$(printf '%s' "$2" | LC_ALL=C tr 'ABCDEF' 'abcdef')
     filename=$(basename "$file")
 
+    case "$expected_hash" in
+        *[!0123456789abcdef]*)
+            error "Invalid expected SHA256 checksum for $filename; refusing to install."
+            ;;
+    esac
+    if [ "${#expected_hash}" -ne 64 ]; then
+        error "Invalid expected SHA256 checksum length for $filename; refusing to install."
+    fi
+    if [ ! -f "$file" ]; then
+        error "File not found for checksum verification: $file"
+    fi
+
     if has_cmd sha256sum; then
-        actual_hash=$(sha256sum "$file" | cut -d' ' -f1)
+        hash_out=$(sha256sum "$file") || error "Failed to compute SHA256 checksum for $filename."
+        actual_hash=$(printf '%s\n' "$hash_out" | LC_ALL=C awk '{print tolower($1)}')
     elif has_cmd shasum; then
-        actual_hash=$(shasum -a 256 "$file" | cut -d' ' -f1)
+        hash_out=$(shasum -a 256 "$file") || error "Failed to compute SHA256 checksum for $filename."
+        actual_hash=$(printf '%s\n' "$hash_out" | LC_ALL=C awk '{print tolower($1)}')
+    elif has_cmd openssl; then
+        hash_out=$(openssl dgst -sha256 "$file") || error "Failed to compute SHA256 checksum for $filename."
+        actual_hash=$(printf '%s\n' "$hash_out" | LC_ALL=C awk '{print tolower($NF)}')
     else
-        warn "Neither sha256sum nor shasum found. Skipping checksum verification."
-        return 0
+        error "No SHA256 verification tool found (need sha256sum, shasum, or openssl); refusing to install an unverified binary."
+    fi
+
+    case "$actual_hash" in
+        *[!0123456789abcdef]*)
+            error "Failed to parse SHA256 checksum for $filename; refusing to install."
+            ;;
+    esac
+    if [ "${#actual_hash}" -ne 64 ]; then
+        error "Failed to compute SHA256 checksum for $filename; refusing to install."
     fi
 
     if [ "$actual_hash" != "$expected_hash" ]; then
@@ -194,12 +261,181 @@ The download may be corrupted or tampered with."
     fi
 }
 
-# Get expected checksum from SHA256SUMS.txt
+# Get expected SHA256 checksum from SHA256SUMS.txt using an exact filename match.
+# Strips an optional leading '*' (binary-mode sha256sum), lowercases the hash,
+# validates 64-hex format, and fails closed on missing, duplicate, or malformed entries.
 get_expected_checksum() {
     checksums_file=$1
     filename=$2
 
-    grep "$filename" "$checksums_file" | cut -d' ' -f1
+    if [ -z "$filename" ]; then
+        error "Empty filename passed to get_expected_checksum."
+    fi
+    if [ ! -s "$checksums_file" ]; then
+        error "Checksum manifest is missing or empty; refusing to install."
+    fi
+
+    matches=$(LC_ALL=C awk -v f="$filename" '
+        {
+            sub(/\r$/, "")
+        }
+        NF == 2 {
+            n = $2
+            sub(/^\*/, "", n)
+            if (n == f) {
+                print tolower($1)
+            }
+        }
+    ' "$checksums_file")
+
+    if [ -z "$matches" ]; then
+        error "Checksum not found for $filename in SHA256SUMS.txt; refusing to install."
+    fi
+
+    match_count=$(printf '%s\n' "$matches" | wc -l | tr -d '[:space:]')
+    if [ "$match_count" -ne 1 ]; then
+        error "Expected exactly one checksum entry for $filename in SHA256SUMS.txt, found $match_count; refusing to install."
+    fi
+
+    case "$matches" in
+        *[!0123456789abcdef]*)
+            error "Malformed checksum for $filename in SHA256SUMS.txt; refusing to install."
+            ;;
+    esac
+    if [ "${#matches}" -ne 64 ]; then
+        error "Malformed checksum for $filename in SHA256SUMS.txt (expected 64 hex chars, got ${#matches}); refusing to install."
+    fi
+
+    printf '%s\n' "$matches"
+}
+
+# Return 0 if the given openssl command is OpenSSL >= 3.0 (required for raw
+# ed25519 `pkeyutl -verify -rawin`). Rejects LibreSSL and OpenSSL < 3.
+is_openssl_v3() {
+    ossl_cmd=$1
+    ver_line=$("$ossl_cmd" version 2>/dev/null || true)
+    case "$ver_line" in
+        "OpenSSL "*)
+            ver_rest=${ver_line#"OpenSSL "}
+            major=${ver_rest%%.*}
+            case "$major" in
+                ''|*[!0-9]*) return 1 ;;
+            esac
+            [ "$major" -ge 3 ]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Locate an OpenSSL >= 3.0 binary, checking PATH first, then common Homebrew
+# locations on macOS (stock macOS ships LibreSSL, which lacks raw ed25519
+# `pkeyutl -rawin` verification).
+find_openssl_v3() {
+    if has_cmd openssl && is_openssl_v3 openssl; then
+        printf '%s\n' "openssl"
+        return 0
+    fi
+    for candidate in \
+        /opt/homebrew/opt/openssl@3/bin/openssl \
+        /usr/local/opt/openssl@3/bin/openssl
+    do
+        if [ -x "$candidate" ] && is_openssl_v3 "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Write the 44-byte Ed25519 SubjectPublicKeyInfo DER file for a 64-hex-char
+# raw public key. Uses POSIX octal printf escapes (\NNN) because POSIX sh
+# (including dash) does not interpret \xHH escapes in printf format strings.
+write_release_pubkey_der() {
+    out_file=$1
+    key_hex=$2
+
+    case "$key_hex" in
+        *[!0123456789abcdef]*)
+            printf '%s\n' "Built-in release public key is malformed." >&2
+            return 1
+            ;;
+    esac
+    if [ "${#key_hex}" -ne 64 ]; then
+        printf '%s\n' "Built-in release public key has invalid length (${#key_hex} hex chars, expected 64)." >&2
+        return 1
+    fi
+
+    full_hex="302a300506032b6570032100${key_hex}"
+    octal_seq=$(awk -v h="$full_hex" '
+        BEGIN {
+            for (i = 1; i <= length(h); i += 2) {
+                b = substr(h, i, 2)
+                hi = index("0123456789abcdef", substr(b, 1, 1)) - 1
+                lo = index("0123456789abcdef", substr(b, 2, 1)) - 1
+                printf "\\%03o", hi * 16 + lo
+            }
+        }
+    ')
+    # shellcheck disable=SC2059
+    printf "$octal_seq" > "$out_file"
+
+    der_size=$(wc -c < "$out_file" | tr -d '[:space:]')
+    if [ "$der_size" != "44" ]; then
+        printf '%s\n' "Encoded release public key DER has invalid length (${der_size} bytes, expected 44)." >&2
+        return 1
+    fi
+}
+
+# Verify detached ed25519 signature over SHA256SUMS.txt.
+# Fails closed if the manifest is missing/empty, if the signature is missing
+# or not exactly 64 bytes, or if OpenSSL >= 3.0 rejects the signature.
+# Only when OpenSSL >= 3.0 is unavailable (e.g. stock macOS with LibreSSL)
+# does this warn clearly and continue with SHA256 checksum verification.
+verify_manifest_signature() {
+    manifest_file=$1
+    sig_file=$2
+
+    if [ ! -s "$manifest_file" ]; then
+        error "SHA256SUMS.txt is missing or empty; refusing to install."
+    fi
+    if [ ! -f "$sig_file" ]; then
+        error "SHA256SUMS.txt.sig is missing; refusing to install an unverified release."
+    fi
+
+    sig_size=$(wc -c < "$sig_file" | tr -d '[:space:]')
+    case "$sig_size" in
+        ''|*[!0-9]*)
+            error "Could not determine size of SHA256SUMS.txt.sig; refusing to install."
+            ;;
+    esac
+    if [ "$sig_size" -ne 64 ]; then
+        error "SHA256SUMS.txt.sig has invalid length (${sig_size} bytes, expected 64); refusing to install."
+    fi
+
+    ossl=$(find_openssl_v3 || true)
+    if [ -z "$ossl" ]; then
+        warn "OpenSSL >= 3.0 not found; skipping ed25519 signature verification of SHA256SUMS.txt."
+        warn "Install OpenSSL 3 (e.g. 'brew install openssl@3' on macOS) to verify release signatures."
+        return 0
+    fi
+
+    key_dir=$(mktemp -d)
+    pubkey_der="$key_dir/release-pubkey.der"
+    if ! write_release_pubkey_der "$pubkey_der" "$RELEASE_PUBKEY_HEX"; then
+        rm -rf "$key_dir"
+        error "Failed to encode built-in release public key; refusing to install."
+    fi
+
+    if "$ossl" pkeyutl -verify -pubin -keyform DER -inkey "$pubkey_der" \
+        -rawin -in "$manifest_file" -sigfile "$sig_file" >/dev/null 2>&1; then
+        rm -rf "$key_dir"
+        info "Release manifest signature verified."
+    else
+        rm -rf "$key_dir"
+        error "Release signature verification failed for SHA256SUMS.txt. The release may be corrupted or tampered with; refusing to install."
+    fi
 }
 
 # Get the latest version from GitHub API
@@ -207,7 +443,7 @@ get_latest_version() {
     url="https://api.github.com/repos/freenet/freenet-core/releases/latest"
 
     if has_cmd curl; then
-        version=$(curl -fsSL "$url" | grep '"tag_name"' | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/')
+        version=$(curl --proto '=https' --tlsv1.2 -fsSL "$url" | grep '"tag_name"' | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/')
     elif has_cmd wget; then
         version=$(wget -qO- "$url" | grep '"tag_name"' | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/')
     else
@@ -705,13 +941,13 @@ main() {
 
     info "Detected platform: $os ($arch)"
 
-    # Get version
+    # Get and validate version (strips optional leading 'v', enforces strict semver)
     if [ -n "${FREENET_VERSION:-}" ]; then
-        version="$FREENET_VERSION"
+        version=$(validate_version "$FREENET_VERSION")
         info "Installing specified version: $version"
     else
         info "Fetching latest version..."
-        version=$(get_latest_version)
+        version=$(validate_version "$(get_latest_version)")
         info "Latest version: $version"
     fi
 
@@ -728,15 +964,22 @@ main() {
     tmp_dir=$(mktemp -d)
     trap 'rm -rf "$tmp_dir"' EXIT
 
-    # Download checksums first
+    # Download and authenticate checksum manifest before trusting any binary
     info "Downloading checksums..."
     checksums_url="https://github.com/freenet/freenet-core/releases/download/v${version}/SHA256SUMS.txt"
-    if ! download "$checksums_url" "$tmp_dir/SHA256SUMS.txt" 2>/dev/null; then
-        warn "SHA256SUMS.txt not available for this release. Skipping checksum verification."
-        checksums_available=false
-    else
-        checksums_available=true
+    if ! download "$checksums_url" "$tmp_dir/SHA256SUMS.txt"; then
+        error "Failed to download SHA256SUMS.txt for version $version; refusing to install an unverified release."
     fi
+    if [ ! -s "$tmp_dir/SHA256SUMS.txt" ]; then
+        error "SHA256SUMS.txt is empty for version $version; refusing to install."
+    fi
+
+    info "Downloading release signature..."
+    sig_url="https://github.com/freenet/freenet-core/releases/download/v${version}/SHA256SUMS.txt.sig"
+    if ! download "$sig_url" "$tmp_dir/SHA256SUMS.txt.sig"; then
+        error "Failed to download SHA256SUMS.txt.sig for version $version; refusing to install an unverified release."
+    fi
+    verify_manifest_signature "$tmp_dir/SHA256SUMS.txt" "$tmp_dir/SHA256SUMS.txt.sig"
 
     # Download freenet (try musl first, fall back to gnu for older releases)
     info "Downloading freenet..."
@@ -758,16 +1001,10 @@ main() {
         fi
     fi
 
-    # Verify freenet checksum
-    if [ "$checksums_available" = true ]; then
-        expected_hash=$(get_expected_checksum "$tmp_dir/SHA256SUMS.txt" "$freenet_archive")
-        if [ -n "$expected_hash" ]; then
-            info "Verifying freenet checksum..."
-            verify_checksum "$tmp_dir/freenet.tar.gz" "$expected_hash"
-        else
-            warn "Checksum not found for $freenet_archive"
-        fi
-    fi
+    # Verify freenet checksum (fail closed)
+    expected_hash=$(get_expected_checksum "$tmp_dir/SHA256SUMS.txt" "$freenet_archive")
+    info "Verifying freenet checksum..."
+    verify_checksum "$tmp_dir/freenet.tar.gz" "$expected_hash"
 
     # Download fdev (use same target as freenet)
     info "Downloading fdev..."
@@ -782,16 +1019,10 @@ main() {
         error "Failed to download fdev binary for version $version"
     fi
 
-    # Verify fdev checksum
-    if [ "$checksums_available" = true ]; then
-        expected_hash=$(get_expected_checksum "$tmp_dir/SHA256SUMS.txt" "$fdev_archive")
-        if [ -n "$expected_hash" ]; then
-            info "Verifying fdev checksum..."
-            verify_checksum "$tmp_dir/fdev.tar.gz" "$expected_hash"
-        else
-            warn "Checksum not found for $fdev_archive"
-        fi
-    fi
+    # Verify fdev checksum (fail closed)
+    expected_hash=$(get_expected_checksum "$tmp_dir/SHA256SUMS.txt" "$fdev_archive")
+    info "Verifying fdev checksum..."
+    verify_checksum "$tmp_dir/fdev.tar.gz" "$expected_hash"
 
     # Warn about glibc compatibility if using fallback
     if [ "$using_fallback" = true ]; then
@@ -803,6 +1034,17 @@ main() {
     info "Extracting binaries..."
     tar -xzf "$tmp_dir/freenet.tar.gz" -C "$tmp_dir"
     tar -xzf "$tmp_dir/fdev.tar.gz" -C "$tmp_dir"
+
+    # Verify extracted binaries exist and report the expected version BEFORE
+    # stopping any running service or moving binaries into install_dir.
+    if [ ! -f "$tmp_dir/freenet" ]; then
+        error "Failed to extract freenet binary from archive"
+    fi
+    if [ ! -f "$tmp_dir/fdev" ]; then
+        error "Failed to extract fdev binary from archive"
+    fi
+    chmod +x "$tmp_dir/freenet" "$tmp_dir/fdev"
+    verify_extracted_version "$tmp_dir/freenet" "$version"
 
     # Check if freenet is already installed and running
     if [ -f "$install_dir/freenet" ]; then
@@ -823,14 +1065,6 @@ main() {
         else
             info "Upgrading from $current_version to $version"
         fi
-    fi
-
-    # Verify extracted binaries exist
-    if [ ! -f "$tmp_dir/freenet" ]; then
-        error "Failed to extract freenet binary from archive"
-    fi
-    if [ ! -f "$tmp_dir/fdev" ]; then
-        error "Failed to extract fdev binary from archive"
     fi
 
     # Install binaries (all paths quoted for safety with spaces/special chars)

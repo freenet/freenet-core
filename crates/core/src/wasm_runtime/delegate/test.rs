@@ -1386,9 +1386,8 @@ async fn test_context_oversize_is_dropped_not_crashed() -> Result<(), Box<dyn st
     let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
     let _app = ContractInstanceId::try_from(contract.key.to_string()).unwrap();
 
-    // Write past MAX_SIZE — `ctx.write` host fn has no size cap of its
-    // own, so the WASM call itself succeeds even though the bytes won't
-    // fit in `DelegateContext`.
+    // Write past MAX_SIZE: `ctx.write` rejects lengths >= MAX_SIZE with
+    // `ERR_CONTEXT_TOO_LARGE` without mutating or persisting the context.
     let oversize = freenet_stdlib::prelude::DelegateContext::MAX_SIZE + 1024;
     let payload = bincode::serialize(&InboundAppMessage::WriteLargeContext(oversize))?;
     let outbound = runtime.inbound_app_message(
@@ -1443,6 +1442,100 @@ async fn test_context_oversize_is_dropped_not_crashed() -> Result<(), Box<dyn st
             );
         }
         other => panic!("Expected ContextData, got {other:?}"),
+    }
+
+    std::mem::drop(temp_dir);
+    Ok(())
+}
+
+/// A delegate that writes an oversize context in message 1 of a multi-message
+/// batch must not panic `DelegateContext::new` when message 2 runs in the same
+/// `inbound_app_message` call.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_context_oversize_in_multi_message_batch_does_not_panic()
+-> Result<(), Box<dyn std::error::Error>> {
+    use delegate2_messages::{InboundAppMessage, OutboundAppMessage};
+
+    let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
+
+    // Boundary check: MAX_SIZE - 1 must persist from message 1 into message 2.
+    let max_valid = freenet_stdlib::prelude::DelegateContext::MAX_SIZE - 1;
+    let write_ok = bincode::serialize(&InboundAppMessage::WriteLargeContext(max_valid))?;
+    let read_ok = bincode::serialize(&InboundAppMessage::ReadContext)?;
+    let outbound = runtime.inbound_app_message(
+        delegate.key(),
+        &vec![].into(),
+        None,
+        None,
+        vec![
+            InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(write_ok)),
+            InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(read_ok)),
+        ],
+    )?;
+    assert_eq!(outbound.len(), 2);
+    #[allow(clippy::wildcard_enum_match_arm)]
+    let response: OutboundAppMessage = match &outbound[1] {
+        OutboundDelegateMsg::ApplicationMessage(m) => bincode::deserialize(&m.payload)?,
+        other => panic!("Expected ApplicationMessage, got {other:?}"),
+    };
+    #[allow(clippy::wildcard_enum_match_arm)]
+    match response {
+        OutboundAppMessage::ContextData(data) => {
+            assert_eq!(
+                data.len(),
+                max_valid,
+                "MAX_SIZE - 1 write must persist into message 2"
+            );
+        }
+        other => panic!("Expected ContextData, got {other:?}"),
+    }
+
+    // Clear context before testing oversize rejections.
+    let clear_payload = bincode::serialize(&InboundAppMessage::ClearContext)?;
+    runtime.inbound_app_message(
+        delegate.key(),
+        &vec![].into(),
+        None,
+        None,
+        vec![InboundDelegateMsg::ApplicationMessage(
+            ApplicationMessage::new(clear_payload),
+        )],
+    )?;
+
+    for oversize in [
+        freenet_stdlib::prelude::DelegateContext::MAX_SIZE,
+        freenet_stdlib::prelude::DelegateContext::MAX_SIZE + 1,
+        freenet_stdlib::prelude::DelegateContext::MAX_SIZE + 1024,
+    ] {
+        let write_payload = bincode::serialize(&InboundAppMessage::WriteLargeContext(oversize))?;
+        let read_payload = bincode::serialize(&InboundAppMessage::ReadContext)?;
+        let outbound = runtime.inbound_app_message(
+            delegate.key(),
+            &vec![].into(),
+            None,
+            None,
+            vec![
+                InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(write_payload)),
+                InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(read_payload)),
+            ],
+        )?;
+        assert_eq!(outbound.len(), 2);
+        #[allow(clippy::wildcard_enum_match_arm)]
+        let response: OutboundAppMessage = match &outbound[1] {
+            OutboundDelegateMsg::ApplicationMessage(m) => bincode::deserialize(&m.payload)?,
+            other => panic!("Expected ApplicationMessage, got {other:?}"),
+        };
+        #[allow(clippy::wildcard_enum_match_arm)]
+        match response {
+            OutboundAppMessage::ContextData(data) => {
+                assert!(
+                    data.is_empty(),
+                    "oversize write of {oversize} bytes must not persist into message 2; got {} bytes",
+                    data.len()
+                );
+            }
+            other => panic!("Expected ContextData, got {other:?}"),
+        }
     }
 
     std::mem::drop(temp_dir);
@@ -5506,5 +5599,128 @@ async fn runtime_refuses_params_that_do_not_derive_the_key()
             .inbound_app_message(&unknown, &Vec::new().into(), None, None, vec![])?
             .is_empty()
     );
+    Ok(())
+}
+
+/// Drive `Runtime::process_outbound` directly across all six context-mutating
+/// outbound arms (`ContextUpdated` plus the five `processed == true` request
+/// and inter-delegate arms) to pin that every call site enforces
+/// `< DelegateContext::MAX_SIZE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_process_outbound_bounds_context_across_all_six_mutating_arms()
+-> Result<(), Box<dyn std::error::Error>> {
+    use freenet_stdlib::prelude::{
+        ContractCode, ContractContainer, ContractInstanceId, ContractWasmAPIVersion,
+        GetContractRequest, PutContractRequest, RelatedContracts, SubscribeContractRequest,
+        UpdateContractRequest, UpdateData, WrappedContract, WrappedState,
+    };
+    use std::collections::VecDeque;
+
+    let (mut runtime, _temp_dir) = bare_runtime().await;
+    let delegate_key = DelegateKey::new([3u8; 32], CodeHash::new([4u8; 32]));
+    let target = DelegateKey::new([5u8; 32], CodeHash::new([6u8; 32]));
+    let contract_id = ContractInstanceId::new([7u8; 32]);
+    let contract = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+        std::sync::Arc::new(ContractCode::from(b"wasm".to_vec())),
+        Parameters::from(Vec::new()),
+    )));
+    let handle = InstanceHandle { id: 0 };
+    let params: Parameters = Vec::new().into();
+
+    let forge_ctx = |len: usize| -> DelegateContext {
+        let raw = bincode::serialize(&vec![0x77u8; len]).expect("serialize raw vec");
+        bincode::deserialize(&raw).expect("deserialize forged DelegateContext")
+    };
+
+    let build_six = |len: usize| -> Vec<(&'static str, OutboundDelegateMsg)> {
+        let ctx = || forge_ctx(len);
+        let mut dm = DelegateMessage::new(target.clone(), delegate_key.clone(), b"m".to_vec());
+        dm.processed = true;
+        dm.context = ctx();
+        vec![
+            ("ContextUpdated", OutboundDelegateMsg::ContextUpdated(ctx())),
+            (
+                "GetContractRequest(processed)",
+                OutboundDelegateMsg::GetContractRequest(GetContractRequest {
+                    contract_id,
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "PutContractRequest(processed)",
+                OutboundDelegateMsg::PutContractRequest(PutContractRequest {
+                    contract: contract.clone(),
+                    state: WrappedState::new(b"s".to_vec()),
+                    related_contracts: RelatedContracts::default(),
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "UpdateContractRequest(processed)",
+                OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest {
+                    contract_id,
+                    update: UpdateData::State(freenet_stdlib::prelude::State::from(b"u".to_vec())),
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "SubscribeContractRequest(processed)",
+                OutboundDelegateMsg::SubscribeContractRequest(SubscribeContractRequest {
+                    contract_id,
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "SendDelegateMessage(processed)",
+                OutboundDelegateMsg::SendDelegateMessage(dm),
+            ),
+        ]
+    };
+
+    for (name, msg) in build_six(DelegateContext::MAX_SIZE - 1) {
+        let mut outbound = VecDeque::from(vec![msg]);
+        let mut context = b"prior".to_vec();
+        let mut results = Vec::new();
+        runtime.process_outbound(
+            &delegate_key,
+            &handle,
+            0,
+            &params,
+            None,
+            &mut outbound,
+            &mut context,
+            &mut results,
+        )?;
+        assert_eq!(
+            context.len(),
+            DelegateContext::MAX_SIZE - 1,
+            "{name} at MAX_SIZE - 1 must update context"
+        );
+    }
+
+    for (name, msg) in build_six(DelegateContext::MAX_SIZE) {
+        let mut outbound = VecDeque::from(vec![msg]);
+        let mut context = b"prior".to_vec();
+        let mut results = Vec::new();
+        runtime.process_outbound(
+            &delegate_key,
+            &handle,
+            0,
+            &params,
+            None,
+            &mut outbound,
+            &mut context,
+            &mut results,
+        )?;
+        assert!(
+            context.is_empty(),
+            "{name} at MAX_SIZE must clear context instead of storing oversize bytes"
+        );
+    }
+
     Ok(())
 }

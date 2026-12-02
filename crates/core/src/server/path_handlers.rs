@@ -166,10 +166,10 @@ const UNPACK_FAILED_PREFIX: &str = "failed unpacking contract: ";
 /// the negative cache records.
 ///
 /// That includes a [`WebContractError::StoringError`], although it can be a
-/// node fault (disk full). It comes from `tar`'s `unpack_in`, which also
-/// READS the entry's data and refuses a duplicate entry (`set_overwrite(false)`),
-/// so a truncated or corrupt stream, the decoder cap tripping mid-file, or a
-/// crafted duplicate all surface as the same variant. Leaving those uncached
+/// node fault (disk full). Extraction also reads the entry's data and refuses
+/// a duplicate entry (`create_new(true)`), so a truncated or corrupt stream,
+/// the decoder cap tripping mid-file, or a crafted duplicate all surface as
+/// the same variant. Leaving those uncached
 /// would let a hostile archive be fetched and unpacked again on every request;
 /// caching a real disk fault only delays its retry to the end of the window.
 fn unpack_error(key: &str, err: &WebContractError) -> WebSocketApiError {
@@ -464,7 +464,7 @@ const MAX_REWRITTEN_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 /// Bumped whenever the unpack rules change, so a cache written under older,
 /// weaker rules no longer matches the stored state hash and is unpacked again
 /// (and rejected, if it violates the new limits) on the next reconcile.
-const WEBAPP_CACHE_FORMAT: u64 = 2;
+const WEBAPP_CACHE_FORMAT: u64 = 3;
 
 /// Read `path` whole, refusing files larger than `limit` bytes. The bound is
 /// enforced on the bytes actually read, not on the file's reported length, so a
@@ -941,7 +941,7 @@ async fn remove_cache_entry(root: &Path, encoded: &str) -> std::io::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    match tokio::fs::remove_dir_all(root.join(encoded)).await {
+    match super::app_packaging::remove_dir_all_permissive_async(root.join(encoded)).await {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
@@ -1189,6 +1189,12 @@ impl Drop for DisconnectOnDrop {
     }
 }
 
+/// Capacity for one-shot internal HTTP helper callback channels
+/// (`is_locally_known` and `ensure_contract_cached`). Each helper performs a
+/// single `NewId` handshake followed by one `Result`, so 4 slots give ample
+/// headroom while keeping the channel bounded.
+const ONE_SHOT_CALLBACK_CAPACITY: usize = 4;
+
 /// Whether the local node already has `instance_id` in its contract store /
 /// hosting cache, or holds an active subscription to it.
 ///
@@ -1241,11 +1247,12 @@ pub(super) async fn is_locally_known(
 ) -> bool {
     use freenet_stdlib::client_api::{NodeDiagnosticsConfig, NodeQuery, QueryResponse};
 
-    let (response_sender, mut response_recv) = mpsc::unbounded_channel();
+    let (response_sender, mut response_recv) = mpsc::channel(ONE_SHOT_CALLBACK_CAPACITY);
     if request_sender
         .send(ClientConnection::NewConnection {
             callbacks: response_sender,
             assigned_token: None,
+            evict: None,
         })
         .await
         .is_err()
@@ -1547,9 +1554,9 @@ pub(super) async fn contract_home(
         }
     })?;
 
-    // Register the assigned token with origin_contracts so subsequent
-    // WebSocket connections from the shell iframe authenticate against
-    // the correct contract identity, then fetch + unpack the contract.
+    // Fetch and unpack the contract before the caller registers
+    // `assigned_token` in `origin_contracts`, so 404/503 responses never leak
+    // unused tokens into the map.
     //
     // Deliberately NOT behind `SPECULATIVE_FETCH_LIMIT`. This fetch is just as
     // speculative as the subresource one — an unauthenticated `GET
@@ -1562,13 +1569,7 @@ pub(super) async fn contract_home(
     // bounding a machine-fetched subresource, and belongs in its own change.
     // Do NOT read `SPECULATIVE_FETCH_LIMIT` as covering the whole webapp-fetch
     // surface.
-    ensure_contract_cached(
-        instance_id,
-        &request_sender,
-        Some((assigned_token.clone(), instance_id)),
-        cache,
-    )
-    .await?;
+    ensure_contract_cached(instance_id, &request_sender, None, cache).await?;
     // The fetch populated the entry, so it now exists and is about to be read
     // by the iframe load that immediately follows. Marking it in use steers a
     // concurrent budget sweep away from it for that request.
@@ -1621,11 +1622,12 @@ pub(super) async fn ensure_contract_cached(
     assigned_token: Option<(AuthToken, ContractInstanceId)>,
     cache: &WebappCache,
 ) -> Result<(), WebSocketApiError> {
-    let (response_sender, mut response_recv) = mpsc::unbounded_channel();
+    let (response_sender, mut response_recv) = mpsc::channel(ONE_SHOT_CALLBACK_CAPACITY);
     request_sender
         .send(ClientConnection::NewConnection {
             callbacks: response_sender,
             assigned_token,
+            evict: None,
         })
         .await
         .map_err(|err| WebSocketApiError::NodeError {
@@ -1904,8 +1906,14 @@ async fn unpack_if_stale(
             unpack_error(&key.to_string(), &err)
         }
 
-        // Clear existing cache if any; may not exist yet
-        let _cleanup = tokio::fs::remove_dir_all(&path).await;
+        // Clear existing cache if any; NotFound is already treated as Ok(()).
+        // Propagate genuine cleanup failures as NodeError so a local disk/lock
+        // fault never mixes stale and new files or gets negative-cached as 400.
+        super::app_packaging::remove_dir_all_permissive_async(path.clone())
+            .await
+            .map_err(|e| WebSocketApiError::NodeError {
+                error_cause: format!("Failed to clear cache dir: {e}"),
+            })?;
         tokio::fs::create_dir_all(&path)
             .await
             .map_err(|e| WebSocketApiError::NodeError {
@@ -1930,7 +1938,9 @@ async fn unpack_if_stale(
             // reclaim what it leaves: an empty directory contributes 0 bytes to a
             // budget measured in bytes. With the cold fetch no longer gated on
             // local presence, that would be one attacker-named directory per key.
-            if let Err(cleanup_failed) = tokio::fs::remove_dir_all(&path).await {
+            if let Err(cleanup_failed) =
+                super::app_packaging::remove_dir_all_permissive_async(path.clone()).await
+            {
                 debug!("webapp cache: could not remove failed unpack dir: {cleanup_failed}");
             }
             // The stored hash described the directory just removed. Leave it and the
@@ -2424,7 +2434,7 @@ fn shell_page(
     // __freenet_shell__ postMessage bridge (type: 'favicon').
     let favicon = format!(
         "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 640 471'>\
-         <path d='{}' fill='%23007FFF' fill-rule='evenodd'/></svg>",
+         <path d='{}' fill='%233a7bcb' fill-rule='evenodd'/></svg>",
         super::home_page::RABBIT_SVG_PATH,
     );
     // Per-user durable token plumbing (P2-frontend of #4381). In hosted mode
@@ -3232,6 +3242,92 @@ mod tests {
         assert!(!dir_present(root.path(), &ids[1]));
         assert!(dir_present(root.path(), &ids[2]));
         assert!(dir_present(root.path(), &ids[3]));
+    }
+
+    /// A legacy cache entry containing `0o500`/`0o000` subdirectories (from an
+    /// older build before archive permissions were normalized) must still be
+    /// evictable by the LRU sweep and replaceable by `unpack_if_stale`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn webapp_cache_eviction_and_reunpack_succeed_on_legacy_read_only_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let victim = cache_id(99, 0);
+        let keeper = cache_id(99, 1);
+
+        let victim_size = seed_cache_entry(root.path(), &victim, 4096, Duration::from_secs(86_400));
+        let keeper_size = seed_cache_entry(root.path(), &keeper, 4096, Duration::from_secs(60));
+
+        // Lock a subdirectory inside `victim` as 0o500 (readable so dir_size
+        // counts it, non-writable so plain remove_dir_all fails with EACCES).
+        let locked_dir = root.path().join(victim.encode()).join("locked");
+        std::fs::create_dir_all(&locked_dir).expect("create locked dir");
+        std::fs::write(locked_dir.join("blob.bin"), vec![0x5Au8; 4096]).expect("write blob");
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o500))
+            .expect("chmod 0o500");
+
+        let sweep = enforce_webapp_cache_budget(&cache(root.path(), keeper_size), None).await;
+        assert_eq!(
+            sweep.evicted,
+            vec![victim],
+            "LRU sweep must evict legacy read-only entry: {sweep:?}"
+        );
+        assert!(
+            sweep.bytes_freed >= victim_size + 4096,
+            "evicted bytes must include locked subdir payload: {sweep:?}"
+        );
+        assert!(
+            !dir_present(root.path(), &victim),
+            "legacy read-only cache dir must be removed"
+        );
+        assert!(dir_present(root.path(), &keeper));
+
+        // Now verify `unpack_if_stale` can replace a legacy read-only directory.
+        // Include a file inside `ro_sub/` and assert `old.txt` is gone so that
+        // reverting pre-unpack cleanup cannot pass vacuously.
+        let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(11);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, "index.html", &b"hello world"[..])
+            .unwrap();
+        let mut sub_header = tar::Header::new_gnu();
+        sub_header.set_size(9);
+        sub_header.set_mode(0o644);
+        archive
+            .append_data(&mut sub_header, "ro_sub/fresh.txt", &b"fresh new"[..])
+            .unwrap();
+        let packed = WebApp::from_data(Vec::new(), archive)
+            .unwrap()
+            .pack()
+            .unwrap();
+        let (contract, _) = oversized_archive_contract_and_state(b"legacy-reunpack");
+        let stale_dir = root.path().join(contract.id().encode()).join("ro_sub");
+        let stale_file = stale_dir.join("old.txt");
+        std::fs::create_dir_all(&stale_dir).expect("create stale ro_sub");
+        std::fs::write(&stale_file, b"old").expect("write old.txt");
+        std::fs::set_permissions(&stale_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 0o000");
+
+        let webapp_cache = cache(root.path(), 1024 * 1024);
+        unpack_if_stale(&contract, &packed, &webapp_cache)
+            .await
+            .expect("unpack_if_stale must replace legacy 0o000 cache directory");
+        assert!(
+            !stale_file.exists(),
+            "stale file inside legacy 0o000 directory must be removed before re-unpack"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(contract.id().encode()).join("index.html"))
+                .unwrap(),
+            "hello world"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stale_dir.join("fresh.txt")).unwrap(),
+            "fresh new"
+        );
     }
 
     /// Eviction must be least-recently-USED, not least-recently-created:
@@ -4215,7 +4311,7 @@ mod tests {
         let _callbacks = match new_conn {
             ClientConnection::NewConnection { callbacks, .. } => {
                 callbacks
-                    .send(HostCallbackResult::NewId {
+                    .try_send(HostCallbackResult::NewId {
                         id: crate::client_events::ClientId::next(),
                     })
                     .expect("callback receiver live for query NewId");
@@ -4607,7 +4703,7 @@ mod tests {
         };
         let callbacks = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
@@ -4687,7 +4783,7 @@ mod tests {
         };
         let callbacks = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {
@@ -4794,7 +4890,7 @@ mod tests {
              request must issue its own GET",
         );
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
@@ -5650,7 +5746,7 @@ mod tests {
         );
     }
 
-    /// A crafted duplicate entry fails inside `tar`'s `unpack_in` as a
+    /// A crafted duplicate entry fails during extraction as a
     /// `StoringError`, the same variant a full disk produces. It must still
     /// come back as a recordable refusal (`InvalidParam` with
     /// `UNPACK_FAILED_PREFIX`, which `refresh_cache_if_due` negative-caches),
@@ -5724,7 +5820,7 @@ mod tests {
         };
         let callbacks = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {
@@ -6617,7 +6713,7 @@ mod tests {
             other => panic!("local-known query must open with NewConnection, got: {other:?}"),
         };
         callbacks
-            .send(HostCallbackResult::NewId {
+            .try_send(HostCallbackResult::NewId {
                 id: crate::client_events::ClientId::next(),
             })
             .expect("callback receiver live for query NewId");
@@ -6656,7 +6752,7 @@ mod tests {
         let query_id = client_id;
         // The reply rides the SAME `callbacks` sender the handler reads.
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: query_id,
                 result: Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(
                     build_reply(query_id),
@@ -6734,7 +6830,7 @@ mod tests {
     async fn expect_fetch_pair_holding_callbacks(
         rx: &mut tokio::sync::mpsc::Receiver<ClientConnection>,
         instance_id: ContractInstanceId,
-    ) -> tokio::sync::mpsc::UnboundedSender<HostCallbackResult> {
+    ) -> tokio::sync::mpsc::Sender<HostCallbackResult> {
         let new_conn = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
             .expect("handler must send NewConnection when a refresh is due")
@@ -6744,7 +6840,7 @@ mod tests {
             other => panic!("first message must be NewConnection, got: {other:?}"),
         };
         callbacks
-            .send(HostCallbackResult::NewId {
+            .try_send(HostCallbackResult::NewId {
                 id: crate::client_events::ClientId::next(),
             })
             .expect("callback receiver must be live while handler awaits NewId");
@@ -6932,7 +7028,7 @@ mod tests {
             other => panic!("expected NewConnection, got: {other:?}"),
         };
         callbacks
-            .send(HostCallbackResult::NewId {
+            .try_send(HostCallbackResult::NewId {
                 id: crate::client_events::ClientId::next(),
             })
             .expect("callback receiver live");
@@ -6948,7 +7044,7 @@ mod tests {
             other => panic!("expected Get request, got: {other:?}"),
         }
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {
@@ -7075,13 +7171,13 @@ mod tests {
             other => panic!("expected NewConnection, got: {other:?}"),
         };
         callbacks
-            .send(HostCallbackResult::NewId {
+            .try_send(HostCallbackResult::NewId {
                 id: crate::client_events::ClientId::next(),
             })
             .expect("callback receiver live");
         let _get = rx.recv().await.expect("Get must follow NewConnection");
         callbacks
-            .send(HostCallbackResult::Result {
+            .try_send(HostCallbackResult::Result {
                 id: crate::client_events::ClientId::next(),
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::GetResponse {

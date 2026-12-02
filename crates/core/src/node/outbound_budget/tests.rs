@@ -228,7 +228,9 @@ fn different_responses_do_not_share() {
     let b = small();
     let mut k2 = key(3);
     let _a = shared(&b, v4(1, 1), k2, 40).unwrap();
-    k2.includes_contract = false;
+    k2.kind = SharedPayloadKind::Legacy {
+        includes_contract: false,
+    };
     let _b = shared(&b, v4(2, 1), k2, 40).unwrap();
     assert_eq!(b.shared_copies(), 2);
     assert_eq!(b.node_total(), 80);
@@ -482,20 +484,34 @@ fn an_oversize_copy_is_not_joined() {
 fn precheck_refuses_without_a_copy_and_counts() {
     let b = small();
     let k = key(3);
+    let kind = SharedPayloadKind::Legacy {
+        includes_contract: true,
+    };
     assert_eq!(
-        b.precheck(v4(1, 1), k.contract, true, 401).err(),
+        b.precheck(v4(1, 1), k.contract, kind, 401).err(),
         Some(Refusal::NodeCap)
     );
-    assert!(b.precheck(v4(1, 1), k.contract, true, 100).is_ok());
+    assert!(b.precheck(v4(1, 1), k.contract, kind, 100).is_ok());
     let _held: Vec<_> = (2..=4)
         .map(|s| b.try_reserve(v4(s, 1), 100).unwrap())
         .collect();
     // The node has no room for another copy of this contract's response,
     // but a live copy of it makes a stream of it free for the node.
     let copy = shared(&b, v4(1, 1), k, 90).unwrap();
-    assert!(b.precheck(v4(5, 1), k.contract, true, 90).is_ok());
+    assert!(b.precheck(v4(5, 1), k.contract, kind, 90).is_ok());
+    // A different payload kind for the same contract and length is NOT joinable.
     assert_eq!(
-        b.precheck(v4(5, 1), key(9).contract, true, 90).err(),
+        b.precheck(
+            v4(5, 1),
+            k.contract,
+            SharedPayloadKind::CodeHashStateAndParams,
+            90
+        )
+        .err(),
+        Some(Refusal::NodeCap)
+    );
+    assert_eq!(
+        b.precheck(v4(5, 1), key(9).contract, kind, 90).err(),
         Some(Refusal::NodeCap)
     );
     drop(copy);
@@ -545,11 +561,14 @@ fn publishing_beside_a_mismatched_copy_does_not_deadlock_with_its_release() {
 fn precheck_does_not_count_a_copy_that_cannot_be_joined() {
     let b = OutboundPayloadBudget::with_caps(400, 100);
     let k = key(4);
+    let kind = SharedPayloadKind::Legacy {
+        includes_contract: true,
+    };
     let _oversize = shared(&b, v4(1, 1), k, 500).expect("oversize slot");
     // Another source, same contract and length: the live copy is oversize,
     // so it is not joined and the node has no room for another.
     assert_eq!(
-        b.precheck(v4(2, 1), k.contract, true, 500).err(),
+        b.precheck(v4(2, 1), k.contract, kind, 500).err(),
         Some(Refusal::NodeCap)
     );
     // A live copy of another length is not this response either.
@@ -559,9 +578,9 @@ fn precheck_does_not_count_a_copy_that_cannot_be_joined() {
         .map(|s| b.try_reserve(v4(s, 1), 100).unwrap())
         .collect();
     assert_eq!(
-        b.precheck(v4(5, 1), k.contract, true, 91).err(),
+        b.precheck(v4(5, 1), k.contract, kind, 91).err(),
         Some(Refusal::NodeCap),
         "a copy of another length is not joinable"
     );
-    assert!(b.precheck(v4(5, 1), k.contract, true, 90).is_ok());
+    assert!(b.precheck(v4(5, 1), k.contract, kind, 90).is_ok());
 }

@@ -56,6 +56,7 @@ pub(crate) use cache::LEGACY_FLAT_HOSTING_BUDGET_BYTES;
 /// under `-D warnings` in release.
 #[cfg(test)]
 pub(crate) use cache::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
+pub(crate) use cache::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION;
 /// The shared MIN budget floor (#4683 eviction floor uses it as the disk-budget
 /// clamp lower bound; the config round-trip test asserts the RAM default lands
 /// within [MIN, MAX]). `pub(crate)` so `ring` can re-export it for that test.
@@ -88,6 +89,8 @@ pub(crate) use cache::{
 /// definition next to the bucketing code.
 pub(crate) use cache::{GENUINE_ACCESS_RECENCY_BUCKETS, READ_COUNT_HIST_BUCKETS};
 use cache::{HostingCache, HostingCacheStats, ReasonRow};
+#[cfg(test)]
+pub(crate) use cache::{IDLE_CONTRACT_TTL, IDLE_QUORUM_CONFIRMATION_WINDOW};
 // Re-exported (not just used internally) so the wasmtime disk-cache sizing
 // tests (#5328 review) can verify headroom against the SAME aggregate
 // hosting-disk budget function this module uses, rather than duplicating its
@@ -616,6 +619,64 @@ impl LocalSubscribers {
     }
 }
 
+/// Why a node counts as receiving updates for a contract (see
+/// [`HostingManager::receiving_updates_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReceivingUpdatesSource {
+    /// Age of the live network subscription lease (since its first subscribe,
+    /// preserved across renewals), or `None` when there is no live lease.
+    pub lease_age: Option<Duration>,
+    /// Time until the live lease expires unless renewed.
+    pub lease_remaining: Option<Duration>,
+    /// The live lease is provisional (empty-ring bootstrap-gateway answer).
+    pub lease_provisional: bool,
+    /// Local WebSocket clients subscribed to the contract.
+    pub local_clients: usize,
+    /// Local delegate subscriptions, counted as local demand (#4669).
+    pub local_delegates: usize,
+}
+
+impl ReceivingUpdatesSource {
+    pub(crate) fn is_receiving(&self) -> bool {
+        self.lease_age.is_some() || self.local_clients + self.local_delegates > 0
+    }
+
+    /// Which condition fired: a network lease, local demand, both, or neither.
+    pub(crate) fn label(&self) -> &'static str {
+        match (
+            self.lease_age.is_some(),
+            self.local_clients + self.local_delegates > 0,
+        ) {
+            (true, true) => "lease_and_local_subscription",
+            (true, false) => "subscription_lease",
+            (false, true) => "local_subscription",
+            (false, false) => "none",
+        }
+    }
+}
+
+/// Minimum interval between debounced redb `last_access_ms` metadata refreshes
+/// on hot local-cache reads (`touch_hosting`, `mark_local_client_access`).
+/// Keeps persisted idle age accurate across restarts without redb write
+/// amplification on high-frequency local reads.
+const METADATA_ACCESS_PERSIST_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Maximum number of per-contract `blake3` digests retained in
+/// [`HostingManager::state_blake3_cache`]. Each entry is ~64 bytes (under 1 MiB
+/// total at capacity) and covers far more contracts than any single node hosts.
+pub(crate) const STATE_BLAKE3_CACHE_CAPACITY: usize = 8_192;
+
+/// Opaque monotonic coherence token for [`HostingManager::state_blake3_cache`].
+///
+/// Pairs a contract's `state_generation` write counter with a monotonic
+/// lifecycle epoch so distinct lifecycles (such as `gen 1 -> evict/forget ->
+/// gen 0 -> re-PUT -> gen 1` or `gen 0 -> evict`) can never share a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StateHashToken {
+    write_gen: u64,
+    epoch: u64,
+}
+
 /// Manages contract hosting and subscription state.
 ///
 /// # Subscription Model
@@ -744,7 +805,42 @@ pub(crate) struct HostingManager {
     /// race this token closes (the driver-side `host_contract` re-mark
     /// of a freshly-PUT contract runs after `PutQuery.await` returns,
     /// so the existing `is_hosting_contract` check is not sufficient).
-    state_generation: DashMap<ContractKey, u64>,
+    /// Tracks `(write_generation, lifecycle_epoch)` per contract.
+    ///
+    /// `write_generation` starts at 1 on the first write and restarts at 1
+    /// after `forget_state_generation` (preserving `EvictContract` and
+    /// `test_state_generation_lifecycle` semantics). `lifecycle_epoch` is
+    /// drawn from `next_state_lifecycle_epoch` on first insert and advanced on
+    /// `invalidate_state_blake3` / `record_state_removed` so two lifecycles
+    /// can never share a [`StateHashToken`].
+    state_generation: DashMap<ContractKey, (u64, u64)>,
+
+    /// Monotonic allocator for per-contract `lifecycle_epoch` values stored in
+    /// `state_generation`. Starts at 1 so non-zero epochs never collide with
+    /// initial `zero_gen_invalidation_epoch`.
+    next_state_lifecycle_epoch: AtomicU64,
+
+    /// Monotonic epoch stamped onto [`StateHashToken`] for contracts not yet
+    /// present in `state_generation` (`write_gen == 0`, e.g. disk-loaded on
+    /// restart or `MockRuntime` writes). Incremented on `forget_state_generation`
+    /// and on `invalidate_state_blake3` for zero-gen contracts so a concurrent
+    /// eviction or mock write invalidates any in-flight zero-gen hash without
+    /// affecting live `write_gen >= 1` entries of unrelated contracts.
+    zero_gen_invalidation_epoch: AtomicU64,
+
+    /// Bounded O(1) LRU cache mapping `ContractInstanceId` -> `(StateHashToken, blake3_hash)`
+    /// for committed contract states. Invalidated on every `bump_state_generation`,
+    /// `forget_state_generation`, `record_state_removed`, and `invalidate_state_blake3`,
+    /// and verified against the live [`StateHashToken`] under this mutex on both
+    /// reads and writes so stale async hashes can never poison a newer write.
+    ///
+    /// Lock ordering: ALWAYS acquire `state_blake3_cache` BEFORE touching
+    /// `state_generation` (never acquire `state_blake3_cache` while holding a
+    /// `state_generation` DashMap shard guard), and NEVER acquire
+    /// `hosting_cache`, subscription locks, or `disk_tracker` while holding
+    /// `state_blake3_cache`.
+    state_blake3_cache:
+        parking_lot::Mutex<lru::LruCache<ContractInstanceId, (StateHashToken, [u8; 32])>>,
 
     /// Retry queue for contracts whose `EvictContract` could not be
     /// completed at the original eviction time. Maps contract key →
@@ -888,6 +984,16 @@ impl HostingManager {
             )),
             storage: RwLock::new(None),
             state_generation: DashMap::new(),
+            next_state_lifecycle_epoch: AtomicU64::new(1),
+            zero_gen_invalidation_epoch: AtomicU64::new(0),
+            state_blake3_cache: parking_lot::Mutex::new(lru::LruCache::new(
+                const {
+                    match std::num::NonZeroUsize::new(STATE_BLAKE3_CACHE_CAPACITY) {
+                        Some(n) => n,
+                        None => panic!("STATE_BLAKE3_CACHE_CAPACITY must be non-zero"),
+                    }
+                },
+            )),
             pending_reclamation: std::sync::Arc::new(Default::default()),
             phantom_repair: DashMap::new(),
             disk_tracker: RwLock::new(None),
@@ -912,31 +1018,128 @@ impl HostingManager {
     /// callouts in `contract/executor/runtime.rs`.
     pub(crate) fn bump_state_generation(&self, key: &ContractKey) -> u64 {
         use dashmap::mapref::entry::Entry;
-        match self.state_generation.entry(*key) {
+        let mut cache = self.state_blake3_cache.lock();
+        let next = match self.state_generation.entry(*key) {
             Entry::Occupied(mut e) => {
-                let next = e.get().saturating_add(1);
-                *e.get_mut() = next;
+                let next = e.get().0.saturating_add(1);
+                e.get_mut().0 = next;
                 next
             }
             Entry::Vacant(e) => {
-                e.insert(1);
+                let epoch = self
+                    .next_state_lifecycle_epoch
+                    .fetch_add(1, Ordering::AcqRel);
+                e.insert((1, epoch));
                 1
             }
-        }
+        };
+        cache.pop(key.id());
+        next
     }
 
     /// Read the current state-write generation for `key` (0 if never written).
     pub(crate) fn state_generation(&self, key: &ContractKey) -> u64 {
         self.state_generation
             .get(key)
-            .map(|v| *v.value())
+            .map(|v| v.value().0)
             .unwrap_or(0)
+    }
+
+    /// Capture the current monotonic [`StateHashToken`] for `key`.
+    pub(crate) fn state_hash_token(&self, key: &ContractKey) -> StateHashToken {
+        match self.state_generation.get(key) {
+            Some(v) => StateHashToken {
+                write_gen: v.value().0,
+                epoch: v.value().1,
+            },
+            None => StateHashToken {
+                write_gen: 0,
+                epoch: self.zero_gen_invalidation_epoch.load(Ordering::Acquire),
+            },
+        }
     }
 
     /// Remove the generation entry for `key`. Called after a successful disk
     /// reclamation so the map does not grow unbounded.
     pub(crate) fn forget_state_generation(&self, key: &ContractKey) {
+        let mut cache = self.state_blake3_cache.lock();
         self.state_generation.remove(key);
+        self.zero_gen_invalidation_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        cache.pop(key.id());
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `key` if it matches the
+    /// current [`StateHashToken`]. Drops and ignores any stale entry.
+    pub(crate) fn cached_state_blake3(&self, key: &ContractKey) -> Option<[u8; 32]> {
+        let mut cache = self.state_blake3_cache.lock();
+        let live_token = self.state_hash_token(key);
+        let entry = cache.get(key.id()).copied()?;
+        if entry.0 == live_token {
+            Some(entry.1)
+        } else {
+            cache.pop(key.id());
+            None
+        }
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `key` only if both the
+    /// live [`StateHashToken`] and the cached entry match `expected_token`.
+    pub(crate) fn cached_state_blake3_for_token(
+        &self,
+        key: &ContractKey,
+        expected_token: StateHashToken,
+    ) -> Option<[u8; 32]> {
+        let mut cache = self.state_blake3_cache.lock();
+        let live_token = self.state_hash_token(key);
+        if live_token != expected_token {
+            return None;
+        }
+        let entry = cache.get(key.id()).copied()?;
+        if entry.0 == expected_token {
+            Some(entry.1)
+        } else {
+            cache.pop(key.id());
+            None
+        }
+    }
+
+    /// Insert a `blake3` digest for `key` captured at `expected_token`.
+    ///
+    /// No-op if the contract is no longer hosted or in use, or if a concurrent
+    /// state write, eviction, or invalidation moved [`StateHashToken`] past
+    /// `expected_token`.
+    pub(crate) fn cache_state_blake3(
+        &self,
+        key: &ContractKey,
+        expected_token: StateHashToken,
+        hash: [u8; 32],
+    ) {
+        // Check hosting/in-use before taking `state_blake3_cache` so we preserve
+        // strict lock ordering (never nest hosting/subscription locks inside it).
+        if !self.is_hosting_contract(key) && !self.contract_in_use(key) {
+            return;
+        }
+        let mut cache = self.state_blake3_cache.lock();
+        if self.state_hash_token(key) == expected_token {
+            cache.put(*key.id(), (expected_token, hash));
+        }
+    }
+
+    /// Remove any cached `blake3` digest for `key` and advance its hash-cache
+    /// epoch (without mutating `write_gen`), preventing any in-flight async hash
+    /// captured before this invalidation from populating the cache afterward.
+    pub(crate) fn invalidate_state_blake3(&self, key: &ContractKey) {
+        let mut cache = self.state_blake3_cache.lock();
+        if let Some(mut entry) = self.state_generation.get_mut(key) {
+            entry.value_mut().1 = self
+                .next_state_lifecycle_epoch
+                .fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.zero_gen_invalidation_epoch
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        cache.pop(key.id());
     }
 
     /// Update the hosting-cache snapshot of `key`'s state-write generation
@@ -1287,6 +1490,7 @@ impl HostingManager {
     /// is absent. Like [`Self::record_state_write`], calls through even while
     /// unseeded so the per-key buffer stays consistent with the seed.
     pub(crate) fn record_state_removed(&self, key: &ContractKey) {
+        self.invalidate_state_blake3(key);
         if let Some(tracker) = self.disk_tracker.read().as_ref() {
             tracker.record_state_removed(key);
         }
@@ -1634,6 +1838,25 @@ impl HostingManager {
         }
     }
 
+    /// Drop a lingering upstream lease for a zero-subscriber evicted contract
+    /// while `hosting_cache.write()` is held.
+    ///
+    /// Lock order: `hosting_cache` -> `active_subscriptions` shard ->
+    /// (`client_subscriptions` shard, dropped) -> (`downstream_subscribers`
+    /// shard, dropped). Evaluating `!self.contract_in_use(contract)` inside
+    /// `DashMap::remove_if` serializes against concurrent `subscribe` calls on
+    /// the same shard so a subscriber that registered and then subscribed
+    /// cannot lose its lease.
+    fn unsubscribe_if_unused_under_cache_lock(&self, contract: &ContractKey) {
+        if self
+            .active_subscriptions
+            .remove_if(contract, |_, _| !self.contract_in_use(contract))
+            .is_some()
+        {
+            debug!(%contract, "unsubscribe: removed active subscription on eviction");
+        }
+    }
+
     /// Check if we have an active (non-expired) subscription to a contract.
     pub fn is_subscribed(&self, contract: &ContractKey) -> bool {
         self.active_subscriptions
@@ -1833,6 +2056,12 @@ impl HostingManager {
         // live snapshot of `local_client_count`, so a duplicate insert
         // into the set is a no-op and cannot inflate the count.
         let is_new_for_client = entry.clients.insert(client_id);
+        drop(entry);
+        if is_new_for_client {
+            self.hosting_cache
+                .write()
+                .clear_abandonment_by_instance_id(instance_id);
+        }
         debug!(
             contract = %instance_id,
             %client_id,
@@ -1896,11 +2125,15 @@ impl HostingManager {
     /// [`Self::remove_delegate_subscription`]. Not idempotent, deliberately: it
     /// counts holds, and a node holds at most one per `(contract, delegate)`.
     pub(crate) fn add_delegate_subscription(&self, contract: &ContractKey) {
-        let mut entry = self.client_subscriptions.entry(*contract.id()).or_default();
-        entry.delegates += 1;
+        let delegates = {
+            let mut entry = self.client_subscriptions.entry(*contract.id()).or_default();
+            entry.delegates += 1;
+            entry.delegates
+        };
+        self.hosting_cache.write().clear_abandonment(contract);
         debug!(
             contract = %contract,
-            delegates = entry.delegates,
+            delegates,
             "add_delegate_subscription: registered"
         );
     }
@@ -1973,7 +2206,16 @@ impl HostingManager {
                 .active_subscriptions
                 .iter()
                 .find(|entry| *entry.key().id() == instance_id)
-                .map(|entry| *entry.key());
+                .map(|entry| *entry.key())
+                .or_else(|| {
+                    // Fallback for contracts hosted locally without an active
+                    // upstream subscription entry (for example when this node
+                    // is the subscription root), so client disconnect still
+                    // starts a fresh post-abandonment idle TTL.
+                    self.hosting_cache
+                        .read()
+                        .find_key_by_instance_id(&instance_id)
+                });
             if let Some(contract) = contract {
                 // Client disconnect may have just transitioned the contract to
                 // no-longer-in-use. Record abandonment so over-budget eviction
@@ -2025,7 +2267,9 @@ impl HostingManager {
             return AddSubscriberOutcome::Rejected;
         }
         entry.insert(peer, self.time_source.now());
+        drop(entry);
         if is_new {
+            self.hosting_cache.write().clear_abandonment(contract);
             AddSubscriberOutcome::NewAdd
         } else {
             AddSubscriberOutcome::Renewal
@@ -2450,7 +2694,64 @@ impl HostingManager {
     /// not to read `contract_in_use`).
     fn maybe_record_abandonment(&self, contract: &ContractKey) {
         if !self.contract_in_use(contract) {
-            self.hosting_cache.write().record_abandonment(contract);
+            let was_recorded = {
+                let mut cache = self.hosting_cache.write();
+                let had_entry = cache
+                    .get(contract)
+                    .is_some_and(|e| e.abandoned_at.is_none());
+                cache.record_abandonment(contract);
+                if had_entry {
+                    cache.take_access_persist_due(contract, Duration::ZERO);
+                }
+                had_entry
+            };
+            if was_recorded {
+                // Persist fresh `last_access_ms` on abandonment so a restart
+                // shortly after the last subscriber leaves preserves the full
+                // post-abandonment IDLE_CONTRACT_TTL grace window.
+                self.persist_last_access_ms(contract, None, None);
+            }
+        }
+    }
+
+    /// Persist a refreshed `last_access_ms` (and optional `access_type` /
+    /// `local_client_access` flag) into redb `HOSTING_METADATA_TABLE` so
+    /// restarts preserve accurate idle age for local-cache reads, local-client
+    /// accesses, and subscription abandonments.
+    fn persist_last_access_ms(
+        &self,
+        key: &ContractKey,
+        access_type_override: Option<u8>,
+        local_client_access: Option<bool>,
+    ) {
+        if let Some(storage) = self.storage.read().as_ref() {
+            #[cfg(feature = "redb")]
+            {
+                if let Ok(Some(mut metadata)) = storage.get_hosting_metadata(key) {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    metadata.last_access_ms = now_ms;
+                    if let Some(at) = access_type_override {
+                        metadata.access_type = at;
+                    }
+                    if let Some(true) = local_client_access {
+                        metadata.local_client_access = true;
+                    }
+                    if let Err(e) = storage.store_hosting_metadata(key, metadata) {
+                        tracing::warn!(
+                            contract = %key,
+                            error = %e,
+                            "Failed to persist refreshed hosting metadata access timestamp"
+                        );
+                    }
+                }
+            }
+            #[cfg(all(feature = "sqlite", not(feature = "redb")))]
+            {
+                let _ = (key, access_type_override, local_client_access, storage);
+            }
         }
     }
 
@@ -2828,15 +3129,36 @@ impl HostingManager {
         // before the hosting-cache write lock is taken (no nested lock order).
         let (distance, predicted_demand) = self.distance_and_demand(&key);
 
-        let mut result = self.hosting_cache.write().record_access_with_demand(
-            key,
-            size_bytes,
-            access_type,
-            current_generation,
-            predicted_demand,
-            cause,
-            |k: &ContractKey| self.local_and_downstream_counts(k),
-        );
+        let mut result = {
+            let mut cache = self.hosting_cache.write();
+            let result = cache.record_access_with_demand(
+                key,
+                size_bytes,
+                access_type,
+                current_generation,
+                predicted_demand,
+                cause,
+                |k: &ContractKey| self.local_and_downstream_counts(k),
+            );
+            // Hold the hosting_cache write guard across `active_subscriptions.remove_if`
+            // so a concurrent re-host or post-eviction SUBSCRIBE cannot race with
+            // dropping zero-subscriber pre-eviction leases. `evicted_in_use`
+            // victims are torn down separately right after the cache lock drops.
+            if result.evicted_in_use.is_empty() {
+                for (evicted_key, _) in &result.evicted {
+                    self.unsubscribe_if_unused_under_cache_lock(evicted_key);
+                }
+            } else {
+                let in_use_set: HashSet<&ContractKey> = result.evicted_in_use.iter().collect();
+                for (evicted_key, _) in &result.evicted {
+                    if !in_use_set.contains(evicted_key) {
+                        self.unsubscribe_if_unused_under_cache_lock(evicted_key);
+                    }
+                }
+            }
+            drop(cache);
+            result
+        };
 
         // Subscriber-primary eviction (#4642, invariant 3) can now shed a
         // still-in-use contract as a last resort. For each such victim tear down
@@ -3173,48 +3495,65 @@ impl HostingManager {
         self.is_subscribed(contract) || self.has_client_subscriptions(contract.id())
     }
 
+    /// Which of the conditions behind [`Self::is_receiving_updates`] hold, for
+    /// diagnostics. Read-only: [`Self::is_receiving_updates`] does not use it,
+    /// so its behaviour is unchanged. `is_receiving()` on the result agrees with
+    /// it (pinned by `receiving_updates_source_agrees_with_is_receiving_updates`).
+    pub(crate) fn receiving_updates_source(
+        &self,
+        contract: &ContractKey,
+    ) -> ReceivingUpdatesSource {
+        let now = self.time_source.now();
+        let lease = self
+            .active_subscriptions
+            .get(contract)
+            .filter(|lease| lease.expires_at > now)
+            .map(|lease| {
+                (
+                    now.saturating_duration_since(lease.subscribed_since),
+                    lease.expires_at.saturating_duration_since(now),
+                    lease.provisional,
+                )
+            });
+        let (local_clients, local_delegates) = self
+            .client_subscriptions
+            .get(contract.id())
+            .map(|s| (s.clients.len(), s.delegates))
+            .unwrap_or((0, 0));
+        ReceivingUpdatesSource {
+            lease_age: lease.map(|l| l.0),
+            lease_remaining: lease.map(|l| l.1),
+            lease_provisional: lease.is_some_and(|l| l.2),
+            local_clients,
+            local_delegates,
+        }
+    }
+
     /// Mark a contract as accessed by a local client (HTTP/WebSocket).
     ///
     /// Only contracts with this flag get subscription renewal and trusted
     /// local-cache serving. Persists to disk so it survives restarts.
     pub fn mark_local_client_access(&self, key: &ContractKey) {
-        let already_set = self.hosting_cache.read().has_local_client_access(key);
+        let (already_set, persist_due) = {
+            let mut cache = self.hosting_cache.write();
+            let already_set = cache.has_local_client_access(key);
+            cache.mark_local_client_access(key);
+            let persist_due = if !already_set {
+                cache.take_access_persist_due(key, Duration::ZERO);
+                true
+            } else {
+                cache.take_access_persist_due(key, METADATA_ACCESS_PERSIST_INTERVAL)
+            };
+            (already_set, persist_due)
+        };
 
-        // Always refresh the timestamp (keeps the age gate alive) even if
-        // the flag is already set. Only skip disk persistence for the flag.
-        self.hosting_cache.write().mark_local_client_access(key);
-
-        if already_set {
-            return;
+        if persist_due {
+            self.persist_last_access_ms(key, None, Some(true));
         }
 
-        // Persist the updated flag to disk
-        if let Some(storage) = self.storage.read().as_ref() {
-            #[cfg(feature = "redb")]
-            {
-                if let Ok(Some(mut metadata)) = storage.get_hosting_metadata(key) {
-                    metadata.local_client_access = true;
-                    if let Err(e) = storage.store_hosting_metadata(key, metadata) {
-                        tracing::warn!(
-                            contract = %key,
-                            error = %e,
-                            "Failed to persist local_client_access flag"
-                        );
-                    }
-                }
-            }
-            #[cfg(all(feature = "sqlite", not(feature = "redb")))]
-            {
-                // Sqlite persistence is deferred to the next state store call,
-                // which uses MAX() to preserve the flag (see store_hosting_metadata).
-                tracing::trace!(
-                    contract = %key,
-                    "Sqlite local_client_access persistence deferred to state store"
-                );
-            }
+        if !already_set {
+            debug!(%key, "Marked contract as locally accessed by client");
         }
-
-        debug!(%key, "Marked contract as locally accessed by client");
     }
 
     /// Check if a contract was accessed by a local client.
@@ -3259,13 +3598,20 @@ impl HostingManager {
         // takes for network refetches. Read guards are dropped before the cache
         // write lock (no nested lock order), matching `record_contract_access`.
         let (distance, predicted_demand) = self.distance_and_demand(key);
-        let observed_read_rate = self
-            .hosting_cache
-            .write()
-            .touch_with_demand(key, predicted_demand);
+        let (observed_read_rate, persist_due) = {
+            let mut cache = self.hosting_cache.write();
+            let rate = cache.touch_with_demand(key, predicted_demand);
+            let due = cache.take_access_persist_due(key, METADATA_ACCESS_PERSIST_INTERVAL);
+            (rate, due)
+        };
         // Cache lock dropped; train the prior from the observed local-serve rate.
         if let (Some(d), Some(rate)) = (distance, observed_read_rate) {
             self.demand_estimator.write().observe(d, rate);
+        }
+        // Debounced redb persistence of genuine local-cache GET timestamps so
+        // hot locally-read contracts keep accurate idle age across restarts.
+        if persist_due {
+            self.persist_last_access_ms(key, Some(0), None);
         }
     }
 
@@ -3319,18 +3665,48 @@ impl HostingManager {
         &self,
         cost_axes: &[cache::CostAxisPressure],
     ) -> HostingSweepResult {
-        // AtCapacity: the Overflow op-backstop-pierce trigger is intentionally
-        // unwired in production (see cache::MemoryPressure). AtCapacity itself
-        // CAN now shed a subscribed contract as a last resort — see below.
-        //
-        // `local_and_downstream_counts` reads only the subscription DashMaps —
-        // never `hosting_cache` — so calling it from inside the write guard
-        // does not re-enter the lock (same pattern as `record_contract_access`).
+        self.sweep_expired_hosting_with_cost_and_idle(cost_axes, |_| HashSet::new())
+    }
+
+    /// Full periodic hosting sweep:
+    /// 1. Brief read-lock scan of idle zero-subscriber candidates.
+    /// 2. Caller-provided `filter_closer_quorum` evaluated OUTSIDE `hosting_cache`
+    ///    locks (avoiding `O(C_idle * P)` DashMap probes under `hosting_cache.write()`).
+    /// 3. Single atomic `hosting_cache.write()` pass: refresh interest bytes,
+    ///    shed confirmed idle-TTL contracts first, then over-budget eviction,
+    ///    then cost-pressure eviction.
+    pub fn sweep_expired_hosting_with_cost_and_idle<F>(
+        &self,
+        cost_axes: &[cache::CostAxisPressure],
+        filter_closer_quorum: F,
+    ) -> HostingSweepResult
+    where
+        F: FnOnce(&[ContractKey]) -> HashSet<ContractKey>,
+    {
+        // Phase 1: brief read lock to collect idle zero-subscriber candidates.
+        let idle_candidates = {
+            let cache_guard = self.hosting_cache.read();
+            cache_guard
+                .idle_ttl_candidates(&|key: &ContractKey| self.local_and_downstream_counts(key))
+        };
+
+        // Phase 2: evaluate closer-co-host quorum outside `hosting_cache`.
+        let idle_quorum_met = if idle_candidates.is_empty() {
+            HashSet::new()
+        } else {
+            filter_closer_quorum(&idle_candidates)
+        };
+
+        // Phase 3: atomic write lock combining confirmed idle-TTL, over-budget,
+        // and cost-pressure eviction, plus zero-subscriber lease cleanup so no
+        // post-lock re-host or SUBSCRIBE can race with dropping pre-eviction
+        // leases.
         let evicted = {
             let mut cache_guard = self.hosting_cache.write();
-            let mut evicted = cache_guard.sweep_expired(
+            let mut evicted = cache_guard.sweep_expired_with_idle_confirmed(
                 |key| self.local_and_downstream_counts(key),
                 cache::MemoryPressure::AtCapacity,
+                &idle_quorum_met,
             );
             if !cost_axes.is_empty() {
                 evicted.extend(cache_guard.evict_cost_pressure(
@@ -3338,6 +3714,15 @@ impl HostingManager {
                     cost_axes,
                 ));
             }
+            // Hold the hosting_cache write guard across `active_subscriptions.remove_if`
+            // so a concurrent re-host or post-eviction SUBSCRIBE cannot race with
+            // dropping zero-subscriber pre-eviction leases.
+            for e in &evicted {
+                if !e.was_in_use {
+                    self.unsubscribe_if_unused_under_cache_lock(&e.key);
+                }
+            }
+            drop(cache_guard);
             evicted
         };
 
@@ -3359,10 +3744,14 @@ impl HostingManager {
             })
             .collect();
 
-        // Clean up persisted metadata for expired contracts
+        // Clean up persisted metadata for expired contracts, skipping any key
+        // concurrently re-hosted after `hosting_cache.write()` was dropped.
         if !expired.is_empty() {
             if let Some(storage) = self.storage.read().as_ref() {
                 for (expired_key, _generation) in &expired {
+                    if self.is_hosting_contract(expired_key) {
+                        continue;
+                    }
                     #[cfg(feature = "redb")]
                     {
                         if let Err(e) = storage.remove_hosting_metadata(expired_key) {
@@ -5041,6 +5430,42 @@ mod tests {
         // Add active subscription — now is_receiving_updates should be true
         manager.subscribe(contract);
         assert!(manager.is_receiving_updates(&contract));
+    }
+
+    /// `receiving_updates_source` is a diagnostic view of `is_receiving_updates`
+    /// and must agree with it in every state.
+    #[test]
+    fn receiving_updates_source_agrees_with_is_receiving_updates() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let contract = make_contract_key(1);
+        let check = |m: &HostingManager, label: &str| {
+            let src = m.receiving_updates_source(&contract);
+            assert_eq!(
+                src.is_receiving(),
+                m.is_receiving_updates(&contract),
+                "{label}"
+            );
+            src
+        };
+        assert_eq!(check(&manager, "idle").label(), "none");
+        manager.record_contract_access(contract, 1000, AccessType::Put, HostingCause::Other);
+        assert_eq!(check(&manager, "cache only").label(), "none");
+        manager.subscribe(contract);
+        let src = check(&manager, "lease");
+        assert_eq!(src.label(), "subscription_lease");
+        assert!(src.lease_age.is_some() && src.lease_remaining.is_some());
+        let client_id = crate::client_events::ClientId::next();
+        manager.add_client_subscription(contract.id(), client_id);
+        assert_eq!(
+            check(&manager, "both").label(),
+            "lease_and_local_subscription"
+        );
+        let other = make_contract_key(2);
+        manager.add_client_subscription(other.id(), crate::client_events::ClientId::next());
+        let src = manager.receiving_updates_source(&other);
+        assert_eq!(src.label(), "local_subscription");
+        assert_eq!(src.local_clients, 1);
+        assert!(manager.is_receiving_updates(&other));
     }
 
     /// Regression test for #3340: is_receiving_updates with client subscriptions.
@@ -7363,6 +7788,199 @@ mod tests {
         );
     }
 
+    #[test]
+    fn zero_subscriber_insert_eviction_drops_upstream_lease() {
+        for access_type in [AccessType::Get, AccessType::Put] {
+            let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+            {
+                let mut cache = manager.hosting_cache.write();
+                *cache = cache::HostingCache::new(
+                    200,
+                    std::sync::Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                );
+            }
+
+            let victim = make_contract_key(10);
+            let pinned = make_contract_key(11);
+            let trigger = make_contract_key(12);
+
+            // Victim has a live upstream lease but zero local/downstream subscribers.
+            manager.record_contract_access(victim, 100, AccessType::Put, HostingCause::Other);
+            manager.subscribe(victim);
+            assert!(manager.is_hosting_contract(&victim));
+            assert!(!manager.contract_in_use(&victim));
+            assert!(manager.is_subscribed(&victim));
+            assert!(manager.is_receiving_updates(&victim));
+
+            // Pinned sibling has a local client subscription and an upstream lease.
+            let client = crate::client_events::ClientId::next();
+            manager.record_contract_access(pinned, 100, AccessType::Get, HostingCause::Other);
+            manager.add_client_subscription(pinned.id(), client);
+            manager.subscribe(pinned);
+
+            // Insert trigger over budget: zero-subscriber victim is evicted, pinned stays.
+            let result =
+                manager.record_contract_access(trigger, 100, access_type, HostingCause::Other);
+            assert!(
+                result.evicted.iter().any(|(k, _)| *k == victim),
+                "{access_type:?}: expected zero-subscriber victim to be evicted, got {:?}",
+                result.evicted
+            );
+            assert!(
+                result.evicted_in_use.is_empty(),
+                "{access_type:?}: zero-subscriber victim must not be marked evicted_in_use"
+            );
+            assert!(
+                !manager.is_hosting_contract(&victim),
+                "{access_type:?}: evicted victim must leave the hosting cache"
+            );
+            assert!(
+                !manager.is_subscribed(&victim),
+                "{access_type:?}: insert eviction must drop the victim's upstream lease immediately"
+            );
+            assert!(
+                !manager.is_receiving_updates(&victim),
+                "{access_type:?}: evicted zero-subscriber victim must stop reporting is_receiving_updates"
+            );
+            assert!(
+                manager.is_hosting_contract(&pinned) && manager.is_subscribed(&pinned),
+                "{access_type:?}: surviving in-use contract must keep its lease"
+            );
+        }
+
+        // Sweep eviction of a zero-subscriber leased contract must also drop its
+        // upstream lease inside HostingManager without waiting for caller cleanup.
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        {
+            let mut cache = manager.hosting_cache.write();
+            *cache = cache::HostingCache::new(
+                200,
+                std::sync::Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            );
+        }
+        let victim = make_contract_key(20);
+        let survivor = make_contract_key(21);
+        let client = crate::client_events::ClientId::next();
+        manager.record_contract_access(victim, 100, AccessType::Put, HostingCause::Other);
+        manager.subscribe(victim);
+        manager.record_contract_access(survivor, 100, AccessType::Get, HostingCause::Other);
+        manager.add_client_subscription(survivor.id(), client);
+        manager.subscribe(survivor);
+        // Push over budget via state write growth so sweep_expired_hosting_with_cost_and_idle evicts victim.
+        manager.refresh_cache_after_write(&survivor, 1, 150);
+
+        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], |_| HashSet::new());
+        assert!(
+            swept.expired.iter().any(|(k, _)| *k == victim),
+            "sweep must evict zero-subscriber victim, got {:?}",
+            swept.expired
+        );
+        assert!(
+            swept.evicted_in_use_teardown.is_empty(),
+            "zero-subscriber sweep victim must take the zero-subscriber lease-drop path, not \
+             teardown_evicted_in_use_contract"
+        );
+        assert!(
+            !manager.is_hosting_contract(&victim),
+            "sweep-evicted victim must leave the hosting cache"
+        );
+        assert!(
+            !manager.is_subscribed(&victim),
+            "sweep eviction must drop the victim's upstream lease immediately"
+        );
+        assert!(
+            !manager.is_receiving_updates(&victim),
+            "sweep-evicted zero-subscriber victim must stop reporting is_receiving_updates"
+        );
+        assert!(
+            manager.is_hosting_contract(&survivor) && manager.is_subscribed(&survivor),
+            "surviving in-use contract must keep its lease after sweep"
+        );
+    }
+
+    #[test]
+    fn eviction_lease_drop_preserves_rehosted_or_in_use_contracts() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        {
+            let mut cache = manager.hosting_cache.write();
+            *cache = cache::HostingCache::new(
+                200,
+                std::sync::Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            );
+        }
+
+        // (1) Unhosted contract with a local WebSocket client subscriber:
+        // atomic `remove_if` guard preserves its lease.
+        let client_in_use = make_contract_key(31);
+        let client = crate::client_events::ClientId::next();
+        manager.add_client_subscription(client_in_use.id(), client);
+        manager.subscribe(client_in_use);
+        assert!(!manager.is_hosting_contract(&client_in_use));
+        assert!(manager.contract_in_use(&client_in_use));
+        manager.unsubscribe_if_unused_under_cache_lock(&client_in_use);
+        assert!(
+            manager.is_subscribed(&client_in_use),
+            "a client-subscribed contract must keep its upstream lease"
+        );
+
+        // (2) Unhosted contract with a delegate subscriber (#4669):
+        // atomic `remove_if` guard preserves its lease.
+        let delegate_in_use = make_contract_key(32);
+        manager.add_delegate_subscription(&delegate_in_use);
+        manager.subscribe(delegate_in_use);
+        assert!(!manager.is_hosting_contract(&delegate_in_use));
+        assert!(manager.contract_in_use(&delegate_in_use));
+        manager.unsubscribe_if_unused_under_cache_lock(&delegate_in_use);
+        assert!(
+            manager.is_subscribed(&delegate_in_use),
+            "a delegate-subscribed contract must keep its upstream lease"
+        );
+
+        // (3) Unhosted contract with a downstream subscriber:
+        // atomic `remove_if` guard preserves its lease.
+        let downstream_in_use = make_contract_key(33);
+        let peer = crate::ring::interest::PeerKey(
+            crate::transport::TransportPublicKey::from_bytes([8u8; 32]),
+        );
+        assert!(!matches!(
+            manager.add_downstream_subscriber(&downstream_in_use, peer),
+            AddSubscriberOutcome::Rejected
+        ));
+        manager.subscribe(downstream_in_use);
+        assert!(!manager.is_hosting_contract(&downstream_in_use));
+        assert!(manager.contract_in_use(&downstream_in_use));
+        manager.unsubscribe_if_unused_under_cache_lock(&downstream_in_use);
+        assert!(
+            manager.is_subscribed(&downstream_in_use),
+            "a downstream-subscribed contract must keep its upstream lease"
+        );
+
+        // (4) Evicted zero-subscriber contract: drops its lease.
+        let evicted_unused = make_contract_key(34);
+        manager.subscribe(evicted_unused);
+        assert!(!manager.is_hosting_contract(&evicted_unused));
+        assert!(!manager.contract_in_use(&evicted_unused));
+        manager.unsubscribe_if_unused_under_cache_lock(&evicted_unused);
+        assert!(
+            !manager.is_subscribed(&evicted_unused),
+            "an evicted zero-subscriber contract must lose its upstream lease"
+        );
+
+        // (5) Re-hosted zero-subscriber contract: once re-hosted, an unrelated
+        // non-evicting access or sweep leaves its lease intact.
+        let rehosted = make_contract_key(35);
+        manager.record_contract_access(rehosted, 100, AccessType::Put, HostingCause::Other);
+        manager.subscribe(rehosted);
+        assert!(manager.is_hosting_contract(&rehosted));
+        assert!(!manager.contract_in_use(&rehosted));
+        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], |_| HashSet::new());
+        assert!(swept.expired.is_empty());
+        assert!(
+            manager.is_hosting_contract(&rehosted) && manager.is_subscribed(&rehosted),
+            "a hosted contract that is not evicted must keep its upstream lease"
+        );
+    }
+
     /// #4669: a delegate subscription is a LOCAL subscription, counted exactly
     /// like a WebSocket client's by every reader of local demand: the
     /// in-use gate, the eviction key, the in-use set, renewal, the
@@ -9534,6 +10152,146 @@ mod restore_code_hash_repair_tests {
             restored.code_hash(),
             &CodeHash::new(REAL_CODE_HASH),
             "an unresolvable instance must keep its persisted hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn touch_mark_local_and_abandonment_persist_refreshed_last_access_ms() {
+        let dir = crate::util::tests::get_temp_dir();
+        let storage = crate::contract::storages::Storage::new(dir.path())
+            .await
+            .expect("open storage");
+        let time = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(10_000_000, std::sync::Arc::new(time.clone()));
+        manager.set_storage(storage.clone());
+
+        let key = ContractKey::from_id_and_code(instance(), CodeHash::new(REAL_CODE_HASH));
+        // Seed an old persisted timestamp (>24h ago) and reload it.
+        let old_ms = 1_000u64;
+        storage
+            .store_hosting_metadata(
+                &key,
+                crate::contract::storages::HostingMetadata::new(
+                    old_ms,
+                    1,
+                    256,
+                    REAL_CODE_HASH,
+                    false,
+                ),
+            )
+            .expect("seed old metadata");
+        manager
+            .load_from_storage(&storage, |_| None)
+            .expect("load persisted entry");
+
+        // 1. Local-cache GET (`touch_hosting`) persists a fresh `last_access_ms`
+        //    and sets `access_type = 0` (Get).
+        manager.touch_hosting(&key);
+        let after_touch = storage
+            .get_hosting_metadata(&key)
+            .expect("read after touch")
+            .expect("row present");
+        assert!(
+            after_touch.last_access_ms > old_ms,
+            "touch_hosting must persist refreshed last_access_ms"
+        );
+        assert_eq!(after_touch.access_type, 0);
+
+        // 2. Re-seed an old timestamp, advance past METADATA_ACCESS_PERSIST_INTERVAL,
+        //    and verify `mark_local_client_access` refreshes `last_access_ms` even
+        //    on repeat calls after `local_client_access` is already true.
+        manager.mark_local_client_access(&key);
+        storage
+            .store_hosting_metadata(
+                &key,
+                crate::contract::storages::HostingMetadata::new(
+                    old_ms,
+                    0,
+                    256,
+                    REAL_CODE_HASH,
+                    true,
+                ),
+            )
+            .expect("re-seed old metadata");
+        time.advance_time(super::METADATA_ACCESS_PERSIST_INTERVAL);
+        manager.mark_local_client_access(&key);
+        let after_local = storage
+            .get_hosting_metadata(&key)
+            .expect("read after repeat mark_local_client_access")
+            .expect("row present");
+        assert!(
+            after_local.last_access_ms > old_ms,
+            "repeat mark_local_client_access after interval must refresh last_access_ms"
+        );
+        assert!(after_local.local_client_access);
+
+        // 3. Re-subscription clears `abandoned_at`, and root-hosted local-client
+        //    disconnect (no `active_subscriptions` row) records abandonment AND
+        //    persists refreshed `last_access_ms`.
+        let client_id = crate::client_events::ClientId::next();
+        manager.add_client_subscription(key.id(), client_id);
+        storage
+            .store_hosting_metadata(
+                &key,
+                crate::contract::storages::HostingMetadata::new(
+                    old_ms,
+                    0,
+                    256,
+                    REAL_CODE_HASH,
+                    true,
+                ),
+            )
+            .expect("re-seed old metadata before disconnect");
+        time.advance_time(std::time::Duration::from_secs(3600));
+        let disconnect = manager.remove_client_from_all_subscriptions(client_id);
+        assert_eq!(
+            disconnect.affected_contracts,
+            vec![key],
+            "root-hosted contract without active_subscriptions must still resolve via hosting_cache"
+        );
+        let first_abandoned = manager
+            .hosting_cache
+            .read()
+            .get(&key)
+            .expect("still hosted")
+            .abandoned_at;
+        assert!(first_abandoned.is_some());
+        let after_abandon = storage
+            .get_hosting_metadata(&key)
+            .expect("read after abandonment")
+            .expect("row present");
+        assert!(
+            after_abandon.last_access_ms > old_ms,
+            "abandonment must persist fresh last_access_ms"
+        );
+
+        // Re-subscribing via a downstream peer clears `abandoned_at`, so a later
+        // departure stamps a fresh `abandoned_at` instead of reusing the old one.
+        let peer =
+            crate::ring::PeerKey::from(crate::transport::TransportPublicKey::from_bytes([9u8; 32]));
+        let _ = manager.add_downstream_subscriber(&key, peer.clone());
+        assert!(
+            manager
+                .hosting_cache
+                .read()
+                .get(&key)
+                .expect("still hosted")
+                .abandoned_at
+                .is_none(),
+            "re-subscription must clear abandoned_at"
+        );
+        time.advance_time(std::time::Duration::from_secs(7200));
+        manager.remove_downstream_subscriber(&key, &peer);
+        let second_abandoned = manager
+            .hosting_cache
+            .read()
+            .get(&key)
+            .expect("still hosted")
+            .abandoned_at;
+        assert!(
+            second_abandoned > first_abandoned,
+            "subsequent abandonment must stamp a fresh abandoned_at"
         );
     }
 }

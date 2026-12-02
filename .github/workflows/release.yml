@@ -270,11 +270,14 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.validate.outputs.version }}
           RELEASE_LIVE: ${{ steps.mode.outputs.live }}
+          # The ship commit's policy and manifest, not the dispatch ref's.
+          SHIP_POLICY: ${{ steps.ship.outputs.ship_policy }}
+          SHIP_CARGO_TOML: ${{ steps.ship.outputs.ship_cargo_toml }}
           # Read-only: the check asks the GitHub API whether a release is
           # published, and the anonymous limit is shared by the runner's
           # address. The workflow token is enough to read; nothing here writes.
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/check_quic_data_ramp_t0.sh --version "$RELEASE_VERSION" --live "$RELEASE_LIVE"
+        run: bash scripts/check_quic_data_ramp_t0.sh --version "$RELEASE_VERSION" --live "$RELEASE_LIVE" --policy "$SHIP_POLICY" --cargo-toml "$SHIP_CARGO_TOML"
 
   # Runs in BOTH modes: the bump is computed and committed locally either way.
   # Only a live run pushes it (#5936: a dry run used to push, open a PR and
@@ -343,7 +346,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       - name: Update Cargo.lock
         # apps/freenet-ping is a separate nested workspace with its own
@@ -497,7 +500,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       - name: Verify freenet packages cleanly (dry run)
         run: |
@@ -653,7 +656,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       # No CARGO_REGISTRY_TOKEN here on purpose: a dry run does not upload, and
       # this job must not be able to publish even by accident. The real publish

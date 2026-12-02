@@ -28,6 +28,45 @@ pub(crate) enum ValidateOverride {
     /// the calling thread until then, the way a long contract WASM call holds
     /// the contract loop.
     Block(std::sync::Arc<BlockingGate>),
+    /// Return `RequestRelated(ids)` while no related state is populated; once
+    /// populated, `Valid` exactly when `valid` holds for the bytes of the first
+    /// populated related state, else `Invalid`. Models a contract whose
+    /// validity depends on another contract's state.
+    ValidWhenRelated {
+        ids: Vec<ContractInstanceId>,
+        valid: fn(&[u8]) -> bool,
+    },
+    /// Like `RequestRelated(ids)`, additionally recording how many related
+    /// states each `validate_state` call was given.
+    RequestRelatedRecording {
+        ids: Vec<ContractInstanceId>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    },
+    /// The host's compute deadline fires during `validate_state`
+    /// (`ContractExecError::MaxComputeTimeExceeded`) for states the predicate
+    /// accepts; other states are `Valid`.
+    HostTimeoutWhen(fn(&[u8]) -> bool),
+    /// The guest's `validate_state` returns an error (a deserialization
+    /// failure) for states the predicate accepts; other states are `Valid`.
+    GuestErrorWhen(fn(&[u8]) -> bool),
+    /// Like `ValidWhenRelated`, but `valid` also sees the state being
+    /// validated: `Valid` exactly when `valid(state, first related state)`.
+    ValidWhenStateAndRelated {
+        ids: Vec<ContractInstanceId>,
+        valid: fn(&[u8], &[u8]) -> bool,
+    },
+    /// `validate_state` fails with `error()` for states the predicate accepts;
+    /// other states are `Valid`.
+    ErrorWhen {
+        when: fn(&[u8]) -> bool,
+        error: fn() -> crate::wasm_runtime::ContractError,
+    },
+    /// `RequestRelated(ids)` while no related state is populated; once one is,
+    /// `validate_state` fails with `error()`.
+    RequestRelatedThenError {
+        ids: Vec<ContractInstanceId>,
+        error: fn() -> crate::wasm_runtime::ContractError,
+    },
 }
 
 /// A synchronous gate for [`ValidateOverride::Block`].
@@ -174,6 +213,28 @@ pub(crate) mod sim_hooks {
         std::sync::Mutex::new(None);
     static NONCE: AtomicU64 = AtomicU64::new(1);
 
+    /// Contracts whose `validate_state` asks for one related contract and is
+    /// `Valid` once that contract's (non-empty) state is supplied. Keyed by the
+    /// contract's instance id, so a test arms it with ids no other simulation
+    /// in the process uses.
+    pub(crate) static RELATED_REQUIREMENTS: std::sync::Mutex<
+        Option<HashMap<ContractInstanceId, ContractInstanceId>>,
+    > = std::sync::Mutex::new(None);
+
+    /// The `validate_state` override for `key` if a test armed one.
+    pub(crate) fn related_requirement(key: &ContractInstanceId) -> Option<ValidateOverride> {
+        let related = RELATED_REQUIREMENTS
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .get(key)
+            .copied()?;
+        Some(ValidateOverride::ValidWhenRelated {
+            ids: vec![related],
+            valid: |bytes| !bytes.is_empty(),
+        })
+    }
+
     /// Count the call and return the non-settling override for `key` if the
     /// hook selects it. A no-op (one atomic load) while disarmed.
     pub(crate) fn on_update_state(key: &ContractInstanceId) -> Option<UpdateOverride> {
@@ -202,6 +263,9 @@ pub(crate) struct MockWasmRuntime {
     /// Per-contract update_state overrides for testing the
     /// `requires(missing)` fetch-and-retry path.
     pub(crate) update_overrides: HashMap<ContractInstanceId, UpdateOverride>,
+    /// Contracts that declare `__frnt__update_validates` (see
+    /// `ContractRuntimeInterface::update_validates`).
+    pub(crate) update_validates_ids: std::collections::HashSet<ContractInstanceId>,
     /// Scripted delegate runs (#5544). Each `execute_delegate_request` pops the
     /// next entry; an exhausted script returns no messages, which the caller
     /// reads as "the delegate is done".
@@ -493,6 +557,10 @@ fn inbound_kind(msg: &InboundDelegateMsg<'_>) -> &'static str {
 }
 
 impl ContractRuntimeInterface for MockWasmRuntime {
+    fn update_validates(&mut self, key: &ContractKey, _parameters: &Parameters<'_>) -> bool {
+        self.update_validates_ids.contains(key.id())
+    }
+
     fn validate_state(
         &mut self,
         key: &ContractKey,
@@ -501,7 +569,10 @@ impl ContractRuntimeInterface for MockWasmRuntime {
         related: &RelatedContracts<'_>,
     ) -> crate::wasm_runtime::RuntimeResult<ValidateResult> {
         let instance_id = key.id();
-        if let Some(override_behavior) = self.validate_overrides.get(instance_id).cloned() {
+        let armed = self.validate_overrides.get(instance_id).cloned();
+        #[cfg(any(test, feature = "testing"))]
+        let armed = armed.or_else(|| sim_hooks::related_requirement(instance_id));
+        if let Some(override_behavior) = armed {
             return Ok(match override_behavior {
                 ValidateOverride::RequestRelated(ids) => {
                     // First call (related empty) → RequestRelated.
@@ -536,6 +607,71 @@ impl ContractRuntimeInterface for MockWasmRuntime {
                 ValidateOverride::Block(gate) => {
                     gate.wait();
                     ValidateResult::Valid
+                }
+                ValidateOverride::ValidWhenRelated { ids, valid } => {
+                    let owned = related.clone().into_owned();
+                    let first = owned.states().find_map(|(_, s)| s.as_ref());
+                    match first {
+                        None => ValidateResult::RequestRelated(ids),
+                        Some(s) if valid(s.as_ref()) => ValidateResult::Valid,
+                        Some(_) => ValidateResult::Invalid,
+                    }
+                }
+                ValidateOverride::RequestRelatedRecording { ids, seen } => {
+                    let owned = related.clone().into_owned();
+                    let n = owned.states().filter(|(_, s)| s.is_some()).count();
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                    if n > 0 {
+                        ValidateResult::Valid
+                    } else {
+                        ValidateResult::RequestRelated(ids)
+                    }
+                }
+                ValidateOverride::ValidWhenStateAndRelated { ids, valid } => {
+                    let owned = related.clone().into_owned();
+                    let first = owned.states().find_map(|(_, s)| s.as_ref());
+                    match first {
+                        None => ValidateResult::RequestRelated(ids),
+                        Some(r) if valid(_state.as_ref(), r.as_ref()) => ValidateResult::Valid,
+                        Some(_) => ValidateResult::Invalid,
+                    }
+                }
+                ValidateOverride::ErrorWhen { when, error } => {
+                    if !when(_state.as_ref()) {
+                        return Ok(ValidateResult::Valid);
+                    }
+                    return Err(error());
+                }
+                ValidateOverride::RequestRelatedThenError { ids, error } => {
+                    let populated = related
+                        .clone()
+                        .into_owned()
+                        .states()
+                        .any(|(_, s)| s.is_some());
+                    if populated {
+                        return Err(error());
+                    }
+                    ValidateResult::RequestRelated(ids)
+                }
+                ValidateOverride::HostTimeoutWhen(when) => {
+                    if !when(_state.as_ref()) {
+                        return Ok(ValidateResult::Valid);
+                    }
+                    return Err(crate::wasm_runtime::ContractError::from(
+                        crate::wasm_runtime::ContractExecError::MaxComputeTimeExceeded,
+                    ));
+                }
+                ValidateOverride::GuestErrorWhen(when) => {
+                    if !when(_state.as_ref()) {
+                        return Ok(ValidateResult::Valid);
+                    }
+                    return Err(crate::wasm_runtime::ContractError::from(
+                        crate::wasm_runtime::ContractExecError::ContractError(
+                            freenet_stdlib::prelude::ContractError::Deser(
+                                "mock validate_state deserialization failure".into(),
+                            ),
+                        ),
+                    ));
                 }
             });
         }
@@ -812,6 +948,13 @@ impl ContractStoreBridge for MockWasmRuntime {
         self.contract_store.code_blob_stored(code_hash)
     }
 
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        self.contract_store.fetch_code_by_hash(code_hash)
+    }
+
     fn store_contract(&mut self, contract: ContractContainer) -> Result<(), anyhow::Error> {
         self.contract_store.store_contract(contract)
     }
@@ -1012,6 +1155,13 @@ impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
         self.op_manager.clone()
     }
 
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        self.runtime.fetch_code_by_hash(code_hash)
+    }
+
     async fn fetch_contract(
         &mut self,
         key: ContractKey,
@@ -1186,6 +1336,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: contract_store.unwrap_or_default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),
             delegate_contexts: DelegateContexts::default(),
@@ -1228,6 +1379,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: InMemoryContractStore::default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),
             delegate_contexts: DelegateContexts::default(),
@@ -1262,6 +1414,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: InMemoryContractStore::default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),
             delegate_contexts: DelegateContexts::default(),

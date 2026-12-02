@@ -210,8 +210,9 @@ pub(crate) fn nn_lattice_enabled() -> bool {
 /// lattice (mechanisms 1-4) activates. Below this floor the feature disables
 /// itself. Anchored to [`Ring::DEFAULT_MIN_CONNECTIONS`].
 ///
-/// This is keyed on the `max_connections` a node is built with (200 by
-/// default in production via `DEFAULT_MAX_CONNECTIONS`), NOT the live
+/// This is keyed on the `max_connections` a node is built with (64 by
+/// default for regular peers via `DEFAULT_MAX_CONNECTIONS`, 200 for gateways
+/// via `DEFAULT_GATEWAY_MAX_CONNECTIONS`), NOT the live
 /// connection count. While a node may carry QUIC data, that limit is lowered
 /// to the QUIC connection cap (`NetworkApiConfig::connection_limit`), but never
 /// below min-number-of-connections (default 25, this floor), so on defaults
@@ -490,6 +491,16 @@ impl PeerHealthTracker {
     }
 }
 
+/// Result of [`ConnectionManager::apply_observed_address`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservedAddrOutcome {
+    /// A private observation was refused because a public address is held.
+    Ignored,
+    /// `own_addr` was replaced. `location_changed` is false when the ring
+    /// location was left as it was (configured, or already set).
+    Applied { location_changed: bool },
+}
+
 #[derive(Clone)]
 pub(crate) struct ConnectionManager {
     /// Pending connection reservations, keyed by socket address.
@@ -508,6 +519,13 @@ pub(crate) struct ConnectionManager {
     own_location: Arc<AtomicU64>,
     /// Our own socket address, set once we know it (e.g., from gateway observation).
     own_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Mirror of `own_addr` that telemetry emitters read at emit time (see
+    /// `TelemetryPeerId`). Written under the `own_addr` lock at every write of
+    /// `own_addr`. Per node, shared with that node's `NodeConfig`.
+    telemetry_learned_addr: crate::tracing::telemetry::TelemetryAddrCell,
+    /// Whether `own_location` was set from an observed address, as opposed to
+    /// configuration (#6378).
+    location_from_observation: Arc<std::sync::atomic::AtomicBool>,
     is_gateway: bool,
     /// Test-only override for the placement-migration version floor. `None` in
     /// production (the real `SUBSCRIBE_HINT_MIN_VERSION` applies); `Some(floor)`
@@ -568,7 +586,7 @@ pub(crate) struct ConnectionManager {
     /// the floor (`NodeConfig::quic_native_floor_override` or the production
     /// one) and the simulation's pre-floor decoder mode.
     native_wire: crate::operations::connect::native::NativeWire,
-    /// This node's QUIC-native connect state: readiness and demotion.
+    /// This node's QUIC-native connect state: readiness.
     native_connect: Arc<crate::operations::connect::native::NativeConnectState>,
     /// Version-gate refusal counters (#5156). Both `supports_hash_first_summaries`
     /// and `supports_summary_first_put` fail closed to the full-bytes fallback
@@ -594,6 +612,21 @@ pub(crate) struct ConnectionManager {
     /// BEHAVIOUR, not just an encoding — so a sim opts in explicitly via
     /// `SimNetwork::enable_broadcast_target_list`. See `NodeConfig`.
     broadcast_target_list_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the digest-first anti-entropy version floor
+    /// (#5157). `None` in production (`ANTI_ENTROPY_DIGEST_MIN_VERSION`).
+    anti_entropy_digest_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the hash-before-stream version floor. `None` in
+    /// production (`HASH_BEFORE_STREAM_MIN_VERSION`).
+    hash_before_stream_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the code-hash-first GET/PUT version floor. `None`
+    /// in production (`CODE_HASH_FIRST_MIN_VERSION`).
+    code_hash_first_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the Plumtree broadcast-tree version floor. `None`
+    /// in production (`PLUMTREE_MIN_VERSION`).
+    plumtree_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the streamed large broadcast delta version floor.
+    /// `None` in production (`STREAM_DELTA_MIN_VERSION`).
+    stream_delta_floor_override: Option<(u8, u8, u16)>,
     /// Rotating start offset for the per-new-peer migration scan. The scan
     /// examines at most `MIGRATION_SCAN_CAP_PER_NEW_PEER` hosted contracts per
     /// event; advancing this cursor each event makes successive events cover
@@ -609,6 +642,10 @@ pub(crate) struct ConnectionManager {
     /// the bridge's `ConnectionMap::insert` / `remove`, the only ways that
     /// map's keys change, so it holds exactly those keys; bounded by it.
     open_transports: Arc<dashmap::DashSet<SocketAddr>>,
+    /// Configured remote gateway addresses (excluding this node's own public
+    /// key). Used by `apply_observed_address` to reject peer-reported external
+    /// addresses that collide with a configured remote gateway.
+    remote_gateway_addrs: Arc<HashSet<SocketAddr>>,
     transient_in_use: Arc<AtomicUsize>,
     transient_budget: usize,
     /// Transient entries per source (IPv4 address or IPv6 /64), each at most
@@ -713,12 +750,13 @@ impl ConnectionManager {
 
         let max_connections = if let Some(v) = config.max_number_conn {
             v
+        } else if config.is_gateway {
+            // Gateways keep a higher connection cap (200) for bootstrap and
+            // routing diversity while regular peers stay in the small-world
+            // degree range (64).
+            Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS.max(min_connections)
         } else {
-            // Previously gateways were hardcoded to 20 here, which artificially capped
-            // them at ~19 ring peers and contributed to CONNECT exclusion death spirals.
-            // Gateways now use the same default (200) as regular peers since they need
-            // MORE connections for routing diversity, not fewer.
-            Ring::DEFAULT_MAX_CONNECTIONS
+            Ring::DEFAULT_MAX_CONNECTIONS.max(min_connections)
         };
 
         let max_upstream_bandwidth = if let Some(v) = config.max_upstream_bandwidth {
@@ -771,6 +809,8 @@ impl ConnectionManager {
         // Set after init (rather than threading through init's many call sites):
         // None for all the test-helper constructions, Some(floor) only when a
         // sim opted into the migration cascade.
+        cm.telemetry_learned_addr = config.telemetry_learned_addr.clone();
+        *cm.telemetry_learned_addr.write() = config.own_addr;
         cm.subscribe_hint_floor_override = config.subscribe_hint_floor_override;
         cm.summary_first_put_floor_override = config.summary_first_put_floor_override;
         cm.hash_first_summaries_floor_override = config.hash_first_summaries_floor_override;
@@ -792,7 +832,22 @@ impl ConnectionManager {
                 .filter_map(crate::node::InitPeerNode::native_addr),
         );
         cm.native_connect = Arc::new(native_connect);
+        let own_pub_key = config.key_pair.public();
+        cm.remote_gateway_addrs = Arc::new(
+            config
+                .gateways
+                .iter()
+                .filter(|gw| &gw.peer_key_location().pub_key != own_pub_key)
+                .filter_map(|gw| gw.peer_key_location().socket_addr())
+                .map(crate::transport::normalize_mapped_addr)
+                .collect(),
+        );
         cm.broadcast_target_list_floor_override = config.broadcast_target_list_floor_override;
+        cm.anti_entropy_digest_floor_override = config.anti_entropy_digest_floor_override;
+        cm.hash_before_stream_floor_override = config.hash_before_stream_floor_override;
+        cm.code_hash_first_floor_override = config.code_hash_first_floor_override;
+        cm.plumtree_floor_override = config.plumtree_floor_override;
+        cm.stream_delta_floor_override = config.stream_delta_floor_override;
         cm
     }
 
@@ -823,6 +878,8 @@ impl ConnectionManager {
             topology_manager,
             own_location: own_location.into(),
             own_addr: Arc::new(Mutex::new(own_addr)),
+            telemetry_learned_addr: Arc::new(parking_lot::RwLock::new(own_addr)),
+            location_from_observation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_gateway,
             // Default off; `new(config)` overrides from config after init.
             subscribe_hint_floor_override: None,
@@ -839,9 +896,15 @@ impl ConnectionManager {
             summary_first_put_declined_unknown_version: Arc::new(AtomicU64::new(0)),
             summary_first_put_declined_pre_floor: Arc::new(AtomicU64::new(0)),
             broadcast_target_list_floor_override: None,
+            anti_entropy_digest_floor_override: None,
+            hash_before_stream_floor_override: None,
+            code_hash_first_floor_override: None,
+            plumtree_floor_override: None,
+            stream_delta_floor_override: None,
             migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
             transient_connections: Arc::new(DashMap::new()),
             open_transports: Arc::new(dashmap::DashSet::new()),
+            remote_gateway_addrs: Arc::new(HashSet::new()),
             transient_in_use: Arc::new(AtomicUsize::new(0)),
             transient_budget,
             transient_per_source: Arc::new(DashMap::new()),
@@ -1926,6 +1989,62 @@ impl ConnectionManager {
         crate::node::version_supports_broadcast_target_list(self.remote_version(addr), floor)
     }
 
+    /// Whether the peer at `addr` supports digest-first `NeighborHosting` and
+    /// `Interests` heartbeat anti-entropy (#5157). Fail-closed on unknown or
+    /// pre-floor versions; fallback is legacy full `HostingStateRequest` and
+    /// `Interests`.
+    pub(crate) fn supports_anti_entropy_digests(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .anti_entropy_digest_floor_override
+            .unwrap_or(crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION);
+        crate::node::version_supports_anti_entropy_digests(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports hash-before-send (`OfferState` /
+    /// `OfferResponse`) for full-state broadcasts (`>= 8 KiB` or
+    /// `> streaming_threshold`). Fail-closed on unknown or pre-floor versions;
+    /// fallback is direct inline `BroadcastTo`/`BroadcastToV2` or
+    /// `BroadcastToStreaming`/`BroadcastToStreamingV2`.
+    pub(crate) fn supports_hash_before_stream(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .hash_before_stream_floor_override
+            .unwrap_or(crate::node::HASH_BEFORE_STREAM_MIN_VERSION);
+        crate::node::version_supports_hash_before_stream(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports code-hash-first GET and PUT (#5707).
+    /// Fail-closed on unknown or pre-floor versions; fallback is legacy
+    /// full-contract `GetMsg::Response`/`ResponseStreaming` and
+    /// `PutMsg::Request`/`RequestStreaming`.
+    pub(crate) fn supports_code_hash_first(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .code_hash_first_floor_override
+            .unwrap_or(crate::node::CODE_HASH_FIRST_MIN_VERSION);
+        crate::node::version_supports_code_hash_first(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports Plumtree broadcast-tree pruning
+    /// (`BroadcastPrune` / `BroadcastGraft`) AND `OfferState` / `OfferResponse`
+    /// lazy offers. Fail-closed on unknown or pre-floor versions; fallback is
+    /// eager mesh broadcast.
+    pub(crate) fn supports_plumtree(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .plumtree_floor_override
+            .unwrap_or(crate::node::PLUMTREE_MIN_VERSION);
+        crate::node::version_supports_plumtree(self.remote_version(addr), floor)
+            && self.supports_hash_before_stream(addr)
+    }
+
+    /// Whether the peer at `addr` supports streamed large broadcast deltas
+    /// (`UpdateMsg::BroadcastToDeltaStreaming`). Fail-closed on unknown or
+    /// pre-floor versions; fallback is streaming full state or inline deltas.
+    pub(crate) fn supports_stream_delta(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .stream_delta_floor_override
+            .unwrap_or(crate::node::STREAM_DELTA_MIN_VERSION);
+        crate::node::version_supports_stream_delta(self.remote_version(addr), floor)
+    }
+
     /// Reserve the next `window`-sized slice of the hosting set for a migration
     /// scan and advance the rotating cursor by `window`. Returns the start
     /// offset (callers should take it modulo the current hosting-set size). Over
@@ -2412,6 +2531,7 @@ impl ConnectionManager {
         let mut own_addr = self.own_addr.lock();
         if own_addr.is_none() {
             *own_addr = Some(addr);
+            *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             tracing::info!(
                 addr = %addr,
@@ -2428,8 +2548,9 @@ impl ConnectionManager {
         }
     }
 
-    /// Sets the own address unconditionally.
-    /// Used when a peer behind NAT learns their external address from ObservedAddress.
+    /// Sets the own address unconditionally. Production code goes through
+    /// `apply_observed_address`, which guards against private overwrites (#6378).
+    #[cfg(test)]
     pub fn set_own_addr(&self, addr: SocketAddr) {
         // Hold the `own_addr` mutex across the `network_status::set_external_address`
         // call so the two state writes are atomic with respect to each other.
@@ -2453,6 +2574,7 @@ impl ConnectionManager {
             let mut own_addr = self.own_addr.lock();
             let old = *own_addr;
             *own_addr = Some(addr);
+            *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             old
         };
@@ -2463,6 +2585,111 @@ impl ConnectionManager {
             new_addr = %addr,
             "set_own_addr called"
         );
+    }
+
+    /// Applies an address a gateway observed for us (`ObservedAddress`) to
+    /// `own_addr` and the ring location, unless that would replace a public
+    /// address with a private one.
+    ///
+    /// A joiner behind the same NAT as a gateway is told its LAN-side address
+    /// (e.g. `192.168.1.1:60454`) by that gateway, and its public address by
+    /// every other gateway. A private or loopback observation is therefore
+    /// accepted only while no public address is known; otherwise `own_addr`
+    /// and the location would flip with whichever gateway answered last
+    /// (#6378). All-LAN and loopback networks never see a public address, so
+    /// they still adopt the private one.
+    ///
+    /// Known limit: a node that moves from a public network to a LAN-only one
+    /// keeps its public `own_addr` until restart. A time-based switch was
+    /// rejected because public observations only arrive with a direct join
+    /// through a gateway's first hop, so a stable public node would see none
+    /// for long stretches and then flip on its next same-NAT join.
+    ///
+    /// When the address changes between private and public (either way), a
+    /// location that an observation set follows it. A configured location, or
+    /// one set by an earlier observation of the same kind, is left alone (as
+    /// `update_location` always did).
+    ///
+    /// "Public" means "not [`crate::server::is_private_ip`]". That treats
+    /// CGNAT (100.64/10) as public, and does not compare an IPv4 with an IPv6
+    /// public address, so two differing public observations (CGNAT vs the
+    /// real public address, v4 vs v6) still replace each other in arrival
+    /// order, as before #6378. `is_private_ip` is shared with other callers
+    /// and is not widened here.
+    ///
+    /// Observations are canonicalized via [`crate::transport::normalize_mapped_addr`]
+    /// and ignored if they are non-unicast/invalid (port 0, unspecified,
+    /// multicast, or IPv4 broadcast) or match a known remote address
+    /// (connected peer, pending peer location/reservation, transient
+    /// connection, open transport, or configured remote gateway).
+    pub fn apply_observed_address(&self, addr: SocketAddr) -> ObservedAddrOutcome {
+        let addr = crate::transport::normalize_mapped_addr(addr);
+        let is_broadcast = match addr.ip() {
+            std::net::IpAddr::V4(v4) => v4.is_broadcast(),
+            std::net::IpAddr::V6(_) => false,
+        };
+        if addr.port() == 0
+            || addr.ip().is_unspecified()
+            || addr.ip().is_multicast()
+            || is_broadcast
+        {
+            tracing::warn!(
+                observed_address = %addr,
+                "ignoring invalid ObservedAddress (port 0, unspecified, multicast, or broadcast)"
+            );
+            return ObservedAddrOutcome::Ignored;
+        }
+        // Reject any peer-reported address matching a connected ring peer,
+        // pending location/reservation, transient connection, open transport,
+        // or configured remote gateway before taking `own_addr.lock()`
+        // (preserving lock ordering).
+        let is_known_remote = self.get_peer_by_addr(addr).is_some()
+            || self.location_for_peer.read().contains_key(&addr)
+            || self.pending_reservations.read().contains_key(&addr)
+            || self.transient_connections.contains_key(&addr)
+            || self.open_transports.contains(&addr)
+            || self.remote_gateway_addrs.contains(&addr);
+        if is_known_remote {
+            tracing::warn!(
+                observed_address = %addr,
+                "ignoring ObservedAddress matching a remote peer, pending reservation, \
+                 transient connection, open transport, or configured gateway"
+            );
+            return ObservedAddrOutcome::Ignored;
+        }
+        let is_public = |a: &SocketAddr| !crate::server::is_private_ip(&a.ip());
+        let mut own_addr = self.own_addr.lock();
+        let previous = *own_addr;
+        if !is_public(&addr) && previous.as_ref().is_some_and(is_public) {
+            return ObservedAddrOutcome::Ignored;
+        }
+        // Same atomicity discipline as `set_own_addr`: hold the lock across
+        // the mirror write.
+        *own_addr = Some(addr);
+        *self.telemetry_learned_addr.write() = Some(addr);
+        crate::node::network_status::set_external_address(addr);
+        let before = self.get_stored_location();
+        let new_location = Location::from_address(&addr);
+        // Only a location that an observation set may follow a change between
+        // public and private; a configured location never moves, and a second
+        // observation of the same kind keeps the first location
+        // (`update_location`).
+        let crossed = previous.is_some_and(|p| is_public(&p) != is_public(&addr));
+        if crossed && self.location_from_observation.load(Ordering::Acquire) {
+            self.own_location.store(
+                u64::from_le_bytes(new_location.as_f64().to_le_bytes()),
+                Ordering::Release,
+            );
+        } else {
+            self.update_location(Some(new_location));
+            if before.is_none() && self.get_stored_location().is_some() {
+                self.location_from_observation
+                    .store(true, Ordering::Release);
+            }
+        }
+        ObservedAddrOutcome::Applied {
+            location_changed: self.get_stored_location() != before,
+        }
     }
 
     /// Outbound requests the topology manager recorded for `peer`. Test-only.
@@ -2492,12 +2719,14 @@ impl ConnectionManager {
     #[cfg(test)]
     pub(crate) fn set_own_addr_local_for_test(&self, addr: SocketAddr) {
         *self.own_addr.lock() = Some(addr);
+        *self.telemetry_learned_addr.write() = Some(addr);
     }
 
     /// Forgets this node's address, as for a fresh joiner (test-only).
     #[cfg(test)]
     pub(crate) fn clear_own_addr_for_test(&self) {
         *self.own_addr.lock() = None;
+        *self.telemetry_learned_addr.write() = None;
     }
 
     pub fn prune_alive_connection(&self, addr: SocketAddr) -> Option<Location> {
@@ -2645,8 +2874,24 @@ impl ConnectionManager {
             was_reserved = %was_reserved,
             "Adding connection to ring topology"
         );
-        // Verify we're not adding a connection to ourselves (if we know our own address)
-        debug_assert!(self.get_own_addr().map(|own| own != addr).unwrap_or(true));
+        // Reject adding a connection matching our own address cleanly instead
+        // of panicking on a debug_assert! if an ObservedAddress race set
+        // `own_addr` to `addr`.
+        let norm_addr = crate::transport::normalize_mapped_addr(addr);
+        if self
+            .get_own_addr()
+            .map(crate::transport::normalize_mapped_addr)
+            == Some(norm_addr)
+        {
+            tracing::warn!(
+                addr = %addr,
+                "Refusing to add ring connection matching own_addr"
+            );
+            if was_reserved {
+                self.pending_reservations.write().remove(&addr);
+            }
+            return false;
+        }
         if was_reserved {
             self.pending_reservations.write().remove(&addr);
         }
@@ -3142,6 +3387,27 @@ impl ConnectionManager {
         self.connections_by_location.read().clone()
     }
 
+    /// Snapshot `(Location, TransportPublicKey)` for all currently ring-connected
+    /// peers, deduplicated by public key and excluding self.
+    ///
+    /// Takes a single brief read lock on `connections_by_location` so callers
+    /// can evaluate ring proximity without holding any `ConnectionManager` lock
+    /// across downstream locks (such as `hosting_cache.write()`).
+    pub(crate) fn connected_peer_locations_and_keys(&self) -> Vec<(Location, TransportPublicKey)> {
+        let conns = self.connections_by_location.read();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (loc, list) in conns.iter() {
+            for conn in list {
+                let pk = conn.location.pub_key();
+                if pk != self.pub_key.as_ref() && seen.insert(pk.clone()) {
+                    out.push((*loc, pk.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Route an op to the most optimal target.
     /// Note: this applies readiness gating (`check_readiness=true`). For CONNECT
     /// operations that need to bypass readiness, use `routing_candidates` directly.
@@ -3564,6 +3830,352 @@ mod tests {
 
     fn make_addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// Applies an observation under `TEST_GLOBAL_STATE_LOCK`:
+    /// `apply_observed_address` writes the process-global
+    /// `network_status::external_address` mirror, which races
+    /// `test_set_own_addr_atomic_with_network_status` under plain `cargo test`
+    /// (#4918).
+    fn observe(cm: &ConnectionManager, addr: SocketAddr) -> ObservedAddrOutcome {
+        let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // GLOBAL-ADDR-WRITE-OK: test helper, holds TEST_GLOBAL_STATE_LOCK (#4918).
+        cm.apply_observed_address(addr)
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
+        SocketAddr::from(([a, b, c, d], 60454))
+    }
+
+    fn loc(a: &SocketAddr) -> Option<Location> {
+        Some(Location::from_address(a))
+    }
+
+    const APPLIED_MOVED: ObservedAddrOutcome = ObservedAddrOutcome::Applied {
+        location_changed: true,
+    };
+
+    /// #6378: a joiner behind the same NAT as a gateway is told its LAN-side
+    /// address by that gateway and its public address by the others. The
+    /// private answer must not replace the public one or move the location,
+    /// whichever order they arrive in. Fails without the guard.
+    #[test]
+    fn private_observed_address_never_displaces_a_public_one() {
+        let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
+        assert_ne!(loc(&public), loc(&private));
+
+        // Public first, private later (and repeatedly, a flapping gateway).
+        let cm = ConnectionManager::test_default();
+        assert_eq!(observe(&cm, public), APPLIED_MOVED);
+        for _ in 1..4 {
+            let out = observe(&cm, private);
+            assert_eq!(out, ObservedAddrOutcome::Ignored);
+            assert_eq!(cm.get_own_addr(), Some(public));
+            assert_eq!(cm.get_stored_location(), loc(&public));
+        }
+
+        // Private first, public later: public wins and the location follows it.
+        let cm = ConnectionManager::test_default();
+        assert_eq!(observe(&cm, private), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(private));
+        assert_eq!(observe(&cm, public), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+        assert_eq!(observe(&cm, private), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(public));
+    }
+
+    /// All-LAN and loopback networks never see a public address, so a private
+    /// observation must still be adopted there. NOTE: this passes without the
+    /// guard; it pins the "no public address known" half of the contract, it
+    /// is not the regression test.
+    #[test]
+    fn private_observed_address_is_adopted_when_no_public_one_exists() {
+        let v6 = |s: &str| SocketAddr::new(s.parse().unwrap(), 60454);
+        for addr in [
+            v4(192, 168, 1, 1),
+            v4(127, 0, 0, 1),
+            v4(10, 0, 0, 7),
+            v4(169, 254, 3, 4),
+            v6("fd12:3456::1"),
+            v6("fe80::1"),
+            v6("::1"),
+        ] {
+            let cm = ConnectionManager::test_default();
+            assert_eq!(observe(&cm, addr), APPLIED_MOVED);
+            assert_eq!(cm.get_own_addr(), Some(addr));
+            assert_eq!(cm.get_stored_location(), loc(&addr));
+        }
+    }
+
+    /// IPv6 private ranges are guarded like IPv4 ones. Fails without the guard.
+    #[test]
+    fn private_ipv6_observed_address_never_displaces_a_public_one() {
+        let v6 = |s: &str| SocketAddr::new(s.parse().unwrap(), 60454);
+        let public = v6("2001:db8::7");
+        for private in [v6("fd12:3456::1"), v6("fe80::1"), v6("::1")] {
+            let cm = ConnectionManager::test_default();
+            observe(&cm, public);
+            assert_eq!(observe(&cm, private), ObservedAddrOutcome::Ignored);
+            assert_eq!(cm.get_own_addr(), Some(public));
+        }
+    }
+
+    /// A flapping gateway that keeps reporting the private address never
+    /// displaces a public `own_addr`, however many times it does so. There is
+    /// deliberately no time-based switch (see `apply_observed_address`).
+    /// Fails without the guard.
+    #[test]
+    fn repeated_private_observations_never_displace_a_public_one() {
+        let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
+        let cm = ConnectionManager::test_default();
+        observe(&cm, public);
+        for _ in 0..1000 {
+            assert_eq!(observe(&cm, private), ObservedAddrOutcome::Ignored);
+        }
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+    }
+
+    /// A configured public `own_addr` (never observed) is not replaced by
+    /// private observations, however late they arrive.
+    #[test]
+    fn configured_public_address_is_kept_against_private_observations() {
+        let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
+        let cm = make_connection_manager(Some(public), 1, 10, false);
+        assert_eq!(observe(&cm, private), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(public));
+    }
+
+    /// A configured location is never overwritten, including when a public
+    /// observation replaces a private `own_addr`. `update_location` keeps the
+    /// first location set, so a second differing PUBLIC observation also
+    /// changes the address but not the location.
+    #[test]
+    fn observed_addresses_keep_a_configured_or_existing_location() {
+        let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
+        let other_public = v4(8, 8, 8, 8);
+        let configured = Location::new(0.123);
+
+        let cm = ConnectionManager::test_default();
+        cm.update_location(Some(configured));
+        assert_eq!(
+            observe(&cm, private),
+            ObservedAddrOutcome::Applied {
+                location_changed: false
+            }
+        );
+        assert_eq!(
+            observe(&cm, public),
+            ObservedAddrOutcome::Applied {
+                location_changed: false
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), Some(configured));
+
+        // public -> a different public: the address follows the latest
+        // observation (unchanged behaviour), the location keeps the first.
+        let cm = ConnectionManager::test_default();
+        observe(&cm, public);
+        assert_eq!(
+            observe(&cm, other_public),
+            ObservedAddrOutcome::Applied {
+                location_changed: false
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(other_public));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+    }
+
+    /// Documents what the guard does NOT cover (#6378 follow-up): CGNAT
+    /// (100.64/10) and an IPv6 address count as "public" for
+    /// `is_private_ip`, so they replace one another and a real public
+    /// address in arrival order, as before the fix.
+    #[test]
+    fn public_vs_public_observations_still_replace_each_other() {
+        let cgnat = v4(100, 64, 1, 2);
+        let public = v4(136, 62, 52, 28);
+        let public_v6 = SocketAddr::new("2001:db8::7".parse().unwrap(), 60454);
+        let cm = ConnectionManager::test_default();
+        observe(&cm, public);
+        observe(&cm, cgnat);
+        assert_eq!(cm.get_own_addr(), Some(cgnat));
+        observe(&cm, public_v6);
+        assert_eq!(cm.get_own_addr(), Some(public_v6));
+        observe(&cm, public);
+        assert_eq!(cm.get_own_addr(), Some(public));
+    }
+
+    /// `apply_observed_address` must ignore any address that matches a
+    /// connected ring peer, a transient connection, or an open transport so a
+    /// remote peer cannot set this node's `own_addr` to its own socket address.
+    #[test]
+    fn observed_address_matching_peer_transient_or_open_transport_is_ignored() {
+        let initial_public = v4(136, 62, 52, 28);
+        let peer_addr = v4(198, 51, 100, 10);
+        let transient_addr = v4(198, 51, 100, 11);
+        let open_transport_addr = v4(198, 51, 100, 12);
+
+        let cm = ConnectionManager::test_default();
+        assert_eq!(observe(&cm, initial_public), APPLIED_MOVED);
+
+        let kp1 = TransportKeypair::new();
+        assert!(cm.add_connection(Location::new(0.4), peer_addr, kp1.public().clone(), false));
+        assert!(cm.register_transient(transient_addr, None).is_ok());
+        cm.note_transport_open(open_transport_addr);
+
+        assert_eq!(observe(&cm, peer_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, transient_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(
+            observe(&cm, open_transport_addr),
+            ObservedAddrOutcome::Ignored
+        );
+        assert_eq!(
+            cm.get_own_addr(),
+            Some(initial_public),
+            "own_addr must remain unchanged after ignoring remote peer addresses"
+        );
+    }
+
+    /// `ConnectionManager::new` records configured remote gateway addresses
+    /// (excluding gateways matching our own public key) so
+    /// `apply_observed_address` ignores a remote gateway's socket address even
+    /// before/after it is in the active connection table, while a gateway node
+    /// may still observe its own configured public address.
+    #[tokio::test]
+    async fn observed_address_matching_remote_gateway_is_ignored_but_own_gateway_is_allowed() {
+        let remote_gw_addr = v4(198, 51, 100, 20);
+        let own_gw_addr = v4(198, 51, 100, 21);
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("cm-remote-gw-observed-addr".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+
+        let own_pub = node_config.key_pair.public().clone();
+        let remote_kp = TransportKeypair::new();
+        node_config.gateways = vec![
+            crate::node::InitPeerNode::new(
+                PeerKeyLocation::new(remote_kp.public().clone(), remote_gw_addr),
+                Location::new(0.2),
+            ),
+            crate::node::InitPeerNode::new(
+                PeerKeyLocation::new(own_pub, own_gw_addr),
+                Location::new(0.6),
+            ),
+        ];
+
+        let cm = ConnectionManager::new(&node_config);
+        assert_eq!(
+            observe(&cm, remote_gw_addr),
+            ObservedAddrOutcome::Ignored,
+            "a configured remote gateway's socket address must never be accepted as own_addr"
+        );
+        assert_eq!(cm.get_own_addr(), None);
+
+        assert_eq!(
+            observe(&cm, own_gw_addr),
+            APPLIED_MOVED,
+            "a gateway's own configured address (matching own pubkey) must still be accepted"
+        );
+        assert_eq!(cm.get_own_addr(), Some(own_gw_addr));
+
+        // IPv4-mapped IPv6 form of a remote gateway must also be ignored.
+        let mapped_remote_gw: SocketAddr =
+            format!("[::ffff:{}]:{}", remote_gw_addr.ip(), remote_gw_addr.port())
+                .parse()
+                .unwrap();
+        assert_eq!(
+            observe(&cm, mapped_remote_gw),
+            ObservedAddrOutcome::Ignored,
+            "IPv4-mapped IPv6 representation of a remote gateway must be ignored"
+        );
+        assert_eq!(cm.get_own_addr(), Some(own_gw_addr));
+    }
+
+    /// `apply_observed_address` must canonicalize IPv4-mapped IPv6 addresses,
+    /// ignore pending reservations / pending locations, and reject invalid
+    /// non-unicast addresses (port 0, unspecified, multicast, broadcast).
+    #[test]
+    fn observed_address_rejects_mapped_peer_pending_and_invalid_addrs() {
+        let initial_public = v4(136, 62, 52, 28);
+        let peer_addr = v4(198, 51, 100, 30);
+        let reserved_addr = v4(198, 51, 100, 31);
+        let pending_loc_addr = v4(198, 51, 100, 32);
+
+        let cm = ConnectionManager::test_default();
+
+        // Even while own_addr is unset, invalid addresses must be ignored.
+        let invalid_addrs: [SocketAddr; 6] = [
+            SocketAddr::new("203.0.113.5".parse().unwrap(), 0),
+            "0.0.0.0:31337".parse().unwrap(),
+            "[::]:31337".parse().unwrap(),
+            "224.0.0.1:31337".parse().unwrap(),
+            "[ff02::1]:31337".parse().unwrap(),
+            "255.255.255.255:31337".parse().unwrap(),
+        ];
+        for bad in invalid_addrs {
+            assert_eq!(
+                observe(&cm, bad),
+                ObservedAddrOutcome::Ignored,
+                "invalid address {bad} must be ignored when own_addr is unset"
+            );
+        }
+        assert_eq!(cm.get_own_addr(), None);
+
+        // A valid IPv4-mapped IPv6 observation is canonicalized to plain IPv4.
+        let mapped_initial: SocketAddr = "[::ffff:136.62.52.28]:60454".parse().unwrap();
+        assert_eq!(observe(&cm, mapped_initial), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(initial_public));
+
+        // Invalid addresses (including multicast/broadcast/port 0) must not
+        // overwrite an established public own_addr either.
+        for bad in invalid_addrs {
+            assert_eq!(
+                observe(&cm, bad),
+                ObservedAddrOutcome::Ignored,
+                "invalid address {bad} must not overwrite public own_addr"
+            );
+        }
+        assert_eq!(cm.get_own_addr(), Some(initial_public));
+
+        // Connected peer (via IPv4-mapped IPv6), pending reservation, and
+        // pending location must all be ignored.
+        let kp = TransportKeypair::new();
+        assert!(cm.add_connection(Location::new(0.4), peer_addr, kp.public().clone(), false));
+        cm.inject_reservation(reserved_addr, Location::new(0.5), Instant::now());
+        cm.record_pending_location(pending_loc_addr, Location::new(0.6));
+
+        let mapped_peer: SocketAddr = "[::ffff:198.51.100.30]:60454".parse().unwrap();
+        assert_eq!(observe(&cm, mapped_peer), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, reserved_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, pending_loc_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(initial_public));
+
+        // `add_connection` matching `own_addr` must fail cleanly without
+        // panicking and must clear any pending reservation.
+        cm.inject_reservation(initial_public, Location::new(0.7), Instant::now());
+        assert!(
+            !cm.add_connection(
+                Location::new(0.7),
+                initial_public,
+                kp.public().clone(),
+                true
+            ),
+            "add_connection matching own_addr must return false instead of panicking"
+        );
+        assert!(
+            !cm.pending_reservations.read().contains_key(&initial_public),
+            "rejected self-connection must clear its pending reservation"
+        );
     }
 
     fn make_connection_manager_with_transient_budget(budget: usize) -> ConnectionManager {
@@ -4481,6 +5093,513 @@ mod tests {
         );
     }
 
+    #[test]
+    fn supports_anti_entropy_digests_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9300)), 1, 10, false);
+
+        let unknown = make_addr(9301);
+        assert!(
+            !cm.supports_anti_entropy_digests(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9302);
+        cm.record_remote_version(pre_floor, Some((0, 2, 167)));
+        assert!(
+            !cm.supports_anti_entropy_digests(pre_floor),
+            "0.2.167 does not carry anti-entropy digest variants and must fail closed"
+        );
+
+        let at_floor = make_addr(9303);
+        cm.record_remote_version(at_floor, Some(crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION));
+        assert!(
+            cm.supports_anti_entropy_digests(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9304);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_anti_entropy_digests(newer),
+            "versions above floor must be accepted"
+        );
+
+        // Floor override raises/lowers the effective cutoff per node config.
+        let mut cm_override = make_connection_manager(Some(make_addr(9310)), 1, 10, false);
+        cm_override.anti_entropy_digest_floor_override = Some((0, 2, 170));
+        let below_override = make_addr(9311);
+        cm_override.record_remote_version(below_override, Some((0, 2, 169)));
+        assert!(
+            !cm_override.supports_anti_entropy_digests(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9312);
+        cm_override.record_remote_version(at_override, Some((0, 2, 170)));
+        assert!(
+            cm_override.supports_anti_entropy_digests(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn anti_entropy_digest_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::ANTI_ENTROPY_DIGEST_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "ANTI_ENTROPY_DIGEST_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and ANTI_ENTROPY_DIGEST_SHIPPED_IN is None. Set ANTI_ENTROPY_DIGEST_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "ANTI_ENTROPY_DIGEST_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     ANTI_ENTROPY_DIGEST_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "ANTI_ENTROPY_DIGEST_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anti_entropy_digest_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 167);
+        assert!(
+            crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "ANTI_ENTROPY_DIGEST_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_hash_before_stream_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9400)), 1, 10, false);
+
+        let unknown = make_addr(9401);
+        assert!(
+            !cm.supports_hash_before_stream(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9402);
+        cm.record_remote_version(pre_floor, Some((0, 2, 167)));
+        assert!(
+            !cm.supports_hash_before_stream(pre_floor),
+            "0.2.167 does not carry OfferState/OfferResponse and must fail closed"
+        );
+
+        let at_floor = make_addr(9403);
+        cm.record_remote_version(at_floor, Some(crate::node::HASH_BEFORE_STREAM_MIN_VERSION));
+        assert!(
+            cm.supports_hash_before_stream(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9404);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_hash_before_stream(newer),
+            "versions above floor must be accepted"
+        );
+
+        let mut cm_override = make_connection_manager(Some(make_addr(9410)), 1, 10, false);
+        cm_override.hash_before_stream_floor_override = Some((0, 2, 170));
+        let below_override = make_addr(9411);
+        cm_override.record_remote_version(below_override, Some((0, 2, 169)));
+        assert!(
+            !cm_override.supports_hash_before_stream(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9412);
+        cm_override.record_remote_version(at_override, Some((0, 2, 170)));
+        assert!(
+            cm_override.supports_hash_before_stream(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn hash_before_stream_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::HASH_BEFORE_STREAM_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::HASH_BEFORE_STREAM_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "HASH_BEFORE_STREAM_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and HASH_BEFORE_STREAM_SHIPPED_IN is None. Set HASH_BEFORE_STREAM_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "HASH_BEFORE_STREAM_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     HASH_BEFORE_STREAM_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "HASH_BEFORE_STREAM_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hash_before_stream_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 167);
+        assert!(
+            crate::node::HASH_BEFORE_STREAM_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "HASH_BEFORE_STREAM_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::HASH_BEFORE_STREAM_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_code_hash_first_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9410)), 1, 10, false);
+        let unknown = make_addr(9411);
+        let pre_floor = make_addr(9412);
+        let at_floor = make_addr(9413);
+        let newer = make_addr(9414);
+
+        assert!(
+            !cm.supports_code_hash_first(unknown),
+            "unknown version must fail closed"
+        );
+        let floor = crate::node::CODE_HASH_FIRST_MIN_VERSION;
+        cm.record_remote_version(pre_floor, Some((floor.0, floor.1, floor.2 - 1)));
+        assert!(
+            !cm.supports_code_hash_first(pre_floor),
+            "pre-floor peer must stay on legacy full-contract variants"
+        );
+        cm.record_remote_version(at_floor, Some(floor));
+        assert!(
+            cm.supports_code_hash_first(at_floor),
+            "peer at floor must be eligible for code-hash-first"
+        );
+        cm.record_remote_version(newer, Some((floor.0, floor.1, floor.2 + 1)));
+        assert!(
+            cm.supports_code_hash_first(newer),
+            "peer above floor must be eligible for code-hash-first"
+        );
+
+        let mut cm_override = make_connection_manager(Some(make_addr(9415)), 1, 10, false);
+        cm_override.code_hash_first_floor_override = Some((0, 0, 0));
+        cm_override.record_remote_version(pre_floor, Some((0, 2, 168)));
+        assert!(
+            cm_override.supports_code_hash_first(pre_floor),
+            "override must allow tests to enable code-hash-first before Cargo.toml reaches the floor"
+        );
+    }
+
+    #[test]
+    fn code_hash_first_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let mut parts = env!("CARGO_PKG_VERSION").split('.');
+            let major: u8 = parts.next().unwrap().parse().expect("major");
+            let minor: u8 = parts.next().unwrap().parse().expect("minor");
+            let patch: u16 = parts
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::CODE_HASH_FIRST_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::CODE_HASH_FIRST_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "CODE_HASH_FIRST_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and CODE_HASH_FIRST_SHIPPED_IN is None. Set CODE_HASH_FIRST_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "CODE_HASH_FIRST_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     CODE_HASH_FIRST_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "CODE_HASH_FIRST_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn code_hash_first_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 169);
+        assert!(
+            crate::node::CODE_HASH_FIRST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "CODE_HASH_FIRST_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::CODE_HASH_FIRST_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_plumtree_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9420)), 1, 10, false);
+
+        let unknown = make_addr(9421);
+        assert!(
+            !cm.supports_plumtree(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9422);
+        cm.record_remote_version(pre_floor, Some((0, 2, 169)));
+        assert!(
+            !cm.supports_plumtree(pre_floor),
+            "0.2.169 does not carry BroadcastPrune/BroadcastGraft and must fail closed"
+        );
+
+        let at_floor = make_addr(9423);
+        cm.record_remote_version(at_floor, Some(crate::node::PLUMTREE_MIN_VERSION));
+        assert!(
+            cm.supports_plumtree(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9424);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_plumtree(newer),
+            "versions above floor must be accepted"
+        );
+
+        let floor = crate::node::PLUMTREE_MIN_VERSION;
+        let override_floor = (floor.0, floor.1, floor.2 + 1);
+        let mut cm_override = make_connection_manager(Some(make_addr(9430)), 1, 10, false);
+        cm_override.plumtree_floor_override = Some(override_floor);
+        let below_override = make_addr(9431);
+        cm_override.record_remote_version(below_override, Some(floor));
+        assert!(
+            !cm_override.supports_plumtree(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9432);
+        cm_override.record_remote_version(at_override, Some(override_floor));
+        assert!(
+            cm_override.supports_plumtree(at_override),
+            "version at floor override must be accepted"
+        );
+
+        // Even if plumtree_floor_override is lowered, supports_plumtree must still
+        // require supports_hash_before_stream so lazy OfferState is never sent to
+        // a peer that cannot decode OfferState.
+        let mut cm_low_override = make_connection_manager(Some(make_addr(9435)), 1, 10, false);
+        cm_low_override.plumtree_floor_override = Some((0, 2, 165));
+        let pre_offer = make_addr(9436);
+        cm_low_override.record_remote_version(pre_offer, Some((0, 2, 167)));
+        assert!(
+            !cm_low_override.supports_plumtree(pre_offer),
+            "peer below HASH_BEFORE_STREAM_MIN_VERSION must fail closed even with low plumtree override"
+        );
+    }
+
+    #[test]
+    fn plumtree_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::PLUMTREE_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::PLUMTREE_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "PLUMTREE_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and PLUMTREE_SHIPPED_IN is None. Set PLUMTREE_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "PLUMTREE_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     PLUMTREE_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "PLUMTREE_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plumtree_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 169);
+        assert!(
+            crate::node::PLUMTREE_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "PLUMTREE_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::PLUMTREE_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_stream_delta_is_fail_closed_and_respects_floor_override() {
+        let cm = make_connection_manager(Some(make_addr(9440)), 1, 10, false);
+
+        let unknown = make_addr(9441);
+        assert!(
+            !cm.supports_stream_delta(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9442);
+        cm.record_remote_version(pre_floor, Some((0, 2, 170)));
+        assert!(
+            !cm.supports_stream_delta(pre_floor),
+            "0.2.170 does not carry BroadcastToDeltaStreaming and must fail closed"
+        );
+
+        let at_floor = make_addr(9443);
+        cm.record_remote_version(at_floor, Some(crate::node::STREAM_DELTA_MIN_VERSION));
+        assert!(
+            cm.supports_stream_delta(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9444);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_stream_delta(newer),
+            "versions above floor must be accepted"
+        );
+
+        let floor = crate::node::STREAM_DELTA_MIN_VERSION;
+        let override_floor = (floor.0, floor.1, floor.2 + 1);
+        let mut cm_override = make_connection_manager(Some(make_addr(9450)), 1, 10, false);
+        cm_override.stream_delta_floor_override = Some(override_floor);
+        let below_override = make_addr(9451);
+        cm_override.record_remote_version(below_override, Some(floor));
+        assert!(
+            !cm_override.supports_stream_delta(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9452);
+        cm_override.record_remote_version(at_override, Some(override_floor));
+        assert!(
+            cm_override.supports_stream_delta(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn stream_delta_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::STREAM_DELTA_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::STREAM_DELTA_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "STREAM_DELTA_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and STREAM_DELTA_SHIPPED_IN is None. Set STREAM_DELTA_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "STREAM_DELTA_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     STREAM_DELTA_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "STREAM_DELTA_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_delta_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 170);
+        assert!(
+            crate::node::STREAM_DELTA_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "STREAM_DELTA_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::STREAM_DELTA_MIN_VERSION,
+        );
+    }
+
     /// Companion to the marker guard: the floor must never drop to or below a
     /// release known NOT to carry the variants.
     ///
@@ -4575,6 +5694,33 @@ mod tests {
     fn test_connection_manager_gateway_mode() {
         let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, true);
         assert!(cm.is_gateway());
+    }
+
+    #[tokio::test]
+    async fn connection_manager_default_max_connections_splits_peer_and_gateway() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("cm-default-max-conns-split".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let cfg = config_args.build().await.expect("build Config");
+        let mut peer_nc = crate::node::NodeConfig::new(cfg.clone())
+            .await
+            .expect("build peer NodeConfig");
+        peer_nc.max_number_conn = None;
+        peer_nc.is_gateway = false;
+        let peer_cm = ConnectionManager::new(&peer_nc);
+        assert_eq!(peer_cm.max_connections, Ring::DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(peer_cm.max_connections, 64);
+
+        let mut gw_nc = crate::node::NodeConfig::new(cfg)
+            .await
+            .expect("build gateway NodeConfig");
+        gw_nc.max_number_conn = None;
+        gw_nc.is_gateway = true;
+        let gw_cm = ConnectionManager::new(&gw_nc);
+        assert_eq!(gw_cm.max_connections, Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS);
+        assert_eq!(gw_cm.max_connections, 200);
     }
 
     /// Test that should_accept rejects connections from own address
@@ -5876,7 +7022,7 @@ mod tests {
         // tests concurrent). See `TEST_GLOBAL_STATE_LOCK` rustdoc.
         let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
             .lock()
-            .expect("TEST_GLOBAL_STATE_LOCK poisoned by an earlier test panic");
+            .unwrap_or_else(|p| p.into_inner());
         let cm = make_connection_manager(None, 1, 10, false);
 
         let addr = make_addr(8000);
@@ -5958,7 +7104,7 @@ mod tests {
         // even if another test already initialized the global.
         let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
             .lock()
-            .expect("TEST_GLOBAL_STATE_LOCK poisoned by an earlier test panic");
+            .unwrap_or_else(|p| p.into_inner());
         crate::node::network_status::init(0, HashSet::new(), "test".to_string());
 
         // Use a single ConnectionManager across all rounds: the bug is a
@@ -6026,6 +7172,37 @@ mod tests {
         }
     }
 
+    /// Every production write of `own_addr` must also update the telemetry
+    /// address cell, or telemetry from that node keeps the old (listener)
+    /// address in its peer id. Covers all three writers: `try_set_own_addr`
+    /// (first learn), `set_own_addr` (explicit change) and
+    /// `apply_observed_address` (the path a peer normally learns its address
+    /// on). Dropping the cell write from any one of them fails this test.
+    #[test]
+    fn every_own_addr_write_updates_the_telemetry_cell() {
+        let first: SocketAddr = "203.0.113.7:41000".parse().unwrap();
+        let changed: SocketAddr = "198.51.100.9:42000".parse().unwrap();
+        let observed: SocketAddr = "192.0.2.33:43000".parse().unwrap();
+
+        let cm = make_connection_manager(None, 1, 10, false);
+        assert_eq!(*cm.telemetry_learned_addr.read(), None);
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(first);
+            assert_eq!(*cm.telemetry_learned_addr.read(), Some(first));
+            // GLOBAL-ADDR-WRITE-OK: holds TEST_GLOBAL_STATE_LOCK (#4918).
+            cm.set_own_addr(changed);
+            assert_eq!(*cm.telemetry_learned_addr.read(), Some(changed));
+        }
+        assert!(matches!(
+            observe(&cm, observed),
+            ObservedAddrOutcome::Applied { .. }
+        ));
+        assert_eq!(*cm.telemetry_learned_addr.read(), Some(observed));
+    }
+
     /// Guard for #4918: tests that only need routing to know their address
     /// must NOT call the mirroring [`ConnectionManager::set_own_addr`], which
     /// writes the process-global `network_status::external_address` and races
@@ -6053,6 +7230,7 @@ mod tests {
         // Built at runtime so this file's own source does not contain the
         // literal being searched for (which would match the guard itself).
         let bare = format!(".set_own_addr{}", "(");
+        let bare_observed = format!(".apply_observed_address{}", "(");
         // An annotation on the call line, or anywhere in the comment block
         // immediately above it, marks a write to the process-global mirror as
         // deliberate and justified. The whole block is searched so a
@@ -6060,7 +7238,7 @@ mod tests {
         // naturally.
         const MARKER: &str = "GLOBAL-ADDR-WRITE-OK";
 
-        fn visit(dir: &Path, out: &mut Vec<(String, usize, String)>, bare: &str) {
+        fn visit(dir: &Path, out: &mut Vec<(String, usize, String)>, bare: &[&str]) {
             let entries = std::fs::read_dir(dir).expect("read crate source dir");
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -6070,7 +7248,7 @@ mod tests {
                     let src = std::fs::read_to_string(&path).expect("read source file");
                     let lines: Vec<&str> = src.lines().collect();
                     for (i, line) in lines.iter().enumerate() {
-                        if !line.contains(bare) {
+                        if !bare.iter().any(|b| line.contains(b)) {
                             continue;
                         }
                         // Walk back over the contiguous comment block directly
@@ -6097,7 +7275,7 @@ mod tests {
 
         let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut unannotated = Vec::new();
-        visit(&src_root, &mut unannotated, &bare);
+        visit(&src_root, &mut unannotated, &[&bare, &bare_observed]);
 
         assert!(
             unannotated.is_empty(),
@@ -6220,10 +7398,10 @@ mod tests {
     //
     // The fix involves multiple defense layers:
     // 1. should_accept() rejects connection attempts from own address
-    // 2. add_connection() has a debug_assert to catch violations in development
+    // 2. add_connection() refuses own_addr cleanly in both debug and release builds
     // 3. routing_candidates() filters out the requester to prevent echo routing
 
-    /// Test that add_connection rejects own address (debug mode only)
+    /// Test that add_connection rejects own address cleanly in all builds
     ///
     /// **Bug scenario prevented (#1806, #1781, #1827):**
     /// A node could accidentally add itself to its own connection list, typically
@@ -6231,25 +7409,21 @@ mod tests {
     /// This caused infinite routing loops where a node would route to itself,
     /// then route again to itself, consuming CPU and blocking real operations.
     ///
-    /// **Why debug-only is acceptable:**
-    /// This test verifies a debug_assert that catches programming errors during
-    /// development. In release builds, the should_accept() check (which IS tested
-    /// in release mode) provides the primary defense. The debug_assert is a
-    /// secondary safety net for catching bugs that bypass should_accept().
-    ///
-    /// **Note:** The should_accept() guard is tested in `rejects_self_connection`
-    /// which runs in both debug and release modes.
+    /// `add_connection` rejects a connection matching `own_addr` cleanly in
+    /// both debug and release builds (returning `false` without panicking or
+    /// inserting a ring entry).
     #[test]
-    #[should_panic(expected = "assertion failed")]
-    #[cfg(debug_assertions)]
     fn test_add_connection_rejects_own_address() {
         let own_addr = make_addr(8000);
         let cm = make_connection_manager(Some(own_addr), 1, 10, false);
         let keypair = TransportKeypair::new();
         let own_loc = Location::new(0.5);
 
-        // This should panic in debug mode due to the debug_assert
-        cm.add_connection(own_loc, own_addr, keypair.public().clone(), false);
+        assert!(
+            !cm.add_connection(own_loc, own_addr, keypair.public().clone(), false),
+            "add_connection must refuse own_addr cleanly"
+        );
+        assert_eq!(cm.connection_count(), 0);
     }
 
     /// Test that routing_candidates() respects requester parameter

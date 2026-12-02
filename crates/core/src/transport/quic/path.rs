@@ -166,7 +166,9 @@ use crate::config::GlobalExecutor;
 use crate::simulation::TimeSource;
 use crate::transport::StreamId;
 use crate::transport::boundary::StreamProgressObserver;
-use crate::transport::metrics::{InboundStreamOutcome, QuicCloseCode, QuicDataCounters};
+use crate::transport::metrics::{
+    InboundStreamOutcome, QuicCloseCode, QuicDataCounters, SHORT_DROP_LABELS, ShortDropCause,
+};
 use crate::transport::peer_connection::inbound_budget::SharedInboundBudget;
 use crate::transport::peer_connection::streaming::StreamError;
 #[cfg(test)]
@@ -313,6 +315,10 @@ pub(crate) struct QuicPathLimits {
     /// UDP session: such a send is given up instead (`route::QuicPath::settle`),
     /// and the path never turns suspect, since there is nowhere to divert to.
     pub(crate) udp_fallback: bool,
+    /// Whether the late-end rule closes a path with no UDP session
+    /// ([`recycle::LATE_ENDS_CLOSE_NATIVE`], false in production; a test of
+    /// the close sets it).
+    pub(crate) late_ends_close_native: bool,
     /// Where the path's counts are also kept node-wide; `None` is
     /// `TRANSPORT_METRICS`. A test passes its own, since every test in a process
     /// writes the global one.
@@ -387,6 +393,7 @@ impl QuicPathLimits {
         // included; a test whose premise is the full limit sets it.
         start_streams: super::config::DATA_START_UNI_STREAMS,
         udp_fallback: true,
+        late_ends_close_native: recycle::LATE_ENDS_CLOSE_NATIVE,
         counters: None,
         #[cfg(test)]
         panic_in_receive: false,
@@ -403,6 +410,14 @@ impl QuicPathLimits {
         #[cfg(test)]
         short_ack_wait: None,
     };
+
+    /// Whether a path built on these limits has a UDP session to fall back
+    /// to: the path's own flag ([`Self::udp_fallback`]) and the build constant
+    /// ([`super::breaker::UDP_FALLBACK`]). The only place a path reads the
+    /// constant, so the UDP-removal release flips every path with it (D-3).
+    pub(crate) fn effective_udp_fallback(&self) -> bool {
+        self.udp_fallback && super::breaker::udp_fallback()
+    }
 
     /// [`Self::DEFAULT`] for a path in shadow mode: control frames only.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -599,6 +614,7 @@ pub(crate) struct QuicPathStats {
     /// Data sends by [`SendKind`] and [`QuicSendResult`].
     sends: [[AtomicU64; QuicSendResult::COUNT]; SendKind::ALL.len()],
     send_events: [AtomicU64; QuicSendEvent::COUNT],
+    short_drops: [AtomicU64; SHORT_DROP_LABELS.len()],
     /// Stops the peer sent to data sends, in the order of [`stop_code::ALL`].
     stops: [AtomicU64; stop_code::ALL.len()],
 }
@@ -611,6 +627,7 @@ impl QuicPathStats {
             shared: std::array::from_fn(|_| AtomicU64::new(0)),
             sends: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             send_events: std::array::from_fn(|_| AtomicU64::new(0)),
+            short_drops: std::array::from_fn(|_| AtomicU64::new(0)),
             stops: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -627,16 +644,26 @@ impl QuicPathStats {
         self.shared[outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count a send of `kind` that was dropped without a path outcome: a
-    /// native route's short refused by its full queue, or one the route could
-    /// not send on the path (it ended, or the peer refused data) and had no
-    /// UDP session for.
-    pub(in crate::transport) fn record_send_dropped(&self, kind: SendKind) {
-        self.record_send(kind, QuicSendResult::Dropped);
+    /// Count a Short that was dropped, here and node-wide, with its `cause`.
+    /// The only way a Short is counted as dropped (`record_send` refuses it),
+    /// so the causes sum to `short_dropped`.
+    pub(in crate::transport) fn record_short_dropped(&self, cause: ShortDropCause) {
+        self.record_send_unchecked(SendKind::Short, QuicSendResult::Dropped);
+        self.node.record_short_drop_cause(cause);
+        self.short_drops[cause as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// The data-send counts are kept here and node-wide (`metrics::quic_data`).
+    /// A dropped Short has a cause: it goes through `record_short_dropped`.
     fn record_send(&self, kind: SendKind, result: QuicSendResult) {
+        debug_assert!(
+            !(kind == SendKind::Short && result == QuicSendResult::Dropped),
+            "a dropped Short is counted by record_short_dropped, with its cause"
+        );
+        self.record_send_unchecked(kind, result);
+    }
+
+    fn record_send_unchecked(&self, kind: SendKind, result: QuicSendResult) {
         self.node.record_send(kind, result);
         self.sends[kind as usize][result as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -668,6 +695,12 @@ impl QuicPathStats {
             .iter()
             .map(|kind| self.send_count(*kind, result))
             .sum()
+    }
+
+    /// Shorts this path dropped for `cause`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn short_drop_count(&self, cause: ShortDropCause) -> u64 {
+        self.short_drops[cause as usize].load(Ordering::Relaxed)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1136,7 +1169,8 @@ impl QuicPath {
                     rtt: receiver_rtt,
                     heard: heard.clone(),
                     carries_data: carries_data.clone(),
-                    udp_fallback: limits.udp_fallback,
+                    udp_fallback: limits.effective_udp_fallback(),
+                    late_ends_close_native: limits.late_ends_close_native,
                     dark: dark.clone(),
                     long_dark_at: long_dark_at.clone(),
                 },
@@ -1165,7 +1199,7 @@ impl QuicPath {
                 send_data: AtomicU8::new(SEND_DATA_NEVER),
                 counted_as_data_path,
                 ended_as_data_path,
-                udp_fallback: limits.udp_fallback,
+                udp_fallback: limits.effective_udp_fallback(),
                 stall: parking_lot::Mutex::new(stall),
                 dark,
                 long_dark_at,
@@ -1675,6 +1709,12 @@ impl QuicPath {
         }
     }
 
+    /// Whether a send this path cannot carry may go on a UDP session
+    /// ([`QuicPathLimits::effective_udp_fallback`], fixed when the path is built).
+    pub(in crate::transport) fn udp_fallback(&self) -> bool {
+        self.udp_fallback
+    }
+
     /// Whether a new data send may start on this path.
     pub(in crate::transport) fn sends_data(&self) -> bool {
         self.send_data.load(Ordering::Acquire) == SEND_DATA_ON
@@ -1860,11 +1900,30 @@ impl QuicPath {
         observer: Option<&dyn StreamProgressObserver>,
     ) -> BoundedSend {
         bounded_send(time, deadlines, self.connection_progress(), |progress| {
-            self.send_stream_with(stream_id, metadata, payload, observer, progress)
+            self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, false)
         })
         .await
     }
 
+    /// Like [`Self::send_stream_bounded`], but emits a `FrameKind::StreamZstd`
+    /// frame (`payload` must carry the 8-byte big-endian uncompressed length
+    /// followed by a single zstd frame).
+    pub(crate) async fn send_stream_zstd_bounded<T: TimeSource>(
+        &self,
+        time: &T,
+        deadlines: impl Into<SendDeadlines>,
+        stream_id: StreamId,
+        metadata: Option<&[u8]>,
+        payload: Bytes,
+        observer: Option<&dyn StreamProgressObserver>,
+    ) -> BoundedSend {
+        bounded_send(time, deadlines, self.connection_progress(), |progress| {
+            self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, true)
+        })
+        .await
+    }
+
+    #[cfg(test)]
     async fn send_stream_with(
         &self,
         stream_id: StreamId,
@@ -1873,9 +1932,26 @@ impl QuicPath {
         observer: Option<&dyn StreamProgressObserver>,
         progress: SendProgress,
     ) -> Result<(), QuicSendError> {
+        self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, false)
+            .await
+    }
+
+    async fn send_stream_with_kind(
+        &self,
+        stream_id: StreamId,
+        metadata: Option<&[u8]>,
+        payload: Bytes,
+        observer: Option<&dyn StreamProgressObserver>,
+        progress: SendProgress,
+        zstd_compressed: bool,
+    ) -> Result<(), QuicSendError> {
         self.debug_assert_carries_data();
         let metadata = frame_metadata(metadata);
-        let header = FrameHeader::stream(stream_id, payload.len() as u64, metadata.len())?;
+        let header = if zstd_compressed {
+            FrameHeader::stream_zstd(stream_id, payload.len() as u64, metadata.len())?
+        } else {
+            FrameHeader::stream(stream_id, payload.len() as u64, metadata.len())?
+        };
         let slot = self.stream_slot(header.total_len()).await?;
         let mut send = self
             .open(
@@ -1958,13 +2034,20 @@ impl QuicPath {
         let wait = deadlines
             .gap_for(true)
             .map_or(deadlines.total, |gap| gap.min(deadlines.total));
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). A single turn, so nothing
+        // starves. On a tie: a lost connection is reported as such, and a chunk is taken over the
+        // timer; when the wait was the whole deadline (`wait == total`) that chunk is still dropped
+        // as `TimedOut` just below. Cancellation: nothing is held yet (no permit, no stream), and
+        // `chunks` is the caller's.
         let first = tokio::select! {
+            biased;
+            error = connection.closed() => {
+                return BoundedSend::Failed(SendFailure::NotOpened(NotOpened::ConnectionLost(error)));
+            }
             first = chunks.next() => first,
             () = time.sleep_cancelable(wait) => {
                 return BoundedSend::Failed(SendFailure::NotOpened(NotOpened::TimedOut));
-            }
-            error = connection.closed() => {
-                return BoundedSend::Failed(SendFailure::NotOpened(NotOpened::ConnectionLost(error)));
             }
         };
         let first = match first_chunk(first, total_len) {
@@ -2082,11 +2165,16 @@ impl QuicPath {
         }
         self.stats.node.record_permit(true);
         let connection = self.connection.inner();
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). A single turn, so nothing
+        // starves; on a tie the lost connection is reported rather than a permit taken for a send
+        // that cannot happen. Cancellation: a permit not yet granted is not taken.
         let permit = tokio::select! {
+            biased;
+            error = connection.closed() => Err(error.into()),
             permit = Arc::clone(&self.stream_slots).acquire_owned() => {
                 permit.map_err(|_| QuicSendError::Closed)
             }
-            error = connection.closed() => Err(error.into()),
         };
         if permit.is_ok() {
             self.stream_opens.record(len);
@@ -2114,11 +2202,11 @@ impl QuicPath {
             self.controls_opening.wait().await;
         }
         let paid = match &pacing {
-            Some(pacing) => {
+            Some(pacing) if pacing.is_active() => {
                 let bytes = super::framing::HEADER_LEN + metadata.len();
-                Some(pace(pacing, bytes, &progress).await?)
+                pace(pacing, bytes, &progress).await?
             }
-            None => None,
+            _ => None,
         };
         // Polled once by hand, to tell an open that had to wait for the peer's
         // stream credit from one that did not (`quic_open_uni_waited`).
@@ -2134,7 +2222,9 @@ impl QuicPath {
                 // stream limit was full for all of it.
                 let waiting = CreditWait(Some((&self.stats, &progress)));
                 let wanted = (opener == Opener::Data).then(|| self.writers.wait_for_stream());
+                progress.set_credit_wait(true);
                 let opened = open.await;
+                progress.set_credit_wait(false);
                 drop(wanted);
                 waiting.disarm();
                 opened
@@ -2258,13 +2348,17 @@ async fn pace(
     pacing: &pacer::Pacing,
     bytes: usize,
     progress: &SendProgress,
-) -> Result<pacer::PacedBytes, QuicSendError> {
+) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
+    if !pacing.is_active() {
+        return Ok(None);
+    }
     match pacing.take(bytes, progress.time_left()) {
+        pacer::Paced::Uncapped => Ok(None),
         pacer::Paced::Taken { bytes, wait } => {
             if !wait.is_zero() {
                 pacing.pacer.sleep(wait).await;
             }
-            Ok(bytes)
+            Ok(Some(bytes))
         }
         pacer::Paced::Refused => {
             progress.refuse();
@@ -2346,8 +2440,13 @@ async fn supervise_receive<T: TimeSource>(
         &mut report,
     ))
     .catch_unwind();
+    // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a simulation
+    // does not seed (see `every_quic_select_is_biased`). A single turn. The watch first: when both
+    // end on the same poll, its panic is still logged, and the receive task's end is then taken
+    // by the `receive.await` in that arm, which is ready at once. Cancellation: `receive` is
+    // pinned and awaited in the watch's arm.
     let ended = tokio::select! {
-        ended = &mut receive => ended,
+        biased;
         watched = watch => {
             if watched.is_err() {
                 // The path still works; only guard 2 is gone for it.
@@ -2359,6 +2458,7 @@ async fn supervise_receive<T: TimeSource>(
             }
             receive.await
         }
+        ended = &mut receive => ended,
     };
     if ended.is_err() {
         stats.record(QuicInboundOutcome::ReceiveTaskPanicked);
@@ -2608,15 +2708,36 @@ pub(crate) fn bytes_ahead(reading: &LaterReading) -> u64 {
 }
 
 /// How long after the proof point an honest peer's acknowledgement of a
-/// stream's end may still take ([`late_end_verdict`]): three probe timeouts
-/// (quinn's at most 3 round trips plus 25 ms each, so a lost copy is resent
-/// and acknowledged), at least [`LATE_END_GRACE_MIN`].
+/// stream's end may still take ([`late_end_verdict`]): the first three
+/// probe timeouts, at least [`LATE_END_GRACE_MIN`]. quinn's probe timeout is
+/// `srtt + max(4 x rttvar, 1 ms) + max_ack_delay` and doubles with each
+/// probe, so the third probe is SENT seven timeouts after the tail and its
+/// acknowledgement comes about a round trip and an ack delay later. quinn's
+/// connection stats give the smoothed round trip only, not the variance, so
+/// the variance is taken to be at most the round trip (`rttvar <= srtt`, a
+/// jittery Wi-Fi or cellular path; an unjittery one has far less): a timeout
+/// is at most `5 x srtt + 25 ms`, and the grace is seven of them (35 round
+/// trips and 175 ms). The bound is an assumption, not an invariant (a path
+/// at 50 ms with one 1 s sample has `rttvar` 245 ms for a while, a timeout of
+/// 1.17 s against the 0.87 s taken): the second grace
+/// ([`LateEndCheck::late`]) absorbs a shortfall like that.
 pub(crate) fn late_end_grace(rtt: Duration) -> Duration {
-    (rtt * 9 + Duration::from_millis(75)).max(LATE_END_GRACE_MIN)
+    ((rtt * 5 + Duration::from_millis(25)) * 7).max(LATE_END_GRACE_MIN)
 }
 
 /// The least [`late_end_grace`].
 pub(crate) const LATE_END_GRACE_MIN: Duration = Duration::from_secs(2);
+
+/// How recent the connection's latest growth must be for a candidate to count
+/// ([`LateEndCheck::late`]): half the grace, at least this many
+/// [`recycle::ACK_WATCH_TICK`]s (4 s), so at the grace's 2 s floor the current
+/// or the previous poll.
+pub(crate) const LATE_END_RECENT_MIN_TICKS: u64 = 2;
+
+/// Ticks past the recency window that a stall must last before the liveness
+/// baseline restarts ([`LateEndCheck::late`]), so a poll that slept a little
+/// long is not read as a stall.
+pub(crate) const LATE_END_RESTART_SLACK_TICKS: u64 = 1;
 
 /// The least margin past [`bytes_ahead`] the connection must have
 /// acknowledged since a stream's end before the end can be late
@@ -2632,7 +2753,9 @@ pub(crate) const LATE_END_MARGIN_MIN: u64 = 64 * 1024;
 /// `ahead` (set here). quinn shares the link round-robin, so
 /// by then the end's last packet had been sent; an honest peer's QUIC stack
 /// acknowledges it like every other packet, within [`late_end_grace`] even
-/// when a copy is lost. Late once the grace has passed since `crossed`.
+/// when a copy is lost. True once the grace has passed since `crossed`; that
+/// makes the end a candidate only ([`LateEndCheck::late`] also needs the
+/// peer shown alive and a second grace).
 pub(crate) fn late_end_verdict(
     crossed: &mut Option<u64>,
     ahead: u64,
@@ -2651,7 +2774,10 @@ pub(crate) fn late_end_verdict(
 /// Judges whether a sent stream's end is late (#6205): the peer has wholly
 /// acknowledged enough data-stream bytes since the end to have carried its
 /// last packet,
-/// and the end is still unacknowledged past the grace ([`late_end_verdict`]).
+/// and the end is still unacknowledged past the grace ([`late_end_verdict`]):
+/// then only a candidate, which is late once the connection has acknowledged
+/// more data streams since (the peer is alive), is still acknowledging, and
+/// the end is still unacknowledged a second grace after that first growth.
 /// A late end is counted (`quic_late_end_<label>`) and the send waits on as
 /// before: the stream is not reset. Nothing is judged while the egress cap
 /// holds a transmit (the proof restarts), after a poll more than
@@ -2673,6 +2799,12 @@ struct LateEndCheck {
     /// The end was counted late: shared by the send's wait and the
     /// background wait that may take over from it, so one end counts once.
     counted: Arc<AtomicBool>,
+    /// The end reached the proof point (`quic_late_end_judged_<label>`),
+    /// counted once, shared like `counted`.
+    judged: Arc<AtomicBool>,
+    /// Counts an end that reached the proof point; `None` where nothing is
+    /// counted (tests).
+    on_judged: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl LateEndCheck {
@@ -2682,6 +2814,10 @@ impl LateEndCheck {
     async fn late(self, sleeper: Sleeper) {
         let tick = recycle::ACK_WATCH_TICK;
         let mut crossed = None;
+        // Past the grace the end is a candidate ([`Candidate`]); it counts
+        // only once the peer is shown alive, still acknowledging, and the end
+        // is still unacknowledged a grace after the liveness baseline.
+        let mut candidate: Option<Candidate> = None;
         let mut last = (self.now)();
         let mut previous_cap = self.cap.read();
         let mut hold_unchanged_since = None;
@@ -2701,20 +2837,95 @@ impl LateEndCheck {
             previous_cap = cap;
             if woke_late || held {
                 crossed = None;
+                candidate = None;
                 continue;
             }
             let reading = (self.reading)();
-            if late_end_verdict(
+            let proved = crossed.is_some();
+            let verdict = late_end_verdict(
                 &mut crossed,
                 bytes_ahead(&reading).saturating_add(reading.window_at_end),
                 reading.acked_since_end,
                 now,
                 || (self.rtt)(),
-            ) {
+            );
+            if !proved && crossed.is_some() && !self.judged.swap(true, Ordering::AcqRel) {
+                if let Some(count) = &self.on_judged {
+                    count();
+                }
+            }
+            if !verdict {
+                continue;
+            }
+            // A dark spell is excused only once the watch has seen it last
+            // its window (`dark_at`), so one that began after the proof
+            // point can pass the grace unseen. An outage acknowledges
+            // nothing, a peer withholding only this end acknowledges the
+            // rest: wait for the connection to acknowledge more data streams
+            // than at the grace, then give the end another grace, so that a
+            // path coming out of an outage has its probes' acknowledgement
+            // first.
+            let grace = nanos(late_end_grace((self.rtt)()));
+            let c = candidate.get_or_insert(Candidate {
+                acked: reading.acked_since_end,
+                alive_at: None,
+                grew_at: now,
+                restarted: false,
+            });
+            let recent =
+                (grace / 2).max(nanos(recycle::ACK_WATCH_TICK) * LATE_END_RECENT_MIN_TICKS);
+            if reading.acked_since_end > c.acked {
+                c.acked = reading.acked_since_end;
+                // The first growth, or growth coming back after a stall
+                // longer than `recent` (an outage that did not last the
+                // dark window, so nothing excused it): the baseline of the
+                // second grace restarts there, so the path coming out of the
+                // outage has a whole grace for its probes' acknowledgement.
+                // At most once per candidate, and only for a stall more than a
+                // tick past `recent` (a poll that slept a little long is not
+                // a stall): a path whose later streams are acknowledged at
+                // long gaps must still be judged.
+                if c.alive_at.is_none()
+                    || (!c.restarted
+                        && now.saturating_sub(c.grew_at)
+                            > recent
+                                + nanos(recycle::ACK_WATCH_TICK) * LATE_END_RESTART_SLACK_TICKS)
+                {
+                    c.restarted = c.alive_at.is_some();
+                    c.alive_at = Some(now);
+                }
+                c.grew_at = now;
+            }
+            // Late only if a grace has passed since the liveness baseline,
+            // the connection acknowledged more after it, and the latest
+            // growth was seen within `recent`: the last half grace, at least
+            // two ticks (4 s), that is at the current or the previous poll
+            // when the grace is at its 2 s floor. Silence longer than that
+            // is not counted here, whatever came before it.
+            if c.alive_at.is_some_and(|alive| {
+                now.saturating_sub(alive) >= grace
+                    && c.grew_at > alive
+                    && now.saturating_sub(c.grew_at) <= recent
+            }) {
                 return;
             }
         }
     }
+}
+
+/// Where a late-end check stands once an end is past its grace
+/// ([`LateEndCheck::late`]).
+struct Candidate {
+    /// Acknowledged data-stream bytes since the end, at the latest growth.
+    acked: u64,
+    /// The liveness baseline: when the connection first acknowledged more
+    /// than at the candidate, or when it did again after a stall longer than
+    /// the recency window.
+    alive_at: Option<u64>,
+    /// When it last did.
+    grew_at: u64,
+    /// The baseline was restarted after a stall (once per candidate).
+    restarted: bool,
 }
 
 /// The backlog ahead of a stream's end ([`QuicPath::backlog_wait`]): how long
@@ -2913,10 +3124,11 @@ impl Outgoing {
     /// racing a stop from the peer as every wait on an open stream does. A
     /// refusal ends the send as at its current deadline ([`pace`]).
     async fn pace(&mut self, bytes: usize) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
-        let Some(pacing) = self.pacing.clone() else {
+        let Some(pacing) = self.pacing.as_ref().filter(|p| p.is_active()).cloned() else {
             return Ok(None);
         };
         match pacing.take(bytes, self.progress.time_left()) {
+            pacer::Paced::Uncapped => Ok(None),
             pacer::Paced::Taken { bytes, wait } => {
                 if !wait.is_zero() {
                     self.race(pacing.pacer.sleep(wait)).await?;
@@ -2976,18 +3188,28 @@ impl Outgoing {
     /// at once instead of holding its uni-stream credit (and, for a blocked
     /// write, the connection's flow-control credit).
     async fn race<F: Future>(&mut self, fut: F) -> Result<F::Output, QuicSendError> {
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). The peer's stop first, as
+        // the control arm: a stopped stream is reset at once rather than after one more write. One
+        // turn per call, so the work cannot be starved by it (a stop ends the stream).
+        // Cancellation: `fut` is dropped when the stop wins, as before.
         tokio::select! {
-            out = fut => Ok(out),
+            biased;
             stopped = &mut self.stopped => Err(self.stopped_early(stopped)),
+            out = fut => Ok(out),
         }
     }
 
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), QuicSendError> {
         let Self { send, stopped, .. } = self;
         let send = send.as_mut().ok_or(QuicSendError::Closed)?;
+        // Biased (an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed): the stop first, as in [`Self::race`]. Cancellation: quinn's
+        // `write_all` may have buffered part of `buf`; the stream is ended by the stop anyway.
         let written = tokio::select! {
-            written = send.write_all(buf) => written,
+            biased;
             result = stopped => return Err(self.stopped_early(result)),
+            written = send.write_all(buf) => written,
         };
         self.written(written, buf.len())
     }
@@ -3019,16 +3241,19 @@ impl Outgoing {
         let len = chunk.len();
         let Self { send, stopped, .. } = self;
         let send = send.as_mut().ok_or(QuicSendError::Closed)?;
+        // Biased, the stop first, as in [`Self::write_all`].
         let written = tokio::select! {
-            written = send.write_chunk(chunk) => written,
+            biased;
             result = stopped => return Err(self.stopped_early(result)),
+            written = send.write_chunk(chunk) => written,
         };
         self.written(written, len)
     }
 
     /// The outcome of a write of `len` bytes. A stop the peer sent is handled as in
-    /// [`Self::stopped_early`]: on STOP_SENDING both the write and the
-    /// `stopped` future become ready, and `select!` may pick the write.
+    /// [`Self::stopped_early`]: on STOP_SENDING the write can fail before the
+    /// `stopped` future is ready (the biased select takes the stop only when
+    /// both are ready on the same poll), so the write's error lands here.
     /// Returned through `?` instead, the stream would be left open and
     /// `Drop` would reset it as an abort of this side's own
     /// ([`SendAborts`]), which it is not.
@@ -3128,6 +3353,11 @@ impl Outgoing {
                 later,
                 reading,
             }) => {
+                let kind = self.kind();
+                let judged_counter: Option<Arc<dyn Fn() + Send + Sync>> = self.node.map(|node| {
+                    Arc::new(move || node.record_late_end_judged(kind))
+                        as Arc<dyn Fn() + Send + Sync>
+                });
                 self.late = self
                     .strike
                     .as_ref()
@@ -3140,6 +3370,8 @@ impl Outgoing {
                         dark_at: check.dark_at.clone(),
                         end_at: mark.at,
                         counted: Arc::default(),
+                        judged: Arc::default(),
+                        on_judged: judged_counter,
                     });
                 self.progress.mark_finished_after(wait, Some(later));
             }
@@ -3153,7 +3385,11 @@ impl Outgoing {
             self.node,
             self.kind(),
         );
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). The watch never completes,
+        // so the order only fixes what is polled first.
         let stopped = tokio::select! {
+            biased;
             stopped = &mut self.stopped => stopped,
             () = late => unreachable!("the late-end watch never returns"),
         };
@@ -3358,12 +3594,20 @@ impl Drop for Outgoing {
                 false
             };
             let timed_out = match bound {
+                // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+                // simulation does not seed (see `every_quic_select_is_biased`). A single turn; on a
+                // tie the acknowledgement counts and the wait is not treated as timed out. The
+                // late-end watch never completes, but it records a late end when polled at its
+                // own deadline, so it is polled before the bound: on a tick where both fall due
+                // (common on a virtual clock) the late end is still counted.
                 Some(bound) => tokio::select! {
+                    biased;
                     stopped = stopped => ended(stopped),
-                    () = bound => true,
                     () = late => unreachable!("the late-end watch never returns"),
+                    () = bound => true,
                 },
                 None => tokio::select! {
+                    biased;
                     stopped = stopped => ended(stopped),
                     () = late => unreachable!("the late-end watch never returns"),
                 },

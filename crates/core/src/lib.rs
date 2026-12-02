@@ -48,6 +48,10 @@ pub use transport::quic::breaker::{
     record_deliberate_stop as record_quic_breaker_deliberate_stop,
     wait_for_transport_open as wait_for_quic_transport_open,
 };
+pub use transport::quic::fatal_exit::{
+    FATAL_EXIT_UPDATE_CHECK_TIMEOUT, FatalExitCheckEnd, FatalExitUpdateCheck,
+    register_fatal_exit_update_check,
+};
 pub use transport::quic::liveness::{
     enable_gateway_quic_restarts, note_gateway_supervisor_unverified,
 };
@@ -113,6 +117,11 @@ pub fn mark_process_start() {
     node::network_status::mark_process_start();
 }
 
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use wasm_runtime::engine::compile_worker::production_worker_accepts_for_tests;
+pub use wasm_runtime::engine::compile_worker::run_compile_worker_if_requested;
+
 /// Exports to build a running local node.
 pub mod local_node {
     use super::*;
@@ -124,6 +133,94 @@ pub mod local_node {
 /// Exports for the dev tool.
 pub mod dev_tool {
     use super::*;
+    /// Simulation hook for contracts that need another contract's state to
+    /// validate. Process-global, keyed by instance id: use ids no other
+    /// simulation in the process uses.
+    #[cfg(any(test, feature = "testing"))]
+    pub mod sim_related_state {
+        use crate::contract::executor::mock_wasm_runtime::sim_hooks;
+        use freenet_stdlib::prelude::ContractInstanceId;
+
+        /// Make `contract`'s `validate_state` request `related` and accept the
+        /// state once it is supplied (non-empty).
+        pub fn require(contract: ContractInstanceId, related: ContractInstanceId) {
+            sim_hooks::RELATED_REQUIREMENTS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(contract, related);
+        }
+
+        /// Forget `contract`'s requirement, and only that one: another
+        /// simulation in the process keeps its own.
+        pub fn forget(contract: ContractInstanceId) {
+            if let Some(map) = sim_hooks::RELATED_REQUIREMENTS.lock().unwrap().as_mut() {
+                map.remove(&contract);
+            }
+        }
+
+        /// Relayed PUT stores of `contract` skipped for related state the node
+        /// did not hold. Per contract: a test reads only its own contract's
+        /// count, whatever else runs in the process.
+        pub fn stores_skipped(contract: ContractInstanceId) -> u64 {
+            crate::operations::put::op_ctx_task::related_counts::skipped(contract)
+        }
+
+        /// Related contracts fetched for skipped stores of `contract`, by the
+        /// hop where the chain ended and by the hops before it.
+        pub fn related_fetches(contract: ContractInstanceId) -> u64 {
+            crate::operations::put::op_ctx_task::related_counts::fetches(contract)
+        }
+
+        /// Make every fetch of `related` fail at once, as when no peer can
+        /// serve it. Undo with [`allow_fetches`].
+        pub fn fail_fetches(related: ContractInstanceId) {
+            crate::contract::related_fetch::FAILING_FETCHES.insert(related);
+        }
+
+        /// Undo [`fail_fetches`] for `related`.
+        pub fn allow_fetches(related: ContractInstanceId) {
+            crate::contract::related_fetch::FAILING_FETCHES.remove(&related);
+        }
+
+        /// `(succeeded, failed)`: what this process's nodes told their own
+        /// clients for PUTs of `contract`. The simulated client's own response
+        /// is discarded, so this is the client-visible result.
+        pub fn client_put_results(contract: ContractInstanceId) -> (u64, u64) {
+            crate::operations::put::op_ctx_task::client_results::get(contract)
+        }
+
+        /// `(nodes that skipped their store of `contract`, how many of them host
+        /// it now)`: the invariant the post-success GET exists for. Forget the
+        /// recorded nodes between runs with [`forget_skipping_nodes`].
+        pub fn skipping_nodes_hosting(
+            contract: &freenet_stdlib::prelude::ContractKey,
+        ) -> (usize, usize) {
+            crate::operations::put::op_ctx_task::related_counts::skipping_nodes_hosting(contract)
+        }
+
+        /// Forget the nodes recorded as having skipped their store of `contract`.
+        pub fn forget_skipping_nodes(contract: ContractInstanceId) {
+            crate::operations::put::op_ctx_task::related_counts::forget_skipping_rings(contract)
+        }
+
+        /// How long each post-success GET of `contract` ran, in the clock of
+        /// the caller (virtual time in a simulation): the time from the
+        /// downstream's success to the hop hosting the contract, or giving up.
+        pub fn post_success_get_windows(contract: ContractInstanceId) -> Vec<std::time::Duration> {
+            crate::operations::put::op_ctx_task::related_counts::post_get_windows(contract)
+        }
+
+        /// `(requested, ended hosting, ended not hosting)`: the GETs of
+        /// `contract` that hops which skipped their store asked for after the
+        /// downstream stored the PUT, summed over this process's nodes. A GET
+        /// shared with one already running on its node is requested too but
+        /// ends once.
+        pub fn post_success_gets(contract: ContractInstanceId) -> (u64, u64, u64) {
+            crate::operations::put::op_ctx_task::related_counts::post_gets(contract)
+        }
+    }
+
     /// Simulation hooks for the per-contract merge budget (#6190): make some
     /// contracts' merges never settle, and count merges and budget decisions.
     /// Process-global: a test that arms them must run in its own process.
@@ -236,6 +333,8 @@ pub mod dev_tool {
     // `set_nn_lattice_force_active` resets only the floor bypass (used by the
     // benefit-test cleanup guard). No-op in production builds (compiled out).
     #[cfg(any(test, feature = "testing"))]
+    pub use ring::put_cost_pick_hook::PutCostPickGuard;
+    #[cfg(any(test, feature = "testing"))]
     pub use ring::{set_nn_lattice_enabled, set_nn_lattice_force_active};
 
     // Test hook: connection identity decisions since process start, by kind
@@ -279,6 +378,9 @@ pub mod dev_tool {
     // Silent loss of a node's inline UPDATE legs for one contract (#6143).
     #[cfg(any(test, feature = "testing"))]
     pub use crate::operations::update::inline_leg_fault_injection::seam as inline_leg_fault_injection;
+    // A neighbour that answers with a different contract key than requested.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::operations::reply_key_fault_injection::seam as reply_key_fault_injection;
     // Per-contract record of the summary-mismatch heal path (#6143).
     #[cfg(any(test, feature = "testing"))]
     pub use crate::node::stale_peer_heal_observations;

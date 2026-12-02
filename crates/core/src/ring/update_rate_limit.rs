@@ -42,7 +42,7 @@
 //! second sustained — well above this ceiling.
 //!
 //! [`MIN_BROADCAST_INTERVAL`] defaults to 20ms (≈50/sec) and applies to
-//! the four `BroadcastTo*` opcodes. A broadcast is not a write, it is
+//! the five `BroadcastTo*` opcodes. A broadcast is not a write, it is
 //! the derived fan-out of a write some peer already committed, so its
 //! rate on one pair is a contract's AGGREGATE commit rate rather than
 //! one writer's cadence — see that constant's own doc, which carries the
@@ -233,7 +233,7 @@
 //!   throttle: honest broadcasts were refused, the sender recorded them
 //!   as delivered, and the two peers diverged permanently. Broadcasts
 //!   therefore get their own, still-bounded interval, uniform across the
-//!   four broadcast opcodes so switching opcode gains nothing. The
+//!   five broadcast opcodes so switching opcode gains nothing. The
 //!   sender-side half of the doc's design is still unbuilt, and pacing
 //!   there would reduce these refusals rather than widen the allowance.
 
@@ -1035,7 +1035,7 @@ impl UpdateRateLimiter {
     ) -> RateLimitDecision {
         let now = self.time_source.now();
         // The window this message is measured against. Uniform across the
-        // four broadcast opcodes, so switching opcode gains nothing — see
+        // five broadcast opcodes, so switching opcode gains nothing; see
         // [`UpdateClass`].
         let min_interval = self.interval_for(class);
         let key = (sender, contract);
@@ -1943,12 +1943,13 @@ mod tests {
             "UpdateMsg::BroadcastToV2{..}",
             "UpdateMsg::BroadcastToStreaming{..}",
             "UpdateMsg::BroadcastToStreamingV2{..}",
+            "UpdateMsg::BroadcastToDeltaStreaming{..}",
         ] {
             assert_eq!(
                 class_at(opcode),
                 "Broadcast",
                 "broadcast opcode `{opcode}` must be charged to the Broadcast \
-                 class — the four broadcast opcodes MUST share one budget so \
+                 class: the five broadcast opcodes MUST share one budget so \
                  switching between them gains nothing (#5510)"
             );
         }
@@ -1963,6 +1964,22 @@ mod tests {
                 "request opcode `{opcode}` must be charged to the Request class — \
                  a routed client write must not gain the wider fan-out budget \
                  (#5510)"
+            );
+        }
+
+        // Offer control variants (`OfferState`, `OfferResponse`) are handled
+        // before `update_rate_limiter` by `StreamOfferRegistry`'s dedicated
+        // admission guards so they never self-throttle the follow-up stream
+        // within the 20 ms broadcast window or emit spurious `ResyncRequest`s.
+        for opcode in [
+            "UpdateMsg::OfferState{..}",
+            "UpdateMsg::OfferResponse{..}",
+            "UpdateMsg::BroadcastPrune{..}",
+            "UpdateMsg::BroadcastGraft{..}",
+        ] {
+            assert!(
+                body.contains(opcode),
+                "classifier must explicitly match `{opcode}` as unreachable after early dispatch"
             );
         }
 
@@ -1981,8 +1998,8 @@ mod tests {
 
         let variants = body.matches("UpdateMsg::").count();
         assert_eq!(
-            variants, 6,
-            "the classifier must name all six UpdateMsg variants explicitly, found \
+            variants, 11,
+            "the classifier must name all eleven UpdateMsg variants explicitly, found \
              {variants}. Fewer means a variant is being matched by something other \
              than its own name — which is a catch-all however it is spelled"
         );
@@ -1993,9 +2010,9 @@ mod tests {
         // needing to enumerate them.
         let arms = body.matches("=>").count();
         assert_eq!(
-            arms, 2,
-            "expected exactly two arms (Request and Broadcast), found {arms}; a \
-             third arm is a catch-all or an unintended reclassification"
+            arms, 3,
+            "expected exactly three arms (Request, Broadcast, and early-returned Offer control), \
+             found {arms}; an extra arm is a catch-all or an unintended reclassification"
         );
         for (i, _) in body.match_indices("=>") {
             let preceding = &body[..i];
@@ -3355,6 +3372,11 @@ mod tests {
             // but the guard had stopped guarding.
             "UpdateMsg::BroadcastToV2 {",
             "UpdateMsg::BroadcastToStreamingV2 {",
+            "UpdateMsg::OfferState {",
+            "UpdateMsg::OfferResponse {",
+            "UpdateMsg::BroadcastPrune {",
+            "UpdateMsg::BroadcastGraft {",
+            "UpdateMsg::BroadcastToDeltaStreaming {",
         ] {
             assert!(
                 block.contains(variant),

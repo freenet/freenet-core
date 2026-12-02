@@ -99,10 +99,8 @@ async fn push_interface(ws: WebSocket, state: Arc<ServerState>) -> anyhow::Resul
                 let mut decoding_errors = vec![];
 
                 match ContractChange::try_decode_fbs(&msg) {
-                    Ok(ContractChange::PutFailure(_err)) => todo!(),
                     Ok(change) => {
-                        if let Err(err) = state.save_record(ChangesWrapper::ContractChange(change))
-                        {
+                        if let Err(err) = handle_contract_change(change, &state) {
                             tracing::error!(error = %err, "Failed saving report");
                             tx.send(Message::Binary(
                                 ControllerResponse::into_fbs_bytes(Err(format!("{err}"))).into(),
@@ -1373,4 +1371,48 @@ async fn record_saver(
     // fs.flush().await?;
     tracing::warn!("Finished saving records");
     Ok(())
+}
+
+fn handle_contract_change(
+    change: ContractChange<'_>,
+    state: &ServerState,
+) -> Result<(), anyhow::Error> {
+    if let ContractChange::PutFailure(failure) = change {
+        tracing::warn!(
+            transaction = failure.transaction(),
+            key = failure.key(),
+            requester = failure.requester(),
+            target = failure.target(),
+            timestamp = failure.timestamp(),
+            "Received PutFailure report (recording not yet implemented)"
+        );
+        return Ok(());
+    }
+    state.save_record(ChangesWrapper::ContractChange(change))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_contract_change_accepts_put_failure_without_panicking() {
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let state = ServerState {
+            changes: tx,
+            peer_data: dashmap::DashMap::new(),
+            transactions_data: dashmap::DashMap::new(),
+            contract_data: dashmap::DashMap::new(),
+        };
+        let encoded = ContractChange::put_failure_msg(
+            "tx-1",
+            "contract-key",
+            "requester-peer",
+            "target-peer",
+            42,
+        );
+        let decoded = ContractChange::try_decode_fbs(&encoded).expect("valid PutFailure frame");
+        assert!(matches!(decoded, ContractChange::PutFailure(_)));
+        handle_contract_change(decoded, &state).expect("PutFailure must not panic or error");
+    }
 }

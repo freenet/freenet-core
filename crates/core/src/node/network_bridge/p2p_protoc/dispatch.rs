@@ -326,6 +326,7 @@ impl P2pConnManager {
                 metadata,
                 completion_tx,
                 progress,
+                stream_kind,
             }) => EventResult::Event(
                 ConnEvent::StreamSend {
                     target_addr,
@@ -334,6 +335,7 @@ impl P2pConnManager {
                     metadata,
                     completion_tx,
                     progress,
+                    stream_kind,
                 }
                 .into(),
             ),
@@ -342,12 +344,14 @@ impl P2pConnManager {
                 outbound_stream_id,
                 inbound_handle,
                 metadata,
+                stream_kind,
             }) => EventResult::Event(
                 ConnEvent::PipeStream {
                     target_addr,
                     outbound_stream_id,
                     inbound_handle,
                     metadata,
+                    stream_kind,
                 }
                 .into(),
             ),

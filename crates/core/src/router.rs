@@ -329,7 +329,10 @@ pub(crate) struct NetworkEfficiencyV1 {
     /// events that reached the worker: channel-full drops before it are
     /// `tel[2]`, not per type. The admitted column does not reconcile with
     /// `tel[4] + tel[15]` alone: the `router_snapshot` row also counts the
-    /// snapshots carrying this block, whose admissions are `eff[3]`. A `Vec` only
+    /// snapshots carrying this block, whose admissions are `eff[3]`. Collector-
+    /// discarded types (`ignored`, `transfer_started`) are peer-prefiltered
+    /// before enqueue and therefore remain `[0, 0]` while keeping their
+    /// append-only row indices stable. A `Vec` only
     /// because serde does not implement arrays longer than 32. Added so the
     /// mix of event types a node offers, and which ones the cap drops, can be
     /// measured instead of inferred from the aggregate `tel` counts.
@@ -555,6 +558,11 @@ pub(crate) struct RouterSnapshotInfo {
     pub delegate_module_cache_total_bytes: Option<u64>,
     pub delegate_module_cache_budget_bytes: Option<u64>,
     pub delegate_module_cache_evictions_total: Option<u64>,
+    /// Counters and log2 histograms of the compile path (verdicts, worker wall,
+    /// CPU and memory, slot wait, accepted-set hits). Aggregates only: no code
+    /// hashes, no peer or contract identifiers, sizes in log2 buckets.
+    #[serde(default)]
+    pub compile: Option<crate::wasm_runtime::CompileTelemetry>,
     /// Capability-relative hosting-budget gauges (#4642 A2), populated by `Ring`
     /// from the `HostingManager` on the snapshot cadence. `hosting_budget_bytes`
     /// is the RAM-scaled default (or operator override); `hosting_current_bytes`
@@ -1393,6 +1401,14 @@ pub(crate) struct RouterSnapshotInfo {
     pub relay_admission_refused_total: Option<u64>,
     #[serde(default)]
     pub relay_get_overload_not_found_total: Option<u64>,
+    #[serde(default)]
+    pub put_finalized_local_after_forward_failure_total: Option<u64>,
+    /// Idle-contract TTL eviction counter: monotonic count of zero-subscriber
+    /// idle contracts shed under closer co-host quorum independently of byte or
+    /// resident pressure. Appended last with `serde(default)` for wire and
+    /// snapshot compatibility. Populated by `Ring` on the snapshot cadence.
+    #[serde(default)]
+    pub hosting_idle_ttl_evictions_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -3269,6 +3285,37 @@ impl Router {
         RoutingDecisionInfo,
         Option<dataset::DecisionCapture<'a>>,
     ) {
+        self.select_k_best_peers_inner(peers, target_location, k, capture, routes, true)
+    }
+
+    /// A selection that updates NO router statistics (neither the selection
+    /// ranks nor the peer-selection counts) and captures nothing: the answer to
+    /// "what would the router pick", for a caller that may discard it. The PUT
+    /// stop rule probes the cost pick this way before deciding whether to
+    /// narrow the candidates; the selection it then uses is the recorded one.
+    pub(crate) fn select_k_best_peers_unrecorded<'a>(
+        &self,
+        peers: impl IntoIterator<Item = &'a PeerKeyLocation>,
+        target_location: Location,
+        k: usize,
+    ) -> Vec<&'a PeerKeyLocation> {
+        self.select_k_best_peers_inner(peers, target_location, k, false, false, false)
+            .0
+    }
+
+    fn select_k_best_peers_inner<'a>(
+        &self,
+        peers: impl IntoIterator<Item = &'a PeerKeyLocation>,
+        target_location: Location,
+        k: usize,
+        capture: bool,
+        routes: bool,
+        record_stats: bool,
+    ) -> (
+        Vec<&'a PeerKeyLocation>,
+        RoutingDecisionInfo,
+        Option<dataset::DecisionCapture<'a>>,
+    ) {
         let total_routing_events = self.failure_estimator.len();
 
         if k == 0 {
@@ -3420,7 +3467,7 @@ impl Router {
 
             // Record where the winner sat in distance order, so the cost of the
             // candidate-window truncation can be measured rather than guessed.
-            if let Some((distance_rank, winner, _, _)) = scored.first() {
+            if let (true, Some((distance_rank, winner, _, _))) = (record_stats, scored.first()) {
                 self.selection_ranks
                     .record(*distance_rank, closest.len(), candidates_available);
                 if routes {
@@ -3573,6 +3620,7 @@ impl Router {
             delegate_module_cache_total_bytes: None,
             delegate_module_cache_budget_bytes: None,
             delegate_module_cache_evictions_total: None,
+            compile: None,
             // Capability-relative hosting-budget gauges populated by Ring on the
             // snapshot cadence (#4642 A2).
             hosting_budget_bytes: None,
@@ -3597,6 +3645,7 @@ impl Router {
             hosting_oom_valve_evictions_total: None,
             hosting_subscribed_evictions_total: None,
             hosting_cost_evictions_total: None,
+            hosting_idle_ttl_evictions_total: None,
             hosting_resident_overhead_budget_bytes: None,
             hosting_resident_overhead_bytes: None,
             hosting_resident_overhead_evictions_total: None,
@@ -3841,6 +3890,7 @@ impl Router {
             contract_lane_refused_background_total: None,
             relay_admission_refused_total: None,
             relay_get_overload_not_found_total: None,
+            put_finalized_local_after_forward_failure_total: None,
         }
     }
 

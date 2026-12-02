@@ -8,6 +8,8 @@ members = [
 	"tests/test-contract-integration",
 	"tests/test-contract-update-nochange",
 	"tests/test-contract-mock-aligned",
+	"tests/test-contract-update-validates",
+	"tests/test-contract-update-validates-off",
 	"tests/test-contract-requires-related",
 	"tests/test-contract-delta-trap"
 ]
@@ -70,6 +72,7 @@ notify = "8"
 tar = "0.4"
 tempfile = "3"
 xz2 = "0.1"
+zstd = "0.13"
 
 # Serialization
 flatbuffers = "25.9"
@@ -123,36 +126,37 @@ console-subscriber = "0.5.0"
 # stack-switching feature (undefined symbol wasmtime_continuation_start).
 # Disable default features and re-enable all defaults except stack-switching.
 # TODO: Re-enable default features once upstream fixes the linker regression.
-wasmtime = { version = "47", default-features = false, features = [
+wasmtime = { version = "48", default-features = false, features = [
     "anyhow", "async", "backtrace", "cache", "cranelift",
     "compile-time-builtins", "component-model", "component-model-async",
     "coredump", "debug", "debug-builtins", "demangle", "addr2line",
     "gc", "gc-drc", "gc-null", "parallel-compilation", "pooling-allocator",
-    "profiling", "runtime", "std", "threads", "wat",
+    "profiling", "runtime", "std", "threads",
 ] }
 # Lightweight WASM section parser used to reject debug-compiled contracts at
 # PUT time (crates/core/src/client_events.rs::contains_debug_sections) and to
 # detect the deprecated host-clock import
 # (crates/core/src/conformance/host_clock.rs).
 #
-# This was pinned to match the copy wasmtime resolved transitively, so that
-# cargo reused one build. That is NO LONGER TRUE and the intent has not been
-# re-established: the lock now carries 0.244.0, 0.252.0 and 0.257.1, so we
-# parse with a different wasmparser from the one wasmtime validates with. It
-# is immaterial to both consumers today — each reads only section framing,
-# which is stable across these versions, and each runs immediately before a
-# real wasmtime validation that has the final say — but do not restate the
-# single-copy claim without re-checking `cargo tree -d -p wasmparser`.
-wasmparser = "0.258"
+# The version is pinned to the one wasmtime resolves (`cargo tree -i
+# wasmparser@<version>` must show wasmtime and wasmtime-environ on the same copy
+# as this crate). The acceptance scan in
+# crates/core/src/wasm_runtime/engine/compile_limits.rs runs a full validation
+# and reads every operator, so it must parse exactly what the engine compiles.
+# The unit test `scan_and_engine_use_one_wasmparser` fails when the lock file
+# carries two different versions for the two consumers.
+wasmparser = "0.254"
 # Test-only WAT assembler, so a fixture module can state its imports in text
 # rather than as hand-encoded LEB128. Already in the lock file: wasmtime's
 # "wat" feature above pulls the same crate, so this adds no new build.
 wat = "1"
+# Bounded compile thread pool (crates/core/src/wasm_runtime/engine/wasmtime_engine.rs).
+rayon = "1"
 
 # Testing/simulation
 arbitrary = { version = "1", features = ["derive"] }
 criterion = { version = "0.8", features = ["async_tokio"] }
-freenet-test-network = "0.1.24"
+freenet-test-network = "0.1.25"
 httptest = "0.16"
 proptest = "1"
 regex = "1"

@@ -382,16 +382,18 @@ network_bridge.send(target, msg).await?;    // 2. Send message
 ### Visited Peers (Privacy-Preserving)
 
 The `VisitedPeers` bloom filter tracks visited peers during GET/SUBSCRIBE/CONNECT.
-Its measured false-positive rates (about 1 in 3,700 checks with 10 peers marked)
-are in the `VisitedPeers` docs, along with why they exceed the textbook rate for
-small sets (#5994).
+Its measured false-positive rates (about 1 in 8,400 checks with 10 peers marked
+now that `CHECK_REPAIRED_INDICES` is active, down from 1 in 3,700 before the
+floor passed `REPAIRED_INDICES_MIN_VERSION` (`0.2.151`) at `0.2.157`) are in the
+`VisitedPeers` docs, along with why they exceed the textbook rate for small sets
+(#5994).
 
 **Cross-release compatibility:** receivers recompute bit indices from the
 transaction id, so every release must derive the same indices. Peers mark a
-superset of the old indices and keep checking the old ones until the repaired
-marking has shipped (`REPAIRED_INDICES_SHIPPED_IN`) and the handshake floor
-reaches `REPAIRED_INDICES_MIN_VERSION`. Raise the floor that far only once
-older releases have left the network.
+superset of the old indices and kept checking the old ones until the repaired
+marking shipped (`REPAIRED_INDICES_SHIPPED_IN`) and the handshake floor
+reached `REPAIRED_INDICES_MIN_VERSION` (confirmed when `min-compatible-version`
+was raised to `0.2.157`).
 
 **Privacy feature:** Hash keys derived from transaction ID, so same peer hashes differently in different transactions.
 

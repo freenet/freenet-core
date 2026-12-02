@@ -274,6 +274,20 @@ async fn run_network(config: Config) -> anyhow::Result<()> {
     // is built, because only this binary marks its clean exits (see `main`).
     freenet::enable_quic_crash_breaker();
 
+    // Before the node is built: a failed bind exits from inside `build`, and its
+    // exit code reads this opt-in (`exit_for_quic_bind_failure`).
+    // #4551: only emit the distinct fast-crash exit code (45) for a sub-60s fatal
+    // exit when the supervisor actually understands it. The regenerated Freenet
+    // systemd unit and macOS launchd CLI wrapper both advertise this via
+    // SYSTEMD_FAST_CRASH_ENV_VAR (both run `freenet update` on 42 OR 45 and
+    // count 45 toward crash-loop limits). A node running this binary under an
+    // OLD/custom systemd unit (auto-updated but not reinstalled), under the
+    // macOS/Windows in-process run-wrapper (knows only 42), or unsupervised
+    // keeps exiting 42 so its existing exit-42 self-heal/limiting still works.
+    if std::env::var_os(commands::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR).is_some() {
+        freenet::enable_fast_crash_exit_code();
+    }
+
     // #5940: a gateway exits through the fatal listener path, for its
     // supervisor to restart it, when that restores QUIC: its QUIC endpoint
     // died, or a crash-breaker cooldown that kept QUIC off for the run ended.
@@ -285,6 +299,16 @@ async fn run_network(config: Config) -> anyhow::Result<()> {
         GatewayQuicRestarts::OffUnverified => freenet::note_gateway_supervisor_unverified(),
         GatewayQuicRestarts::Off => {}
     }
+
+    // W-S6: once there is no UDP to fall back to, a transport-fatal exit (a QUIC
+    // endpoint that cannot be built or that died) runs this update check first,
+    // so the release that fixes the node is staged before the exit. Dark while
+    // `QUIC_BREAKER_UDP_FALLBACK` is true: the library does not call it.
+    FATAL_EXIT_UPDATE_DISABLED.store(
+        auto_update_is_disabled(build_info::GIT_DIRTY, disable_auto_update),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    freenet::register_fatal_exit_update_check(fatal_exit_update_check);
 
     let node_config = NodeConfig::new(config)
         .await
@@ -360,15 +384,18 @@ async fn run_network_node_with_signals(
     disable_auto_update: bool,
 ) -> anyhow::Result<()> {
     use commands::auto_update::{
-        UPDATE_REPOLL_INTERVAL, UPDATE_REPOLL_JITTER_FRACTION, UpdateCheckResult,
-        UpdateNeededError, check_if_update_available, claim_update_attempt,
+        HandshakeFailureTrigger, UPDATE_REPOLL_INTERVAL, UPDATE_REPOLL_JITTER_FRACTION,
+        UpdateCheckResult, UpdateNeededError, check_if_update_available, claim_update_attempt,
         claim_update_attempt_after_staging, clear_version_mismatch, get_open_connection_count,
         has_reached_max_backoff, has_version_mismatch, jittered_repoll_interval,
         repoll_deadline_while_cooling, reset_backoff, should_attempt_update, startup_update_check,
-        update_attempt_claimable, version_mismatch_generation,
+        update_attempt_claimable, update_attempt_would_spend_retry, version_mismatch_generation,
     };
     use commands::update::stage_latest_release;
-    use freenet::transport::{clear_urgent_update, get_highest_seen_version, is_urgent_update};
+    use freenet::transport::{
+        clear_urgent_update, get_bootstrap_rounds_without_connection, get_highest_seen_version,
+        is_urgent_update,
+    };
     use tokio::signal;
 
     // #4549: this is the real node process (not a test / embedded use), so enable the
@@ -376,18 +403,6 @@ async fn run_network_node_with_signals(
     // (code 42) for a prompt systemd restart + auto-update, instead of risking a hang
     // in teardown that leaves the node network-dead and spinning.
     freenet::enable_abort_on_fatal_listener_exit();
-
-    // #4551: only emit the distinct fast-crash exit code (45) for a sub-60s fatal
-    // exit when the supervising unit actually understands it. The regenerated Freenet
-    // systemd unit advertises that via SYSTEMD_FAST_CRASH_ENV_VAR (it keeps 45 out of
-    // SuccessExitStatus, sets StartLimitAction=none, and runs `freenet update` on 42
-    // OR 45). A node running this binary under an OLD/custom systemd unit (auto-updated
-    // but not reinstalled), under the macOS/Windows run-wrapper (knows only 42), or
-    // unsupervised must keep exiting 42 so its existing exit-42 self-heal/limiting
-    // still works — so the marker, not a broad systemd heuristic, is the gate.
-    if std::env::var_os(commands::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR).is_some() {
-        freenet::enable_fast_crash_exit_code();
-    }
 
     // #4604: this is the real node process, so let the contract storage layer
     // exit-for-restart if redb gets poisoned by a transient I/O error (e.g. a disk
@@ -641,6 +656,14 @@ async fn run_network_node_with_signals(
             freenet::quic_crash_loop_update_now(),
             freenet::config::GlobalRng::random_u64(),
         );
+        // Test builds only: push the startup check out of the way, so a
+        // real-process test of the check before a fatal exit is the only
+        // claimant of the update attempt.
+        #[cfg(feature = "testing")]
+        let startup_jitter_secs = std::env::var("FREENET_TEST_STARTUP_UPDATE_JITTER_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(startup_jitter_secs);
         // `startup_check_ran` is true only if the claim, made after the
         // jitter, allowed the check.
         let (startup_check_ran, latest) = match startup_attempt {
@@ -773,6 +796,13 @@ async fn run_network_node_with_signals(
         // First periodic re-poll is one (jittered) interval out; the boot-time
         // startup_update_check above already covered "right now".
         let mut next_repoll = Instant::now() + repoll_delay();
+        // Update check when the node cannot join (#5940 prerequisite). It only
+        // adds a check; the boot check and the re-poll above are untouched.
+        let mut handshake_trigger = HandshakeFailureTrigger::default();
+        // A boot check that ran counts as this rule's last check, so a node
+        // that cannot connect at boot does not ask GitHub again a minute or
+        // two later.
+        handshake_trigger.seed_from_boot_check(Instant::now(), startup_check_ran);
         let our_version = parse_our_version();
         // #5799: while a newer release cools down after failed attempts,
         // nothing asks GitHub or claims a retry; the signals are kept and act
@@ -1067,6 +1097,60 @@ async fn run_network_node_with_signals(
                 isolated_mismatch_since = None;
             }
 
+            // --- Priority 3b: Check on handshake failure ---
+            //
+            // A node with no connection whose last few bootstrap rounds, each
+            // sent to every known gateway, all failed asks GitHub now instead
+            // of waiting for the next re-poll (up to 7.5 h away): the network
+            // may have moved past this version. Same claim, blocked-version
+            // gate and staging as the re-poll; at most one check an hour per process
+            // (the cap is in memory and restarts with the process). Not
+            // run while a release cools down, and then it does not use up the
+            // hour. It also stays out when the claim would spend a locked-out
+            // node's daily retry (#3934): this fires when the node is likely
+            // offline, so the retry would go on a fetch that cannot succeed.
+            // The hour starts only once the claim is granted.
+            if !cooling()
+                && handshake_trigger.due(
+                    Instant::now(),
+                    get_open_connection_count(),
+                    get_bootstrap_rounds_without_connection(),
+                )
+                && !update_attempt_would_spend_retry()
+            {
+                if let Ok(attempt) = claim_update_attempt() {
+                    handshake_trigger.record_started(Instant::now());
+                    tracing::info!(
+                        rounds = get_bootstrap_rounds_without_connection(),
+                        checks_started = commands::auto_update::handshake_failure_checks_started(),
+                        "No connection after repeated gateway handshake failures: checking GitHub"
+                    );
+                    match detect_unblocked_release(attempt).await {
+                        ReleaseCheck::NoneNewer => {}
+                        ReleaseCheck::Blocked(new_version) => {
+                            tracing::warn!(
+                                new_version = %new_version,
+                                "Handshake-failure check: newer version is locally blocked; not triggering auto-update"
+                            );
+                        }
+                        ReleaseCheck::Newer(new_version) => {
+                            tracing::info!(
+                                new_version = %new_version,
+                                "Handshake-failure check: newer version on GitHub, triggering auto-update"
+                            );
+                            if stage_latest_release(build_info::VERSION, Some(&new_version))
+                                .await
+                                .should_exit()
+                            {
+                                #[allow(clippy::let_underscore_must_use)]
+                                let _ = update_tx.send(new_version);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
             // --- Priority 4: Periodic direct GitHub re-poll (#4073) ---
             //
             // Independent of any peer signal: re-run the SAME one-shot startup
@@ -1271,6 +1355,163 @@ async fn run_network_node_with_signals(
     }
 
     result
+}
+
+/// What asking GitHub for a newer release found, after the local blocks.
+enum ReleaseCheck {
+    /// No release newer than this binary, or GitHub could not be reached.
+    NoneNewer,
+    /// A newer release this node must not install: pinned known-bad after a
+    /// crash-loop rollback, or its install repeatedly failed (#4073).
+    Blocked(String),
+    /// A newer release that may be installed.
+    Newer(String),
+}
+
+/// The one-shot GitHub check and the local-block gate shared by the
+/// handshake-failure trigger and the update check before a fatal exit: each
+/// logs and acts on the result its own way.
+async fn detect_unblocked_release(attempt: commands::auto_update::UpdateAttempt) -> ReleaseCheck {
+    let Some(new_version) =
+        commands::auto_update::startup_update_check(attempt, build_info::VERSION).await
+    else {
+        return ReleaseCheck::NoneNewer;
+    };
+    if commands::rollback::is_version_pinned_bad(&new_version)
+        || commands::rollback::is_version_install_gated(&new_version)
+    {
+        ReleaseCheck::Blocked(new_version)
+    } else {
+        ReleaseCheck::Newer(new_version)
+    }
+}
+
+/// Whether auto-update is off for this process (a dirty build or the operator's
+/// opt-out), so the update check before a fatal exit stays out.
+static FATAL_EXIT_UPDATE_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The check registered with the library to run before a transport-fatal exit
+/// (`freenet::register_fatal_exit_update_check`).
+fn fatal_exit_update_check()
+-> std::pin::Pin<Box<dyn std::future::Future<Output = freenet::FatalExitCheckEnd> + Send>> {
+    Box::pin(check_for_update_before_fatal_exit())
+}
+
+/// Wait for an operator's stop (SIGTERM, or Ctrl+C), which ends the update
+/// check before a fatal exit: the node's own signal handling is not running
+/// yet or any more at that point, and a stop that waits out the check can run
+/// into the service manager's stop timeout.
+///
+/// The SIGTERM listener is installed when this is called, not when the future
+/// is first polled, so a SIGTERM that arrives as the check starts is not
+/// missed. Ctrl+C's handler is installed on the first poll, which the caller's
+/// `select!` makes at once, before the check's own steps run.
+fn stop_signal() -> impl std::future::Future<Output = ()> {
+    use tokio::signal;
+    #[cfg(unix)]
+    let sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).ok();
+    async move {
+        // Registered independently: a SIGTERM listener that could not be
+        // installed must not make Ctrl+C a no-op.
+        let term = async {
+            #[cfg(unix)]
+            if let Some(mut sigterm) = sigterm {
+                sigterm.recv().await;
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        // A Ctrl+C handler that could not be installed is not a stop.
+        let interrupt = async {
+            if signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = term => {},
+            () = interrupt => {},
+        }
+    }
+}
+
+/// [`check_for_update_before_fatal_exit_steps`], abandoned when an operator
+/// asks the process to stop.
+async fn check_for_update_before_fatal_exit() -> freenet::FatalExitCheckEnd {
+    let stop = stop_signal();
+    tokio::select! {
+        () = check_for_update_before_fatal_exit_steps() => freenet::FatalExitCheckEnd::Finished,
+        () = stop => {
+            tracing::info!("Fatal-exit update check: stopped by a signal, exiting now");
+            freenet::FatalExitCheckEnd::Stopped
+        }
+    }
+}
+
+/// Test builds only: make the check hang or panic, so a real-process test can
+/// drive the exit's bound, its reaction to a stop and to a panicking check.
+#[cfg(feature = "testing")]
+async fn test_fatal_exit_check_faults() {
+    if std::env::var_os("FREENET_TEST_FATAL_EXIT_CHECK_PANICS").is_some() {
+        panic!("test fault: the fatal-exit update check panics");
+    }
+    if std::env::var_os("FREENET_TEST_FATAL_EXIT_CHECK_HANGS").is_some() {
+        tracing::info!("Fatal-exit update check: test fault, hanging");
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The steps of the handshake-failure check (cooling and retry-spend gates, the
+/// claim, `detect_unblocked_release`, `stage_latest_release`), without its
+/// `update_tx` send: the caller exits the
+/// process whatever this finds, and the supervisor's update hook installs what
+/// was staged. Bounded by the caller's timeout; fails open on every error.
+async fn check_for_update_before_fatal_exit_steps() {
+    #[cfg(feature = "testing")]
+    test_fatal_exit_check_faults().await;
+    use commands::auto_update::{claim_update_attempt, update_attempt_would_spend_retry};
+    use commands::update::stage_latest_release;
+    if FATAL_EXIT_UPDATE_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("Fatal-exit update check skipped: auto-update is disabled on this node");
+        return;
+    }
+    if commands::rollback::update_cooldown_pending(build_info::VERSION).is_some()
+        || update_attempt_would_spend_retry()
+    {
+        tracing::warn!(
+            "Fatal-exit update check skipped: a release is cooling down or the update retry is \
+             locked out"
+        );
+        return;
+    }
+    let Ok(attempt) = claim_update_attempt() else {
+        tracing::warn!("Fatal-exit update check skipped: the update attempt claim was refused");
+        return;
+    };
+    tracing::info!(
+        current = build_info::VERSION,
+        "Fatal-exit update check: asking GitHub before the process exits"
+    );
+    let new_version = match detect_unblocked_release(attempt).await {
+        ReleaseCheck::NoneNewer => {
+            tracing::info!("Fatal-exit update check: no newer release found");
+            return;
+        }
+        ReleaseCheck::Blocked(new_version) => {
+            tracing::warn!(
+                new_version = %new_version,
+                "Fatal-exit update check: newer version is locally blocked; not staging it"
+            );
+            return;
+        }
+        ReleaseCheck::Newer(new_version) => new_version,
+    };
+    tracing::info!(
+        new_version = %new_version,
+        "Fatal-exit update check: newer version on GitHub, staging it before the exit"
+    );
+    let staged = stage_latest_release(build_info::VERSION, Some(&new_version)).await;
+    tracing::info!(new_version = %new_version, staged = ?staged, "Fatal-exit update check: finished");
 }
 
 /// The startup update check waits a random 0 to this many seconds first
@@ -1715,15 +1956,29 @@ fn parse_listening_inode(contents: &str, port_hex: &str) -> Option<String> {
     None
 }
 
+/// Format the two-line stdout emitted by `freenet --version`.
+pub(crate) fn format_version_output(
+    version: &str,
+    git_commit: &str,
+    git_dirty: &str,
+    build_timestamp: &str,
+) -> String {
+    format!(
+        "Freenet version: {version} ({git_commit}{git_dirty})\nBuild timestamp: {build_timestamp}\n"
+    )
+}
+
 fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
     if config_args.version {
-        println!(
-            "Freenet version: {} ({}{})",
-            config_args.current_version(),
-            build_info::GIT_COMMIT,
-            build_info::GIT_DIRTY
+        print!(
+            "{}",
+            format_version_output(
+                config_args.current_version(),
+                build_info::GIT_COMMIT,
+                build_info::GIT_DIRTY,
+                build_info::BUILD_TIMESTAMP,
+            )
         );
-        println!("Build timestamp: {}", build_info::BUILD_TIMESTAMP);
         return Ok(());
     }
 
@@ -1878,18 +2133,21 @@ fn freenet_main() -> anyhow::Result<()> {
         // ConfigPaths, which creates them (and has no default in debug builds).
         Some(Command::Service(ServiceCommand::UrlHandler(cmd))) => cmd.run(),
         Some(Command::Service(cmd)) => {
-            // Build only ConfigPaths (directory layout), not the full Config
-            // which triggers a remote gateway fetch that fails on fresh
-            // installs or before the network is ready (see #3717).
-            let config_paths =
-                std::sync::Arc::new(cli.config.config_paths.build(cli.config.id.as_deref())?);
-
+            // Build ConfigPaths lazily only for service subcommands that read
+            // node config/data directories (Status, Disable, Enable, Report).
+            // Commands like `sudo freenet service install --system` must not
+            // eagerly create root-owned 0o700 data directories inside $HOME
+            // before their own handler runs (see #3717).
             cmd.run(
                 build_info::VERSION,
                 build_info::GIT_COMMIT,
                 build_info::GIT_DIRTY,
                 build_info::BUILD_TIMESTAMP,
-                config_paths,
+                || {
+                    Ok(std::sync::Arc::new(
+                        cli.config.config_paths.build(cli.config.id.as_deref())?,
+                    ))
+                },
             )
         }
         Some(Command::Update(cmd)) => {
@@ -2016,6 +2274,11 @@ fn log_umask_override() {
 fn log_umask_override() {}
 
 fn main() {
+    // A compile worker is this binary started with a hidden first argument. It
+    // must run before anything else here (no logging, no config, no runtime) and
+    // never returns; for any other start this returns at once.
+    freenet::run_compile_worker_if_requested();
+
     // Anchor the bootstrap-latency clock at process start, before anything
     // else, so `freenet.bootstrap.time_to_min_connections_seconds` measures
     // what its name says — including config load, storage open and the
@@ -3283,6 +3546,43 @@ mod tests {
         }
     }
 
+    /// Guard for tests that temporarily change `umask(2)`. Serializes all
+    /// `ScopedUmask` callers in this test binary via a process-wide mutex and
+    /// restores the previous mask on drop (including on panic).
+    ///
+    /// Note: `umask(2)` is process-global on Linux (and POSIX), so this only
+    /// serializes tests that opt in via `ScopedUmask`, and nested calls on the
+    /// same thread would deadlock.
+    #[cfg(unix)]
+    pub(crate) struct ScopedUmask {
+        prior: libc::mode_t,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl ScopedUmask {
+        pub(crate) fn new(mask: libc::mode_t) -> Self {
+            static UMASK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = UMASK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SAFETY: `umask(2)` is a thread-safe POSIX syscall and `UMASK_TEST_LOCK`
+            // serializes all umask-mutating tests in this binary.
+            let prior = unsafe { libc::umask(mask) };
+            Self { prior, _lock: lock }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ScopedUmask {
+        fn drop(&mut self) {
+            // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
+            unsafe {
+                libc::umask(self.prior);
+            }
+        }
+    }
+
     /// Regression test for issue #4196: a plain `File::create` from
     /// inside a `tokio::spawn`'d task on a tokio worker thread must
     /// land at mode `0o600` after `set_secure_umask` runs, even though
@@ -3297,12 +3597,9 @@ mod tests {
 
         // Force a permissive baseline umask so we are actually testing
         // that `set_secure_umask` tightens it (not that the test
-        // harness already happened to start at 0o077). Capture the
-        // prior value so we can restore it before returning — leaking
-        // a tight umask into the rest of the test binary would mask
-        // bugs in other tests' file-permission assertions.
-        // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
-        let prior = unsafe { libc::umask(0o022) };
+        // harness already happened to start at 0o077). `ScopedUmask`
+        // serializes umask-mutating tests and restores the prior mask on drop.
+        let _umask_guard = ScopedUmask::new(0o022);
 
         // Sanity-check the baseline by creating a file BEFORE
         // tightening: under `umask(0o022)` it should land at `0o644`.
@@ -3361,16 +3658,13 @@ mod tests {
             .mode()
             & 0o777;
 
-        // Restore the prior umask on the test-runner thread BEFORE
-        // asserting so a failure does not leak a tightened mask into
-        // subsequent tests. We deliberately do NOT restore on the
-        // tokio worker threads: macOS umask is per-thread, but the
-        // runtime is dropped at the end of this block, so the worker
-        // threads exit before any other test can observe their state.
-        // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
-        unsafe {
-            libc::umask(prior);
-        }
+        // Restore the prior umask BEFORE asserting (via ScopedUmask::drop) so
+        // a failure does not leak a tightened mask into subsequent tests. We
+        // deliberately do NOT restore on the tokio worker threads: macOS umask
+        // is per-thread, but the runtime is dropped at the end of this block,
+        // so the worker threads exit before any other test can observe their
+        // state.
+        drop(_umask_guard);
 
         assert_eq!(
             worker_file_mode, 0o600,
@@ -3427,6 +3721,111 @@ mod tests {
             .map(|line| line.split_once("//").map(|(code, _)| code).unwrap_or(line))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The handshake-failure update check (#5940 prerequisite) stays plugged
+    /// in: the update task consults the rule behind the cooling gate, skips a
+    /// node whose claim would spend its locked-out retry, claims, and only then
+    /// records the start; and the maintenance loop publishes the pacer's real
+    /// round count (a constant fails).
+    #[test]
+    fn the_handshake_failure_check_is_wired_in_order() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let body = fn_body(&src, "async fn run_network_node_with_signals(");
+        let flat: String = body.split_whitespace().collect();
+        assert!(
+            flat.contains(
+                "handshake_trigger.seed_from_boot_check(Instant::now(),startup_check_ran);"
+            ),
+            "a boot check that ran must seed the trigger's interval"
+        );
+        let gate = flat
+            .find("if!cooling()&&handshake_trigger.due(")
+            .expect("the update task must consult the trigger behind the cooling gate");
+        let after = &flat[gate..];
+        let spend = after
+            .find("!update_attempt_would_spend_retry()")
+            .expect("the trigger must skip a node whose claim would spend its retry");
+        let claim = after
+            .find("claim_update_attempt()")
+            .expect("the trigger claims");
+        let record = after
+            .find("handshake_trigger.record_started(")
+            .expect("the trigger records a started check");
+        assert!(spend < claim && claim < record, "spend gate, claim, record");
+        assert!(after.contains("get_bootstrap_rounds_without_connection()"));
+
+        let ring = strip_line_comments(include_str!("../ring.rs"));
+        let ring_flat: String = ring.split_whitespace().collect();
+        assert!(
+            ring_flat.contains(
+                "set_bootstrap_rounds_without_connection(op_manager.bootstrap_pacer.lock().rounds_without_connection(),)"
+            ),
+            "connection_maintenance must publish BootstrapPacer::rounds_without_connection"
+        );
+    }
+
+    /// The update check before a fatal exit takes the same gates as the
+    /// handshake-failure trigger, in the same order, and detects through the
+    /// function both share. The gates are written out in each place because the
+    /// trigger's are interleaved with its own state and pinned in order above,
+    /// so this pins the second copy: dropping any gate, or the claim, fails.
+    #[test]
+    fn the_fatal_exit_update_check_has_every_gate_in_order() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let body: String = fn_body(&src, "async fn check_for_update_before_fatal_exit_steps(")
+            .split_whitespace()
+            .collect();
+        let mut at = 0;
+        for step in [
+            "FATAL_EXIT_UPDATE_DISABLED.load(",
+            "update_cooldown_pending(build_info::VERSION)",
+            "update_attempt_would_spend_retry()",
+            "claim_update_attempt()",
+            "detect_unblocked_release(attempt)",
+            "stage_latest_release(build_info::VERSION,Some(&new_version))",
+        ] {
+            let found = body[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("`{step}` missing or out of order in {body}"));
+            at += found + step.len();
+        }
+        assert!(
+            !body.contains("update_tx"),
+            "the fatal-exit check exits the process itself and sends no update"
+        );
+        let detect: String = fn_body(&src, "async fn detect_unblocked_release(")
+            .split_whitespace()
+            .collect();
+        for needle in [
+            "startup_update_check(attempt,build_info::VERSION)",
+            "is_version_pinned_bad(&new_version)",
+            "is_version_install_gated(&new_version)",
+        ] {
+            assert!(
+                detect.contains(needle),
+                "detect_unblocked_release lacks {needle}"
+            );
+        }
+        let task: String = fn_body(&src, "async fn run_network_node_with_signals(")
+            .split_whitespace()
+            .collect();
+        assert!(
+            task.contains("matchdetect_unblocked_release(attempt).await{"),
+            "the handshake trigger must detect through the shared function"
+        );
+        // A stop ends the check, and the registration is in `run_network`.
+        let wrapper: String = fn_body(&src, "async fn check_for_update_before_fatal_exit(")
+            .split_whitespace()
+            .collect();
+        assert!(wrapper.contains("()=stop=>"), "{wrapper}");
+        let run: String = fn_body(&src, "async fn run_network(")
+            .split_whitespace()
+            .collect();
+        let register = run
+            .find("freenet::register_fatal_exit_update_check(fatal_exit_update_check)")
+            .expect("registration");
+        assert!(register < run.find(".build(clients)").expect("build"));
     }
 
     /// #5975: `run_network` records the updater's state BEFORE the node is
@@ -3662,8 +4061,8 @@ mod tests {
             );
         }
         assert_eq!(
-            sends, 7,
-            "expected the 7 update trigger sites in freenet.rs"
+            sends, 8,
+            "expected the 8 update trigger sites in freenet.rs"
         );
         // Stale staged releases are cleared once auto-update is known to be on,
         // before the startup check can stage a new one. Bounded to the

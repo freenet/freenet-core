@@ -467,6 +467,7 @@ async fn a_notification_run_sees_the_same_params_as_a_client_run() {
             state: WrappedState::new(b"changed".to_vec()),
             related_contracts: RelatedContracts::default(),
             contract: Some(contract.clone()),
+            origin: crate::contract::PutOrigin::LocalClient,
         })
         .await
         .expect("handler reply")

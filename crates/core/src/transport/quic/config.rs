@@ -222,8 +222,11 @@ pub(crate) const UNANNOUNCED_CREDIT_SLACK: u32 = MAX_UNI_STREAMS / 8;
 ///   at [`DATA_START_UNI_STREAMS`] and raises only once all its streams are
 ///   busy, so capping the permits below its limit would stop the raise.
 ///   Until it raises, the reserve does not hold: a send past its limit waits
-///   in `open_uni` until its open deadline and ends `NotOpened` (on UDP),
-///   never `MaybeDelivered`, counted `quic_data_event_stream_limit_full`.
+///   in `open_uni` until its open deadline and ends `NotOpened`, never
+///   `MaybeDelivered`, counted `quic_data_event_stream_limit_full`. An upgraded
+///   path then sends it on UDP. A native path has no UDP session, so it sends it
+///   again on the same path (`route::NOT_OPENED_RETRIES` times) and drops it only
+///   after that.
 pub(crate) const STREAMED_SEND_LIMIT: u32 =
     MAX_UNI_STREAMS - RESERVED_UNI_STREAMS - UNANNOUNCED_CREDIT_SLACK;
 const _: () = assert!(RESERVED_UNI_STREAMS > 0 && STREAMED_SEND_LIMIT > 0);
@@ -246,7 +249,7 @@ pub(crate) const INCOMING_BUFFER_TOTAL_BYTES: u64 = 1024 * 1024;
 
 // Measured terms of the memory one QUIC connection holds, per side, from
 // `quic::memory_tests` with quinn 0.11.12 / quinn-proto 0.11.19 / rustls
-// 0.23.45, in bytes rounded up to jemalloc's size classes as the node's
+// 0.23.45 (re-checked on 0.23.46, see `QUIC_MEMORY_MEASURED_WITH`), in bytes rounded up to jemalloc's size classes as the node's
 // linux-gnu build allocates them (`util::alloc_count`). The committed tree
 // links freenet-quinn / freenet-quinn-proto 0.11.13 (see
 // `QUIC_MEMORY_MEASURED_WITH`); every pin test passes against it, so the
@@ -538,13 +541,14 @@ pub(crate) fn quic_memory_ceiling_terms(memory_limit: usize) -> [(&'static str, 
 }
 
 /// The most memory a node's QUIC connections hold with data off: every one a
-/// shadow path ([`QUIC_SHADOW_CONNECTION_CHARGE_BYTES`]) at the default
-/// connection limit, which is not lowered without data. Shadow paths take no
-/// growth budget. A node set to more connections holds proportionally more
-/// (1,000 shadow paths: about 475 MiB); that is stated, not clamped.
+/// shadow path ([`QUIC_SHADOW_CONNECTION_CHARGE_BYTES`]) at the highest
+/// default connection limit ([`crate::config::DEFAULT_GATEWAY_MAX_CONNECTIONS`],
+/// which is not lowered without data). Shadow paths take no growth budget. A
+/// node set to more connections holds proportionally more (1,000 shadow paths:
+/// about 475 MiB); that is stated, not clamped.
 #[cfg(test)]
 pub(crate) fn quic_shadow_memory_ceiling() -> usize {
-    crate::config::DEFAULT_MAX_CONNECTIONS * QUIC_SHADOW_CONNECTION_CHARGE_BYTES
+    crate::config::DEFAULT_GATEWAY_MAX_CONNECTIONS * QUIC_SHADOW_CONNECTION_CHARGE_BYTES
 }
 
 /// The most memory a node's QUIC connections hold, data on or off: the sum of
@@ -566,7 +570,7 @@ pub(crate) fn quic_memory_ceiling(memory_limit: usize) -> usize {
 pub(crate) const QUIC_MEMORY_MEASURED_WITH: [(&str, &str); 3] = [
     ("freenet-quinn", "0.11.13"),
     ("freenet-quinn-proto", "0.11.13"),
-    ("rustls", "0.23.45"),
+    ("rustls", "0.23.46"),
 ];
 
 /// The rate a QUIC connection's window is capped at
@@ -606,19 +610,26 @@ impl QuicRateLimit {
         self.global.as_ref()
     }
 
+    /// Whether this rate limit has a pacing source attached (either a positive
+    /// per-connection `bandwidth_limit` or a live-reconfigurable
+    /// `GlobalBandwidthManager`). When `true`, `LimitPacer::new` attaches a
+    /// pacer that skips its bucket mutex while `rate()` is `None` and activates
+    /// immediately if a cap is turned on live.
+    pub(crate) fn has_pacer_source(&self) -> bool {
+        self.global.is_some() || self.bandwidth_limit.is_some_and(|limit| limit > 0)
+    }
+
     /// The cap in bytes per second now, or `None` for no cap. The fair
-    /// share is read on each call, so it follows the connection count.
+    /// share is read on each call, so it follows both connection count and
+    /// live cap changes.
     pub(crate) fn rate(&self) -> Option<u64> {
         // `paced_rate` lowers a controller's rate to the cap; given no
         // controller rate (`usize::MAX`) it returns the cap itself, or
         // `usize::MAX` when there is none.
-        // The node builds no manager for a `total-bandwidth-limit` of 0
-        // (`NetworkApiConfig::global_bandwidth_manager`), for UDP and QUIC
-        // alike.
         let global = self
             .global
             .as_ref()
-            .map(|global| global.current_per_connection_rate());
+            .and_then(|global| global.effective_per_connection_rate());
         match crate::transport::peer_connection::paced_rate(
             usize::MAX,
             global,

@@ -2410,6 +2410,84 @@ fn a_hold_left_by_an_ended_connection_stops_pausing_the_ack_watch() {
     );
 }
 
+/// Disabling the egress cap live while a `QuicPoller` is held wakes the poller,
+/// clears its `AdmissionWaiter`, releases the recorded hold, and admits writes
+/// immediately; re-enabling the cap later works cleanly with the cleared waiter.
+#[test]
+fn disabling_cap_while_quic_poller_is_held_wakes_and_releases_hold() {
+    use quinn::AsyncUdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake};
+
+    struct FlagWaker(AtomicBool);
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
+    // 10 KB/s: refilling one 1 200-byte datagram takes 120 ms, well past the
+    // 25 ms advance below so the wakeup MUST come from `set_rate(0)`, not timer expiry.
+    let rate = 10_000;
+    let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((rate, &time)));
+    let cap = demux.egress_cap_handle().expect("cap handle").clone();
+    cap.charge_unpaced(cap.burst_bytes() as usize);
+
+    let holds = Arc::new(socket.cap_holds().like());
+    let mut poller = super::socket::with_poller_holds(&holds, || socket.clone().create_io_poller());
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = std::task::Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
+    let held_before = holds.read();
+    assert!(held_before.held_now, "poller must be recorded as held");
+    assert!(
+        held_before.validity > Duration::ZERO,
+        "enabled cap must report non-zero hold validity"
+    );
+    assert!(!flag.0.load(Ordering::Acquire));
+
+    time.advance(Duration::from_millis(25));
+    assert!(
+        !flag.0.load(Ordering::Acquire),
+        "25 ms is well below the 120 ms refill timer, so poller must still be asleep"
+    );
+    cap.set_rate(0);
+    assert!(
+        flag.0.load(Ordering::Acquire),
+        "disabling the cap must wake the held QuicPoller"
+    );
+    assert!(demux.egress_cap().is_none());
+
+    assert!(
+        poller.as_mut().poll_writable(&mut cx).is_ready(),
+        "disabled cap must admit QuicPoller immediately"
+    );
+    let released = holds.read();
+    assert!(!released.held_now, "hold must be cleared on disable");
+    assert_eq!(released.validity, Duration::ZERO);
+    assert_eq!(holds.held_time(), Duration::from_millis(25));
+
+    // Re-enabling the cap after waiter.clear() must enforce pacing again.
+    cap.set_rate(rate);
+    cap.charge_unpaced(cap.burst_bytes() as usize);
+    assert!(
+        poller.as_mut().poll_writable(&mut cx).is_pending(),
+        "re-enabled drained cap must hold the poller cleanly"
+    );
+    let held_after = holds.read();
+    assert!(held_after.held_now);
+    assert!(held_after.validity > Duration::ZERO);
+}
+
 /// Recycle guard 2 per connection: while the egress cap holds one
 /// connection's transmit, another connection's acknowledgement watch, reading
 /// its own record, is not paused, and closes a peer that sends and
@@ -6075,7 +6153,7 @@ fn a_proven_server_config_accepts_each_client_by_its_own_key() {
 /// joiners, as the hub does with the node's path permits.
 fn enable_admission(endpoint: &QuicEndpoint, time: VirtualTime) -> bool {
     endpoint.attach_joiner_cap(super::upgrade::policy::QuicPathPermits::new(64));
-    endpoint.enable_gateway_admission(time)
+    endpoint.enable_gateway_admission(time, crate::transport::ramp::RestartRamp::already_over())
 }
 
 /// What a client's native dial to `server` gave, and what `server`'s
@@ -6249,6 +6327,168 @@ fn a_gateways_admission_decides_on_the_endpoints_clock() {
             Verdict::Admit,
             "a second on the endpoint's virtual clock"
         );
+    })
+}
+
+/// The endpoint spends the restart ramp it is given, not one of its own, and
+/// a ramp refusal is `ThrottledRamp`.
+#[test]
+fn the_endpoint_spends_the_restart_ramp_it_was_given() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-ramp", net.addr(1), net.addr(2), None).await;
+        let ramp_time = pair.time.clone();
+        let start = ramp_time.now_nanos();
+        let ramp = crate::transport::ramp::RestartRamp::with_clock(move || {
+            ramp_time.now_nanos().saturating_sub(start)
+        });
+        pair.b
+            .attach_joiner_cap(super::upgrade::policy::QuicPathPermits::new(64));
+        assert!(
+            pair.b
+                .enable_gateway_admission(pair.time.clone(), ramp.clone())
+        );
+        use super::admission::tests::{DecideKept, Verdict};
+        let admission = &pair.b.admission.get().expect("enabled").decisions;
+        let net_addr = |port: u16| SocketAddr::from(([192, 0, 2, 7], port));
+        for port in 1..=5 {
+            assert_eq!(admission.decide_kept(net_addr(port), true), Verdict::Admit);
+        }
+        assert_eq!(
+            admission.decide_kept(net_addr(6), true),
+            Verdict::ThrottledRamp,
+            "the window's five slots are spent"
+        );
+        assert!(ramp.try_admit().is_err(), "they were spent on this ramp");
+        pair.time.advance(Duration::from_secs(1));
+        assert_eq!(admission.decide_kept(net_addr(7), true), Verdict::Admit);
+    })
+}
+
+/// A joiner refused because the node's connection cap is full gives its ramp
+/// slot back: the load it was counted for never happened.
+#[test]
+fn a_joiner_refused_for_a_full_cap_gives_its_ramp_slot_back() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-cap-ramp", net.addr(1), net.addr(2), None).await;
+        // A clock that never moves, so the ramp's window cannot reset, and no
+        // joiner cap attached, so every admitted joiner is refused for it.
+        let ramp = crate::transport::ramp::RestartRamp::with_clock(|| 0);
+        assert!(
+            pair.b
+                .enable_gateway_admission(pair.time.clone(), ramp.clone())
+        );
+        let server_peer = PeerKey::of(pair.b_keys.public()).unwrap();
+        let tls = pair
+            .a
+            .identity
+            .client_tls_for(&server_peer, config::Alpn::Native)
+            .unwrap();
+        let client_config = pair.a.client_config(Arc::new(tls));
+        let (a, b, b_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.time.clone(),
+        );
+        drive(&pair.time, Duration::from_secs(60), async move {
+            let dial = time.timeout(Duration::from_secs(10), async move {
+                a.connect_with(b_addr, client_config, server_peer).await
+            });
+            let accept = time.timeout(
+                Duration::from_secs(10),
+                async move { b.accept_attempt().await },
+            );
+            tokio::join!(dial, accept)
+        })
+        .await;
+        use crate::transport::metrics::{GATEWAY_ADMISSION_ON_THIS_THREAD, GatewayAdmission};
+        let outcomes = GATEWAY_ADMISSION_ON_THIS_THREAD.with(|count| count.get());
+        // The client redials while it waits, so there may be several
+        // attempts; each took a slot, was refused for the cap, and gave the
+        // slot back.
+        let admitted = outcomes[GatewayAdmission::Admitted as usize];
+        assert!(admitted >= 1, "a slot was taken: an attempt was admitted");
+        assert_eq!(outcomes[GatewayAdmission::JoinerCapFull as usize], admitted);
+        assert_eq!(
+            outcomes[GatewayAdmission::Refunded as usize],
+            admitted,
+            "and each gave it back when the cap refused it"
+        );
+        assert!(
+            pair.b.admission.get().expect("enabled").decisions.tracked() == 0,
+            "no admission was kept"
+        );
+        for _ in 0..5 {
+            ramp.try_admit().expect("every slot is free again");
+        }
+        assert!(ramp.try_admit().is_err());
+    })
+}
+
+/// A gateway's first endpoint and the one the node rebuilds after it dies
+/// spend the same native restart ramp: not a new one, which would restart it.
+#[test]
+fn a_rebuilt_endpoint_keeps_the_native_restart_ramp() {
+    bounded(|| async move {
+        use crate::node::background_task_monitor::BackgroundTaskMonitor;
+        use crate::transport::connection_handler::{UdpTransportConfig, bind_udp_listener};
+        use crate::transport::quic::breaker::BreakerOutcome;
+        use crate::transport::quic::upgrade::policy::QuicPolicyConfig;
+        let network = "quic-rebuild-ramp";
+        let time = VirtualTime::new();
+        let _clock = Registration::time_source(network, time.clone());
+        let trace = crate::transport::in_memory_socket::quic_upgrade_trace(network);
+        let net = crate::transport::test_net::subnet();
+        let local = net.addr_port(1, 5020);
+        let _registered = Registration::address(local, network);
+        trace.rebuild_endpoint(local);
+        crate::transport::in_memory_socket::force_gateway_native_admission(network, local);
+        let monitor = BackgroundTaskMonitor::new();
+        let mut config: crate::config::NetworkApiConfig =
+            toml::from_str("").expect("default config");
+        config.transport_quic = Some("prefer".to_string());
+        let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
+            crate::transport::TransportKeypair::new(),
+            local.ip(),
+            5020,
+            true,
+            UdpTransportConfig {
+                quic: Some(settings()),
+                quic_policy: Some(QuicPolicyConfig::new(&config, BreakerOutcome::NotConsulted)),
+                task_registrar: Some(monitor.late_registrar()),
+                ..UdpTransportConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ramp_of = |endpoint: &QuicEndpoint| {
+            endpoint
+                .admission
+                .get()
+                .expect("a gateway admits native joins")
+                .decisions
+                .ramp()
+                .clone()
+        };
+        let first = outbound.current_quic_endpoint().expect("an endpoint");
+        let mut availability = outbound.quic_availability();
+        first.fail_driver();
+        tokio::time::timeout(Duration::from_secs(30), availability.not_up())
+            .await
+            .expect("the death is reported");
+        advance_until_up(&time, availability.clone()).await;
+        let rebuilt = outbound.current_quic_endpoint().expect("an endpoint");
+        assert!(!rebuilt.same_endpoint(&first), "a new endpoint");
+        assert!(
+            Arc::ptr_eq(&ramp_of(&first), &ramp_of(&rebuilt)),
+            "the rebuilt endpoint keeps the ramp"
+        );
+        listener.abort();
+        crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
     })
 }
 
@@ -6544,7 +6784,10 @@ fn a_joiner_is_charged_from_admission_and_released_at_each_exit() {
             let pair = pair("quic-joiner-cap-exits", net.addr(1), net.addr(2), None).await;
             let cap = QuicPathPermits::new(3);
             assert!(pair.b.attach_joiner_cap(cap.clone()));
-            assert!(pair.b.enable_gateway_admission(pair.time.clone()));
+            assert!(pair.b.enable_gateway_admission(
+                pair.time.clone(),
+                crate::transport::ramp::RestartRamp::already_over()
+            ));
             let wrong_key = TransportKeypair::new();
             let dialed_key = if exit == "handshake_failed" {
                 wrong_key.public().clone()
@@ -6653,7 +6896,10 @@ fn the_join_window_counts_from_queueing() {
             let pair = pair("quic-joiner-window", net.addr(1), net.addr(2), None).await;
             let cap = QuicPathPermits::new(3);
             assert!(pair.b.attach_joiner_cap(cap.clone()));
-            assert!(pair.b.enable_gateway_admission(pair.time.clone()));
+            assert!(pair.b.enable_gateway_admission(
+                pair.time.clone(),
+                crate::transport::ramp::RestartRamp::already_over()
+            ));
             let (client_config, server_peer) = native_client_config(&pair.a, pair.b_keys.public());
             let (a, b, b_addr, time) = (
                 pair.a.clone(),
@@ -6708,7 +6954,10 @@ fn a_joiner_with_no_room_in_the_cap_is_ignored_until_one_is_released() {
         let _ = c_keys;
         let cap = QuicPathPermits::new(3);
         assert!(pair.b.attach_joiner_cap(cap.clone()));
-        assert!(pair.b.enable_gateway_admission(pair.time.clone()));
+        assert!(pair.b.enable_gateway_admission(
+            pair.time.clone(),
+            crate::transport::ramp::RestartRamp::already_over()
+        ));
         let (a_config, server_peer) = native_client_config(&pair.a, pair.b_keys.public());
         let (c_config, _) = native_client_config(&c, pair.b_keys.public());
         let (a, b, b_addr, time) = (
@@ -6782,14 +7031,13 @@ fn a_joiner_with_no_room_in_the_cap_is_ignored_until_one_is_released() {
     })
 }
 
-/// Off by default: with gateway admission off (as it is on every node while
-/// `GATEWAY_NATIVE_ADMISSION` is false) an unknown source is ignored whether
+/// Off on an endpoint that was not given admission (a peer, or a test
+/// endpoint that did not ask): an unknown source is ignored whether
 /// or not the cap is attached, no joiner is ever charged, and the hub is
 /// what attaches the cap.
 #[test]
 fn with_admission_off_no_joiner_is_charged() {
     use super::upgrade::policy::QuicPathPermits;
-    const { assert!(!super::admission::GATEWAY_NATIVE_ADMISSION) };
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
         let net = crate::transport::test_net::subnet();
@@ -6871,7 +7119,7 @@ fn a_gateway_listener_with_admission_hands_a_join_to_the_node() {
         let wait = tokio::spawn(monitor.wait_for_any_exit());
         let mut network_config: crate::config::NetworkApiConfig =
             toml::from_str("").expect("default network config");
-        network_config.transport_quic = Some("shadow".to_string());
+        network_config.transport_quic = Some("prefer".to_string());
         let gateway_keys = TransportKeypair::new();
         let (outbound, mut inbound, listener) = bind_udp_listener::<SimulationSocket>(
             gateway_keys.clone(),
@@ -6960,6 +7208,57 @@ fn a_gateway_listener_with_admission_hands_a_join_to_the_node() {
         assert!(!wait.is_finished(), "no registered task ended");
         pump.abort();
         wait.abort();
+        listener.abort();
+        crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
+    })
+}
+
+/// A gateway configured `transport-quic = "prefer"` with `quic-max-paths = "0"`
+/// must NOT enable gateway native admission (`QuicPolicyConfig::allows_native`
+/// is false).
+#[test]
+fn a_gateway_with_zero_max_paths_does_not_enable_native_admission() {
+    bounded(|| async move {
+        use crate::node::background_task_monitor::BackgroundTaskMonitor;
+        use crate::transport::connection_handler::{UdpTransportConfig, bind_udp_listener};
+        use crate::transport::quic::breaker::BreakerOutcome;
+        use crate::transport::quic::upgrade::policy::QuicPolicyConfig;
+        let _seed = GlobalRng::seed_guard(SEED);
+        let network = "quic-admission-zero-paths";
+        let time = VirtualTime::new();
+        let _clock = Registration::time_source(network, time.clone());
+        let net = crate::transport::test_net::subnet();
+        let gateway = net.addr_port(1, 5110);
+        let _gateway_net = Registration::address(gateway, network);
+        let _forced = super::admission::force_on_for_test(gateway);
+
+        let monitor = BackgroundTaskMonitor::new();
+        let mut network_config: crate::config::NetworkApiConfig =
+            toml::from_str("").expect("default network config");
+        network_config.transport_quic = Some("prefer".to_string());
+        network_config.quic_max_paths = Some("0".to_string());
+        let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
+            TransportKeypair::new(),
+            gateway.ip(),
+            gateway.port(),
+            true,
+            UdpTransportConfig {
+                quic: Some(settings()),
+                quic_policy: Some(QuicPolicyConfig::new(
+                    &network_config,
+                    BreakerOutcome::NotConsulted,
+                )),
+                task_registrar: Some(monitor.late_registrar()),
+                ..UdpTransportConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let endpoint = outbound.quic_endpoint().expect("an endpoint");
+        assert!(
+            !endpoint.gateway_admission_enabled(),
+            "quic-max-paths = 0 must disable gateway native admission"
+        );
         listener.abort();
         crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
     })
@@ -7135,4 +7434,730 @@ fn a_native_join_refuses_a_gateway_that_proves_another_key() {
             "a join to a gateway proving another key must not connect: {result:?}"
         );
     })
+}
+
+/// A gateway admits a native rejoin from an address that is already on its
+/// demux allow-set (for example, when the previous native join connection is
+/// still open on the gateway and has no `QuicPeerPermit` in `expected_clients`).
+#[test]
+fn a_gateway_admits_a_native_rejoin_from_an_address_already_in_the_allow_set() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-native-rejoin-allowed", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let expected_client = PeerKey::of(pair.a_keys.public()).unwrap();
+        let (a, b, b_addr, b_key, b_socket, a_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.b_keys.public().clone(),
+            pair.b_socket.clone(),
+            pair.a_addr,
+            pair.time.clone(),
+        );
+        let (first_peer, second_peer) = drive(&pair.time, Duration::from_secs(60), async move {
+            let (cfg1, server_peer1) = native_client_config(&a, &b_key);
+            let (client1, server1) =
+                tokio::join!(a.connect_with(b_addr, cfg1, server_peer1), async {
+                    match b.accept_attempt().await {
+                        Some(super::EndpointAttempt::Joiner(joiner)) => joiner.establish().await,
+                        Some(super::EndpointAttempt::Allowed(_)) | None => {
+                            panic!("expected first native joiner")
+                        }
+                    }
+                });
+            let _client1 = client1.expect("first client connected");
+            let (server1, _charge1) = server1.expect("first server established");
+            let first_peer = server1.peer_key().clone();
+            assert!(
+                b_socket.is_quic_source_allowed(a_addr),
+                "premise: first joiner keeps the address on the allow-set"
+            );
+
+            // Wait past the per-address admission interval (1 s) while the
+            // first connection remains open.
+            time.sleep(super::admission::PER_ADDRESS_INTERVAL + Duration::from_millis(100))
+                .await;
+
+            let (cfg2, server_peer2) = native_client_config(&a, &b_key);
+            let a2 = a.clone();
+            let b2 = b.clone();
+            let (client2, server2) = tokio::join!(
+                time.timeout(Duration::from_secs(10), async move {
+                    a2.connect_with(b_addr, cfg2, server_peer2).await
+                }),
+                time.timeout(Duration::from_secs(10), async move {
+                    match b2.accept_attempt().await {
+                        Some(super::EndpointAttempt::Joiner(joiner)) => joiner.establish().await,
+                        Some(super::EndpointAttempt::Allowed(_)) | None => {
+                            panic!("expected second native joiner")
+                        }
+                    }
+                })
+            );
+            let _client2 = client2
+                .expect("second client did not time out")
+                .expect("second client connected");
+            let (server2, _charge2) = server2
+                .expect("second server did not time out")
+                .expect("second server established");
+            let second_peer = server2.peer_key().clone();
+            drop(server1);
+            drop(server2);
+            (first_peer, second_peer)
+        })
+        .await;
+        assert_eq!(first_peer, expected_client);
+        assert_eq!(second_peer, expected_client);
+    })
+}
+
+/// While a joiner's first native attempt is still admitted on the gateway (and
+/// therefore already holds a source permit on the allow-set), the gateway
+/// still admits `join_native`'s overlapping second attempt instead of ignoring
+/// it.
+#[test]
+fn a_gateways_admission_admits_an_overlapping_second_native_join_attempt() {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, join_native};
+    use super::upgrade::driver::join_gateway;
+    use crate::transport::metrics::GatewayAdmission;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-native-overlap-join", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let (a, b, b_addr, b_key, b_socket, a_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.b_keys.public().clone(),
+            pair.b_socket.clone(),
+            pair.a_addr,
+            pair.time.clone(),
+        );
+        let (joined, second_outcome) = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let budget = PunchBudget::default();
+                let peer = NativePeer {
+                    addr: b_addr,
+                    key: &b_key,
+                    is_gateway: false,
+                };
+                let deadline = time.now() + Duration::from_secs(20);
+                join_native(&a, &budget, peer, 0, &time, deadline).await
+            };
+            let server = async {
+                // Admitted first attempt is held without establishing, keeping
+                // `a_addr` on the allow-set while the client stalls until its
+                // overlapping second dial starts.
+                let Some(super::EndpointAttempt::Joiner(first)) = b.accept_attempt().await else {
+                    panic!("expected first admitted joiner");
+                };
+                assert!(
+                    b_socket.is_quic_source_allowed(a_addr),
+                    "premise: first joiner puts address on allow-set"
+                );
+                let b2 = b.clone();
+                let second = time
+                    .timeout(
+                        Duration::from_secs(15),
+                        async move { b2.accept_attempt().await },
+                    )
+                    .await
+                    .expect("overlapping second attempt must be admitted, not ignored");
+                let outcome = match second {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        join_gateway(joiner, &time).await
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("expected overlapping joiner")
+                    }
+                };
+                first.ignore();
+                outcome
+            };
+            tokio::join!(client, server)
+        })
+        .await;
+        let joined = joined.expect("join_native succeeded via overlapping second attempt");
+        drop(joined);
+        assert_eq!(second_outcome, GatewayAdmission::Joined);
+    })
+}
+
+/// On an admitting gateway:
+/// 1. An active `allow_peer` permit (`permits > 0`) still routes attempts to
+///    `EndpointAttempt::Allowed`.
+/// 2. Once that `QuicPeerPermit` is dropped while its established connection
+///    still holds `KeyHold` (`permits == 0, holds == 1`) and a source permit,
+///    a native join from the same address falls through to gateway admission.
+/// 3. An existing outbound connection from the gateway (`connect`, holding a
+///    source permit with no `expected_clients` entry) also lets a native join
+///    from that address fall through to gateway admission.
+#[test]
+fn a_gateway_admits_a_native_join_over_an_existing_upgrade_or_outbound_permit_but_keeps_active_allow_peer()
+ {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let mut pair = pair("quic-join-over-permits", net.addr(1), net.addr(2), None).await;
+        let c_addr = net.addr(3);
+        let (c, c_keys) = pair.third(c_addr).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let expected_a = PeerKey::of(pair.a_keys.public()).unwrap();
+        let expected_c = PeerKey::of(c_keys.public()).unwrap();
+        let (a, b, a_addr, b_addr, a_key, b_key, c_key, b_socket, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.a_addr,
+            pair.b_addr,
+            pair.a_keys.public().clone(),
+            pair.b_keys.public().clone(),
+            c_keys.public().clone(),
+            pair.b_socket.clone(),
+            pair.time.clone(),
+        );
+        let (active_allowed, join_after_upgrade_permit, join_over_outbound) =
+            drive(&pair.time, Duration::from_secs(60), async move {
+                // 1. Active `allow_peer` permit routes to `Allowed`.
+                let permit = b.allow_peer(a_addr, &a_key).expect("allow_peer");
+                let (client_upgrade, server_upgrade) =
+                    tokio::join!(a.connect(b_addr, &b_key), async {
+                        match b.accept_attempt().await {
+                            Some(super::EndpointAttempt::Allowed(incoming)) => {
+                                incoming.establish().await
+                            }
+                            Some(super::EndpointAttempt::Joiner(_)) | None => {
+                                panic!("active allow_peer must route to Allowed, not Joiner")
+                            }
+                        }
+                    });
+                let _client_upgrade = client_upgrade.expect("upgrade client");
+                let server_upgrade = server_upgrade.expect("upgrade server");
+                let active_allowed = server_upgrade.peer_key().clone();
+
+                // 2. Drop the `QuicPeerPermit` (`permits == 0`), keeping the
+                // established connection alive (`holds == 1` + source permit).
+                drop(permit);
+                assert!(
+                    b_socket.is_quic_source_allowed(a_addr),
+                    "premise: established upgrade keeps source on allow-set"
+                );
+                assert!(
+                    b.expected_clients.get(a_addr).is_none(),
+                    "premise: QuicPeerPermit dropped so permits == 0"
+                );
+                assert!(
+                    matches!(
+                        b.allow_peer(a_addr, &c_key),
+                        Err(QuicAllowError::KeyConflict)
+                    ),
+                    "premise: established connection still holds KeyHold (holds == 1)"
+                );
+                let (cfg_a, server_peer_a) = native_client_config(&a, &b_key);
+                let a2 = a.clone();
+                let b2 = b.clone();
+                let (client_join_a, server_join_a) = tokio::join!(
+                    time.timeout(Duration::from_secs(10), async move {
+                        a2.connect_with(b_addr, cfg_a, server_peer_a).await
+                    }),
+                    time.timeout(Duration::from_secs(10), async move {
+                        match b2.accept_attempt().await {
+                            Some(super::EndpointAttempt::Joiner(joiner)) => {
+                                joiner.establish().await
+                            }
+                            Some(super::EndpointAttempt::Allowed(_)) | None => {
+                                panic!("expected Joiner once QuicPeerPermit dropped")
+                            }
+                        }
+                    })
+                );
+                let _client_join_a = client_join_a
+                    .expect("join over upgrade did not time out")
+                    .expect("join over upgrade connected");
+                let (server_join_a, _charge_a) = server_join_a
+                    .expect("server join over upgrade did not time out")
+                    .expect("server join over upgrade established");
+                let join_after_upgrade_permit = server_join_a.peer_key().clone();
+
+                // 3. Outbound connection from gateway `b` to `c` puts `c_addr`
+                // on `b`'s allow-set with no `expected_clients` entry; a native
+                // join from `c` must still be admitted.
+                let c_permit = c.allow_peer(b_addr, &b_key).expect("c allows b");
+                let (b_outbound, c_inbound) = tokio::join!(b.connect(c_addr, &c_key), async {
+                    match c.accept_attempt().await {
+                        Some(super::EndpointAttempt::Allowed(incoming)) => {
+                            incoming.establish().await
+                        }
+                        Some(super::EndpointAttempt::Joiner(_)) | None => {
+                            panic!("expected c to accept b's outbound connect")
+                        }
+                    }
+                });
+                let b_outbound = b_outbound.expect("b outbound connect");
+                let _c_inbound = c_inbound.expect("c accepted b");
+                drop(c_permit);
+                assert!(
+                    b_socket.is_quic_source_allowed(c_addr),
+                    "premise: outbound connection keeps c on b's allow-set"
+                );
+                let (cfg_c, server_peer_c) = native_client_config(&c, &b_key);
+                let c2 = c.clone();
+                let b3 = b.clone();
+                let (client_join_c, server_join_c) = tokio::join!(
+                    time.timeout(Duration::from_secs(10), async move {
+                        c2.connect_with(b_addr, cfg_c, server_peer_c).await
+                    }),
+                    time.timeout(Duration::from_secs(10), async move {
+                        match b3.accept_attempt().await {
+                            Some(super::EndpointAttempt::Joiner(joiner)) => {
+                                joiner.establish().await
+                            }
+                            Some(super::EndpointAttempt::Allowed(_)) | None => {
+                                panic!("expected Joiner over outbound permit")
+                            }
+                        }
+                    })
+                );
+                let _client_join_c = client_join_c
+                    .expect("join over outbound did not time out")
+                    .expect("join over outbound connected");
+                let (server_join_c, _charge_c) = server_join_c
+                    .expect("server join over outbound did not time out")
+                    .expect("server join over outbound established");
+                let join_over_outbound = server_join_c.peer_key().clone();
+
+                drop(server_upgrade);
+                drop(server_join_a);
+                drop(b_outbound);
+                drop(server_join_c);
+                (
+                    active_allowed,
+                    join_after_upgrade_permit,
+                    join_over_outbound,
+                )
+            })
+            .await;
+        assert_eq!(active_allowed, expected_a);
+        assert_eq!(join_after_upgrade_permit, expected_a);
+        assert_eq!(join_over_outbound, expected_c);
+    })
+}
+
+/// The sources the select scan reads: every non-test file under
+/// `transport/quic`, plus the module root `quic.rs` and
+/// `connection_handler.rs` (the native join hand-off), with their paths
+/// relative to `src/transport`.
+fn quic_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("the quic source directory is readable")
+            .map(|entry| entry.expect("a readable entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if name != "tests" {
+                    walk(&path, root, out);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                push(&path, root, out);
+            }
+        }
+    }
+    fn push(path: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let source = std::fs::read_to_string(path).expect("a readable source file");
+        let rel = path
+            .strip_prefix(root)
+            .expect("under the root")
+            .display()
+            .to_string();
+        out.push((rel, source));
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/transport");
+    let mut out = Vec::new();
+    walk(&root.join("quic"), &root, &mut out);
+    push(&root.join("quic.rs"), &root, &mut out);
+    push(&root.join("connection_handler.rs"), &root, &mut out);
+    out
+}
+
+/// Whether `line` starts with an attribute that compiles its item only into
+/// test builds: `#[cfg(test)]`, `#[cfg(all(test, ...))]`, or the mock
+/// transport's `#[cfg(any(test, feature = "bench"))]`. Items under
+/// `cfg(any(test, feature = "testing"))` are scanned: simulations build with
+/// `testing`, so that code runs in them.
+fn test_only_attribute(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    for attr in ["#[cfg(test)]", "#[cfg(any(test, feature = \"bench\"))]"] {
+        if let Some(rest) = line.strip_prefix(attr) {
+            return Some(rest);
+        }
+    }
+    if line.starts_with("#[cfg(all(test") {
+        let end = line.find(")]").map_or(line.len(), |at| at + 2);
+        return Some(&line[end..]);
+    }
+    None
+}
+
+/// `source` with every comment and the contents of every string and char
+/// literal replaced by spaces, byte for byte (newlines kept), so brackets and
+/// `select!` are counted in code only and line and byte positions still match
+/// `source`. Handles `//` and nested `/* */` comments, `"..."` with escapes,
+/// raw strings `r#"..."#` (and `b`/`br` forms), and tells a char literal
+/// (`'{'`, `'\''`) from a lifetime (`'a`).
+fn code_only(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for b in &mut out[from..to] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    };
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let end = source[i..].find('\n').map_or(bytes.len(), |at| i + at);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let (mut depth, mut j) = (1, i + 2);
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                        depth += 1;
+                        j += 2;
+                    } else if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                blank(&mut out, i, j);
+                i = j;
+            }
+            b'r' | b'b' if i == 0 || !ident(bytes[i - 1]) => {
+                // A raw string: `r`, `br`, then hashes, then `"`.
+                let mut j = i + 1;
+                if bytes[i] == b'b' && bytes.get(j) == Some(&b'r') {
+                    j += 1;
+                }
+                let raw = bytes[i] == b'r' || j == i + 2;
+                let hashes_from = j;
+                while raw && bytes.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if raw && bytes.get(j) == Some(&b'"') {
+                    let close: String = std::iter::once('"')
+                        .chain((hashes_from..j).map(|_| '#'))
+                        .collect();
+                    let body = j + 1;
+                    let end = source[body..]
+                        .find(&close)
+                        .map_or(bytes.len(), |at| body + at);
+                    blank(&mut out, body, end);
+                    i = (end + close.len()).min(bytes.len());
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                blank(&mut out, i + 1, j.min(bytes.len()));
+                i = j + 1;
+            }
+            b'\'' => {
+                // A char literal closes within a few bytes; a lifetime does not.
+                let end = if bytes.get(i + 1) == Some(&b'\\') {
+                    source[i + 2..].find('\'').map(|at| i + 2 + at)
+                } else {
+                    source[i + 1..]
+                        .chars()
+                        .next()
+                        .map(|c| i + 1 + c.len_utf8())
+                        .filter(|&at| bytes.get(at) == Some(&b'\''))
+                };
+                match end {
+                    Some(end) => {
+                        blank(&mut out, i + 1, end);
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    String::from_utf8(out).expect("only ASCII bytes were replaced, whole characters at a time")
+}
+
+/// The index of the first line after the item that starts at `lines[start]`
+/// (attributes before it already passed), or `None` if the file ends first.
+/// `lines` hold code only ([`code_only`]). An item is one line when it ends
+/// with `,` or `;` and opens nothing (a field, a struct-literal field, a
+/// `use`, an out-of-line `mod x;`); otherwise it runs until its brackets
+/// balance. A closing bracket of the enclosing item ends it too, so an
+/// attribute on a last field without a trailing comma cannot run past it.
+fn item_end(lines: &[&str], start: usize) -> Option<usize> {
+    let mut depth = 0i64;
+    let mut opened = false;
+    let mut j = start;
+    while j < lines.len() {
+        let code = lines[j];
+        for c in code.chars() {
+            match c {
+                '{' | '(' | '[' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' | ')' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        j += 1;
+        let tail = code.trim_end();
+        if depth < 0
+            || (opened && depth == 0)
+            || (!opened && (tail.ends_with(',') || tail.ends_with(';')))
+        {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// The select sites in the non-test code of `source`, and those not allowed,
+/// as `file:line`: a `tokio::select!` whose next non-blank line is not
+/// `biased;`, and any other `select!` but `crate::deterministic_select!`
+/// (a bare `select!` after `use tokio::select`, or `futures::select!`, which
+/// is random by default), reported as unknown. Comments and literals are
+/// blanked first ([`code_only`]). Items compiled only into tests
+/// ([`test_only_attribute`]) are skipped whole ([`item_end`]), and only they:
+/// an attribute on a field skips the field, an attribute on the same line as
+/// its item skips that item, and an out-of-line `mod tests;` skips only
+/// itself. A skipped item that never closes is reported, so a miscount
+/// cannot hide the rest of a file. Limit: a select generated by another
+/// macro is not seen.
+fn unbiased_selects(file: &str, source: &str) -> (usize, Vec<String>) {
+    let stripped = code_only(source);
+    let raw: Vec<&str> = source.lines().collect();
+    let lines: Vec<&str> = stripped.lines().collect();
+    assert_eq!(raw.len(), lines.len(), "blanking keeps every line");
+    let mut sites = 0;
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(rest) = test_only_attribute(raw[i]) {
+            // The item starts on this line when code follows the attribute,
+            // else after any further attributes.
+            let rest = &lines[i][raw[i].len() - rest.len()..];
+            let end = if rest.trim().is_empty() {
+                let mut j = i + 1;
+                while j < lines.len() && lines[j].trim().starts_with("#[") {
+                    j += 1;
+                }
+                item_end(&lines, j)
+            } else {
+                // Count from after the attribute, so its own brackets do
+                // not open the item.
+                let mut tail = vec![rest];
+                tail.extend_from_slice(&lines[i + 1..]);
+                item_end(&tail, 0).map(|n| i + n)
+            };
+            match end {
+                Some(end) => i = end,
+                None => {
+                    found.push(format!("{file}:{} (test-only item never closes)", i + 1));
+                    break;
+                }
+            }
+            continue;
+        }
+        let code = lines[i];
+        if code.contains("select!") && !code.contains("deterministic_select!") {
+            sites += 1;
+            if code.contains("tokio::select!") {
+                let next = lines[i + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty());
+                if next != Some("biased;") {
+                    found.push(format!("{file}:{}", i + 1));
+                }
+            } else {
+                found.push(format!("{file}:{} (unknown select)", i + 1));
+            }
+        }
+        i += 1;
+    }
+    (sites, found)
+}
+
+/// The select sites [`every_quic_select_is_biased`] must see, per file.
+const EXPECTED_SELECT_SITES: &[(&str, usize)] = &[
+    ("connection_handler.rs", 2),
+    ("quic.rs", 2),
+    ("quic/native/setup.rs", 4),
+    ("quic/path.rs", 9),
+    ("quic/path/bounded.rs", 1),
+    ("quic/path/inbound.rs", 6),
+    ("quic/rebuild.rs", 3),
+    ("quic/upgrade/driver.rs", 1),
+];
+
+/// Every `tokio::select!` in the QUIC transport's non-test code, and in
+/// `quic.rs` and `connection_handler.rs`, is `biased;`, and no other
+/// non-deterministic select appears there. An unbiased one picks its first
+/// arm from tokio's runtime RNG, which a simulation does not seed (turmoil
+/// seeds it only under `tokio_unstable`), so one seed then takes different
+/// paths from run to run: five such selects on the inbound path made
+/// `test_same_seed_same_trace_in_one_process_past_four_minutes` diverge in
+/// about one run in seven once peers connected natively. A biased select
+/// states its arm order, and why no arm starves, at the site. See
+/// [`unbiased_selects`] for what the scan does not see.
+#[test]
+fn every_quic_select_is_biased() {
+    let sources = quic_sources();
+    for expected in ["quic/path/inbound.rs", "quic.rs", "connection_handler.rs"] {
+        assert!(
+            sources.iter().any(|(file, _)| file == expected),
+            "the walk found {expected} ({} files)",
+            sources.len()
+        );
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    let mut found = Vec::new();
+    for (file, source) in &sources {
+        let (n, unbiased) = unbiased_selects(file, source);
+        if n > 0 {
+            counts.insert(file.as_str(), n);
+        }
+        found.extend(unbiased);
+    }
+    // Exact, per file: a scan that silently stopped reading a file (or a
+    // whole file gone from the walk) changes a count. A select added or
+    // removed on purpose changes it too; update the table with the change.
+    let expected: std::collections::BTreeMap<&str, usize> =
+        EXPECTED_SELECT_SITES.iter().copied().collect();
+    assert_eq!(
+        counts, expected,
+        "select sites per file: after adding or removing a select on purpose \
+         (biased, with its arm order stated), update EXPECTED_SELECT_SITES to \
+         the new count; otherwise the scan stopped reading part of a file"
+    );
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "a `tokio::select!` in the QUIC transport must be `biased;` with its \
+         arm order and starvation argument stated (see path/inbound.rs `receive`)"
+    );
+}
+
+/// The scan reports an unbiased select and an unknown one, accepts a biased
+/// one and `deterministic_select!`, skips only items compiled into tests
+/// alone (an inline test module, a `cfg(any(test, feature = "bench"))`
+/// module, a test-only struct field and struct-literal field, an attribute on
+/// the same line as its item, a mid-file test module whose strings, char
+/// literals and comments hold brackets) and reads
+/// `cfg(any(test, feature = "testing"))`
+/// code and everything after an out-of-line `mod tests;`, so
+/// `every_quic_select_is_biased` cannot pass by not looking.
+#[test]
+fn the_select_scan_tells_biased_from_unbiased() {
+    let source = "\
+fn a() {
+    tokio::select! {
+        biased;
+        _ = x => {}
+    }
+    crate::deterministic_select! { _ = w => {} }
+}
+#[cfg(test)]
+mod tests;
+fn b() {
+    tokio::select! {
+        _ = y => {}
+    }
+    futures::select! { _ = v => {} }
+    // tokio::select! in a comment
+}
+struct S {
+    #[cfg(test)]
+    probe: u32,
+    real: u32,
+}
+fn c() {
+    let s = S {
+        #[cfg(test)]
+        probe: 0,
+        real: 1,
+    };
+    tokio::select! {
+        _ = u => {}
+    }
+}
+#[cfg(test)] fn same_line() { tokio::select! { _ = t => {} } }
+fn d() {
+    tokio::select! {
+        _ = s => {}
+    }
+}
+#[cfg(any(test, feature = \"testing\"))]
+fn sim_only() {
+    tokio::select! {
+        _ = r => {}
+    }
+}
+#[cfg(any(test, feature = \"bench\"))]
+pub mod mock {
+    fn m() { tokio::select! { _ = z => {} } }
+}
+#[cfg(test)]
+mod strings {
+    fn s() { let _ = (\"mod tests {\", '{', '\\'', \"(\\\"setup\\\"\"); /* { */ }
+    fn l<'a>(x: &'a str) -> &'a str { x }
+}
+fn e() {
+    let _ = \"tokio::select! {\";
+    tokio::select! {
+        _ = q => {}
+    }
+}
+#[cfg(test)]
+mod tests {
+    fn t() { tokio::select! { _ = z => {} } }
+}
+";
+    assert_eq!(
+        unbiased_selects("f.rs", source),
+        (
+            7,
+            vec![
+                "f.rs:11".to_string(),
+                "f.rs:14 (unknown select)".to_string(),
+                "f.rs:28".to_string(),
+                "f.rs:34".to_string(),
+                "f.rs:40".to_string(),
+                "f.rs:55".to_string(),
+            ]
+        )
+    );
+    // A test-only item whose brackets never balance fails the scan instead
+    // of hiding the rest of the file.
+    assert_eq!(
+        unbiased_selects("g.rs", "#[cfg(test)]\nmod t {\n    fn x() {}\n"),
+        (0, vec!["g.rs:1 (test-only item never closes)".to_string()])
+    );
 }

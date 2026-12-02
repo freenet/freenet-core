@@ -36,7 +36,7 @@ pub use quic_data::QuicDataSnapshot;
 pub(crate) use quic_data::STALL_CLOSE_LABELS;
 pub(crate) use quic_data::{
     AckWaitKind, DarkEnd, PathGateWindow, PathLossWindow, PipeDropCause, QuicDataCounters,
-    ShareSource, StreamsOpenPeak,
+    SHORT_DROP_LABELS, ShareSource, ShortDropCause, StreamsOpenPeak,
 };
 
 /// Global transport metrics instance.
@@ -44,6 +44,25 @@ pub(crate) use quic_data::{
 /// All peer connections report to this single instance, which aggregates
 /// metrics for periodic telemetry snapshots.
 pub static TRANSPORT_METRICS: LazyLock<TransportMetrics> = LazyLock::new(TransportMetrics::new);
+
+#[cfg(test)]
+thread_local! {
+    /// Failed transfers recorded on THIS thread, for tests only (#6365).
+    ///
+    /// `TRANSPORT_METRICS.transfers_failed` is shared by every test in the
+    /// process, and any test that drives a real connection's stream task can
+    /// bump it, so an exact before/after delta on it is racy under plain
+    /// `cargo test`. A current-thread test runtime runs `recv()` on the test's
+    /// own thread, so this counter sees that test's increments and no one
+    /// else's.
+    static THREAD_TRANSFERS_FAILED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: failed transfers recorded on the calling thread so far.
+#[cfg(test)]
+pub(crate) fn thread_transfers_failed() -> u64 {
+    THREAD_TRANSFERS_FAILED.with(|c| c.get())
+}
 
 /// Test hook: connection identity decisions since the process started, by
 /// [`ConnIdentity`]. Unlike the period counters, never reset by
@@ -677,6 +696,11 @@ labelled_counters! {
         /// The node has no QUIC upgrades hub (no endpoint, policy or task
         /// registrar), so it cannot set one up.
         Unavailable => "unavailable",
+        /// QUIC-native connections are disabled by local policy (mode,
+        /// breaker, `quic-max-paths = 0`, or endpoint unavailable).
+        Disabled => "disabled",
+        /// Every QUIC path permit (`quic-max-paths`) is held.
+        PathsFull => "paths_full",
     }
 }
 
@@ -685,12 +709,14 @@ labelled_counters! {
     /// phase B), counted by the handshake driver. Kept apart from
     /// [`NativeSetupOutcome`]'s `connect_native_setup_<label>`, which the
     /// peer-to-peer comparison reads. Exported per period as
-    /// `gateway_native_join_<label>`. Zero until
-    /// `connect::native::GATEWAY_NATIVE_JOIN_PERCENT` is above 0.
+    /// `gateway_native_join_<label>`. Counts only joins to a gateway the
+    /// index marks native (`connect::native::GATEWAY_NATIVE_JOIN_PERCENT` is
+    /// 100); zero while no gateway is marked.
     pub(crate) enum GatewayNativeJoin {
         /// The native attempt gave a connection, after the Hello exchange.
         Established => "established",
-        /// The native attempt gave no connection, so the legacy join ran.
+        /// The native attempt gave no connection (the legacy join runs next
+        /// while `breaker::udp_fallback()` is true).
         Failed => "failed",
         /// The legacy join after a failed native attempt connected: a join
         /// that would be lost once there is no legacy join.
@@ -748,8 +774,9 @@ labelled_counters! {
     /// What a gateway's admission of native joins from sources it was not
     /// told about did (`quic::admission`, #5940 A7b): per datagram from such
     /// a source, then per connection attempt, then per admitted connection.
-    /// Exported per period as `quic_gateway_admission_<label>`. Zero on every
-    /// node until admission is switched on (`admission::GATEWAY_NATIVE_ADMISSION`).
+    /// Exported per period as `quic_gateway_admission_<label>`. Zero on a
+    /// node that is not a gateway; on a gateway (admission is on, `admission::GATEWAY_NATIVE_ADMISSION`)
+    /// it counts every unknown source that sends QUIC datagrams, scanners included.
     pub(crate) enum GatewayAdmission {
         /// A datagram was queued for the endpoint.
         Queued => "queued",
@@ -769,6 +796,9 @@ labelled_counters! {
         ThrottledAddress => "throttled_address",
         /// An attempt was ignored: the node's rate was spent.
         ThrottledGlobal => "throttled_global",
+        /// An attempt was ignored: the gateway restart join ramp
+        /// (`transport::ramp`) had no slot left this second.
+        ThrottledRamp => "throttled_ramp",
         /// An attempt was ignored: the allow-set was full.
         AllowSetFull => "allow_set_full",
         /// An attempt was admitted: recorded against both limits.
@@ -830,11 +860,11 @@ labelled_counters! {
 
 impl NativeSetupOutcome {
     /// Whether this end says native does not work on the path to that peer,
-    /// so it counts toward the node's demotion. A refusal by this node's own
-    /// limits (budget, setup cap, allow-set, window left, no hub) says
-    /// nothing about the path, nor does a Hello the peer answered: the
-    /// connection worked. Counting those would let a busy node demote itself.
-    pub(crate) fn counts_toward_demotion(self) -> bool {
+    /// so a UDP connection to the same peer after it is a rescue. A refusal
+    /// by this node's own limits or policy (disabled, path cap, budget, setup
+    /// cap, allow-set, window left, no hub) says nothing about the path, nor
+    /// does a Hello the peer answered: the connection worked.
+    pub(crate) fn says_native_failed_on_path(self) -> bool {
         match self {
             Self::TimedOut | Self::HandshakeFailed | Self::HelloLost => true,
             Self::Established
@@ -849,7 +879,9 @@ impl NativeSetupOutcome {
             | Self::UnusableKey
             | Self::HelloRefused
             | Self::HelloVersion
-            | Self::Unavailable => false,
+            | Self::Unavailable
+            | Self::Disabled
+            | Self::PathsFull => false,
         }
     }
 }
@@ -1188,13 +1220,6 @@ pub struct TransportMetrics {
     /// many acceptors as its acceptor limit (reset each snapshot). Not counted
     /// as failures above.
     connect_native_decision_over_cap: AtomicU64,
-    /// Times this node turned its own QUIC-native connects off after native
-    /// failures with distinct peers (`connect::native::NativeDemotion`)
-    /// (reset each snapshot).
-    connect_native_demotions: AtomicU64,
-    /// Times this node stopped deciding QUIC-native as acceptor after its
-    /// native setups failed with distinct joiners (reset each snapshot).
-    connect_native_acceptor_demotions: AtomicU64,
     /// Native setups this node did not admit as acceptor, deciding UDP
     /// instead (`connect::native::NativeSetupAdmission`) (reset each
     /// snapshot).
@@ -1221,6 +1246,14 @@ pub struct TransportMetrics {
     /// a native one holds the peer (reset each snapshot).
     connect_native_survivor_swapped: AtomicU64,
     connect_native_survivor_udp_dropped: AtomicU64,
+    /// Native setups to a proven destination charged to the punch allowance, those
+    /// that found the allowance spent and fell back to the shared budget, and
+    /// those the shared budget then refused (reset each snapshot).
+    connect_native_punch_allowance_used: AtomicU64,
+    connect_native_punch_allowance_exhausted_peer: AtomicU64,
+    connect_native_punch_allowance_exhausted_node: AtomicU64,
+    connect_native_punch_refused_proven: AtomicU64,
+    connect_native_punch_refused_unproven: AtomicU64,
     /// The last offer this node built: level, percent and whether it was
     /// ready to dial native (a state, never reset).
     connect_native_offer_level: AtomicU8,
@@ -1379,8 +1412,11 @@ struct LossCounters {
     /// call site as `cumulative_packets_sent`).
     packets_sent: AtomicU64,
     /// Retransmissions (RTO resends and TLP probes) successfully handed to
-    /// the socket.
+    /// the socket on legacy UDP established connections.
     packets_retransmitted: AtomicU64,
+    /// On-wire datagram bytes for those legacy UDP retransmissions (QUIC loss
+    /// is exported separately in `quic_lost_bytes`).
+    bytes_retransmitted: AtomicU64,
     /// Packets given up on after `MAX_PACKET_RETRANSMITS` with no ACK.
     packets_abandoned: AtomicU64,
     /// Per-packet RTO expiries (each one triggers a resend).
@@ -1636,17 +1672,18 @@ thread_local! {
     pub(crate) static CONNECT_ARM_ON_THIS_THREAD: std::cell::Cell<[u64; ConnectArmCounter::COUNT]> =
         const { std::cell::Cell::new([0; ConnectArmCounter::COUNT]) };
 
+    /// Test-only: gateway admission outcomes counted per [`GatewayAdmission`]
+    /// on this thread, so a test reads its own run's outcomes, not other
+    /// tests' in the process-wide counters.
+    pub(crate) static GATEWAY_ADMISSION_ON_THIS_THREAD: std::cell::Cell<[u64; GatewayAdmission::COUNT]> =
+        const { std::cell::Cell::new([0; GatewayAdmission::COUNT]) };
+
     /// Test-only: control pairs dropped for lack of setup room on this thread.
     pub(crate) static NATIVE_CONTROL_DROPPED_ON_THIS_THREAD: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 
     /// Test-only: native setups not admitted as acceptor on this thread.
     pub(crate) static NATIVE_ADMISSIONS_REFUSED_ON_THIS_THREAD: std::cell::Cell<u64> =
-        const { std::cell::Cell::new(0) };
-
-    /// Test-only: acceptor-role demotions recorded on this thread, so a test
-    /// can see its own increment of the process-wide counter.
-    pub(crate) static ACCEPTOR_DEMOTIONS_ON_THIS_THREAD: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 
     /// Test-only: native setups rescued by UDP on this thread, as joiner and
@@ -1770,8 +1807,6 @@ impl TransportMetrics {
             connect_native_decision_without_offer: AtomicU64::new(0),
             connect_native_decision_native_unsupported: AtomicU64::new(0),
             connect_native_decision_over_cap: AtomicU64::new(0),
-            connect_native_demotions: AtomicU64::new(0),
-            connect_native_acceptor_demotions: AtomicU64::new(0),
             connect_native_admission_refused: AtomicU64::new(0),
             connect_native_admission_control_dropped: AtomicU64::new(0),
             connect_native_rescued_by_udp_joiner: AtomicU64::new(0),
@@ -1782,6 +1817,11 @@ impl TransportMetrics {
             connect_native_both_dials_connected_native_first: AtomicU64::new(0),
             connect_native_survivor_swapped: AtomicU64::new(0),
             connect_native_survivor_udp_dropped: AtomicU64::new(0),
+            connect_native_punch_allowance_used: AtomicU64::new(0),
+            connect_native_punch_allowance_exhausted_peer: AtomicU64::new(0),
+            connect_native_punch_allowance_exhausted_node: AtomicU64::new(0),
+            connect_native_punch_refused_proven: AtomicU64::new(0),
+            connect_native_punch_refused_unproven: AtomicU64::new(0),
             connect_native_offer_level: AtomicU8::new(0),
             connect_native_offer_percent: AtomicU8::new(0),
             connect_native_offer_ready: AtomicBool::new(false),
@@ -1831,8 +1871,17 @@ impl TransportMetrics {
         self.loss.tlp_probes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A retransmission (RTO resend or TLP probe) was handed to the socket.
-    pub(crate) fn record_retransmission_sent(&self) {
+    /// A retransmission (RTO resend or TLP probe) of `bytes` on-wire bytes was
+    /// handed to the socket on a legacy UDP established connection.
+    pub(crate) fn record_retransmission_sent(&self, bytes: u64) {
+        // Uses `Ordering::Relaxed` like the other `LossCounters` fields; the
+        // two swaps in `period_extras(true)` (called from `take_snapshot()`)
+        // are independent, so `SnapshotExtras::has_activity()` checks
+        // `bytes_retransmitted` too to ensure a split snapshot never drops
+        // recorded bytes.
+        self.loss
+            .bytes_retransmitted
+            .fetch_add(bytes, Ordering::Relaxed);
         self.loss
             .packets_retransmitted
             .fetch_add(1, Ordering::Relaxed);
@@ -2415,10 +2464,37 @@ impl TransportMetrics {
         });
     }
 
-    /// This node turned its own QUIC-native connects off.
-    pub(crate) fn record_connect_native_demotion(&self) {
-        self.connect_native_demotions
+    /// A native setup to a proven destination was charged to the punch
+    /// allowance.
+    pub(crate) fn record_connect_native_punch_allowance_used(&self) {
+        self.connect_native_punch_allowance_used
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A native setup to a proven peer found the punch allowance spent: the
+    /// peer's own (`exhausted_peer`) or the node's, and went to the shared
+    /// budget.
+    pub(crate) fn record_connect_native_punch_allowance_exhausted_peer(&self) {
+        self.connect_native_punch_allowance_exhausted_peer
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// As [`Self::record_connect_native_punch_allowance_exhausted_peer`], for
+    /// the node's allowance.
+    pub(crate) fn record_connect_native_punch_allowance_exhausted_node(&self) {
+        self.connect_native_punch_allowance_exhausted_node
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A native setup was refused by the shared punch budget: `proven` says
+    /// whether the peer had an allowance that was spent.
+    pub(crate) fn record_connect_native_punch_refused(&self, proven: bool) {
+        if proven {
+            &self.connect_native_punch_refused_proven
+        } else {
+            &self.connect_native_punch_refused_unproven
+        }
+        .fetch_add(1, Ordering::Relaxed);
     }
 
     /// This node, as acceptor, left a control pair out of the connect arms:
@@ -2437,14 +2513,6 @@ impl TransportMetrics {
             .fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         NATIVE_ADMISSIONS_REFUSED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
-    }
-
-    /// This node stopped deciding QUIC-native as acceptor.
-    pub(crate) fn record_connect_native_acceptor_demotion(&self) {
-        self.connect_native_acceptor_demotions
-            .fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        ACCEPTOR_DEMOTIONS_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
     }
 
     /// A `Native` response was dropped unanswered: the CONNECT had already
@@ -2587,6 +2655,12 @@ impl TransportMetrics {
     /// A gateway's admission of a native join did `outcome`.
     pub(crate) fn record_gateway_admission(&self, outcome: GatewayAdmission) {
         self.quic_gateway_admission[outcome as usize].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        GATEWAY_ADMISSION_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[outcome as usize] += 1;
+            count.set(counts);
+        });
     }
 
     /// The connection evaluator did `event`.
@@ -2933,6 +3007,8 @@ impl TransportMetrics {
     /// and the bytes it did put on the wire are already counted at the socket
     /// layer by `record_packet_sent`.
     pub fn record_transfer_failed(&self) {
+        #[cfg(test)]
+        THREAD_TRANSFERS_FAILED.with(|c| c.set(c.get() + 1));
         self.cumulative_transfers_failed
             .fetch_add(1, Ordering::Relaxed);
         // Saturating, matching `record_transfer_completed` — a pinned u32::MAX
@@ -3439,6 +3515,7 @@ impl TransportMetrics {
         SnapshotExtras {
             packets_sent: get64(&l.packets_sent),
             packets_retransmitted: get64(&l.packets_retransmitted),
+            bytes_retransmitted: get64(&l.bytes_retransmitted),
             packets_abandoned: get64(&l.packets_abandoned),
             rto_expiries: get64(&l.rto_expiries),
             tlp_probes: get64(&l.tlp_probes),
@@ -3478,8 +3555,8 @@ impl TransportMetrics {
                 &self.connect_native_decision_native_unsupported,
             ),
             connect_native_decision_over_cap: get64(&self.connect_native_decision_over_cap),
-            connect_native_demotions: get64(&self.connect_native_demotions),
-            connect_native_acceptor_demotions: get64(&self.connect_native_acceptor_demotions),
+            connect_native_demotions: 0,
+            connect_native_acceptor_demotions: 0,
             connect_native_admission_refused: get64(&self.connect_native_admission_refused),
             connect_native_admission_control_dropped: get64(
                 &self.connect_native_admission_control_dropped,
@@ -3502,6 +3579,17 @@ impl TransportMetrics {
             ),
             connect_native_survivor_swapped: get64(&self.connect_native_survivor_swapped),
             connect_native_survivor_udp_dropped: get64(&self.connect_native_survivor_udp_dropped),
+            connect_native_punch_allowance_used: get64(&self.connect_native_punch_allowance_used),
+            connect_native_punch_allowance_exhausted_peer: get64(
+                &self.connect_native_punch_allowance_exhausted_peer,
+            ),
+            connect_native_punch_allowance_exhausted_node: get64(
+                &self.connect_native_punch_allowance_exhausted_node,
+            ),
+            connect_native_punch_refused_proven: get64(&self.connect_native_punch_refused_proven),
+            connect_native_punch_refused_unproven: get64(
+                &self.connect_native_punch_refused_unproven,
+            ),
             connect_native_offer_level: self.connect_native_offer_level.load(Ordering::Relaxed),
             connect_native_offer_percent: self.connect_native_offer_percent.load(Ordering::Relaxed),
             connect_native_offer_ready: self.connect_native_offer_ready.load(Ordering::Relaxed),
@@ -4129,8 +4217,11 @@ pub struct TransportSnapshot {
     /// UDP datagrams handed to the socket (all traffic).
     pub packets_sent: u64,
     /// Retransmissions (RTO resends + TLP probes) handed to the socket on
-    /// established connections.
+    /// legacy UDP established connections.
     pub packets_retransmitted: u64,
+    /// On-wire datagram bytes for legacy UDP established-connection
+    /// retransmissions (QUIC declared loss is reported in `quic_lost_bytes`).
+    pub bytes_retransmitted: u64,
     /// Packets abandoned after the maximum number of retransmissions.
     pub packets_abandoned: u64,
     /// Per-packet retransmission-timeout expiries.
@@ -4216,9 +4307,10 @@ pub struct TransportSnapshot {
     /// `Native` responses dropped past the per-CONNECT cap on refused
     /// acceptors.
     pub connect_native_decision_over_cap: u64,
-    /// Times the node turned its own native connects off after failures.
+    /// Retired: always 0. Native-connect demotion was removed; the key stays
+    /// because the snapshot JSON is additive and older nodes still report it.
     pub connect_native_demotions: u64,
-    /// Times the node stopped deciding native as acceptor after failures.
+    /// Retired: always 0, as [`Self::connect_native_demotions`].
     pub connect_native_acceptor_demotions: u64,
     /// Native setups not admitted as acceptor (decided UDP instead).
     pub connect_native_admission_refused: u64,
@@ -4243,6 +4335,13 @@ pub struct TransportSnapshot {
     /// or a UDP connection dropped because a native one holds the peer.
     pub connect_native_survivor_swapped: u64,
     pub connect_native_survivor_udp_dropped: u64,
+    /// Punch allowance use: setups charged to it, setups that found it spent,
+    /// and setups refused after that.
+    pub connect_native_punch_allowance_used: u64,
+    pub connect_native_punch_allowance_exhausted_peer: u64,
+    pub connect_native_punch_allowance_exhausted_node: u64,
+    pub connect_native_punch_refused_proven: u64,
+    pub connect_native_punch_refused_unproven: u64,
     /// The last offer built: level, percent, and whether the node could dial
     /// native. States, never reset, and not activity.
     pub connect_native_offer_level: u8,
@@ -4657,6 +4756,7 @@ impl TransportSnapshot {
         let SnapshotExtras {
             packets_sent,
             packets_retransmitted,
+            bytes_retransmitted,
             packets_abandoned,
             rto_expiries,
             tlp_probes,
@@ -4704,6 +4804,11 @@ impl TransportSnapshot {
             connect_native_both_dials_connected_native_first,
             connect_native_survivor_swapped,
             connect_native_survivor_udp_dropped,
+            connect_native_punch_allowance_used,
+            connect_native_punch_allowance_exhausted_peer,
+            connect_native_punch_allowance_exhausted_node,
+            connect_native_punch_refused_proven,
+            connect_native_punch_refused_unproven,
             connect_native_offer_level,
             connect_native_offer_percent,
             connect_native_offer_ready,
@@ -4842,6 +4947,7 @@ impl TransportSnapshot {
         self.conn_min_rtt_max_us = conn_min_rtt_max_us;
         self.packets_sent = packets_sent;
         self.packets_retransmitted = packets_retransmitted;
+        self.bytes_retransmitted = bytes_retransmitted;
         self.packets_abandoned = packets_abandoned;
         self.rto_expiries = rto_expiries;
         self.tlp_probes = tlp_probes;
@@ -4893,6 +4999,13 @@ impl TransportSnapshot {
             connect_native_both_dials_connected_native_first;
         self.connect_native_survivor_swapped = connect_native_survivor_swapped;
         self.connect_native_survivor_udp_dropped = connect_native_survivor_udp_dropped;
+        self.connect_native_punch_allowance_used = connect_native_punch_allowance_used;
+        self.connect_native_punch_allowance_exhausted_peer =
+            connect_native_punch_allowance_exhausted_peer;
+        self.connect_native_punch_allowance_exhausted_node =
+            connect_native_punch_allowance_exhausted_node;
+        self.connect_native_punch_refused_proven = connect_native_punch_refused_proven;
+        self.connect_native_punch_refused_unproven = connect_native_punch_refused_unproven;
         self.connect_native_offer_level = connect_native_offer_level;
         self.connect_native_offer_percent = connect_native_offer_percent;
         self.connect_native_offer_ready = connect_native_offer_ready;
@@ -5046,8 +5159,11 @@ struct SnapshotExtras {
     /// UDP datagrams handed to the socket (all traffic).
     pub packets_sent: u64,
     /// Retransmissions (RTO resends + TLP probes) handed to the socket on
-    /// established connections.
+    /// legacy UDP established connections.
     pub packets_retransmitted: u64,
+    /// On-wire datagram bytes for legacy UDP established-connection
+    /// retransmissions (QUIC declared loss is reported in `quic_lost_bytes`).
+    pub bytes_retransmitted: u64,
     /// Packets abandoned after the maximum number of retransmissions.
     pub packets_abandoned: u64,
     /// Per-packet retransmission-timeout expiries.
@@ -5133,9 +5249,10 @@ struct SnapshotExtras {
     /// `Native` responses dropped past the per-CONNECT cap on refused
     /// acceptors.
     pub connect_native_decision_over_cap: u64,
-    /// Times the node turned its own native connects off after failures.
+    /// Retired: always 0. Native-connect demotion was removed; the key stays
+    /// because the snapshot JSON is additive and older nodes still report it.
     pub connect_native_demotions: u64,
-    /// Times the node stopped deciding native as acceptor after failures.
+    /// Retired: always 0, as [`Self::connect_native_demotions`].
     pub connect_native_acceptor_demotions: u64,
     /// Native setups not admitted as acceptor (decided UDP instead).
     pub connect_native_admission_refused: u64,
@@ -5160,6 +5277,13 @@ struct SnapshotExtras {
     /// or a UDP connection dropped because a native one holds the peer.
     pub connect_native_survivor_swapped: u64,
     pub connect_native_survivor_udp_dropped: u64,
+    /// Punch allowance use: setups charged to it, setups that found it spent,
+    /// and setups refused after that.
+    pub connect_native_punch_allowance_used: u64,
+    pub connect_native_punch_allowance_exhausted_peer: u64,
+    pub connect_native_punch_allowance_exhausted_node: u64,
+    pub connect_native_punch_refused_proven: u64,
+    pub connect_native_punch_refused_unproven: u64,
     /// The last offer built: level, percent, and whether the node could dial
     /// native. States, never reset, and not activity.
     pub connect_native_offer_level: u8,
@@ -5396,6 +5520,7 @@ impl SnapshotExtras {
         // packet sets it, and `packets_sent` already covers a live node.
         self.packets_sent != 0
             || self.packets_retransmitted != 0
+            || self.bytes_retransmitted != 0
             || self.packets_abandoned != 0
             || self.rto_expiries != 0
             || self.tlp_probes != 0
@@ -5423,8 +5548,6 @@ impl SnapshotExtras {
             || self.connect_native_decision_without_offer != 0
             || self.connect_native_decision_native_unsupported != 0
             || self.connect_native_decision_over_cap != 0
-            || self.connect_native_demotions != 0
-            || self.connect_native_acceptor_demotions != 0
             || self.connect_native_admission_refused != 0
             || self.connect_native_admission_control_dropped != 0
             || self.connect_native_rescued_by_udp_joiner != 0
@@ -5435,6 +5558,11 @@ impl SnapshotExtras {
             || self.connect_native_both_dials_connected_native_first != 0
             || self.connect_native_survivor_swapped != 0
             || self.connect_native_survivor_udp_dropped != 0
+            || self.connect_native_punch_allowance_used != 0
+            || self.connect_native_punch_allowance_exhausted_peer != 0
+            || self.connect_native_punch_allowance_exhausted_node != 0
+            || self.connect_native_punch_refused_proven != 0
+            || self.connect_native_punch_refused_unproven != 0
             || self.quic_close_sent_node_dropped_peer != 0
             || self.quic_close_sent_downgrade != 0
             || self.quic_close_sent_identity_mismatch != 0
@@ -5577,7 +5705,14 @@ pub fn init_transfer_event_channel() -> mpsc::Receiver<TransferEvent> {
 }
 
 /// Emit a transfer started event.
-/// Returns immediately if telemetry is not enabled (sender not initialized).
+///
+/// The central OTLP collector drops `transfer_started` unconditionally
+/// (`filter/drop_transfer_started`, ~9.5% of raw telemetry volume) because
+/// `transfer_completed` and `transfer_failed` already carry the outcome, byte
+/// count, and duration. In production builds this is a no-op so `Started`
+/// events do not serialize timestamps or contend for `TRANSFER_EVENT_SENDER`
+/// against `Completed`/`Failed` during collector flushes. In `#[cfg(test)]`
+/// builds the per-thread test log still records the event for transport tests.
 pub fn emit_transfer_started(
     stream_id: u64,
     peer_addr: SocketAddr,
@@ -5587,21 +5722,7 @@ pub fn emit_transfer_started(
 ) {
     #[cfg(test)]
     note_transfer_event(stream_id, "transfer_started", transport);
-    let sender_guard = TRANSFER_EVENT_SENDER.read();
-    if let Some(sender) = sender_guard.as_ref() {
-        let event = TransferEvent::Started {
-            stream_id,
-            peer_addr,
-            expected_bytes,
-            direction,
-            tx_id: None, // Transaction ID not available at transport layer
-            transport,
-            timestamp: crate::tracing::telemetry::current_timestamp_ms(),
-        };
-        // Fire-and-forget: try_send avoids blocking the transport layer; channel full means telemetry drops
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = sender.try_send(event);
-    }
+    let _ = (stream_id, peer_addr, expected_bytes, direction, transport);
 }
 
 // Test-only: the transfer events emitted on this thread, as (stream id, event,
@@ -6252,9 +6373,9 @@ mod tests {
         metrics.record_rto_expiry();
         metrics.record_rto_expiry();
         metrics.record_tlp_probe();
-        metrics.record_retransmission_sent();
-        metrics.record_retransmission_sent();
-        metrics.record_retransmission_sent();
+        metrics.record_retransmission_sent(1200);
+        metrics.record_retransmission_sent(800);
+        metrics.record_retransmission_sent(400);
         metrics.record_packet_abandoned();
         metrics.record_standalone_ack(60);
         metrics.record_standalone_ack(40);
@@ -6265,10 +6386,35 @@ mod tests {
         assert_eq!(snap.rto_expiries, 2);
         assert_eq!(snap.tlp_probes, 1);
         assert_eq!(snap.packets_retransmitted, 3);
+        assert_eq!(snap.bytes_retransmitted, 2400);
         assert_eq!(snap.packets_abandoned, 1);
         assert_eq!(snap.standalone_ack_packets, 2);
         assert_eq!(snap.standalone_ack_bytes, 100);
         assert!(metrics.take_snapshot().is_none(), "counters must reset");
+    }
+
+    #[test]
+    fn bytes_retransmitted_alone_is_activity_and_resets() {
+        assert!(
+            SnapshotExtras {
+                bytes_retransmitted: 1,
+                ..Default::default()
+            }
+            .has_activity(),
+            "trailing bytes_retransmitted after a split concurrent swap must not be dropped"
+        );
+
+        let metrics = TransportMetrics::new();
+        metrics.record_retransmission_sent(1350);
+        let snap = metrics
+            .take_snapshot()
+            .expect("record_retransmission_sent alone must produce a snapshot");
+        assert_eq!(snap.packets_retransmitted, 1);
+        assert_eq!(snap.bytes_retransmitted, 1350);
+        let after = metrics.read_snapshot();
+        assert_eq!(after.packets_retransmitted, 0);
+        assert_eq!(after.bytes_retransmitted, 0);
+        assert!(metrics.take_snapshot().is_none());
     }
 
     /// `packets_sent` is metered by `record_packet_sent`, alongside the
@@ -6811,10 +6957,10 @@ mod tests {
     }
 
     #[test]
-    fn only_path_failures_count_toward_demotion() {
+    fn only_path_failures_say_native_failed_on_path() {
         let counted: Vec<NativeSetupOutcome> = NativeSetupOutcome::ALL
             .into_iter()
-            .filter(|o| o.counts_toward_demotion())
+            .filter(|o| o.says_native_failed_on_path())
             .collect();
         assert_eq!(
             counted,
@@ -6855,31 +7001,18 @@ mod tests {
         assert!(metrics.take_snapshot().is_none(), "both reset");
     }
 
-    /// Each demotion counter (joiner role, acceptor role) is activity on its
-    /// own, reaches the snapshot and its JSON under its own key, leaves the
-    /// other at 0, and resets with the snapshot.
+    /// The two retired demotion keys stay in the snapshot JSON (it is
+    /// additive and older nodes still report them), always 0.
     #[test]
-    fn native_demotion_counters_count_snapshot_and_reset() {
+    fn retired_demotion_keys_stay_in_the_snapshot_as_zero() {
         let metrics = TransportMetrics::new();
-        assert!(
-            metrics.take_snapshot().is_none(),
-            "a fresh instance is idle"
-        );
-        metrics.record_connect_native_demotion();
-        let snap = metrics.take_snapshot().expect("a demotion is activity");
-        assert_eq!(snap.connect_native_demotions, 1);
-        assert_eq!(snap.connect_native_acceptor_demotions, 0);
-        assert!(metrics.take_snapshot().is_none(), "the count resets");
-        metrics.record_connect_native_acceptor_demotion();
-        metrics.record_connect_native_acceptor_demotion();
+        metrics.record_connect_native_decision_over_cap();
         let snap = metrics
             .take_snapshot()
-            .expect("an acceptor demotion is activity");
-        assert_eq!(snap.connect_native_acceptor_demotions, 2);
-        assert_eq!(snap.connect_native_demotions, 0);
+            .expect("a decision drop is activity");
         let json = serde_json::to_value(&snap).unwrap();
-        assert_eq!(json["connect_native_acceptor_demotions"], 2);
-        assert!(metrics.take_snapshot().is_none(), "the count resets");
+        assert_eq!(json["connect_native_demotions"], 0);
+        assert_eq!(json["connect_native_acceptor_demotions"], 0);
     }
 
     #[test]
@@ -8155,6 +8288,7 @@ mod tests {
             "max_rtt_us",
             "packets_sent",
             "packets_retransmitted",
+            "bytes_retransmitted",
             "packets_abandoned",
             "rto_expiries",
             "tlp_probes",
@@ -8209,6 +8343,11 @@ mod tests {
             "connect_native_both_dials_connected_native_first",
             "connect_native_survivor_swapped",
             "connect_native_survivor_udp_dropped",
+            "connect_native_punch_allowance_used",
+            "connect_native_punch_allowance_exhausted_peer",
+            "connect_native_punch_allowance_exhausted_node",
+            "connect_native_punch_refused_proven",
+            "connect_native_punch_refused_unproven",
             "connect_native_offer_level",
             "connect_native_offer_percent",
             "connect_native_offer_ready",

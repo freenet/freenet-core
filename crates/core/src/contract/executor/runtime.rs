@@ -17,6 +17,8 @@ use super::{
 use crate::wasm_runtime::default_wasmtime_cache_size_bytes_for_dir;
 pub(crate) use contract_ops::ReclaimOutcome;
 pub(in crate::contract::executor) use delegates::resolve_message_origin;
+#[cfg(test)]
+pub(in crate::contract::executor) use executor_impl::LocalVerdict;
 pub use pool::RuntimePool;
 pub(crate) use pool::{ExportAdmission, ExportDone, MAX_CONCURRENT_EXPORTS};
 #[cfg(test)]
@@ -24,7 +26,7 @@ pub(crate) use reapply_probe::{IdenticalIsNoOp, REAPPLY_PROBE_TIME_BUDGET};
 
 /// Maximum number of related contracts a single validation can request.
 /// Bounds worst-case first-time cost: N GETs of up to 50MB each.
-const MAX_RELATED_CONTRACTS_PER_REQUEST: usize = 10;
+pub(crate) const MAX_RELATED_CONTRACTS_PER_REQUEST: usize = 10;
 
 /// Timeout for fetching all related contracts during validation.
 const RELATED_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -292,6 +294,14 @@ impl ContractExecutor for Executor<Runtime> {
         self.runtime.registered_delegate_params(key)
     }
 
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        use crate::wasm_runtime::ContractStoreBridge;
+        self.runtime.fetch_code_by_hash(code_hash)
+    }
+
     async fn fetch_contract(
         &mut self,
         key: ContractKey,
@@ -552,6 +562,12 @@ impl Executor<Runtime> {
             // `default_wasmtime_cache_size_bytes_for_dir`.
             wasmtime_cache_dir: Some(wasmtime_cache_dir),
             wasmtime_cache_size_bytes,
+            compile_isolation: config.compile_isolation,
+            // On a hosted node delegate code is covered like contract code.
+            compile_isolation_delegates: config.ws_api.hosted_mode,
+            compile_metrics: op_manager
+                .as_ref()
+                .map(|o| o.ring.module_cache_metrics().compile()),
             ..RuntimeConfig::default()
         };
         let mut rt = Runtime::build_with_shared_module_caches(
@@ -566,9 +582,17 @@ impl Executor<Runtime> {
             inherited_origins,
             shared_backend.unwrap_or_else(|| {
                 // First executor — create a fresh backend engine; RuntimePool
-                // will extract and share it with subsequent executors.
-                crate::wasm_runtime::engine::Engine::create_backend_engine(&runtime_config)
-                    .expect("Failed to create WASM backend engine")
+                // will extract and share it with subsequent executors. The
+                // refusals it remembers expire on the node's own clock.
+                let compile_time: crate::util::time_source::DynTimeSource = match &op_manager {
+                    Some(op_manager) => op_manager.interest_manager.time_source(),
+                    None => Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                };
+                crate::wasm_runtime::engine::Engine::create_backend_engine(
+                    &runtime_config,
+                    compile_time,
+                )
+                .expect("Failed to create WASM backend engine")
             }),
             &runtime_config,
         )
@@ -884,7 +908,32 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) fn set_test_network_fetch_override(stub: Option<NetworkFetchStub>) {
+    // Removing the stub also forgets what it was declared to cache.
+    if stub.is_none() {
+        TEST_FETCH_CACHE.with(|cell| cell.borrow_mut().clear());
+    }
     TEST_NETWORK_FETCH_OVERRIDE.with(|cell| *cell.borrow_mut() = stub);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Contracts the stubbed sub-op GET "caches": the real GET stores the
+    /// contract (code and state) before it answers, and resolution reads the
+    /// store. A stub that answers for an id absent from this list models a GET
+    /// that answered but stored nothing, which resolves as missing.
+    static TEST_FETCH_CACHE: std::cell::RefCell<Vec<ContractContainer>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Declare which contracts the stubbed network fetch stores before answering.
+#[cfg(test)]
+pub(crate) fn set_test_fetch_cache(contracts: Vec<ContractContainer>) {
+    TEST_FETCH_CACHE.with(|cell| *cell.borrow_mut() = contracts);
+}
+
+#[cfg(test)]
+pub(super) fn test_fetch_cache_container(id: &ContractInstanceId) -> Option<ContractContainer> {
+    TEST_FETCH_CACHE.with(|cell| cell.borrow().iter().find(|c| c.key().id() == id).cloned())
 }
 
 /// Test hook for the OTHER network-fetch leg: `local_state_or_from_network`.
@@ -1117,6 +1166,53 @@ mod executor_pin_tests {
     /// than yield. A source-string pin ensures none of the three sites
     /// silently regresses to a `for id in &unique_ids { ... await ... }`
     /// loop, which is the exact failure mode #4077 documents.
+    /// The bodies of every `for ... in ... { ... }` loop in `src`, by brace
+    /// depth, whatever the iterator expression looks like.
+    fn for_loop_bodies(src: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(rel) = src[from..].find("for ") {
+            let at = from + rel;
+            from = at + 4;
+            let at_line_start = src[..at]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|l| l.trim().is_empty());
+            if !at_line_start || !src[at..].lines().next().is_some_and(|l| l.contains(" in ")) {
+                continue;
+            }
+            let Some(open_rel) = src[at..].find('{') else {
+                continue;
+            };
+            let open = at + open_rel;
+            let mut depth = 0i32;
+            for (i, ch) in src[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            out.push(&src[open..open + i + 1]);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// The loop finder sees a loop however its header is spelled.
+    #[test]
+    fn for_loop_bodies_finds_loops_whatever_the_iterator() {
+        let src = "fn f() {\n    for id in &ids {\n        a(id);\n    }\n    for id in ids.iter() {\n        fetch(id).await;\n    }\n}";
+        let bodies = for_loop_bodies(src);
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("fetch"));
+        assert!(!bodies[0].contains("fetch"));
+    }
+
     #[test]
     fn related_contract_fetch_sites_use_join_all() {
         // After the file split, `fetch_related_for_validation` lives in
@@ -1133,9 +1229,9 @@ mod executor_pin_tests {
         // needle appearing as a Rust string literal inside this test module.
         let sites: &[(&str, &str, &str)] = &[
             (
-                "fetch_related_for_validation",
+                "resolve_related_verified",
                 EXECUTOR_IMPL_SRC,
-                "async fn fetch_related_for_validation(",
+                "async fn resolve_related_verified(",
             ),
             (
                 "fetch_related_for_validation_network",
@@ -1157,37 +1253,18 @@ mod executor_pin_tests {
                 "{name} must call futures::future::join_all — serial fetch \
                  regressed in freenet/freenet-core#4077; do not revert"
             );
-            // Spot-check the NETWORK fetch doesn't regress to a serial
-            // `for id in &unique_ids { ... fetch_related_via_network ... await }`
-            // loop (the exact pre-#4077 shape). NOTE: the deferrable-mode block
-            // (#4391) legitimately iterates `&unique_ids` to do a LOCAL-ONLY
-            // presence check that contains NO `fetch_related_via_network`, so
-            // the bare `for id in &unique_ids` form is no longer a reliable
-            // signal.
-            //
-            // The check: within the `body` string for each site, split on
-            // "for id in &unique_ids" and look for "fetch_related_via_network"
-            // within a 1 500-char window after each such split point. The
-            // deferrable-mode loop is ~700 chars; 1 500 chars comfortably
-            // covers the immediate loop body without accidentally capturing the
-            // non-deferrable join_all block that appears ~2 600 chars later.
-            let serial_network_fetch = body.split("for id in &unique_ids").skip(1).any(|seg| {
-                // Bound the look-ahead to the immediate loop body so that
-                // `fetch_related_via_network` in a later branch of the same
-                // function is not falsely attributed to this `for` loop.
-                // Back the end index up to a UTF-8 char boundary so a
-                // multi-byte character straddling byte 1 500 doesn't panic.
-                let mut end = seg.len().min(1_500);
-                while end > 0 && !seg.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let window = &seg[..end];
-                window.contains("fetch_related_via_network")
-            });
+            // The NETWORK fetch must not regress to a serial loop (the exact
+            // pre-#4077 shape): no `for` loop, however its iterator is
+            // spelled (`&unique_ids`, `unique_ids.iter()`, ...), may contain a
+            // `fetch_related_via_network` call in its body. A text match on one
+            // spelling of the iterator would pass vacuously after a rewrite of
+            // the loop header, so the check is on the loop BODY.
             assert!(
-                !serial_network_fetch,
-                "{name} must not iterate serially over &unique_ids to call \
-                 fetch_related_via_network — regressed to pre-#4077 behavior"
+                !for_loop_bodies(body)
+                    .iter()
+                    .any(|loop_body| loop_body.contains("fetch_related_via_network")),
+                "{name} must not call fetch_related_via_network inside a `for` \
+                 loop — regressed to pre-#4077 behavior"
             );
         }
 
@@ -1474,7 +1551,8 @@ mod executor_pin_tests {
         // the backend engine is now built from `runtime_config`, not a fresh
         // `RuntimeConfig::default()`.
         assert!(
-            body.contains("Engine::create_backend_engine(&runtime_config)"),
+            body.contains("Engine::create_backend_engine(\n                    &runtime_config,")
+                || body.contains("Engine::create_backend_engine(&runtime_config,"),
             "backend engine must be built from the threaded runtime_config"
         );
         // The wasmtime ON-DISK compile cache's soft limit must be derived from
@@ -1726,10 +1804,12 @@ mod remove_contract_tests {
     /// `fetch_related_for_validation` (and therefore before any WASM call), so the
     /// forged container is rejected without the module ever being compiled. The
     /// control below relies on the same ordering from the other side: an HONEST
-    /// second instance gets past the identity check and is indexed, then fails
-    /// later in WASM validation because `vec![3u8; 64]` is not a real module. That
-    /// asymmetry — indexed-and-failed-late versus refused-and-not-indexed — is
-    /// what makes this discriminating rather than a blanket "PUT fails" assertion.
+    /// second instance gets past the identity check and reaches WASM compilation,
+    /// where `vec![3u8; 64]` fails to parse as a WebAssembly module (and rollback
+    /// then removes the failed second instance's index row while preserving the
+    /// sibling's index and shared blob). That asymmetry (reached WASM compilation
+    /// versus refused at the identity check before WASM compilation) is what
+    /// makes this discriminating rather than a blanket "PUT fails" assertion.
     #[tokio::test]
     async fn already_stored_branch_refuses_an_underived_instance() {
         use crate::contract::executor::ContractExecutor;
@@ -1755,7 +1835,10 @@ mod remove_contract_tests {
         );
 
         // CONTROL first: an honest second instance of the same code. Its identity
-        // is derived, so the branch indexes it; it then dies in WASM validation.
+        // is derived, so the branch indexes it, proceeds to WASM compilation
+        // (failing on the non-WASM payload rather than the identity check), and
+        // rolls back the failed second instance's index row while keeping the
+        // first instance and shared blob intact.
         let (honest_b, honest_b_key) = make_contract(3, 9);
         assert_eq!(
             honest_b_key.code_hash(),
@@ -1763,23 +1846,39 @@ mod remove_contract_tests {
             "fixture must share the code blob"
         );
         assert_ne!(honest_b_key.id(), honest_key.id(), "must be a NEW instance");
-        let control = executor
+        let control_err = executor
             .upsert_contract_state(
                 honest_b_key,
                 Either::Left(WrappedState::new(vec![7u8; 8])),
                 RelatedContracts::default(),
                 Some(honest_b),
             )
-            .await;
+            .await
+            .expect_err("non-WASM control payload must fail in WASM compilation");
+        let control_msg = format!("{control_err:?}");
         assert!(
-            !format!("{control:?}").contains("identity does not match its code"),
+            !control_msg.contains("identity does not match its code"),
             "an honestly-derived instance must pass the identity check (it may fail \
-             later in WASM validation): {control:?}"
+             later in WASM validation): {control_msg}"
+        );
+        assert!(
+            control_msg.contains("magic") || control_msg.contains("WebAssembly"),
+            "honest control must reach WASM compilation after passing store_contract, \
+             got: {control_msg}"
         );
         assert_eq!(
             executor.runtime.code_hash_from_id(honest_b_key.id()),
+            None,
+            "rollback must clean up the failed second instance's index row"
+        );
+        assert_eq!(
+            executor.runtime.code_hash_from_id(honest_key.id()),
             Some(*honest_key.code_hash()),
-            "the honest new instance must have been indexed by the guarded ingress"
+            "rollback of the second instance must preserve the existing sibling's index"
+        );
+        assert!(
+            wasm_path(&contracts_dir, &honest_key).exists(),
+            "rollback of the second instance must preserve the shared code blob"
         );
 
         // Now the forgery: same code, so the blob is present and the branch is

@@ -869,3 +869,62 @@ fn a_paced_path_dark_mid_send_fails_within_two_windows_and_goes_suspect() {
         drop(silencer.silenced.lock().take());
     });
 }
+
+#[test]
+fn limit_pacer_and_cap_holds_follow_live_rate_toggles() {
+    use crate::transport::egress_cap::EgressCap;
+    use crate::transport::global_bandwidth::GlobalBandwidthManager;
+    use crate::transport::quic::socket::{CapHolds, cap_hold_validity, cap_transmit_wait};
+
+    let time = VirtualTime::new();
+    let gbm = Arc::new(GlobalBandwidthManager::new(0, Some(1_000_000)));
+    gbm.register_connection_effective();
+    let limit = QuicRateLimit::new(None, Some(Arc::clone(&gbm)));
+    let pacer = LimitPacer::new(limit, time.clone())
+        .expect("a global manager always attaches a live-togglable pacer");
+
+    // Uncapped (total_limit == 0): huge writes pass with zero wait and zero charge.
+    assert_eq!(
+        pacer.reserve_within(10_000_000, Duration::from_secs(1)),
+        Ok(Duration::ZERO)
+    );
+    assert_eq!(pacer.charge(10_000_000), 0);
+
+    // Enable 100 KB/s cap live: drains burst (10 KB) and then asks for wait.
+    gbm.set_total_limit(100_000);
+    let first = pacer
+        .reserve_within(10_000, Duration::from_secs(5))
+        .expect("fits burst");
+    assert_eq!(first, Duration::ZERO);
+    let second = pacer
+        .reserve_within(50_000, Duration::from_secs(5))
+        .expect("fits within 5s");
+    assert!(
+        second >= Duration::from_millis(400),
+        "expected pacing wait after burst, got {second:?}"
+    );
+
+    // Disable cap live: immediately returns to zero-wait uncapped fast path.
+    gbm.set_total_limit(0);
+    assert_eq!(
+        pacer.reserve_within(10_000_000, Duration::from_secs(1)),
+        Ok(Duration::ZERO)
+    );
+
+    // Dynamic CapHolds tracks live EgressCap rate transitions cleanly.
+    let cap = Arc::new(EgressCap::new_live(0, time));
+    let holds = CapHolds::from_egress_cap(Some(Arc::clone(&cap)));
+    let child = holds.like();
+    assert_eq!(child.read().validity, Duration::ZERO);
+    assert_eq!(child.read().longest_wait, Duration::ZERO);
+
+    cap.set_rate(250_000);
+    assert_eq!(child.read().validity, cap_hold_validity(250_000));
+    assert_eq!(child.read().longest_wait, cap_transmit_wait(250_000));
+
+    cap.set_rate(1_000_000);
+    assert_eq!(child.read().validity, cap_hold_validity(1_000_000));
+
+    cap.set_rate(0);
+    assert_eq!(child.read().validity, Duration::ZERO);
+}

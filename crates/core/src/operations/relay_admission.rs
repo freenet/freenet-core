@@ -1,10 +1,11 @@
 //! Bound on relay drivers in flight, per source and node-wide
 //! (ANT-2026-K0YQ8CG4).
 //!
-//! Each inbound relay GET, PUT (streaming or not) and UPDATE from a peer
-//! starts a driver task, and each driver sends one event to the contract
+//! Each inbound relay GET, PUT (streaming or not, plus summary-first probe and
+//! probe-reconcile), SUBSCRIBE, UNSUBSCRIBE, and UPDATE from a peer starts a
+//! driver task (or inbound handler), and each can submit work to the contract
 //! handler's bounded relay lane (`contract::handler::RELAY_CHANNEL_CAPACITY`)
-//! and waits for the answer. A permit is taken when the driver starts and held
+//! and wait for the answer. A permit is taken when the driver starts and held
 //! for the driver's lifetime, so the drivers serving one source, and the
 //! node's total, are bounded.
 //!
@@ -16,13 +17,15 @@
 //! - **Node-wide**, at most [`NODE_WIDE_CAP`].
 //!
 //! Over either cap the request is refused and answered upstream at once, one
-//! reply per request: GET with `NotFound` (the requester moves on to its next
-//! peer), PUT with `PutMsg::Error` carrying [`PUT_RELAY_OVERLOADED_CAUSE`],
-//! on which the originator's PUT driver retries on a different first hop. A
-//! refused UPDATE
-//! broadcast is repaired the way a rate-limited one is (`node.rs`). The node's
-//! own client operations, which reach the same drivers by originator
-//! loopback, are not counted.
+//! reply per request: GET and SUBSCRIBE with `NotFound` (the requester moves on
+//! to its next peer), PUT with `PutMsg::Error` carrying
+//! [`PUT_RELAY_OVERLOADED_CAUSE`] (on which the originator's PUT driver retries
+//! on a different first hop), and PUT probe with `holder_found = false` (so the
+//! originator falls back to a full-state PUT). Fire-and-forget probe-reconcile
+//! and unsubscribe requests are dropped (anti-entropy and lease expiry heal).
+//! A refused UPDATE broadcast is repaired the
+//! way a rate-limited one is (`node.rs`). The node's own client operations,
+//! which reach the same drivers by originator loopback, are not counted.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -31,7 +34,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::put::stream_admission::Source;
 
-/// Relay GET and PUT drivers one source may have in flight at once.
+/// Relay drivers one source may have in flight at once across GET, PUT
+/// (including streaming, summary-first probe, and probe-reconcile), SUBSCRIBE,
+/// UNSUBSCRIBE, and UPDATE.
 ///
 /// A quarter of the relay lane, so at least four sources share it before any
 /// of them is refused there. An honest gateway relays its joiners' requests
@@ -39,7 +44,7 @@ use super::put::stream_admission::Source;
 /// traffic needs.
 pub(crate) const PER_SOURCE_CAP: usize = 256;
 
-/// Relay GET and PUT drivers this node holds across all sources.
+/// Relay drivers this node holds across all sources.
 pub(crate) const NODE_WIDE_CAP: usize = 4096;
 
 // One source cannot fill the contract handler's relay lane on its own.
@@ -52,16 +57,46 @@ const _: () =
 /// `bound_cause` passes it through unchanged on every hop.
 pub(crate) const PUT_RELAY_OVERLOADED_CAUSE: &str = "PUT relay: peer overloaded, try another";
 
+/// The `PutMsg::Error` cause the hop where a relayed PUT chain ends sends when
+/// the contract needs related state it does not hold and could not fetch it in
+/// time. Handled like [`PUT_RELAY_OVERLOADED_CAUSE`]: the originator tries its
+/// next peer, and an upstream hop that holds a stored copy answers with its own
+/// success instead of passing it on. Short, so `bound_cause` leaves it alone.
+pub(crate) const PUT_RELATED_UNAVAILABLE_CAUSE: &str =
+    "PUT relay: related contract unavailable, try another";
+
+/// Whether a relayed PUT's error cause means "this peer could not take the PUT
+/// now; another peer may" ([`PUT_RELAY_OVERLOADED_CAUSE`],
+/// [`PUT_RELATED_UNAVAILABLE_CAUSE`]), as opposed to a definite rejection.
+pub(crate) fn is_retryable_put_cause(cause: &str) -> bool {
+    cause == PUT_RELAY_OVERLOADED_CAUSE || cause == PUT_RELATED_UNAVAILABLE_CAUSE
+}
+
 /// Relay requests refused by any [`RelayDriverAdmission`], for telemetry.
 static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Relay GETs answered `NotFound` because this node could not take them
 /// (permit refused, or the contract handler refused the local query), as
-/// opposed to a real miss. For telemetry.
+/// opposed to a real miss. Exported as `relay_get_overload_not_found_total`.
 static OVERLOAD_NOT_FOUND_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_overload_not_found() {
     OVERLOAD_NOT_FOUND_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// PUT relays that had stored the contract, then lost their forward to the
+/// next hop (send failure, disconnect or timeout), and answered upstream as
+/// the storer (`finalized_local_after_forward_failure`). Distinct from an
+/// overload reply and from an overridden hop's error reply. For telemetry.
+static PUT_FINALIZED_LOCAL_AFTER_FORWARD_FAILURE_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_put_finalized_local_after_forward_failure() {
+    PUT_FINALIZED_LOCAL_AFTER_FORWARD_FAILURE_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Total of [`record_put_finalized_local_after_forward_failure`] so far.
+pub(crate) fn put_finalized_local_after_forward_failure_total() -> u64 {
+    PUT_FINALIZED_LOCAL_AFTER_FORWARD_FAILURE_TOTAL.load(Ordering::Relaxed)
 }
 
 /// `(relay admission refusals, overload NotFounds)` so far, for the telemetry
@@ -89,6 +124,25 @@ pub(crate) mod sim_overload {
 
     pub(crate) fn saturate(addr: SocketAddr) {
         saturated().insert(addr);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) struct SaturateGuard(SocketAddr);
+
+    #[cfg(test)]
+    impl Drop for SaturateGuard {
+        fn drop(&mut self) {
+            saturated().remove(&self.0);
+        }
+    }
+
+    /// Saturate `addr` until the returned guard is dropped so panicking tests
+    /// cannot leak global saturation state to sibling tests.
+    #[cfg(test)]
+    pub(crate) fn saturate_guard(addr: SocketAddr) -> SaturateGuard {
+        saturated().insert(addr);
+        SaturateGuard(addr)
     }
 
     pub(crate) fn clear() {

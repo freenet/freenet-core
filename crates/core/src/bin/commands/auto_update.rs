@@ -43,19 +43,17 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 /// operator, loudly, when an update was detected but will not be applied.
 pub const SUPERVISED_ENV_VAR: &str = "FREENET_SUPERVISED";
 
-/// Environment variable set ONLY by the freshly-generated Freenet **systemd** units
-/// (see `service/linux.rs`) on the `freenet network` child. Its presence is positive
-/// evidence that the supervising unit understands the distinct fast-crash exit code
-/// 45 (#4551): the unit keeps 45 OUT of `SuccessExitStatus` (so it counts toward
-/// `StartLimitBurst`), sets `StartLimitAction=none`, and fires `ExecStopPost`
-/// `freenet update` on exit 42 OR 45.
+/// Environment variable set by supervisors that understand the distinct
+/// fast-crash exit code 45 (#4551): regenerated Freenet systemd units
+/// (`service/linux.rs`), the macOS launchd CLI wrapper (`service/macos.rs`),
+/// and the Docker startup script. Each counts exit 45 toward crash-loop limits
+/// and still runs `freenet update` on exit 42 or 45.
 ///
 /// The node entry point gates [`freenet::enable_fast_crash_exit_code`] on this
-/// marker. Unlike [`SUPERVISED_ENV_VAR`], the macOS/Windows run-wrapper does NOT set
-/// it (the wrapper only understands exit 42), and an OLD systemd unit (e.g. a node
-/// auto-updated to a 45-aware binary but whose unit file was never regenerated) won't
-/// have it either — so in those cases the node keeps emitting the non-failure
-/// self-healing exit 42 rather than a 45 the supervisor would mishandle.
+/// marker. Unlike [`SUPERVISED_ENV_VAR`], the in-process macOS DMG/Windows
+/// run-wrapper does NOT set it (it only handles exit 42), and an OLD systemd
+/// unit or wrapper won't have it either, so in those cases the node keeps
+/// emitting exit 42.
 pub const SYSTEMD_FAST_CRASH_ENV_VAR: &str = "FREENET_SYSTEMD_FAST_CRASH";
 
 /// Whether the running node appears to be under a supervisor that will catch
@@ -599,7 +597,7 @@ pub async fn check_if_update_available(current_version: &str) -> UpdateCheckResu
             // later rather than hammering on every tick.
             record_check_time();
             tracing::warn!(
-                "Failed to check GitHub for updates: {}. Will retry with increased backoff.",
+                "Failed to check GitHub for updates: {:#}. Will retry with increased backoff.",
                 e
             );
             increase_backoff();
@@ -775,21 +773,101 @@ const PROBE_CHAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// can be falsified without failing the test that names it.
 const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Context for a failed update HTTP send, attaching the OS trust store summary
+/// only when it explains the failure (see `OsTrustSummary::explaining`).
+pub(crate) fn send_error_with_os_trust(
+    error: reqwest::Error,
+    os_trust: &freenet::util::os_trust::OsTrustSummary,
+    context: &str,
+) -> anyhow::Error {
+    let message = match os_trust.explaining(&error) {
+        Some(summary) => format!("{context} ({summary})"),
+        None => context.to_string(),
+    };
+    anyhow::Error::new(error).context(message)
+}
+
+/// Whether `host` is an allowed GitHub release or release-asset CDN host.
+pub(crate) fn is_allowed_github_release_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "github.com"
+        || host.ends_with(".github.com")
+        || host.ends_with(".githubusercontent.com")
+}
+
+/// Pure decision helper for [`update_redirect_policy`], split out so every
+/// redirect rule can be unit-tested directly without live DNS or 10-hop
+/// network fixtures.
+fn evaluate_update_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+) -> std::result::Result<(), &'static str> {
+    const MAX_REDIRECTS: usize = 10;
+    if previous.len() >= MAX_REDIRECTS {
+        return Err("too many redirects");
+    }
+    let Some(origin) = previous.first() else {
+        return Ok(());
+    };
+    if origin.scheme() != "https" {
+        return Ok(());
+    }
+    if next.scheme() != "https" {
+        return Err("refusing HTTPS to non-HTTPS redirect");
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("refusing redirect with embedded credentials");
+    }
+    let allowed = match (origin.host_str(), next.host_str()) {
+        (Some(orig), Some(dst)) if is_allowed_github_release_host(orig) => {
+            is_allowed_github_release_host(dst)
+        }
+        (Some(orig), Some(dst)) => {
+            orig == dst && origin.port_or_known_default() == next.port_or_known_default()
+        }
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err("refusing redirect outside allowed HTTPS hosts")
+    }
+}
+
+/// Redirect policy for update and pre-staging HTTP clients.
+///
+/// Prevents an OS-trusted intercepting proxy or captive portal from downgrading
+/// an `https://` request to plaintext `http://` or redirecting the updater onto
+/// loopback, LAN, or arbitrary hosts. Plain `http://` origins (used only by
+/// local `httptest` unit tests) remain bounded to 10 hops.
+pub(crate) fn update_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match evaluate_update_redirect(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
 async fn probe_release_tag_chain(url: &str) -> Result<ProbeResult> {
-    let client = reqwest::Client::builder()
-        .user_agent(GITHUB_USER_AGENT)
-        // We want the `Location` header, not the page it points at: following
-        // blindly would download the whole HTML release page for a value already
-        // in the header. Hops are instead followed SELECTIVELY below, only when
-        // a redirect does not carry a tag.
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(PROBE_REQUEST_TIMEOUT)
-        .build()?;
+    let (builder, os_trust) = freenet::util::os_trust::add_os_root_certificates(
+        reqwest::Client::builder()
+            .user_agent(GITHUB_USER_AGENT)
+            // We want the `Location` header, not the page it points at: following
+            // blindly would download the whole HTML release page for a value already
+            // in the header. Hops are instead followed SELECTIVELY below, only when
+            // a redirect does not carry a tag.
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(PROBE_REQUEST_TIMEOUT),
+    );
+    let client = builder.build()?;
 
     let mut current = url.to_string();
 
     for _ in 0..=MAX_PROBE_REDIRECTS {
-        let response = client.get(&current).send().await?;
+        let response = client.get(&current).send().await.map_err(|error| {
+            send_error_with_os_trust(error, &os_trust, "Failed to query GitHub releases")
+        })?;
         let status = response.status();
         let header = |name: &str| {
             response
@@ -1995,6 +2073,26 @@ pub(crate) fn update_attempt_claimable_at(
     claim_decision_at(dir, current_version, now).is_ok()
 }
 
+/// Whether claiming an attempt now would durably spend a locked-out node's
+/// once-a-day retry (#3934). False when the claim would be free, and also
+/// when it would be refused. The handshake-failure check fires when the node
+/// is most likely offline, so it must not spend that retry on a fetch that
+/// cannot reach GitHub (the #6152 class of loss); it leaves a locked-out node
+/// to the boot check and the re-poll.
+pub fn update_attempt_would_spend_retry() -> bool {
+    state_dir().is_some_and(|dir| {
+        update_attempt_would_spend_retry_at(&dir, env!("CARGO_PKG_VERSION"), SystemTime::now())
+    })
+}
+
+pub(crate) fn update_attempt_would_spend_retry_at(
+    dir: &std::path::Path,
+    current_version: &str,
+    now: SystemTime,
+) -> bool {
+    claim_decision_at(dir, current_version, now) == Ok(ClaimNeeds::RecordedRetry)
+}
+
 /// [`claim_update_attempt_at`], refusing first, and writing nothing, when
 /// locked out and a newer release is cooling down.
 pub(crate) fn claim_update_attempt_unless_cooling_at(
@@ -2151,7 +2249,7 @@ where
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(
-                "Startup update check: failed to fetch latest version: {}. \
+                "Startup update check: failed to fetch latest version: {:#}. \
                  Continuing with current binary.",
                 e
             );
@@ -2294,6 +2392,146 @@ pub fn repoll_deadline_while_cooling(
         return next_repoll;
     }
     cooldown_end + REPOLL_AFTER_COOLDOWN_JITTER.mul_f64(rand_unit.clamp(0.0, 1.0))
+}
+
+/// Consecutive bootstrap rounds, each sent to every known gateway with no ring
+/// connection since the last, after which a node with zero connections checks
+/// for an update at once (#5940, the update check on handshake failure).
+///
+/// A round is one CONNECT to each eligible gateway, and the pacer's backoff
+/// spaces them, so three rounds is about half a minute to a few minutes of
+/// failing to join. Fewer would fire on an ordinary slow start.
+pub const HANDSHAKE_FAILURE_ROUNDS: u32 = 3;
+
+/// The shortest time between two checks the handshake-failure rule starts.
+/// A node that cannot reach the network at all (offline, or behind a block)
+/// meets the rule every round, so this is what keeps it to one GitHub request
+/// an hour per process. The cap is in memory and a restart clears it; across
+/// restarts the on-disk node token bucket and the #5799 release cooldown and
+/// install gate bound the requests. Within a process that is well under the
+/// 60/hour/IP unauthenticated limit that the 6 h re-poll and the peer-signal
+/// checks share. Against the 7.5 h worst case of
+/// the re-poll alone, an hour still finds a release within about an hour of
+/// it being published for a node the network has left behind.
+pub const HANDSHAKE_FAILURE_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Number of update checks the handshake-failure rule has started in this
+/// process (the trigger counter; also logged at INFO when it fires).
+static HANDSHAKE_FAILURE_CHECKS: AtomicU32 = AtomicU32::new(0);
+
+/// How many update checks the handshake-failure rule has started.
+pub fn handshake_failure_checks_started() -> u32 {
+    HANDSHAKE_FAILURE_CHECKS.load(Ordering::Relaxed)
+}
+
+/// The rule that starts an update check when a node cannot join the network.
+///
+/// It only adds a check; the boot check and the 6 h re-poll are separate and
+/// unaffected. Whether a gateway refused on version needs no separate case:
+/// a version refusal already raises the version-mismatch signal that the
+/// peer-signal checks act on, and this rule covers every other reason the
+/// handshakes fail (a gateway that no longer speaks our protocol answers
+/// nothing we can read).
+#[derive(Debug, Default)]
+pub struct HandshakeFailureTrigger {
+    last_started: Option<std::time::Instant>,
+}
+
+impl HandshakeFailureTrigger {
+    /// Whether an update check is due: the node has no ring connection, at
+    /// least [`HANDSHAKE_FAILURE_ROUNDS`] bootstrap rounds in a row have
+    /// brought none, and no check from this rule started within
+    /// [`HANDSHAKE_FAILURE_CHECK_INTERVAL`]. Records nothing: the caller calls
+    /// [`Self::record_started`] once it is actually going to ask GitHub, so a
+    /// refused claim leaves the hour unused.
+    ///
+    /// `rounds_without_connection` restarts at zero with the first connection,
+    /// so a node that joined, however briefly, needs a fresh run of rounds.
+    pub fn due(
+        &self,
+        now: std::time::Instant,
+        open_connections: usize,
+        rounds_without_connection: u32,
+    ) -> bool {
+        if open_connections > 0 || rounds_without_connection < HANDSHAKE_FAILURE_ROUNDS {
+            return false;
+        }
+        self.last_started
+            .is_none_or(|t| now.saturating_duration_since(t) >= HANDSHAKE_FAILURE_CHECK_INTERVAL)
+    }
+
+    /// A boot check that ran (`ran`) at `now` starts the interval, without
+    /// counting as a trigger of this rule. A skipped boot check starts nothing.
+    pub fn seed_from_boot_check(&mut self, now: std::time::Instant, ran: bool) {
+        if ran {
+            self.last_started = Some(now);
+        }
+    }
+
+    /// A check is going ahead: start the interval and count it. An empty
+    /// node token bucket still lands here, since only the fetch can tell; the
+    /// hour then goes unused by the request but also keeps a node with an
+    /// empty bucket from asking again every tick.
+    pub fn record_started(&mut self, now: std::time::Instant) {
+        self.last_started = Some(now);
+        HANDSHAKE_FAILURE_CHECKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod handshake_failure_trigger_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn due_only_at_zero_connections_after_k_rounds() {
+        let now = Instant::now();
+        let t = HandshakeFailureTrigger::default();
+        assert!(!t.due(now, 0, HANDSHAKE_FAILURE_ROUNDS - 1));
+        assert!(!t.due(now, 1, HANDSHAKE_FAILURE_ROUNDS));
+        assert!(!t.due(now, 5, 100));
+        assert!(t.due(now, 0, HANDSHAKE_FAILURE_ROUNDS));
+    }
+
+    #[test]
+    fn is_rate_limited_and_rearms_after_the_interval() {
+        let now = Instant::now();
+        let mut t = HandshakeFailureTrigger::default();
+        assert!(t.due(now, 0, 10));
+        t.record_started(now);
+        let just_before = now + HANDSHAKE_FAILURE_CHECK_INTERVAL - Duration::from_secs(1);
+        assert!(!t.due(just_before, 0, 10), "within the interval");
+        assert!(t.due(now + HANDSHAKE_FAILURE_CHECK_INTERVAL, 0, 10));
+    }
+
+    #[test]
+    fn only_a_started_check_uses_up_the_interval() {
+        let now = Instant::now();
+        let t = HandshakeFailureTrigger::default();
+        // Asking is free, however often: a refused claim never records.
+        for _ in 0..5 {
+            assert!(t.due(now, 0, HANDSHAKE_FAILURE_ROUNDS));
+        }
+    }
+
+    #[test]
+    fn a_boot_check_starts_the_interval_without_counting() {
+        let now = Instant::now();
+        let mut t = HandshakeFailureTrigger::default();
+        t.seed_from_boot_check(now, false);
+        assert!(t.due(now, 0, 10), "a skipped boot check starts nothing");
+        t.seed_from_boot_check(now, true);
+        assert!(!t.due(now + Duration::from_secs(120), 0, 10));
+        assert!(t.due(now + HANDSHAKE_FAILURE_CHECK_INTERVAL, 0, 10));
+    }
+
+    #[test]
+    fn counts_the_checks_it_starts() {
+        let before = handshake_failure_checks_started();
+        let mut t = HandshakeFailureTrigger::default();
+        t.record_started(Instant::now());
+        assert!(handshake_failure_checks_started() > before);
+    }
 }
 
 #[cfg(test)]
@@ -3037,6 +3275,35 @@ mod tests {
             .split_whitespace()
             .collect();
         assert!(flat.contains("claim_update_attempt_unless_cooling_at(&dir,env!(\"CARGO_PKG_VERSION\"),SystemTime::now(),)"));
+    }
+
+    /// The handshake-failure check must not spend a locked-out node's daily
+    /// retry (#3934, the #6152 class): the helper it gates on says so exactly
+    /// when the claim would write it.
+    #[test]
+    fn the_handshake_check_gate_sees_a_claim_that_would_spend_the_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        assert!(
+            !update_attempt_would_spend_retry_at(dir, "0.2.140", now),
+            "not locked out: the claim is free"
+        );
+        let stamp = lock_out(dir);
+        assert!(
+            !update_attempt_would_spend_retry_at(dir, "0.2.140", stamp),
+            "locked out within its cooldown: the claim is refused, nothing to spend"
+        );
+        let now = stamp + UPDATE_LOCKOUT_COOLDOWN + Duration::from_secs(3600);
+        assert!(update_attempt_claimable_at(dir, "0.2.140", now));
+        assert!(
+            update_attempt_would_spend_retry_at(dir, "0.2.140", now),
+            "locked out with its daily retry available: the claim would spend it"
+        );
+        assert!(
+            !dir.join(LOCKOUT_RETRY_FILE).exists(),
+            "asking spends nothing"
+        );
     }
 
     /// The shared-state-directory wrappers for the claim act on it (here a
@@ -5028,6 +5295,602 @@ mod tests {
         .await;
         assert!(refused.is_err());
         assert!(!checked.get());
+    }
+
+    const UPDATE_OS_TRUST_SUBPROCESS_ENV: &str = "FREENET_TEST_UPDATE_OS_TRUST_MODE";
+    const TLS_FIXTURE_CA_PEM: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/tls_native_roots/ca.pem"
+    );
+    const TLS_FIXTURE_MISSING_PEM: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/tls_native_roots/does-not-exist.pem"
+    );
+    const TLS_FIXTURE_LEAF_CERT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/tls_native_roots/leaf.der"
+    );
+    const TLS_FIXTURE_LEAF_KEY: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/tls_native_roots/leaf.key.der"
+    );
+
+    async fn spawn_update_tls_test_server() -> u16 {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::{self, pki_types};
+
+        let leaf_cert = std::fs::read(TLS_FIXTURE_LEAF_CERT).expect("read leaf.der fixture");
+        let leaf_key = std::fs::read(TLS_FIXTURE_LEAF_KEY).expect("read leaf.key.der fixture");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![pki_types::CertificateDer::from(leaf_cert)],
+            pki_types::PrivateKeyDer::Pkcs8(pki_types::PrivatePkcs8KeyDer::from(leaf_key)),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let serve = async {
+                        let mut tls = acceptor.accept(tcp).await?;
+                        let mut req = Vec::with_capacity(512);
+                        let mut buf = [0u8; 1024];
+                        while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                            let n = tls.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            req.extend_from_slice(&buf[..n]);
+                        }
+                        let response: &[u8] = if req.starts_with(b"GET /releases/latest ") {
+                            b"HTTP/1.1 302 Found\r\nlocation: /freenet/freenet-core/releases/tag/v9.9.9\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        } else if req.starts_with(b"GET /downgrade ") {
+                            b"HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1/login\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        } else if req.starts_with(b"GET /offhost ") {
+                            b"HTTP/1.1 302 Found\r\nlocation: https://captive.example/login\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                        };
+                        tls.write_all(response).await?;
+                        tls.shutdown().await
+                    };
+                    serve.await.ok();
+                });
+            }
+        });
+        port
+    }
+
+    async fn run_update_clients_os_trust_checks(mode: &str) {
+        let port = spawn_update_tls_test_server().await;
+        let probe_url = format!("https://127.0.0.1:{port}/releases/latest");
+        let release_url = format!("https://127.0.0.1:{port}/release");
+        let asset_url = format!("https://127.0.0.1:{port}/asset");
+        let file_url = format!("https://127.0.0.1:{port}/file");
+        let resumable_url = format!("https://127.0.0.1:{port}/resumable");
+        let tmp = tempfile::tempdir().unwrap();
+        let file_dest = tmp.path().join("archive.tar.gz");
+        let resumable_part = tmp.path().join("archive.tar.gz.part");
+        let meter = super::super::update::ByteMeter::unlimited();
+
+        match mode {
+            "trusted" => {
+                // Negative control: plain reqwest::Client::builder() must keep
+                // rejecting the OS-store CA so the workspace default stays
+                // bundled-roots-only.
+                let plain_client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap();
+                let plain_err = plain_client
+                    .get(&asset_url)
+                    .send()
+                    .await
+                    .expect_err("workspace default client must not trust OS roots");
+                assert!(
+                    format!("{plain_err:?}").contains("UnknownIssuer"),
+                    "expected UnknownIssuer from plain client, got: {plain_err:?}"
+                );
+
+                // Positive control: all 5 update clients trust the CA configured
+                // via SSL_CERT_FILE (OS trust store override).
+                let probe = probe_release_tag_at(&probe_url)
+                    .await
+                    .expect("probe_release_tag_at should trust OS roots");
+                assert_eq!(probe, ProbeResult::Tag("v9.9.9".to_string()));
+
+                let release_resp =
+                    super::super::update::fetch_release_assets_response(&release_url)
+                        .await
+                        .expect("fetch_release_assets_response should trust OS roots");
+                assert_eq!(release_resp.status(), reqwest::StatusCode::OK);
+                assert_eq!(release_resp.text().await.unwrap(), "ok");
+
+                let asset = super::super::update::download_optional_bytes_within(
+                    &asset_url,
+                    Duration::from_secs(10),
+                )
+                .await
+                .expect("download_optional_bytes_within should trust OS roots");
+                assert_eq!(asset.as_deref(), Some(&b"ok"[..]));
+
+                super::super::update::download_file(&file_url, &file_dest, true, &meter)
+                    .await
+                    .expect("download_file should trust OS roots");
+                assert_eq!(fs::read(&file_dest).unwrap(), b"ok");
+
+                let resumed = super::super::update::download_resumable(
+                    &resumable_url,
+                    &resumable_part,
+                    &meter,
+                )
+                .await
+                .expect("download_resumable should trust OS roots");
+                assert!(!resumed);
+                assert_eq!(fs::read(&resumable_part).unwrap(), b"ok");
+
+                // Redirect security controls: an OS-trusted proxy must not be
+                // able to downgrade HTTPS to HTTP or steer downloads off-host.
+                let downgrade_err = super::super::update::download_optional_bytes_within(
+                    &format!("https://127.0.0.1:{port}/downgrade"),
+                    Duration::from_secs(10),
+                )
+                .await
+                .expect_err("HTTPS to HTTP redirect must be refused");
+                let downgrade_msg = format!("{downgrade_err:#}");
+                assert!(
+                    downgrade_msg.contains("non-HTTPS"),
+                    "unexpected downgrade error: {downgrade_msg}"
+                );
+                assert!(
+                    !downgrade_msg.contains("trust store"),
+                    "redirect refusal must not include OS trust summary: {downgrade_msg}"
+                );
+
+                let offhost_err = super::super::update::fetch_release_assets_response(&format!(
+                    "https://127.0.0.1:{port}/offhost"
+                ))
+                .await
+                .expect_err("off-host HTTPS redirect must be refused");
+                let offhost_msg = format!("{offhost_err:#}");
+                assert!(
+                    offhost_msg.contains("allowed HTTPS hosts"),
+                    "unexpected off-host redirect error: {offhost_msg}"
+                );
+            }
+            "missing_ca" => {
+                let expected_summary = format!(
+                    "0 of 0 certificates from SSL_CERT_FILE={TLS_FIXTURE_MISSING_PEM} added, \
+                     in place of the OS trust store; error reading the store:"
+                );
+                let cases: [(&str, &str, anyhow::Error); 5] = [
+                    (
+                        "probe_release_tag_at",
+                        "Failed to query GitHub releases",
+                        probe_release_tag_at(&probe_url)
+                            .await
+                            .expect_err("probe_release_tag_at must fail with missing CA"),
+                    ),
+                    (
+                        "fetch_release_assets_response",
+                        "Failed to fetch release info",
+                        super::super::update::fetch_release_assets_response(&release_url)
+                            .await
+                            .expect_err("fetch_release_assets_response must fail with missing CA"),
+                    ),
+                    (
+                        "download_optional_bytes_within",
+                        "Failed to download release asset",
+                        super::super::update::download_optional_bytes_within(
+                            &asset_url,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                        .expect_err("download_optional_bytes_within must fail with missing CA"),
+                    ),
+                    (
+                        "download_file",
+                        "Failed to download file",
+                        super::super::update::download_file(&file_url, &file_dest, true, &meter)
+                            .await
+                            .expect_err("download_file must fail with missing CA"),
+                    ),
+                    (
+                        "download_resumable",
+                        "Failed to download file",
+                        super::super::update::download_resumable(
+                            &resumable_url,
+                            &resumable_part,
+                            &meter,
+                        )
+                        .await
+                        .expect_err("download_resumable must fail with missing CA"),
+                    ),
+                ];
+
+                for (name, context, err) in cases {
+                    let formatted = format!("{err:#}");
+                    assert!(
+                        formatted.contains(context),
+                        "{name} missing context `{context}`: {formatted}"
+                    );
+                    assert!(
+                        formatted.contains("UnknownIssuer"),
+                        "{name} missing UnknownIssuer: {formatted}"
+                    );
+                    assert!(
+                        formatted.contains(&expected_summary),
+                        "{name} missing OS trust summary `{expected_summary}`: {formatted}"
+                    );
+                }
+            }
+            other => panic!("unexpected {UPDATE_OS_TRUST_SUBPROCESS_ENV}={other}"),
+        }
+        println!("UPDATE_OS_TRUST_SUBPROCESS_OK:{mode}");
+    }
+
+    /// Child entry point for [`update_clients_trust_os_root_certificates_and_report_trust_errors`].
+    /// No-op unless invoked with `FREENET_TEST_UPDATE_OS_TRUST_MODE`.
+    #[test]
+    fn update_clients_os_trust_subprocess() {
+        let Ok(mode) = std::env::var(UPDATE_OS_TRUST_SUBPROCESS_ENV) else {
+            return;
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_update_clients_os_trust_checks(&mode));
+    }
+
+    #[test]
+    fn update_clients_trust_os_root_certificates_and_report_trust_errors() {
+        // Re-exec the running image: after a concurrent rebuild replaces the
+        // test binary, Linux current_exe() reports "<path> (deleted)" (#5185).
+        let exe = if cfg!(target_os = "linux") {
+            std::path::PathBuf::from("/proc/self/exe")
+        } else {
+            std::env::current_exe().expect("test binary path")
+        };
+        for (mode, ssl_cert_file) in [
+            ("trusted", TLS_FIXTURE_CA_PEM),
+            ("missing_ca", TLS_FIXTURE_MISSING_PEM),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "commands::auto_update::tests::update_clients_os_trust_subprocess",
+                "--exact",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(UPDATE_OS_TRUST_SUBPROCESS_ENV, mode)
+            .env("SSL_CERT_FILE", ssl_cert_file)
+            .env_remove("SSL_CERT_DIR")
+            .stdin(std::process::Stdio::null());
+            for proxy_var in [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                cmd.env_remove(proxy_var);
+            }
+            let out = cmd.output().expect("re-execute test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "subprocess mode={mode} failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status.code()
+            );
+            let marker = format!("UPDATE_OS_TRUST_SUBPROCESS_OK:{mode}");
+            assert!(
+                stdout.contains(&marker),
+                "subprocess mode={mode} did not execute helper (missing {marker}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_error_with_os_trust_omits_summary_for_non_tls_errors() {
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let err = client
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("nothing listens on the reserved port");
+        assert!(err.is_connect(), "expected connect error, got: {err:?}");
+
+        let summary = freenet::util::os_trust::OsTrustSummary {
+            found: 1,
+            added: 0,
+            first_error: Some("bad cert".to_string()),
+            error_count: 1,
+            panicked: false,
+            env_override: Some("SSL_CERT_FILE=/nonexistent.pem".to_string()),
+        };
+        assert_eq!(
+            summary.explaining(&err),
+            None,
+            "expected None for non-TLS connect error: {err:?}"
+        );
+        let wrapped = send_error_with_os_trust(err, &summary, "Failed to download file");
+        assert_eq!(wrapped.to_string(), "Failed to download file");
+        let full = format!("{wrapped:#}");
+        assert!(
+            !full.contains("SSL_CERT_FILE") && !full.contains("trust store"),
+            "non-TLS error must not include OS trust summary: {full}"
+        );
+    }
+
+    #[test]
+    fn all_update_http_clients_opt_into_os_trust_and_surface_trust_errors() {
+        let auto_update_src = include_str!("auto_update.rs").replace("\r\n", "\n");
+        let update_src = include_str!("update.rs").replace("\r\n", "\n");
+        let staged_src = include_str!("update/staged.rs").replace("\r\n", "\n");
+
+        let strip_comments_and_ws = |body: &str| -> String {
+            body.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect()
+        };
+
+        let add_os_roots_needle = concat!("add_os_root", "_certificates(");
+        let send_error_needle = concat!("send_error_with", "_os_trust(");
+
+        // Verify fetch_release_assets delegates its HTTP request to
+        // fetch_release_assets_response and validates asset download URLs.
+        let fetch_assets =
+            strip_comments_and_ws(fn_body(&update_src, "async fn fetch_release_assets("));
+        assert!(
+            fetch_assets.contains("fetch_release_assets_response(&url)"),
+            "fetch_release_assets must delegate HTTP request to fetch_release_assets_response"
+        );
+        assert!(
+            fetch_assets.contains("validate_release_asset_urls(&release)?;"),
+            "fetch_release_assets must validate asset download URLs"
+        );
+        let resumable_entry = strip_comments_and_ws(fn_body(
+            &staged_src,
+            "pub(in crate::commands) async fn download_resumable(",
+        ));
+        assert!(
+            resumable_entry.contains("download_resumable_within_cap("),
+            "download_resumable must delegate to download_resumable_within_cap"
+        );
+
+        let sites: [(&str, &str, &str, bool); 5] = [
+            (
+                "auto_update::probe_release_tag_chain",
+                &auto_update_src,
+                "async fn probe_release_tag_chain(",
+                false,
+            ),
+            (
+                "update::fetch_release_assets_response",
+                &update_src,
+                "pub(super) async fn fetch_release_assets_response(",
+                true,
+            ),
+            (
+                "update::download_optional_bytes_within",
+                &update_src,
+                "pub(super) async fn download_optional_bytes_within(",
+                true,
+            ),
+            (
+                "update::download_file_counted",
+                &update_src,
+                "async fn download_file_counted(",
+                true,
+            ),
+            (
+                "staged::download_resumable_within_cap",
+                &staged_src,
+                "async fn download_resumable_within_cap(",
+                true,
+            ),
+        ];
+
+        for (label, src, signature, uses_redirect_policy) in sites {
+            let code = strip_comments_and_ws(fn_body(src, signature));
+            assert!(
+                code.contains(add_os_roots_needle),
+                "{label} must opt into OS root certificates"
+            );
+            assert!(
+                code.contains(send_error_needle),
+                "{label} must surface OsTrustSummary via send_error_with_os_trust"
+            );
+            if uses_redirect_policy {
+                assert!(
+                    code.contains("update_redirect_policy()"),
+                    "{label} must enforce update_redirect_policy"
+                );
+            }
+        }
+
+        // Guard against a future 6th HTTP client added to the update modules
+        // without opting into OS trust.
+        let prod_code = |src: &str| -> String {
+            let tests_at = src
+                .find("\n#[cfg(test)]\nmod ")
+                .expect("test module marker");
+            strip_comments_and_ws(&src[..tests_at])
+        };
+        for (name, src, expected) in [
+            ("auto_update.rs", auto_update_src.as_str(), 1usize),
+            ("update.rs", update_src.as_str(), 3usize),
+            ("update/staged.rs", staged_src.as_str(), 1usize),
+        ] {
+            let code = prod_code(src);
+            let qualified = code.matches("reqwest::Client::builder()").count();
+            let unqualified = code.matches("Client::builder()").count();
+            assert_eq!(
+                qualified, expected,
+                "{name} reqwest::Client::builder() count"
+            );
+            assert_eq!(
+                unqualified, qualified,
+                "{name} must not construct an uncounted imported Client::builder()"
+            );
+            for forbidden in ["Client::new(", "reqwest::get(", "reqwest::blocking::"] {
+                assert_eq!(
+                    code.matches(forbidden).count(),
+                    0,
+                    "{name} must not bypass OS trust via {forbidden}"
+                );
+            }
+        }
+
+        // Background auto-update and swallowed warning logs must format the
+        // full cause chain ({:#}) so UnknownIssuer and OsTrustSummary reach
+        // operator logs.
+        let check_body = strip_comments_and_ws(fn_body(
+            &auto_update_src,
+            "pub async fn check_if_update_available(",
+        ));
+        assert!(
+            check_body.contains("FailedtocheckGitHubforupdates:{:#}"),
+            "check_if_update_available must log full cause chain with {{:#}}"
+        );
+        let startup_body = strip_comments_and_ws(fn_body(
+            &auto_update_src,
+            "pub(crate) async fn startup_update_check_with_fetcher<",
+        ));
+        assert!(
+            startup_body.contains("Startupupdatecheck:failedtofetchlatestversion:{:#}"),
+            "startup_update_check_with_fetcher must log full cause chain with {{:#}}"
+        );
+        let live_manifest_body =
+            strip_comments_and_ws(fn_body(&staged_src, "async fn live_manifest_differs("));
+        assert!(
+            live_manifest_body.contains("format!(\"{e:#}\")"),
+            "live_manifest_differs must log full cause chain with {{e:#}}"
+        );
+    }
+
+    #[test]
+    fn update_redirect_policy_rules_cover_github_credentials_ports_and_hop_limit() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+
+        // Host allowlist boundaries.
+        for allowed in [
+            "github.com",
+            "GITHUB.COM",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ] {
+            assert!(
+                is_allowed_github_release_host(allowed),
+                "expected {allowed}"
+            );
+        }
+        for denied in [
+            "",
+            "evilgithub.com",
+            "github.com.evil.example",
+            "127.0.0.1",
+            "localhost",
+            "169.254.169.254",
+        ] {
+            assert!(!is_allowed_github_release_host(denied), "denied {denied}");
+        }
+
+        // GitHub -> githubusercontent.com HTTPS CDN hop is allowed.
+        let gh = u("https://github.com/freenet/freenet-core/releases/download/v1.0.0/a.tar.gz");
+        let cdn = u("https://objects.githubusercontent.com/github-production-release-asset/1");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &cdn),
+            Ok(())
+        );
+
+        // Embedded credentials are refused even on an allowed host.
+        let creds = u("https://user:pass@objects.githubusercontent.com/asset");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &creds),
+            Err("refusing redirect with embedded credentials")
+        );
+        let user_only = u("https://user@github.com/asset");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &user_only),
+            Err("refusing redirect with embedded credentials")
+        );
+
+        // HTTPS -> HTTP downgrade is refused.
+        let http_cdn = u("http://objects.githubusercontent.com/asset");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &http_cdn),
+            Err("refusing HTTPS to non-HTTPS redirect")
+        );
+
+        // GitHub -> off-host HTTPS is refused.
+        let captive = u("https://captive.example/login");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&gh), &captive),
+            Err("refusing redirect outside allowed HTTPS hosts")
+        );
+
+        // Non-GitHub HTTPS origin (e.g. local HTTPS test server): same host+port
+        // is allowed; different port or different host is refused.
+        let local_a = u("https://127.0.0.1:8443/a");
+        let local_b = u("https://127.0.0.1:8443/b");
+        let local_other_port = u("https://127.0.0.1:9443/b");
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&local_a), &local_b),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&local_a), &local_other_port),
+            Err("refusing redirect outside allowed HTTPS hosts")
+        );
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&local_a), &captive),
+            Err("refusing redirect outside allowed HTTPS hosts")
+        );
+
+        // MAX_REDIRECTS (10 previous hops) is enforced for both HTTPS and HTTP.
+        let ten_https: Vec<reqwest::Url> = (0..10).map(|_| gh.clone()).collect();
+        assert_eq!(
+            evaluate_update_redirect(&ten_https, &cdn),
+            Err("too many redirects")
+        );
+        let http_local = u("http://127.0.0.1:8080/a");
+        let ten_http: Vec<reqwest::Url> = (0..10).map(|_| http_local.clone()).collect();
+        assert_eq!(
+            evaluate_update_redirect(&ten_http, &http_local),
+            Err("too many redirects")
+        );
+        assert_eq!(
+            evaluate_update_redirect(std::slice::from_ref(&http_local), &http_local),
+            Ok(())
+        );
     }
 }
 

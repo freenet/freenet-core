@@ -91,7 +91,9 @@ pub(crate) mod contract_exec_metrics;
 pub(crate) mod delta_incompat;
 /// Shadow-mode detector for repairs that never converge (see the module docs).
 pub(crate) mod futile_repair;
-pub(crate) use connection_manager::{ConnectionManager, TransientRefusal, TransientTtlOutcome};
+pub(crate) use connection_manager::{
+    ConnectionManager, ObservedAddrOutcome, TransientRefusal, TransientTtlOutcome,
+};
 // Nearest-neighbor ring lattice (successor+predecessor base edges).
 // `nn_lattice_active_for` is the full activation gate — the flag AND the
 // minimum-degree floor (`NN_LATTICE_MIN_MAX_CONNECTIONS`) — used by the
@@ -133,6 +135,8 @@ pub(crate) use hosting::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
 pub(crate) use hosting::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
 #[cfg(test)]
 pub(crate) use hosting::PROVISIONAL_RETRY_INTERVAL;
+pub(crate) use hosting::ReceivingUpdatesSource;
+pub(crate) use hosting::StateHashToken;
 /// Single source of truth for the default hosted-contract-state budget.
 /// `config::default_max_hosting_storage()` resolves to this so the
 /// operator-facing default and the in-code fallback can never drift. The
@@ -272,9 +276,25 @@ struct RouteFailureCauseCounts {
     not_found: std::sync::atomic::AtomicU64,
     timeout: std::sync::atomic::AtomicU64,
     send_failure: std::sync::atomic::AtomicU64,
+    /// Replies for a different contract than the one requested, by operation
+    /// (`Get`, `Put`, `Update`, `Subscribe`; see `op_slot`).
+    wrong_reply: [std::sync::atomic::AtomicU64; 4],
     /// The subset of `timeout` recorded as the originator of the operation,
     /// excluding labels recorded while relaying other nodes' operations.
     originator_timeout: std::sync::atomic::AtomicU64,
+}
+
+/// Index of an operation type in [`RouteFailureCauseCounts::wrong_reply`]. A
+/// label with no operation type shares the `Update` slot, which no reply-key
+/// check labels.
+fn op_slot(op: Option<crate::node::network_status::OpType>) -> usize {
+    use crate::node::network_status::OpType;
+    match op {
+        Some(OpType::Get) => 0,
+        Some(OpType::Put) => 1,
+        Some(OpType::Subscribe) => 3,
+        Some(OpType::Update) | None => 2,
+    }
 }
 
 /// Copy the joiner/acceptor bootstrap counters (#4787, #5858) onto a router
@@ -733,7 +753,14 @@ pub struct PruneConnectionResult {
 impl Ring {
     pub const DEFAULT_MIN_CONNECTIONS: usize = 25;
 
-    pub const DEFAULT_MAX_CONNECTIONS: usize = 200;
+    /// Default small-world connection cap for regular (non-gateway) peers.
+    /// Keeps ring degree in the small-world regime (25..=64) instead of letting
+    /// desktop nodes accumulate ~200 links and multiply broadcast/anti-entropy fan-out.
+    pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+
+    /// Default connection cap for gateway nodes, which serve bootstrap and
+    /// higher-diversity routing duty across the network.
+    pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize = 200;
 
     const DEFAULT_MAX_UPSTREAM_BANDWIDTH: Rate = Rate::new_per_second(1_000_000.0);
 
@@ -1799,53 +1826,69 @@ impl Ring {
                 continue;
             };
 
-            // Get our current interest hashes. NOTE: unlike the pre-Fix-1 loop,
-            // an empty `hashes` does NOT skip the cycle. The InterestSync interest
-            // send is gated on `hashes` per-peer below, but the piggybacked
-            // advertisement-layer re-request (Fix 1) must run for ANY connected
-            // node: every node consults its `neighbor_contracts` view for terminal
-            // GET/SUBSCRIBE advertisement lookups (invariant 5) and Source-1 UPDATE
-            // fan-out, even a pure relay that hosts nothing and has no interests,
-            // so that view must be reconciled on the anti-entropy cadence — else a
-            // dropped retraction leaves a phantom advertised host unhealed
-            // indefinitely. The only gate is having connected peers (below).
-            let hashes = op_manager.interest_manager.get_all_interest_hashes();
-
-            // Get all connected peer addresses (deduplicated)
+            // Get all connected peer addresses and public keys (deduplicated by addr).
+            // NOTE: unlike the pre-Fix-1 loop, an empty interest set does NOT
+            // skip the cycle. The InterestSync send is gated per-peer below,
+            // while the piggybacked advertisement-layer re-request (Fix 1) must
+            // run for ANY connected node: every node consults its
+            // `neighbor_contracts` view for terminal GET/SUBSCRIBE lookups
+            // (invariant 5) and Source-1 UPDATE fan-out, even a pure relay that
+            // hosts nothing and has no interests.
             let connections = ring.connection_manager.get_connections_by_location();
-            let peer_addrs: Vec<std::net::SocketAddr> = {
+            let peers: Vec<(std::net::SocketAddr, crate::transport::TransportPublicKey)> = {
                 let mut seen = HashSet::new();
                 connections
                     .values()
                     .flat_map(|conns| conns.iter())
-                    .filter_map(|conn| conn.location.socket_addr())
-                    .filter(|addr| seen.insert(*addr))
+                    .filter_map(|conn| {
+                        conn.location
+                            .socket_addr()
+                            .map(|addr| (addr, conn.location.pub_key().clone()))
+                    })
+                    .filter(|(addr, _)| seen.insert(*addr))
                     .collect()
             };
 
-            if peer_addrs.is_empty() {
+            if peers.is_empty() {
                 continue;
             }
 
-            let num_peers = peer_addrs.len();
+            let num_peers = peers.len();
             // num_peers >= 1 guaranteed by the is_empty() check above
             let spread_delay = INTEREST_HEARTBEAT_INTERVAL / num_peers as u32;
 
             tracing::debug!(
                 num_peers,
-                num_hashes = hashes.len(),
-                "Interest heartbeat: sending Interests to peers"
+                "Interest heartbeat: starting anti-entropy cycle across peers"
             );
 
             let sender = op_manager.to_event_listener.notifications_sender();
             let mut peers_sent = 0usize;
-            for (i, peer_addr) in peer_addrs.into_iter().enumerate() {
+            for (i, (peer_addr, peer_pub_key)) in peers.into_iter().enumerate() {
+                let use_digests = ring
+                    .connection_manager
+                    .supports_anti_entropy_digests(peer_addr);
+                // Read live `(digest, count)` per peer right before sending
+                // (#5157): `interest_heartbeat` spreads sends across ~5 min,
+                // so a cycle-start snapshot would go stale on any interest
+                // change and cause guaranteed digest misses for every remaining
+                // peer in the cycle. Legacy peers only fetch the full hash list
+                // on demand.
+                let live_interests_digest =
+                    op_manager.interest_manager.current_interest_hashes_digest();
+                let cached_neighbor_digest = op_manager
+                    .neighbor_hosting
+                    .cached_neighbor_digest(&peer_pub_key);
+                let (interest_msg, hosting_msg) = Self::select_heartbeat_messages(
+                    use_digests,
+                    live_interests_digest,
+                    || op_manager.interest_manager.get_all_interest_hashes(),
+                    cached_neighbor_digest,
+                );
+
                 // InterestSync STATE heartbeat: only when we actually have
                 // interest hashes to advertise.
-                if !hashes.is_empty() {
-                    let message = crate::message::InterestMessage::Interests {
-                        hashes: hashes.clone(),
-                    };
+                if let Some(message) = interest_msg {
                     if let Err(e) = sender
                         .send(either::Either::Right(
                             crate::message::NodeEvent::SendInterestMessage {
@@ -1866,41 +1909,18 @@ impl Ring {
                     }
                 }
 
-                // Advertisement-layer anti-entropy (#4642 spec step 1, "Fix 1"),
-                // PIGGYBACKED on the InterestSync heartbeat's cycle / peer / cadence.
-                // Re-request this neighbor's full hosted-contract set; the
-                // `HostingStateResponse` handler REPLACES our view of it, so a
-                // dropped on-connect exchange or a dropped per-eviction retraction
-                // self-heals within one heartbeat interval (both directions, since
-                // every node runs this). ALWAYS sent when the cycle runs —
-                // decoupled from the interest send above, so an advertising-but-not-
-                // interested node (e.g. just-restarted with disk-loaded hosts) still
-                // reconciles. Carried in THIS loop rather than a separate background
-                // task on purpose: an independent task's random initial-delay draw
-                // from the shared `GlobalRng` shifts every seeded simulation's RNG
-                // stream (perturbing routing/topology) and a second per-node timer
-                // adds cross-run determinism surface — reusing this loop keeps the
-                // sim RNG stream byte-identical. It is WASM-free / state-free (only
-                // contract IDs move), so it cannot re-arm the #4440/#4473 summarize
-                // storm.
-                // Best-effort and NON-BLOCKING: `try_send`, never `send().await`.
-                // This is the anti-entropy backstop that heals next cycle, so a
-                // request dropped under backpressure is the DESIGNED behavior — and
-                // it rides the cap-2048 event-loop notification channel (the
-                // #4145/#4231/#4442 wedge channel), which a blocking send inside a
-                // background loop must never stall on (channel-safety rule). Mirrors
-                // the sibling retraction path (`announce_contract_unhosted` uses
-                // `try_notify_node_event`). No `break` on error: shutdown is caught
-                // by the `sleep_or_shutdown` on the spread delay below (and by the
-                // interest `send().await` above), so a dropped/closed send here just
-                // moves on.
+                // Advertisement-layer anti-entropy (#4642 spec step 1, "Fix 1",
+                // upgraded to digest-first in #5157), PIGGYBACKED on the
+                // InterestSync heartbeat's cycle / peer / cadence.
+                // Carried in THIS loop rather than a separate background task on
+                // purpose: reusing this loop keeps the sim RNG stream
+                // byte-identical. Best-effort and NON-BLOCKING: `try_send`.
                 if let Err(e) = sender.try_send(either::Either::Right(
                     crate::message::NodeEvent::SendNetMessage {
                         target: peer_addr,
                         msg: Box::new(crate::message::NetMessage::V1(
                             crate::message::NetMessageV1::NeighborHosting {
-                                message:
-                                    crate::message::NeighborHostingMessage::HostingStateRequest,
+                                message: hosting_msg,
                             },
                         )),
                     },
@@ -1940,10 +1960,54 @@ impl Ring {
                     .to_string(),
                 serde_json::json!({
                     "peers_sent": peers_sent,
-                    "interest_hashes": hashes.len(),
+                    "interest_hashes": op_manager.interest_manager.current_interest_hashes_digest().1,
                 }),
             );
         }
+    }
+
+    /// Pure per-peer message selection for `interest_heartbeat` (#5157).
+    ///
+    /// Decides whether to send digest-first (`InterestsDigest` /
+    /// `HostingStateDigestRequest`) or legacy full-set (`Interests` /
+    /// `HostingStateRequest`) messages based on the peer's version capability
+    /// and whether we hold a cached neighbor hosting digest.
+    fn select_heartbeat_messages(
+        use_digests: bool,
+        live_interests_digest: (u64, u32),
+        legacy_hashes: impl FnOnce() -> Vec<u32>,
+        cached_neighbor_digest: Option<(u64, u32)>,
+    ) -> (
+        Option<crate::message::InterestMessage>,
+        crate::message::NeighborHostingMessage,
+    ) {
+        let interest_msg = if use_digests {
+            let (digest, count) = live_interests_digest;
+            if count > 0 {
+                Some(crate::message::InterestMessage::InterestsDigest { digest, count })
+            } else {
+                None
+            }
+        } else {
+            let hashes = legacy_hashes();
+            if hashes.is_empty() {
+                None
+            } else {
+                Some(crate::message::InterestMessage::Interests { hashes })
+            }
+        };
+
+        let hosting_msg = if use_digests {
+            if let Some((digest, count)) = cached_neighbor_digest {
+                crate::message::NeighborHostingMessage::HostingStateDigestRequest { digest, count }
+            } else {
+                crate::message::NeighborHostingMessage::HostingStateRequest
+            }
+        } else {
+            crate::message::NeighborHostingMessage::HostingStateRequest
+        };
+
+        (interest_msg, hosting_msg)
     }
 
     /// Register events with the event system.
@@ -2184,6 +2248,7 @@ impl Ring {
             snapshot.delegate_module_cache_total_bytes = Some(mc.delegate_total_bytes);
             snapshot.delegate_module_cache_budget_bytes = Some(mc.delegate_budget_bytes);
             snapshot.delegate_module_cache_evictions_total = Some(mc.delegate_evictions_total);
+            snapshot.compile = Some(ring.module_cache_metrics.compile().snapshot().telemetry());
 
             // Capability-relative hosting-budget gauges (#4642 A2): the
             // RAM-scaled budget, its current occupancy (occupancy/utilization
@@ -2227,6 +2292,7 @@ impl Ring {
             // (CPU / broadcast fan-out) dominated the node's total. Nonzero =
             // the trigger is firing; runaway = floors/share miscalibrated.
             snapshot.hosting_cost_evictions_total = Some(hosting.cost_evictions_total);
+            snapshot.hosting_idle_ttl_evictions_total = Some(hosting.idle_ttl_evictions_total);
             // Resident-overhead pressure axis (#5325). These were computed and
             // rendered on the node's own dashboard from the day the axis landed,
             // but never mirrored here, so the collector could not see the SECOND
@@ -2396,6 +2462,9 @@ impl Ring {
                     crate::operations::relay_admission::telemetry_counts();
                 snapshot.relay_admission_refused_total = Some(refused);
                 snapshot.relay_get_overload_not_found_total = Some(overload_not_found);
+                snapshot.put_finalized_local_after_forward_failure_total = Some(
+                    crate::operations::relay_admission::put_finalized_local_after_forward_failure_total(),
+                );
             }
 
             // Connect-event emission counters (firehose-retirement precursor).
@@ -3762,16 +3831,20 @@ impl Ring {
                 }
             }
 
-            // Clean up local subscription state for each expired contract.
+            // Clean up local interest and reclaim disk state for each expired contract.
             // Note: under the subscriber-primary ordering (#4642, invariant 3) a
             // contract with subscribers is ordered LAST but NOT hard-pinned, so
             // `sweep_expired_hosting()` CAN shed a still-in-use contract as a last
-            // resort — and when it does, it has already torn down that contract's
+            // resort, and when it does it has already torn down that contract's
             // subscription state (downstream + client subscriptions + upstream
-            // lease) so `contract_in_use` is false before we reclaim it. The
-            // `ring.unsubscribe(&key)` below is therefore a belt-and-suspenders
-            // no-op for those (its lease is already gone) and, for a
-            // zero-subscriber eviction, drops any lingering upstream lease.
+            // lease) so `contract_in_use` is false before we reclaim it. For
+            // zero-subscriber evictions, `HostingManager` already dropped any
+            // pre-eviction upstream lease atomically under `hosting_cache.write()`
+            // before returning. Do NOT call `ring.unsubscribe(&key)` again here:
+            // any lease present after `sweep_expired_get_subscriptions()` returned
+            // belongs to a concurrent post-eviction re-subscribe (which may be
+            // lease-only before `add_client_subscription` or `host_contract` runs)
+            // and must be preserved for `retract_advertisement_for_evicted_contract`.
             // The `expected_generation` snapshot is captured atomically with
             // the eviction decision in `HostingCache::record_access` /
             // `sweep_expired`; it is re-checked at deletion time by
@@ -3788,7 +3861,6 @@ impl Ring {
             // subscribed contracts are sweep-evictable under invariant 3.
             let mut removed_contracts = Vec::new();
             for (key, expected_generation) in expired {
-                ring.unsubscribe(&key);
                 tracing::info!(
                     %key,
                     "Cleaned up expired hosting subscription from local state"
@@ -4340,7 +4412,41 @@ impl Ring {
         contract_key: &ContractKey,
         skip_list: impl Contains<std::net::SocketAddr>,
     ) -> Option<PeerKeyLocation> {
+        self.descended_closest_potentially_hosting(log_as, contract_key, skip_list, None)
+            .map(|selection| selection.peer)
+    }
+
+    /// [`Self::closest_potentially_hosting`] for a PUT relay hop, with the PUT
+    /// stop rule applied inside the selection.
+    ///
+    /// `descended_own` is this node's location when the PUT chain descended to
+    /// it (see `put_descended_own_loc`), `None` otherwise. When it is set and
+    /// the router's cost-ranked pick over all candidates is not strictly closer
+    /// to the key than this node, the router ranks only the ready,
+    /// non-transient, non-skipped connected peers that are strictly closer, and
+    /// the selection returns its pick (`overridden`). With no such peer the
+    /// unrestricted pick is returned unchanged, and the caller stops the PUT.
+    ///
+    /// The selection the router records (the routing dataset's decision and the
+    /// peer-selection counts) is the one returned, so the outcome of the
+    /// forward joins the peer that was actually used. The probe that decides
+    /// whether to narrow records nothing.
+    pub(crate) fn descended_closest_potentially_hosting(
+        &self,
+        log_as: crate::router::dataset::DecisionLog,
+        contract_key: &ContractKey,
+        skip_list: impl Contains<std::net::SocketAddr>,
+        descended_own: Option<Location>,
+    ) -> Option<HopSelection> {
         let routes = matches!(log_as, crate::router::dataset::DecisionLog::Joinable(_));
+        // Test-only hook scope: PUT selections.
+        let is_put = descended_own.is_some()
+            || matches!(
+                log_as,
+                crate::router::dataset::DecisionLog::Joinable(
+                    crate::node::network_status::OpType::Put
+                )
+            );
         let log = self.candidate_log_for(log_as);
         // The router read lock is held across candidate gathering and
         // selection, as before candidate logging existed; it is released
@@ -4349,13 +4455,27 @@ impl Ring {
         let target = Location::from(contract_key);
         self.connection_manager
             .routing_with(target, None, skip_list, move |candidates| {
-                let (selected, decision, capture) = router.select_k_best_peers_capturing(
-                    candidates.iter(),
-                    target,
-                    1,
-                    log.as_ref().is_some_and(|(log, _)| log.capture),
-                    routes,
-                );
+                let capture = log.as_ref().is_some_and(|(log, _)| log.capture);
+                let pick_among = |candidates, capture, routes| {
+                    hop_select(&router, target, candidates, capture, routes, is_put)
+                };
+                let mut overridden = false;
+                let narrowed: Vec<PeerKeyLocation>;
+                let mut candidates: &[PeerKeyLocation] = candidates;
+                if let Some(own) = descended_own {
+                    let probe = hop_probe(&router, target, candidates, is_put);
+                    let probe_is_closer = probe
+                        .first()
+                        .is_some_and(|p| is_strictly_closer(p.location(), own, target));
+                    if !probe_is_closer {
+                        narrowed = strictly_closer_candidates(candidates, own, target);
+                        if !narrowed.is_empty() {
+                            overridden = true;
+                            candidates = &narrowed;
+                        }
+                    }
+                }
+                let (selected, decision, capture) = pick_among(candidates, capture, routes);
                 drop(router);
                 if let Some((log, op)) = log {
                     log.record(
@@ -4376,9 +4496,10 @@ impl Ring {
                     num_candidates = decision.candidates.len(),
                     total_routing_events = decision.total_routing_events,
                     selected = peer.is_some(),
+                    overridden,
                     "routing_decision"
                 );
-                peer
+                peer.map(|peer| HopSelection { peer, overridden })
             })
             .flatten()
     }
@@ -4659,6 +4780,9 @@ impl Ring {
             AttemptFailure::NotFound => &self.route_failure_causes.not_found,
             AttemptFailure::Timeout => &self.route_failure_causes.timeout,
             AttemptFailure::SendFailure => &self.route_failure_causes.send_failure,
+            AttemptFailure::WrongReply => {
+                &self.route_failure_causes.wrong_reply[op_slot(event.op_type)]
+            }
         };
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if cause == AttemptFailure::Timeout
@@ -4707,7 +4831,11 @@ impl Ring {
     /// restores `routing_finished` failure events that bypass them too.
     ///
     /// `(not_found, timeout, send_failure)` failure labels this node has fed
-    /// its router, by cause (#5657).
+    /// its router, by cause (#5657). Labels for a reply naming another
+    /// contract (`AttemptFailure::WrongReply`) are the fourth cause and are
+    /// counted separately per operation type, not in this tuple; they are
+    /// readable only in tests through `wrong_reply_route_failure_count`.
+    /// None of the four counters is exported to telemetry or diagnostics.
     #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
     pub(crate) fn route_failure_cause_counts(&self) -> (u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -4716,6 +4844,17 @@ impl Ring {
             self.route_failure_causes.timeout.load(Relaxed),
             self.route_failure_causes.send_failure.load(Relaxed),
         )
+    }
+
+    /// Failure labels this node recorded for a reply naming a different
+    /// contract than the one requested, for one operation type.
+    #[cfg(test)]
+    pub(crate) fn wrong_reply_route_failure_count(
+        &self,
+        op: crate::node::network_status::OpType,
+    ) -> u64 {
+        self.route_failure_causes.wrong_reply[op_slot(Some(op))]
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Timeout failure labels this node recorded as the originator of an
@@ -5102,6 +5241,45 @@ impl Ring {
         self.hosting_manager.forget_state_generation(contract)
     }
 
+    /// Capture the current monotonic [`hosting::StateHashToken`] for `contract`.
+    pub(crate) fn state_hash_token(&self, contract: &ContractKey) -> hosting::StateHashToken {
+        self.hosting_manager.state_hash_token(contract)
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `contract` if valid for
+    /// the current [`hosting::StateHashToken`].
+    pub(crate) fn cached_state_blake3(&self, contract: &ContractKey) -> Option<[u8; 32]> {
+        self.hosting_manager.cached_state_blake3(contract)
+    }
+
+    /// Look up the cached 256-bit `blake3` digest for `contract` if both live
+    /// and cached tokens match `expected_token`.
+    pub(crate) fn cached_state_blake3_for_token(
+        &self,
+        contract: &ContractKey,
+        expected_token: hosting::StateHashToken,
+    ) -> Option<[u8; 32]> {
+        self.hosting_manager
+            .cached_state_blake3_for_token(contract, expected_token)
+    }
+
+    /// Cache a 256-bit `blake3` digest for `contract` at `expected_token`.
+    pub(crate) fn cache_state_blake3(
+        &self,
+        contract: &ContractKey,
+        expected_token: hosting::StateHashToken,
+        hash: [u8; 32],
+    ) {
+        self.hosting_manager
+            .cache_state_blake3(contract, expected_token, hash);
+    }
+
+    /// Invalidate any cached 256-bit `blake3` digest for `contract` and advance
+    /// its hash-cache epoch so in-flight async hashes cannot poison it.
+    pub(crate) fn invalidate_state_blake3(&self, contract: &ContractKey) {
+        self.hosting_manager.invalidate_state_blake3(contract);
+    }
+
     /// Add `contract` to the pending-reclamation retry queue with the
     /// captured `expected_generation`. Called from the two skip points
     /// that drop an `EvictContract` event before it can complete (fair
@@ -5160,6 +5338,14 @@ impl Ring {
     /// since cached state may be stale after subscription expiry.
     pub fn is_receiving_updates(&self, contract: &ContractKey) -> bool {
         self.hosting_manager.is_receiving_updates(contract)
+    }
+
+    /// Diagnostic breakdown of [`Self::is_receiving_updates`].
+    pub(crate) fn receiving_updates_source(
+        &self,
+        contract: &ContractKey,
+    ) -> ReceivingUpdatesSource {
+        self.hosting_manager.receiving_updates_source(contract)
     }
 
     /// Get contracts that need subscription renewal.
@@ -6128,8 +6314,34 @@ impl Ring {
         // broadcast capacity is shed even while UNDER the byte budget (the
         // byte-gated sweep alone never fires for a tiny-state storm contract).
         let cost_axes = self.hosting_cost_pressure_axes();
+        // Idle-TTL eviction: derive our own location from `own_location().location()`
+        // (address-derived, matching `is_subscription_root`, `PutHopCtx::new`, and
+        // what connected neighbors store for us via `Location::from_address`) so
+        // cross-peer proximity ordering agrees across configured-location or
+        // observed-address transitions. Fail closed (empty quorum set) if own
+        // address or OpManager is not yet available. The quorum callback runs
+        // OUTSIDE `hosting_cache.write()`, taking at most `P` brief DashMap reads.
+        let own_loc = self.connection_manager.own_location().location();
+        let own_pub_key = self.connection_manager.pub_key.clone();
         self.hosting_manager
-            .sweep_expired_hosting_with_cost(&cost_axes)
+            .sweep_expired_hosting_with_cost_and_idle(&cost_axes, |candidates| {
+                let Some(my_loc) = own_loc else {
+                    return std::collections::HashSet::new();
+                };
+                let Some(op_manager) = self.upgrade_op_manager() else {
+                    return std::collections::HashSet::new();
+                };
+                let connected_peers = self.connection_manager.connected_peer_locations_and_keys();
+                op_manager
+                    .neighbor_hosting
+                    .contracts_with_closer_co_host_quorum(
+                        candidates,
+                        my_loc,
+                        own_pub_key.as_ref(),
+                        &connected_peers,
+                        hosting::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION,
+                    )
+            })
     }
 
     /// Build the per-axis attributed-cost snapshots for the hosting sweep's
@@ -6793,6 +7005,12 @@ impl Ring {
             let current_conn_count = self.connection_manager.connection_count();
             // Expose to update check task for version mismatch decisions (#3204).
             crate::transport::set_open_connection_count(current_conn_count);
+            crate::transport::set_bootstrap_rounds_without_connection(
+                op_manager
+                    .bootstrap_pacer
+                    .lock()
+                    .rounds_without_connection(),
+            );
             // A connection gained by any path counts toward resetting the
             // bootstrap backoff (#5858).
             op_manager
@@ -7731,6 +7949,136 @@ fn read_fd_soft_limit() -> Option<u64> {
     None
 }
 
+/// Under test builds a PUT selection can be forced by `put_cost_pick_hook`:
+/// the candidates the router sees are then just the forced pick.
+fn hook_candidates(
+    candidates: &[PeerKeyLocation],
+    target: Location,
+    is_put: bool,
+) -> &[PeerKeyLocation] {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(pick) = is_put
+        .then(|| put_cost_pick_hook::forced_pick(candidates, target))
+        .flatten()
+    {
+        return std::slice::from_ref(pick);
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    let _ = (is_put, target);
+    candidates
+}
+
+/// One router selection of the single best peer among `candidates`.
+fn hop_select<'a>(
+    router: &crate::router::Router,
+    target: Location,
+    candidates: &'a [PeerKeyLocation],
+    capture: bool,
+    routes: bool,
+    is_put: bool,
+) -> (
+    Vec<&'a PeerKeyLocation>,
+    crate::router::RoutingDecisionInfo,
+    Option<crate::router::dataset::DecisionCapture<'a>>,
+) {
+    let candidates = hook_candidates(candidates, target, is_put);
+    router.select_k_best_peers_capturing(candidates.iter(), target, 1, capture, routes)
+}
+
+/// The router's pick among `candidates` without touching any router
+/// statistics (see `Router::select_k_best_peers_unrecorded`).
+fn hop_probe<'a>(
+    router: &crate::router::Router,
+    target: Location,
+    candidates: &'a [PeerKeyLocation],
+    is_put: bool,
+) -> Vec<&'a PeerKeyLocation> {
+    let candidates = hook_candidates(candidates, target, is_put);
+    router.select_k_best_peers_unrecorded(candidates.iter(), target, 1)
+}
+
+/// A PUT hop's next-hop selection: the peer, and whether the PUT stop rule
+/// replaced the router's unrestricted pick with a strictly-closer peer.
+#[derive(Debug, Clone)]
+pub(crate) struct HopSelection {
+    pub peer: PeerKeyLocation,
+    pub overridden: bool,
+}
+
+/// Whether `candidate` is strictly closer to `target` than `own` is. A
+/// candidate with no known location, or at exactly `own`'s distance, is not.
+pub(crate) fn is_strictly_closer(
+    candidate: Option<Location>,
+    own: Location,
+    target: Location,
+) -> bool {
+    candidate.is_some_and(|c| c.distance(target).as_f64() < own.distance(target).as_f64())
+}
+
+/// The candidates strictly closer to `target` than `own` is.
+pub(crate) fn strictly_closer_candidates(
+    candidates: &[PeerKeyLocation],
+    own: Location,
+    target: Location,
+) -> Vec<PeerKeyLocation> {
+    candidates
+        .iter()
+        .filter(|p| is_strictly_closer(p.location(), own, target))
+        .cloned()
+        .collect()
+}
+
+/// TEST-ONLY: force the router's cost-ranked PUT pick to be the FARTHEST of
+/// the `window` geometrically closest candidates, to reproduce a live router
+/// whose learned cost favours a peer that is not the closest to the key.
+/// Per thread (the deterministic simulation runs every node on the test
+/// thread). Off by default.
+#[cfg(any(test, feature = "testing"))]
+pub mod put_cost_pick_hook {
+    use std::cell::Cell;
+
+    use super::{Location, PeerKeyLocation};
+
+    thread_local! {
+        static WINDOW: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Restores the previous setting when dropped.
+    #[must_use = "the hook reverts when the guard is dropped"]
+    pub struct PutCostPickGuard(Option<usize>);
+
+    impl PutCostPickGuard {
+        /// PUT next-hop picks become the farthest of the `window` closest
+        /// candidates (`window >= 1`).
+        pub fn farthest_of_closest(window: usize) -> Self {
+            assert!(window >= 1);
+            Self(WINDOW.with(|w| w.replace(Some(window))))
+        }
+    }
+
+    impl Drop for PutCostPickGuard {
+        fn drop(&mut self) {
+            WINDOW.with(|w| w.set(self.0));
+        }
+    }
+
+    pub(crate) fn forced_pick(
+        candidates: &[PeerKeyLocation],
+        target: Location,
+    ) -> Option<&PeerKeyLocation> {
+        let window = WINDOW.with(Cell::get)?;
+        let dist = |p: &PeerKeyLocation| {
+            p.location()
+                .map_or(f64::MAX, |l| l.distance(target).as_f64())
+        };
+        let mut by_dist: Vec<&PeerKeyLocation> = candidates.iter().collect();
+        by_dist.sort_by(|a, b| dist(a).total_cmp(&dist(b)));
+        by_dist
+            .get(window.min(by_dist.len()).checked_sub(1)?)
+            .copied()
+    }
+}
+
 #[cfg(test)]
 mod fd_usage_tests {
     //! Validates the node-health fd gauges (#4440): the open-fd count and the
@@ -8455,6 +8803,13 @@ mod k_closest_source_tests {
         assert!(
             retract < broadcast,
             "retract before broadcasting lost interest"
+        );
+        // Pre-eviction leases are dropped inside HostingManager under the
+        // hosting-cache write lock; calling `ring.unsubscribe(` again after
+        // the sweep returns can wipe a concurrent lease-only re-subscribe.
+        assert!(
+            !code.contains("ring.unsubscribe("),
+            "sweep_get_subscription_cache must not call ring.unsubscribe after the sweep returns"
         );
     }
 
@@ -10862,16 +11217,31 @@ mod futile_repair_wiring_pin {
 /// re-arm the #4440/#4473 summarize storm.
 #[cfg(test)]
 mod hosting_heartbeat_pin_test {
-    fn extract_interest_heartbeat_body() -> &'static str {
+    use super::Ring;
+    use crate::message::{InterestMessage, NeighborHostingMessage};
+
+    fn strip_line_comments(s: &str) -> String {
+        s.lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn extract_fn_body(fn_head: &str) -> &'static str {
         let src = include_str!("ring.rs");
-        let head = ["async fn ", "interest_heartbeat("].concat();
-        let start = src
-            .find(&head)
-            .expect("`async fn interest_heartbeat(` must exist in ring.rs");
-        let body_open = src[start..].find('{').map(|off| start + off).unwrap();
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod ")
+            .expect("first #[cfg(test)] module must exist in ring.rs");
+        let start = production
+            .find(fn_head)
+            .unwrap_or_else(|| panic!("`{fn_head}` must exist in ring.rs production code"));
+        let body_open = production[start..]
+            .find('{')
+            .map(|off| start + off)
+            .unwrap();
         let mut depth: i32 = 0;
         let mut end = body_open;
-        for (i, ch) in src[body_open..].char_indices() {
+        for (i, ch) in production[body_open..].char_indices() {
             match ch {
                 '{' => depth += 1,
                 '}' => {
@@ -10884,19 +11254,148 @@ mod hosting_heartbeat_pin_test {
                 _ => {}
             }
         }
-        &src[start..end]
+        &production[start..end]
+    }
+
+    fn extract_interest_heartbeat_body() -> &'static str {
+        extract_fn_body(&["async fn ", "interest_heartbeat("].concat())
     }
 
     #[test]
     fn hosting_re_request_is_piggybacked_on_interest_heartbeat() {
-        let body = extract_interest_heartbeat_body();
+        let body = strip_line_comments(extract_interest_heartbeat_body());
+        let selector = strip_line_comments(extract_fn_body(
+            &["fn ", "select_heartbeat_messages("].concat(),
+        ));
+
+        // Scope to the `for` peer loop inside `interest_heartbeat` so a post-loop
+        // telemetry call cannot satisfy the live-digest check.
+        let loop_start = body
+            .find("for (i, (peer_addr, peer_pub_key)) in peers.into_iter().enumerate()")
+            .expect("per-peer loop must exist inside interest_heartbeat");
+        let loop_open = loop_start + body[loop_start..].find('{').unwrap();
+        let mut depth = 0i32;
+        let mut loop_end = loop_open;
+        for (i, ch) in body[loop_open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        loop_end = loop_open + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let peer_loop = &body[loop_start..loop_end];
+
         assert!(
-            body.contains("HostingStateRequest"),
-            "the advertisement-layer re-request (Fix 1) must be PIGGYBACKED on \
-             `interest_heartbeat` — it must send a `HostingStateRequest` in that \
-             loop. Do NOT move it to a separate task: a task with its own \
-             `GlobalRng` initial-delay draw perturbs the shared seeded RNG stream \
-             the deterministic sim harness depends on."
+            peer_loop.contains("supports_anti_entropy_digests(")
+                && peer_loop.contains("current_interest_hashes_digest(")
+                && peer_loop.contains("select_heartbeat_messages(")
+                && peer_loop.contains("NetMessageV1::NeighborHosting")
+                && peer_loop.contains("message: hosting_msg"),
+            "interest_heartbeat peer loop must gate via supports_anti_entropy_digests, \
+             read live current_interest_hashes_digest per peer, route through \
+             select_heartbeat_messages, and actually send NeighborHosting(hosting_msg) (#5157)"
+        );
+        assert!(
+            selector.contains("HostingStateRequest")
+                && selector.contains("HostingStateDigestRequest"),
+            "the advertisement-layer re-request (Fix 1 / #5157) must emit \
+             HostingStateRequest (legacy/cold) and HostingStateDigestRequest (warm capable) \
+             piggybacked on `interest_heartbeat`. Do NOT move it to a separate task: \
+             a task with its own `GlobalRng` initial-delay draw perturbs the shared \
+             seeded RNG stream the deterministic sim harness depends on."
+        );
+    }
+
+    #[test]
+    fn select_heartbeat_messages_covers_all_version_and_cache_branches() {
+        // 1. Pre-floor peer with non-empty interests and warm neighbor cache:
+        //    must still send legacy Interests + HostingStateRequest.
+        let (interest, hosting) =
+            Ring::select_heartbeat_messages(false, (0x1234, 2), || vec![10, 20], Some((0xabcd, 5)));
+        assert!(matches!(
+            interest,
+            Some(InterestMessage::Interests { ref hashes }) if hashes == &[10, 20]
+        ));
+        assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
+
+        // 2. Pre-floor peer with empty interests: None + HostingStateRequest.
+        let (interest, hosting) =
+            Ring::select_heartbeat_messages(false, (0, 0), Vec::new, Some((0xabcd, 5)));
+        assert!(interest.is_none());
+        assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
+
+        // 3. Capable peer with warm neighbor cache and non-empty interests:
+        //    InterestsDigest + HostingStateDigestRequest without touching legacy_hashes.
+        let (interest, hosting) = Ring::select_heartbeat_messages(
+            true,
+            (0x1234, 2),
+            || panic!("legacy_hashes must not be called on digest path"),
+            Some((0xabcd, 5)),
+        );
+        assert!(matches!(
+            interest,
+            Some(InterestMessage::InterestsDigest {
+                digest: 0x1234,
+                count: 2
+            })
+        ));
+        assert_eq!(
+            hosting,
+            NeighborHostingMessage::HostingStateDigestRequest {
+                digest: 0xabcd,
+                count: 5
+            }
+        );
+
+        // 4. Capable peer with cold neighbor cache and empty interests:
+        //    None + HostingStateRequest fallback.
+        let (interest, hosting) = Ring::select_heartbeat_messages(
+            true,
+            (0, 0),
+            || panic!("legacy_hashes must not be called on digest path"),
+            None,
+        );
+        assert!(interest.is_none());
+        assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
+
+        // 5. Capable peer with non-empty interests and cold neighbor cache:
+        //    InterestsDigest + HostingStateRequest (proves the two arms are independent).
+        let (interest, hosting) = Ring::select_heartbeat_messages(
+            true,
+            (0x5678, 3),
+            || panic!("legacy_hashes must not be called on digest path"),
+            None,
+        );
+        assert!(matches!(
+            interest,
+            Some(InterestMessage::InterestsDigest {
+                digest: 0x5678,
+                count: 3
+            })
+        ));
+        assert_eq!(hosting, NeighborHostingMessage::HostingStateRequest);
+
+        // 6. Capable peer with empty interests and warm neighbor cache:
+        //    None + HostingStateDigestRequest (pure relay still reconciles neighbor hosting).
+        let (interest, hosting) = Ring::select_heartbeat_messages(
+            true,
+            (0, 0),
+            || panic!("legacy_hashes must not be called on digest path"),
+            Some((0x9999, 7)),
+        );
+        assert!(interest.is_none());
+        assert_eq!(
+            hosting,
+            NeighborHostingMessage::HostingStateDigestRequest {
+                digest: 0x9999,
+                count: 7
+            }
         );
     }
 
@@ -11364,6 +11863,305 @@ mod cost_pressure_seam_tests {
                 .resident_overhead_bytes,
             crate::ring::hosting::HOSTED_ENTRY_BYTES + held,
             "the hosting cache must charge the summary bytes the interest manager holds"
+        );
+    }
+
+    #[test]
+    fn closer_co_host_quorum_enforces_strict_total_order_including_epsilon_and_wraparound() {
+        use crate::message::NeighborHostingMessage;
+        use crate::node::neighbor_hosting::{NeighborHostingManager, is_strictly_closer_peer};
+        use crate::ring::Location;
+        use crate::transport::TransportPublicKey;
+
+        let key = wiring_key(77);
+        let contract_loc = Location::from(&key);
+        let loc_offset =
+            |delta: f64| Location::new((contract_loc.as_f64() + delta).rem_euclid(1.0));
+
+        // 1. 3 peers A < B < C strictly ordered by distance; all advertise `key`.
+        let pk_a = TransportPublicKey::from_bytes([1u8; 32]);
+        let pk_b = TransportPublicKey::from_bytes([2u8; 32]);
+        let pk_c = TransportPublicKey::from_bytes([3u8; 32]);
+        let nh = NeighborHostingManager::new();
+        for pk in [&pk_a, &pk_b, &pk_c] {
+            let _ = nh.handle_message(
+                pk,
+                NeighborHostingMessage::HostingStateResponse {
+                    contracts: vec![*key.id()],
+                },
+            );
+        }
+        let peers = [
+            (loc_offset(0.01), pk_a.clone()),
+            (loc_offset(0.05), pk_b.clone()),
+            (loc_offset(0.20), pk_c.clone()),
+        ];
+        assert!(
+            nh.contracts_with_closer_co_host_quorum(&[key], peers[0].0, &pk_a, &peers, 2)
+                .is_empty(),
+            "closest anchor A must never reach quorum 2"
+        );
+        assert!(
+            nh.contracts_with_closer_co_host_quorum(&[key], peers[1].0, &pk_b, &peers, 2)
+                .is_empty(),
+            "second-closest anchor B sees only 1 closer co-host"
+        );
+        assert!(
+            nh.contracts_with_closer_co_host_quorum(&[key], peers[2].0, &pk_c, &peers, 2)
+                .contains(&key),
+            "farther transit peer C sees 2 strictly closer co-hosts"
+        );
+
+        // Non-hosting closer peers must NOT count toward quorum.
+        let key_unadvertised = wiring_key(78);
+        assert!(
+            nh.contracts_with_closer_co_host_quorum(
+                &[key_unadvertised],
+                peers[2].0,
+                &pk_c,
+                &peers,
+                2
+            )
+            .is_empty()
+        );
+
+        // 2. Epsilon / 1-ULP distance regression (Distance::eq vs Distance::cmp):
+        //    3 peers within f64::EPSILON of each other, with reverse pubkey order
+        //    (pk_a < pk_b < pk_c while dist_c < dist_b < dist_a). Under the buggy
+        //    Distance::eq check, ALL 3 saw count == 2 and mutually evicted.
+        //    Under exact Distance::cmp, at most 1 peer may reach quorum 2!
+        let c_loc = Location::new(0.05);
+        let loc_c = Location::new(0.15);
+        let loc_b = Location::new(f64::from_bits(0.15_f64.to_bits() + 1));
+        let loc_a = Location::new(f64::from_bits(0.15_f64.to_bits() + 2));
+        // Confirm distances differ by < f64::EPSILON (triggering Distance::eq == true).
+        assert!(
+            (loc_a.distance(c_loc).as_f64() - loc_c.distance(c_loc).as_f64()).abs() < f64::EPSILON
+        );
+        let eps_peers = [
+            (loc_a, pk_a.clone()),
+            (loc_b, pk_b.clone()),
+            (loc_c, pk_c.clone()),
+        ];
+        let eps_counts: Vec<usize> = eps_peers
+            .iter()
+            .map(|(own_l, own_pk)| {
+                eps_peers
+                    .iter()
+                    .filter(|(pl, ppk)| is_strictly_closer_peer(c_loc, *own_l, own_pk, *pl, ppk))
+                    .count()
+            })
+            .collect();
+        assert_eq!(
+            eps_counts.iter().filter(|&&c| c >= 2).count(),
+            1,
+            "strict total order within f64::EPSILON must allow at most 1 of 3 peers to see >= 2 closer peers: {eps_counts:?}"
+        );
+
+        // 3. 0.0 / 1.0 wrap-around symmetry (0.05 +/- 0.10 -> 0.15 vs 0.95):
+        //    exactly one of (A closer than B, B closer than A) must hold.
+        let wrap_a = Location::new(0.15);
+        let wrap_b = Location::new(0.95);
+        let a_sees_b = is_strictly_closer_peer(c_loc, wrap_a, &pk_a, wrap_b, &pk_b);
+        let b_sees_a = is_strictly_closer_peer(c_loc, wrap_b, &pk_b, wrap_a, &pk_a);
+        assert_ne!(
+            a_sees_b, b_sees_a,
+            "wrap-around pair must be strictly asymmetric (never mutual)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweep_expired_hosting_sheds_idle_contract_only_with_two_closer_co_hosts() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        use crate::message::NeighborHostingMessage;
+        use crate::node::neighbor_hosting::is_strictly_closer_peer;
+        use crate::ring::Location;
+        use crate::transport::TransportPublicKey;
+
+        let op_manager = attached_op_manager("idle-ttl-sweep-e2e").await;
+        let key_shed = wiring_key(101);
+        let key_farther_only = wiring_key(102);
+        let key_one_closer = wiring_key(103);
+
+        // Own address determines own_location().location() (matching routing and
+        // what connected neighbors store for us).
+        let own_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_000);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
+        let my_loc = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own_addr sets address-derived location");
+        let own_pk = op_manager.ring.connection_manager.pub_key.clone();
+
+        // Pick peer locations explicitly relative to EACH contract's own location
+        // and verify exact closer-co-host counts (2, 1, 0) non-vacuously.
+        let loc_shed = Location::from(&key_shed);
+        let loc_farther = Location::from(&key_farther_only);
+        let loc_one = Location::from(&key_one_closer);
+
+        let closer1_shed_loc = Location::new((loc_shed.as_f64() + 0.001).rem_euclid(1.0));
+        let closer2_shed_loc = Location::new((loc_shed.as_f64() + 0.002).rem_euclid(1.0));
+        let closer_one_loc = Location::new((loc_one.as_f64() + 0.001).rem_euclid(1.0));
+        let farther1_loc = Location::new((loc_farther.as_f64() + 0.49).rem_euclid(1.0));
+        let farther2_loc = Location::new((loc_farther.as_f64() + 0.48).rem_euclid(1.0));
+
+        let pk_c1 = TransportPublicKey::from_bytes([10u8; 32]);
+        let pk_c2 = TransportPublicKey::from_bytes([11u8; 32]);
+        let pk_one = TransportPublicKey::from_bytes([14u8; 32]);
+        let pk_f1 = TransportPublicKey::from_bytes([12u8; 32]);
+        let pk_f2 = TransportPublicKey::from_bytes([13u8; 32]);
+
+        assert!(is_strictly_closer_peer(
+            loc_shed,
+            my_loc,
+            own_pk.as_ref(),
+            closer1_shed_loc,
+            &pk_c1
+        ));
+        assert!(is_strictly_closer_peer(
+            loc_shed,
+            my_loc,
+            own_pk.as_ref(),
+            closer2_shed_loc,
+            &pk_c2
+        ));
+        assert!(is_strictly_closer_peer(
+            loc_one,
+            my_loc,
+            own_pk.as_ref(),
+            closer_one_loc,
+            &pk_one
+        ));
+        assert!(!is_strictly_closer_peer(
+            loc_farther,
+            my_loc,
+            own_pk.as_ref(),
+            farther1_loc,
+            &pk_f1
+        ));
+        assert!(!is_strictly_closer_peer(
+            loc_farther,
+            my_loc,
+            own_pk.as_ref(),
+            farther2_loc,
+            &pk_f2
+        ));
+
+        for (idx, (loc, pk)) in [
+            (closer1_shed_loc, pk_c1.clone()),
+            (closer2_shed_loc, pk_c2.clone()),
+            (closer_one_loc, pk_one.clone()),
+            (farther1_loc, pk_f1.clone()),
+            (farther2_loc, pk_f2.clone()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_000 + idx as u16);
+            assert!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .add_connection(loc, addr, pk, false)
+            );
+        }
+        // Verify connected_peer_locations_and_keys excludes self and deduplicates.
+        let snap = op_manager
+            .ring
+            .connection_manager
+            .connected_peer_locations_and_keys();
+        assert_eq!(snap.len(), 5);
+        assert!(snap.iter().all(|(_, pk)| pk != own_pk.as_ref()));
+
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_c1,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_shed.id()],
+            },
+        );
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_c2,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_shed.id()],
+            },
+        );
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_one,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_one_closer.id()],
+            },
+        );
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_f1,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_farther_only.id()],
+            },
+        );
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_f2,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key_farther_only.id()],
+            },
+        );
+
+        for key in [key_shed, key_farther_only, key_one_closer] {
+            op_manager.ring.hosting_manager.record_contract_access(
+                key,
+                1024,
+                crate::ring::hosting::AccessType::Put,
+                crate::ring::hosting::HostingCause::Other,
+            );
+        }
+        // Bump state_generation via production commit_state_write and verify the
+        // non-zero generation propagates through idle-TTL eviction!
+        op_manager.ring.commit_state_write(&key_shed, 1024);
+        let expected_gen = op_manager.ring.state_generation(&key_shed);
+        assert_eq!(expected_gen, 1);
+
+        // Advance past IDLE_CONTRACT_TTL (and startup grace).
+        tokio::time::advance(crate::ring::hosting::IDLE_CONTRACT_TTL + Duration::from_secs(60))
+            .await;
+
+        // Fail-closed when own_addr is unset: sweep arms nothing and evicts nothing.
+        op_manager.ring.connection_manager.clear_own_addr_for_test();
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
+
+        // Sweep 1 arms the quorum confirmation window without evicting yet.
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key_shed));
+
+        // Sweep 2 after IDLE_QUORUM_CONFIRMATION_WINDOW evicts ONLY `key_shed`
+        // with its exact non-zero write_generation.
+        tokio::time::advance(crate::ring::hosting::IDLE_QUORUM_CONFIRMATION_WINDOW).await;
+        let sweep = op_manager.ring.sweep_expired_hosting();
+
+        assert_eq!(
+            sweep.expired,
+            vec![(key_shed, expected_gen)],
+            "only the idle contract with >= 2 confirmed strictly closer co-hosts may be evicted, carrying its write_generation"
+        );
+        assert!(sweep.evicted_in_use_teardown.is_empty());
+        assert!(!op_manager.ring.is_hosting_contract(&key_shed));
+        assert!(op_manager.ring.is_hosting_contract(&key_farther_only));
+        assert!(op_manager.ring.is_hosting_contract(&key_one_closer));
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_manager
+                .hosting_cache_stats()
+                .idle_ttl_evictions_total,
+            1
         );
     }
 
@@ -12015,18 +12813,15 @@ mod cost_pressure_seam_tests {
         retracted
     }
 
-    /// Run the maintenance loop's post-sweep step for one sweep result, in the
-    /// same order as `Ring::sweep_get_subscription_cache`: drop the upstream lease
-    /// for each expired key, THEN reclaim it. The order is load-bearing now that
-    /// the retraction treats a live lease as "still a host" — a helper that
-    /// skipped the unsubscribe would suppress the very retraction under test and
-    /// pass for the wrong reason.
+    /// Run the maintenance loop's post-sweep reclamation step for one sweep
+    /// result, mirroring `Ring::sweep_get_subscription_cache`. `HostingManager`
+    /// already drops pre-eviction leases atomically during the sweep, so this
+    /// helper must not call `ring.unsubscribe` manually.
     fn reclaim_swept(
         op_manager: &crate::node::OpManager,
         swept: crate::ring::hosting::HostingSweepResult,
     ) {
         for (key, expected_generation) in swept.expired {
-            op_manager.ring.unsubscribe(&key);
             crate::operations::reclaim_evicted_contract(op_manager, key, expected_generation);
         }
     }
@@ -12248,6 +13043,71 @@ mod cost_pressure_seam_tests {
             op_manager.neighbor_hosting.is_hosted_locally(&resubscribed),
             "a contract holding a live upstream lease keeps its advertisement — it \
              is in the update mesh, so it is a host under invariant 1"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn insert_eviction_retracts_advertisement_for_leased_zero_subscriber_victim() {
+        let mut fixture = seam_fixture("insert-eviction-retraction").await;
+        let op_manager = fixture.op_manager.clone();
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:14103".parse().unwrap());
+        let ring = &op_manager.ring;
+
+        let budget = ring.hosting_manager.hosting_cache_stats().budget_bytes;
+        let half_plus_one = budget / 2 + 1;
+        let victim = seam_key(20);
+        let trigger = seam_key(21);
+
+        let _ = ring.host_contract(
+            victim,
+            half_plus_one,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+        ring.subscribe(victim);
+        op_manager.neighbor_hosting.on_contract_hosted(&victim);
+        assert!(ring.is_hosting_contract(&victim));
+        assert!(ring.is_subscribed(&victim));
+        assert!(!ring.contract_in_use(&victim));
+        assert!(op_manager.neighbor_hosting.is_hosted_locally(&victim));
+
+        let _ = drain_retracted_ids(&mut fixture);
+
+        // Insert a second contract over budget so `host_contract` evicts `victim`.
+        let res = ring.host_contract(
+            trigger,
+            half_plus_one,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        let evicted_gen = res
+            .evicted
+            .iter()
+            .find_map(|(k, g)| (*k == victim).then_some(*g))
+            .expect("host_contract must evict the zero-subscriber victim");
+        assert!(
+            !ring.is_hosting_contract(&victim),
+            "victim must leave the hosting cache on insert eviction"
+        );
+        assert!(
+            !ring.is_subscribed(&victim),
+            "insert eviction must drop the zero-subscriber victim's lease"
+        );
+
+        crate::operations::reclaim_evicted_contract(&op_manager, victim, evicted_gen);
+
+        let retracted = drain_retracted_ids(&mut fixture);
+        assert!(
+            retracted.contains(victim.id()),
+            "insert eviction + reclaim_evicted_contract must immediately retract the \
+             advertisement for a leased zero-subscriber victim; got {retracted:?}"
+        );
+        assert!(
+            !op_manager.neighbor_hosting.is_hosted_locally(&victim),
+            "evicted victim must leave neighbor_hosting local advertisements"
         );
     }
 
@@ -12482,11 +13342,8 @@ mod hosting_stats_mirror_source_tests {
     /// scrape below can only under-count (a declaration shape it cannot parse),
     /// and a floor set below the true count lets exactly that go unnoticed.
     /// Adding a field means bumping this deliberately AND mirroring the field.
-    // 19 since #5647: `contract_slot_budget` was removed (no per-contract
-    // constant to divide by), the estimated field was renamed
-    // `resident_overhead_bytes`, and `resident_overhead_evicted_charged_bytes_total`
-    // was added.
-    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 19;
+    // 20 since idle-TTL eviction added `idle_ttl_evictions_total`.
+    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 20;
 
     fn production_source() -> &'static str {
         const FULL: &str = include_str!("ring.rs");
@@ -12639,7 +13496,7 @@ mod hosting_stats_mirror_source_tests {
         let norm = strip_comments_and_normalize(body);
 
         // The mirror reads every stat off one binding. Anchoring on it gives a
-        // directed failure if the read moves, instead of 19 confusing ones.
+        // directed failure if the read moves, instead of 20 confusing ones.
         assert!(
             norm.contains("let hosting = ring.hosting_manager.hosting_cache_stats();"),
             "emit_router_snapshot_telemetry must bind the hosting stats as \
@@ -12882,6 +13739,106 @@ pub(crate) mod candidate_log_wiring_tests {
         assert_eq!(
             chosen, 2.0,
             "one first choice per decision, even with k = 2"
+        );
+    }
+
+    /// The PUT stop rule is applied INSIDE the recorded selection: when the
+    /// cost pick is not closer than this hop, the router ranks only the
+    /// strictly-closer peers and the routing dataset and the per-peer selection
+    /// counts record that narrowed selection (the peer actually used), not the
+    /// discarded pick. A hook forces the cost pick to the farthest candidate.
+    #[tokio::test]
+    async fn descended_put_override_records_the_narrowed_selection() {
+        let (op_manager, _rx, peers, _guards) = op_manager_with_peers("put-stop-record", 5).await;
+        let ring = &op_manager.ring;
+        let key = contract_key();
+        let target = Location::from(&key);
+        warm_router(ring, &peers, target);
+        let mut by_dist: Vec<PeerKeyLocation> = peers.clone();
+        by_dist.sort_by(|a, b| {
+            let d = |p: &PeerKeyLocation| p.location().unwrap().distance(target).as_f64();
+            d(a).total_cmp(&d(b))
+        });
+        let (s0, s1, s2, s4) = (
+            by_dist[0].clone(),
+            by_dist[1].clone(),
+            by_dist[2].clone(),
+            by_dist[4].clone(),
+        );
+        // `own` sits at the third-closest peer's distance: s0 and s1 are
+        // strictly closer; s2 is at EXACTLY own's distance (not closer).
+        let own = s2.location().unwrap();
+        let _hook = super::put_cost_pick_hook::PutCostPickGuard::farthest_of_closest(5);
+        let none: Vec<SocketAddr> = Vec::new();
+        let chosen_count = |peer: &PeerKeyLocation| {
+            ring.router
+                .read()
+                .peer_snapshot(peer)
+                .selection
+                .unwrap_or_default()
+                .chosen
+        };
+
+        let (recorder, _dir, path) = recorder();
+        let put_log = DecisionLog::Joinable(OpType::Put);
+        let rank_total = || ring.router.read().snapshot().selection_ranks.total;
+        let ranks_before = rank_total();
+        let overridden = {
+            let _log = dataset::force_candidate_log(recorder.clone(), 1.0);
+            ring.descended_closest_potentially_hosting(put_log, &key, none.as_slice(), Some(own))
+                .expect("a selection")
+        };
+        assert!(overridden.overridden, "the cost pick was not closer");
+        assert_eq!(
+            overridden.peer, s1,
+            "the router ranks only the strictly closer peers (the hook forces the farthest of them)"
+        );
+        let lines = lines_through_sentinel(&recorder, &path);
+        let decisions: Vec<&serde_json::Value> =
+            lines.iter().filter(|l| l["kind"] == "decision").collect();
+        assert_eq!(decisions.len(), 1, "one recorded decision: {lines:?}");
+        assert_eq!(
+            selected_at(decisions[0], 0),
+            dataset::peer_hash(&s1),
+            "the dataset records the peer used"
+        );
+        assert_eq!(
+            rank_total(),
+            ranks_before + 1,
+            "one decision: the preliminary probe of the discarded pick records no selection rank"
+        );
+        assert_eq!(chosen_count(&s1), 1.0, "the peer used is counted as chosen");
+        assert_eq!(chosen_count(&s4), 0.0, "the discarded pick is not credited");
+
+        // Not descended: the cost pick is used as it is.
+        let plain = ring
+            .descended_closest_potentially_hosting(put_log, &key, none.as_slice(), None)
+            .expect("a selection");
+        assert!(!plain.overridden);
+        assert_eq!(plain.peer, s4);
+
+        // Descended with no strictly closer peer: the unrestricted pick comes
+        // back unchanged (the caller stops and replicates to it).
+        let nearest_own = s0.location().unwrap();
+        let stop = ring
+            .descended_closest_potentially_hosting(
+                put_log,
+                &key,
+                none.as_slice(),
+                Some(nearest_own),
+            )
+            .expect("a selection");
+        assert!(!stop.overridden);
+        assert_eq!(stop.peer, s4);
+
+        // A skipped peer is not a candidate for the override.
+        let skip: Vec<SocketAddr> = [s0.socket_addr().unwrap(), s1.socket_addr().unwrap()].to_vec();
+        let skipped = ring
+            .descended_closest_potentially_hosting(put_log, &key, skip.as_slice(), Some(own))
+            .expect("a selection");
+        assert!(
+            !skipped.overridden,
+            "every strictly closer peer is in the skip list"
         );
     }
 

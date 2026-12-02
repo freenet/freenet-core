@@ -1510,6 +1510,29 @@ fn derive_peer_seed(master_seed: u64, peer_index: usize) -> u64 {
     seed
 }
 
+/// The share of joins a default simulation decides native: this release's
+/// [`QUIC_NATIVE_PERCENT`](crate::operations::connect::native::QUIC_NATIVE_PERCENT),
+/// what production runs. A configuration value only: a default simulation
+/// makes no native connect until it turns on the version ack
+/// (`enable_gateway_ack_version`, #5161), which `SimNetwork` pins off;
+/// `test_simulation_with_the_version_ack_connects_natively` pins the
+/// behaviour.
+pub(crate) const SIM_NATIVE_CONNECT_PERCENT: u8 =
+    crate::operations::connect::native::QUIC_NATIVE_PERCENT;
+/// The share of joiner-gateway pairs a default simulation dials native first:
+/// this release's
+/// [`GATEWAY_NATIVE_JOIN_PERCENT`](crate::operations::connect::native::GATEWAY_NATIVE_JOIN_PERCENT).
+pub(crate) const SIM_NATIVE_GATEWAY_JOIN_PERCENT: u8 =
+    crate::operations::connect::native::GATEWAY_NATIVE_JOIN_PERCENT;
+/// Whether a default simulation marks every gateway native in its nodes'
+/// gateway lists, as the published index marks a gateway that admits native
+/// joins. Without the mark no joiner dials a gateway natively, whatever
+/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is. Off, as in the published index
+/// today, which marks no gateway: the field joins every gateway over UDP and
+/// connects natively only between peers. `SimNetwork::with_marked_gateways`
+/// runs the marked shape.
+pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = false;
+
 /// Band of loopback ports [`SimNetwork`] derives peer ports from.
 const SIM_PORT_BASE: u16 = 50000;
 const SIM_PORT_RANGE: u16 = 10000;
@@ -1753,6 +1776,12 @@ pub struct SimNetwork {
     /// subject and this suppression. Tests that want it call
     /// [`enable_broadcast_target_list`](Self::enable_broadcast_target_list).
     broadcast_target_list_floor_override: Option<(u8, u8, u16)>,
+    /// Override for [`NodeConfig::plumtree_floor_override`]. Defaults to `None`
+    /// (production `PLUMTREE_MIN_VERSION`) so simulations exercise Plumtree live
+    /// once the crate reaches `PLUMTREE_MIN_VERSION`. Isolated fan-out A/B tests
+    /// (such as `#5147`) call [`disable_plumtree`](Self::disable_plumtree) so
+    /// Plumtree pruning does not confound their flat-fanout control arm.
+    plumtree_floor_override: Option<(u8, u8, u16)>,
     /// Optional controllable hosting clock injected into every node's
     /// `HostingManager` (via `NodeConfig::hosting_time_source_override`). When
     /// set, hosting-cache TTL and subscription-lease eviction advance ONLY when
@@ -1991,6 +2020,7 @@ impl SimNetwork {
             // Fail-CLOSED by default, like the two behavioural gates above and
             // unlike hash-first (#5147). See the field's rustdoc.
             broadcast_target_list_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
+            plumtree_floor_override: None,
             hosting_clock: None,
             hosting_budget_override: None,
             transient_budget_override: None,
@@ -2247,8 +2277,10 @@ impl SimNetwork {
 
     /// Sets `transport-quic` to `value`, as `config.toml` would (`"off"`,
     /// `"shadow"`, `"prefer"`), on every node. Without this call the harness
-    /// writes `off`, whatever the node default is. Call before the simulation
-    /// starts.
+    /// writes `prefer` at a 100% data share (see
+    /// [`Self::with_release_quic_data_share`] to read the release's own share
+    /// instead); `"off"` opts a test back to the legacy UDP transport. Call
+    /// before the simulation starts.
     ///
     /// # Panics
     /// On a value this binary does not know. A node would read it as off
@@ -2317,18 +2349,33 @@ impl SimNetwork {
         crate::transport::in_memory_socket::egress_cap_take(&self.name, addr, bytes)
     }
 
+    /// Returns whether `version` is a valid advertised override for a binary
+    /// whose compatibility floor is `min` and whose real version is `real`.
+    /// Cross-series floors (e.g. `1.0.0` with floor `0.2.157`) are supported.
+    #[cfg(any(test, feature = "testing"))]
+    fn is_advertisable_version(
+        version: (u8, u8, u16),
+        min: (u8, u8, u16),
+        real: (u8, u8, u16),
+    ) -> bool {
+        min <= version && version <= real
+    }
+
     /// Makes the node `label` advertise `version` in its transport
     /// handshakes instead of this binary's version, so its peers treat it as
-    /// that (older) release in every version gate, e.g. `(0, 2, 148)` for a
-    /// peer that cannot decode a QUIC upgrade message. The node itself still
+    /// that (older) release in every version gate, e.g. `(0, 2, 157)` for a
+    /// peer below a higher feature floor (for versions below
+    /// [`Self::min_compatible_protocol_version`], advertise the floor and use
+    /// `QuicUpgradeTrace::remap_peer_version`). The node itself still
     /// runs this binary's code; only what its peers learn changes.
     ///
     /// # Panics
     /// Unless `version` lies between [`Self::min_compatible_protocol_version`]
-    /// and [`Self::real_protocol_version`] (so it has this binary's major
-    /// and minor). The advertised bytes keep this binary's min-compatible
-    /// patch: a version below it would be refused by every peer, and one
-    /// above the real version would make a peer believe it must update.
+    /// and [`Self::real_protocol_version`] inclusive (including across series
+    /// boundaries when the floor is carried in wire format 2). The advertised
+    /// bytes keep this binary's min-compatible floor: a version below it would
+    /// be refused by every peer, and one above the real version would make a
+    /// peer believe it must update.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_node_advertised_version(
         &mut self,
@@ -2340,7 +2387,7 @@ impl SimNetwork {
             Self::real_protocol_version(),
         );
         assert!(
-            (version.0, version.1) == (real.0, real.1) && min <= version && version <= real,
+            Self::is_advertisable_version(version, min, real),
             "advertised version {version:?} must lie between {min:?} and {real:?}"
         );
         self.node_config_mut(label).advertised_version_override = Some(version);
@@ -2363,7 +2410,7 @@ impl SimNetwork {
 
     /// Turns QUIC-native connects on for every node, at `percent` (the share
     /// of joins an acceptor decides native), in place of this release's
-    /// `NATIVE_DIAL_READY` and `QUIC_NATIVE_PERCENT`, which are on (25) in
+    /// `NATIVE_DIAL_READY` and `QUIC_NATIVE_PERCENT`, which are on (100) in
     /// production. Pair it with [`Self::with_quic_native_floor`], since without the native wire
     /// variants no decision reaches a joiner, and with
     /// [`Self::with_transport_quic`], since a node without a QUIC endpoint
@@ -2378,7 +2425,7 @@ impl SimNetwork {
 
     /// Turns on admission of native joins (`transport::quic::admission`) at
     /// the gateway `label`'s QUIC listener, in place of this release's
-    /// `GATEWAY_NATIVE_ADMISSION`, which is off. A joiner reaches it with
+    /// `GATEWAY_NATIVE_ADMISSION`, which is on in production. A joiner reaches it with
     /// [`Self::with_native_gateway_join`] when the gateway is marked native.
     /// Call before the simulation starts.
     #[cfg(any(test, feature = "testing"))]
@@ -2389,6 +2436,22 @@ impl SimNetwork {
             .get(label)
             .expect("the gateway must have an address in this network");
         crate::transport::in_memory_socket::force_gateway_native_admission(&self.name, addr);
+        self
+    }
+
+    /// Turns admission of native joins OFF at the gateway `label`'s QUIC
+    /// listener, standing in for a gateway on a release before admission was
+    /// switched on (it is on in production). A joiner that finds it marked
+    /// native times out and falls back to the UDP join. Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_gateway_native_admission_off(&mut self, label: &NodeLabel) -> &mut Self {
+        assert!(label.is_gateway(), "only a gateway admits native joins");
+        let addr = *self
+            .node_addresses
+            .get(label)
+            .expect("the gateway must have an address in this network");
+        crate::transport::in_memory_socket::force_gateway_native_admission_off(&self.name, addr);
         self
     }
 
@@ -2409,8 +2472,8 @@ impl SimNetwork {
 
     /// Turns native gateway joins (phase B) on for every node, at `percent`
     /// (the share of joiner-gateway pairs that dial native first), in place of
-    /// `NATIVE_DIAL_READY` and `GATEWAY_NATIVE_JOIN_PERCENT`, which are off,
-    /// and marks every gateway each node knows native, as the published index
+    /// `NATIVE_DIAL_READY` and `GATEWAY_NATIVE_JOIN_PERCENT`, which are on (100)
+    /// in production, and marks every gateway each node knows native, as the published index
     /// does for a gateway that admits native joins. A joiner with a QUIC
     /// endpoint (see [`Self::with_transport_quic`]) then tries a native join
     /// first, and falls back to the UDP join when it fails. Call before the
@@ -2422,6 +2485,56 @@ impl SimNetwork {
             config.native_gateway_join_override = Some(percent);
             for gateway in &mut config.gateways {
                 gateway.native = true;
+            }
+        }
+        self
+    }
+
+    /// Leaves every gateway unmarked in each node's gateway list, as the
+    /// published index is today: it marks no gateway native, so production
+    /// joins every gateway over UDP and goes native only between peers. The
+    /// simulation default today ([`SIM_GATEWAYS_MARKED_NATIVE`]); a test that
+    /// depends on that join path says so with this, so it keeps its shape if
+    /// the default ever marks gateways. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_unmarked_gateways(&mut self) -> &mut Self {
+        self.mark_gateways(false)
+    }
+
+    /// Marks every gateway native in each node's gateway list, as the
+    /// published index marks a gateway that admits native joins, so joiners
+    /// try a native join first at this release's `GATEWAY_NATIVE_JOIN_PERCENT`.
+    /// The shape of a network once gateways are marked again (the native
+    /// gateway join trial, then UDP removal). Call before the simulation
+    /// starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_marked_gateways(&mut self) -> &mut Self {
+        self.mark_gateways(true)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn mark_gateways(&mut self, native: bool) -> &mut Self {
+        for label in self.pending_labels() {
+            for gateway in &mut self.node_config_mut(&label).gateways {
+                gateway.native = native;
+            }
+        }
+        self
+    }
+
+    /// Turns QUIC-native connects off on every node (both shares 0, every
+    /// gateway unmarked), so every connect and gateway join takes the legacy
+    /// UDP path: what a simulation ran by default before it matched the
+    /// release. Only for a test of UDP-connect behaviour; say why at the call
+    /// site. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_udp_connect(&mut self) -> &mut Self {
+        for label in self.pending_labels() {
+            let config = self.node_config_mut(&label);
+            config.native_connect_override = Some(0);
+            config.native_gateway_join_override = Some(0);
+            for gateway in &mut config.gateways {
+                gateway.native = false;
             }
         }
         self
@@ -2525,6 +2638,35 @@ impl SimNetwork {
     pub fn with_gateway_max_connections(&mut self, max: usize) -> &mut Self {
         for (builder, _) in &mut self.gateways {
             builder.config.max_number_of_connections(max);
+        }
+        self
+    }
+
+    /// Clears `quic-data-percent` on every node, so each reads the release's own
+    /// share (the ramp), instead of the simulation default of 100.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_release_quic_data_share(&mut self) -> &mut Self {
+        for label in self.pending_labels() {
+            let config = self.node_config_mut(&label);
+            Arc::make_mut(&mut config.config)
+                .network_api
+                .quic_data_percent = None;
+        }
+        self
+    }
+
+    /// Clears the native connect and native gateway join shares on every
+    /// node, so each resolves this release's own as production does
+    /// (`NATIVE_DIAL_READY` with `QUIC_NATIVE_PERCENT` and
+    /// `GATEWAY_NATIVE_JOIN_PERCENT`) instead of the simulation default, which
+    /// pins the two percents. For a test of the shipped resolution. Call
+    /// before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_release_native_share(&mut self) -> &mut Self {
+        for label in self.pending_labels() {
+            let config = self.node_config_mut(&label);
+            config.native_connect_override = None;
+            config.native_gateway_join_override = None;
         }
         self
     }
@@ -2852,16 +2994,6 @@ impl QuicEndpointProbe {
                 (*node, labels)
             })
             .collect()
-    }
-
-    /// Whether the probe covered at least one node and every node refused
-    /// it as `not_allowed`, i.e. had a live QUIC endpoint.
-    pub fn every_node_has_a_live_endpoint(&self) -> bool {
-        let outcomes = self.outcomes();
-        !outcomes.is_empty()
-            && outcomes
-                .iter()
-                .all(|(_, labels)| labels.as_slice() == ["not_allowed"])
     }
 }
 
@@ -3250,6 +3382,23 @@ impl SimNetwork {
         }
         for (builder, _) in self.nodes.iter_mut() {
             builder.config.broadcast_target_list_floor_override = floor;
+        }
+        self
+    }
+
+    /// Disable Plumtree broadcast-tree pruning (`#6471`) on every node in this
+    /// simulation by pinning `plumtree_floor_override` above the crate version.
+    /// Used by isolated fan-out A/B tests (such as `#5147`) whose leg-accounting
+    /// checks require a flat-fanout control arm.
+    #[allow(dead_code)]
+    pub fn disable_plumtree(&mut self) -> &mut Self {
+        let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
+        self.plumtree_floor_override = floor;
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.plumtree_floor_override = floor;
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.plumtree_floor_override = floor;
         }
         self
     }
@@ -3973,10 +4122,12 @@ impl SimNetwork {
                     // Default to usize::MAX so tests don't trigger streaming unless
                     // explicitly opted in via with_streaming_threshold().
                     streaming_threshold: Some(self.streaming_threshold.unwrap_or(usize::MAX)),
-                    // QUIC is off in a simulation unless the test turns it on
-                    // (`with_transport_quic`), whatever the node default is, so a
-                    // change of that default leaves every other run's trace as it was.
-                    transport_quic: Some(crate::transport::quic::QuicMode::OFF.to_string()),
+                    // A simulation negotiates QUIC data with every pair unless the
+                    // test opts back into the legacy UDP transport with
+                    // `with_transport_quic("off")`. The values are pinned here so a
+                    // change of the node default does not move simulations.
+                    transport_quic: Some(crate::transport::quic::QuicMode::PREFER.to_string()),
+                    quic_data_percent: Some("100".to_string()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -3991,6 +4142,7 @@ impl SimNetwork {
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
             config.broadcast_target_list_floor_override = self.broadcast_target_list_floor_override;
+            config.plumtree_floor_override = self.plumtree_floor_override;
             config.hosting_time_source_override = self
                 .hosting_clock
                 .clone()
@@ -4002,6 +4154,15 @@ impl SimNetwork {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
+            // Pinned to the release's own shares, like the QUIC mode and data
+            // share above: a default simulation runs the native connect
+            // configuration production runs. Pinned to the constants (not left
+            // `None`) so a change to how a node resolves its default does not
+            // move simulations, while a deliberate release change to
+            // `QUIC_NATIVE_PERCENT` / `GATEWAY_NATIVE_JOIN_PERCENT` does. A test
+            // of the legacy UDP connect opts out with `with_udp_connect`.
+            config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
+            config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
             config.key_pair = keypair;
             config.network_listener_ip = ip.into();
             config.network_listener_port = port;
@@ -4085,10 +4246,12 @@ impl SimNetwork {
                     // Default to usize::MAX so tests don't trigger streaming unless
                     // explicitly opted in via with_streaming_threshold().
                     streaming_threshold: Some(self.streaming_threshold.unwrap_or(usize::MAX)),
-                    // QUIC is off in a simulation unless the test turns it on
-                    // (`with_transport_quic`), whatever the node default is, so a
-                    // change of that default leaves every other run's trace as it was.
-                    transport_quic: Some(crate::transport::quic::QuicMode::OFF.to_string()),
+                    // A simulation negotiates QUIC data with every pair unless the
+                    // test opts back into the legacy UDP transport with
+                    // `with_transport_quic("off")`. The values are pinned here so a
+                    // change of the node default does not move simulations.
+                    transport_quic: Some(crate::transport::quic::QuicMode::PREFER.to_string()),
+                    quic_data_percent: Some("100".to_string()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4102,6 +4265,7 @@ impl SimNetwork {
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
             config.broadcast_target_list_floor_override = self.broadcast_target_list_floor_override;
+            config.plumtree_floor_override = self.plumtree_floor_override;
             config.hosting_time_source_override = self
                 .hosting_clock
                 .clone()
@@ -4113,13 +4277,22 @@ impl SimNetwork {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
+            // Pinned like the gateway site above: the release's native shares.
+            config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
+            config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
             for GatewayConfig {
                 peer_key_location,
                 location,
                 ..
             } in &gateways
             {
-                config.add_gateway(InitPeerNode::new(peer_key_location.clone(), *location));
+                // Unmarked, as in today's published index: a default joiner
+                // joins the gateway over UDP. `with_marked_gateways` marks
+                // them.
+                config.add_gateway(
+                    InitPeerNode::new(peer_key_location.clone(), *location)
+                        .with_native(SIM_GATEWAYS_MARKED_NATIVE),
+                );
             }
             // Use an explicit per-node port when the test requested specific
             // ring locations (see `new_with_node_locations`); otherwise the
@@ -4973,8 +5146,10 @@ impl SimNetwork {
     }
 
     /// Handle to every node's state store, populated by
-    /// [`Self::run_simulation`]. Take it before the run (the run consumes the
-    /// network) and pass it to [`check_convergence_from_logs_and_state`].
+    /// [`Self::run_simulation`], [`Self::run_controlled_simulation`] and
+    /// [`Self::run_simulation_direct`]. Take it before the run (the run
+    /// consumes the network) and pass it to
+    /// [`check_convergence_from_logs_and_state`].
     pub fn final_state_handle(&self) -> FinalStateHandle {
         self.final_states.clone()
     }
@@ -5720,7 +5895,7 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             self.final_states
-                .register(self.node_addresses.get(&label), &shared_storage);
+                .register(&self.node_addresses[&label], &shared_storage);
 
             let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                 receiver_ch,
@@ -5788,7 +5963,7 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             self.final_states
-                .register(self.node_addresses.get(&label), &shared_storage);
+                .register(&self.node_addresses[&label], &shared_storage);
 
             let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                 receiver_ch,
@@ -6204,6 +6379,8 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             node_storages.insert(label.clone(), shared_storage.clone());
+            self.final_states
+                .register(&self.node_addresses[&label], &shared_storage);
 
             // Create MemoryEventsGen without RNG (deterministic mode)
             // Clone receiver_ch so each node gets its own subscription
@@ -6299,6 +6476,8 @@ impl SimNetwork {
             // Create shared in-memory storage for this node
             let shared_storage = crate::wasm_runtime::MockStateStorage::new();
             node_storages.insert(label.clone(), shared_storage.clone());
+            self.final_states
+                .register(&self.node_addresses[&label], &shared_storage);
 
             // Create MemoryEventsGen without RNG (deterministic mode)
             // Clone receiver_ch so each node gets its own subscription
@@ -7053,6 +7232,7 @@ impl SimNetwork {
                 let addr = *self.node_addresses.get(&label).expect("gateway address");
 
                 let shared_storage = crate::wasm_runtime::MockStateStorage::new();
+                self.final_states.register(&addr, &shared_storage);
 
                 let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                     receiver_ch,
@@ -7106,6 +7286,7 @@ impl SimNetwork {
                 let addr = *self.node_addresses.get(&label).expect("node address");
 
                 let shared_storage = crate::wasm_runtime::MockStateStorage::new();
+                self.final_states.register(&addr, &shared_storage);
 
                 let mut user_events = MemoryEventsGen::<R>::new_with_seed(
                     receiver_ch,
@@ -7303,6 +7484,7 @@ impl SimNetwork {
                 .expect("user_ev_controller should be set");
             let labels: Vec<_> = self.labels.clone();
             let event_logs = self.event_listener.logs.clone();
+            let final_states = self.final_states.clone();
 
             // Give nodes time to start and establish connections
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -7352,7 +7534,8 @@ impl SimNetwork {
             } else {
                 let converged = 'convergence: {
                     for round in 0..30u32 {
-                        let result = check_convergence_from_logs(&event_logs).await;
+                        let result =
+                            check_convergence_from_logs_and_state(&event_logs, &final_states).await;
                         let total = result.converged.len() + result.diverged.len();
                         if total > 0 && result.diverged.is_empty() {
                             tracing::info!(
@@ -8049,32 +8232,58 @@ pub struct FinalStateHandle(
     Arc<std::sync::Mutex<BTreeMap<SocketAddr, crate::wasm_runtime::MockStateStorage>>>,
 );
 
+/// What a node's registered store says about one contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoredCopy {
+    /// No store is registered for this address.
+    Unregistered,
+    /// The store is registered but holds no copy of the contract.
+    Absent,
+    /// The store holds the contract; `state_hash_full` of its state.
+    Hash(String),
+}
+
 impl FinalStateHandle {
-    fn register(&self, addr: Option<&SocketAddr>, storage: &crate::wasm_runtime::MockStateStorage) {
-        if let Some(addr) = addr {
-            self.0
-                .lock()
-                .expect("final-state map poisoned")
-                .insert(*addr, storage.clone());
-        }
+    /// Register a node's store under the address its event-log entries carry.
+    /// Callers index `node_addresses` directly, so a node with no address
+    /// panics instead of being silently left out of the state-based check.
+    fn register(&self, addr: &SocketAddr, storage: &crate::wasm_runtime::MockStateStorage) {
+        self.0
+            .lock()
+            .expect("final-state map poisoned")
+            .insert(*addr, storage.clone());
     }
 
-    fn final_hash(&self, addr: &SocketAddr, key: &ContractKey) -> Option<String> {
+    fn stored_copy(&self, addr: &SocketAddr, key: &ContractKey) -> StoredCopy {
         let map = self.0.lock().expect("final-state map poisoned");
-        map.get(addr)
-            .and_then(|storage| storage.get_stored_state(key))
-            .map(|state| crate::tracing::state_hash_full(&state))
+        match map.get(addr) {
+            None => StoredCopy::Unregistered,
+            Some(storage) => match storage.get_stored_state(key) {
+                None => StoredCopy::Absent,
+                Some(state) => StoredCopy::Hash(crate::tracing::state_hash_full(&state)),
+            },
+        }
     }
 }
 
 /// [`check_convergence_from_logs`], but each peer's state is read from its
 /// store at the end of the run instead of from its last logged hash.
 ///
-/// The PEER SET is unchanged: a peer is checked for a contract iff it logged a
-/// stored-state hash for it, exactly as before, so this cannot pull in copies
-/// the old check never compared. Only the value moves from "the last hash it
-/// logged" to "the state it actually holds". A peer whose store no longer has
-/// the contract (evicted) keeps its last logged hash, the old behaviour.
+/// The candidate peer set is the old one: a peer is considered for a contract
+/// iff it logged a stored-state hash for it, so this cannot pull in copies the
+/// old check never compared. For each candidate:
+///
+/// - store registered and holding the contract: compared by the
+///   `state_hash_full` of the state it holds;
+/// - store registered but WITHOUT the contract (evicted, or never stored):
+///   EXCLUDED from the comparison. Its last logged hash cannot stand in, because
+///   logged hashes are not all in the `state_hash_full` format (an
+///   `InterestSync` `StateConfirmed` logs the hex of a summary), so it would
+///   always read as diverged next to re-hashed stores. Holding no copy is not a
+///   divergence; a contract left with fewer than two compared peers is skipped,
+///   as in the log-only check;
+/// - no store registered for the address: keeps its last logged hash, the
+///   log-only behaviour.
 pub async fn check_convergence_from_logs_and_state(
     logs: &Arc<tokio::sync::Mutex<Vec<crate::tracing::NetLogMessage>>>,
     final_states: &FinalStateHandle,
@@ -8097,14 +8306,21 @@ pub async fn check_convergence_from_logs_and_state(
 
     let mut converged = Vec::new();
     let mut diverged = Vec::new();
-    for (contract_key, (key, mut peer_states)) in contract_states {
+    for (contract_key, (key, logged)) in contract_states {
+        let mut peer_states: BTreeMap<SocketAddr, String> = BTreeMap::new();
+        for (addr, logged_hash) in logged {
+            match final_states.stored_copy(&addr, &key) {
+                StoredCopy::Unregistered => {
+                    peer_states.insert(addr, logged_hash);
+                }
+                StoredCopy::Absent => {}
+                StoredCopy::Hash(actual) => {
+                    peer_states.insert(addr, actual);
+                }
+            }
+        }
         if peer_states.len() < 2 {
             continue;
-        }
-        for (addr, hash) in peer_states.iter_mut() {
-            if let Some(actual) = final_states.final_hash(addr, &key) {
-                *hash = actual;
-            }
         }
         let unique_states: HashSet<&String> = peer_states.values().collect();
         if unique_states.len() == 1 {
@@ -8256,6 +8472,215 @@ mod tests {
         assert_eq!(next_free_sim_port(last, &taken), SIM_PORT_BASE);
     }
 
+    /// Every runner whose callers read [`FinalStateHandle`] must register every
+    /// node's store with it. `check_convergence_from_logs_and_state` keeps a
+    /// peer's last LOGGED hash when its store is not registered, so a runner
+    /// that skips registration silently turns the state-based check back into
+    /// the log-only one, which reports the originator of a run's last write as
+    /// diverged (#5172). `run_controlled_simulation` and
+    /// `run_simulation_direct` both skipped it.
+    fn assert_every_node_registered(
+        runner: &str,
+        finals: &FinalStateHandle,
+        addrs: &HashMap<NodeLabel, SocketAddr>,
+    ) {
+        let expected: std::collections::BTreeSet<SocketAddr> = addrs.values().copied().collect();
+        assert_eq!(expected.len(), 3, "test setup: one gateway and two nodes");
+        let registered: std::collections::BTreeSet<SocketAddr> = finals
+            .0
+            .lock()
+            .expect("final-state map poisoned")
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            registered, expected,
+            "{runner}: a node's store is missing from FinalStateHandle"
+        );
+    }
+
+    fn small_sim(name: &str, seed: u64) -> SimNetwork {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(SimNetwork::new(name, 1, 2, 7, 3, 10, 2, seed))
+    }
+
+    /// The registry is keyed on `node_addresses`, while each log entry carries
+    /// the node's own `socket_addr()`. If the two ever differ, every lookup
+    /// misses and the state-based check silently degrades to the log-only one
+    /// while the key-set check above stays green. So in a real run, every
+    /// logged `(peer, contract)` must resolve to a stored copy. This also
+    /// catches a registered store the node never writes to.
+    async fn assert_logged_pairs_resolve(
+        runner: &str,
+        logs: &Arc<tokio::sync::Mutex<Vec<crate::tracing::NetLogMessage>>>,
+        finals: &FinalStateHandle,
+    ) {
+        let pairs: BTreeMap<(SocketAddr, String), ContractKey> = logs
+            .lock()
+            .await
+            .iter()
+            .filter(|log| log.kind.stored_state_hash().is_some())
+            .filter_map(|log| {
+                let key = log.kind.contract_key()?;
+                Some(((log.peer_id.socket_addr(), format!("{key:?}")), key))
+            })
+            .collect();
+        let peers: std::collections::BTreeSet<SocketAddr> =
+            pairs.keys().map(|(addr, _)| *addr).collect();
+        assert!(
+            peers.len() >= 2,
+            "{runner}: test setup: at least two peers must log a stored state, got {peers:?}"
+        );
+        for ((addr, _), key) in &pairs {
+            assert!(
+                matches!(finals.stored_copy(addr, key), StoredCopy::Hash(_)),
+                "{runner}: logged peer {addr} has no stored copy of {key} in FinalStateHandle \
+                 ({:?})",
+                finals.stored_copy(addr, key)
+            );
+        }
+    }
+
+    #[test]
+    fn run_controlled_simulation_registers_every_node_store() {
+        const SEED: u64 = 0xF15A_7E00_0001;
+        const NAME: &str = "final-state-controlled";
+        let sim = small_sim(NAME, SEED);
+        let finals = sim.final_state_handle();
+        let logs = sim.event_logs_handle();
+        let addrs = sim.node_addresses.clone();
+        let contract = SimOperation::create_test_contract(0x51);
+        let contract_id = *contract.key().id();
+        let mut operations = vec![ScheduledOperation::new(
+            NodeLabel::gateway(NAME, 0),
+            SimOperation::Put {
+                contract,
+                state: vec![1, 2, 3, 4],
+                subscribe: true,
+            },
+        )];
+        for i in 1..=2 {
+            operations.push(ScheduledOperation::new(
+                NodeLabel::node(NAME, i),
+                SimOperation::Subscribe { contract_id },
+            ));
+        }
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "run_controlled_simulation failed: {:?}",
+            result.turmoil_result.err()
+        );
+        assert_every_node_registered("run_controlled_simulation", &finals, &addrs);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(assert_logged_pairs_resolve(
+            "run_controlled_simulation",
+            &logs,
+            &finals,
+        ));
+    }
+
+    #[test]
+    fn run_simulation_direct_registers_every_node_store() {
+        const SEED: u64 = 0xF15A_7E00_0002;
+        let sim = small_sim("final-state-direct", SEED);
+        let finals = sim.final_state_handle();
+        let addrs = sim.node_addresses.clone();
+        let result =
+            sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 1, 1, Duration::from_secs(1));
+        assert!(result.is_ok(), "run_simulation_direct failed: {result:?}");
+        assert_every_node_registered("run_simulation_direct", &finals, &addrs);
+    }
+
+    /// A registered store with no copy of a contract is EXCLUDED from the
+    /// comparison. Its last logged hash may be a `StateConfirmed` summary hex,
+    /// not a `state_hash_full`, so keeping it would report a divergence next to
+    /// re-hashed stores even when nothing differs.
+    #[tokio::test]
+    async fn convergence_from_state_excludes_registered_peer_without_a_copy() {
+        use crate::message::Transaction;
+        use crate::tracing::{EventKind, NetLogMessage, event_kind::UpdateEvent};
+
+        let contract = SimOperation::create_test_contract(8);
+        let key = contract.key();
+        let state = WrappedState::new(vec![4, 4, 4]);
+        let hash = crate::tracing::state_hash_full(&state);
+
+        let peer = |port: u16| {
+            let addr: SocketAddr = (Ipv6Addr::LOCALHOST, port).into();
+            let pkl = PeerKeyLocation::new(TransportKeypair::new().public().clone(), addr);
+            (addr, pkl)
+        };
+        let (a_addr, a) = peer(41_011);
+        let (b_addr, b) = peer(41_012);
+        let (evicted_addr, evicted) = peer(41_013);
+        let applied = |pkl: &PeerKeyLocation, hash: &str| NetLogMessage {
+            tx: *Transaction::NULL,
+            datetime: chrono::Utc::now(),
+            peer_id: crate::node::PeerId::new(pkl.pub_key().clone(), pkl.socket_addr().unwrap()),
+            kind: EventKind::Update(UpdateEvent::UpdateSuccess {
+                id: *Transaction::NULL,
+                requester: pkl.clone(),
+                target: pkl.clone(),
+                key,
+                timestamp: 0,
+                state_hash_before: None,
+                state_hash_after: Some(hash.to_string()),
+                state_size: None,
+            }),
+        };
+        // The evicted peer's last logged value is in another format (a summary
+        // hex), as a `StateConfirmed` would log.
+        let logs = Arc::new(tokio::sync::Mutex::new(vec![
+            applied(&a, &hash),
+            applied(&b, &hash),
+            applied(&evicted, "0badc0de"),
+        ]));
+
+        let a_store = crate::wasm_runtime::MockStateStorage::new();
+        let b_store = crate::wasm_runtime::MockStateStorage::new();
+        let evicted_store = crate::wasm_runtime::MockStateStorage::new();
+        a_store.seed_state(key, state.clone());
+        b_store.seed_state(key, state.clone());
+        let finals = FinalStateHandle::default();
+        finals.register(&a_addr, &a_store);
+        finals.register(&b_addr, &b_store);
+        finals.register(&evicted_addr, &evicted_store);
+
+        let result = check_convergence_from_logs_and_state(&logs, &finals).await;
+        assert_eq!(
+            (result.converged.len(), result.diverged.len()),
+            (1, 0),
+            "a registered peer with no stored copy must not count as diverged"
+        );
+        assert_eq!(
+            result.converged[0].replica_count, 2,
+            "only the two peers holding a copy are compared"
+        );
+
+        // With only one peer left holding a copy, the contract is skipped,
+        // as the log-only check skips a contract logged by one peer.
+        b_store.clear();
+        let result = check_convergence_from_logs_and_state(&logs, &finals).await;
+        assert_eq!((result.converged.len(), result.diverged.len()), (0, 0));
+
+        // A held copy that really differs is still a divergence.
+        b_store.seed_state(key, WrappedState::new(vec![5, 5, 5]));
+        let result = check_convergence_from_logs_and_state(&logs, &finals).await;
+        assert_eq!((result.converged.len(), result.diverged.len()), (0, 1));
+    }
+
     /// #5864: two peers of one network were given the same loopback port, so
     /// the later bind took every packet and the other node never got a ring
     /// connection. The cold-burst scenario's network (3 gateways, 100 nodes,
@@ -8391,8 +8816,8 @@ mod tests {
         let reader_store = crate::wasm_runtime::MockStateStorage::new();
         reader_store.seed_state(key, new_state.clone());
         let finals = FinalStateHandle::default();
-        finals.register(Some(&writer_addr), &writer_store);
-        finals.register(Some(&reader_addr), &reader_store);
+        finals.register(&writer_addr, &writer_store);
+        finals.register(&reader_addr, &reader_store);
 
         assert_eq!(
             check_convergence_from_logs(&logs).await.diverged.len(),
@@ -8788,8 +9213,12 @@ mod tests {
         for label in &labels {
             let config = sim.node_config_mut(label);
             assert!(
-                config.config.network_api.quic_settings().is_none(),
-                "QUIC is off in a simulation unless the test turns it on"
+                config.config.network_api.quic_settings().is_some(),
+                "QUIC is on (prefer, 100% data) in a simulation unless the test turns it off"
+            );
+            assert_eq!(
+                config.config.network_api.quic_data_percent.as_deref(),
+                Some("100")
             );
             assert_eq!(config.advertised_version_override, None);
             assert_eq!(config.quic_idle_timeout_override, None);
@@ -8826,6 +9255,96 @@ mod tests {
         }
     }
 
+    /// A default simulation carries the release's native connect configuration
+    /// (config fields only; the behaviour is pinned by
+    /// `test_simulation_with_the_version_ack_connects_natively`, since a
+    /// default simulation makes no native connect without the version ack):
+    /// both shares pinned to the release constants (not 0, which hid every
+    /// native-only bug from the suite, and not `None`, which would let a
+    /// change to how a node resolves its default move simulations), and no
+    /// gateway marked native, as in today's published index. The helpers
+    /// reach the configs they name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn default_simulation_runs_the_release_native_connect_config() {
+        use crate::operations::connect::native::{
+            GATEWAY_NATIVE_JOIN_PERCENT, QUIC_NATIVE_PERCENT,
+        };
+        let mut sim =
+            SimNetwork::new("native-defaults-6401", 1, 2, 7, 3, 6, 2, 0x6401_0000_0001).await;
+        let labels = labels_in_order(&sim);
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert_eq!(
+                config.native_connect_override,
+                Some(QUIC_NATIVE_PERCENT),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_gateway_join_override,
+                Some(GATEWAY_NATIVE_JOIN_PERCENT),
+                "{label}"
+            );
+            assert!(
+                config.gateways.iter().all(|gateway| !gateway.native),
+                "{label}: no gateway is marked native by default"
+            );
+        }
+        let regular = &labels[1];
+        assert!(
+            !sim.node_config_mut(regular).gateways.is_empty(),
+            "a regular node lists the gateway, so the mark check above is not vacuous"
+        );
+
+        sim.with_marked_gateways();
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert!(
+                config.gateways.iter().all(|gateway| gateway.native),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_gateway_join_override,
+                Some(GATEWAY_NATIVE_JOIN_PERCENT),
+                "{label}: marking gateways keeps the release's join percent"
+            );
+        }
+        sim.with_unmarked_gateways();
+        for label in &labels {
+            let config = sim.node_config_mut(label);
+            assert!(
+                config.gateways.iter().all(|gateway| !gateway.native),
+                "{label}"
+            );
+            assert_eq!(
+                config.native_connect_override,
+                Some(QUIC_NATIVE_PERCENT),
+                "{label}: unmarking gateways leaves peer-to-peer native on"
+            );
+        }
+
+        let mut udp = SimNetwork::new(
+            "native-defaults-udp-6401",
+            1,
+            2,
+            7,
+            3,
+            6,
+            2,
+            0x6401_0000_0002,
+        )
+        .await;
+        udp.with_udp_connect();
+        for label in &labels_in_order(&udp) {
+            let config = udp.node_config_mut(label);
+            assert_eq!(config.native_connect_override, Some(0), "{label}");
+            assert_eq!(config.native_gateway_join_override, Some(0), "{label}");
+            assert!(
+                config.gateways.iter().all(|gateway| !gateway.native),
+                "{label}"
+            );
+        }
+    }
+
     /// Bad knob values fail at once rather than silently running another
     /// configuration.
     #[tokio::test(flavor = "current_thread")]
@@ -8844,14 +9363,41 @@ mod tests {
             sim.with_node_advertised_version(&label, (real.0, real.1 + 1, 0));
         });
         let min = SimNetwork::min_compatible_protocol_version();
-        if min.2 > 0 {
+        let below_min = if min.2 > 0 {
+            Some((min.0, min.1, min.2 - 1))
+        } else if min.1 > 0 {
+            Some((min.0, min.1 - 1, u16::MAX))
+        } else if min.0 > 0 {
+            Some((min.0 - 1, u8::MAX, u16::MAX))
+        } else {
+            None
+        };
+        if let Some(below_min) = below_min {
             assert_panics_with("must lie between", || {
-                sim.with_node_advertised_version(&label, (min.0, min.1, min.2 - 1));
+                sim.with_node_advertised_version(&label, below_min);
             });
         }
         sim.with_transport_quic(" PREFER ")
             .with_node_advertised_version(&label, real)
             .with_node_advertised_version(&label, min);
+    }
+
+    /// Cross-series floors (for example `1.0.0` with floor `0.2.157`) allow
+    /// advertising any version in `[min, real]`, including earlier series, and
+    /// reject anything outside that range.
+    #[test]
+    fn quic_harness_knobs_advertised_version_range_supports_cross_series() {
+        let min = (0, 2, 157);
+        let real = (1, 0, 0);
+        assert!(!SimNetwork::is_advertisable_version((0, 2, 156), min, real));
+        assert!(!SimNetwork::is_advertisable_version((0, 1, 255), min, real));
+        assert!(SimNetwork::is_advertisable_version((0, 2, 157), min, real));
+        assert!(SimNetwork::is_advertisable_version((0, 2, 170), min, real));
+        assert!(SimNetwork::is_advertisable_version((0, 3, 0), min, real));
+        assert!(SimNetwork::is_advertisable_version((1, 0, 0), min, real));
+        assert!(!SimNetwork::is_advertisable_version((1, 0, 1), min, real));
+        assert!(!SimNetwork::is_advertisable_version((1, 1, 0), min, real));
+        assert!(!SimNetwork::is_advertisable_version((2, 0, 0), min, real));
     }
 
     /// `drop_quic_datagrams_between` drops QUIC-class datagrams between its
@@ -8978,25 +9524,59 @@ mod tests {
 
     /// In a running simulation a node with `transport-quic = "shadow"`
     /// has a QUIC ingress on its socket (a QUIC-class datagram from a
-    /// stranger is refused as not allowed), and a node left off has none.
+    /// stranger is refused as not allowed, or on a gateway, which admits
+    /// native joins from unknown sources, queued as forwarded), and a node
+    /// left off has none.
     #[tokio::test(flavor = "current_thread")]
     async fn transport_quic_builds_the_endpoint_of_a_running_simulated_node() {
+        quic_endpoint_of_a_running_simulated_node(
+            "shadow",
+            "quic-running-endpoint-e5a1",
+            crate::transport::metrics::QuicIngressOutcome::NotAllowed,
+        )
+        .await;
+    }
+
+    /// A `prefer` gateway admits native joins from unknown sources, so it
+    /// queues a stranger's datagram (`Forwarded`); the `shadow` gateway of the
+    /// test above, which keeps application data on UDP, does not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prefer_gateway_queues_a_strangers_datagram_for_admission() {
+        quic_endpoint_of_a_running_simulated_node(
+            "prefer",
+            "quic-running-endpoint-prefer-e5a2",
+            crate::transport::metrics::QuicIngressOutcome::Forwarded,
+        )
+        .await;
+    }
+
+    async fn quic_endpoint_of_a_running_simulated_node(
+        mode: &'static str,
+        network: &'static str,
+        gateway_outcome: crate::transport::metrics::QuicIngressOutcome,
+    ) {
         use crate::transport::in_memory_socket::deliver_packet_to_network;
         use crate::transport::metrics::{QuicIngressOutcome, TRANSPORT_METRICS};
-        const NETWORK: &str = "quic-running-endpoint-e5a1";
-        let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 6, 1, 0x5940_E5A1_0012).await;
+        let mut sim = SimNetwork::new(network, 1, 1, 7, 3, 6, 1, 0x5940_E5A1_0012).await;
         let labels = labels_in_order(&sim);
-        sim.with_node_transport_quic(&labels[0], "shadow");
+        sim.with_node_transport_quic(&labels[0], mode);
+        // The second node must have no QUIC endpoint, which is no longer the
+        // simulation default.
+        sim.with_node_transport_quic(&labels[1], "off");
         let _handles = sim
             .start_with_rand_gen::<rand::rngs::SmallRng>(0x5940_E5A1_0012, 1, 1)
             .await;
+        // `labels[0]` is the gateway (one gateway, one node): a `prefer` one
+        // queues a stranger's datagram for admission, a `shadow` one refuses it.
+        assert!(labels[0].is_gateway(), "premise: labels[0] is the gateway");
         let targets: Vec<(SocketAddr, SocketAddr, QuicIngressOutcome)> = [
-            (&labels[0], 1, QuicIngressOutcome::NotAllowed),
+            (&labels[0], 1, gateway_outcome),
             (&labels[1], 2, QuicIngressOutcome::NoIngress),
         ]
         .into_iter()
         .map(|(label, port, expected)| {
-            let stranger = SocketAddr::from(([10, 201, 39, 1], port));
+            let stranger =
+                SocketAddr::from(([10, 201, if mode == "prefer" { 40 } else { 39 }, 1], port));
             (sim.all_node_addresses()[label], stranger, expected)
         })
         .collect();
@@ -9012,7 +9592,7 @@ mod tests {
                     tokio::time::Instant::now() < deadline,
                     "{target} never read the datagram"
                 );
-                deliver_packet_to_network(NETWORK, target, initial.clone(), stranger);
+                deliver_packet_to_network(network, target, initial.clone(), stranger);
                 sim.advance_time(Duration::from_millis(100));
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

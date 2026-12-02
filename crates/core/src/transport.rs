@@ -7,7 +7,7 @@
 //! See `architecture.md`.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::{borrow::Cow, io, net::SocketAddr};
 
@@ -186,6 +186,22 @@ pub fn get_open_connection_count() -> usize {
     OPEN_CONNECTION_COUNT.load(Ordering::SeqCst)
 }
 
+/// Bootstrap rounds issued in a row with no ring connection in between,
+/// published by `connection_maintenance` for the update check on handshake
+/// failure (#5940 phase D prerequisite). Like [`OPEN_CONNECTION_COUNT`] it is
+/// process-wide.
+static BOOTSTRAP_ROUNDS_WITHOUT_CONNECTION: AtomicU32 = AtomicU32::new(0);
+
+/// Publish the number of consecutive bootstrap rounds with no connection.
+pub fn set_bootstrap_rounds_without_connection(rounds: u32) {
+    BOOTSTRAP_ROUNDS_WITHOUT_CONNECTION.store(rounds, Ordering::SeqCst);
+}
+
+/// Bootstrap rounds issued in a row with no ring connection in between.
+pub fn get_bootstrap_rounds_without_connection() -> u32 {
+    BOOTSTRAP_ROUNDS_WITHOUT_CONNECTION.load(Ordering::SeqCst)
+}
+
 mod boundary;
 pub mod connection_handler;
 mod crypto;
@@ -196,8 +212,12 @@ pub(crate) mod join_versions;
 /// A NAT for the in-memory network (filtering only), used by NAT simulations.
 pub mod nat_model;
 pub(crate) mod quic;
+pub(crate) mod ramp;
 #[cfg(test)]
 pub(crate) mod test_net;
+
+#[cfg(test)]
+pub(crate) mod native_pair_testing;
 
 /// Mock transport infrastructure for testing and benchmarking.
 /// Provides MockSocket and helper functions to create mock peer connections
@@ -219,12 +239,14 @@ pub mod congestion_control;
 pub(crate) mod fixed_rate;
 pub mod global_bandwidth;
 pub(crate) mod ledbat;
+pub(crate) mod live_bandwidth;
 pub mod metrics;
 pub(crate) mod reference_ping;
 pub(crate) mod rolling_rtt_stats;
 pub(crate) mod shadow_demand;
 pub(crate) mod shadow_iface_tx;
 pub(crate) mod shadow_stats;
+pub(crate) mod transfer_totals;
 
 // Type alias for the in-crate concrete `Socket` impl so callers in
 // this crate can obtain a real UDP socket via a stable alias. The
@@ -238,6 +260,7 @@ pub(crate) type DefaultSocket = UdpSocket;
 mod sent_packet_tracker;
 mod symmetric_message;
 pub(crate) mod token_bucket;
+pub(crate) mod wire_compression;
 
 // Re-export LEDBAT stats for telemetry
 pub use ledbat::LedbatStats;
@@ -368,7 +391,8 @@ pub(crate) use self::boundary::QuicPathEnd;
 pub(crate) use self::boundary::{
     CloseReason, GatewayQuicRestart, InboundAcceptor, InboundExpectations, InboundStreamRegistry,
     ListenerExit, NextConnection, ObservedSend, OutboundConnector, PeerConnectionApi,
-    PendingConnection, ReceiptStamp, StreamProgressObserver, StreamSendOutcome,
+    PendingConnection, ReceiptStamp, StreamDeliveryCallback, StreamProgressObserver,
+    StreamSendOutcome,
 };
 pub use self::boundary::{IncomingChunks, IncomingStream, StreamIdentity};
 #[cfg(test)]
@@ -406,6 +430,11 @@ pub enum TransportError {
         "Version incompatibility with gateway\n  Your client version: {actual}\n  Gateway version: {expected}\n  \n  To fix this, update your Freenet client:\n    cargo install --force freenet --version {expected}\n  \n  Or if building from source:\n    git pull && cargo install --path crates/core"
     )]
     ProtocolVersionMismatch { expected: String, actual: String },
+    /// The remote peer runs an OLDER release that refused us. We do not need
+    /// to update, so this must never be shown as "update required". Local
+    /// classification only: never serialized onto the wire.
+    #[error("peer runs an outdated version {peer_version} and refused this connection")]
+    PeerVersionOutdated { peer_version: String },
     #[error("outbound stream to {0} failed (stream-scoped, connection survives)")]
     OutboundStreamFailed(SocketAddr),
     /// An outbound stream was not started because its length is outside
@@ -694,6 +723,7 @@ impl TransportError {
             | TransportError::ConnectionClosed(_)
             | TransportError::ConnectionEstablishmentFailure { .. }
             | TransportError::ProtocolVersionMismatch { .. }
+            | TransportError::PeerVersionOutdated { .. }
             | TransportError::Other(_)
             | TransportError::Udp(UdpError(
                 UdpErrorKind::IO(_)
@@ -769,11 +799,19 @@ pub trait Socket: Sized + Send + Sync + 'static {
     fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize>;
 
     /// The node-wide egress cap this socket charges, if any. Only
-    /// [`DemuxSocket`] can have one (when `total-bandwidth-limit` is set);
+    /// [`DemuxSocket`] can have one (when `total-bandwidth-limit` is active);
     /// every other socket returns `None`. Pacing points take from it through
     /// `egress_cap::try_take`.
     #[doc(hidden)]
     fn egress_cap(&self) -> Option<&EgressCap> {
+        None
+    }
+
+    /// The shared egress cap handle attached to this socket, even when its
+    /// rate is currently 0 (uncapped), so live control and QUIC hold tracking
+    /// can observe or update it.
+    #[doc(hidden)]
+    fn egress_cap_handle(&self) -> Option<std::sync::Arc<EgressCap>> {
         None
     }
 
@@ -1227,6 +1265,7 @@ mod tests {
                 TransportError::ProtocolVersionMismatch { .. } => {
                     (ErrorScope::Connection, false, true)
                 }
+                TransportError::PeerVersionOutdated { .. } => (ErrorScope::Connection, false, true),
                 TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) => {
                     (ErrorScope::Transient, true, false)
                 }
@@ -1279,6 +1318,9 @@ mod tests {
             TransportError::ProtocolVersionMismatch {
                 expected: "1".into(),
                 actual: "2".into(),
+            },
+            TransportError::PeerVersionOutdated {
+                peer_version: "1".into(),
             },
             TransportError::send_failed(addr, io::ErrorKind::NetworkUnreachable),
             TransportError::OutboundStreamFailed(addr),
@@ -1362,7 +1404,8 @@ mod tests {
                     // Simulate resending packet
                     sent_tracker.report_sent_packet(id, packet);
                 }
-                ResendAction::WaitUntil(_)
+                ResendAction::Idle
+                | ResendAction::WaitUntil(_)
                 | ResendAction::TlpProbe(..)
                 | ResendAction::Abandon { .. } => {
                     panic!("Expected resend action for packet {id}")

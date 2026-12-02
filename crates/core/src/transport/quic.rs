@@ -43,6 +43,7 @@ pub(crate) mod cid;
 pub(crate) mod config;
 pub(crate) mod control;
 pub(crate) mod error;
+pub(crate) mod fatal_exit;
 pub(crate) mod framing;
 pub(crate) mod identity;
 pub(crate) mod liveness;
@@ -250,8 +251,8 @@ pub(crate) struct EndpointCore {
     /// (`budget`).
     buffer_budget: Arc<budget::QuicBudget>,
     /// Admission of native joins from sources nobody named, set on a gateway
-    /// by [`QuicEndpoint::enable_gateway_admission`] (dark: see
-    /// [`admission::GATEWAY_NATIVE_ADMISSION`]).
+    /// by [`QuicEndpoint::enable_gateway_admission`] (on for gateways since the
+    /// floor release: see [`admission::GATEWAY_NATIVE_ADMISSION`]).
     admission: Arc<OnceLock<GatewayAdmission>>,
     /// The node's QUIC path permits, which admitted joiners are charged
     /// against ([`QuicEndpoint::attach_joiner_cap`]). Until it is set, no
@@ -366,7 +367,8 @@ pub(crate) struct QuicPeerPermit {
     expected: Arc<ExpectedClients>,
     addr: SocketAddr,
     // Declared last so it is dropped after the key entry: between the two,
-    // an attempt from the address finds no key and is ignored.
+    // an attempt from the address finds no expected key (ignored when gateway
+    // admission is off, or routed to gateway admission when enabled).
     _source: QuicSourcePermit,
 }
 
@@ -767,7 +769,11 @@ impl QuicEndpoint {
     /// joiners' server configuration once ([`QuicIdentity::server_tls_proven`],
     /// stateless, so one serves every join). Whether it took effect (once per
     /// endpoint; not if that configuration cannot be built).
-    pub(crate) fn enable_gateway_admission<T: TimeSource>(&self, time: T) -> bool {
+    pub(crate) fn enable_gateway_admission<T: TimeSource>(
+        &self,
+        time: T,
+        ramp: Arc<super::ramp::RestartRamp>,
+    ) -> bool {
         let tls = match self.identity.server_tls_proven() {
             Ok(tls) => tls,
             Err(error) => {
@@ -778,7 +784,7 @@ impl QuicEndpoint {
         let mut config = (*self.server).clone();
         config.crypto = Arc::new(tls);
         let gate = GatewayAdmission {
-            decisions: admission::Admission::new(move || time.now_nanos()),
+            decisions: admission::Admission::new(move || time.now_nanos(), ramp),
             config: Arc::new(config),
         };
         self.admission.set(gate).is_ok() && self.sources.enable_unknown_source_lane()
@@ -1152,18 +1158,30 @@ impl EndpointCore {
 
     /// The next attempt: from an allowed source as [`Self::accept`] gives
     /// it, or, with gateway admission on, an admitted joiner from a source
-    /// nobody named ([`admission`]). The admission decision runs here,
-    /// synchronously: an attempt without a Retry token gets a Retry, one over
-    /// a limit is ignored, and an admitted one is accepted with the proven-key
-    /// verifier and its address put on the allow-set. `None` once the
-    /// endpoint is closed.
+    /// without an active expected-client permit ([`admission`]). The admission
+    /// decision runs here, synchronously: an attempt without a Retry token
+    /// gets a Retry, one over a limit is ignored, and an admitted one is
+    /// accepted with the proven-key verifier and its address put on the
+    /// allow-set. `None` once the endpoint is closed.
     pub(crate) async fn accept_attempt(&self) -> Option<EndpointAttempt> {
         loop {
             let incoming = self.endpoint.accept().await?;
             let remote = incoming.remote_address();
-            // One step under the allow-set entry's lock, so a permit dropped
-            // concurrently is not brought back.
-            let Some(permit) = self.sources.allow_existing(remote) else {
+            // Check for an active expected-client permit before taking a
+            // source permit: a joiner attempt (including rejoins, overlapping
+            // dials, outbound peers, or established server connections whose
+            // `QuicPeerPermit` has already dropped) has no active permit in
+            // `expected_clients` and falls through to gateway admission when
+            // enabled without transiently bumping `sources.allowed`. If a
+            // `QuicPeerPermit` drops concurrently between `hold` and
+            // `allow_existing`, `KeyHold` drops cleanly without resurrecting
+            // the allow-set entry.
+            let normalized = crate::transport::normalize_mapped_addr(remote);
+            let allowed = self.expected_clients.hold(normalized).and_then(|held| {
+                let permit = self.sources.allow_existing(normalized)?;
+                Some((permit, held))
+            });
+            let Some((permit, (expected, alpn, hold))) = allowed else {
                 match self.admission.get() {
                     Some(admission) => {
                         if let Some(joiner) = self.admit(admission, incoming) {
@@ -1171,15 +1189,13 @@ impl EndpointCore {
                         }
                     }
                     None => {
-                        tracing::debug!(%remote, "Ignoring a QUIC connection attempt from a source not allowed");
+                        tracing::debug!(
+                            %remote,
+                            "Ignoring a QUIC connection attempt from a source not allowed or with no expected key"
+                        );
                         incoming.ignore();
                     }
                 }
-                continue;
-            };
-            let Some((expected, alpn, hold)) = self.expected_clients.hold(permit.addr()) else {
-                tracing::debug!(%remote, "Ignoring a QUIC connection attempt from a source with no expected key");
-                incoming.ignore();
                 continue;
             };
             let tls = match self.identity.server_tls_for(&expected, alpn) {
@@ -1205,9 +1221,10 @@ impl EndpointCore {
         }
     }
 
-    /// Decide an attempt from a source nobody named, in order: Retry, the
-    /// per-address and global limits, the allow-set, the TLS configuration.
-    /// Every outcome is counted; `Some` only for an admitted joiner.
+    /// Decide a gateway native-join attempt (from a source without an active
+    /// expected-client permit), in order: Retry, the per-address and global
+    /// limits, the native restart ramp, the joiner cap charge, and the allow-set. Every outcome is
+    /// counted; `Some` only for an admitted joiner.
     fn admit(&self, gate: &GatewayAdmission, incoming: quinn::Incoming) -> Option<JoinerIncoming> {
         use crate::transport::metrics::GatewayAdmission as Outcome;
         let remote = incoming.remote_address();
@@ -1227,7 +1244,8 @@ impl EndpointCore {
             }
             Err(
                 refusal @ (admission::Refusal::ThrottledAddress
-                | admission::Refusal::ThrottledGlobal),
+                | admission::Refusal::ThrottledGlobal
+                | admission::Refusal::ThrottledRamp),
             ) => {
                 super::TRANSPORT_METRICS.record_gateway_admission(refusal.outcome());
                 incoming.ignore();
@@ -1576,7 +1594,14 @@ impl QuicConnection {
                     std::future::pending::<()>().await;
                 }
             };
+            // Biased: an unbiased select takes its first arm from tokio's
+            // runtime RNG, which a simulation does not seed (see
+            // `every_quic_select_is_biased`). A connection already closed
+            // first: closing it again would be a no-op at best. A single turn,
+            // so nothing starves. Cancellation: `close_now` holds only watch
+            // receivers, and dropping it closes nothing.
             tokio::select! {
+                biased;
                 _ = watched.closed() => {}
                 _ = close_now => {
                     down_closer.close(QuicCloseCode::Downgrade);

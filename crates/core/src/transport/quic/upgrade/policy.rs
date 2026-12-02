@@ -185,9 +185,13 @@ pub(crate) struct QuicPolicyConfig {
 }
 
 impl QuicPolicyConfig {
-    /// The configured `transport-quic` mode.
-    pub(crate) fn mode(&self) -> QuicMode {
-        self.mode
+    /// Whether this node's configuration allows QUIC-native connections:
+    /// `transport-quic` is `prefer`, `quic-max-paths` is above 0, and the
+    /// crash-loop breaker is not keeping QUIC off.
+    pub(crate) fn allows_native(&self) -> bool {
+        self.mode == QuicMode::Prefer
+            && self.max_paths > 0
+            && self.breaker.suppressing_verdict().is_none()
     }
 
     /// The policy inputs for a node configured by `config`, whose crash-loop
@@ -208,10 +212,11 @@ impl QuicPolicyConfig {
     }
 }
 
-/// Why the policy refuses upgrades.
+/// Why the policy refuses upgrades or native paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DisabledBy {
-    /// `transport-quic` is off.
+    /// `transport-quic` does not allow this path (`off`, or `shadow` for native
+    /// setups).
     Mode,
     /// The crash-loop breaker keeps QUIC off for this run, with this
     /// verdict.
@@ -430,6 +435,18 @@ impl QuicPolicy {
             return Err(PathRefusal::Disabled(cause));
         }
         self.permits.try_acquire().ok_or(PathRefusal::Busy)
+    }
+
+    /// A permit for one new QUIC-native path, or why there is none. Native
+    /// connections carry application data from birth, which `shadow` keeps on
+    /// UDP, so any mode other than `prefer` is refused as `Disabled(Mode)`.
+    /// Otherwise delegates to [`Self::admit`], which checks the breaker,
+    /// `quic-max-paths`, and endpoint availability before acquiring a permit.
+    pub(crate) fn admit_native(&self) -> Result<QuicPathPermit, PathRefusal> {
+        if self.mode != QuicMode::Prefer {
+            return Err(PathRefusal::Disabled(DisabledBy::Mode));
+        }
+        self.admit()
     }
 
     /// What this node says it supports on a path to `peer`
@@ -1478,6 +1495,114 @@ mod tests {
             none.admit().unwrap_err(),
             PathRefusal::Disabled(DisabledBy::NoPaths)
         );
+    }
+
+    /// `QuicPolicyConfig::allows_native` is true only when mode is `prefer`,
+    /// `quic-max-paths` is non-zero, and the breaker is not suppressing QUIC.
+    #[test]
+    fn allows_native_requires_prefer_nonzero_paths_and_unsuppressed_breaker() {
+        for mode in ["off", "shadow", "prefer"] {
+            for max_paths in ["0", "1", "8"] {
+                for breaker in BREAKERS {
+                    let cfg = QuicPolicyConfig::new(&config(mode, Some(max_paths)), breaker);
+                    let expected = mode == "prefer"
+                        && max_paths != "0"
+                        && breaker.suppressing_verdict().is_none();
+                    assert_eq!(
+                        cfg.allows_native(),
+                        expected,
+                        "mode={mode} max_paths={max_paths} breaker={breaker:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `QuicPolicy::admit_native` refuses `off` and `shadow` as `Disabled(Mode)`,
+    /// otherwise enforces breaker, `max_paths == 0`, endpoint availability, and
+    /// `QuicPathPermits` (`Busy` when full, released on drop).
+    #[test]
+    fn admit_native_enforces_prefer_mode_breaker_max_paths_availability_and_permits() {
+        // Off and Shadow are always refused as Disabled(Mode), even if other rules also fail.
+        for mode in ["off", "shadow"] {
+            for breaker in BREAKERS {
+                for avail in AVAILABILITIES {
+                    for limit in [0, 1] {
+                        let p = policy(mode, breaker, avail, limit);
+                        assert_eq!(
+                            p.admit_native().unwrap_err(),
+                            PathRefusal::Disabled(DisabledBy::Mode),
+                            "mode={mode} breaker={breaker:?} avail={avail:?} limit={limit}"
+                        );
+                        assert_eq!(p.permits().in_use(), 0);
+                    }
+                }
+            }
+        }
+
+        // Prefer + tripped breaker -> Disabled(Breaker(Trip)).
+        for avail in AVAILABILITIES {
+            for limit in [0, 1] {
+                let p = policy(
+                    "prefer",
+                    BreakerOutcome::Decided(Verdict::Trip),
+                    avail,
+                    limit,
+                );
+                assert_eq!(
+                    p.admit_native().unwrap_err(),
+                    PathRefusal::Disabled(DisabledBy::Breaker(Verdict::Trip)),
+                    "avail={avail:?} limit={limit}"
+                );
+            }
+        }
+
+        // Prefer + unsuppressed breaker + max_paths == 0 -> Disabled(NoPaths).
+        for breaker in [
+            BreakerOutcome::NotConsulted,
+            BreakerOutcome::Decided(Verdict::Arm),
+        ] {
+            for avail in AVAILABILITIES {
+                let p = policy("prefer", breaker, avail, 0);
+                assert_eq!(
+                    p.admit_native().unwrap_err(),
+                    PathRefusal::Disabled(DisabledBy::NoPaths),
+                    "breaker={breaker:?} avail={avail:?}"
+                );
+            }
+        }
+
+        // Prefer + non-zero paths + non-Up availability -> Disabled(Endpoint(avail)).
+        for avail in [
+            QuicAvailability::Disabled,
+            QuicAvailability::Down,
+            QuicAvailability::Released,
+        ] {
+            let p = policy("prefer", BreakerOutcome::NotConsulted, avail, 2);
+            assert_eq!(
+                p.admit_native().unwrap_err(),
+                PathRefusal::Disabled(DisabledBy::Endpoint(avail)),
+                "avail={avail:?}"
+            );
+            assert_eq!(p.permits().in_use(), 0);
+        }
+
+        // Prefer + Up + non-zero paths -> acquires permit up to limit, then Busy, releases on drop.
+        let p = policy(
+            "prefer",
+            BreakerOutcome::Decided(Verdict::Arm),
+            QuicAvailability::Up,
+            1,
+        );
+        let permit = p.admit_native().expect("one native path slot");
+        assert_eq!(p.permits().in_use(), 1);
+        assert_eq!(p.admit_native().unwrap_err(), PathRefusal::Busy);
+        drop(permit);
+        assert_eq!(p.permits().in_use(), 0);
+        let permit2 = p.admit_native().expect("slot freed after drop");
+        assert_eq!(p.permits().in_use(), 1);
+        drop(permit2);
+        assert_eq!(p.permits().in_use(), 0);
     }
 
     /// A `quic-data-percent` that cannot be read is reported with QUIC on, and

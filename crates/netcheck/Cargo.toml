@@ -2,7 +2,7 @@
 name = "netcheck"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 publish = false
 description = "Synthetic end-to-end check against the live Freenet network: cross-gateway PUT/GET and multi-day retention (#4665)"
 
@@ -31,3 +31,10 @@ x25519-dalek = { workspace = true }
 # Driving the fake node in `client`'s tests: Sink/Stream extensions for the
 # server half of the websocket.
 futures = { workspace = true }
+
+[lints.clippy]
+# Bumping rust-version from 1.85 to 1.95 activates Clippy's 1.87+
+# `manual_is_multiple_of` and 1.88+ let-chain `collapsible_if` suggestions on
+# pre-existing sites across all targets.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"

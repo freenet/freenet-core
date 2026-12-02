@@ -279,6 +279,8 @@ pub(super) struct FairEventQueue {
     /// mirrors these into the process-global gauge for the status snapshot;
     /// tests assert on [`Self::stats`], which reads only this instance.
     counters: FairQueueCounters,
+    /// The tier the last `pop` served from.
+    last_popped: Option<Priority>,
 }
 
 /// Instance-scoped observability counters for a [`FairEventQueue`].
@@ -394,6 +396,7 @@ impl FairEventQueue {
             client_streak: 0,
             background_passed_over: 0,
             counters: FairQueueCounters::default(),
+            last_popped: None,
         }
     }
 
@@ -686,10 +689,16 @@ impl FairEventQueue {
                     self.background_passed_over = 0;
                 }
                 self.publish();
+                self.last_popped = Some(priority);
                 return Some((id, event));
             }
         }
         None
+    }
+
+    /// The tier the last `pop` served an event from.
+    pub(super) fn last_popped_priority(&self) -> Option<Priority> {
+        self.last_popped
     }
 
     /// Returns `true` if all queues are empty.
@@ -741,7 +750,9 @@ fn extract_contract_id(event: &ContractHandlerEvent) -> Option<ContractInstanceI
         | ContractHandlerEvent::GetSummaryResponse { .. }
         | ContractHandlerEvent::GetDeltaResponse { .. }
         | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
-        | ContractHandlerEvent::ClientDisconnect { .. } => None,
+        | ContractHandlerEvent::ClientDisconnect { .. }
+        | ContractHandlerEvent::FetchCodeByHash { .. }
+        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => None,
     }
 }
 
@@ -1142,6 +1153,7 @@ mod tests {
             state: WrappedState::new(vec![1, 2, 3]),
             related_contracts: RelatedContracts::default(),
             contract: None,
+            origin: crate::contract::PutOrigin::LocalClient,
         };
 
         queue
@@ -1292,6 +1304,7 @@ mod tests {
                     state: WrappedState::new(vec![1]),
                     related_contracts: RelatedContracts::default(),
                     contract: None,
+                    origin: crate::contract::PutOrigin::LocalClient,
                 },
             ),
             (
@@ -1443,6 +1456,34 @@ mod tests {
     }
 
     // ── Priority tiering (#4534) ──────────────────────────────────────────
+
+    /// The tier an event was served from is reported after the `pop`, so the
+    /// loop can tell the node's own client's events from every other.
+    ///
+    /// FALSIFY: drop the `self.last_popped = Some(priority);` in `pop`.
+    #[test]
+    fn last_popped_priority_reports_the_tier_served() {
+        let mut queue = FairEventQueue::new();
+        assert_eq!(queue.last_popped_priority(), None);
+        queue
+            .try_push(
+                make_event_id(0),
+                make_get_event(make_contract_id_u32(1)),
+                Priority::NetworkRelay,
+            )
+            .unwrap();
+        queue
+            .try_push(
+                make_event_id(1),
+                make_get_event(make_contract_id_u32(2)),
+                Priority::ClientLocal,
+            )
+            .unwrap();
+        queue.pop().expect("an event");
+        assert_eq!(queue.last_popped_priority(), Some(Priority::ClientLocal));
+        queue.pop().expect("an event");
+        assert_eq!(queue.last_popped_priority(), Some(Priority::NetworkRelay));
+    }
 
     #[test]
     fn pop_drains_higher_priority_first() {

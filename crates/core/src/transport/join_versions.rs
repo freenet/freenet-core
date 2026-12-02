@@ -396,7 +396,7 @@ fn take_join_versions(
 /// environment: the event exists to be uploaded, and nothing else reads it.
 pub(crate) fn spawn_join_versions_reporter_if_enabled(
     telemetry: &crate::config::TelemetryConfig,
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     connection_manager: ConnectionManager,
     monitor: &BackgroundTaskMonitor,
 ) -> bool {
@@ -408,7 +408,7 @@ pub(crate) fn spawn_join_versions_reporter_if_enabled(
 }
 
 fn spawn_join_versions_reporter(
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     connection_manager: ConnectionManager,
     monitor: &BackgroundTaskMonitor,
 ) {
@@ -427,7 +427,7 @@ fn spawn_join_versions_reporter(
             );
             crate::tracing::telemetry::send_standalone_event_with_peer_id(
                 "join_versions",
-                &local_peer_id,
+                &local_peer_id.get(),
                 event,
             );
         }
@@ -459,7 +459,7 @@ mod tests {
             let monitor = BackgroundTaskMonitor::new();
             let spawned = spawn_join_versions_reporter_if_enabled(
                 &telemetry,
-                "peer".to_string(),
+                crate::tracing::telemetry::TelemetryPeerId::fixed("peer"),
                 ConnectionManager::test_default(),
                 &monitor,
             );

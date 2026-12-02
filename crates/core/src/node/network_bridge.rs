@@ -16,6 +16,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::message::{NetMessage, NodeEvent};
 
+pub(crate) mod broadcast_budget;
 pub(crate) mod broadcast_payload_mix;
 pub(crate) mod broadcast_queue;
 pub(crate) mod broadcast_queue_metrics;
@@ -63,6 +64,7 @@ pub(crate) trait NetworkBridge: Send + Sync {
         stream_id: crate::transport::StreamId,
         data: bytes::Bytes,
         metadata: Option<bytes::Bytes>,
+        stream_kind: outbound_message_mix::OutboundStreamKind,
     ) -> impl Future<Output = ConnResult<()>> + Send;
 
     /// Like [`Self::send_stream`] but attaches an optional stream-progress
@@ -78,8 +80,9 @@ pub(crate) trait NetworkBridge: Send + Sync {
         data: bytes::Bytes,
         metadata: Option<bytes::Bytes>,
         _progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        stream_kind: outbound_message_mix::OutboundStreamKind,
     ) -> impl Future<Output = ConnResult<()>> + Send {
-        self.send_stream(target_addr, stream_id, data, metadata)
+        self.send_stream(target_addr, stream_id, data, metadata, stream_kind)
     }
 
     /// Pipe an inbound stream to a peer, forwarding fragments as they arrive.
@@ -95,6 +98,7 @@ pub(crate) trait NetworkBridge: Send + Sync {
         outbound_stream_id: crate::transport::StreamId,
         inbound_handle: crate::transport::IncomingStream,
         metadata: Option<bytes::Bytes>,
+        stream_kind: outbound_message_mix::OutboundStreamKind,
     ) -> impl Future<Output = ConnResult<()>> + Send;
 }
 

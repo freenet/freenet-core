@@ -838,7 +838,6 @@ impl VerifySoon {
     }
 
     /// Whether a live, unconsumed force mark exists for (`key`, `peer`).
-    #[cfg(feature = "simulation_tests")]
     pub(crate) fn has_forced(&self, key: &ContractKey, peer: &PeerKey, now: Instant) -> bool {
         self.inner.lock().slot.as_ref().is_some_and(|s| {
             s.key == *key && s.peer == *peer && s.mark_until.is_some_and(|until| until > now)
@@ -1090,7 +1089,7 @@ pub mod test_switch {
 
 /// Whether this node holds or is sending a leg for (`key`, `peer`). Production
 /// asks the broadcast queue; the simulation, which has no queue, asks the
-/// spacing claim its inline sends hold.
+/// spacing claim its spawned sends hold.
 fn pair_busy(op_manager: &crate::node::OpManager, key: &ContractKey, peer: &PeerKey) -> bool {
     #[cfg(feature = "simulation_tests")]
     if op_manager.broadcast_spacing.is_in_flight(key.id(), peer) {
@@ -1111,6 +1110,7 @@ pub(crate) fn on_summary_comparison(
     their_summary: &[u8],
 ) {
     use super::propagation_stats::{PropagationEvent, record_propagation_event};
+    let now = op_manager.ring.time_source.now();
     let verdict = op_manager.verify_soon.on_comparison(
         key,
         peer,
@@ -1121,8 +1121,21 @@ pub(crate) fn on_summary_comparison(
         ),
         their_summary,
         || pair_busy(op_manager, key, peer),
-        op_manager.ring.time_source.now(),
+        now,
     );
+    if matches!(
+        verdict,
+        Verdict::Stale | Verdict::Escalate | Verdict::Held(_)
+    ) || (stale
+        && matches!(
+            evidence,
+            crate::ring::futile_repair::OutcomeEvidence::Verdict
+        ))
+    {
+        op_manager
+            .broadcast_tree
+            .promote_to_eager(key.id(), &peer.0, now);
+    }
     let events: &[PropagationEvent] = match verdict {
         Verdict::Ignored => &[],
         Verdict::Converged => &[PropagationEvent::VerifyPeerConverged],

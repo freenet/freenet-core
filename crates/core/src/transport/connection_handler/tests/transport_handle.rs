@@ -48,6 +48,7 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
         expected_non_gateway: expected.clone(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
+        egress_cap: None,
         quic_endpoint: None,
         quic_stack: std::sync::Weak::new(),
     };
@@ -55,6 +56,7 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
     let inbound = InboundConnectionHandler {
         new_connection_notifier: inbound_rx,
         native_joins: None,
+        native_first: false,
     };
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let listen_task = tokio::spawn(async move {
@@ -69,6 +71,7 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
         listener,
         quic_endpoint: _,
         quic_availability: _,
+        egress_cap: _,
     } = udp_transport_handle(outbound, inbound, listen_task, None);
 
     let inbound_addr: SocketAddr = "192.0.2.10:1000".parse().unwrap();
@@ -124,6 +127,7 @@ async fn listener_outlives_a_dropped_connector_while_a_clone_remains() {
         mut listener,
         quic_endpoint: _,
         quic_availability: _,
+        egress_cap: _,
     } = udp_transport_handle(outbound, inbound, listen_task, None);
     let keepalive = Arc::clone(&connector);
 
@@ -153,6 +157,23 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
     let addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 47_511).into();
     let socket = MockSocket::new(Default::default(), Default::default(), addr, channels).await;
     let global = Arc::new(GlobalBandwidthManager::new(1_000_000, None));
+    let override_version = if version_cmp::OWN_FLOOR < version_cmp::OWN_VERSION {
+        version_cmp::OWN_FLOOR
+    } else {
+        (
+            version_cmp::OWN_VERSION.0,
+            version_cmp::OWN_VERSION.1,
+            version_cmp::OWN_VERSION
+                .2
+                .checked_add(1)
+                .expect("OWN_VERSION.2 == u16::MAX with OWN_FLOOR == OWN_VERSION has no distinct encodable override"),
+        )
+    };
+    assert_ne!(
+        override_version,
+        version_cmp::OWN_VERSION,
+        "override version must differ from OWN_VERSION so the test proves the override took effect"
+    );
     let (listener, _outbound, _inbound) = OutboundConnectionHandler::new_listener(
         Arc::new(socket),
         TransportKeypair::new(),
@@ -167,7 +188,7 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
             legacy_responder_override: None,
             quic: None,
             quic_policy: None,
-            advertised_version_override: Some((0, 2, 148)),
+            advertised_version_override: Some(override_version),
             task_registrar: None,
         },
         None,
@@ -183,10 +204,9 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
         &global
     ));
     assert_eq!(listener.ack_version_floor_override, Some((9, 8, 7)));
-    assert_eq!(
-        version_cmp::parse_version_bytes(&listener.advertised_version).version,
-        (0, 2, 148)
-    );
+    let advertised = version_cmp::parse_version_bytes(&listener.advertised_version);
+    assert_eq!(advertised.version, override_version);
+    assert_eq!(advertised.min_compatible, Some(version_cmp::OWN_FLOOR));
     assert!(
         listener.congestion_config.is_some(),
         "an unset congestion config defaults, as before"

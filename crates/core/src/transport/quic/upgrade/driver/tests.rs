@@ -113,6 +113,27 @@ impl Harness {
 
     /// [`Self::server`] in this mode, with this `quic-data-percent`.
     async fn server_with(network: &str, mode: &str, data_percent: Option<&str>) -> Self {
+        Self::server_with_policy(
+            network,
+            mode,
+            data_percent,
+            None,
+            BreakerOutcome::NotConsulted,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::server`] with explicit mode, `quic-data-percent`, `quic-max-paths`,
+    /// breaker outcome, and optional availability override.
+    async fn server_with_policy(
+        network: &str,
+        mode: &str,
+        data_percent: Option<&str>,
+        max_paths: Option<&str>,
+        breaker: BreakerOutcome,
+        availability_override: Option<crate::transport::quic::QuicAvailabilityWatch>,
+    ) -> Self {
         let net = crate::transport::test_net::subnet();
         let (a_addr, b_addr) = (net.addr(1), net.addr(2));
         let pair = pair(network, a_addr, b_addr, None).await;
@@ -122,15 +143,16 @@ impl Harness {
         } else {
             (&pair.b, &pair.b_keys, a_addr, pair.a_keys.public())
         };
-        let config: crate::config::NetworkApiConfig = toml::from_str("").expect("defaults");
-        let mut config = config;
+        let mut config: crate::config::NetworkApiConfig = toml::from_str("").expect("defaults");
         config.transport_quic = Some(mode.to_string());
         config.quic_data_percent = data_percent.map(str::to_string);
-        let policy = QuicPolicy::from_config(
-            QuicPolicyConfig::new(&config, BreakerOutcome::NotConsulted),
-            endpoint.availability(),
-        );
-        assert_eq!(endpoint.availability().get(), QuicAvailability::Up);
+        config.quic_max_paths = max_paths.map(str::to_string);
+        let availability = availability_override.unwrap_or_else(|| {
+            let avail = endpoint.availability();
+            assert_eq!(avail.get(), QuicAvailability::Up);
+            avail
+        });
+        let policy = QuicPolicy::from_config(QuicPolicyConfig::new(&config, breaker), availability);
         let mut hub = QuicUpgrades::new(
             endpoint.clone(),
             policy,
@@ -925,6 +947,62 @@ fn a_route_ends_with_its_path_and_what_it_holds_goes_on_udp() {
             path.upgrade().is_none(),
             "the worker ended and let the path go"
         );
+    });
+}
+
+/// With the build constant at `false` the route of an upgraded path has no UDP
+/// to hand what it holds to: after the path ends, what is queued is dropped and
+/// counted, not sent on the session's UDP (`a_route_ends_with_its_path_and_what_it_holds_goes_on_udp`
+/// is the same run with the constant true).
+#[test]
+fn with_no_udp_fallback_what_a_route_holds_when_its_path_ends_is_dropped() {
+    use crate::transport::quic::control::caps;
+    use crate::transport::quic::path::{QuicSendResult, SendKind};
+    if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+        module_path!(),
+        "with_no_udp_fallback_what_a_route_holds_when_its_path_ends_is_dropped",
+    ) {
+        return;
+    }
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let h = Harness::server_with("quic-driver-route-no-udp", "prefer", Some("100")).await;
+        let (session, inbox) = h.session();
+        let attempt = offered(&h, &session);
+        let up = path_up(&h, &session, inbox);
+        let time = h.pair.time.clone();
+        let (_peer_path, _peer_inbound, inbox) =
+            drive(&h.pair.time, Duration::from_secs(60), async move {
+                let up = up.await;
+                time.sleep(Duration::from_secs(1)).await;
+                up
+            })
+            .await;
+        ready_ack(&session, attempt, caps::DATA);
+        let route = session.data_route().expect("both bits");
+        assert!(!route.path().udp_fallback());
+        let path = route.path_handle();
+        for i in 0..10u8 {
+            route.queue_short(vec![i]).expect("the queue has room");
+        }
+        session.end();
+        let time = h.pair.time.clone();
+        let udp = Arc::clone(&h.udp);
+        drive(&h.pair.time, Duration::from_secs(60), async move {
+            time.sleep(Duration::from_secs(1)).await;
+            drop(inbox);
+            assert!(
+                udp.shorts.lock().unwrap().is_empty(),
+                "nothing goes on UDP when there is no UDP fallback"
+            );
+            assert_eq!(
+                path.stats()
+                    .send_count(SendKind::Short, QuicSendResult::Dropped),
+                10,
+                "each held short is counted dropped"
+            );
+        })
+        .await;
     });
 }
 
@@ -2173,7 +2251,7 @@ fn a_native_setup_through_the_hub_gives_a_connection() {
     use crate::transport::quic::native::punch::PunchBudget;
     use crate::transport::quic::native::setup::{NativePeer, connect_native};
     bounded(|| async {
-        let h = Harness::server("driver-native-setup").await;
+        let h = Harness::server_with("driver-native-setup", "prefer", None).await;
         let rig = RetryRig::of(&h);
         // What the attempt router task does in production.
         let (ours, hub) = (rig.ours.clone(), Arc::clone(&h.hub));
@@ -2206,8 +2284,23 @@ fn a_native_setup_through_the_hub_gives_a_connection() {
             hub.setup_native(dial).await
         })
         .await;
-        let conn = server.expect("the hub's setup gives a connection");
+        let mut conn = server.expect("the hub's setup gives a connection");
         assert_eq!(conn.remote_addr(), h.remote);
+        assert_eq!(
+            conn.native_joiner_key(),
+            None,
+            "regular native connection must never report a gateway joiner key"
+        );
+        assert_eq!(
+            h.hub.permits().in_use(),
+            1,
+            "native connection must hold one QuicPathPermit until dropped"
+        );
+        // Promoting the peer's proven identity on a regular native connection
+        // keeps its path permit intact and never turns it into a gateway joiner.
+        conn.set_peer_identity(h.peer.clone());
+        assert_eq!(conn.native_joiner_key(), None);
+        assert_eq!(h.hub.permits().in_use(), 1);
         assert_eq!(
             conn.remote_version(),
             Some(
@@ -2225,6 +2318,12 @@ fn a_native_setup_through_the_hub_gives_a_connection() {
             counted_setups(h.remote),
             ["(\"setup\", Established)"],
             "a peer-to-peer setup is counted as a native setup"
+        );
+        drop(conn);
+        assert_eq!(
+            h.hub.permits().in_use(),
+            0,
+            "dropping the native connection must release its QuicPathPermit"
         );
         router.abort();
     });
@@ -2250,7 +2349,7 @@ fn a_gateway_join_through_the_hub_dials_as_the_client() {
     use crate::transport::metrics::GatewayAdmission;
     use crate::transport::quic::upgrade::driver::join_gateway;
     bounded(|| async {
-        let h = Harness::server("driver-native-join").await;
+        let h = Harness::server_with("driver-native-join", "prefer", None).await;
         let rig = RetryRig::of(&h);
         assert!(rig.our_key > h.peer, "premise: the hub's key is the higher");
         assert!(
@@ -2258,7 +2357,10 @@ fn a_gateway_join_through_the_hub_dials_as_the_client() {
                 crate::transport::quic::upgrade::policy::QuicPathPermits::new(64)
             )
         );
-        assert!(rig.theirs.enable_gateway_admission(rig.time.clone()));
+        assert!(rig.theirs.enable_gateway_admission(
+            rig.time.clone(),
+            crate::transport::ramp::RestartRamp::already_over()
+        ));
         let (theirs, time) = (rig.theirs.clone(), h.time());
         let gateway = tokio::spawn(async move {
             match theirs.accept_attempt().await {
@@ -2284,6 +2386,12 @@ fn a_gateway_join_through_the_hub_dials_as_the_client() {
         .await;
         let conn = joined.expect("the hub's join gives a connection");
         assert_eq!(conn.remote_addr(), h.remote);
+        assert_eq!(
+            conn.native_joiner_key(),
+            None,
+            "outbound gateway join must never report an inbound joiner key"
+        );
+        assert_eq!(h.hub.permits().in_use(), 1);
         let admitted = drive(&h.pair.time, Duration::from_secs(30), gateway)
             .await
             .expect("the gateway task");
@@ -2291,6 +2399,8 @@ fn a_gateway_join_through_the_hub_dials_as_the_client() {
         // The join is counted by the handshake driver, never as a native
         // setup: the A+ pair comparison reads those.
         assert_eq!(counted_setups(h.remote), Vec::<String>::new());
+        drop(conn);
+        assert_eq!(h.hub.permits().in_use(), 0);
     });
 }
 
@@ -2311,7 +2421,10 @@ fn a_completed_gateway_join_is_handed_to_the_node_with_its_charge() {
         let rig = RetryRig::of(&h);
         let permits = QuicPathPermits::new(64);
         assert!(rig.theirs.attach_joiner_cap(permits.clone()));
-        assert!(rig.theirs.enable_gateway_admission(rig.time.clone()));
+        assert!(rig.theirs.enable_gateway_admission(
+            rig.time.clone(),
+            crate::transport::ramp::RestartRamp::already_over()
+        ));
         // `rig.ours` joins `rig.theirs` natively, with a fresh punch budget
         // each time (one budget charges each destination); the gateway's half
         // of the join comes back for the test to hand off, with the joiner's
@@ -2405,11 +2518,12 @@ fn a_completed_gateway_join_is_handed_to_the_node_with_its_charge() {
     });
 }
 
-/// With every setup slot taken the hub refuses at once, sending nothing.
+/// With every setup slot taken the hub refuses at once, sending nothing and
+/// releasing the path permit it acquired.
 #[test]
 fn a_native_setup_past_the_cap_is_refused_at_once() {
     bounded(|| async {
-        let h = Harness::server("driver-native-full").await;
+        let h = Harness::server_with("driver-native-full", "prefer", None).await;
         let slots = h.hub.native_setups.available_permits();
         assert_eq!(
             slots,
@@ -2435,6 +2549,290 @@ fn a_native_setup_past_the_cap_is_refused_at_once() {
             "{:?}",
             refused.err()
         );
+        assert_eq!(
+            h.hub.permits().in_use(),
+            0,
+            "permit released when native_setups is full"
+        );
+    });
+}
+
+/// `setup_native` is refused as `Disabled` in `shadow` mode.
+#[test]
+fn setup_native_is_refused_in_shadow_mode() {
+    bounded(|| async {
+        let h = Harness::server("driver-native-shadow-refused").await;
+        let dial = NativeDial {
+            addr: h.remote,
+            key: h.peer.clone(),
+            is_gateway: false,
+            within: Duration::from_secs(30),
+            join: false,
+        };
+        let refused = h.hub.setup_native(dial).await;
+        assert!(
+            matches!(refused, Err(crate::transport::NativeSetupOutcome::Disabled)),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!(h.hub.permits().in_use(), 0);
+        assert_eq!(counted_setups(h.remote), ["(\"setup\", Disabled)"]);
+    });
+}
+
+/// `setup_native` is refused as `Disabled` when `quic-max-paths = 0`, for both
+/// peer-to-peer dials (`join: false`) and gateway joins (`join: true`).
+#[test]
+fn setup_native_is_refused_when_max_paths_is_zero() {
+    bounded(|| async {
+        let h = Harness::server_with_policy(
+            "driver-native-zero-paths",
+            "prefer",
+            None,
+            Some("0"),
+            BreakerOutcome::NotConsulted,
+            None,
+        )
+        .await;
+        for join in [false, true] {
+            let dial = NativeDial {
+                addr: h.remote,
+                key: h.peer.clone(),
+                is_gateway: join,
+                within: Duration::from_secs(30),
+                join,
+            };
+            let refused = h.hub.setup_native(dial).await;
+            assert!(
+                matches!(refused, Err(crate::transport::NativeSetupOutcome::Disabled)),
+                "join={join}: {:?}",
+                refused.err()
+            );
+        }
+        assert_eq!(h.hub.permits().in_use(), 0);
+        // Only the peer-to-peer dial (`join: false`) is counted as a native setup.
+        assert_eq!(counted_setups(h.remote), ["(\"setup\", Disabled)"]);
+    });
+}
+
+/// `setup_native` is refused as `Disabled` when the crash-loop breaker tripped
+/// or the endpoint is down.
+#[test]
+fn setup_native_is_refused_when_breaker_tripped_or_endpoint_down() {
+    bounded(|| async {
+        let tripped = Harness::server_with_policy(
+            "driver-native-tripped",
+            "prefer",
+            None,
+            None,
+            BreakerOutcome::Decided(crate::transport::quic::breaker::Verdict::Trip),
+            None,
+        )
+        .await;
+        let dial = NativeDial {
+            addr: tripped.remote,
+            key: tripped.peer.clone(),
+            is_gateway: false,
+            within: Duration::from_secs(30),
+            join: false,
+        };
+        let refused = tripped.hub.setup_native(dial).await;
+        assert!(
+            matches!(refused, Err(crate::transport::NativeSetupOutcome::Disabled)),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!(tripped.hub.permits().in_use(), 0);
+
+        let (_tx, down_watch) =
+            crate::transport::quic::QuicAvailabilityWatch::for_test(QuicAvailability::Down);
+        let down = Harness::server_with_policy(
+            "driver-native-down",
+            "prefer",
+            None,
+            None,
+            BreakerOutcome::NotConsulted,
+            Some(down_watch),
+        )
+        .await;
+        let dial = NativeDial {
+            addr: down.remote,
+            key: down.peer.clone(),
+            is_gateway: false,
+            within: Duration::from_secs(30),
+            join: false,
+        };
+        let refused = down.hub.setup_native(dial).await;
+        assert!(
+            matches!(refused, Err(crate::transport::NativeSetupOutcome::Disabled)),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!(down.hub.permits().in_use(), 0);
+    });
+}
+
+/// When `QuicPathPermits` is full, `setup_native` refuses at once with
+/// `PathsFull` without consuming `native_setups` slots or `punch_budget`.
+#[test]
+fn setup_native_is_refused_when_path_permits_are_full_without_consuming_slots_or_budget() {
+    use crate::transport::quic::native::punch::PunchBudget;
+    bounded(|| async {
+        let h = Harness::server_with_policy(
+            "driver-native-paths-full",
+            "prefer",
+            None,
+            Some("1"),
+            BreakerOutcome::NotConsulted,
+            None,
+        )
+        .await;
+        let held = h.hub.permits().try_acquire().expect("fill the single slot");
+        let slots_before = h.hub.native_setups.available_permits();
+        let now = h.time().now();
+        // Repeat more times than any punch-budget burst to prove zero charges.
+        for _ in 0..20 {
+            let dial = NativeDial {
+                addr: h.remote,
+                key: h.peer.clone(),
+                is_gateway: false,
+                within: Duration::from_secs(30),
+                join: false,
+            };
+            let refused = h.hub.setup_native(dial).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::transport::NativeSetupOutcome::PathsFull)
+                ),
+                "{:?}",
+                refused.err()
+            );
+        }
+        assert_eq!(
+            h.hub.native_setups.available_permits(),
+            slots_before,
+            "native_setups slots untouched"
+        );
+        // Also verify `admit_native` runs before `native_setups` acquisition.
+        let _all_slots = Arc::clone(&h.hub.native_setups)
+            .try_acquire_many_owned(slots_before as u32)
+            .expect("drain setup slots");
+        let dial = NativeDial {
+            addr: h.remote,
+            key: h.peer.clone(),
+            is_gateway: false,
+            within: Duration::from_secs(30),
+            join: false,
+        };
+        assert!(matches!(
+            h.hub.setup_native(dial).await,
+            Err(crate::transport::NativeSetupOutcome::PathsFull)
+        ));
+        // Prove `punch_budget` was untouched: exact same count of charges as a fresh budget.
+        let fresh = PunchBudget::default();
+        let mut fresh_count = 0usize;
+        while fresh.charge(h.remote, 1200, now).is_ok() {
+            fresh_count += 1;
+        }
+        assert!(
+            fresh_count > 0,
+            "premise: fresh punch budget admits charges"
+        );
+        let mut hub_count = 0usize;
+        while h.hub.punch_budget.charge(h.remote, 1200, now).is_ok() {
+            hub_count += 1;
+        }
+        assert_eq!(
+            hub_count, fresh_count,
+            "PathsFull refusal must not touch punch_budget"
+        );
+        drop(held);
+        assert_eq!(h.hub.permits().in_use(), 0);
+    });
+}
+
+/// A native setup that fails after acquiring its `QuicPathPermit` (synchronous
+/// `UnusableKey`/`TooLate` or an in-flight async `TimedOut`) holds the permit
+/// while running and releases it immediately on failure.
+#[test]
+fn failed_native_setup_releases_its_path_permit() {
+    bounded(|| async {
+        let h = Harness::server_with_policy(
+            "driver-native-fail-release",
+            "prefer",
+            None,
+            Some("1"),
+            BreakerOutcome::NotConsulted,
+            None,
+        )
+        .await;
+        // 1. Self-key -> UnusableKey, permit released.
+        let self_dial = NativeDial {
+            addr: h.remote,
+            key: h.hub.local_key.clone(),
+            is_gateway: false,
+            within: Duration::from_secs(30),
+            join: false,
+        };
+        assert!(matches!(
+            h.hub.setup_native(self_dial).await,
+            Err(crate::transport::NativeSetupOutcome::UnusableKey)
+        ));
+        assert_eq!(h.hub.permits().in_use(), 0);
+
+        // 2. Zero remaining window -> TooLate, permit released.
+        let late_dial = NativeDial {
+            addr: h.remote,
+            key: h.peer.clone(),
+            is_gateway: false,
+            within: Duration::ZERO,
+            join: false,
+        };
+        assert!(matches!(
+            h.hub.setup_native(late_dial).await,
+            Err(crate::transport::NativeSetupOutcome::TooLate)
+        ));
+        assert_eq!(h.hub.permits().in_use(), 0);
+
+        // 3. In-flight async setup that times out: holds 1 permit while
+        // awaiting and releases it when it ends in `TimedOut`.
+        let timeout_dial = NativeDial {
+            addr: h.remote,
+            key: h.peer.clone(),
+            is_gateway: false,
+            within: Duration::from_secs(15),
+            join: false,
+        };
+        let hub = Arc::clone(&h.hub);
+        let mut setup_fut = Box::pin(async move { hub.setup_native(timeout_dial).await });
+        assert!(
+            futures::poll!(&mut setup_fut).is_pending(),
+            "premise: setup awaits the peer"
+        );
+        assert_eq!(
+            h.hub.permits().in_use(),
+            1,
+            "permit must be held while setup is in flight"
+        );
+        let timed_out = drive(&h.pair.time, Duration::from_secs(30), setup_fut).await;
+        assert!(
+            matches!(
+                timed_out,
+                Err(crate::transport::NativeSetupOutcome::TimedOut)
+            ),
+            "{:?}",
+            timed_out.err()
+        );
+        assert_eq!(
+            h.hub.permits().in_use(),
+            0,
+            "permit released when async setup times out"
+        );
+
+        // The single slot is still acquirable after all failures.
+        let permit = h.hub.permits().try_acquire().expect("slot is free");
+        drop(permit);
     });
 }
 
@@ -2696,4 +3094,87 @@ pub(in crate::transport) async fn route_attempts_queued_before_a_driver_panic() 
         "the router panicked on the queued attempt"
     );
     failed.abort();
+}
+
+/// After a server-side upgrade `Session` builds its QUIC path (`build_path`),
+/// it drops `Attempt::allow` (`QuicPeerPermit`) while the established
+/// `QuicConnection` keeps `KeyHold` and its source permit. On an admitting
+/// gateway, a native rejoin from the same peer address then falls through to
+/// `EndpointAttempt::Joiner` instead of being routed to `Session::on_incoming`
+/// and ignored as `AttemptUnrouted`.
+#[test]
+fn a_live_server_upgrade_session_drops_its_peer_permit_and_admits_native_rejoins() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let h = Harness::server("quic-driver-rejoin-over-live-upgrade").await;
+        let rig = RetryRig::of(&h);
+        assert!(rig.ours.enable_gateway_admission(
+            rig.time.clone(),
+            crate::transport::ramp::RestartRamp::already_over(),
+        ));
+        let (session, inbox) = h.session();
+        let _attempt = offered(&h, &session);
+        let up = path_up(&h, &session, inbox);
+        let (ours, theirs, our_addr, our_key, time) = (
+            rig.ours.clone(),
+            rig.theirs.clone(),
+            rig.our_addr,
+            rig.our_key.clone(),
+            rig.time.clone(),
+        );
+        let remote = h.remote;
+        let session_for_task = Arc::clone(&session);
+        let rejoin_peer = drive(&rig.time, Duration::from_secs(60), async move {
+            let (_peer_path, _peer_inbound, _inbox) = up.await;
+            {
+                let state = session_for_task.state.lock();
+                let held = state.attempt.as_ref().expect("live upgrade attempt");
+                assert!(held.path.is_some(), "upgrade path installed");
+                assert!(
+                    held.allow.is_none(),
+                    "handshake-time QuicPeerPermit dropped once path is built"
+                );
+            }
+
+            // The live connection still holds `KeyHold`, so another key is refused.
+            let other_key = TransportKeypair::new().public().clone();
+            assert!(matches!(
+                ours.allow_peer(remote, &other_key),
+                Err(crate::transport::quic::QuicAllowError::KeyConflict)
+            ));
+
+            // A native rejoin from the same peer address must be admitted as a
+            // gateway joiner rather than routed to the live upgrade session.
+            let t = theirs.clone();
+            let o = ours.clone();
+            let k = our_key.clone();
+            let (client, server) = tokio::join!(
+                time.timeout(Duration::from_secs(10), async move {
+                    t.dial_native_for_test(our_addr, &k).await
+                }),
+                time.timeout(Duration::from_secs(10), async move {
+                    match o.accept_attempt().await {
+                        Some(crate::transport::quic::EndpointAttempt::Joiner(joiner)) => {
+                            joiner.establish().await
+                        }
+                        Some(crate::transport::quic::EndpointAttempt::Allowed(_)) | None => {
+                            panic!("expected Joiner over live server upgrade session")
+                        }
+                    }
+                })
+            );
+            let _client = client
+                .expect("native rejoin client did not time out")
+                .expect("native rejoin client connected");
+            let (server, _charge) = server
+                .expect("native rejoin server did not time out")
+                .expect("native rejoin server established");
+            server.peer_key().clone()
+        })
+        .await;
+        assert_eq!(
+            rejoin_peer,
+            crate::transport::quic::identity::PeerKey::of(&h.peer).unwrap()
+        );
+    });
 }

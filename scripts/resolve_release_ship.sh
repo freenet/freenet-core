@@ -45,7 +45,10 @@
 # branch name), GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT,
 # RUNNER_TEMP.
 # Outputs: ship_sha, fdev_version, prev_tag, prev_ship_sha, ship_cargo_toml
-# (a copy of ship_sha's crates/core/Cargo.toml, for check_release_preflight.sh).
+# (a copy of ship_sha's crates/core/Cargo.toml, for check_release_preflight.sh
+# and check_quic_data_ramp_t0.sh), ship_policy (a copy of ship_sha's
+# crates/core/src/transport/quic/upgrade/policy.rs, for
+# check_quic_data_ramp_t0.sh).
 # Tests: scripts/resolve_release_ship_test.sh
 
 set -euo pipefail
@@ -239,9 +242,11 @@ package_version() {
 
 SHIP_CORE="$TMPDIR_OUT/ship-core-Cargo.toml"
 SHIP_FDEV="$TMPDIR_OUT/ship-fdev-Cargo.toml"
+SHIP_POLICY="$TMPDIR_OUT/ship-quic-policy.rs"
 if ! read_file "$SHIP" crates/core/Cargo.toml > "$SHIP_CORE" \
-    || ! read_file "$SHIP" crates/fdev/Cargo.toml > "$SHIP_FDEV"; then
-    echo "::error title=Could not read ship_sha's manifests::crates/core/Cargo.toml or crates/fdev/Cargo.toml could not be read at $SHIP."
+    || ! read_file "$SHIP" crates/fdev/Cargo.toml > "$SHIP_FDEV" \
+    || ! read_file "$SHIP" crates/core/src/transport/quic/upgrade/policy.rs > "$SHIP_POLICY"; then
+    echo "::error title=Could not read ship_sha's manifests::crates/core/Cargo.toml, crates/fdev/Cargo.toml, or crates/core/src/transport/quic/upgrade/policy.rs could not be read at $SHIP."
     exit 1
 fi
 FDEV_SHIP=$(package_version "$SHIP_FDEV")
@@ -299,5 +304,6 @@ fi
     echo "prev_tag=$PREV_TAG"
     echo "prev_ship_sha=$PREV_SHIP"
     echo "ship_cargo_toml=$SHIP_CORE"
+    echo "ship_policy=$SHIP_POLICY"
 } >> "$OUT"
 echo "✅ Ship commit $SHIP; fdev $FDEV_SHIP (ship) / ${FDEV_TAG:-none} (${TOP_TAG:-no tag}) / $FDEV_CRATES (crates.io) -> $FDEV_VERSION"

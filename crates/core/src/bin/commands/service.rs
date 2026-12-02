@@ -152,14 +152,33 @@ pub enum ServiceCommand {
 }
 
 impl ServiceCommand {
+    /// Whether this service subcommand reads node `ConfigPaths` directories.
+    /// Subcommands that return `false` (notably `Install`, which may run as
+    /// root via `sudo`) must never eagerly call `ConfigPathsArgs::build`, which
+    /// creates node data directories under `umask(0o077)`.
+    pub(crate) fn needs_config_paths(&self) -> bool {
+        matches!(
+            self,
+            ServiceCommand::Status { .. }
+                | ServiceCommand::Disable { .. }
+                | ServiceCommand::Enable { .. }
+                | ServiceCommand::Report(_)
+        )
+    }
+
     pub fn run(
         &self,
         version: &str,
         git_commit: &str,
         git_dirty: &str,
         build_timestamp: &str,
-        config_dirs: Arc<ConfigPaths>,
+        build_config_dirs: impl FnOnce() -> Result<Arc<ConfigPaths>>,
     ) -> Result<()> {
+        let config_dirs = if self.needs_config_paths() {
+            Some(build_config_dirs()?)
+        } else {
+            None
+        };
         match self {
             ServiceCommand::Install { system, no_linger } => install_service(*system, *no_linger),
             ServiceCommand::Uninstall {
@@ -167,17 +186,36 @@ impl ServiceCommand {
                 purge,
                 keep_data,
             } => uninstall_service(*system, *purge, *keep_data),
-            ServiceCommand::Status { system } => service_status_reporting(*system, &config_dirs),
+            ServiceCommand::Status { system } => service_status_reporting(
+                *system,
+                config_dirs
+                    .as_ref()
+                    .expect("Status requires ConfigPaths per needs_config_paths"),
+            ),
             ServiceCommand::Start { system } => start_service(*system),
             ServiceCommand::Stop { system } => stop_service(*system),
             ServiceCommand::Restart { system } => restart_service(*system),
-            ServiceCommand::Disable { system } => disable_daemon(*system, &config_dirs),
-            ServiceCommand::Enable { system } => enable_daemon(*system, &config_dirs),
+            ServiceCommand::Disable { system } => disable_daemon(
+                *system,
+                config_dirs
+                    .as_ref()
+                    .expect("Disable requires ConfigPaths per needs_config_paths"),
+            ),
+            ServiceCommand::Enable { system } => enable_daemon(
+                *system,
+                config_dirs
+                    .as_ref()
+                    .expect("Enable requires ConfigPaths per needs_config_paths"),
+            ),
             ServiceCommand::Doctor { system } => service_doctor(*system),
             ServiceCommand::Logs { err } => service_logs(*err),
-            ServiceCommand::Report(cmd) => {
-                cmd.run(version, git_commit, git_dirty, build_timestamp, config_dirs)
-            }
+            ServiceCommand::Report(cmd) => cmd.run(
+                version,
+                git_commit,
+                git_dirty,
+                build_timestamp,
+                config_dirs.expect("Report requires ConfigPaths per needs_config_paths"),
+            ),
             ServiceCommand::UrlHandler(cmd) => cmd.run(),
             ServiceCommand::RunWrapper => run_wrapper(version),
         }
@@ -547,6 +585,11 @@ pub use linux::generate_system_service_file;
 pub use linux::generate_user_service_file;
 #[cfg(target_os = "linux")]
 pub use linux::stop_and_remove_service;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{
+    SYSTEM_UNIT_FILE_MODE, copy_regular_file_nofollow, ensure_regular_file_readable_for_euid,
+    write_regular_file_nofollow,
+};
 
 #[cfg(target_os = "macos")]
 pub use macos::generate_wrapper_script;
@@ -620,6 +663,21 @@ fn service_logs(_error_only: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `OOMPolicy=continue` must sit inside `[Service]` (not `[Unit]` or
+    /// `[Install]`, where systemd would ignore it).
+    #[cfg(target_os = "linux")]
+    fn assert_oom_policy_in_service_section(unit: &str) {
+        let service_start = unit.find("\n[Service]\n").expect("[Service] section");
+        let install_start = unit.find("\n[Install]\n").expect("[Install] section");
+        let pos = unit
+            .find("\nOOMPolicy=continue\n")
+            .expect("unit must contain OOMPolicy=continue");
+        assert!(
+            service_start < pos && pos < install_start,
+            "OOMPolicy=continue must be inside [Service]"
+        );
+    }
 
     /// Regression guard for the service.rs submodule split: it dropped
     /// `spawn_first_run_dashboard_opener` entirely (only the call site
@@ -1592,6 +1650,7 @@ mod tests {
         assert!(service_content.contains("LimitNOFILE=65536"));
         assert!(service_content.contains("MemoryMax=2G"));
         assert!(service_content.contains("CPUQuota=200%"));
+        assert_oom_policy_in_service_section(&service_content);
 
         // Verify restart configuration (always restart for auto-update support)
         assert!(service_content.contains("Restart=always"));
@@ -1729,6 +1788,7 @@ mod tests {
 
         // Verify it still has all the standard settings
         assert!(service_content.contains("Restart=always"));
+        assert_oom_policy_in_service_section(&service_content);
         assert!(service_content.contains("StartLimitBurst=5"));
         assert!(service_content.contains("StartLimitIntervalSec=120"));
         // StartLimitBurst/IntervalSec [Unit] placement is asserted by #4570's linux.rs
@@ -4266,15 +4326,38 @@ echo "RC=$?"
         });
         let backup = crate::commands::update::binary_backup_path(&exe);
         std::fs::write(&backup, b"previous").unwrap();
-        restore_binary_after_stop(&exe, tmp.path());
+        restore_binary_after_stop(&exe, tmp.path(), None);
         assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
         assert!(!backup.exists());
 
         // Binary in place (the stop came before or after the renames): keep it.
         std::fs::write(&backup, b"older").unwrap();
-        restore_binary_after_stop(&exe, tmp.path());
+        restore_binary_after_stop(&exe, tmp.path(), None);
         assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
         assert_eq!(std::fs::read(&backup).unwrap(), b"older");
+
+        // When a stale rotated backup AND a newer primary freenet.old coexist,
+        // matching `expected_before` restores the exact pre-update binary even
+        // if timestamps are older or equal.
+        std::fs::remove_file(&exe).unwrap();
+        let rotated = tmp.path().join("freenet.old.4242");
+        std::fs::write(&rotated, b"stale-rotated-v1").unwrap();
+        std::fs::write(&backup, b"current-v2-before-stop").unwrap();
+        filetime::set_file_mtime(&backup, filetime::FileTime::from_unix_time(1000, 0)).unwrap();
+        filetime::set_file_mtime(&rotated, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
+        let v2_hash = blake3::hash(b"current-v2-before-stop");
+        restore_binary_after_stop(&exe, tmp.path(), Some(v2_hash));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"current-v2-before-stop");
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"stale-rotated-v1");
+
+        // Without a hash, newest mtime wins (and rotated wins on equal mtime).
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::write(&backup, b"older-primary").unwrap();
+        filetime::set_file_mtime(&backup, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
+        restore_binary_after_stop(&exe, tmp.path(), None);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"stale-rotated-v1");
+        assert!(!rotated.exists());
     }
 
     #[test]
@@ -5450,5 +5533,34 @@ echo "RC=$?"
             "graceful child must be gone after SIGTERM"
         );
         child.wait().ok();
+    }
+
+    #[test]
+    fn service_command_needs_config_paths_matches_variants() {
+        assert!(
+            !ServiceCommand::Install {
+                system: true,
+                no_linger: false,
+            }
+            .needs_config_paths()
+        );
+        assert!(
+            !ServiceCommand::Uninstall {
+                system: true,
+                purge: false,
+                keep_data: true,
+            }
+            .needs_config_paths()
+        );
+        assert!(!ServiceCommand::Start { system: false }.needs_config_paths());
+        assert!(!ServiceCommand::Stop { system: false }.needs_config_paths());
+        assert!(!ServiceCommand::Restart { system: false }.needs_config_paths());
+        assert!(!ServiceCommand::Doctor { system: true }.needs_config_paths());
+        assert!(!ServiceCommand::Logs { err: false }.needs_config_paths());
+        assert!(!ServiceCommand::RunWrapper.needs_config_paths());
+
+        assert!(ServiceCommand::Status { system: false }.needs_config_paths());
+        assert!(ServiceCommand::Disable { system: false }.needs_config_paths());
+        assert!(ServiceCommand::Enable { system: false }.needs_config_paths());
     }
 }

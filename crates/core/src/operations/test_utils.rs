@@ -101,6 +101,7 @@ impl NetworkBridge for MockNetworkBridge {
         stream_id: crate::transport::StreamId,
         data: bytes::Bytes,
         _metadata: Option<bytes::Bytes>,
+        _stream_kind: crate::node::OutboundStreamKind,
     ) -> ConnResult<()> {
         self.sent_streams
             .lock()
@@ -115,6 +116,7 @@ impl NetworkBridge for MockNetworkBridge {
         _outbound_stream_id: crate::transport::StreamId,
         _inbound_handle: crate::transport::IncomingStream,
         _metadata: Option<bytes::Bytes>,
+        _stream_kind: crate::node::OutboundStreamKind,
     ) -> ConnResult<()> {
         // Mock implementation - just succeed without doing anything
         Ok(())

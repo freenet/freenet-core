@@ -6,6 +6,7 @@ pub(crate) mod delegate_interest;
 mod delegate_store;
 pub(crate) mod delegate_subscriptions;
 pub(crate) mod engine;
+pub use engine::compile_worker::metrics::CompileTelemetry;
 mod error;
 mod guest_mem;
 pub(crate) mod mock_state_storage;
@@ -20,6 +21,9 @@ mod secrets_store;
 // chmod-ed afterwards), and the conformance focus salt needs it too. Widening the
 // whole module for one helper would expose the secrets store's internals crate-wide
 // for convenience.
+#[cfg(test)]
+pub(crate) use secrets_store::read_failures::FailureKind;
+pub(crate) use secrets_store::read_failures::{SECRET_READ_FAILURES, SecretReadFailures};
 pub(crate) use secrets_store::sweep::create_owner_only;
 pub(crate) mod simulation_runtime;
 mod state_store;
@@ -27,9 +31,10 @@ mod state_store;
 pub(crate) mod tests;
 
 pub(crate) use contract::{
-    ContractRuntimeBridge, ContractRuntimeInterface, ContractStoreBridge, classify_result,
+    ContractRuntimeBridge, ContractRuntimeInterface, ContractStoreBridge, classify_compile_result,
+    classify_result,
 };
-pub use contract_store::{ContractStore, SharedCodeCache, SharedContractIndex};
+pub use contract_store::{ContractStore, SharedCodeCache, SharedContractIndex, new_code_cache};
 #[cfg(test)]
 pub(crate) use delegate::DelegateExecError;
 pub(crate) use delegate::DelegateRuntimeInterface;
@@ -62,6 +67,7 @@ pub struct SharedStores {
 
 impl SharedStores {
     /// Build one set of shared handles, each byte cache bounded by `max_size`.
+    #[allow(dead_code)]
     pub fn new(max_size: u64) -> Self {
         Self {
             contract_index: SharedContractIndex::default(),
@@ -71,7 +77,21 @@ impl SharedStores {
             clean_delegate_tmp_records: false,
         }
     }
+
+    /// Build one set of shared handles reusing an existing contract-code cache
+    /// (shared with `OpManager` for #5707 code-hash-first lookups so the node
+    /// keeps a single `SOURCE_CODE_CACHE_MAX_BYTES` contract-code cache).
+    pub fn with_contract_code(max_size: u64, contract_code: SharedCodeCache) -> Self {
+        Self {
+            contract_index: SharedContractIndex::default(),
+            contract_code,
+            delegate_index: SharedDelegateIndex::default(),
+            delegate_code: delegate_store::new_code_cache(max_size),
+            clean_delegate_tmp_records: false,
+        }
+    }
 }
+pub(crate) use engine::compile_limits::MAX_MODULE_BYTES;
 pub(crate) use engine::{BackendEngine, DELEGATE_STORE_ARENA_BYTES};
 pub(crate) use error::{
     ContractError, DELEGATE_HOSTED_RUN_WITHOUT_USER, DELEGATE_PARAMS_MISMATCH,

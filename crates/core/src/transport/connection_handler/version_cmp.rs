@@ -108,18 +108,11 @@ pub(super) fn encode_version(version: (u8, u8, u16)) -> [u8; 8] {
     encode_version_from(PROTOC_VERSION, version)
 }
 
-fn encode_version_from(base: [u8; 8], (major, minor, patch): (u8, u8, u16)) -> [u8; 8] {
-    if base[7] == FORMAT_CROSS_SERIES {
-        let floor = parse_version_bytes(&base)
-            .min_compatible
-            .expect("format 2 always carries a floor");
-        return encode_wire((major, minor, patch), floor);
-    }
-    let mut bytes = base;
-    bytes[1] = major;
-    bytes[2] = minor;
-    bytes[3..5].copy_from_slice(&patch.to_be_bytes());
-    bytes
+fn encode_version_from(base: [u8; 8], version: (u8, u8, u16)) -> [u8; 8] {
+    let floor = parse_version_bytes(&base)
+        .min_compatible
+        .expect("new-format base always carries a floor");
+    encode_wire(version, floor)
 }
 
 /// Parse "X.Y.Z" or "X.Y.Z-prerelease" into (major, minor, patch as u16).
@@ -149,6 +142,31 @@ const fn parse_semver(version: &str) -> (u8, u8, u16) {
         i += 1;
     }
     (major, minor, patch)
+}
+
+/// [`parse_semver`] for text a remote peer sent: `None` when a component does
+/// not fit the wire width (`u8.u8.u16`) instead of overflowing (a debug
+/// panic, or a silent wrap in release) or truncating ("256.0.0" reading as
+/// 0.0.0). Callers must treat `None` as "not newer than us".
+fn try_parse_semver(version: &str) -> Option<(u8, u8, u16)> {
+    let mut parts = [0u32; 3];
+    let mut state = 0usize;
+    for c in version.bytes() {
+        if c == b'.' {
+            state += 1;
+        } else if c.is_ascii_digit() {
+            if let Some(part) = parts.get_mut(state) {
+                *part = part.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
+            }
+        } else {
+            break; // Pre-release suffix.
+        }
+    }
+    Some((
+        u8::try_from(parts[0]).ok()?,
+        u8::try_from(parts[1]).ok()?,
+        u16::try_from(parts[2]).ok()?,
+    ))
 }
 
 /// Parse 8 version bytes. Detects old (byte[7]==0) vs new (byte[0]==0xFF, byte[7]!=0).
@@ -305,7 +323,10 @@ pub(super) fn old_peer_rejection_means_we_must_update(
     local: &[u8; 8],
 ) -> bool {
     let local_info = parse_version_bytes(local);
-    let (rmaj, rmin, rpatch) = parse_semver(remote_version_str);
+    // An unrepresentable remote version cannot be shown to be newer than us.
+    let Some((rmaj, rmin, rpatch)) = try_parse_semver(remote_version_str) else {
+        return false;
+    };
 
     if let Some(local_min) = local_info.min_compatible {
         // If remote < our min, we don't care about their rejection
@@ -526,15 +547,17 @@ mod tests {
     #[test]
     fn encode_version_keeps_min_compatible_and_round_trips() {
         let ours = parse_version_bytes(&PROTOC_VERSION);
-        let older = parse_version_bytes(&encode_version((0, 2, 148)));
-        assert_eq!(older.version, (0, 2, 148));
-        assert_eq!(older.min_compatible, ours.min_compatible);
+        let at_floor = parse_version_bytes(&encode_version(OWN_FLOOR));
+        assert_eq!(at_floor.version, OWN_FLOOR);
+        assert_eq!(at_floor.min_compatible, ours.min_compatible);
         assert_eq!(encode_version(ours.version), PROTOC_VERSION);
+        let high_patch = (OWN_VERSION.0, OWN_VERSION.1, OWN_VERSION.2.max(300));
+        let encoded_high = parse_version_bytes(&encode_version(high_patch));
         assert_eq!(
-            parse_version_bytes(&encode_version((0, 2, 300))).version,
-            (0, 2, 300),
+            encoded_high.version, high_patch,
             "a patch above 255 uses both bytes"
         );
+        assert_eq!(encoded_high.min_compatible, ours.min_compatible);
     }
 
     #[test]
@@ -553,9 +576,15 @@ mod tests {
             PROTOC_VERSION[0], NEW_FORMAT_MARKER,
             "byte 0 must be 0xFF marker"
         );
+        let expected_format = if (OWN_VERSION.0, OWN_VERSION.1) == (OWN_FLOOR.0, OWN_FLOOR.1) {
+            FORMAT_VERSION
+        } else {
+            FORMAT_CROSS_SERIES
+        };
         assert_eq!(
-            PROTOC_VERSION[7], FORMAT_VERSION,
-            "byte 7 must be format version"
+            PROTOC_VERSION[7], expected_format,
+            "byte 7 must match the series relationship between OWN_VERSION ({OWN_VERSION:?}) \
+             and OWN_FLOOR ({OWN_FLOOR:?})"
         );
     }
 
@@ -649,9 +678,55 @@ mod tests {
         );
     }
 
+    /// 0.2.156 and earlier cannot decode cross-series wire format 2
+    /// (`FORMAT_2_BRIDGE_MIN_FLOOR = 0.2.157`). Once the floor was raised to
+    /// 0.2.157 in preparation for 1.0.0, pin that it does not silently regress
+    /// below the bridge release while still on 0.2.x.
+    #[test]
+    fn shipped_floor_refuses_pre_format_2_bridge_releases() {
+        let floor = parse_version_bytes(&PROTOC_VERSION)
+            .min_compatible
+            .expect("PROTOC_VERSION always carries a floor");
+        assert!(
+            ver_ge(floor, version_floor::FORMAT_2_BRIDGE_MIN_FLOOR),
+            "shipped floor {floor:?} regressed below FORMAT_2_BRIDGE_MIN_FLOOR {:?}",
+            version_floor::FORMAT_2_BRIDGE_MIN_FLOOR
+        );
+        let pre_bridge = encode_new_format("0.2.156", "0.2.122");
+        assert!(
+            is_compatible(&PROTOC_VERSION, &pre_bridge).is_err(),
+            "pre-bridge 0.2.156 must be refused by floor {MIN_COMPATIBLE_VERSION}"
+        );
+        assert!(
+            remote_requires_newer_than_us(&pre_bridge, &PROTOC_VERSION),
+            "a refused 0.2.156 peer must learn it is below our floor"
+        );
+        assert!(
+            !frozen_legacy::is_compatible(&pre_bridge, &PROTOC_VERSION),
+            "0.2.156's frozen parser must reject our handshake bytes"
+        );
+        assert!(
+            frozen_legacy::requires_newer(&pre_bridge, &PROTOC_VERSION),
+            "0.2.156's frozen parser must trigger its update path"
+        );
+    }
+
     /// parse_semver with adversarial/malformed input.
     #[test]
     fn test_parse_semver_malformed() {
+        assert_eq!(try_parse_semver("0.2.164"), Some((0, 2, 164)));
+        assert_eq!(try_parse_semver("1.2.3-rc.1+b5"), Some((1, 2, 3)));
+        assert_eq!(try_parse_semver("0.2.65535"), Some((0, 2, 65535)));
+        for unrepresentable in ["0.2.70000", "256.0.0", "0.256.0", "99999999999.0.0"] {
+            assert_eq!(try_parse_semver(unrepresentable), None, "{unrepresentable}");
+        }
+        // Peer-supplied text that overflows must fail safe: not "newer".
+        let local = encode_new_format("0.1.153", "0.1.150");
+        assert!(!old_peer_rejection_means_we_must_update(
+            "0.2.70000",
+            &local
+        ));
+        assert!(!old_peer_rejection_means_we_must_update("256.0.0", &local));
         // Empty string
         assert_eq!(parse_semver(""), (0, 0, 0));
         // Missing patch
@@ -763,7 +838,9 @@ mod tests {
         }
     }
 
-    /// Same-series floors keep emitting today's exact bytes (format 1).
+    /// Same-series floors keep emitting today's exact bytes (format 1), and
+    /// `PROTOC_VERSION` selects format 1 or 2 strictly by whether `OWN_FLOOR`
+    /// shares `OWN_VERSION`'s major.minor series.
     #[test]
     fn same_series_floor_bytes_are_frozen() {
         assert_eq!(
@@ -774,9 +851,14 @@ mod tests {
             encode_new_format("0.2.300", "0.2.256"),
             [0xFF, 0, 2, 1, 44, 1, 0, 1]
         );
+        let expected_format = if (OWN_VERSION.0, OWN_VERSION.1) == (OWN_FLOOR.0, OWN_FLOOR.1) {
+            FORMAT_VERSION
+        } else {
+            FORMAT_CROSS_SERIES
+        };
         assert_eq!(
-            PROTOC_VERSION[7], 1,
-            "this release must not change the wire format"
+            PROTOC_VERSION[7], expected_format,
+            "same-series builds must stay on format 1; cross-series builds must use format 2"
         );
     }
 
@@ -853,6 +935,54 @@ mod tests {
         assert!(check_floor((0, 200, 60000), (0, 200, 59999)).is_ok());
     }
 
+    /// `build.rs` uses `check_build_floor` so a cross-series build (such as
+    /// `1.0.0`) cannot ship with a floor below `0.2.157`, the first release
+    /// that decodes wire format 2.
+    #[test]
+    fn check_build_floor_boundaries() {
+        use version_floor::{FORMAT_2_BRIDGE_MIN_FLOOR, check_build_floor};
+
+        assert_eq!(FORMAT_2_BRIDGE_MIN_FLOOR, (0, 2, 157));
+        // Same-series builds below the bridge stay valid (they emit format 1).
+        assert!(check_build_floor((0, 2, 170), (0, 2, 122)).is_ok());
+        assert!(check_build_floor((0, 2, 156), (0, 2, 122)).is_ok());
+        assert!(check_build_floor((1, 0, 0), (1, 0, 0)).is_ok());
+        // Cross-series builds below 0.2.157 are rejected.
+        let err = check_build_floor((1, 0, 0), (0, 2, 122)).unwrap_err();
+        assert!(err.contains("0.2.157"), "unexpected error: {err}");
+        assert!(check_build_floor((1, 0, 0), (0, 2, 156)).is_err());
+        assert!(check_build_floor((0, 3, 0), (0, 2, 156)).is_err());
+        assert!(check_build_floor((1, 0, 0), (0, 1, 200)).is_err());
+        assert!(check_build_floor((1, 0, 0), (0, 1, 255)).is_err());
+        // Cross-series builds at or above 0.2.157 are accepted when representable.
+        assert!(check_build_floor((1, 0, 0), (0, 2, 157)).is_ok());
+        assert!(check_build_floor((1, 0, 0), (0, 2, 255)).is_ok());
+        assert!(check_build_floor((1, 0, 0), (0, 3, 0)).is_ok());
+        assert!(check_build_floor((0, 3, 0), (0, 2, 157)).is_ok());
+        assert!(check_build_floor((2, 0, 0), (1, 0, 0)).is_ok());
+        // Wire-format representability errors still propagate with their own messages.
+        assert!(
+            check_build_floor((1, 0, 0), (1, 0, 1))
+                .unwrap_err()
+                .contains("must not exceed")
+        );
+        assert!(
+            check_build_floor((1, 0, 0), (0, 2, 256))
+                .unwrap_err()
+                .contains("patch < 256")
+        );
+        assert!(
+            check_build_floor((1, 0, 0), (0, 64, 0))
+                .unwrap_err()
+                .contains("minor < 64")
+        );
+        assert!(
+            check_build_floor((2, 0, 0), (0, 2, 157))
+                .unwrap_err()
+                .contains("at most one below")
+        );
+    }
+
     /// A future format byte (3+) with the high bit set is read as format 1:
     /// a floor above any real patch, so today's binaries reject it as
     /// "requires newer" rather than accept it.
@@ -864,17 +994,61 @@ mod tests {
         assert!(remote_requires_newer_than_us(&local, &b));
     }
 
-    /// `encode_version` keeps the floor when the base bytes are format 2, and
-    /// rejects an override below the floor instead of emitting a bad floor.
+    /// `encode_version_from` preserves the floor across both format-1 and
+    /// format-2 bases, switches wire format automatically when crossing series,
+    /// and panics on out-of-range overrides instead of emitting invalid bytes.
     #[test]
     fn encode_version_preserves_cross_series_floor() {
-        let base = encode_wire((1, 0, 0), (0, 2, 158));
-        let b = encode_version_from(base, (0, 2, 160));
-        assert_eq!(parse_version_bytes(&b).version, (0, 2, 160));
-        assert_eq!(parse_version_bytes(&b).min_compatible, Some((0, 2, 158)));
-        let at = encode_version_from(base, (0, 2, 158));
-        assert_eq!(parse_version_bytes(&at).min_compatible, Some((0, 2, 158)));
-        assert!(std::panic::catch_unwind(|| encode_version_from(base, (0, 2, 157))).is_err());
+        let base_v2 = encode_wire((1, 0, 0), (0, 2, 158));
+        let same_as_floor = encode_version_from(base_v2, (0, 2, 160));
+        assert_eq!(same_as_floor[7], FORMAT_VERSION);
+        assert_eq!(parse_version_bytes(&same_as_floor).version, (0, 2, 160));
+        assert_eq!(
+            parse_version_bytes(&same_as_floor).min_compatible,
+            Some((0, 2, 158))
+        );
+        let at_floor = encode_version_from(base_v2, (0, 2, 158));
+        assert_eq!(at_floor[7], FORMAT_VERSION);
+        assert_eq!(
+            parse_version_bytes(&at_floor).min_compatible,
+            Some((0, 2, 158))
+        );
+        let higher_v2 = encode_version_from(base_v2, (1, 0, 5));
+        assert_eq!(higher_v2[7], FORMAT_CROSS_SERIES);
+        assert_eq!(parse_version_bytes(&higher_v2).version, (1, 0, 5));
+        assert_eq!(
+            parse_version_bytes(&higher_v2).min_compatible,
+            Some((0, 2, 158))
+        );
+        // Below floor or two majors above floor must panic.
+        assert!(std::panic::catch_unwind(|| encode_version_from(base_v2, (0, 2, 157))).is_err());
+        assert!(std::panic::catch_unwind(|| encode_version_from(base_v2, (2, 0, 0))).is_err());
+
+        // Format-1 base must also validate via `check_floor` and switch to
+        // format 2 when the requested version is in a newer series.
+        let base_v1 = encode_wire((0, 2, 170), (0, 2, 122));
+        let same_series = encode_version_from(base_v1, (0, 2, 150));
+        assert_eq!(same_series[7], FORMAT_VERSION);
+        assert_eq!(parse_version_bytes(&same_series).version, (0, 2, 150));
+        assert_eq!(
+            parse_version_bytes(&same_series).min_compatible,
+            Some((0, 2, 122))
+        );
+        let promoted = encode_version_from(base_v1, (1, 0, 0));
+        assert_eq!(promoted[7], FORMAT_CROSS_SERIES);
+        assert_eq!(parse_version_bytes(&promoted).version, (1, 0, 0));
+        assert_eq!(
+            parse_version_bytes(&promoted).min_compatible,
+            Some((0, 2, 122))
+        );
+        assert!(std::panic::catch_unwind(|| encode_version_from(base_v1, (0, 2, 121))).is_err());
+        assert!(std::panic::catch_unwind(|| encode_version_from(base_v1, (2, 0, 0))).is_err());
+
+        // A format-1 base whose floor patch >= 256 cannot cross series.
+        let high_patch_floor = encode_wire((0, 2, 300), (0, 2, 256));
+        assert!(
+            std::panic::catch_unwind(|| encode_version_from(high_patch_floor, (1, 0, 0))).is_err()
+        );
     }
 
     /// Legacy format 1 and bridge format 2 interoperate in every direction
@@ -1384,11 +1558,11 @@ async fn test_try_send_nat_traversal_never_blocks_when_full() {
 
 #[test]
 fn test_gateway_connection_rate_limiter() {
-    use super::{
-        GW_RAMP_PHASE1_DURATION, GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_DURATION, GW_RAMP_PHASE2_RATE,
-        GatewayConnectionRateLimiter,
-    };
+    use super::GatewayConnectionRateLimiter;
     use crate::simulation::VirtualTime;
+    use crate::transport::ramp::{
+        GW_RAMP_PHASE1_DURATION, GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_DURATION, GW_RAMP_PHASE2_RATE,
+    };
     use std::time::Duration;
 
     let time = VirtualTime::new();
@@ -1465,8 +1639,9 @@ fn test_gateway_connection_rate_limiter() {
 /// real-driven half, pure-real fails the virtual-driven half.
 #[test]
 fn test_gateway_rate_limiter_admission_clock_is_max_of_real_and_virtual() {
-    use super::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE, GatewayConnectionRateLimiter};
+    use super::GatewayConnectionRateLimiter;
     use crate::simulation::VirtualTime;
+    use crate::transport::ramp::{GW_RAMP_PHASE1_RATE, GW_RAMP_PHASE2_RATE};
     use std::time::Duration;
 
     // Drives the ramp through phase 1 -> reset -> phase 2 by advancing only the

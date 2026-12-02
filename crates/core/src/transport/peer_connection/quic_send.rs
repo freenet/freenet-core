@@ -40,8 +40,8 @@ use crate::transport::quic::upgrade::data_route::DataRoute;
 use crate::transport::sent_packet_tracker::SentPacketTracker;
 use crate::transport::token_bucket::TokenBucket;
 use crate::transport::{
-    IncomingStream, Socket, StreamProgressObserver, StreamSendOutcome, TransferStats,
-    TransportError,
+    IncomingStream, Socket, StreamDeliveryCallback, StreamProgressObserver, StreamSendOutcome,
+    TransferStats, TransportError,
 };
 
 /// What `send_stream` and `pipe_stream` take of a connection, to start one on the
@@ -311,11 +311,19 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
 ) -> OutboundStreamResult {
     let bytes = data.len() as u64;
     let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
-    let outcome = route
-        .path()
-        .send_short_bounded(route.clock(), SendDeadlines::short(bytes), &data)
-        .await;
-    route.note(|| format!("sent a large short on the path: {outcome:?}"));
+    let mut attempt = 0;
+    let outcome = loop {
+        let outcome = route
+            .path()
+            .send_short_bounded(route.clock(), SendDeadlines::short(bytes), &data)
+            .await;
+        route.note(|| format!("sent a large short on the path: {outcome:?}"));
+        if !route.path().retry_not_opened(&outcome, attempt) {
+            break outcome;
+        }
+        attempt += 1;
+    };
+    route.path().note_retry_outcome(&outcome, attempt);
     match route.path().settle(
         SendKind::LargeShort,
         &outcome,
@@ -337,6 +345,7 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
 
 /// A Stream on the path, in the shape of `send_stream`. `completion_tx` is told
 /// how it ended, or goes with the message to UDP.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_stream_on_path<S: Socket, T: TimeSource>(
     route: DataRoute,
     stream_id: StreamId,
@@ -345,6 +354,8 @@ pub(super) async fn send_stream_on_path<S: Socket, T: TimeSource>(
     completion_tx: Option<oneshot::Sender<StreamSendOutcome>>,
     progress: Option<Arc<dyn StreamProgressObserver>>,
     udp: UdpStreamSender<S, T>,
+    allow_zstd: bool,
+    on_delivered: Option<StreamDeliveryCallback>,
 ) -> OutboundStreamResult {
     let (remote_addr, time_source) = (udp.remote_addr, udp.time_source.clone());
     send_stream_with(
@@ -357,6 +368,8 @@ pub(super) async fn send_stream_on_path<S: Socket, T: TimeSource>(
         Some(Box::new(udp)),
         remote_addr,
         time_source,
+        allow_zstd,
+        on_delivered,
     )
     .await
 }
@@ -373,28 +386,69 @@ pub(super) async fn send_stream_with<T: TimeSource>(
     udp: Option<Box<dyn UdpStreams>>,
     remote_addr: SocketAddr,
     time_source: T,
+    allow_zstd: bool,
+    on_delivered: Option<StreamDeliveryCallback>,
 ) -> OutboundStreamResult {
     let bytes = data.len() as u64;
-    let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
-    let outcome = route
-        .path()
-        .send_stream_bounded(
-            route.clock(),
-            route.path().stream_deadlines(bytes),
-            stream_id,
-            metadata.as_deref(),
-            data.clone(),
-            progress.as_deref(),
-        )
-        .await;
-    route.note(|| format!("sent a stream on the path: {outcome:?}"));
+    let compressed_wire = if allow_zstd {
+        crate::transport::wire_compression::try_compress_stream_payload_async(data.clone()).await
+    } else {
+        None
+    };
+    let wire_bytes = compressed_wire
+        .as_ref()
+        .map_or(bytes, |buf| buf.len() as u64);
+    let transfer = PathTransfer::start(stream_id, remote_addr, wire_bytes, time_source);
+    let mut attempt = 0;
+    let outcome = loop {
+        let outcome = if let Some(ref zstd_payload) = compressed_wire {
+            route
+                .path()
+                .send_stream_zstd_bounded(
+                    route.clock(),
+                    route.path().stream_deadlines(wire_bytes),
+                    stream_id,
+                    metadata.as_deref(),
+                    zstd_payload.clone(),
+                    progress.as_deref(),
+                )
+                .await
+        } else {
+            route
+                .path()
+                .send_stream_bounded(
+                    route.clock(),
+                    route.path().stream_deadlines(bytes),
+                    stream_id,
+                    metadata.as_deref(),
+                    data.clone(),
+                    progress.as_deref(),
+                )
+                .await
+        };
+        route.note(|| format!("sent a stream on the path: {outcome:?}"));
+        if !route.path().retry_not_opened(&outcome, attempt) {
+            break outcome;
+        }
+        attempt += 1;
+    };
+    route.path().note_retry_outcome(&outcome, attempt);
     match route
         .path()
         .settle(SendKind::Stream, &outcome, false, route.clock().now_nanos())
     {
         NextStep::Done => {
             complete(completion_tx, stream_send_outcome(&outcome));
-            transfer.completed()
+            let result = transfer.completed();
+            // Only invoke the delivery callback when the peer acknowledged the
+            // full stream (`BoundedSend::Sent`), matching `StreamSendOutcome::Delivered`
+            // and excluding `MaybeDelivered` where quinn may still have held bytes unsent.
+            if matches!(outcome, BoundedSend::Sent) {
+                if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                    cb(stats.bytes_transferred);
+                }
+            }
+            result
         }
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
@@ -402,6 +456,9 @@ pub(super) async fn send_stream_with<T: TimeSource>(
                     .send_stream(stream_id, data, metadata, completion_tx, progress)
                     .await;
                 charge_fallback_if_sent(&route, &outcome, bytes, &sent);
+                if let (Ok(stats), Some(cb)) = (&sent, on_delivered) {
+                    cb(stats.bytes_transferred);
+                }
                 sent
             }
             None => {
@@ -427,6 +484,7 @@ pub(super) async fn pipe_stream_on_path<S: Socket, T: TimeSource>(
     metadata: Option<Bytes>,
     progress: Option<Arc<dyn StreamProgressObserver>>,
     udp: UdpStreamSender<S, T>,
+    on_delivered: Option<StreamDeliveryCallback>,
 ) -> OutboundStreamResult {
     let (remote_addr, time_source) = (udp.remote_addr, udp.time_source.clone());
     pipe_stream_with(
@@ -438,6 +496,7 @@ pub(super) async fn pipe_stream_on_path<S: Socket, T: TimeSource>(
         Some(Box::new(udp)),
         remote_addr,
         time_source,
+        on_delivered,
     )
     .await
 }
@@ -453,11 +512,11 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     udp: Option<Box<dyn UdpStreams>>,
     remote_addr: SocketAddr,
     time_source: T,
+    on_delivered: Option<StreamDeliveryCallback>,
 ) -> OutboundStreamResult {
     let bytes = inbound_handle.total_bytes();
     let quic_fed = inbound_handle.is_quic_fed();
     let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
-    let mut source = WatchedSource::new(inbound_handle.chunks());
     // The source's own gap (5 s for a UDP-fed stream, the source path's gap
     // for a QUIC-fed one, whose chunks also end when its reader does), but no
     // longer than an estimate from below of what this path's receiver waits
@@ -470,36 +529,63 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     let source_gap = inbound_handle
         .fragment_gap_limit()
         .min(route.path().receiver_gap());
-    let deadlines = route
-        .path()
-        .stream_deadlines(bytes)
-        .with_source_gap(source_gap);
-    let outcome = route
-        .path()
-        .send_stream_chunks_bounded(
-            route.clock(),
-            deadlines,
-            stream_id,
-            bytes,
-            metadata.as_deref(),
-            &mut source,
-            progress.as_deref(),
-        )
-        .await;
-    route.note(|| format!("sent a pipe on the path: {outcome:?}"));
-    let stalled = source.stalled();
+    let mut attempt = 0;
+    let (outcome, stalled) = loop {
+        // Fresh reader per attempt: `send_stream_chunks_bounded` consumes
+        // chunk #1 before `open()`, so reusing `source` after
+        // `NotOpened(NoCredit)` would drop chunk #1 and truncate the stream.
+        // `inbound_handle.chunks()` always starts fresh from fragment #1
+        // without reclaiming fragments.
+        let mut source = WatchedSource::new(inbound_handle.chunks());
+        let deadlines = route
+            .path()
+            .stream_deadlines(bytes)
+            .with_source_gap(source_gap);
+        let outcome = route
+            .path()
+            .send_stream_chunks_bounded(
+                route.clock(),
+                deadlines,
+                stream_id,
+                bytes,
+                metadata.as_deref(),
+                &mut source,
+                progress.as_deref(),
+            )
+            .await;
+        route.note(|| format!("sent a pipe on the path: {outcome:?}"));
+        if !route.path().retry_not_opened(&outcome, attempt) {
+            break (outcome, source.stalled());
+        }
+        attempt += 1;
+    };
+    route.path().note_retry_outcome(&outcome, attempt);
     let step = route
         .path()
         .settle(SendKind::Pipe, &outcome, stalled, route.clock().now_nanos());
     record_pipe_end(&route, quic_fed, &outcome, stalled, step);
     match step {
-        NextStep::Done => transfer.completed(),
+        NextStep::Done => {
+            let result = transfer.completed();
+            // Only invoke the delivery callback when the peer acknowledged the
+            // piped stream (`BoundedSend::Sent`), matching `PipeEnd::Sent` and
+            // excluding `MaybeDelivered`.
+            if matches!(outcome, BoundedSend::Sent) {
+                if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                    cb(stats.bytes_transferred);
+                }
+            }
+            result
+        }
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
                 let sent = udp
                     .pipe_stream(stream_id, inbound_handle, metadata, progress)
                     .await;
                 charge_fallback_if_sent(&route, &outcome, bytes, &sent);
+                if let (Ok(stats), Some(cb)) = (&sent, on_delivered) {
+                    cb(stats.bytes_transferred);
+                }
                 sent
             }
             None => transfer.failed(&outcome),

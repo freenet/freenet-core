@@ -440,7 +440,7 @@ pub struct SubscribeHintMsg {
 ///
 /// This protocol allows neighbors to inform each other which contracts they are hosting,
 /// enabling UPDATE forwarding to hosts who may not be explicitly subscribed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
 pub enum NeighborHostingMessage {
     /// Announce changes to our hosted contracts.
@@ -458,6 +458,22 @@ pub enum NeighborHostingMessage {
     HostingStateRequest,
     /// Response with the neighbor's full hosting state.
     HostingStateResponse { contracts: Vec<ContractInstanceId> },
+    // ---------------------------------------------------------------------
+    // Digest-first NeighborHosting anti-entropy (#5157).
+    //
+    // APPENDED at the end: bincode encodes enum variants by positional index,
+    // so inserting anywhere above would renumber existing variants and break
+    // wire compatibility with older peers. Pinned by
+    // `neighbor_hosting_message_wire_variant_indices_are_frozen`.
+    // ---------------------------------------------------------------------
+    /// Digest-first anti-entropy check: carries the requester's XOR digest and
+    /// count of its cached view of the responder's hosted set. Responder
+    /// replies `HostingStateUnchanged` on match or full `HostingStateResponse`
+    /// on mismatch. Gated by `ANTI_ENTROPY_DIGEST_MIN_VERSION`.
+    HostingStateDigestRequest { digest: u64, count: u32 },
+    /// Confirms the requester's cached view of our hosted set matches our
+    /// current `my_contracts` digest and count (no full snapshot needed).
+    HostingStateUnchanged,
 }
 
 /// Messages for the delta-based interest synchronization protocol.
@@ -581,6 +597,27 @@ pub enum InterestMessage {
         /// [`InterestMessage::Interests`]) whose summary bytes we need.
         hashes: Vec<u32>,
     },
+
+    // ---------------------------------------------------------------------
+    // Digest-first Interests heartbeat (#5157).
+    //
+    // APPENDED at the end; pinned by
+    // `interest_message_wire_variant_indices_are_frozen`. Gated by
+    // `ANTI_ENTROPY_DIGEST_MIN_VERSION`.
+    // ---------------------------------------------------------------------
+    /// Digest-first replacement for the periodic [`InterestMessage::Interests`]
+    /// heartbeat. Carries an order-independent XOR digest and count of the
+    /// sender's current interest hash set. When it matches the receiver's
+    /// cached hash view for this peer, the receiver refreshes TTLs and sends
+    /// its normal rotating `SummaryDigests` reply without transferring the
+    /// hash list; on mismatch or cold cache, the receiver replies with
+    /// [`InterestMessage::InterestsRequest`].
+    InterestsDigest { digest: u64, count: u32 },
+
+    /// Ask a peer for its full [`InterestMessage::Interests`] hash list after
+    /// an [`InterestMessage::InterestsDigest`] missed or did not match our
+    /// cached view of that peer.
+    InterestsRequest,
 }
 
 /// Which code path built an [`InterestMessage::Summaries`] — a NON-WIRE
@@ -1172,6 +1209,10 @@ impl Display for NodeEvent {
                     InterestMessage::SummaryRequest { hashes } => {
                         format!("SummaryRequest({} hashes)", hashes.len())
                     }
+                    InterestMessage::InterestsDigest { digest, count } => {
+                        format!("InterestsDigest(count={count}, digest={digest:#018x})")
+                    }
+                    InterestMessage::InterestsRequest => "InterestsRequest".to_string(),
                 };
                 write!(f, "SendInterestMessage (to: {target}, {msg_summary})")
             }
@@ -1387,6 +1428,122 @@ mod tests {
             6,
             "SummaryRequest must stay variant 6 (appended, #4965)"
         );
+        assert_eq!(
+            variant_index(&InterestMessage::InterestsDigest {
+                digest: 0x0123_4567_89ab_cdef,
+                count: 42,
+            }),
+            7,
+            "InterestsDigest must stay variant 7 (appended, #5157)"
+        );
+        assert_eq!(
+            variant_index(&InterestMessage::InterestsRequest),
+            8,
+            "InterestsRequest must stay variant 8 (appended, #5157)"
+        );
+
+        let digest_msg = InterestMessage::InterestsDigest {
+            digest: 0x0123_4567_89ab_cdef,
+            count: 42,
+        };
+        let digest_bytes = bincode::serialize(&digest_msg).expect("serialize InterestsDigest");
+        assert_eq!(
+            digest_bytes.len(),
+            16,
+            "InterestsDigest must encode to 16 wire bytes"
+        );
+        let decoded_digest: InterestMessage =
+            bincode::deserialize(&digest_bytes).expect("deserialize InterestsDigest");
+        assert!(
+            matches!(
+                decoded_digest,
+                InterestMessage::InterestsDigest {
+                    digest: 0x0123_4567_89ab_cdef,
+                    count: 42,
+                }
+            ),
+            "InterestsDigest round-trip mismatch: {decoded_digest:?}"
+        );
+
+        let req_bytes = bincode::serialize(&InterestMessage::InterestsRequest)
+            .expect("serialize InterestsRequest");
+        assert_eq!(
+            req_bytes.len(),
+            4,
+            "InterestsRequest must encode to 4 wire bytes"
+        );
+        let decoded_req: InterestMessage =
+            bincode::deserialize(&req_bytes).expect("deserialize InterestsRequest");
+        assert!(
+            matches!(decoded_req, InterestMessage::InterestsRequest),
+            "InterestsRequest round-trip mismatch: {decoded_req:?}"
+        );
+    }
+
+    #[test]
+    fn neighbor_hosting_message_wire_variant_indices_are_frozen() {
+        fn variant_index(msg: &NeighborHostingMessage) -> u32 {
+            let bytes = bincode::serialize(msg).expect("serialize NeighborHostingMessage");
+            u32::from_le_bytes(bytes[..4].try_into().expect("variant index prefix"))
+        }
+
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingAnnounce {
+                added: vec![],
+                removed: vec![],
+                is_response: false,
+            }),
+            0,
+            "HostingAnnounce must stay variant 0"
+        );
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingStateRequest),
+            1,
+            "HostingStateRequest must stay variant 1"
+        );
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingStateResponse { contracts: vec![] }),
+            2,
+            "HostingStateResponse must stay variant 2"
+        );
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingStateDigestRequest {
+                digest: 0xdead_beef_cafe_babe,
+                count: 100,
+            }),
+            3,
+            "HostingStateDigestRequest must stay variant 3 (appended, #5157)"
+        );
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingStateUnchanged),
+            4,
+            "HostingStateUnchanged must stay variant 4 (appended, #5157)"
+        );
+
+        let req = NeighborHostingMessage::HostingStateDigestRequest {
+            digest: 0x1122_3344_5566_7788,
+            count: 6_446,
+        };
+        let bytes = bincode::serialize(&req).expect("serialize digest request");
+        assert_eq!(
+            bytes.len(),
+            16,
+            "HostingStateDigestRequest is 16 wire bytes"
+        );
+        let decoded: NeighborHostingMessage =
+            bincode::deserialize(&bytes).expect("deserialize digest request");
+        assert_eq!(decoded, req);
+
+        let unchanged = NeighborHostingMessage::HostingStateUnchanged;
+        let unchanged_bytes = bincode::serialize(&unchanged).expect("serialize unchanged");
+        assert_eq!(
+            unchanged_bytes.len(),
+            4,
+            "HostingStateUnchanged is 4 wire bytes"
+        );
+        let decoded_unchanged: NeighborHostingMessage =
+            bincode::deserialize(&unchanged_bytes).expect("deserialize unchanged");
+        assert_eq!(decoded_unchanged, unchanged);
     }
 
     /// The hash-first variants must survive a bincode round trip intact —
@@ -1800,6 +1957,27 @@ mod tests {
             display.contains("ChangeInterests(+2 -1 hashes)"),
             "{display}"
         );
+
+        // InterestsDigest and InterestsRequest should render compactly
+        let digest_ev = NodeEvent::SendInterestMessage {
+            target: addr,
+            message: InterestMessage::InterestsDigest {
+                digest: 0x0000_0000_0000_00ff,
+                count: 17,
+            },
+        };
+        let display = format!("{digest_ev}");
+        assert!(
+            display.contains("InterestsDigest(count=17, digest=0x00000000000000ff)"),
+            "{display}"
+        );
+
+        let req_ev = NodeEvent::SendInterestMessage {
+            target: addr,
+            message: InterestMessage::InterestsRequest,
+        };
+        let display = format!("{req_ev}");
+        assert!(display.contains("InterestsRequest"), "{display}");
     }
 
     /// The #5052 emitter tag must cost NOTHING on the wire and must not change

@@ -1,13 +1,15 @@
 [package]
 name = "freenet"
-version = "0.2.164"
+version = "0.2.171"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 publish = true
 description = "Freenet core software"
 license-file = "LICENSE.md"
 repository = "https://github.com/freenet/freenet-core"
 readme = "README.md"
+# Test data for the compile-limit tests; not needed to build the crate.
+exclude = ["src/wasm_runtime/engine/reference_shapes.json"]
 
 [package.metadata.freenet]
 # Minimum compatible protocol version. Peers older than this are rejected at
@@ -15,11 +17,14 @@ readme = "README.md"
 # this value unchanged, and so does scripts/release.sh (#5833). The env var
 # FREENET_MIN_COMPATIBLE_VERSION overrides this at build time.
 #
-# 0.2.122: 0.2.120 and 0.2.121 cannot detect updates themselves (they parse
-# the raw "v"-prefixed release tag as semver and drop every update, #5221,
-# fixed in 0.2.122 by #5225). 0.2.122 is the first release after them. The
-# floor is a single threshold, so it also refuses every older release.
-min-compatible-version = "0.2.122"
+# 0.2.157: FORMAT_2_BRIDGE_MIN_FLOOR, the first release that decodes
+# cross-series wire format 2 (required before shipping 1.0.0 with a 0.2.x
+# floor). Fleet telemetry on 2026-12-01 confirmed 96.24% of active peers
+# (1,153 of 1,198) are already at or above 0.2.157. Because the floor is a
+# single threshold, it also refuses every older release (including 0.2.120 and
+# 0.2.121 from #5221, and all pre-0.2.151 releases without repaired
+# visited-peers bloom indices).
+min-compatible-version = "0.2.157"
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/freenet-{ target }.tar.gz"
@@ -105,15 +110,21 @@ tower-http = { workspace = true }
 ulid = { workspace = true }
 zeroize = { workspace = true }
 wasmtime = { workspace = true, optional = true }
+# Compiles run on a small dedicated pool (see `compile_pool`), so a module's
+# parallel compile cannot take every core or hold one function's compiler state
+# per core.
+rayon = { workspace = true, optional = true }
 # Always enabled (not gated on wasmtime-backend): debug-section rejection at
 # PUT time must run regardless of which WASM execution backend is compiled in.
 wasmparser = { workspace = true }
 xz2 = { workspace = true }
+zstd = { workspace = true }
 # `blocking` named explicitly (not just inherited via feature unification from
 # opentelemetry-http) because tracing::otel constructs reqwest::blocking::Client.
 reqwest = { workspace = true, features = ["blocking"] }
-# util::os_trust: opt-in OS trust store for `freenet service report` only (see
-# that module for why it is not the workspace-wide default).
+# util::os_trust: opt-in OS trust store for `freenet service report` and the
+# update/auto-update clients (see that module for why it is not the
+# workspace-wide default).
 rustls-native-certs = "0.8.4"
 # Already in the graph via reqwest; only RootCertStore is used, so no provider.
 # Keep it semver-compatible with reqwest's rustls: os_trust probes certificates
@@ -297,9 +308,13 @@ regex = { workspace = true }
 serial_test = { workspace = true }
 url = "2"
 tower = { version = "0.5", features = ["util"] }
-# Test-only HTTPS server for tests/tls_native_roots.rs. Already in the graph via
-# hyper-rustls; ring only, since default features would add aws-lc-rs.
+# Test-only HTTPS server for tests/tls_native_roots.rs and auto_update TLS
+# tests. Already in the graph via hyper-rustls; ring only, since default
+# features would add aws-lc-rs.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# Cross-platform tests for Windows setup_wizard::installer zip extraction and
+# signature/checksum verification (production dep stays Windows-only above).
+zip = { workspace = true }
 
 # CI-optimized benchmark suite (~5 min, deterministic)
 [[bench]]
@@ -356,7 +371,7 @@ nightly_tests = []
 # Enable with MALLOC_CONF="prof:true,lg_prof_sample:19" and send SIGUSR1 to dump heap profiles.
 jemalloc-prof = ["tikv-jemallocator/profiling", "dep:tikv-jemalloc-ctl"]
 # WASM runtime backend
-wasmtime-backend = ["dep:wasmtime"]
+wasmtime-backend = ["dep:wasmtime", "dep:rayon"]
 # Test builds only, never a release: `FREENET_TEST_QUIC_PANIC` injects a panic
 # in QUIC code, to exercise the Windows QUIC crash-loop breaker through the
 # real binary (transport/quic/panic_injection.rs, #6031).
@@ -408,3 +423,11 @@ wildcard_enum_match_arm = "warn"
 
 # Require `// SAFETY:` comments on every `unsafe` block.
 undocumented_unsafe_blocks = "deny"
+
+# Bumping rust-version from 1.85 to 1.95 (required by wasmtime 48 and
+# let-chains already used in this crate) activates Clippy's 1.87+
+# `manual_is_multiple_of` and 1.88+ let-chain `collapsible_if` suggestions on
+# ~400 pre-existing sites across Linux, macOS, and Windows targets. Allow both
+# stylistic lints here rather than churning unrelated code across the crate.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"

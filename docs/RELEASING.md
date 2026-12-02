@@ -106,7 +106,7 @@ published.
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
-| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. It used to publish an UNSIGNED release with only a warning; clients accept one (`REQUIRE_RELEASE_SIGNATURE = false`) but verify nothing, and docker-publish.yml then fails after publication because it requires a verified signature. PEM-encoded ed25519 private key whose public half is baked into the updater (`update.rs` `FREENET_RELEASE_PUBKEY`). |
+| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has seven in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), `docker/freenet-node/release-signing-key.der` and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
@@ -359,16 +359,136 @@ Current wire-gated floors:
   a companion: it catches the floor being *lowered*, which the marker test does
   not.
 
+- `ANTI_ENTROPY_DIGEST_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (digest-first
+  `NeighborHosting` and `InterestSync` heartbeats, #5157).
+
+  Set to **`(0, 2, 168)`** and FROZEN (shipping `NeighborHostingMessage::HostingStateDigestRequest` /
+  `HostingStateUnchanged` and `InterestMessage::InterestsDigest` / `InterestsRequest`
+  in `v0.2.168`).
+
+  Guarded by the marker `ANTI_ENTROPY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 168))`), checked by
+  `connection_manager.rs::anti_entropy_digest_floor_tracks_the_shipping_release`.
+
+  `anti_entropy_digest_floor_stays_above_every_release_without_the_variants` is
+  the companion catching the floor being lowered onto a pre-variant release.
+
+- `HASH_BEFORE_STREAM_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (hash-before-send
+  `UpdateMsg::OfferState` / `UpdateMsg::OfferResponse` for full-state
+  broadcasts at or above `OFFER_STATE_MIN_SIZE` (8 KiB) or above
+  `streaming_threshold`).
+
+  Set to **`(0, 2, 168)`** and FROZEN (shipping `UpdateMsg::OfferState` and
+  `UpdateMsg::OfferResponse` in `v0.2.168`).
+
+  Guarded by the marker `HASH_BEFORE_STREAM_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 168))`), checked by
+  `connection_manager.rs::hash_before_stream_floor_tracks_the_shipping_release`.
+
+  `hash_before_stream_floor_stays_above_every_release_without_the_variants` is
+  the companion catching the floor being lowered onto a pre-variant release.
+
+- `WIRE_ZSTD_MIN_VERSION` in
+  `crates/core/src/transport/wire_compression.rs` (transparent zstd wire
+  compression for `NetMessage` envelopes `>= 1200` bytes and QUIC
+  `FrameKind::StreamZstd` caller-named streams).
+
+  Set to **`(0, 2, 169)`**, the release that first shipped `[1, 0, 0, 0]`
+  zstd-compressed `NetMessage` decoding and QUIC `FrameKind::StreamZstd`
+  decoding.
+
+  Guarded by the marker `WIRE_ZSTD_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 169))`: 0.2.169 shipped wire zstd), checked by
+  `wire_compression.rs::wire_zstd_floor_tracks_the_shipping_release`. When a
+  release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries wire zstd** -> set
+    `WIRE_ZSTD_SHIPPED_IN = Some((0, 2, 169))` and freeze both; or
+  - **it does not** -> raise `WIRE_ZSTD_MIN_VERSION` to the release that will.
+
+  `wire_zstd_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `CODE_HASH_FIRST_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (code-hash-first GET and
+  PUT, #5707: `GetMsg::ResponseCodeHash`, `ResponseCodeHashStreaming`,
+  `FetchCode`, `CodeResponse`, `CodeResponseStreaming`, `PutMsg::RequestCodeHash`,
+  and `PutMsg::NeedCode`).
+
+  Set to **`(0, 2, 170)`**, the release that first shipped the appended
+  `GetMsg` (indices 5..=9) and `PutMsg` (indices 9..=10) variants and their
+  handlers (`v0.2.169` shipped from `023ddfb50` prior to `#6468`).
+
+  Guarded by the marker `CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 170))`: 0.2.170 ships code-hash-first), checked by
+  `connection_manager.rs::code_hash_first_floor_tracks_the_shipping_release`.
+  When a release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails
+  until the releaser explicitly chooses:
+
+  - **this release carries code-hash-first** -> set
+    `CODE_HASH_FIRST_SHIPPED_IN = Some((0, 2, 170))` and freeze both; or
+  - **it does not** -> raise `CODE_HASH_FIRST_MIN_VERSION` to the release that
+    will.
+
+  `code_hash_first_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `PLUMTREE_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (Plumtree eager/lazy
+  broadcast tree pruning via `UpdateMsg::BroadcastPrune` and
+  `UpdateMsg::BroadcastGraft`, indices 8 and 9).
+
+  Set to **`(0, 2, 170)`**, the release that first shipped the variants
+  (`v0.2.169` shipped from `023ddfb50` prior to `#6471`).
+
+  Guarded by the marker `PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 170))`: 0.2.170 ships Plumtree), checked by
+  `connection_manager.rs::plumtree_floor_tracks_the_shipping_release`. When a
+  release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries Plumtree** -> set
+    `PLUMTREE_SHIPPED_IN = Some((0, 2, 170))` and freeze both; or
+  - **it does not** -> raise `PLUMTREE_MIN_VERSION` to the release that will.
+
+  `plumtree_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `STREAM_DELTA_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (streamed large broadcast
+  deltas via `UpdateMsg::BroadcastToDeltaStreaming`, index 10).
+
+  Set to **`(0, 2, 171)`**, the first release that shipped
+  `UpdateMsg::BroadcastToDeltaStreaming`. Below this floor, a peer cannot decode
+  variant index 10 and would close the connection; senders fall back to
+  streaming full state (`FullLargeDeltaStreamed`) or inline `BroadcastTo[V2]`.
+
+  Guarded by `STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)>` (set to
+  `Some((0, 2, 171))`: 0.2.171 ships streamed large broadcast deltas), checked by
+  `connection_manager.rs::stream_delta_floor_tracks_the_shipping_release`. When
+  a release bump raises `Cargo.toml` to `(0, 2, 171)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries streamed broadcast deltas** -> set
+    `STREAM_DELTA_SHIPPED_IN = Some((0, 2, 171))` and freeze both; or
+  - **it does not** -> raise `STREAM_DELTA_MIN_VERSION` to the release that will.
+
+  `stream_delta_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
-  file and a different layer from the three above** (version-carrying connection
+  file and a different layer from the nine above** (version-carrying connection
   ack, #5161).
 
   Set to **`(0, 2, 120)`**, the release intended to first ship the
   `SymmetricMessagePayload::AckConnectionV2` variant.
 
   **Its failure mode is more severe than the others', so bias high if in
-  doubt.** The three floors above gate application messages: a peer that cannot
+  doubt.** The nine floors above gate application messages: a peer that cannot
   decode one drops the connection. This one gates the connection ACK itself, so
   a peer that cannot decode it never completes the handshake at all — a floor
   set too low means every pre-floor node fails to connect to any upgraded
@@ -429,9 +549,9 @@ Current wire-gated floors:
   them. Bias high. If you raise it, move `LAST_RELEASE_WITHOUT` in
   `repaired_indices_floor_stays_above_every_release_without_it` (which catches
   the floor being lowered) to the release that lacked the fix. The repaired
-  check takes effect only when someone raises `min-compatible-version` to at
-  least this value, which should wait until older releases have left the
-  network; see "Check what the raise switches on" below.
+  check took effect when `min-compatible-version` was raised to `0.2.157`
+  (`REPAIRED_CHECK_FLOOR_CONFIRMED = true`); see "Check what the raise switches
+  on" below.
 
 - `BROADCAST_TARGET_LIST_MIN_VERSION` in
   `crates/core/src/node/network_bridge/p2p_protoc.rs` — the originator target
@@ -527,7 +647,17 @@ Current wire-gated floors:
   but were cut with the floor raised past them, so they never emitted the
   native variants. In 0.2.163 every offer carries percent 0.
   A+ step 1 (0.2.164) sets `NATIVE_DIAL_READY` true and
-  `QUIC_NATIVE_PERCENT` 25 and does not touch the floor. The
+  `QUIC_NATIVE_PERCENT` 25 and does not touch the floor. The floor release sets
+  `QUIC_NATIVE_PERCENT` 100, `GATEWAY_NATIVE_JOIN_PERCENT` 100 and
+  `GATEWAY_NATIVE_ADMISSION` true, also without touching the wire floor.
+  Every gateway configured `transport-quic = "prefer"` (the default) admits
+  unknown-source native joins from release day, marked in the index or not;
+  a `shadow` or `off` gateway does not. The operator emergency lever for a
+  quinn or rustls advisory is `transport-quic = "off"` in that gateway's
+  config (no QUIC endpoint is built; the gateway serves UDP as before). It
+  works only while UDP exists (`breaker::UDP_FALLBACK` is true); the
+  UDP-removal release drops it. Reversing the constants for everyone takes a
+  release. The
   acceptor decides on `min(offered, own)`, so a reversal takes effect for a
   pair once either the acceptor or the joiner has updated; there is no
   runtime kill switch. Do not raise the floor again unless the V2 layout
@@ -1143,9 +1273,14 @@ Recovery:
    --since "10 min ago"'`
 2. If the agent is fine but the service is down, restart it directly:
    `ssh ian@<host> 'sudo systemctl restart freenet-gateway'` (then confirm
-   `systemctl is-active freenet-gateway`). If the script itself failed, the
-   manual fix is `ssh ian@<host> 'sudo /usr/local/bin/gateway-auto-update.sh
-   --force'`.
+   `systemctl is-active freenet-gateway`). If the script itself failed, check
+   `sudo grep -E 'Release verification|Refusing to downgrade' /var/log/freenet-auto-update.log`
+   first: a "Release verification FAILED" line means the download did not
+   match the release's signed `SHA256SUMS.txt` (or the signature or manifest
+   was missing), and the gateway deliberately stayed on its old binary. Gateway
+   rollouts require a signed release; do not work around this, find out why
+   the release's signature or checksums are wrong. Otherwise the manual fix is
+   `ssh ian@<host> 'sudo /usr/local/bin/gateway-auto-update.sh --force'`.
 3. Re-run the gateway-update workflow against just the failed gateway:
    `gh workflow run gateway-update.yml --field version=X.Y.Z --field
    gateways=nova`.
@@ -1189,15 +1324,19 @@ the checklist below; the next release from `main` ships it. `build.rs` requires
 an `X.Y.Z` value no higher than the package version. A floor in the same
 major.minor series is carried as a patch number (wire format 1). A floor in a different series (for example a
 1.0.0 build keeping floor 0.2.N) uses wire format 2 and is accepted only if
-its major is at most one below the package's, its minor is below 64 and its
-patch is below 256; `build.rs` fails the build otherwise. Releases before the
-version-floor bridge (0.2.156 and earlier) cannot read format 2: they reject
-such a peer and take the update path, so a cross-series floor only becomes
-safe once the bridge release is on the fleet.
+its major is at most one below the package's, its minor is below 64, its
+patch is below 256, and it is at least `0.2.157` (`FORMAT_2_BRIDGE_MIN_FLOOR`,
+the first release that decodes wire format 2); `build.rs` fails the build
+otherwise. Releases before the version-floor bridge (0.2.156 and earlier)
+cannot read format 2: they reject such a peer and take the update path, so a
+cross-series floor only becomes safe once the bridge release is on the fleet.
 
-Raise it only to cut off versions that cannot rejoin by themselves, such as
-0.2.120 and 0.2.121, which cannot detect updates (#5221). Set it to the first
-release after the broken ones, and no higher.
+Raise it only when required by compatibility or network health: either to cut
+off versions that cannot rejoin by themselves (such as 0.2.120 and 0.2.121,
+which cannot detect updates, #5221) or to establish a protocol-bridge floor once
+the fleet has moved past it (such as 0.2.157, `FORMAT_2_BRIDGE_MIN_FLOOR`,
+required before shipping 1.0.0 with wire format 2). Set it to the lowest release
+that satisfies the requirement, and no higher.
 
 Before raising it:
 
@@ -1212,12 +1351,12 @@ Before raising it:
 - **Expect a gradual effect.** Peers still on older releases keep accepting
   the refused versions until they update, so the refusal reaches the whole
   network only as the release spreads.
-- **Check what the raise switches on.** A floor at or above
-  `REPAIRED_INDICES_MIN_VERSION` switches visited-peers lookups to the repaired
-  bloom indices (see the wire-gated floors above), which is safe only once
-  releases before it have left the network.
-  `visited_peers::tests::repaired_check_is_a_decision_not_a_side_effect` fails
-  until `REPAIRED_CHECK_FLOOR_CONFIRMED` is set.
+- **Check what the raise switches on.** Verify whether raising the floor crosses
+  any floor-gated behavior switch. For example, crossing
+  `REPAIRED_INDICES_MIN_VERSION` (`0.2.151`) switches visited-peers lookups to
+  the repaired bloom indices (confirmed via `REPAIRED_CHECK_FLOOR_CONFIRMED =
+  true` when `min-compatible-version` was raised to `0.2.157`; enforced by
+  `visited_peers::tests::repaired_check_is_a_decision_not_a_side_effect`).
 
 ## Rollback
 
@@ -1228,8 +1367,11 @@ fix-forward release.
 
 For a serious regression that needs immediate rollback, the operator path
 is `ssh ian@<host> 'sudo gateway-auto-update.sh --force --target-version
-vX.Y.Z'` against the previous good version — the script accepts a downgrade
-when invoked directly, the agent doesn't.
+vX.Y.Z --allow-downgrade'` against the previous good version. The script
+refuses any downgrade without `--allow-downgrade` (even with `--force`, which
+only permits reinstalling the same version), and refuses that flag when sudo
+reports the caller as the release-agent account; the agent itself answers 403
+to a downgrade. The rolled-back release is still signature-checked.
 
 ## Skip mechanisms
 

@@ -17,7 +17,7 @@ use std::{future::Future, pin::Pin, time::Duration};
 
 use std::{
     cmp::Ordering,
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
@@ -121,6 +121,20 @@ pub trait TimeSource: Send + Sync + Clone + 'static {
         self.sleep(duration)
     }
 
+    /// Like [`sleep_until`](Self::sleep_until), but dropping the future before
+    /// it fires leaves nothing behind on the clock.
+    ///
+    /// Prefer this over computing `deadline - now` and calling
+    /// [`sleep_cancelable`](Self::sleep_cancelable), which has a TOCTOU window
+    /// if the clock advances between reading `now_nanos()` and registering the
+    /// sleep.
+    fn sleep_until_cancelable(
+        &self,
+        deadline_nanos: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.sleep_until(deadline_nanos)
+    }
+
     /// Wraps a future with a timeout, returning None if the timeout expires.
     fn timeout<F, T>(
         &self,
@@ -189,11 +203,12 @@ impl TimeSource for RealTime {
     }
 
     fn sleep_until(&self, deadline_nanos: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let now = self.now_nanos();
-        if deadline_nanos <= now {
+        if deadline_nanos <= self.now_nanos() {
             Box::pin(std::future::ready(()))
+        } else if let Some(target) = self.epoch.checked_add(Duration::from_nanos(deadline_nanos)) {
+            Box::pin(tokio::time::sleep_until(target))
         } else {
-            let duration = Duration::from_nanos(deadline_nanos - now);
+            let duration = Duration::from_nanos(deadline_nanos.saturating_sub(self.now_nanos()));
             Box::pin(tokio::time::sleep(duration))
         }
     }
@@ -252,10 +267,107 @@ struct VirtualTimeState {
     current_nanos: AtomicU64,
     /// Counter for generating unique wakeup IDs
     next_wakeup_id: AtomicU64,
-    /// Priority queue of pending wakeups (min-heap by deadline, then by ID)
-    pending_wakeups: Mutex<BinaryHeap<Wakeup>>,
-    /// Wakers waiting to be notified
-    pending_wakers: Mutex<Vec<(WakeupId, Waker)>>,
+    /// Pending wakeups and the wakers waiting on them.
+    pending_wakeups: Mutex<WakeupQueue>,
+}
+
+/// Pending wakeups: a min-heap by deadline (then by ID) for the order they
+/// fire in, and a map of the IDs still pending to the waker waiting on each,
+/// so checking, polling and cancelling one wakeup is O(1) whatever the number
+/// pending. A cancelled wakeup leaves its heap entry behind until it reaches
+/// the top or the heap is compacted, so cancelling never rebuilds the heap.
+///
+/// Every lookup used to scan the heap or a waker list, and a cancelled sleep
+/// rebuilt the heap: with thousands of QUIC timers pending in a simulation,
+/// that made each step quadratic and native-connect simulations several times
+/// slower than legacy-UDP ones.
+#[derive(Debug, Default)]
+struct WakeupQueue {
+    /// Every pending wakeup, plus cancelled ones not yet removed.
+    heap: BinaryHeap<Wakeup>,
+    /// The wakeups still pending, each with the waker of its last poll.
+    live: HashMap<WakeupId, Option<Waker>>,
+}
+
+impl WakeupQueue {
+    fn push(&mut self, wakeup: Wakeup) {
+        self.live.insert(wakeup.id, None);
+        self.heap.push(wakeup);
+    }
+
+    fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    fn is_pending(&self, id: WakeupId) -> bool {
+        self.live.contains_key(&id)
+    }
+
+    /// Drops cancelled entries from the top of the heap.
+    fn skip_cancelled(&mut self) {
+        while let Some(top) = self.heap.peek() {
+            if self.live.contains_key(&top.id) {
+                return;
+            }
+            self.heap.pop();
+        }
+    }
+
+    fn next_deadline(&mut self) -> Option<u64> {
+        self.skip_cancelled();
+        self.heap.peek().map(|w| w.deadline)
+    }
+
+    /// Removes every wakeup due at `target`, in firing order, recording its
+    /// ID and taking its waker.
+    fn pop_due(&mut self, target: u64, triggered: &mut Vec<WakeupId>, wakers: &mut Vec<Waker>) {
+        loop {
+            self.skip_cancelled();
+            match self.heap.peek() {
+                Some(wakeup) if wakeup.deadline <= target => {}
+                Some(_) | None => return,
+            }
+            let Some(wakeup) = self.heap.pop() else {
+                return;
+            };
+            triggered.push(wakeup.id);
+            if let Some(Some(waker)) = self.live.remove(&wakeup.id) {
+                wakers.push(waker);
+            }
+        }
+    }
+
+    /// Records `waker` for `id` if it is still pending. `None` if it is not;
+    /// otherwise the waker it replaced, if any, for the caller to drop after
+    /// releasing the lock (a waker's drop can run arbitrary code).
+    fn register_waker(&mut self, id: WakeupId, waker: &Waker) -> Option<Option<Waker>> {
+        let slot = self.live.get_mut(&id)?;
+        match slot {
+            Some(existing) if existing.will_wake(waker) => Some(None),
+            Some(_) | None => Some(slot.replace(waker.clone())),
+        }
+    }
+
+    /// Removes `id` and its waker, if pending. Its heap entry stays until it
+    /// reaches the top, or until cancelled entries outnumber pending ones,
+    /// when the heap is compacted (amortised O(1) per cancel).
+    /// Returns the removed waker, if any, for the caller to drop after
+    /// releasing the lock, as [`Self::register_waker`] does.
+    fn cancel(&mut self, id: WakeupId) -> Option<Waker> {
+        let waker = self.live.remove(&id)?;
+        let cancelled = self.heap.len() - self.live.len();
+        if cancelled > 64 && cancelled > self.live.len() {
+            let live = &self.live;
+            self.heap.retain(|w| live.contains_key(&w.id));
+        }
+        waker
+    }
+
+    /// The pending wakeups, cancelled ones left out. Tests only.
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Wakeup> {
+        self.heap.iter().filter(|w| self.live.contains_key(&w.id))
+    }
 }
 
 /// Virtual time implementation for deterministic simulation.
@@ -291,8 +403,7 @@ impl VirtualTime {
             state: Arc::new(VirtualTimeState {
                 current_nanos: AtomicU64::new(initial_nanos),
                 next_wakeup_id: AtomicU64::new(0),
-                pending_wakeups: Mutex::new(BinaryHeap::new()),
-                pending_wakers: Mutex::new(Vec::new()),
+                pending_wakeups: Mutex::new(WakeupQueue::default()),
             }),
         }
     }
@@ -334,24 +445,12 @@ impl VirtualTime {
         let mut wakers_to_wake = Vec::new();
 
         {
-            let mut pending = self.state.pending_wakeups.lock().unwrap();
-            let mut pending_wakers = self.state.pending_wakers.lock().unwrap();
-
-            // Pop all wakeups that have expired
-            while let Some(wakeup) = pending.peek() {
-                if wakeup.deadline <= target_nanos {
-                    let wakeup = pending.pop().unwrap();
-                    triggered.push(wakeup.id);
-
-                    // Find and remove the associated waker
-                    if let Some(pos) = pending_wakers.iter().position(|(id, _)| *id == wakeup.id) {
-                        let (_, waker) = pending_wakers.swap_remove(pos);
-                        wakers_to_wake.push(waker);
-                    }
-                } else {
-                    break;
-                }
-            }
+            // Pop all wakeups that have expired, with their wakers
+            self.state.pending_wakeups.lock().unwrap().pop_due(
+                target_nanos,
+                &mut triggered,
+                &mut wakers_to_wake,
+            );
         }
 
         // Wake all expired futures outside the lock
@@ -366,10 +465,7 @@ impl VirtualTime {
     ///
     /// Returns the triggered wakeup ID and the time it was scheduled for, or None if no wakeups are pending.
     pub fn advance_to_next_wakeup(&self) -> Option<(WakeupId, u64)> {
-        let next_deadline = {
-            let pending = self.state.pending_wakeups.lock().unwrap();
-            pending.peek().map(|w| w.deadline)
-        };
+        let next_deadline = self.state.pending_wakeups.lock().unwrap().next_deadline();
 
         if let Some(deadline) = next_deadline {
             let triggered = self.advance_to(deadline);
@@ -382,12 +478,7 @@ impl VirtualTime {
 
     /// Returns the deadline of the next pending wakeup, if any.
     pub fn next_wakeup_deadline(&self) -> Option<u64> {
-        self.state
-            .pending_wakeups
-            .lock()
-            .unwrap()
-            .peek()
-            .map(|w| w.deadline)
+        self.state.pending_wakeups.lock().unwrap().next_deadline()
     }
 
     /// Registers a wakeup and returns its ID, whatever its deadline. Tests
@@ -434,20 +525,19 @@ impl VirtualTime {
     /// Registers a waker for a wakeup ID.
     #[allow(dead_code)]
     fn register_waker(&self, id: WakeupId, waker: Waker) {
-        let mut pending_wakers = self.state.pending_wakers.lock().unwrap();
-        // Update existing waker or add new one
-        if let Some(pos) = pending_wakers.iter().position(|(wid, _)| *wid == id) {
-            pending_wakers[pos].1 = waker;
-        } else {
-            pending_wakers.push((id, waker));
-        }
+        let replaced = self
+            .state
+            .pending_wakeups
+            .lock()
+            .unwrap()
+            .register_waker(id, &waker);
+        drop(replaced);
     }
 
     /// Checks if a wakeup has been triggered (no longer pending).
     #[allow(dead_code)]
     fn is_wakeup_triggered(&self, id: WakeupId) -> bool {
-        let pending = self.state.pending_wakeups.lock().unwrap();
-        !pending.iter().any(|w| w.id == id)
+        !self.state.pending_wakeups.lock().unwrap().is_pending(id)
     }
 
     /// Trigger all wakeups that have expired (deadline <= current time).
@@ -462,24 +552,12 @@ impl VirtualTime {
         let mut wakers_to_wake = Vec::new();
 
         {
-            let mut pending = self.state.pending_wakeups.lock().unwrap();
-            let mut pending_wakers = self.state.pending_wakers.lock().unwrap();
-
-            // Pop all wakeups that have expired
-            while let Some(wakeup) = pending.peek() {
-                if wakeup.deadline <= current {
-                    let wakeup = pending.pop().unwrap();
-                    triggered.push(wakeup.id);
-
-                    // Find and remove the associated waker
-                    if let Some(pos) = pending_wakers.iter().position(|(id, _)| *id == wakeup.id) {
-                        let (_, waker) = pending_wakers.swap_remove(pos);
-                        wakers_to_wake.push(waker);
-                    }
-                } else {
-                    break;
-                }
-            }
+            // Pop all wakeups that have expired, with their wakers
+            self.state.pending_wakeups.lock().unwrap().pop_due(
+                current,
+                &mut triggered,
+                &mut wakers_to_wake,
+            );
         }
 
         // Wake all expired futures outside the lock
@@ -548,8 +626,16 @@ impl TimeSource for VirtualTime {
     }
 
     fn sleep_cancelable(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let deadline = self.now_nanos().saturating_add(duration.as_nanos() as u64);
-        let Some(id) = self.register_future_wakeup(deadline) else {
+        let dur_nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let deadline = self.now_nanos().saturating_add(dur_nanos);
+        self.sleep_until_cancelable(deadline)
+    }
+
+    fn sleep_until_cancelable(
+        &self,
+        deadline_nanos: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let Some(id) = self.register_future_wakeup(deadline_nanos) else {
             return Box::pin(std::future::ready(()));
         };
         let state = self.state.clone();
@@ -602,25 +688,21 @@ impl Future for VirtualSleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Acquire both locks atomically to prevent TOCTOU race:
-        // Without holding both locks, advance_to() could run between checking
-        // pending_wakeups and registering our waker, causing a missed wakeup.
-        let pending = self.state.pending_wakeups.lock().unwrap();
-        let mut pending_wakers = self.state.pending_wakers.lock().unwrap();
-
-        let still_pending = pending.iter().any(|w| w.id == self.id);
-
-        if !still_pending {
-            Poll::Ready(())
-        } else {
-            // Register our waker while holding both locks
-            let wakeup_id = self.id;
-            if let Some(pos) = pending_wakers.iter().position(|(id, _)| *id == wakeup_id) {
-                pending_wakers[pos].1 = cx.waker().clone();
-            } else {
-                pending_wakers.push((wakeup_id, cx.waker().clone()));
+        // The check and the waker registration are one step under the one
+        // lock, so advance_to() cannot run between them and miss the waker.
+        // A replaced waker is dropped after the lock is released.
+        let registered = self
+            .state
+            .pending_wakeups
+            .lock()
+            .unwrap()
+            .register_waker(self.id, cx.waker());
+        match registered {
+            Some(replaced) => {
+                drop(replaced);
+                Poll::Pending
             }
-            Poll::Pending
+            None => Poll::Ready(()),
         }
     }
 }
@@ -630,8 +712,8 @@ impl Future for VirtualSleep {
 // 2. `state` is Arc<VirtualTimeState> which is Send when VirtualTimeState is Send + Sync
 // 3. VirtualTimeState contains:
 //    - AtomicU64 (Send + Sync)
-//    - Mutex<BinaryHeap<Wakeup>> where Wakeup contains only u64s (Send + Sync)
-//    - Mutex<Vec<(WakeupId, Waker)>> where Waker is Send + Sync
+//    - Mutex<WakeupQueue>: a heap of Wakeup (only u64s) and a map of
+//      WakeupId to Option<Waker>, where Waker is Send + Sync
 // All components are Send, so VirtualSleep is safe to send across threads.
 unsafe impl Send for VirtualSleep {}
 
@@ -651,13 +733,16 @@ impl Future for CancelableVirtualSleep {
 
 impl Drop for CancelableVirtualSleep {
     fn drop(&mut self) {
-        let id = self.inner.id;
-        // Same lock order as `VirtualSleep::poll`. Both are already empty of
-        // `id` if the wakeup fired.
-        let mut pending = self.inner.state.pending_wakeups.lock().unwrap();
-        let mut pending_wakers = self.inner.state.pending_wakers.lock().unwrap();
-        pending.retain(|w| w.id != id);
-        pending_wakers.retain(|(wid, _)| *wid != id);
+        // Already gone if the wakeup fired. The removed waker is dropped
+        // after the lock is released.
+        let removed = self
+            .inner
+            .state
+            .pending_wakeups
+            .lock()
+            .unwrap()
+            .cancel(self.inner.id);
+        drop(removed);
     }
 }
 
@@ -782,7 +867,117 @@ mod tests {
     // These use internal APIs like register_wakeup() that only exist in the standard impl.
 
     fn pending_waker_count(vt: &VirtualTime) -> usize {
-        vt.state.pending_wakers.lock().unwrap().len()
+        vt.state
+            .pending_wakeups
+            .lock()
+            .unwrap()
+            .live
+            .values()
+            .filter(|waker| waker.is_some())
+            .count()
+    }
+
+    /// A sleep re-polled with a different waker wakes the LATEST waker when
+    /// it fires, not the one it was first polled with: a task that moved (or
+    /// a select that re-polled through another context) must not be left
+    /// waiting. Keeping the stale waker would pass every other test and show
+    /// only as a simulation that hangs.
+    #[test]
+    fn a_repolled_sleep_wakes_the_latest_waker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let vt = VirtualTime::new();
+        let first = Arc::new(Count(AtomicUsize::new(0)));
+        let second = Arc::new(Count(AtomicUsize::new(0)));
+        let waker_a = Waker::from(first.clone());
+        let waker_b = Waker::from(second.clone());
+        for cancelable in [false, true] {
+            // Made per round: the first round's advance would fire a sleep
+            // made before it.
+            let mut sleep = if cancelable {
+                vt.sleep_cancelable(Duration::from_secs(1))
+            } else {
+                vt.sleep(Duration::from_secs(1))
+            };
+            assert!(
+                sleep
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker_a))
+                    .is_pending()
+            );
+            assert!(
+                sleep
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker_b))
+                    .is_pending()
+            );
+            vt.advance(Duration::from_secs(1));
+            assert!(
+                sleep
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker_b))
+                    .is_ready()
+            );
+        }
+        assert_eq!(
+            second.0.load(Ordering::SeqCst),
+            2,
+            "B, the latest waker, is woken"
+        );
+        assert_eq!(
+            first.0.load(Ordering::SeqCst),
+            0,
+            "A, the replaced waker, is not"
+        );
+    }
+
+    /// Cancelling sleeps does not disturb the ones left: they fire in
+    /// deadline order (ties by registration), cancelled ones never fire,
+    /// and cancelled entries do not pile up in the heap.
+    #[test]
+    fn cancelled_sleeps_never_fire_and_do_not_accumulate() {
+        let vt = VirtualTime::new();
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut kept = Vec::new();
+        for i in 0..2_000u64 {
+            // Deadlines descend in blocks so heap order differs from
+            // registration order.
+            let mut sleep = vt.sleep_cancelable(Duration::from_nanos(10_000 - (i % 100) * 10));
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+            if i % 10 == 0 {
+                kept.push((10_000 - (i % 100) * 10, i));
+            } else {
+                drop(sleep);
+                continue;
+            }
+            std::mem::forget(sleep);
+        }
+        assert_eq!(vt.pending_wakeup_count(), kept.len());
+        let heap_len = vt.state.pending_wakeups.lock().unwrap().heap.len();
+        assert!(
+            heap_len <= 2 * kept.len() + 65,
+            "cancelled entries were compacted: {heap_len} for {} pending",
+            kept.len()
+        );
+        kept.sort();
+        let fired: Vec<u64> = vt
+            .advance(Duration::from_secs(1))
+            .iter()
+            .map(|id| id.as_u64())
+            .collect();
+        assert_eq!(
+            fired,
+            kept.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+            "the kept sleeps fire in deadline order, ties by registration"
+        );
+        assert_eq!(vt.pending_wakeup_count(), 0);
+        assert_eq!(vt.next_wakeup_deadline(), None);
     }
 
     /// A dropped cancelable sleep leaves no wakeup and no waker; a dropped
@@ -1049,5 +1244,31 @@ mod tests {
 
         // Verify we got all 5 wakeups
         assert_eq!(fired.len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_real_time_sleep_until_past_and_overflow_boundaries() {
+        let rt = RealTime::new();
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let now = rt.now_nanos();
+        assert!(now >= 20_000_000);
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // Strictly past deadlines (0 and now/2) and equal deadline (now) must
+        // resolve Ready on the very first poll with zero clock advance.
+        for deadline in [0, now / 2, now] {
+            let mut fut = rt.sleep_until_cancelable(deadline);
+            assert!(
+                fut.as_mut().poll(&mut cx).is_ready(),
+                "deadline {deadline} <= now {now} must be immediately ready"
+            );
+        }
+
+        // Extreme u64::MAX deadline must not panic on Instant overflow and stays
+        // pending until dropped.
+        let mut far = rt.sleep_until_cancelable(u64::MAX);
+        assert!(far.as_mut().poll(&mut cx).is_pending());
     }
 }

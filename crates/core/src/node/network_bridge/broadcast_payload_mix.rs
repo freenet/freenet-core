@@ -1701,7 +1701,7 @@ fn rollup_window_secs(elapsed: Duration) -> u64 {
 /// a decision, and nothing on the hot path ever reads them at all.
 pub(crate) fn spawn_payload_mix_aggregator(
     mix: std::sync::Arc<PayloadMix>,
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &BackgroundTaskMonitor,
 ) {
     let handle = tokio::spawn(async move {
@@ -1717,7 +1717,7 @@ pub(crate) fn spawn_payload_mix_aggregator(
             let now = tokio::time::Instant::now();
             let elapsed = now.saturating_duration_since(last_rollup);
             last_rollup = now;
-            emit_payload_mix_rollup(&mix, &local_peer_id, rollup_window_secs(elapsed));
+            emit_payload_mix_rollup(&mix, &local_peer_id.get(), rollup_window_secs(elapsed));
         }
     });
     monitor.register("broadcast_payload_mix_aggregator", handle);

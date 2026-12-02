@@ -62,9 +62,13 @@ pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIEN
 // re-export rather than a path through `network_bridge` directly. Mirrors
 // `BROADCAST_STREAM_METRICS` above.
 pub(crate) use network_bridge::p2p_protoc::{
-    BROADCAST_TARGET_LIST_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION, QUIC_NATIVE_MIN_VERSION,
-    SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_broadcast_target_list,
-    version_supports_hash_first_summaries, version_supports_summary_first_put,
+    ANTI_ENTROPY_DIGEST_MIN_VERSION, BROADCAST_TARGET_LIST_MIN_VERSION,
+    CODE_HASH_FIRST_MIN_VERSION, HASH_BEFORE_STREAM_MIN_VERSION, HASH_FIRST_SUMMARIES_MIN_VERSION,
+    PLUMTREE_MIN_VERSION, QUIC_NATIVE_MIN_VERSION, STREAM_DELTA_MIN_VERSION,
+    SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_anti_entropy_digests,
+    version_supports_broadcast_target_list, version_supports_code_hash_first,
+    version_supports_hash_before_stream, version_supports_hash_first_summaries,
+    version_supports_plumtree, version_supports_stream_delta, version_supports_summary_first_put,
 };
 // The visited-peers bloom gates its index check on the handshake floor (#5994).
 pub(crate) use network_bridge::p2p_protoc::parse_crate_version;
@@ -75,9 +79,24 @@ pub(crate) use network_bridge::p2p_protoc::parse_crate_version;
 pub(crate) use network_bridge::event_loop_notification_channel_with_capacity;
 #[cfg(test)]
 #[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::ANTI_ENTROPY_DIGEST_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
 pub(crate) use network_bridge::p2p_protoc::BROADCAST_TARGET_LIST_SHIPPED_IN;
 #[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::CODE_HASH_FIRST_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::HASH_BEFORE_STREAM_SHIPPED_IN;
+#[cfg(test)]
 pub(crate) use network_bridge::p2p_protoc::HASH_FIRST_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::PLUMTREE_SHIPPED_IN;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use network_bridge::p2p_protoc::STREAM_DELTA_SHIPPED_IN;
 #[cfg(test)]
 pub(crate) use network_bridge::{EventLoopNotificationsReceiver, event_loop_notification_channel};
 // Source-walk helpers for crate-wide source pins outside `network_bridge`.
@@ -101,6 +120,7 @@ mod network_bridge;
 /// `operations::update` has to name it to declare its provenance, and
 /// `network_bridge` is private outside this module.
 pub(crate) use network_bridge::broadcast_payload_mix::{ApplyOrigin, PayloadMix};
+pub(crate) use network_bridge::outbound_message_mix::OutboundStreamKind;
 
 // Re-export fault injection types for test infrastructure.
 // No cfg gate: underlying items are unconditionally compiled and integration
@@ -111,6 +131,7 @@ pub(crate) mod neighbor_hosting;
 pub(crate) mod network_status;
 pub use network_status::set_auto_update_state;
 mod op_state_manager;
+pub(crate) use op_state_manager::LocalCodeLookup;
 pub(crate) mod outbound_budget;
 mod p2p_impl;
 mod request_router;
@@ -119,7 +140,7 @@ pub(crate) mod testing_impl;
 
 #[doc(hidden)]
 pub use p2p_impl::QUIC_RESTART_EXIT_CODE;
-pub(crate) use p2p_impl::abort_process_on_redb_poison;
+pub(crate) use p2p_impl::{abort_process_on_redb_poison, exit_for_quic_bind_failure};
 pub use p2p_impl::{
     enable_abort_on_fatal_listener_exit, enable_abort_on_redb_poison, enable_fast_crash_exit_code,
     listener_exit_is_graceful,
@@ -365,6 +386,12 @@ pub struct NodeConfig {
     pub network_listener_port: u16,
     /// Our own external socket address, if known (set for gateways, learned for peers).
     pub(crate) own_addr: Option<SocketAddr>,
+    /// External address learned after startup, shared with this node's
+    /// `ConnectionManager` (which writes it) and with every telemetry emitter
+    /// holding a [`TelemetryPeerId`](crate::tracing::telemetry::TelemetryPeerId)
+    /// (which read it per emission). Not serialized: it is runtime state.
+    #[serde(skip)]
+    pub(crate) telemetry_learned_addr: crate::tracing::telemetry::TelemetryAddrCell,
     pub(crate) config: Arc<Config>,
     /// At least one gateway is required for joining the network.
     /// Not necessary if this is an initial node.
@@ -524,6 +551,26 @@ pub struct NodeConfig {
     /// serialized.
     #[serde(skip)]
     pub(crate) broadcast_target_list_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the digest-first anti-entropy version floor
+    /// ([`ANTI_ENTROPY_DIGEST_MIN_VERSION`], #5157). `None` in production.
+    #[serde(skip)]
+    pub(crate) anti_entropy_digest_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the hash-before-stream version floor
+    /// ([`HASH_BEFORE_STREAM_MIN_VERSION`]). `None` in production.
+    #[serde(skip)]
+    pub(crate) hash_before_stream_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the code-hash-first GET/PUT version floor
+    /// ([`CODE_HASH_FIRST_MIN_VERSION`], #5707). `None` in production.
+    #[serde(skip)]
+    pub(crate) code_hash_first_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the Plumtree broadcast-tree version floor
+    /// ([`PLUMTREE_MIN_VERSION`]). `None` in production.
+    #[serde(skip)]
+    pub(crate) plumtree_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the streamed large broadcast delta version floor
+    /// ([`STREAM_DELTA_MIN_VERSION`]). `None` in production.
+    #[serde(skip)]
+    pub(crate) stream_delta_floor_override: Option<(u8, u8, u16)>,
     /// Simulation-only: the protocol version this node advertises in its
     /// transport handshakes instead of the real one, so a simulation can
     /// emulate an older peer (`SimNetwork::with_node_advertised_version`).
@@ -542,7 +589,7 @@ pub struct NodeConfig {
     pub(crate) quic_native_floor_override: Option<(u8, u8, u16)>,
     /// Simulation-only: QUIC-native connects on, at this release percent, in
     /// place of `NATIVE_DIAL_READY` and `QUIC_NATIVE_PERCENT`, in production
-    /// they are true and 25 (A+ step 1; `SimNetwork::with_native_connect`). Read
+    /// they are true and 100 (the floor release; `SimNetwork::with_native_connect`). Read
     /// into the node's `NativeConnectState`. `None` in production.
     /// `#[serde(skip)]`.
     #[serde(skip)]
@@ -562,8 +609,9 @@ pub struct NodeConfig {
     /// Simulation-only: native gateway joins on, at this percent, in place of
     /// `NATIVE_DIAL_READY` and `GATEWAY_NATIVE_JOIN_PERCENT`. In production
     /// `NATIVE_DIAL_READY` is true since A+ step 1, and only
-    /// `GATEWAY_NATIVE_JOIN_PERCENT` (0) keeps gateway-native off until
-    /// phase B (`SimNetwork::with_native_gateway_join`).
+    /// `GATEWAY_NATIVE_JOIN_PERCENT` (100 since the floor release) sets the
+    /// share of joins to a gateway marked native that try native first
+    /// (`SimNetwork::with_native_gateway_join`).
     /// Read into the node's `NativeConnectState`. `None` in production.
     /// `#[serde(skip)]`.
     #[serde(skip)]
@@ -657,17 +705,22 @@ impl NodeConfig {
         })
     }
 
-    /// This node's own peer id as a telemetry attribution string
-    /// (public key + best-effort address). The address portion falls
-    /// back to the listener address for non-gateway nodes until
-    /// external-address discovery — a refresh path is tracked in
-    /// #4294. Shared by the telemetry reporter and the shadow-RTT /
-    /// reference-ping emitters so the two constructions can't drift.
-    pub(crate) fn local_peer_id_string(&self) -> String {
-        let addr = self.own_addr.unwrap_or_else(|| {
+    /// This node's own peer id as a telemetry attribution handle
+    /// (public key + address). The address starts as the configured
+    /// external address, or the listener address for a non-gateway node
+    /// that has not joined yet, and follows the address `ConnectionManager`
+    /// learns from then on: emitters call `get()` at emit time instead of
+    /// caching a string. Shared by the telemetry reporter and the
+    /// shadow-RTT / reference-ping emitters so the constructions can't drift.
+    pub(crate) fn local_peer_id(&self) -> crate::tracing::telemetry::TelemetryPeerId {
+        let fallback = self.own_addr.unwrap_or_else(|| {
             std::net::SocketAddr::new(self.network_listener_ip, self.network_listener_port)
         });
-        PeerId::new(self.key_pair.public().clone(), addr).to_string()
+        crate::tracing::telemetry::TelemetryPeerId::new(
+            self.key_pair.public().clone(),
+            fallback,
+            self.telemetry_learned_addr.clone(),
+        )
     }
 
     pub async fn new(config: Config) -> anyhow::Result<NodeConfig> {
@@ -846,11 +899,26 @@ impl NodeConfig {
                     continue;
                 }
             };
-            gateway_addrs.push(address);
             let peer_key_location = PeerKeyLocation::new(transport_pub_key, address);
-            let location = location
-                .map(Location::new)
-                .unwrap_or_else(|| Location::from_address(&address));
+            let location = match location {
+                Some(loc) => match Location::try_from(*loc) {
+                    Ok(valid) => valid,
+                    Err(error) => {
+                        tracing::warn!(
+                            address = %address,
+                            location = %loc,
+                            error = %error,
+                            "Skipping gateway with invalid configured location"
+                        );
+                        skipped_reasons.push(format!(
+                            "{address}: invalid configured gateway location {loc}: {error}"
+                        ));
+                        continue;
+                    }
+                },
+                None => Location::from_address(&address),
+            };
+            gateway_addrs.push(address);
             gateways.push(InitPeerNode::new(peer_key_location, location).with_native(*native));
         }
         // A gateway may run with no bootstrap peers (isolated gateways are a
@@ -904,16 +972,27 @@ impl NodeConfig {
             tracing::info!("Node external address: {}", own_addr.socket_addr());
         }
         let connection_limit = config.network_api.connection_limit();
-        connection_limit.log();
+        connection_limit.log(config.is_gateway);
+        let location = config
+            .location
+            .map(Location::try_from)
+            .transpose()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid configured node location {:?} (expected a finite value in [0.0, 1.0]): {e}",
+                    config.location
+                )
+            })?;
         Ok(NodeConfig {
             should_connect: true,
             is_gateway: config.is_gateway,
             key_pair: config.transport_keypair().clone(),
             gateways,
             own_addr: config.peer_id.clone().map(|p| p.socket_addr()),
+            telemetry_learned_addr: Default::default(),
             network_listener_ip: config.network_api.address,
             network_listener_port: config.network_api.port,
-            location: config.location.map(Location::new),
+            location,
             config: Arc::new(config.clone()),
             max_hops_to_live: None,
             rnd_if_htl_above: None,
@@ -936,6 +1015,11 @@ impl NodeConfig {
             hash_first_summaries_floor_override: None,
             ack_version_floor_override: None,
             broadcast_target_list_floor_override: None,
+            anti_entropy_digest_floor_override: None,
+            hash_before_stream_floor_override: None,
+            code_hash_first_floor_override: None,
+            plumtree_floor_override: None,
+            stream_delta_floor_override: None,
             advertised_version_override: None,
             quic_native_floor_override: None,
             native_connect_override: None,
@@ -1129,7 +1213,7 @@ impl NodeConfig {
             // empty peer_id and cannot be correlated to a sender in
             // the collector (#4345 observability gap).
             if let Some(telemetry) =
-                TelemetryReporter::new(&self.config.telemetry, self.local_peer_id_string())
+                TelemetryReporter::new(&self.config.telemetry, self.local_peer_id())
             {
                 registers.push(Box::new(telemetry));
             }
@@ -1228,6 +1312,11 @@ impl InitPeerNode {
         self.native
             .then(|| self.peer_key_location.socket_addr())
             .flatten()
+    }
+
+    /// The gateway's key and advertised location.
+    pub(crate) fn peer_key_location(&self) -> &PeerKeyLocation {
+        &self.peer_key_location
     }
 }
 
@@ -1627,6 +1716,7 @@ where
                     | put::PutMsg::ResponseStreaming { .. }
                     | put::PutMsg::Error { .. }
                     | put::PutMsg::ProbeResponse { .. }
+                    | put::PutMsg::NeedCode { .. }
             ) && try_forward_driver_reply(
                 pending_op_result.as_ref(),
                 NetMessage::V1(NetMessageV1::Put((*op).clone())),
@@ -1645,6 +1735,7 @@ where
                 put::PutMsg::RequestStreaming { contract_key, .. } => Some(*contract_key),
                 put::PutMsg::ProbeRequest { contract_key, .. } => Some(*contract_key),
                 put::PutMsg::ProbeReconcile { key, .. } => Some(*key),
+                put::PutMsg::RequestCodeHash { key, .. } => Some(*key),
                 _ => None,
             };
             if let Some(key) = banned_key {
@@ -1668,9 +1759,11 @@ where
             //
             // Originator loopback: `start_client_put`'s
             // `send_and_await(target=None)` arrives with
-            // `source_addr=None`. Map to `upstream_addr=own_addr`
-            // so the same driver handles both relay hops and
-            // originator loopback.
+            // `source_addr=None`. Pass `originator_loopback` explicitly
+            // alongside `upstream_addr = source_addr.or_else(|| own_addr)`
+            // so the same driver handles both relay hops and originator
+            // loopback without inferring loopback from `upstream_addr == own_addr`.
+            let originator_loopback = source_addr.is_none();
             let effective_upstream =
                 source_addr.or_else(|| op_manager.ring.connection_manager.get_own_addr());
             if let Some(upstream_addr) = effective_upstream {
@@ -1694,6 +1787,7 @@ where
                             *htl,
                             skip_list.clone(),
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -1702,6 +1796,37 @@ where
                                 contract = %contract.key(),
                                 error = %err,
                                 "PUT relay dispatch: start_relay_put failed"
+                            );
+                        }
+                    }
+                    put::PutMsg::RequestCodeHash {
+                        id,
+                        key,
+                        params,
+                        related_contracts,
+                        value,
+                        htl,
+                        skip_list,
+                    } if !originator_loopback => {
+                        if let Err(err) = put::op_ctx_task::start_relay_put_code_hash(
+                            op_manager.clone(),
+                            conn_manager.clone(),
+                            *id,
+                            *key,
+                            params.clone(),
+                            related_contracts.clone(),
+                            value.clone(),
+                            *htl,
+                            skip_list.clone(),
+                            upstream_addr,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                tx = %id,
+                                contract = %key,
+                                error = %err,
+                                "PUT relay dispatch: start_relay_put_code_hash failed"
                             );
                         }
                     }
@@ -1725,6 +1850,7 @@ where
                             skip_list.clone(),
                             *subscribe,
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -1751,6 +1877,7 @@ where
                             *htl,
                             skip_list.clone(),
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -1813,6 +1940,7 @@ where
                             *htl,
                             skip_list.clone(),
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -1829,7 +1957,7 @@ where
                             tx = %op.id(),
                             ?op,
                             "PUT: non-dispatch variant ignored \
-                             (Response/ResponseStreaming/Error/ProbeResponse \
+                             (Response/ResponseStreaming/Error/NeedCode/ProbeResponse \
                              already handled by bypass; ForwardingAck is no-op)"
                         );
                     }
@@ -1851,7 +1979,12 @@ where
             // capacity-1 reply channel.
             if matches!(
                 op,
-                get::GetMsg::Response { .. } | get::GetMsg::ResponseStreaming { .. }
+                get::GetMsg::Response { .. }
+                    | get::GetMsg::ResponseStreaming { .. }
+                    | get::GetMsg::ResponseCodeHash { .. }
+                    | get::GetMsg::ResponseCodeHashStreaming { .. }
+                    | get::GetMsg::CodeResponse { .. }
+                    | get::GetMsg::CodeResponseStreaming { .. }
             ) && try_forward_driver_reply(
                 pending_op_result.as_ref(),
                 NetMessage::V1(NetMessageV1::Get((*op).clone())),
@@ -1876,9 +2009,9 @@ where
             }
 
             // Relay GET dispatch. Originator loopback
-            // (`source_addr=None`) is mapped to
-            // `upstream_addr=own_addr` so the same `start_relay_get`
-            // driver handles both relay hops and loopback.
+            // (`source_addr=None`) is passed explicitly rather than
+            // inferred from `upstream_addr == own_addr`.
+            let originator_loopback = source_addr.is_none();
             let effective_upstream =
                 source_addr.or_else(|| op_manager.ring.connection_manager.get_own_addr());
             if let Some(upstream_addr) = effective_upstream {
@@ -1899,6 +2032,7 @@ where
                             *instance_id,
                             *htl,
                             upstream_addr,
+                            originator_loopback,
                             visited.clone(),
                             *fetch_contract,
                             *subscribe,
@@ -1913,14 +2047,34 @@ where
                             );
                         }
                     }
+                    get::GetMsg::FetchCode { id, code_hash } if !originator_loopback => {
+                        if let Err(err) = get::op_ctx_task::start_code_fetch_responder(
+                            op_manager.clone(),
+                            conn_manager.clone(),
+                            *id,
+                            *code_hash,
+                            upstream_addr,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                tx = %id,
+                                %code_hash,
+                                error = %err,
+                                "GET dispatch: start_code_fetch_responder failed"
+                            );
+                        }
+                    }
                     _ => {
                         tracing::debug!(
                             tx = %op.id(),
                             ?op,
                             "GET: non-dispatch variant ignored \
-                             (Response/ResponseStreaming already handled \
-                             by bypass; ForwardingAck is no-op; \
-                             ResponseStreamingAck handled by stream layer)"
+                             (Response/ResponseStreaming/ResponseCodeHash/\
+                             ResponseCodeHashStreaming/CodeResponse/\
+                             CodeResponseStreaming already handled by bypass; \
+                             ForwardingAck is no-op; ResponseStreamingAck \
+                             handled by stream layer)"
                         );
                     }
                 }
@@ -1946,7 +2100,7 @@ where
                 // each `UpdateClass`, not across all six wire variants —
                 // the pre-#5510 wording said the latter and is no longer
                 // true. The anti-bypass property it protected survives:
-                // the four `BroadcastTo*` opcodes share ONE budget and
+                // the five `BroadcastTo*` opcodes share ONE budget and
                 // the two `RequestUpdate*` opcodes share the other, so
                 // switching opcode gains at most the broadcast class,
                 // which is itself bounded and whose trade-off is written
@@ -1966,12 +2120,100 @@ where
                     | update::UpdateMsg::RequestUpdateStreaming { key, .. }
                     | update::UpdateMsg::BroadcastToStreaming { key, .. }
                     | update::UpdateMsg::BroadcastToV2 { key, .. }
-                    | update::UpdateMsg::BroadcastToStreamingV2 { key, .. } => *key,
+                    | update::UpdateMsg::BroadcastToStreamingV2 { key, .. }
+                    | update::UpdateMsg::OfferState { key, .. }
+                    | update::UpdateMsg::OfferResponse { key, .. }
+                    | update::UpdateMsg::BroadcastPrune { key, .. }
+                    | update::UpdateMsg::BroadcastGraft { key, .. }
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { key, .. } => *key,
                 };
 
+                // Phase 7 ban-list gate. Runs BEFORE offer control handling and
+                // the rate limiter so a banned contract's traffic doesn't even
+                // touch offer admission or the per-(sender, contract) window.
+                if op_manager.ring.contract_ban_list.is_banned(key.id()) {
+                    tracing::debug!(
+                        tx = %op.id(),
+                        %key,
+                        %sender_addr,
+                        phase = "update_dispatch_banned_drop",
+                        "UPDATE dispatch: dropping request for banned contract"
+                    );
+                    return Ok(());
+                }
+
+                // Hash-before-stream control variants (`OfferState` /
+                // `OfferResponse`) are handled BEFORE the payload rate limiter
+                // and `contract_merge_budget`:
+                // - Charging `OfferState` to `UpdateClass::Broadcast` would
+                //   stamp `(sender, key)` with the 20 ms `MIN_BROADCAST_INTERVAL`
+                //   and cause the immediate follow-up `BroadcastToStreaming*` or
+                //   downgraded inline `BroadcastTo*` on fast (<20 ms) links to
+                //   self-throttle and emit spurious `ResyncRequest`s.
+                // - `OfferResponse` performs no merge and is gated by O(1)
+                //   membership in our bounded `StreamOfferRegistry` (checked
+                //   before cloning); `OfferState` is gated by its own per-peer,
+                //   global, per-(peer, contract) interval, reply-rate, and
+                //   in-flight size guards inside `StreamOfferRegistry`.
+                match op {
+                    update::UpdateMsg::OfferState {
+                        id,
+                        key,
+                        state_hash,
+                        ..
+                    } => {
+                        update::stream_offer::handle_inbound_offer_state(
+                            op_manager.clone(),
+                            *id,
+                            *key,
+                            *state_hash,
+                            sender_addr,
+                        );
+                        return Ok(());
+                    }
+                    update::UpdateMsg::OfferResponse { id, key, decision } => {
+                        if !op_manager
+                            .stream_offers
+                            .resolve_ref(*id, sender_addr, *key, decision)
+                        {
+                            update::broadcast_tree::handle_inbound_lazy_offer_response(
+                                op_manager.clone(),
+                                *id,
+                                *key,
+                                sender_addr,
+                                decision,
+                            );
+                        }
+                        return Ok(());
+                    }
+                    update::UpdateMsg::BroadcastPrune { key, .. } => {
+                        op_manager.broadcast_tree.handle_inbound_broadcast_prune(
+                            &op_manager,
+                            *key,
+                            sender_addr,
+                        );
+                        return Ok(());
+                    }
+                    update::UpdateMsg::BroadcastGraft { key, .. } => {
+                        op_manager.broadcast_tree.handle_inbound_broadcast_graft(
+                            &op_manager,
+                            *key,
+                            sender_addr,
+                        );
+                        return Ok(());
+                    }
+                    update::UpdateMsg::RequestUpdate { .. }
+                    | update::UpdateMsg::BroadcastTo { .. }
+                    | update::UpdateMsg::RequestUpdateStreaming { .. }
+                    | update::UpdateMsg::BroadcastToStreaming { .. }
+                    | update::UpdateMsg::BroadcastToV2 { .. }
+                    | update::UpdateMsg::BroadcastToStreamingV2 { .. }
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { .. } => {}
+                }
+
                 // Which budget this message is charged against (#5510).
-                // Matched exhaustively, and the four broadcast opcodes map
-                // to ONE class so switching between them gains nothing —
+                // Matched exhaustively, and the five broadcast opcodes map
+                // to ONE class so switching between them gains nothing:
                 // see `crate::ring::update_rate_limit::UpdateClass`. A new
                 // UPDATE wire variant will fail to compile here, which is
                 // the point: it must be classified deliberately rather
@@ -1991,25 +2233,22 @@ where
                     update::UpdateMsg::BroadcastTo { .. }
                     | update::UpdateMsg::BroadcastToV2 { .. }
                     | update::UpdateMsg::BroadcastToStreaming { .. }
-                    | update::UpdateMsg::BroadcastToStreamingV2 { .. } => {
+                    | update::UpdateMsg::BroadcastToStreamingV2 { .. }
+                    | update::UpdateMsg::BroadcastToDeltaStreaming { .. } => {
                         crate::ring::update_rate_limit::UpdateClass::Broadcast
                     }
+                    update::UpdateMsg::OfferState { .. }
+                    | update::UpdateMsg::OfferResponse { .. }
+                    | update::UpdateMsg::BroadcastPrune { .. }
+                    | update::UpdateMsg::BroadcastGraft { .. } => {
+                        tracing::warn!(
+                            tx = %op.id(),
+                            %sender_addr,
+                            "unexpected control message reached rate limiter; ignoring"
+                        );
+                        return Ok(());
+                    }
                 };
-
-                // Phase 7 ban-list gate. Runs BEFORE the rate limiter
-                // so a banned contract's traffic doesn't even count
-                // against the per-(sender, contract) window — keeps
-                // the rate limiter's signal-to-noise high.
-                if op_manager.ring.contract_ban_list.is_banned(key.id()) {
-                    tracing::debug!(
-                        tx = %op.id(),
-                        %key,
-                        %sender_addr,
-                        phase = "update_dispatch_banned_drop",
-                        "UPDATE dispatch: dropping request for banned contract"
-                    );
-                    return Ok(());
-                }
 
                 let rate_decision = op_manager.ring.update_rate_limiter.check_and_record(
                     sender_addr,
@@ -2081,7 +2320,7 @@ where
                             // #5510: a dropped BROADCAST needs a repair; a
                             // dropped REQUEST does not.
                             //
-                            // For the four `BroadcastTo*` variants the sender
+                            // For the five `BroadcastTo*` variants the sender
                             // has ALREADY cached its own summary as ours
                             // (`broadcast_queue.rs::record_delivery_to_interest`
                             // refreshes on a local enqueue, not on a receiver
@@ -2372,6 +2611,7 @@ where
                             *total_size,
                             sender_addr,
                             crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                            false,
                         )
                         .await
                         {
@@ -2384,7 +2624,7 @@ where
                         }
                         return Ok(());
                     }
-                    // #5147. These two arms are the ONLY places a target list
+                    // #5147. These three arms are the ONLY places a target list
                     // is honored, and that is the security rule rather than an
                     // implementation detail: the list is trusted solely because
                     // it arrived on the message that delivered the payload, so
@@ -2435,6 +2675,7 @@ where
                             *total_size,
                             sender_addr,
                             covered.clone(),
+                            false,
                         )
                         .await
                         {
@@ -2445,6 +2686,45 @@ where
                                 "UPDATE relay dispatch: start_relay_broadcast_to_streaming (v2) failed"
                             );
                         }
+                        return Ok(());
+                    }
+                    update::UpdateMsg::BroadcastToDeltaStreaming {
+                        id,
+                        key,
+                        stream_id,
+                        total_size,
+                        covered,
+                    } => {
+                        if let Err(err) = update::op_ctx_task::start_relay_broadcast_to_streaming(
+                            op_manager.clone(),
+                            *id,
+                            *key,
+                            *stream_id,
+                            *total_size,
+                            sender_addr,
+                            covered.clone(),
+                            true,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                tx = %id,
+                                %key,
+                                error = %err,
+                                "UPDATE relay dispatch: start_relay_broadcast_to_streaming (delta) failed"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    update::UpdateMsg::OfferState { .. }
+                    | update::UpdateMsg::OfferResponse { .. }
+                    | update::UpdateMsg::BroadcastPrune { .. }
+                    | update::UpdateMsg::BroadcastGraft { .. } => {
+                        tracing::warn!(
+                            tx = %op.id(),
+                            %sender_addr,
+                            "unexpected control message reached relay dispatch; ignoring"
+                        );
                         return Ok(());
                     }
                 }
@@ -2473,9 +2753,9 @@ where
             }
 
             // Relay SUBSCRIBE dispatch. Originator loopback
-            // (`source_addr=None`) is mapped to
-            // `upstream_addr=own_addr` so the same
-            // `start_relay_subscribe` driver handles both.
+            // (`source_addr=None`) is passed explicitly rather than
+            // inferred from `upstream_addr == own_addr`.
+            let originator_loopback = source_addr.is_none();
             let effective_upstream =
                 source_addr.or_else(|| op_manager.ring.connection_manager.get_own_addr());
             if let Some(upstream_addr) = effective_upstream {
@@ -2511,6 +2791,7 @@ where
                             visited.clone(),
                             *is_renewal,
                             upstream_addr,
+                            originator_loopback,
                         )
                         .await
                         {
@@ -2596,21 +2877,42 @@ where
             // behind that nothing ever removes.
             let Some(result) = op_manager
                 .neighbor_hosting
-                .handle_message_unless_disconnected(&source_pub_key, message.clone(), || {
-                    op_manager
-                        .ring
-                        .connection_manager
-                        .get_peer_by_pub_key(&source_pub_key)
-                        .is_some()
-                })
+                .handle_message_unless_disconnected(
+                    &source_pub_key,
+                    message.clone(),
+                    op_manager.interest_manager.now().into_std(),
+                    || {
+                        op_manager
+                            .ring
+                            .connection_manager
+                            .get_peer_by_pub_key(&source_pub_key)
+                            .is_some()
+                    },
+                )
             else {
                 tracing::debug!(
                     %source,
                     peer = %source_pub_key,
                     "NeighborHosting: sender left the ring while its message was applied, discarded"
                 );
+                // Reconcile tracked Plumtree contracts in case `handle_message_at`
+                // removed a contract from `neighbor_hosting` right before
+                // `on_ring_connection_lost` captured `contracts_for_peer`.
+                op_manager
+                    .broadcast_tree
+                    .on_peer_disconnected_reconcile_tracked(&op_manager, &source_pub_key);
                 return Ok(());
             };
+            // Keep Plumtree's lazy-peer delta synchronized with the exact
+            // deduplicated additions/retractions applied to NeighborView.
+            if !result.newly_added.is_empty() || !result.actually_removed.is_empty() {
+                op_manager.broadcast_tree.on_peer_hosting_changes(
+                    &op_manager,
+                    &source_pub_key,
+                    &result.newly_added,
+                    &result.actually_removed,
+                );
+            }
             if let Some(response) = result.response {
                 // Send response back to sender
                 let response_msg =
@@ -4225,11 +4527,11 @@ pub(crate) fn full_summaries_message(
 /// hash-first exchange must not cost convergence, so there is exactly one
 /// implementation of "we decided this peer is stale, now fix it".
 ///
-/// `peer_key` is the stable identity of `source`, carried in solely so the
-/// shadow-mode futile-repair detector can attribute the attempt to the same
-/// (contract, peer) edge the outcome is later observed on
-/// (`crate::ring::futile_repair`). It gates nothing: a `None` here suppresses
-/// only the diagnostic recording, never a heal.
+/// `peer_key` is the stable identity of `source`, used by the futile-repair
+/// detector (`crate::ring::futile_repair`) to attribute repair attempts and
+/// apply quarantine suppression on the same `(contract, peer)` edge where
+/// outcomes are observed. A `None` here fails open (suppresses neither heals
+/// nor diagnostics for unknown peers).
 async fn emit_stale_peer_syncs(
     op_manager: &Arc<OpManager>,
     source: std::net::SocketAddr,
@@ -4287,6 +4589,30 @@ async fn emit_stale_peer_syncs(
             );
             continue;
         }
+        // #5153: suppress anti-entropy heals on quarantined (contract, peer)
+        // edges whose consecutive repairs never converged, unless verify-soon
+        // has an active force mark for our own originated write. Fast-path
+        // check BEFORE `get_contract_state` avoids contract-handler IPC and
+        // preserves `emit_budget` for healthy edges.
+        let force_verify_soon = peer_key.is_some_and(|pk| {
+            op_manager
+                .verify_soon
+                .has_forced(&contract, pk, op_manager.ring.time_source.now())
+        });
+        if let Some(pk) = peer_key
+            && !force_verify_soon
+            && op_manager
+                .interest_manager
+                .should_suppress_futile_repair(&contract, pk)
+        {
+            tracing::debug!(
+                %contract,
+                stale_peer = %source,
+                phase = "interest_sync_futile_quarantine_skip",
+                "skipping summary-mismatch sync for quarantined futile-repair edge"
+            );
+            continue;
+        }
         let Some(state) = get_contract_state(op_manager, &contract).await else {
             tracing::trace!(
                 contract = %contract,
@@ -4294,23 +4620,31 @@ async fn emit_stale_peer_syncs(
             );
             continue;
         };
-        // Count this contract against the emit budget: it has local state and
-        // is not banned, so we are about to emit a SyncStateToPeer event for
-        // it. Increment before the emit so a channel-full drop still consumes
-        // the budget — the dropped event is retried next cycle exactly like an
-        // over-cap one.
-        emitted += 1;
-        // SHADOW MODE (futile-repair detector, `crate::ring::futile_repair`).
-        // Recorded HERE — past the ban and no-local-state gates and inside the
-        // budget — because those three skips mean no repair was sent. Charging
-        // the edge for a heal we never emitted would make the detector measure
-        // our own emit budget rather than whether repair works. Pure
-        // accounting: no gate, no early return, no behaviour change.
-        if let Some(pk) = peer_key {
-            op_manager
-                .interest_manager
-                .record_repair_attempt(&contract, pk);
+        // Atomically check quarantine and record the repair attempt AFTER
+        // `get_contract_state().await` (past ban, quarantine, no-local-state,
+        // and emit-budget gates) to close the TOCTOU window between concurrent
+        // `Summaries` handlers racing to emit a post-cooldown re-probe.
+        if let Some(pk) = peer_key
+            && !op_manager.interest_manager.try_record_repair_attempt(
+                &contract,
+                pk,
+                force_verify_soon,
+            )
+        {
+            tracing::debug!(
+                %contract,
+                stale_peer = %source,
+                phase = "interest_sync_futile_quarantine_race_skip",
+                "skipping summary-mismatch sync for quarantined futile-repair edge (in-flight re-probe)"
+            );
+            continue;
         }
+        // Count this contract against the emit budget: it has local state and
+        // is not banned or quarantined, so we are about to emit a
+        // SyncStateToPeer event for it. Increment before the emit so a
+        // channel-full drop still consumes the budget: the dropped event is
+        // retried next cycle exactly like an over-cap one.
+        emitted += 1;
         // Fires per stale-peer detection during interest sync, which is
         // dominant on hot contracts. Diagnostic-grade rather than
         // user-actionable; keep accessible via RUST_LOG=…=debug.
@@ -4490,6 +4824,8 @@ pub mod stale_peer_heal_observations {
 ///
 /// This function processes the interest exchange protocol:
 /// - `Interests`: Connection-time discovery of shared contract interests
+/// - `InterestsDigest`: Digest-first periodic interest heartbeat (#5157)
+/// - `InterestsRequest`: Full-list fallback on `InterestsDigest` miss/mismatch (#5157)
 /// - `Summaries`: State summaries for shared contracts
 /// - `SummaryDigests`: hash-first advertisement of those same summaries (#4965)
 /// - `SummaryRequest`: the bytes-on-mismatch follow-up to `SummaryDigests`
@@ -4512,280 +4848,31 @@ async fn handle_interest_sync_message(
             );
 
             let peer_key = get_peer_key_from_addr(op_manager, source);
-
-            // Full-replace semantics: the incoming hashes represent the peer's
-            // complete interest set. Remove entries for contracts whose hash is
-            // NOT in the incoming set, then register/refresh the rest.
             if let Some(ref pk) = peer_key {
-                let incoming_hashes: std::collections::HashSet<u32> =
-                    hashes.iter().copied().collect();
-                let current_contracts = op_manager.interest_manager.get_contracts_for_peer(pk);
-
-                // Hash collisions (FNV-1a u32) can cause a stale entry to
-                // survive if its hash collides with a live one. This is the
-                // safe direction — false negatives on removal, not false
-                // positives — and extremely rare in practice.
-                let mut removed = 0usize;
-                for contract in &current_contracts {
-                    let h = contract_hash(contract);
-                    if !incoming_hashes.contains(&h) {
-                        op_manager.interest_manager.remove_peer_interest_for(
-                            contract,
-                            pk,
-                            crate::ring::interest::InterestRemovalCause::InterestsReplace,
-                        );
-                        removed += 1;
-                    }
-                }
-                if removed > 0 {
-                    tracing::debug!(
-                        from = %source,
-                        removed,
-                        "Full-replace: removed stale interest entries"
-                    );
-                }
-            }
-
-            // Find contracts we share interest in
-            let matching = op_manager.interest_manager.get_matching_contracts(&hashes);
-
-            // #5155: resolve the wire form BEFORE building anything, and take
-            // exactly one reading of the version gate (see
-            // `summary_reply_form`). The form still decides the ENCODING and
-            // whether a byte budget applies; since #5238 it no longer decides
-            // WHETHER the reply is bounded — both forms are.
-            let form = summary_reply_form(op_manager, source);
-
-            // Positions in `matching` whose summaries this reply carries, in
-            // the order they are charged against the caps.
-            //
-            // A bounded window that rotates from where the last reply to this
-            // peer stopped, so successive rounds cover the whole set instead of
-            // re-sending the same prefix forever. The resume point is derived
-            // from the last contract id SENT rather than a stored index, which
-            // is what makes it survive contracts being added and removed
-            // between rounds — see `first_index_after`.
-            //
-            // #5238: the digest path is windowed too. #5155 left it whole
-            // because it was bounding BYTES and a digest is 21 of them, but
-            // every entry of either form costs one `summary_if_hosted_or_in_use`
-            // call to produce, and that call is what stormed. Only the LIMIT
-            // differs by form, and only the full-bytes path additionally
-            // charges a byte budget on top (see the loop below).
-            //
-            // #5338: the cap counts entries that COST a summarize call, and the
-            // window is walked up to `MAX_SUMMARY_ENTRIES_PER_MESSAGE`
-            // candidate positions to fill it. `matching` comes from
-            // `contract_hash_index`, which peer interest registrations populate
-            // as well as our own hosting, so it contains contracts we track but
-            // do NOT host; those return `None` through the in-memory gate
-            // without any contract-handler round trip. Charging them a slot
-            // spent a CPU budget on entries that cost no CPU, so convergence
-            // latency for the contracts we can actually advertise scaled with
-            // `|matching|` while the cost being bounded scaled only with the
-            // hosted subset.
-            let summarize_cap = match form {
-                SummaryReplyForm::Digests => MAX_DIGEST_SUMMARIES_PER_REPLY,
-                SummaryReplyForm::FullBytes => MAX_FALLBACK_SUMMARIES_PER_REPLY,
-            };
-            // #5338: keyed by the peer's stable transport key, not by the
-            // address it happens to be reaching us from. Without a resolvable
-            // key there is no identity to rotate against, so the reply takes a
-            // fresh random offset and records nothing — the same degraded mode
-            // an evicted cursor gets, and it only arises for a source we have
-            // no connection entry for, which is also a source whose interest we
-            // do not register above.
-            let window = {
-                let start = peer_key.as_ref().map_or_else(
-                    || {
-                        if matching.is_empty() {
-                            0
-                        } else {
-                            crate::config::GlobalRng::random_range(0..matching.len())
-                        }
-                    },
-                    |pk| {
-                        op_manager
-                            .interest_manager
-                            .begin_summary_window(pk, &matching)
-                    },
-                );
-                crate::ring::interest::rotation_window_indices(
-                    matching.len(),
-                    start,
-                    MAX_SUMMARY_ENTRIES_PER_MESSAGE,
-                )
-            };
-
-            // Register/refresh peer interest for EVERY shared contract, not just
-            // the ones this round summarises. The rotation bounds what we
-            // ADVERTISE; interest bookkeeping decides who is a viable broadcast
-            // target, and rotating it would drop this peer out of the broadcast
-            // set for whatever fell outside the window — turning a bandwidth
-            // bound into missed updates.
-            if let Some(ref pk) = peer_key {
-                for contract in &matching {
-                    // Refresh TTL for existing entries (preserves cached summary).
-                    // Only register new interest if this is a genuinely new entry;
-                    // otherwise register_peer_interest would overwrite the cached
-                    // summary with None, defeating delta optimization.
-                    // One acquisition via the refresh's own bool — see
-                    // `InterestManager::refresh_peer_interest` for why the
-                    // `get_peer_interest(..).is_some()` form it replaces was both
-                    // expensive (it clones the cached summary) and racy. This runs
-                    // per shared contract per heartbeat, so the clone was not free.
-                    if !op_manager
-                        .interest_manager
-                        .refresh_peer_interest(contract, pk)
-                    {
-                        let is_new = op_manager.interest_manager.register_peer_interest_from(
-                            contract,
-                            pk.clone(),
-                            None, // New entry; summary arrives in their Summaries response
-                            false,
-                            crate::ring::interest::InterestRegistrationSource::Interests,
-                        );
-                        if is_new {
-                            // #4359 (MUST-FIX 1): an Interests-sync registration
-                            // makes this peer a viable broadcast target. Flush
-                            // any deferred fresh-contract broadcast so a cold-id
-                            // PUT that gave up with no targets reaches it.
-                            op_manager
-                                .flush_pending_broadcast_on_interest(contract)
-                                .await;
-                        }
-                    }
-                }
-            }
-
-            // Build the summaries this reply carries, in rotation order.
-            // Sized to the WINDOW, not the summarize budget: the vec holds the
-            // free entries too, so `summarize_cap` would under-reserve by up to
-            // the ceiling and reallocate mid-reply (#5338 review D).
-            let mut entries = Vec::with_capacity(window.len());
-            let mut summary_bytes_used = 0usize;
-            let mut last_included: Option<ContractInstanceId> = None;
-            // Entries that cost a `summary_if_hosted_or_in_use` round trip.
-            // This — not `entries.len()` — is what the cap bounds (#5338).
-            let mut summarized = 0usize;
-            for &index in &window {
-                // Checked BEFORE the entry rather than after, so the loop stops
-                // on the round trip that would breach the budget instead of
-                // making it first. A free entry never trips it, which is the
-                // whole point; free entries trailing the last charged one are
-                // simply not reached, keeping the message no larger than the
-                // budget needs it to be.
-                if summarized >= summarize_cap {
-                    break;
-                }
-                let contract = matching[index];
-                // #5155 byte budget. The check is RETROSPECTIVE — it asks
-                // whether the budget is already spent, not whether this entry
-                // would breach it — which is what guarantees the first entry
-                // always goes out and a summary larger than the whole budget
-                // cannot stall the rotation behind it. `entries.is_empty()` is
-                // belt-and-braces: the accumulator only grows once an entry is
-                // pushed, so it is implied today, and it is here so that a
-                // future edit charging bytes for skipped entries cannot turn
-                // this into a reply that carries nothing. See
-                // `MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY`.
-                if form == SummaryReplyForm::FullBytes
-                    && !entries.is_empty()
-                    && summary_bytes_used >= MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY
+                op_manager
+                    .interest_manager
+                    .record_peer_interest_hashes(pk, &hashes);
+                // Post-write ring-membership check (ANT-2026-VLEFNWN1 pattern):
+                // if the peer left the ring while we wrote its cache entry,
+                // evict immediately so a departed peer cannot linger in the LRU.
+                if op_manager
+                    .ring
+                    .connection_manager
+                    .get_peer_by_pub_key(&pk.0)
+                    .is_none()
                 {
-                    break;
+                    op_manager
+                        .interest_manager
+                        .evict_peer_interest_hash_cache(pk);
                 }
-                let hash = contract_hash(&contract);
-                // Only summarize contracts we host or actively serve; phantom
-                // peer-interest contracts (no state, no live subscriber) have
-                // nothing to advertise and their pointless GetSummaryQuery
-                // round-trips were the dominant #4473 storm. See
-                // `summary_if_hosted_or_in_use`.
-                let probe = summary_if_hosted_or_in_use(op_manager, &contract).await;
-                // Charged from the PROBE's own report of what it did, never
-                // re-derived from whether a summary came back: a round trip
-                // that ran and returned nothing cost exactly as much as one
-                // that returned bytes, and must be charged.
-                if probe.summarized {
-                    summarized += 1;
-                }
-                summary_bytes_used += probe.summary.as_ref().map_or(0, |s| s.as_ref().len());
-                entries.push(SummaryEntry::from_summary(hash, probe.summary.as_ref()));
-                last_included = Some(*contract.id());
             }
-
-            // Advance the rotation to what was actually SENT. A budget cut
-            // short of the selected window must not advance past the entries it
-            // dropped, or they wait a full cycle instead of coming next.
-            //
-            // The entry COUNT goes with it (#5181): it is what tells the next
-            // round whether the cycle finished (re-randomise) or merely wrapped
-            // past the last id (resume at 0). Deriving that from the resume
-            // index alone was the bug.
-            //
-            // Known imprecisions, all accepted, none able to skip a contract
-            // permanently — because the window WRAPS and cycles complete, which
-            // is the property doing that work. The random origin defends a
-            // different failure (peer steering) and does not contribute to
-            // non-permanence; the two used to be offered jointly here, which is
-            // how the claim ended up wrong. Several of these end the cycle
-            // EARLY rather than late, so an arc can go unadvertised for an
-            // extra cycle — `SummaryCursor` is explicit that this is not a
-            // safe-direction-only approximation:
-            //
-            // - This advances on send ATTEMPT. The reply is handed to the
-            //   connection afterwards and a send failure is only logged, so a
-            //   dropped reply costs those contracts a cycle. Making it
-            //   delivery-driven would need an ack this exchange does not have.
-            // - Two `Interests` from the same peer handled concurrently both
-            //   read the same start and build the same window, losing one
-            //   round of progress. Reserving the window at read time instead
-            //   would trade that for a worse failure: a budget-cut round would
-            //   then skip everything it did not reach. The duplicate is not
-            //   double-CHARGED — it covers no new distance, so the advance
-            //   check discards it — but the round is still spent.
-            // - Two concurrent replies cut at DIFFERENT lengths by the byte
-            //   budget carry different last ids, so the shorter is not
-            //   recognised as ground the longer already covered.
-            // - Contract CHURN: ids removed from ground already swept while
-            //   others are inserted below the cursor let the count reach the
-            //   set size with current members never advertised this cycle.
-            // - The peer chooses `sorted`, so it chooses the length the count
-            //   is compared against. See `begin_summary_window`'s rustdoc for
-            //   the anti-steering limit this leaves open (#5313).
-            //
-            // #5238: recorded for BOTH forms now. Under #5155 only the
-            // full-bytes path rotated, so only it had a cursor to advance.
-            //
-            // #5338: recorded against the peer's KEY. Keying this by address
-            // discarded the cursor whenever a NATed peer resumed on a new
-            // source port, which sent that peer's rotation back to a random
-            // offset every reconnect.
-            if let (Some(pk), Some(last)) = (peer_key.as_ref(), last_included) {
-                op_manager.interest_manager.record_summary_cursor(
-                    pk,
-                    last,
-                    entries.len(),
-                    &matching,
-                );
-            }
-
-            if entries.is_empty() {
-                None
-            } else {
-                // #5052: the heartbeat reply — MULTI-entry, one per shared
-                // advertised contract, on every `Interests` received. #4965
-                // is the change #5052 anticipated here: this emitter now sends
-                // DIGESTS to a capable peer, and the tag rides the full-bytes
-                // fallback so the per-emitter rollup keeps attributing it.
-                // #5155 bounds the full-bytes side; `form` is the single gate
-                // reading both that bound and this encoding are taken from.
-                Some(summaries_reply_in_form(
-                    form,
-                    entries,
-                    SummariesEmitter::InterestsReply,
-                ))
-            }
+            handle_peer_interests_hashes(
+                op_manager,
+                source,
+                peer_key,
+                PeerHashesInput::Raw(&hashes),
+            )
+            .await
         }
 
         InterestMessage::Summaries { entries, .. } => {
@@ -4891,6 +4978,48 @@ async fn handle_interest_sync_message(
                     entries.rotate_left(start);
                     entries.truncate(MAX_SUMMARY_ENTRIES_PER_MESSAGE);
                 }
+                // #5153 prerequisite 2: make the per-message staleness-probe
+                // budget position-independent for contracts with an unsettled
+                // repair attempt. Without this, padding a `Summaries` message
+                // with 32 novel-byte entries puts later stuck contracts into
+                // `OutcomeEvidence::ProbeBudgetExhausted` indefinitely so they
+                // can never advance toward quarantine. Deduplicate by wire hash
+                // (`entry.hash`) so neither repeated entries nor k-way FNV-1a
+                // hash collisions can multiply probes ahead of other pending
+                // contracts, and rotate whenever `pending_entries.len() > 1` so
+                // wire order cannot deterministically pin a stuck contract past
+                // the 32-probe cap even under hash collisions.
+                let pending_repair = op_manager.interest_manager.pending_repair_contracts(&pk);
+                if !pending_repair.is_empty() {
+                    let mut pending_entries = Vec::new();
+                    let mut other_entries = Vec::with_capacity(entries.len());
+                    let mut seen_pending_hashes: HashSet<u32> = HashSet::new();
+                    for entry in entries {
+                        let is_first_pending = entry.summary_bytes.is_some()
+                            && !seen_pending_hashes.contains(&entry.hash)
+                            && op_manager
+                                .interest_manager
+                                .lookup_by_hash(entry.hash)
+                                .into_iter()
+                                .any(|c| {
+                                    op_manager.interest_manager.has_local_interest(&c)
+                                        && pending_repair.contains(&c)
+                                });
+                        if is_first_pending {
+                            seen_pending_hashes.insert(entry.hash);
+                            pending_entries.push(entry);
+                        } else {
+                            other_entries.push(entry);
+                        }
+                    }
+                    if pending_entries.len() > 1 {
+                        let start =
+                            crate::config::GlobalRng::random_range(0..pending_entries.len());
+                        pending_entries.rotate_left(start);
+                    }
+                    pending_entries.extend(other_entries);
+                    entries = pending_entries;
+                }
                 // Charged per ENTRY rather than per contract, as the pre-#5338
                 // cap was: a hash collision makes one entry fetch for several
                 // contracts, so this is the same slight under-count it always
@@ -4932,7 +5061,7 @@ async fn handle_interest_sync_message(
                         let our_summary = if costs_a_summarize || emit_confirmed {
                             summary_if_hosted_or_in_use(op_manager, &contract)
                                 .await
-                                .summary
+                                .into_local_summary()
                         } else {
                             None
                         };
@@ -4955,7 +5084,7 @@ async fn handle_interest_sync_message(
                         // differ byte-wise; ask the contract itself whether we
                         // hold state the peer lacks. See
                         // `summary_indicates_stale_peer`.
-                        // SHADOW MODE (futile-repair detector). What the
+                        // Futile-repair detector (`crate::ring::futile_repair`). What the
                         // `is_stale` below actually RESTS ON. `is_stale` is the
                         // right heal decision in all three cases, but only one
                         // of them is evidence about convergence: the other two
@@ -5080,11 +5209,11 @@ async fn handle_interest_sync_message(
                             _ => false,
                         };
 
-                        // SHADOW MODE (futile-repair detector,
-                        // `crate::ring::futile_repair`). This is the OUTCOME
-                        // observation: a two-sided comparison — both sides
-                        // reported a real summary — that settles whatever heal
-                        // we last sent on this edge. Gated on two-sidedness
+                        // Futile-repair detector (`crate::ring::futile_repair`).
+                        // This is the OUTCOME observation: a two-sided
+                        // comparison (both sides reported a real summary) that
+                        // settles whatever heal we last sent on this edge and
+                        // updates quarantine state. Gated on two-sidedness
                         // because a one-sided comparison is not a verdict about
                         // convergence; the `(None, Some(_))` and `_` arms above
                         // return `false` for "no basis to heal", not for
@@ -5095,7 +5224,7 @@ async fn handle_interest_sync_message(
                         // whole detector: it is what separates a repair that
                         // failed to converge from one that worked. `evidence`
                         // is what keeps the two conservative defaults out of
-                        // that number. Pure accounting, no behaviour change.
+                        // that number.
                         if our_summary.is_some() && their_summary.is_some() {
                             op_manager
                                 .interest_manager
@@ -5549,7 +5678,8 @@ async fn handle_interest_sync_message(
                             if !local_summaries.contains_key(contract.id()) {
                                 let fetched =
                                     summary_if_hosted_or_in_use(op_manager, &contract).await;
-                                local_summaries.insert(*contract.id(), fetched.summary);
+                                local_summaries
+                                    .insert(*contract.id(), fetched.into_local_summary());
                                 crate::config::GlobalTestMetrics::note_summary_cache_size(
                                     local_summaries.len(),
                                 );
@@ -5605,13 +5735,13 @@ async fn handle_interest_sync_message(
                                 let is_stale = crate::ring::interest::summary_indicates_stale_peer(
                                     &ours, &ours, None,
                                 );
-                                // SHADOW MODE (futile-repair detector,
-                                // `crate::ring::futile_repair`). Two-sided by
-                                // construction: the digest PROVED the peer's
-                                // summary bytes are ours, so this settles an
-                                // outstanding heal on the edge exactly as the
+                                // Futile-repair detector (`crate::ring::futile_repair`).
+                                // Two-sided by construction: the digest PROVED
+                                // the peer's summary bytes are ours, so this
+                                // settles an outstanding heal (and lifts any
+                                // active quarantine) on the edge exactly as the
                                 // `Summaries` arm does. `NeedBytes` deliberately
-                                // records nothing — it defers to the full-bytes
+                                // records nothing: it defers to the full-bytes
                                 // `Summaries` reply, which observes there, so
                                 // one divergence is never counted twice.
                                 //
@@ -5620,8 +5750,7 @@ async fn handle_interest_sync_message(
                                 // called on byte-identical operands here, which
                                 // short-circuits before any delta probe, so no
                                 // probe budget is consulted and no default can
-                                // be taken. Pure accounting, no behaviour
-                                // change.
+                                // be taken.
                                 op_manager.interest_manager.record_repair_outcome(
                                     &contract,
                                     &pk,
@@ -5844,10 +5973,18 @@ async fn handle_interest_sync_message(
             let mut entries = Vec::with_capacity(matching.len());
             for contract in matching {
                 let hash = contract_hash(&contract);
-                let summary = summary_if_hosted_or_in_use(op_manager, &contract)
-                    .await
-                    .summary;
-                entries.push(SummaryEntry::from_summary(hash, summary.as_ref()));
+                match summary_if_hosted_or_in_use(op_manager, &contract).await {
+                    SummaryProbeOutcome::NotHeld => {
+                        entries.push(SummaryEntry::from_summary(hash, None));
+                    }
+                    SummaryProbeOutcome::Available(summary) => {
+                        entries.push(SummaryEntry::from_summary(hash, Some(&summary)));
+                    }
+                    SummaryProbeOutcome::ShedOrFailed => {
+                        // #5212: omit rather than shipping a false `None` that
+                        // would clear the peer's good cached summary.
+                    }
+                }
             }
 
             if entries.is_empty() {
@@ -5873,6 +6010,22 @@ async fn handle_interest_sync_message(
             );
 
             let peer_key = get_peer_key_from_addr(op_manager, source);
+
+            if let Some(ref pk) = peer_key {
+                op_manager
+                    .interest_manager
+                    .apply_peer_interest_changes(pk, &added, &removed);
+                if op_manager
+                    .ring
+                    .connection_manager
+                    .get_peer_by_pub_key(&pk.0)
+                    .is_none()
+                {
+                    op_manager
+                        .interest_manager
+                        .evict_peer_interest_hash_cache(pk);
+                }
+            }
 
             // Handle removals
             if let Some(ref pk) = peer_key {
@@ -6004,10 +6157,17 @@ async fn handle_interest_sync_message(
                         // that is the residual of this family; bounding it
                         // needs a mechanism that cannot drop a new interest,
                         // not the rotation the periodic arms use.
-                        let summary = summary_if_hosted_or_in_use(op_manager, &contract)
-                            .await
-                            .summary;
-                        entries.push(SummaryEntry::from_summary(hash, summary.as_ref()));
+                        match summary_if_hosted_or_in_use(op_manager, &contract).await {
+                            SummaryProbeOutcome::NotHeld => {
+                                entries.push(SummaryEntry::from_summary(hash, None));
+                            }
+                            SummaryProbeOutcome::Available(summary) => {
+                                entries.push(SummaryEntry::from_summary(hash, Some(&summary)));
+                            }
+                            SummaryProbeOutcome::ShedOrFailed => {
+                                // #5212: omit rather than shipping a false `None`.
+                            }
+                        }
                     }
                 }
             }
@@ -6398,6 +6558,341 @@ async fn handle_interest_sync_message(
             // No response needed
             None
         }
+
+        InterestMessage::InterestsDigest { digest, count } => {
+            tracing::debug!(
+                from = %source,
+                count,
+                digest = format_args!("{digest:#018x}"),
+                "Received InterestsDigest message"
+            );
+            let peer_key = get_peer_key_from_addr(op_manager, source);
+            let Some(ref pk) = peer_key else {
+                tracing::debug!(
+                    from = %source,
+                    "InterestsDigest from unknown peer; ignoring"
+                );
+                return None;
+            };
+            if !op_manager
+                .interest_manager
+                .try_allow_interests_digest_reply(pk)
+            {
+                tracing::debug!(
+                    from = %source,
+                    "InterestsDigest throttled by per-peer rate limit"
+                );
+                return None;
+            }
+            if op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_pub_key(&pk.0)
+                .is_none()
+            {
+                op_manager
+                    .interest_manager
+                    .evict_peer_interest_hash_cache(pk);
+                return None;
+            }
+            if let Some(cached_view) = op_manager
+                .interest_manager
+                .matching_peer_interest_hashes(pk, digest, count)
+            {
+                return handle_peer_interests_hashes(
+                    op_manager,
+                    source,
+                    peer_key,
+                    PeerHashesInput::Cached(&cached_view),
+                )
+                .await;
+            }
+            tracing::debug!(
+                from = %source,
+                count,
+                "InterestsDigest missed or mismatched cached view; requesting full Interests"
+            );
+            Some(InterestMessage::InterestsRequest)
+        }
+
+        InterestMessage::InterestsRequest => {
+            let peer_key = get_peer_key_from_addr(op_manager, source);
+            let Some(ref pk) = peer_key else {
+                tracing::debug!(
+                    from = %source,
+                    "InterestsRequest from unknown peer; ignoring"
+                );
+                return None;
+            };
+            if !op_manager
+                .interest_manager
+                .try_allow_interests_request_reply(pk)
+            {
+                tracing::debug!(
+                    from = %source,
+                    "InterestsRequest throttled by per-peer rate limit"
+                );
+                return None;
+            }
+            if op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_pub_key(&pk.0)
+                .is_none()
+            {
+                op_manager
+                    .interest_manager
+                    .evict_peer_interest_hash_cache(pk);
+                return None;
+            }
+            let hashes = op_manager.interest_manager.get_all_interest_hashes();
+            tracing::debug!(
+                from = %source,
+                hash_count = hashes.len(),
+                "Responding to InterestsRequest with full Interests"
+            );
+            Some(InterestMessage::Interests { hashes })
+        }
+    }
+}
+
+/// Borrowed peer interest-hash set passed into [`handle_peer_interests_hashes`].
+/// `Cached` avoids allocating a temporary `HashSet<u32>` on the `InterestsDigest`
+/// hit path by using binary search over the sorted cached slice (#5157).
+enum PeerHashesInput<'a> {
+    Raw(&'a [u32]),
+    Cached(&'a crate::ring::interest::PeerInterestHashView),
+}
+
+/// Shared handler body for `InterestMessage::Interests` and a matched
+/// `InterestMessage::InterestsDigest` (#5157): performs full-replace stale
+/// removal, refreshes TTLs for every shared contract, and builds the bounded
+/// rotating summary reply.
+async fn handle_peer_interests_hashes(
+    op_manager: &Arc<OpManager>,
+    source: SocketAddr,
+    peer_key: Option<crate::ring::interest::PeerKey>,
+    hashes: PeerHashesInput<'_>,
+) -> Option<crate::message::InterestMessage> {
+    use crate::message::{SummariesEmitter, SummaryEntry};
+    use crate::ring::interest::contract_hash;
+
+    // Full-replace semantics: the incoming hashes represent the peer's
+    // complete interest set. Remove entries for contracts whose hash is
+    // NOT in the incoming set, then register/refresh the rest.
+    if let Some(ref pk) = peer_key {
+        let current_contracts = op_manager.interest_manager.get_contracts_for_peer(pk);
+
+        // Hash collisions (FNV-1a u32) can cause a stale entry to survive if
+        // its hash collides with a live one. This is the safe direction (false
+        // negatives on removal, not false positives) and rare in practice.
+        let mut removed = 0usize;
+        match hashes {
+            PeerHashesInput::Cached(view) => {
+                for contract in &current_contracts {
+                    let h = contract_hash(contract);
+                    if !view.contains(h) {
+                        op_manager.interest_manager.remove_peer_interest_for(
+                            contract,
+                            pk,
+                            crate::ring::interest::InterestRemovalCause::InterestsReplace,
+                        );
+                        removed += 1;
+                    }
+                }
+            }
+            PeerHashesInput::Raw(raw) => {
+                let incoming_hashes: std::collections::HashSet<u32> = raw.iter().copied().collect();
+                for contract in &current_contracts {
+                    let h = contract_hash(contract);
+                    if !incoming_hashes.contains(&h) {
+                        op_manager.interest_manager.remove_peer_interest_for(
+                            contract,
+                            pk,
+                            crate::ring::interest::InterestRemovalCause::InterestsReplace,
+                        );
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::debug!(
+                from = %source,
+                removed,
+                "Full-replace: removed stale interest entries"
+            );
+        }
+    }
+
+    // Find contracts we share interest in
+    let matching = match hashes {
+        PeerHashesInput::Cached(view) => op_manager
+            .interest_manager
+            .get_matching_contracts_sorted(view.hashes()),
+        PeerHashesInput::Raw(raw) => op_manager.interest_manager.get_matching_contracts(raw),
+    };
+
+    // #5155: resolve the wire form BEFORE building anything, and take exactly
+    // one reading of the version gate (see `summary_reply_form`). The form
+    // decides the encoding and whether a byte budget applies; since #5238 both
+    // forms are windowed.
+    let form = summary_reply_form(op_manager, source);
+
+    // Positions in `matching` whose summaries this reply carries, in the order
+    // they are charged against the caps.
+    //
+    // A bounded window that rotates from where the last reply to this peer
+    // stopped, so successive rounds cover the whole set instead of re-sending
+    // the same prefix forever. The resume point is derived from the last
+    // contract id covered rather than a stored index, which survives contract
+    // churn between rounds (see `first_index_after`).
+    //
+    // #5238: the digest path is windowed too because every entry of either
+    // form costs one `summary_if_hosted_or_in_use` call to produce.
+    //
+    // #5338: the cap counts entries that COST a summarize call, and the window
+    // is walked up to `MAX_SUMMARY_ENTRIES_PER_MESSAGE` candidate positions to
+    // fill it (unhosted tracked contracts return `SummaryProbeOutcome::NotHeld`
+    // through the in-memory gate at zero CPU cost).
+    let summarize_cap = match form {
+        SummaryReplyForm::Digests => MAX_DIGEST_SUMMARIES_PER_REPLY,
+        SummaryReplyForm::FullBytes => MAX_FALLBACK_SUMMARIES_PER_REPLY,
+    };
+    // #5338: keyed by the peer's stable transport key, not by its ephemeral
+    // address. Without a resolvable key, fall back to a fresh random offset.
+    let window = {
+        let start = peer_key.as_ref().map_or_else(
+            || {
+                if matching.is_empty() {
+                    0
+                } else {
+                    crate::config::GlobalRng::random_range(0..matching.len())
+                }
+            },
+            |pk| {
+                op_manager
+                    .interest_manager
+                    .begin_summary_window(pk, &matching)
+            },
+        );
+        crate::ring::interest::rotation_window_indices(
+            matching.len(),
+            start,
+            MAX_SUMMARY_ENTRIES_PER_MESSAGE,
+        )
+    };
+
+    // Register/refresh peer interest for EVERY shared contract, not just the
+    // ones this round summarizes. The rotation bounds what we advertise;
+    // interest bookkeeping decides who is a viable broadcast target, and
+    // rotating it would drop this peer out of the broadcast set for whatever
+    // fell outside the window.
+    if let Some(ref pk) = peer_key {
+        for contract in &matching {
+            // Refresh TTL for existing entries (preserves cached summary).
+            // Only register new interest if this is a genuinely new entry;
+            // otherwise register_peer_interest would overwrite the cached
+            // summary with None, defeating delta optimization. Uses a single
+            // acquisition via `refresh_peer_interest` to avoid cloning the
+            // cached summary per heartbeat.
+            if !op_manager
+                .interest_manager
+                .refresh_peer_interest(contract, pk)
+            {
+                let is_new = op_manager.interest_manager.register_peer_interest_from(
+                    contract,
+                    pk.clone(),
+                    None, // New entry; summary arrives in their Summaries response
+                    false,
+                    crate::ring::interest::InterestRegistrationSource::Interests,
+                );
+                if is_new {
+                    // #4359 (MUST-FIX 1): an Interests-sync registration makes
+                    // this peer a viable broadcast target. Flush any deferred
+                    // fresh-contract broadcast so a cold-id PUT reaches it.
+                    op_manager
+                        .flush_pending_broadcast_on_interest(contract)
+                        .await;
+                }
+            }
+        }
+    }
+
+    // Build the summaries this reply carries, in rotation order. Sized to the
+    // window, not `summarize_cap`, because free entries also go into `entries`
+    // (#5338 review D).
+    let mut entries = Vec::with_capacity(window.len());
+    let mut summary_bytes_used = 0usize;
+    let mut last_covered: Option<ContractInstanceId> = None;
+    // Positions visited in this window (including entries omitted on
+    // `ShedOrFailed`), passed to `record_summary_cursor` so a shed contract
+    // advances the rotation cursor instead of stalling it (#5181, #5212).
+    let mut covered = 0usize;
+    // Entries that cost a `summary_if_hosted_or_in_use` round trip (#5338).
+    let mut summarized = 0usize;
+    for &index in &window {
+        // Checked BEFORE the entry so we stop on the round trip that would
+        // breach the budget instead of making it first.
+        if summarized >= summarize_cap {
+            break;
+        }
+        let contract = matching[index];
+        // #5155 byte budget: retrospective check so the first entry always goes
+        // out and a single large summary cannot stall the rotation behind it.
+        // `entries.is_empty()` is load-bearing belt-and-braces so a future edit
+        // charging skipped entries cannot produce an empty reply.
+        if form == SummaryReplyForm::FullBytes
+            && !entries.is_empty()
+            && summary_bytes_used >= MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY
+        {
+            break;
+        }
+        let hash = contract_hash(&contract);
+        // Only summarize contracts we host or actively serve (#4473).
+        let probe = summary_if_hosted_or_in_use(op_manager, &contract).await;
+        // Charged from the probe's own report of what it did, never re-derived
+        // from whether a summary came back: a shed/failed round trip still cost
+        // a contract-handler trip and MUST be charged (#5338), while its entry
+        // is omitted rather than shipping a false `None` (#5212).
+        match probe {
+            SummaryProbeOutcome::NotHeld => {
+                entries.push(SummaryEntry::from_summary(hash, None));
+            }
+            SummaryProbeOutcome::Available(summary) => {
+                summarized += 1;
+                summary_bytes_used += summary.as_ref().len();
+                entries.push(SummaryEntry::from_summary(hash, Some(&summary)));
+            }
+            SummaryProbeOutcome::ShedOrFailed => {
+                summarized += 1;
+            }
+        }
+        covered += 1;
+        last_covered = Some(*contract.id());
+    }
+
+    // Advance the rotation to what was actually covered, recording the covered
+    // count alongside the last id (#5181, #5238, #5313, #5338) keyed by peer
+    // pubkey so NAT port changes preserve rotation progress. Accepted
+    // imprecisions (send-attempt advance, concurrent duplicate rounds,
+    // byte-budget cut differences, churn, peer-chosen set size) can end a
+    // cycle early but never permanently skip a contract because the window
+    // wraps.
+    if let (Some(pk), Some(last)) = (peer_key.as_ref(), last_covered) {
+        op_manager
+            .interest_manager
+            .record_summary_cursor(pk, last, covered, &matching);
+    }
+
+    if entries.is_empty() {
+        None
+    } else {
+        Some(summaries_reply_in_form(
+            form,
+            entries,
+            SummariesEmitter::InterestsReply,
+        ))
     }
 }
 
@@ -6493,7 +6988,9 @@ async fn get_contract_summary(
 
 /// Compute our summary for `key` for interest-sync, but ONLY if we host it or
 /// are actively serving it (a live local-client or downstream subscriber);
-/// otherwise return `None` without touching the contract-handling loop.
+/// otherwise return [`SummaryProbeOutcome::NotHeld`] without touching the
+/// contract-handling loop (or [`SummaryProbeOutcome::ShedOrFailed`] when the
+/// background summarize ran and was shed or failed, #5212).
 ///
 /// A node can carry *interest* in a contract it neither hosts nor serves —
 /// phantom interest advertised by peers in the InterestSync heartbeat, e.g. the
@@ -6532,61 +7029,82 @@ async fn get_contract_summary(
 async fn summary_if_hosted_or_in_use(
     op_manager: &Arc<OpManager>,
     key: &freenet_stdlib::prelude::ContractKey,
-) -> SummaryProbe {
+) -> SummaryProbeOutcome {
     if op_manager.ring.should_summarize_or_broadcast(key) {
         // Periodic interest-sync summarize: best-effort background work, so it
         // yields the contract loop to client/relay traffic (#4534 / #4473).
-        SummaryProbe {
-            summary: get_contract_summary(op_manager, key, crate::contract::Priority::Background)
-                .await,
-            summarized: true,
+        match get_contract_summary(op_manager, key, crate::contract::Priority::Background).await {
+            Some(summary) => SummaryProbeOutcome::Available(summary),
+            None => SummaryProbeOutcome::ShedOrFailed,
         }
     } else {
-        SummaryProbe {
-            summary: None,
-            summarized: false,
-        }
+        SummaryProbeOutcome::NotHeld
     }
 }
 
-/// What one [`summary_if_hosted_or_in_use`] call produced, together with
-/// whether it actually paid for it.
+/// Three-way outcome of one [`summary_if_hosted_or_in_use`] call (#5338, #5212).
 ///
-/// The two are reported together on purpose (#5338). The rotation window exists
-/// to bound the number of contract-handler round trips a reply makes, so its
-/// budget must be charged by the code that decides whether to make one — not
-/// re-derived by the caller from `summary.is_none()`, which conflates "the gate
-/// declined, nothing was spent" with "the round trip ran and came back empty".
-/// See the "metric describing a filtering decision" entry in
-/// `.claude/rules/bug-prevention-patterns.md` for the general shape and the
-/// three wrong counts it produced last time.
+/// The outcome and whether a round trip ran are encoded together on purpose
+/// (#5338). The rotation window exists to bound the number of contract-handler
+/// round trips a reply makes, so its budget must be charged from this enum
+/// rather than re-derived by the caller from `Option::is_none()`, which
+/// conflated "the gate declined, nothing was spent" (`NotHeld`) with "the round
+/// trip ran and came back empty" (`ShedOrFailed`). See the "metric describing a
+/// filtering decision" entry in `.claude/rules/bug-prevention-patterns.md` for
+/// the general shape and the three wrong counts it produced last time.
 ///
-/// For the population this matters for — a contract we track only because a
-/// peer registered interest in it — the gate really is pure in-memory work:
+/// Separately (#5212), reply producers (`Interests`, `InterestsDigest`,
+/// `SummaryRequest`, `ChangeInterests`) MUST omit `ShedOrFailed` entries rather
+/// than shipping `None`, which on the wire means "I have no state" and clears
+/// good cached summaries at every neighbor (`ClearedByNoneReport`).
+///
+/// For the population this matters for (a contract we track only because a peer
+/// registered interest in it), the gate really is pure in-memory work:
 /// `should_summarize_or_broadcast` is
 /// `(is_hosting_contract || contract_in_use) && contract_state_present`, and
 /// `&&` short-circuits, so a contract that is neither hosted nor in use never
 /// reaches the state-store lookup at all. It costs two map reads.
 ///
 /// The one declining class that DOES pay a state-store point lookup is the
-/// hosted-or-in-use contract with no stored state — the #4610 phantom — which
-/// is a small population by construction and still makes no contract-handler
-/// round trip and runs no WASM, which is the cost the budget is sized against.
+/// hosted-or-in-use contract with no stored state (the #4610 phantom), which is
+/// a small population by construction and still makes no contract-handler round
+/// trip and runs no WASM, which is the cost the budget is sized against.
 ///
 /// This paragraph is load-bearing for anyone retuning
 /// [`MAX_SUMMARY_ENTRIES_PER_MESSAGE`], which is why it is stated precisely
 /// rather than hedged. An earlier version of it claimed the gate was "not
 /// literally free" because of that state-store lookup, without noting the
-/// short-circuit — and a comment that overstates what walking past a free entry
+/// short-circuit, and a comment that overstates what walking past a free entry
 /// costs is an invitation to tighten the ceiling in order to buy back a cost
 /// that is not there. The costs that ceiling really rations are on the RECEIVE
 /// side and on the wire; see the constant.
-struct SummaryProbe {
-    /// Our summary. Absent when the gate declined OR when the round trip ran
-    /// and produced nothing; `summarized` is what tells those apart.
-    summary: Option<freenet_stdlib::prelude::StateSummary<'static>>,
-    /// Whether the contract-handler round trip actually ran.
-    summarized: bool,
+#[must_use]
+enum SummaryProbeOutcome {
+    /// Gate declined (`!should_summarize_or_broadcast`): no contract-handler
+    /// round trip ran; we hold no state for this contract.
+    NotHeld,
+    /// Gate passed and the contract-handler round trip returned our summary.
+    Available(freenet_stdlib::prelude::StateSummary<'static>),
+    /// Gate passed and the contract-handler round trip ran, but summarize was
+    /// shed under load or failed. Reply producers MUST omit the entry rather
+    /// than shipping a false `None` (#5212).
+    ShedOrFailed,
+}
+
+impl SummaryProbeOutcome {
+    /// Extract our local summary for RECEIVE/comparison callers (`Summaries`,
+    /// `SummaryDigests`), where `NotHeld` and `ShedOrFailed` both mean "no
+    /// local summary available to compare against".
+    ///
+    /// NEVER call this in a reply producer (`Interests`, `InterestsDigest`,
+    /// `SummaryRequest`, `ChangeInterests`): collapsing `ShedOrFailed` into
+    /// `None` would reintroduce #5212.
+    fn into_local_summary(self) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
+        match self {
+            Self::Available(summary) => Some(summary),
+            Self::NotHeld | Self::ShedOrFailed => None,
+        }
+    }
 }
 
 /// Get the PeerKey for a socket address.
@@ -7132,25 +7650,31 @@ mod tests {
     #[test]
     fn interest_sync_periodic_arms_summarize_only_hosted_or_in_use_pin() {
         let src = include_str!("node.rs");
+        // Restrict every scrape to production source so no needle can ever
+        // self-match this test's own literals (`bug-prevention-patterns.md`).
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("test module must be locatable");
+        let strip_comments = |s: &str| -> String {
+            s.lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
 
         // The helper must gate the expensive call on the SINGLE composed
         // predicate `Ring::should_summarize_or_broadcast`, which is
         // `(is_hosting_contract || contract_in_use) && contract_state_present`.
-        // The composition (incl. the load-bearing `&&` vs `||` — an `||` would
-        // let a phantom pass and re-open the #4610 storm) is behaviourally
-        // verified by `summarize_gate_skips_stateless_phantom_keeps_stateful_4610`
-        // in ring/hosting.rs. Here we only pin that the helper DELEGATES to it
-        // rather than re-inlining a partial gate.
-        let helper_start = src
+        let helper_start = production
             .find("async fn summary_if_hosted_or_in_use(")
-            .expect("summary_if_hosted_or_in_use helper not found");
+            .expect("summary_if_hosted_or_in_use helper not found in production code");
         // Bound the slice to the helper body (its closing `}` at column 0) so the
         // gate-condition assertions below can't false-pass on a neighboring fn.
         let helper_end = helper_start
-            + src[helper_start..]
+            + production[helper_start..]
                 .find("\n}\n")
                 .expect("summary_if_hosted_or_in_use body end not found");
-        let helper_src = &src[helper_start..helper_end];
+        let helper_src = strip_comments(&production[helper_start..helper_end]);
         assert!(
             helper_src.contains("should_summarize_or_broadcast"),
             "summary_if_hosted_or_in_use must gate on the composed \
@@ -7159,27 +7683,65 @@ mod tests {
              would re-admit phantom stateless contracts"
         );
 
-        // Slice the periodic arms = handler start .. the ResyncRequest arm.
-        let handler_start = src
+        let handler_start = production
             .find("async fn handle_interest_sync_message(")
-            .expect("handle_interest_sync_message not found");
-        let resync_off = src[handler_start..]
+            .expect("handle_interest_sync_message not found in production code");
+        let handler_end = handler_start
+            + production[handler_start..]
+                .find("\n}\n")
+                .expect("handle_interest_sync_message body end not found");
+        let handler_body = &production[handler_start..handler_end];
+
+        let resync_off = handler_body
             .find("InterestMessage::ResyncRequest")
             .expect("ResyncRequest arm not found");
-        let periodic_arms = &src[handler_start..handler_start + resync_off];
+        let digest_off = handler_body
+            .find("InterestMessage::InterestsDigest")
+            .expect("InterestsDigest arm not found");
+        // Periodic arms = everything before ResyncRequest PLUS the appended
+        // InterestsDigest / InterestsRequest arms after ResyncResponse.
+        let periodic_pre_resync = strip_comments(&handler_body[..resync_off]);
+        let periodic_post_resync = strip_comments(&handler_body[digest_off..]);
+
+        let interests_helper_start = production
+            .find("async fn handle_peer_interests_hashes(")
+            .expect("handle_peer_interests_hashes helper not found in production code");
+        let interests_helper_end = interests_helper_start
+            + production[interests_helper_start..]
+                .find("\n}\n")
+                .expect("handle_peer_interests_hashes body end not found");
+        let interests_helper =
+            strip_comments(&production[interests_helper_start..interests_helper_end]);
 
         assert!(
-            !periodic_arms.contains("get_contract_summary("),
-            "the periodic interest-sync arms (Interests/Summaries/ChangeInterests) \
+            !periodic_pre_resync.contains("get_contract_summary(")
+                && !periodic_post_resync.contains("get_contract_summary(")
+                && !interests_helper.contains("get_contract_summary("),
+            "the periodic interest-sync arms (Interests/InterestsDigest/InterestsRequest/Summaries/ChangeInterests) \
              must call summary_if_hosted_or_in_use, not get_contract_summary \
-             directly (#4473) — a bare call here reintroduces the summarize storm"
+             directly (#4473) - a bare call here reintroduces the summarize storm"
         );
-        let gated_calls = periodic_arms
+        // Pin that BOTH `Interests` (pre-Resync) and `InterestsDigest`
+        // (post-Resync) actually delegate to `handle_peer_interests_hashes(`.
+        assert!(
+            periodic_pre_resync.contains("handle_peer_interests_hashes(")
+                && periodic_post_resync.contains("handle_peer_interests_hashes("),
+            "both Interests and InterestsDigest arms must delegate to handle_peer_interests_hashes("
+        );
+        let helper_gated_calls = interests_helper
             .matches("summary_if_hosted_or_in_use(")
             .count();
         assert!(
+            helper_gated_calls >= 1,
+            "handle_peer_interests_hashes must call summary_if_hosted_or_in_use, found {helper_gated_calls}"
+        );
+        let gated_calls = periodic_pre_resync
+            .matches("summary_if_hosted_or_in_use(")
+            .count()
+            + helper_gated_calls;
+        assert!(
             gated_calls >= 5,
-            "expected the 5 periodic interest-sync arms (Interests, Summaries, \
+            "expected the 5 periodic interest-sync arms (Interests/InterestsDigest, Summaries, \
              SummaryDigests, SummaryRequest, ChangeInterests) to call \
              summary_if_hosted_or_in_use, found {gated_calls}. The hash-first \
              arms (#4965) summarize on the same schedule as the ones they \
@@ -7695,8 +8257,8 @@ mod tests {
              liveness closure passed to handle_message_unless_disconnected"
         );
         assert!(
-            !arm.contains(".handle_message("),
-            "NeighborHosting dispatch must not call the unguarded handle_message"
+            !arm.contains(".handle_message(") && !arm.contains(".handle_message_at("),
+            "NeighborHosting dispatch must not call an unguarded handle_message / handle_message_at"
         );
     }
 
@@ -11242,6 +11804,182 @@ mod tests {
                  would break the client-driver terminal-reply fast path."
             );
         }
+
+        /// Dispatch-seam regression test: `handle_pure_network_message_v1` must
+        /// derive `originator_loopback` from `source_addr.is_none()`, so remote
+        /// GET/PUT/SUBSCRIBE requests whose `source_addr == Some(own_addr)`
+        /// still hit `relay_driver_admission`, while `source_addr == None`
+        /// bypasses it.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn dispatch_does_not_treat_remote_some_own_addr_as_originator_loopback() {
+            use crate::message::{NetMessageV1, Transaction};
+            use crate::operations::VisitedPeers;
+            use crate::operations::get::GetMsg;
+            use crate::operations::put::PutMsg;
+            use crate::operations::relay_admission::PER_SOURCE_CAP;
+            use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+            use crate::operations::subscribe::SubscribeMsg;
+            use crate::operations::test_utils::{MockNetworkBridge, make_test_contract};
+            use crate::tracing::NetEventRegister;
+            use freenet_stdlib::prelude::{ContractInstanceId, RelatedContracts, WrappedState};
+            use std::collections::HashSet;
+
+            let (op_manager, mut rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store("dispatch-own-addr-provenance", 2).await;
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some((reply_tx, _msg, _target)) = rx.recv().await {
+                    held.push(reply_tx);
+                }
+            });
+
+            let own_addr = op_manager
+                .ring
+                .connection_manager
+                .get_own_addr()
+                .expect("own addr");
+            let held: Vec<_> = (0..PER_SOURCE_CAP)
+                .map(|_| {
+                    op_manager
+                        .relay_driver_admission
+                        .try_admit(own_addr)
+                        .expect("fill own_addr cap")
+                })
+                .collect();
+
+            let bridge = MockNetworkBridge::new();
+            let mut listener: Box<dyn NetEventRegister> =
+                Box::new(crate::tracing::DynamicRegister::new(vec![]));
+            let contract = make_test_contract(b"dispatch-own-addr-provenance");
+            let instance_id = ContractInstanceId::new([0xa1; 32]);
+
+            // Remote `Some(own_addr)` must NOT get the loopback exemption.
+            let get_tx = Transaction::new::<GetMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Get(GetMsg::Request {
+                    id: get_tx,
+                    instance_id,
+                    fetch_contract: false,
+                    htl: 3,
+                    visited: VisitedPeers::new(&get_tx),
+                    subscribe: false,
+                }),
+                Some(own_addr),
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("remote GET dispatch succeeds");
+
+            let put_tx = Transaction::new::<PutMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Put(PutMsg::Request {
+                    id: put_tx,
+                    contract: contract.clone(),
+                    related_contracts: RelatedContracts::default(),
+                    value: WrappedState::new(vec![1u8; 32]),
+                    htl: 3,
+                    skip_list: HashSet::new(),
+                }),
+                Some(own_addr),
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("remote PUT dispatch succeeds");
+
+            let sub_tx = Transaction::new::<SubscribeMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id: sub_tx,
+                    instance_id,
+                    htl: 3,
+                    visited: VisitedPeers::new(&sub_tx),
+                    is_renewal: false,
+                }),
+                Some(own_addr),
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("remote SUBSCRIBE dispatch succeeds");
+
+            assert_eq!(
+                op_manager.relay_driver_admission.refused_total(),
+                3,
+                "remote GET/PUT/SUBSCRIBE with Some(own_addr) must all hit relay_driver_admission"
+            );
+
+            // Genuine local loopback (`source_addr = None`) IS exempt.
+            let lb_get_tx = Transaction::new::<GetMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Get(GetMsg::Request {
+                    id: lb_get_tx,
+                    instance_id,
+                    fetch_contract: false,
+                    htl: 3,
+                    visited: VisitedPeers::new(&lb_get_tx),
+                    subscribe: false,
+                }),
+                None,
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("loopback GET dispatch succeeds");
+
+            let lb_put_tx = Transaction::new::<PutMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Put(PutMsg::Request {
+                    id: lb_put_tx,
+                    contract,
+                    related_contracts: RelatedContracts::default(),
+                    value: WrappedState::new(vec![2u8; 32]),
+                    htl: 3,
+                    skip_list: HashSet::new(),
+                }),
+                None,
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("loopback PUT dispatch succeeds");
+
+            let lb_sub_tx = Transaction::new::<SubscribeMsg>();
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::Subscribe(SubscribeMsg::Request {
+                    id: lb_sub_tx,
+                    instance_id,
+                    htl: 3,
+                    visited: VisitedPeers::new(&lb_sub_tx),
+                    is_renewal: false,
+                }),
+                None,
+                op_manager.clone(),
+                bridge,
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("loopback SUBSCRIBE dispatch succeeds");
+
+            assert_eq!(
+                op_manager.relay_driver_admission.refused_total(),
+                3,
+                "genuine loopback (source_addr = None) must bypass relay_driver_admission"
+            );
+            drop(held);
+        }
     }
 
     /// Tests for `fill_connect_response_acceptor_addr`. The driver
@@ -12525,7 +13263,7 @@ mod tests {
                     .expect("stale-contract emission loop not found");
             let window = &SOURCE[start..fn_end];
 
-            let record = window.find("record_repair_attempt(").expect(
+            let record = window.find("try_record_repair_attempt(").expect(
                 "the futile-repair attempt is no longer recorded in the heal \
                  emission loop — the detector cannot pair an outcome with an \
                  attempt that was never recorded",
@@ -12540,12 +13278,12 @@ mod tests {
                     "a banned contract is skipped, not healed",
                 ),
                 (
-                    "Skipping stale-peer sync",
-                    "a contract with no local state is skipped, not healed",
+                    "should_suppress_futile_repair",
+                    "a quarantined futile-repair edge is skipped, not healed",
                 ),
                 (
-                    "emitted += 1;",
-                    "the attempt must be counted with the emission it belongs to",
+                    "Skipping stale-peer sync",
+                    "a contract with no local state is skipped, not healed",
                 ),
             ] {
                 let gate_pos = window.find(gate).unwrap_or_else(|| {
@@ -12553,11 +13291,19 @@ mod tests {
                 });
                 assert!(
                     gate_pos < record,
-                    "record_repair_attempt must come AFTER `{gate}`: {why}, so \
+                    "try_record_repair_attempt must come AFTER `{gate}`: {why}, so \
                      charging the edge for it makes the futile-repair detector \
                      measure our own emit budget instead of whether repair works"
                 );
             }
+            let emitted_pos = window
+                .find("emitted += 1;")
+                .expect("heal-loop gate `emitted += 1;` not found: update this pin");
+            assert!(
+                record < emitted_pos,
+                "emitted += 1 must come AFTER try_record_repair_attempt so a \
+                 quarantine-suppressed edge never consumes emit_budget"
+            );
         }
 
         /// Source-scrape pin: the outcome sites must pass the COMPARISON
@@ -12959,6 +13705,10 @@ mod tests {
             /// bound: it counts the EXPENSIVE operation directly, rather than
             /// a proxy that could stay flat while the work still happened.
             summary_queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            /// Contract keys whose `GetSummaryQuery` returns
+            /// `Err(ContractQueueFull)` to simulate `Priority::Background`
+            /// shedding under load (#5212).
+            shed_summary_keys: std::sync::Arc<parking_lot::Mutex<HashSet<ContractKey>>>,
             _guard: Box<dyn std::any::Any>,
         }
 
@@ -13103,6 +13853,8 @@ mod tests {
             let handler_key = key;
             let summary_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let queries_for_handler = std::sync::Arc::clone(&summary_queries);
+            let shed_summary_keys = std::sync::Arc::new(parking_lot::Mutex::new(HashSet::new()));
+            let shed_for_handler = std::sync::Arc::clone(&shed_summary_keys);
             let handler = tokio::spawn(async move {
                 while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
                     #[allow(
@@ -13116,10 +13868,14 @@ mod tests {
                     let response = match ev {
                         ContractHandlerEvent::GetSummaryQuery { key } => {
                             queries_for_handler.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            ContractHandlerEvent::GetSummaryResponse {
-                                key,
-                                summary: Ok(StateSummary::from(summary_for_handler.clone())),
-                            }
+                            let summary = if shed_for_handler.lock().contains(&key) {
+                                Err(crate::contract::ExecutorError::other(
+                                    crate::contract::ContractQueueFull,
+                                ))
+                            } else {
+                                Ok(StateSummary::from(summary_for_handler.clone()))
+                            };
+                            ContractHandlerEvent::GetSummaryResponse { key, summary }
                         }
                         ContractHandlerEvent::GetQuery { .. } => {
                             ContractHandlerEvent::GetResponse {
@@ -13172,6 +13928,7 @@ mod tests {
                 new_peer,
                 old_peer,
                 summary_queries,
+                shed_summary_keys,
                 _guard: guard,
             }
         }
@@ -13382,6 +14139,785 @@ mod tests {
                 Some(their_summary),
                 "their real summary must be cached once received"
             );
+        }
+
+        /// End-to-end #5157 digest-first `Interests` exchange:
+        /// 1. Cold `InterestsDigest` triggers `InterestsRequest`, and immediate repeats are
+        ///    per-peer rate-limited (`None`).
+        /// 2. Full `Interests` seeds the receiver's cached hash view and replies normally.
+        /// 3. Subsequent matching `InterestsDigest` produces the same summary reply without
+        ///    resending the full hash list.
+        /// 4. `ChangeInterests` (add, remove, and overlapping add+remove) updates the cached
+        ///    digest so the old digest misses and the updated digest matches.
+        /// 5. Mismatched `InterestsDigest` (digest or count) falls back to `InterestsRequest`.
+        /// 6. `InterestsRequest` replies with full `Interests`, rate-limits immediate repeats,
+        ///    and both `InterestsDigest` and `InterestsRequest` ignore unknown peers.
+        #[tokio::test]
+        async fn interests_digest_exchange_and_request_rate_limit_end_to_end() {
+            let h = build_harness("hf-interests-digest", 17025, vec![9u8; 64]).await;
+            let hash = contract_hash(&h.key);
+            let pk = h.peer_key_of(h.new_peer);
+            let (digest, count) = crate::ring::interest::interest_hashes_digest(&[hash]);
+
+            // 1. Cold cache: InterestsDigest requests full Interests, and immediate
+            //    repeat is throttled by the per-peer InterestsDigest rate limit.
+            let cold_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsDigest { digest, count },
+            )
+            .await;
+            assert!(
+                matches!(cold_reply, Some(InterestMessage::InterestsRequest)),
+                "cold InterestsDigest must request full Interests, got {cold_reply:?}"
+            );
+            let digest_throttled = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsDigest { digest, count },
+            )
+            .await;
+            assert!(
+                digest_throttled.is_none(),
+                "immediate repeat InterestsDigest must be rate-limited, got {digest_throttled:?}"
+            );
+
+            // Reset digest throttle via evict helper (simulating next heartbeat window).
+            h.op_manager
+                .interest_manager
+                .evict_peer_interest_hash_cache(&pk);
+
+            // 2. Full Interests seeds the cache and returns SummaryDigests.
+            let seeded = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::Interests { hashes: vec![hash] },
+            )
+            .await;
+            assert!(
+                matches!(seeded, Some(InterestMessage::SummaryDigests { ref entries, .. }) if entries.len() == 1 && entries[0].hash == hash),
+                "full Interests must return SummaryDigests for capable peer, got {seeded:?}"
+            );
+
+            // Seed a cached summary on `h.key` AND a stale peer interest on an
+            // unrelated contract to verify `PeerHashesInput::Cached` preserves
+            // live cached summaries while removing stale entries.
+            let stale_key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([0xEEu8; 32]),
+                CodeHash::new([0xDDu8; 32]),
+            );
+            h.op_manager.interest_manager.register_peer_interest_from(
+                &stale_key,
+                pk.clone(),
+                None,
+                false,
+                crate::ring::interest::InterestRegistrationSource::Interests,
+            );
+            let live_summary = freenet_stdlib::prelude::StateSummary::from(vec![42u8; 16]);
+            h.op_manager.interest_manager.upsert_peer_summary_bounded(
+                &h.key,
+                &pk,
+                live_summary.clone(),
+                crate::ring::interest::SummaryPopulationSource::InterestSummary,
+                None,
+            );
+
+            // 3. Matching InterestsDigest produces the same SummaryDigests reply,
+            //    removes the stale interest, and preserves the live cached summary.
+            let matched = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsDigest { digest, count },
+            )
+            .await;
+            match matched {
+                Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].hash, hash);
+                    assert_eq!(
+                        entries[0].summary_digest,
+                        Some(summary_digest(&h.our_summary))
+                    );
+                }
+                other => {
+                    panic!("matching InterestsDigest must return SummaryDigests, got {other:?}")
+                }
+            }
+            assert!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_interest(&stale_key, &pk)
+                    .is_none(),
+                "InterestsDigest full-replace must remove stale peer interest absent from view"
+            );
+            assert_eq!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_summary(&h.key, &pk)
+                    .as_deref()
+                    .map(|s| s.to_vec()),
+                Some(live_summary.as_ref().to_vec()),
+                "InterestsDigest refresh must preserve existing cached summary for live contract"
+            );
+
+            // 4. ChangeInterests (adding a second contract + keeping `hash` via
+            //    overlapping added/removed) updates the cached digest in sync.
+            let extra_keys = host_many(&h, 1);
+            let hash2 = contract_hash(&extra_keys[0]);
+            let _ = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::ChangeInterests {
+                    added: vec![hash, hash2],
+                    removed: vec![hash],
+                },
+            )
+            .await;
+            let (new_digest, new_count) =
+                crate::ring::interest::interest_hashes_digest(&[hash, hash2]);
+            assert!(
+                h.op_manager
+                    .interest_manager
+                    .matching_peer_interest_hashes(&pk, digest, count)
+                    .is_none(),
+                "old digest must no longer match after ChangeInterests"
+            );
+            assert!(
+                h.op_manager
+                    .interest_manager
+                    .matching_peer_interest_hashes(&pk, new_digest, new_count)
+                    .is_some(),
+                "updated digest must match after ChangeInterests (added-wins)"
+            );
+
+            // Exercise mismatching digest and mismatching count through the handler.
+            let old_pk = h.peer_key_of(h.old_peer);
+            let _ = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::Interests { hashes: vec![hash] },
+            )
+            .await;
+            let bad_digest = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::InterestsDigest {
+                    digest: digest ^ 1,
+                    count,
+                },
+            )
+            .await;
+            assert!(
+                matches!(bad_digest, Some(InterestMessage::InterestsRequest)),
+                "mismatched digest must request full Interests, got {bad_digest:?}"
+            );
+            h.op_manager
+                .interest_manager
+                .evict_peer_interest_hash_cache(&old_pk);
+            let _ = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::Interests { hashes: vec![hash] },
+            )
+            .await;
+            let bad_count = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::InterestsDigest {
+                    digest,
+                    count: count + 1,
+                },
+            )
+            .await;
+            assert!(
+                matches!(bad_count, Some(InterestMessage::InterestsRequest)),
+                "mismatched count must request full Interests, got {bad_count:?}"
+            );
+
+            // 5. InterestsRequest returns full Interests once, then rate-limits repeats.
+            let req_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsRequest,
+            )
+            .await;
+            match req_reply {
+                Some(InterestMessage::Interests { hashes }) => {
+                    assert!(
+                        hashes.contains(&hash),
+                        "InterestsRequest reply must include locally hosted contract hash"
+                    );
+                }
+                other => panic!("InterestsRequest must reply with full Interests, got {other:?}"),
+            }
+            let throttled = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsRequest,
+            )
+            .await;
+            assert!(
+                throttled.is_none(),
+                "immediate repeat InterestsRequest must be rate-limited, got {throttled:?}"
+            );
+
+            // 6. Unknown peer address must be ignored by BOTH InterestsDigest
+            //    and InterestsRequest.
+            let unknown_addr: SocketAddr = "127.0.0.1:19999".parse().unwrap();
+            let unknown_digest_reply = handle_interest_sync_message(
+                &h.op_manager,
+                unknown_addr,
+                InterestMessage::InterestsDigest { digest, count },
+            )
+            .await;
+            assert!(
+                unknown_digest_reply.is_none(),
+                "InterestsDigest from unknown peer must be ignored, got {unknown_digest_reply:?}"
+            );
+            let unknown_reply = handle_interest_sync_message(
+                &h.op_manager,
+                unknown_addr,
+                InterestMessage::InterestsRequest,
+            )
+            .await;
+            assert!(
+                unknown_reply.is_none(),
+                "InterestsRequest from unknown peer must be ignored, got {unknown_reply:?}"
+            );
+        }
+
+        /// Regression test for #5212: when `Priority::Background` summarize is
+        /// shed or fails for a contract we genuinely hold, all reply producers
+        /// (`Interests`, `InterestsDigest`, `SummaryRequest`, `ChangeInterests`)
+        /// MUST omit that contract rather than shipping `None`, so the receiver
+        /// keeps its existing cached summary instead of clearing it via
+        /// `ClearedByNoneReport`. Truthful `NotHeld` contracts (gate declined)
+        /// still emit `None` without touching the contract handler.
+        #[tokio::test]
+        async fn shed_summarize_is_omitted_and_preserves_receiver_cached_summary_5212() {
+            use std::sync::atomic::Ordering;
+
+            let h = build_harness("hf-shed-5212", 17028, vec![11u8; 64]).await;
+            let k1 = h.key;
+            let extra = host_many(&h, 1);
+            let k2 = extra[0];
+            let hash1 = contract_hash(&k1);
+            let hash2 = contract_hash(&k2);
+
+            // A third contract with local interest (phantom interest, not
+            // hosted in the ring and not in use): `should_summarize_or_broadcast`
+            // is false -> truthful None, while `has_local_interest` is true so
+            // the receiver processes the `None` report in Step 6.
+            let unhosted_key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([0x77u8; 32]),
+                CodeHash::new([0x88u8; 32]),
+            );
+            let unhosted_hash = contract_hash(&unhosted_key);
+            let new_pk = h.peer_key_of(h.new_peer);
+            h.op_manager
+                .interest_manager
+                .register_local_hosting(&unhosted_key);
+
+            // Shed summarize ONLY for k1; k2 succeeds.
+            h.shed_summary_keys.lock().insert(k1);
+
+            // 1. Interests (digest-capable peer) with ONLY the shed contract -> None.
+            let only_shed = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::Interests {
+                    hashes: vec![hash1],
+                },
+            )
+            .await;
+            assert!(
+                only_shed.is_none(),
+                "Interests reply for a solely shed contract must be omitted (None), got {only_shed:?}"
+            );
+
+            // 2. Interests (digest-capable peer) with [k1 (shed), k2 (ok), unhosted (NotHeld)]:
+            //    k1 is omitted, k2 has Some(digest), unhosted has None without
+            //    hitting the contract handler.
+            let before_queries = h.summary_queries.load(Ordering::Relaxed);
+            let digest_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::Interests {
+                    hashes: vec![hash1, hash2, unhosted_hash],
+                },
+            )
+            .await;
+            let step2_queries = h.summary_queries.load(Ordering::Relaxed) - before_queries;
+            assert_eq!(
+                step2_queries, 2,
+                "k1 and k2 must each issue one GetSummaryQuery while unhosted NotHeld must issue 0"
+            );
+            match &digest_reply {
+                Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                    assert_eq!(
+                        entries.len(),
+                        2,
+                        "expected only k2 and unhosted_key (k1 omitted), got {entries:?}"
+                    );
+                    assert!(
+                        entries.iter().all(|e| e.hash != hash1),
+                        "shed contract k1 must be omitted from SummaryDigests, got {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == hash2 && e.summary_digest.is_some()),
+                        "healthy contract k2 must keep its digest, got {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == unhosted_hash && e.summary_digest.is_none()),
+                        "genuinely unhosted contract must still report truthful None, got {entries:?}"
+                    );
+                }
+                other => panic!("expected SummaryDigests reply, got {other:?}"),
+            }
+
+            // 3. Interests (legacy full-bytes peer) with [k1 (shed), k2 (ok)]:
+            //    k1 is omitted, k2 carries full bytes.
+            let full_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.old_peer,
+                InterestMessage::Interests {
+                    hashes: vec![hash1, hash2],
+                },
+            )
+            .await;
+            match &full_reply {
+                Some(InterestMessage::Summaries { entries, .. }) => {
+                    assert_eq!(entries.len(), 1, "shed k1 must be omitted: {entries:?}");
+                    assert_eq!(entries[0].hash, hash2);
+                    assert_eq!(
+                        entries[0].summary_bytes.as_deref(),
+                        Some(h.our_summary.as_slice())
+                    );
+                }
+                other => panic!("expected full Summaries with only k2, got {other:?}"),
+            }
+
+            // 4. SummaryRequest for solely-shed [k1] -> None; for [k1, k2, unhosted] ->
+            //    omits k1, carries full bytes for k2, and reports truthful None for unhosted.
+            let req_only_shed = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::SummaryRequest {
+                    hashes: vec![hash1],
+                },
+            )
+            .await;
+            assert!(
+                req_only_shed.is_none(),
+                "SummaryRequest for a solely shed contract must return None, got {req_only_shed:?}"
+            );
+            let req_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::SummaryRequest {
+                    hashes: vec![hash1, hash2, unhosted_hash],
+                },
+            )
+            .await;
+            match &req_reply {
+                Some(InterestMessage::Summaries { entries, .. }) => {
+                    assert_eq!(
+                        entries.len(),
+                        2,
+                        "SummaryRequest must omit shed k1 and keep k2 + unhosted: {entries:?}"
+                    );
+                    assert!(
+                        entries.iter().all(|e| e.hash != hash1),
+                        "SummaryRequest must omit shed k1: {entries:?}"
+                    );
+                    assert!(
+                        entries.iter().any(|e| e.hash == hash2
+                            && e.summary_bytes.as_deref() == Some(h.our_summary.as_slice())),
+                        "SummaryRequest must return full bytes for k2: {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == unhosted_hash && e.summary_bytes.is_none()),
+                        "SummaryRequest must preserve truthful None for NotHeld unhosted_key: {entries:?}"
+                    );
+                }
+                other => {
+                    panic!("expected SummaryRequest reply with k2 and unhosted, got {other:?}")
+                }
+            }
+
+            // 5. ChangeInterests for solely-shed [k1] -> None; for [k1, k2, unhosted] ->
+            //    omits k1, carries digest for k2, and reports truthful None for unhosted.
+            let change_only_shed = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::ChangeInterests {
+                    added: vec![hash1],
+                    removed: vec![],
+                },
+            )
+            .await;
+            assert!(
+                change_only_shed.is_none(),
+                "ChangeInterests for a solely shed contract must return None, got {change_only_shed:?}"
+            );
+            let change_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::ChangeInterests {
+                    added: vec![hash1, hash2, unhosted_hash],
+                    removed: vec![],
+                },
+            )
+            .await;
+            match &change_reply {
+                Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                    assert_eq!(
+                        entries.len(),
+                        2,
+                        "ChangeInterests must omit shed k1 and keep k2 + unhosted: {entries:?}"
+                    );
+                    assert!(
+                        entries.iter().all(|e| e.hash != hash1),
+                        "ChangeInterests must omit shed k1: {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == hash2 && e.summary_digest.is_some()),
+                        "ChangeInterests must keep digest for k2: {entries:?}"
+                    );
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|e| e.hash == unhosted_hash && e.summary_digest.is_none()),
+                        "ChangeInterests must preserve truthful None for NotHeld unhosted_key: {entries:?}"
+                    );
+                }
+                other => {
+                    panic!("expected ChangeInterests reply with k2 and unhosted, got {other:?}")
+                }
+            }
+
+            // 6. End-to-end receiver check: seed cached summaries for BOTH k1
+            //    (omitted because shed) and unhosted_key (truthful None). Feed
+            //    the digest reply and full reply into the receiver; verify k1
+            //    survives intact while unhosted_key IS cleared by its truthful
+            //    None report (positive control).
+            let good_summary = freenet_stdlib::prelude::StateSummary::from(vec![0xABu8; 32]);
+            h.op_manager.interest_manager.upsert_peer_summary_bounded(
+                &k1,
+                &new_pk,
+                good_summary.clone(),
+                crate::ring::interest::SummaryPopulationSource::InterestSummary,
+                None,
+            );
+            h.op_manager.interest_manager.upsert_peer_summary_bounded(
+                &unhosted_key,
+                &new_pk,
+                good_summary.clone(),
+                crate::ring::interest::SummaryPopulationSource::InterestSummary,
+                None,
+            );
+            let _ = handle_interest_sync_message(&h.op_manager, h.new_peer, digest_reply.unwrap())
+                .await;
+            assert_eq!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_summary(&k1, &new_pk)
+                    .as_deref()
+                    .map(|s| s.to_vec()),
+                Some(good_summary.as_ref().to_vec()),
+                "receiver's cached summary for k1 must survive a shed SummaryDigests reply"
+            );
+            assert!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_summary(&unhosted_key, &new_pk)
+                    .is_none(),
+                "positive control: receiver must still clear a truthful NotHeld None report"
+            );
+            let _ =
+                handle_interest_sync_message(&h.op_manager, h.new_peer, full_reply.unwrap()).await;
+            assert_eq!(
+                h.op_manager
+                    .interest_manager
+                    .get_peer_summary(&k1, &new_pk)
+                    .as_deref()
+                    .map(|s| s.to_vec()),
+                Some(good_summary.as_ref().to_vec()),
+                "receiver's cached summary for k1 must survive a shed full Summaries reply"
+            );
+
+            // 7. Matched InterestsDigest with [k1 (shed), k2 (ok)] also omits k1.
+            let (d12, c12) = crate::ring::interest::interest_hashes_digest(&[hash1, hash2]);
+            h.op_manager
+                .interest_manager
+                .evict_peer_interest_hash_cache(&new_pk);
+            h.op_manager
+                .interest_manager
+                .record_peer_interest_hashes(&new_pk, &[hash1, hash2]);
+            let digest_hb_reply = handle_interest_sync_message(
+                &h.op_manager,
+                h.new_peer,
+                InterestMessage::InterestsDigest {
+                    digest: d12,
+                    count: c12,
+                },
+            )
+            .await;
+            match &digest_hb_reply {
+                Some(InterestMessage::SummaryDigests { entries, .. }) => {
+                    assert_eq!(
+                        entries.len(),
+                        1,
+                        "InterestsDigest must omit shed k1: {entries:?}"
+                    );
+                    assert_eq!(entries[0].hash, hash2);
+                    assert!(
+                        entries[0].summary_digest.is_some(),
+                        "InterestsDigest must carry k2's digest: {entries:?}"
+                    );
+                }
+                other => panic!("expected SummaryDigests from InterestsDigest, got {other:?}"),
+            }
+        }
+
+        /// Mutation-killing coverage for #5212 budget charging and cursor
+        /// advancement in `handle_peer_interests_hashes`:
+        /// - Case A (mixed shed + healthy >64): shedding 20 of the first 64
+        ///   contracts still charges 64 summarize calls (kills deleting
+        ///   `summarized += 1`), emits 44 entries, records 0 cursor rejections,
+        ///   and resumes round 2 at index 64 (kills passing `entries.len()`
+        ///   instead of `covered` to `record_summary_cursor`).
+        /// - Case B (all-64-shed window + 16 healthy): round 1 returns `None`
+        ///   yet still advances the cursor across all 64 shed positions with 0
+        ///   rejections so round 2 emits the remaining 16 healthy contracts
+        ///   without stalling.
+        /// - Case C (`FullBytes` legacy fallback with leading shed contracts
+        ///   before an oversized healthy summary): the first healthy oversized
+        ///   summary still goes out and the rotation cursor advances cleanly
+        ///   with 0 rejections.
+        #[tokio::test]
+        async fn shed_summarize_charges_budget_and_advances_rotation_cursor_5212() {
+            use std::sync::atomic::Ordering;
+
+            // Case A: 80 hosted contracts, shed sorted[0..20].
+            {
+                let h = build_harness("hf-shed-cursor-a", 17032, vec![13u8; 64]).await;
+                let keys = host_many(&h, 80);
+                let hashes = distinct_hashes(&keys);
+                let mut sorted = keys.clone();
+                sorted.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
+
+                {
+                    let mut shed = h.shed_summary_keys.lock();
+                    for k in &sorted[0..20] {
+                        shed.insert(*k);
+                    }
+                }
+                let pk = h.peer_key_of(h.new_peer);
+                h.op_manager
+                    .interest_manager
+                    .seed_summary_cursor_at_origin(&pk, &sorted, 0);
+
+                let before = h.summary_queries.load(Ordering::Relaxed);
+                let round1 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.new_peer,
+                    InterestMessage::Interests {
+                        hashes: hashes.clone(),
+                    },
+                )
+                .await;
+                let round1_queries = h.summary_queries.load(Ordering::Relaxed) - before;
+                assert_eq!(
+                    round1_queries, 64,
+                    "shed contracts must still charge the 64-call summarize budget"
+                );
+                let round1_hashes = digest_hashes(round1);
+                let expected_r1: Vec<u32> = sorted[20..64].iter().map(contract_hash).collect();
+                assert_eq!(
+                    round1_hashes, expected_r1,
+                    "round 1 must omit sorted[0..20] and emit sorted[20..64]"
+                );
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "cursor record with covered=64 must not be rejected"
+                );
+
+                let before_r2 = h.summary_queries.load(Ordering::Relaxed);
+                let round2 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.new_peer,
+                    InterestMessage::Interests { hashes },
+                )
+                .await;
+                let round2_queries = h.summary_queries.load(Ordering::Relaxed) - before_r2;
+                assert_eq!(
+                    round2_queries, 64,
+                    "round 2 must again bound summarize queries at 64 across the wrap"
+                );
+                let round2_hashes = digest_hashes(round2);
+                // Round 2 starts at index 64 (16 healthy), wraps through
+                // sorted[0..20] (20 shed, omitted), and emits sorted[20..48]
+                // (28 healthy) before hitting the 64-call budget.
+                let expected_r2: Vec<u32> = sorted[64..80]
+                    .iter()
+                    .chain(sorted[20..48].iter())
+                    .map(contract_hash)
+                    .collect();
+                assert_eq!(
+                    round2_hashes, expected_r2,
+                    "round 2 must resume at index 64 (sorted[64..80]), skip shed sorted[0..20], and emit sorted[20..48]"
+                );
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "round 2 cursor record must not be rejected"
+                );
+            }
+
+            // Case B: 80 hosted contracts, shed sorted[0..64] (entire first window).
+            {
+                let h = build_harness("hf-shed-cursor-b", 17036, vec![14u8; 64]).await;
+                let keys = host_many(&h, 80);
+                let hashes = distinct_hashes(&keys);
+                let mut sorted = keys.clone();
+                sorted.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
+
+                {
+                    let mut shed = h.shed_summary_keys.lock();
+                    for k in &sorted[0..64] {
+                        shed.insert(*k);
+                    }
+                }
+                let pk = h.peer_key_of(h.new_peer);
+                h.op_manager
+                    .interest_manager
+                    .seed_summary_cursor_at_origin(&pk, &sorted, 0);
+
+                let before = h.summary_queries.load(Ordering::Relaxed);
+                let round1 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.new_peer,
+                    InterestMessage::Interests {
+                        hashes: hashes.clone(),
+                    },
+                )
+                .await;
+                let round1_queries = h.summary_queries.load(Ordering::Relaxed) - before;
+                assert!(
+                    round1.is_none(),
+                    "all-shed first window must suppress reply (None), got {round1:?}"
+                );
+                assert_eq!(
+                    round1_queries, 64,
+                    "all-shed first window must still bound summarize queries at 64"
+                );
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "all-shed window must still advance cursor without rejection"
+                );
+
+                let round2 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.new_peer,
+                    InterestMessage::Interests { hashes },
+                )
+                .await;
+                let round2_hashes = digest_hashes(round2);
+                let expected_r2: Vec<u32> = sorted[64..80].iter().map(contract_hash).collect();
+                assert_eq!(
+                    round2_hashes, expected_r2,
+                    "round 2 after an all-shed window must advance to sorted[64..80]"
+                );
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "round 2 cursor record must not be rejected"
+                );
+            }
+
+            // Case C: FullBytes legacy fallback with leading shed contracts
+            // before an oversized (> 9 KiB) healthy summary.
+            {
+                let h = build_harness("hf-shed-cursor-c", 17040, vec![15u8; 20_000]).await;
+                assert!(
+                    h.our_summary.len() > MAX_FALLBACK_SUMMARY_BYTES_PER_REPLY,
+                    "premise: summary must exceed the full-bytes reply budget"
+                );
+                let keys = host_many(&h, 8);
+                let hashes = distinct_hashes(&keys);
+                let mut sorted = keys.clone();
+                sorted.sort_by(|a, b| a.id().as_bytes().cmp(b.id().as_bytes()));
+
+                {
+                    let mut shed = h.shed_summary_keys.lock();
+                    for k in &sorted[0..3] {
+                        shed.insert(*k);
+                    }
+                }
+                let pk = h.peer_key_of(h.old_peer);
+                h.op_manager
+                    .interest_manager
+                    .seed_summary_cursor_at_origin(&pk, &sorted, 0);
+
+                let round1 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.old_peer,
+                    InterestMessage::Interests {
+                        hashes: hashes.clone(),
+                    },
+                )
+                .await;
+                match round1 {
+                    Some(InterestMessage::Summaries { entries, .. }) => {
+                        assert_eq!(
+                            entries.len(),
+                            1,
+                            "round 1 must omit sorted[0..3] and send the first oversized healthy entry sorted[3]"
+                        );
+                        assert_eq!(entries[0].hash, contract_hash(&sorted[3]));
+                    }
+                    other => panic!("round 1: expected full Summaries, got {other:?}"),
+                }
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "round 1 legacy fallback cursor record must not be rejected"
+                );
+
+                let round2 = handle_interest_sync_message(
+                    &h.op_manager,
+                    h.old_peer,
+                    InterestMessage::Interests { hashes },
+                )
+                .await;
+                match round2 {
+                    Some(InterestMessage::Summaries { entries, .. }) => {
+                        assert_eq!(
+                            entries.len(),
+                            1,
+                            "round 2 must advance past sorted[3] to sorted[4]"
+                        );
+                        assert_eq!(entries[0].hash, contract_hash(&sorted[4]));
+                    }
+                    other => panic!("round 2: expected full Summaries, got {other:?}"),
+                }
+                assert_eq!(
+                    h.op_manager.interest_manager.summary_cursor_rejections(),
+                    0,
+                    "round 2 legacy fallback cursor record must not be rejected"
+                );
+            }
         }
 
         // ===== #5155: bounded, rotating full-bytes summary fallback =====
@@ -16679,19 +18215,19 @@ mod tests {
             }
         }
 
-        /// End-to-end wiring for the SHADOW-MODE futile-repair detector
-        /// (`crate::ring::futile_repair`).
+        /// End-to-end wiring for the futile-repair detector and quarantine
+        /// (`crate::ring::futile_repair`, `#5153`).
         ///
-        /// The detector's whole claim is that it measures an OUTCOME — whether
-        /// this node's repair actually made the edge converge — rather than
-        /// how much repair traffic there is. These tests drive the REAL
-        /// `handle_interest_sync_message` and hold the attempt count fixed
-        /// while varying only what the peer reports back, so a detector that
-        /// counted attempts (or scored every outcome as failure) cannot pass
-        /// them.
+        /// The detector's whole claim is that it measures an OUTCOME (whether
+        /// this node's repair actually made the edge converge) rather than how
+        /// much repair traffic there is. These tests drive the REAL
+        /// `handle_interest_sync_message` and verify quarantine activation,
+        /// exponential cooldown backoff, live-convergence recovery,
+        /// `verify_soon` forced-heal bypass, and position-independent probe
+        /// priority defeating 32-filler padding evasion.
         mod futile_repair_shadow {
             use super::*;
-            use crate::ring::futile_repair::QUARANTINE_THRESHOLD;
+            use crate::ring::futile_repair::{QUARANTINE_INITIAL_COOLDOWN, QUARANTINE_THRESHOLD};
 
             /// Feed one full-bytes `Summaries` report from `peer` and return
             /// the heals it produced.
@@ -16722,12 +18258,9 @@ mod tests {
             /// non-commutative-merge signature), the other converges after
             /// every heal.
             ///
-            /// A detector that counted repair ATTEMPTS would score these two
-            /// edges identically and report `would_quarantine == 2` with
-            /// `productive == 0`. That is exactly the documented mutation:
-            /// replacing `!is_stale` with `false` at the `Summaries` arm's
-            /// `record_repair_outcome` call makes this test fail on both
-            /// counts.
+            /// Once the stuck edge records `QUARANTINE_THRESHOLD` consecutive
+            /// futile repairs, its anti-entropy heals are suppressed while the
+            /// converging peer continues receiving heals normally.
             #[tokio::test]
             async fn a_stuck_edge_is_separated_from_a_converging_one() {
                 let ours = vec![5u8; 128];
@@ -16735,23 +18268,28 @@ mod tests {
                 let mut h = build_harness("futile-shadow", 17100, ours.clone()).await;
                 let (stuck_peer, healthy_peer, key) = (h.new_peer, h.old_peer, h.key);
 
-                // STUCK edge: the peer reports a divergent summary every
-                // round and never moves — no heal can land.
-                //
-                // One extra round because the first exchange has no
-                // outstanding attempt to settle: round 1 only emits the first
-                // heal, rounds 2..=N+1 each settle the previous one as futile.
-                for round in 0..=QUARANTINE_THRESHOLD {
+                // STUCK edge: rounds 0..QUARANTINE_THRESHOLD emit targeted
+                // heals; the round at QUARANTINE_THRESHOLD settles the 5th
+                // futile repair, activates quarantine, and suppresses the heal.
+                for round in 0..QUARANTINE_THRESHOLD {
                     let heals = report_summary(&mut h, stuck_peer, &theirs).await;
                     assert_eq!(
                         heals.len(),
                         1,
-                        "round {round}: shadow mode must not suppress the heal \
-                         — every diverged round still emits exactly one \
-                         targeted SyncStateToPeer"
+                        "round {round}: edge below quarantine threshold must still emit one targeted heal"
                     );
                     assert_eq!(heals[0], (key, stuck_peer), "the heal must stay targeted");
                 }
+                let quarantined_heals = report_summary(&mut h, stuck_peer, &theirs).await;
+                assert!(
+                    quarantined_heals.is_empty(),
+                    "crossing QUARANTINE_THRESHOLD must suppress the anti-entropy heal"
+                );
+                let second_suppressed = report_summary(&mut h, stuck_peer, &theirs).await;
+                assert!(
+                    second_suppressed.is_empty(),
+                    "subsequent diverged heartbeats during cooldown must remain suppressed"
+                );
 
                 // CONVERGING edge: same number of heals emitted, but each one
                 // lands, so the following round reports OUR summary back.
@@ -16765,9 +18303,8 @@ mod tests {
                 let snap = h.op_manager.interest_manager.futile_repair_snapshot();
                 assert_eq!(
                     snap.attempts,
-                    u64::from(QUARANTINE_THRESHOLD) * 2 + 1,
-                    "both edges were healed the same number of times \
-                     (the stuck edge has one extra opening round)"
+                    u64::from(QUARANTINE_THRESHOLD) * 2,
+                    "both edges emitted exactly QUARANTINE_THRESHOLD heals"
                 );
                 assert_eq!(
                     snap.futile,
@@ -16777,22 +18314,176 @@ mod tests {
                 assert_eq!(
                     snap.productive,
                     u64::from(QUARANTINE_THRESHOLD),
-                    "every repair to the converging edge landed — a detector \
-                     that ignored the comparison verdict would report zero here"
+                    "every repair to the converging edge landed"
                 );
                 assert_eq!(
                     snap.would_quarantine, 1,
-                    "exactly ONE edge reached the shadow threshold; a detector \
-                     counting attempts rather than outcomes would report two"
+                    "exactly ONE edge reached the quarantine threshold"
                 );
                 assert_eq!(
                     snap.edges_at_threshold, 1,
                     "the converging edge must never be at the threshold"
                 );
                 assert_eq!(
-                    snap.evictions, 0,
-                    "two edges cannot overflow the LRU — a non-zero eviction \
-                     count here would mean the counts above are unreliable"
+                    snap.quarantine_suppressed, 2,
+                    "both post-threshold diverged heartbeats must be suppressed"
+                );
+                assert_eq!(snap.evictions, 0, "two edges cannot overflow the LRU");
+            }
+
+            // Quarantine suppresses heals for an exponential cooldown, allows
+            // a re-probe when cooldown expires, doubles cooldown on continued
+            // futility, lifts immediately on live convergence (on BOTH
+            // `Summaries` and `SummaryDigests`), and never blocks `verify_soon`
+            // forced heals for our own originated writes.
+            #[tokio::test(start_paused = true)]
+            async fn quarantine_cooldown_reprobe_backoff_recovery_and_verify_soon_bypass() {
+                let ours = vec![5u8; 128];
+                let theirs = vec![6u8; 128];
+                let mut h = build_harness("futile-quarantine-e2e", 17105, ours.clone()).await;
+                // Park background `run_verify_soon` so this test drives
+                // `verify_soon` rounds deterministically under paused time.
+                h.op_manager.ring.shutdown_token().cancel();
+                tokio::task::yield_now().await;
+
+                let (peer, key) = (h.new_peer, h.key);
+                let peer_key = h.peer_key_of(peer);
+                let hash = contract_hash(&key);
+
+                // Reach QUARANTINE_THRESHOLD -> quarantine activates (15m).
+                for _ in 0..QUARANTINE_THRESHOLD {
+                    assert_eq!(report_summary(&mut h, peer, &theirs).await.len(), 1);
+                }
+                assert!(
+                    report_summary(&mut h, peer, &theirs).await.is_empty(),
+                    "quarantine must suppress immediately at threshold"
+                );
+
+                // Even while quarantined, a verify-soon forced heal for our own
+                // originated write must bypass quarantine.
+                let now = h.op_manager.ring.time_source.now();
+                h.op_manager.verify_soon.note_originated(key, now);
+                tokio::time::advance(Duration::from_secs(60)).await;
+                let due1 = h
+                    .op_manager
+                    .verify_soon
+                    .take_due(h.op_manager.ring.time_source.now());
+                assert!(
+                    due1.rounds.iter().any(|r| r.key == key),
+                    "first verify_soon round must be due"
+                );
+                h.op_manager.verify_soon.record_sent(
+                    &key,
+                    vec![peer_key.clone()],
+                    h.op_manager.ring.time_source.now(),
+                );
+                // First verify_soon round reports stale (still quarantined so
+                // anti-entropy heal is suppressed, but verify_soon schedules Confirm).
+                assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
+                tokio::time::advance(Duration::from_secs(60)).await;
+                let due2 = h
+                    .op_manager
+                    .verify_soon
+                    .take_due(h.op_manager.ring.time_source.now());
+                assert!(
+                    due2.rounds.iter().any(|r| r.key == key),
+                    "confirm verify_soon round must be due"
+                );
+                h.op_manager.verify_soon.record_sent(
+                    &key,
+                    vec![peer_key.clone()],
+                    h.op_manager.ring.time_source.now(),
+                );
+                // Confirm round sets verify_soon force mark -> bypasses quarantine!
+                let forced_heals = report_summary(&mut h, peer, &theirs).await;
+                assert_eq!(
+                    forced_heals,
+                    vec![(key, peer)],
+                    "verify_soon forced heal for our own originated write must bypass quarantine"
+                );
+                // Consume and settle the force mark as broadcast_to_single_peer would.
+                let taken_at = h
+                    .op_manager
+                    .verify_soon
+                    .take_forced(&key, &peer_key, h.op_manager.ring.time_source.now())
+                    .expect("verify_soon force mark must be active");
+                h.op_manager.verify_soon.forced_outcome(
+                    taken_at,
+                    true,
+                    h.op_manager.ring.time_source.now(),
+                );
+
+                // Without a force mark, the next diverged round settles that
+                // attempt (streak=6 -> 30m base, [24m..=36m] with +/-20% jitter)
+                // and is suppressed.
+                assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
+                // After 15m (well inside the 24m lower bound), still suppressed!
+                tokio::time::advance(QUARANTINE_INITIAL_COOLDOWN).await;
+                assert!(
+                    report_summary(&mut h, peer, &theirs).await.is_empty(),
+                    "streak=6 must back off to 30m base (>= 24m with jitter), not 15m"
+                );
+                // After the full 36m (+20% upper bound of 30m), re-probe heal IS emitted.
+                tokio::time::advance(Duration::from_secs(21 * 60)).await;
+                assert_eq!(
+                    report_summary(&mut h, peer, &theirs).await,
+                    vec![(key, peer)],
+                    "expired cooldown must allow a re-probe heal"
+                );
+                // Diverged again -> streak=7 -> re-quarantined (60m).
+                assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
+
+                // Live convergence via `Summaries` while quarantined immediately lifts quarantine.
+                assert!(report_summary(&mut h, peer, &ours).await.is_empty());
+                assert_eq!(
+                    h.op_manager
+                        .interest_manager
+                        .futile_repair_snapshot()
+                        .edges_at_threshold,
+                    0,
+                    "converged `Summaries` while quarantined must clear edges_at_threshold"
+                );
+                // Re-enter quarantine, then verify `SummaryDigests` agreement ALSO lifts quarantine.
+                for _ in 0..QUARANTINE_THRESHOLD {
+                    assert_eq!(
+                        report_summary(&mut h, peer, &theirs).await,
+                        vec![(key, peer)]
+                    );
+                }
+                assert!(report_summary(&mut h, peer, &theirs).await.is_empty());
+                assert_eq!(
+                    h.op_manager
+                        .interest_manager
+                        .futile_repair_snapshot()
+                        .edges_at_threshold,
+                    1
+                );
+                handle_interest_sync_message(
+                    &h.op_manager,
+                    peer,
+                    InterestMessage::SummaryDigests {
+                        emitter: crate::message::SummariesEmitter::Other,
+                        entries: vec![SummaryDigestEntry {
+                            hash,
+                            summary_digest: Some(summary_digest(&ours)),
+                        }],
+                    },
+                )
+                .await;
+                assert!(h.drain_heals().is_empty());
+                assert_eq!(
+                    h.op_manager
+                        .interest_manager
+                        .futile_repair_snapshot()
+                        .edges_at_threshold,
+                    0,
+                    "converged `SummaryDigests` agreement must lift quarantine immediately"
+                );
+                // Subsequent divergence heals immediately without waiting for cooldown.
+                assert_eq!(
+                    report_summary(&mut h, peer, &theirs).await,
+                    vec![(key, peer)],
+                    "edge cleared by digest convergence must heal immediately on new divergence"
                 );
             }
 
@@ -16870,32 +18561,11 @@ mod tests {
                 );
             }
 
-            /// HIGH-2, the load-correlated false-positive channel, end to end.
-            ///
-            /// `MAX_STALENESS_PROBES_PER_SUMMARIES` caps semantic-staleness
-            /// probes at 32 per `Summaries` message. Past that,
-            /// `summary_indicates_stale_peer` takes the conservative
-            /// bytes-differ-means-stale DEFAULT — correct as a heal decision,
-            /// but it means everything after position 32 reads as stale every
-            /// round with no divergence at all. If that fed the detector, the
-            /// headline number would grow with how many contracts a peer
-            /// reports, i.e. with peer breadth and node load, rather than with
-            /// brokenness.
-            ///
-            /// This drives exactly that shape through the real handler: a
-            /// filler contract burns the whole probe budget, and the contract
-            /// we track is always the entry past the budget. Its bytes differ
-            /// every round, but the contract's own delta is EMPTY — it is
-            /// logically converged (the #4857 non-deterministic-summary shape)
-            /// and would be scored converged if it were ever probed. Nothing
-            /// here is broken.
-            ///
-            /// Mutation that must fail this test: pass
-            /// `OutcomeEvidence::Verdict` unconditionally at the `Summaries`
-            /// outcome site — i.e. the pre-fix code, which passed `!is_stale`
-            /// alone. The tracked contract then accrues a futile streak of
-            /// `QUARANTINE_THRESHOLD` from load alone and reports
-            /// `would_quarantine == 1`.
+            /// HIGH-2 + Prerequisite 2 (#5153): probe-budget exhaustion is never
+            /// counted as futility, AND once an over-budget contract receives a
+            /// conservative heal, pending-attempt priority probes it on the
+            /// next round so a logically converged contract stops healing
+            /// instead of looping forever.
             #[tokio::test]
             async fn probe_budget_exhaustion_is_not_counted_as_futility() {
                 let ours = vec![5u8; 128];
@@ -16922,9 +18592,6 @@ mod tests {
 
                 let filler_hash = contract_hash(&filler);
                 let tracked_hash = contract_hash(&h.key);
-                // Novel bytes every entry and every round, so every lookup is a
-                // genuine cache MISS — a cache hit costs no budget and would
-                // answer with a real verdict, defeating the setup.
                 let mut nonce = 0u16;
                 let mut novel = |len: usize| {
                     nonce += 1;
@@ -16934,18 +18601,135 @@ mod tests {
                     bytes
                 };
 
-                // One extra round for the same reason as the stuck-edge test:
-                // the opening round has no outstanding attempt to settle.
-                for _ in 0..=QUARANTINE_THRESHOLD {
-                    let mut entries: Vec<SummaryEntry> = (0..MAX_STALENESS_PROBES_PER_SUMMARIES)
+                // Round 0: h.key has no pending attempt yet, so 32 filler
+                // entries exhaust the probe budget; h.key falls back to
+                // conservative byte-compare and emits one heal without being
+                // charged futility.
+                let mut entries: Vec<SummaryEntry> = (0..MAX_STALENESS_PROBES_PER_SUMMARIES)
+                    .map(|_| SummaryEntry {
+                        hash: filler_hash,
+                        summary_bytes: Some(novel(64)),
+                    })
+                    .collect();
+                entries.push(SummaryEntry {
+                    hash: tracked_hash,
+                    summary_bytes: Some(novel(64)),
+                });
+                handle_interest_sync_message(
+                    &h.op_manager,
+                    peer,
+                    InterestMessage::Summaries {
+                        emitter: crate::message::SummariesEmitter::Other,
+                        entries,
+                    },
+                )
+                .await;
+                assert_eq!(h.drain_heals(), vec![(h.key, peer)]);
+                let snap0 = h.op_manager.interest_manager.futile_repair_snapshot();
+                assert_eq!(snap0.outcomes_probe_budget_exhausted, 1);
+                assert_eq!(snap0.futile, 0);
+                assert_eq!(snap0.would_quarantine, 0);
+
+                // Round 1: h.key now has an unsettled repair attempt, so
+                // pending-attempt priority puts it ahead of the 32 filler
+                // entries, probes it, sees DeltaBehavior::Empty (converged),
+                // scores it productive, and emits ZERO unnecessary heals.
+                let mut entries1: Vec<SummaryEntry> = (0..MAX_STALENESS_PROBES_PER_SUMMARIES)
+                    .map(|_| SummaryEntry {
+                        hash: filler_hash,
+                        summary_bytes: Some(novel(64)),
+                    })
+                    .collect();
+                entries1.push(SummaryEntry {
+                    hash: tracked_hash,
+                    summary_bytes: Some(novel(64)),
+                });
+                handle_interest_sync_message(
+                    &h.op_manager,
+                    peer,
+                    InterestMessage::Summaries {
+                        emitter: crate::message::SummariesEmitter::Other,
+                        entries: entries1,
+                    },
+                )
+                .await;
+                // Only one filler entry past the 32-probe cap (after h.key took
+                // slot 1) falls back; h.key itself is NOT healed again.
+                let round1_heals = h.drain_heals();
+                assert!(
+                    !round1_heals.iter().any(|(k, _)| *k == h.key),
+                    "logically converged tracked contract must be probed and not healed again: {round1_heals:?}"
+                );
+                let snap1 = h.op_manager.interest_manager.futile_repair_snapshot();
+                assert_eq!(snap1.futile, 0);
+                assert_eq!(snap1.would_quarantine, 0);
+                assert_eq!(snap1.productive, 1);
+                assert_eq!(snap1.edges_at_threshold, 0);
+                assert!(snap1.outcomes_probe_budget_exhausted >= 2);
+            }
+
+            /// Prerequisite 2 (#5153): padding a `Summaries` message with 32
+            /// novel-byte filler entries (even for a filler contract that also
+            /// has a pending repair attempt) cannot hide a genuinely stuck
+            /// contract behind `OutcomeEvidence::ProbeBudgetExhausted`.
+            #[tokio::test]
+            async fn pending_attempt_probe_priority_defeats_filler_padding_evasion() {
+                let ours = vec![5u8; 128];
+                let mut h = build_harness_with(
+                    "futile-evasion",
+                    17135,
+                    ours.clone(),
+                    DeltaBehavior::NonEmpty,
+                )
+                .await;
+                let peer = h.new_peer;
+
+                let filler = ContractKey::from_id_and_code(
+                    ContractInstanceId::new([79u8; 32]),
+                    CodeHash::new([80u8; 32]),
+                );
+                let _ = h.op_manager.ring.host_contract(
+                    filler,
+                    128,
+                    crate::ring::AccessType::Put,
+                    crate::ring::HostingCause::Other,
+                );
+                h.op_manager
+                    .interest_manager
+                    .register_local_hosting(&filler);
+
+                let filler_hash = contract_hash(&filler);
+                let stuck_hash = contract_hash(&h.key);
+                let mut nonce = 0u16;
+                let mut novel = |len: usize| {
+                    nonce += 1;
+                    let mut bytes = vec![0u8; len];
+                    bytes[0] = (nonce & 0xff) as u8;
+                    bytes[1] = (nonce >> 8) as u8;
+                    bytes
+                };
+
+                // Round 0 seeds pending attempts for both `filler` and `h.key`
+                // (with `h.key` behind 32 fillers). Rounds 1..=QUARANTINE_THRESHOLD
+                // then stuff 127 duplicate novel-byte filler entries ahead of
+                // `h.key` (hitting MAX_SUMMARY_ENTRIES_PER_MESSAGE = 128).
+                // Per-hash deduplication admits only 1 filler entry + 1 `h.key`
+                // entry into `pending_entries`, so BOTH are probed ahead of the
+                // 126 duplicate fillers and reach quarantine on schedule.
+                for round in 0..=QUARANTINE_THRESHOLD {
+                    let filler_count = if round == 0 {
+                        MAX_STALENESS_PROBES_PER_SUMMARIES
+                    } else {
+                        MAX_SUMMARY_ENTRIES_PER_MESSAGE - 1
+                    };
+                    let mut entries: Vec<SummaryEntry> = (0..filler_count)
                         .map(|_| SummaryEntry {
                             hash: filler_hash,
                             summary_bytes: Some(novel(64)),
                         })
                         .collect();
-                    // The budget is now spent, so THIS entry is defaulted.
                     entries.push(SummaryEntry {
-                        hash: tracked_hash,
+                        hash: stuck_hash,
                         summary_bytes: Some(novel(64)),
                     });
                     handle_interest_sync_message(
@@ -16957,58 +18741,118 @@ mod tests {
                         },
                     )
                     .await;
-                    // SHADOW MODE: the defaulted verdict still heals, exactly
-                    // as before. Only the accounting changes.
                     let heals = h.drain_heals();
-                    assert_eq!(
-                        heals,
-                        vec![(h.key, peer)],
-                        "the conservative default must still emit its heal — \
-                         this change must not alter behaviour"
-                    );
+                    let healed_stuck = heals.iter().any(|(k, _)| *k == h.key);
+                    if round < QUARANTINE_THRESHOLD {
+                        assert!(
+                            healed_stuck,
+                            "round {round}: stuck contract below threshold should still heal"
+                        );
+                    } else {
+                        assert!(
+                            !healed_stuck,
+                            "round {round}: stuck contract padded behind 127 fillers must still be quarantined"
+                        );
+                    }
                 }
 
-                // The harm first, so a regression names it rather than naming
-                // a bookkeeping row.
                 let snap = h.op_manager.interest_manager.futile_repair_snapshot();
                 assert_eq!(
-                    snap.would_quarantine, 0,
-                    "a contract that is logically CONVERGED reached the shadow \
-                     threshold purely because the peer reported more contracts \
-                     than the probe budget covers — the headline is now a load \
-                     metric: {snap:?}"
+                    snap.would_quarantine, 2,
+                    "both filler and padded stuck contract must reach quarantine: {snap:?}"
                 );
                 assert_eq!(
-                    snap.futile, 0,
-                    "running out of probe budget is not evidence that a repair \
-                     failed — counting it makes the headline grow with peer \
-                     breadth and node load instead of with brokenness"
+                    snap.quarantine_suppressed, 2,
+                    "both filler and padded stuck contract must be suppressed at threshold: {snap:?}"
                 );
-                assert_eq!(
-                    snap.outcomes_probe_budget_exhausted,
-                    u64::from(QUARANTINE_THRESHOLD) + 1,
-                    "every round's over-budget entry must be recorded as a \
-                     defaulted verdict, one per message"
-                );
-                assert_eq!(snap.edges_at_threshold, 0);
+            }
+
+            /// When >32 distinct contracts all hold pending repair attempts at
+            /// once, `pending_entries` rotates randomly across rounds so the
+            /// per-message 32-probe cap stays fair AND over-budget pending
+            /// contracts hit `ProbeBudgetExhausted` without accruing futility.
+            #[tokio::test]
+            async fn more_than_32_pending_contracts_rotates_and_does_not_count_budget_exhaustion_as_futility()
+             {
+                let _seed = crate::config::GlobalRng::seed_guard(0x5153_0037);
+                let ours = vec![5u8; 64];
+                let mut h = build_harness_with(
+                    "futile-many-pending",
+                    17138,
+                    ours.clone(),
+                    DeltaBehavior::Empty,
+                )
+                .await;
+                let peer = h.new_peer;
+                let peer_key = h.peer_key_of(peer);
+                let extras = host_many(&h, (MAX_STALENESS_PROBES_PER_SUMMARIES + 4) as u32);
+                let mut all_keys = vec![h.key];
+                all_keys.extend(extras);
+                let tail_key = *all_keys.last().expect("37 contracts present");
+                let mut nonce = 0u16;
+                let mut tail_settled = false;
+
+                // Across multiple rounds where all 37 contracts are pending and
+                // `tail_key` is always placed at wire index 36 (past the 32-probe
+                // cap), rotation must settle `tail_key` while over-budget entries
+                // record ProbeBudgetExhausted without accruing futility.
+                for round in 0..8 {
+                    for key in &all_keys {
+                        h.op_manager
+                            .interest_manager
+                            .record_repair_attempt(key, &peer_key);
+                    }
+                    let entries: Vec<SummaryEntry> = all_keys
+                        .iter()
+                        .map(|k| {
+                            nonce += 1;
+                            let mut bytes = vec![0u8; 64];
+                            bytes[0] = (nonce & 0xff) as u8;
+                            bytes[1] = (nonce >> 8) as u8;
+                            SummaryEntry {
+                                hash: contract_hash(k),
+                                summary_bytes: Some(bytes),
+                            }
+                        })
+                        .collect();
+                    handle_interest_sync_message(
+                        &h.op_manager,
+                        peer,
+                        InterestMessage::Summaries {
+                            emitter: crate::message::SummariesEmitter::Other,
+                            entries,
+                        },
+                    )
+                    .await;
+                    let _ = h.drain_heals();
+                    if round == 0 {
+                        let snap0 = h.op_manager.interest_manager.futile_repair_snapshot();
+                        assert_eq!(
+                            snap0.productive, MAX_STALENESS_PROBES_PER_SUMMARIES as u64,
+                            "round 0: exactly 32 pending contracts must be probed and settled productive: {snap0:?}"
+                        );
+                        assert_eq!(
+                            snap0.outcomes_probe_budget_exhausted, 5,
+                            "round 0: the 5 over-budget pending contracts must record ProbeBudgetExhausted: {snap0:?}"
+                        );
+                    }
+                    if !h
+                        .op_manager
+                        .interest_manager
+                        .pending_repair_contracts(&peer_key)
+                        .contains(&tail_key)
+                    {
+                        tail_settled = true;
+                    }
+                }
+
                 assert!(
-                    snap.attempts >= u64::from(QUARANTINE_THRESHOLD),
-                    "the heals were emitted and charged as attempts; only \
-                     their OUTCOMES are unclassifiable, got {snap:?}"
+                    tail_settled,
+                    "pending-entry rotation must settle wire-index-36 tail contract across rounds"
                 );
-                // The readable signature of the "we cannot tell" regime, and
-                // the one an evasion attempt would produce (see the module
-                // docs' second known limitation): heals keep going out and
-                // keep being superseded unsettled, while `futile` and
-                // `productive` both stay flat. A defaulted outcome must NOT
-                // consume the attempt, so the count rises.
-                assert!(
-                    snap.attempts_superseded >= u64::from(QUARANTINE_THRESHOLD) - 1,
-                    "an unclassifiable outcome must leave the attempt \
-                     outstanding, so the next heal supersedes it — that pairing \
-                     of high `attempts_superseded` with flat futile/productive \
-                     is how the regime is recognised in the field: {snap:?}"
-                );
+                let snap = h.op_manager.interest_manager.futile_repair_snapshot();
+                assert_eq!(snap.futile, 0);
+                assert_eq!(snap.would_quarantine, 0);
             }
 
             /// The other evidence-free provenance: the probe RAN and produced
@@ -17232,6 +19076,108 @@ mod tests {
                 "an operator who enabled the event log must keep every segment \
                  across restarts (#5035)"
             );
+        }
+    }
+
+    mod configured_location_validation {
+        use super::*;
+        use crate::config::{Address, GatewayConfig};
+        use crate::contract::OperationMode;
+
+        #[tokio::test]
+        async fn node_config_rejects_invalid_configured_node_location_at_startup() {
+            for bad in [1.5, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let temp_dir = tempfile::tempdir().expect("tempdir");
+                let mut config =
+                    crate::config::event_log_test_args(temp_dir.path(), OperationMode::Network)
+                        .build()
+                        .await
+                        .expect("build Config");
+                config.is_gateway = true;
+                config.gateways.clear();
+                config.location = Some(bad);
+
+                let err = NodeConfig::new(config)
+                    .await
+                    .expect_err("invalid configured node location must fail startup");
+                assert!(
+                    err.to_string().contains("invalid configured node location"),
+                    "unexpected error for {bad}: {err:#}"
+                );
+            }
+
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let mut config =
+                crate::config::event_log_test_args(temp_dir.path(), OperationMode::Network)
+                    .build()
+                    .await
+                    .expect("build Config");
+            config.is_gateway = true;
+            config.gateways.clear();
+            config.location = Some(0.5);
+
+            let node_config = NodeConfig::new(config)
+                .await
+                .expect("valid configured node location must succeed");
+            assert_eq!(node_config.location, Some(Location::new(0.5)));
+        }
+
+        #[tokio::test]
+        async fn node_config_skips_remote_gateway_with_invalid_configured_location() {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let dir = temp_dir.path();
+            let mut config = crate::config::event_log_test_args(dir, OperationMode::Network)
+                .build()
+                .await
+                .expect("build Config");
+            config.is_gateway = false;
+            let key_path = dir.join("bad_loc_gw.pub");
+            std::fs::write(&key_path, hex::encode([9u8; 32])).expect("write pubkey");
+            config.gateways = vec![GatewayConfig {
+                address: Address::HostAddress("5.9.111.215:31337".parse().expect("addr")),
+                public_key_path: key_path,
+                location: Some(1.5),
+                native: false,
+            }];
+
+            let err = NodeConfig::new(config)
+                .await
+                .expect_err("sole gateway with invalid location must fail startup");
+            assert!(
+                err.to_string()
+                    .contains("invalid configured gateway location"),
+                "unexpected error: {err:#}"
+            );
+
+            // When a valid gateway is also configured alongside an invalid one,
+            // startup skips only the invalid gateway and preserves the valid
+            // gateway's explicit configured location.
+            let mut mixed_config = crate::config::event_log_test_args(dir, OperationMode::Network)
+                .build()
+                .await
+                .expect("build Config");
+            mixed_config.is_gateway = false;
+            let good_key_path = dir.join("good_loc_gw.pub");
+            std::fs::write(&good_key_path, hex::encode([10u8; 32])).expect("write good pubkey");
+            mixed_config.gateways = vec![
+                GatewayConfig {
+                    address: Address::HostAddress("5.9.111.215:31337".parse().expect("addr")),
+                    public_key_path: dir.join("bad_loc_gw.pub"),
+                    location: Some(1.5),
+                    native: false,
+                },
+                GatewayConfig {
+                    address: Address::HostAddress("5.9.111.216:31337".parse().expect("addr")),
+                    public_key_path: good_key_path,
+                    location: Some(0.42),
+                    native: false,
+                },
+            ];
+            let node_config = NodeConfig::new(mixed_config)
+                .await
+                .expect("valid gateway alongside skipped invalid gateway must succeed");
+            assert_eq!(node_config.gateways.len(), 1);
+            assert_eq!(node_config.gateways[0].location, Location::new(0.42));
         }
     }
 }

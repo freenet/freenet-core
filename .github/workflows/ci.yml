@@ -125,8 +125,11 @@ jobs:
   fmt_check:
     name: Fmt
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    # Run in parallel with conventional_commits (both are fast GitHub-hosted checks)
+    # 10, not 5: besides `cargo fmt --check` (~16 s) this job runs the script
+    # self-tests, which have grown the job to roughly 4-5 min, so a slightly
+    # slow runner crossed 5 min and the job was cancelled mid-self-test.
+    timeout-minutes: 10
+    # Runs in parallel with conventional_commits (both GitHub-hosted, no Rust build)
     #
     # DO NOT add `needs: fmt_check` to a test or build job (#5621). Rule Lint
     # enforces this for every required-context job, with an allowlist for the
@@ -146,7 +149,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           components: rustfmt
 
       - name: Check code formatting
@@ -279,6 +282,12 @@ jobs:
       # release pre-flight ignores "Warm cache:" check runs.
       - name: Self-test cache-warm parity guard
         run: bash scripts/cache_warm_parity_test.sh
+
+      # Release selection and the checksum gate of the mixed-version test's
+      # binary resolver (semver ordering, junk tags, tampered and unlisted
+      # archives, cache reuse), against local fixtures with no network.
+      - name: Self-test release binary resolver
+        run: bash scripts/fetch-release-binary_test.sh
 
       # Each simulation-nightly job selects its cron with a literal copy of the
       # string under `on.schedule`. If they drift, the job is skipped on every
@@ -438,7 +447,7 @@ jobs:
       # clean when they landed but were not actually in this list, so nothing
       # held them to it. `-x` because the two test scripts `source` the canary.
       - name: Lint install/uninstall scripts (shellcheck)
-        run: shellcheck -x scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/install.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/wan-bench-classify.sh scripts/wan-bench-classify_test.sh scripts/cache_warm_parity_test.sh scripts/simulation_schedule_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh
+        run: shellcheck -x scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/install.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/wan-bench-classify.sh scripts/wan-bench-classify_test.sh scripts/cache_warm_parity_test.sh scripts/simulation_schedule_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh scripts/gateway-auto-update.sh scripts/release-agent/gateway-auto-update_test.sh scripts/release-agent/verify-version-decision.sh scripts/release-agent/verify-version-decision_test.sh docker/freenet-gateway/freenet-gateway-startup.sh docker/freenet-gateway/generate-keypair.sh docker/freenet-gateway/generate-keypair_test.sh docker/freenet-gateway/gateway-docker_test.sh
       # The PR-backlog sweep reports stalled PRs (see
       # .github/workflows/pr-backlog-sweep.yml). Its self-test drives the ABORT
       # paths -- failed query, empty listing the REST probe contradicts,
@@ -468,6 +477,10 @@ jobs:
         run: sh scripts/test-install-sh.sh
       - name: Self-test uninstall.sh
         run: sh scripts/test-uninstall-sh.sh
+      - name: Self-test gateway Docker scripts and Dockerfile invariants
+        run: |
+          bash docker/freenet-gateway/generate-keypair_test.sh
+          bash docker/freenet-gateway/gateway-docker_test.sh
 
       - name: Check for old-style mod.rs files
         run: |
@@ -873,7 +886,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           components: clippy
           targets: wasm32-unknown-unknown
 
@@ -978,9 +991,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Test install.ps1 (Windows PowerShell 5.1)
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1
+
+      - name: Test install.ps1 (PowerShell 7)
+        shell: cmd
+        run: pwsh -NoProfile -File scripts/test-install-ps1.ps1
+
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -1031,7 +1052,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
@@ -1252,7 +1273,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
@@ -1352,7 +1373,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1487,7 +1508,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.skip_check.outputs.skip != 'true'
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       # Restore-only on PRs. This used to save on every PR run, which wrote a
       # ~2.2 GB entry scoped to that PR's branch: readable by later pushes to
@@ -1772,7 +1793,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.skip_check.outputs.skip != 'true'
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
 
       # Restore-only on PRs; the main-scoped entry is written by

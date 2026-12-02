@@ -1,0 +1,476 @@
+# Unit tests for security-critical helpers in scripts/install.ps1.
+#
+# Dot-sources scripts/install.ps1 with FREENET_INSTALL_PS1_LIB=1 (suppressing
+# the main installer entrypoint) and exercises:
+#   1. Resolve-ValidatedVersion (strict semver normalization and traversal rejection)
+#   2. Parse-ChecksumsManifest (exact entries, '*' prefix, duplicates, malformed, empty)
+#   3. Verify-ManifestSignature (valid, tampered, wrong key, wrong length, missing, no OpenSSL 3)
+#   4. Verify-AuthenticodeBinary (Valid, missing timestamp, wrong/spoofed CN, NotSigned,
+#      legacy pre-0.2.131 with and without verified ed25519 manifest, HashMismatch, real cmdlet)
+#   5. Verify-ExtractedVersion and Invoke-NativeCommand (matching, benign stderr under Stop,
+#      mismatching/replayed version, non-zero exit, unparseable output)
+#
+# Usage:
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1
+#   pwsh -NoProfile -File scripts/test-install-ps1.ps1
+
+$ErrorActionPreference = "Stop"
+
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$installPs1 = Join-Path $scriptDir "install.ps1"
+if (-not (Test-Path $installPs1)) {
+    Write-Host "FAIL  missing $installPs1" -ForegroundColor Red
+    exit 2
+}
+
+$script:fails = 0
+function Pass($name) {
+    Write-Host "PASS  $name"
+}
+function Fail($name, $detail) {
+    Write-Host "FAIL  $name - $detail" -ForegroundColor Red
+    $script:fails++
+}
+
+function Assert-Eq($name, $expected, $actual) {
+    if ([object]::Equals($expected, $actual)) {
+        Pass $name
+    } else {
+        $expType = if ($null -eq $expected) { "null" } else { $expected.GetType().Name }
+        $actType = if ($null -eq $actual) { "null" } else { $actual.GetType().Name }
+        Fail $name "expected '$expected' ($expType), got '$actual' ($actType)"
+    }
+}
+
+function Assert-Succeeds($name, [scriptblock]$block) {
+    try {
+        & $block | Out-Null
+        Pass $name
+    } catch {
+        Fail $name "unexpected error: $_"
+    }
+}
+
+function Assert-ErrContains($name, $expectedSubstr, [scriptblock]$block) {
+    $threw = $false
+    $errMsg = ""
+    try {
+        & $block | Out-Null
+    } catch {
+        $threw = $true
+        $errMsg = $_.Exception.Message
+    }
+    if (-not $threw) {
+        Fail $name "expected failure containing '$expectedSubstr', but succeeded"
+    } elseif (-not $errMsg.StartsWith("INSTALL_ERR: ")) {
+        Fail $name "expected Write-Err (INSTALL_ERR: ...), got unexpected exception: '$errMsg'"
+    } elseif ($errMsg -notlike "*$expectedSubstr*") {
+        Fail $name "expected error containing '$expectedSubstr', got '$errMsg'"
+    } else {
+        Pass $name
+    }
+}
+
+# Verify the current PowerShell executable for child-process smoke tests.
+$psExe = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh" } else { "powershell.exe" }
+$escapedInstallPs1 = $installPs1 -replace "'", "''"
+
+# -- 0. Library guard, no-BOM, and pure-ASCII check ------------------
+
+$rawBytes = [System.IO.File]::ReadAllBytes($installPs1)
+if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
+    Fail "install.ps1 has no UTF-8 BOM" "found leading EF BB BF BOM (breaks irm | iex in PS 5.1)"
+} else {
+    Pass "install.ps1 has no UTF-8 BOM"
+}
+
+$nonAscii = @($rawBytes | Where-Object { $_ -ge 0x80 })
+if ($nonAscii.Count -eq 0) {
+    Pass "install.ps1 is pure 7-bit ASCII (safe under PS 5.1 CP1252)"
+} else {
+    Fail "install.ps1 is pure 7-bit ASCII (safe under PS 5.1 CP1252)" "found $($nonAscii.Count) non-ASCII byte(s)"
+}
+
+$prevLibEnv = $env:FREENET_INSTALL_PS1_LIB
+try {
+    $env:FREENET_INSTALL_PS1_LIB = "1"
+    $srcOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command ". '$escapedInstallPs1'; Write-Output SOURCED_OK") | Out-String
+    if ($LASTEXITCODE -eq 0 -and $srcOut.Trim() -eq "SOURCED_OK") {
+        Pass "dot-sourcing install.ps1 with FREENET_INSTALL_PS1_LIB=1 does not run main"
+    } else {
+        Fail "dot-sourcing install.ps1 with FREENET_INSTALL_PS1_LIB=1 does not run main" "exit=$LASTEXITCODE out='$($srcOut.Trim())'"
+    }
+
+    $errChildOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command ". '$escapedInstallPs1'; Resolve-ValidatedVersion 'bad/../ver'" 2>&1) | Out-String
+    Assert-Eq "real Write-Err exits with code 1 in child process" 1 $LASTEXITCODE
+    if ($errChildOut -like "*Invalid version*") {
+        Pass "real Write-Err emits expected error message in child process"
+    } else {
+        Fail "real Write-Err emits expected error message in child process" "got '$($errChildOut.Trim())'"
+    }
+} finally {
+    if ($null -eq $prevLibEnv) {
+        Remove-Item Env:FREENET_INSTALL_PS1_LIB -ErrorAction SilentlyContinue
+    } else {
+        $env:FREENET_INSTALL_PS1_LIB = $prevLibEnv
+    }
+}
+
+# Dot-source install.ps1 into this test process and override Write-Err to throw
+# so negative cases can be asserted cleanly without terminating the test runner.
+$env:FREENET_INSTALL_PS1_LIB = "1"
+. $installPs1
+Remove-Item Env:FREENET_INSTALL_PS1_LIB -ErrorAction SilentlyContinue
+
+function Write-Err($msg) {
+    throw [System.InvalidOperationException]::new("INSTALL_ERR: $msg")
+}
+
+$tempRoot = Join-Path $env:TEMP "freenet-ps1-test-$([Guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $tempRoot | Out-Null
+
+try {
+    # -- 1. Resolve-ValidatedVersion ----------------------------------
+
+    Assert-Eq "version: plain semver" "0.2.170" (Resolve-ValidatedVersion "0.2.170")
+    Assert-Eq "version: strips single leading v" "0.2.170" (Resolve-ValidatedVersion "v0.2.170")
+    Assert-Eq "version: accepts prerelease" "0.2.170-rc.1" (Resolve-ValidatedVersion "v0.2.170-rc.1")
+    Assert-Eq "version: accepts build metadata" "0.2.170+build1" (Resolve-ValidatedVersion "0.2.170+build1")
+    Assert-Eq "version: trims surrounding whitespace" "0.2.170" (Resolve-ValidatedVersion "  v0.2.170  ")
+
+    Assert-ErrContains "version: rejects empty string" "Invalid version" { Resolve-ValidatedVersion "   " }
+    Assert-ErrContains "version: rejects double-v prefix" "Invalid version" { Resolve-ValidatedVersion "vv0.2.170" }
+    Assert-ErrContains "version: rejects uppercase V prefix" "Invalid version" { Resolve-ValidatedVersion "V0.2.170" }
+    Assert-ErrContains "version: rejects URL path traversal" "Invalid version" {
+        Resolve-ValidatedVersion "0.2.100/../../../attacker/repo/releases/download/v1.0.0"
+    }
+    Assert-ErrContains "version: rejects shell metachars" "Invalid version" { Resolve-ValidatedVersion "0.2.170; whoami" }
+    Assert-ErrContains "version: rejects non-semver string" "Invalid version" { Resolve-ValidatedVersion "latest" }
+
+    # -- 2. Parse-ChecksumsManifest -----------------------------------
+
+    $hashA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    $hashBUpper = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
+    $hashBLower = $hashBUpper.ToLower()
+    $hashC = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    $sumsGood = Join-Path $tempRoot "sums-good.txt"
+    [System.IO.File]::WriteAllText(
+        $sumsGood,
+        "$hashA  freenet-x86_64-pc-windows-msvc.zip`r`n`r`n$hashBUpper  *fdev-x86_64-pc-windows-msvc.zip`r`n"
+    )
+    $parsed = Parse-ChecksumsManifest -ManifestPath $sumsGood
+    Assert-Eq "manifest: parses standard entry" $hashA $parsed["freenet-x86_64-pc-windows-msvc.zip"]
+    Assert-Eq "manifest: strips '*' prefix and lowercases hex" $hashBLower $parsed["fdev-x86_64-pc-windows-msvc.zip"]
+    Assert-Eq "manifest: parsed entry count is exact" 2 $parsed.Count
+
+    Assert-ErrContains "manifest: missing file fails closed" "missing or empty" {
+        Parse-ChecksumsManifest -ManifestPath (Join-Path $tempRoot "no-such-manifest.txt")
+    }
+
+    $sumsEmpty = Join-Path $tempRoot "sums-empty.txt"
+    [System.IO.File]::WriteAllBytes($sumsEmpty, [byte[]]@())
+    Assert-ErrContains "manifest: 0-byte file fails closed" "missing or empty" {
+        Parse-ChecksumsManifest -ManifestPath $sumsEmpty
+    }
+
+    $sumsBlank = Join-Path $tempRoot "sums-blank.txt"
+    [System.IO.File]::WriteAllText($sumsBlank, "   `r`n`t`r`n")
+    Assert-ErrContains "manifest: whitespace-only file fails closed" "contains no checksum entries" {
+        Parse-ChecksumsManifest -ManifestPath $sumsBlank
+    }
+
+    $sumsDup = Join-Path $tempRoot "sums-dup.txt"
+    [System.IO.File]::WriteAllText(
+        $sumsDup,
+        "$hashA  freenet-x86_64-pc-windows-msvc.zip`n$hashC  *freenet-x86_64-pc-windows-msvc.zip`n"
+    )
+    Assert-ErrContains "manifest: duplicate entries fail closed" "Duplicate checksum entry" {
+        Parse-ChecksumsManifest -ManifestPath $sumsDup
+    }
+
+    $sumsShort = Join-Path $tempRoot "sums-short.txt"
+    [System.IO.File]::WriteAllText($sumsShort, "deadbeef  freenet-x86_64-pc-windows-msvc.zip`n")
+    Assert-ErrContains "manifest: short hash fails closed" "Malformed entry" {
+        Parse-ChecksumsManifest -ManifestPath $sumsShort
+    }
+
+    $sumsBadHex = Join-Path $tempRoot "sums-badhex.txt"
+    [System.IO.File]::WriteAllText($sumsBadHex, ("z" * 64) + "  freenet-x86_64-pc-windows-msvc.zip`n")
+    Assert-ErrContains "manifest: non-hex hash fails closed" "Malformed entry" {
+        Parse-ChecksumsManifest -ManifestPath $sumsBadHex
+    }
+
+    $sumsExtraCol = Join-Path $tempRoot "sums-extracol.txt"
+    [System.IO.File]::WriteAllText($sumsExtraCol, "$hashA  freenet-x86_64-pc-windows-msvc.zip extra`n")
+    Assert-ErrContains "manifest: extra column fails closed" "Malformed entry" {
+        Parse-ChecksumsManifest -ManifestPath $sumsExtraCol
+    }
+
+    # -- 3. Verify-ManifestSignature ----------------------------------
+
+    function Find-TestOpenSsl3 {
+        $candidates = @()
+        $onPath = Get-Command openssl -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($onPath) { $candidates += $onPath.Source }
+        $candidates += @(
+            "C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+            "C:\Program Files\OpenSSL\bin\openssl.exe",
+            "C:\Program Files\Git\mingw64\bin\openssl.exe",
+            "C:\Program Files\Git\usr\bin\openssl.exe"
+        )
+        foreach ($cand in $candidates) {
+            if ($cand -and (Test-Path $cand)) {
+                $r = Invoke-NativeCommand -FilePath $cand -Arguments @("version")
+                if ($r.ExitCode -eq 0 -and $r.Output -match '^OpenSSL\s+(\d+)\.' -and [int]$Matches[1] -ge 3) {
+                    return $cand
+                }
+            }
+        }
+        return $null
+    }
+
+    $opensslBin = Find-TestOpenSsl3
+    if (-not $opensslBin) {
+        Fail "Verify-ManifestSignature setup" "OpenSSL >= 3.0 not found; ed25519 signature tests cannot run"
+    } else {
+        $opensslDir = Split-Path -Parent $opensslBin
+        $savedPath = $env:Path
+        try {
+            $env:Path = "$opensslDir;$savedPath"
+
+            $key1Pem = Join-Path $tempRoot "key1.pem"
+            $key2Pem = Join-Path $tempRoot "key2.pem"
+            $key1Der = Join-Path $tempRoot "key1.pub.der"
+            $key2Der = Join-Path $tempRoot "key2.pub.der"
+            $r1 = Invoke-NativeCommand -FilePath $opensslBin -Arguments @("genpkey", "-algorithm", "ed25519", "-out", $key1Pem)
+            $r2 = Invoke-NativeCommand -FilePath $opensslBin -Arguments @("genpkey", "-algorithm", "ed25519", "-out", $key2Pem)
+            $r3 = Invoke-NativeCommand -FilePath $opensslBin -Arguments @("pkey", "-in", $key1Pem, "-pubout", "-outform", "DER", "-out", $key1Der)
+            $r4 = Invoke-NativeCommand -FilePath $opensslBin -Arguments @("pkey", "-in", $key2Pem, "-pubout", "-outform", "DER", "-out", $key2Der)
+            if ($r1.ExitCode -ne 0 -or $r2.ExitCode -ne 0 -or $r3.ExitCode -ne 0 -or $r4.ExitCode -ne 0) {
+                throw "Failed to generate test ed25519 keys with $opensslBin"
+            }
+
+            $key1Bytes = [System.IO.File]::ReadAllBytes($key1Der)
+            $key2Bytes = [System.IO.File]::ReadAllBytes($key2Der)
+            $key1Hex = ([System.BitConverter]::ToString($key1Bytes, $key1Bytes.Length - 32, 32) -replace '-', '').ToLower()
+            $key2Hex = ([System.BitConverter]::ToString($key2Bytes, $key2Bytes.Length - 32, 32) -replace '-', '').ToLower()
+
+            $manifestPath = Join-Path $tempRoot "SHA256SUMS.txt"
+            $manifestTampered = Join-Path $tempRoot "SHA256SUMS-tampered.txt"
+            $sigGood = Join-Path $tempRoot "SHA256SUMS.txt.sig"
+            $sigShort = Join-Path $tempRoot "SHA256SUMS-short.sig"
+            $sigLong = Join-Path $tempRoot "SHA256SUMS-long.sig"
+            $sigWork = Join-Path $tempRoot "sig-work"
+            New-Item -ItemType Directory -Path $sigWork | Out-Null
+
+            [System.IO.File]::WriteAllText($manifestPath, "$hashA  freenet-x86_64-pc-windows-msvc.zip`n")
+            [System.IO.File]::WriteAllText($manifestTampered, "$hashA  freenet-x86_64-pc-windows-msvc.zip!`n")
+            $rs = Invoke-NativeCommand -FilePath $opensslBin -Arguments @(
+                "pkeyutl", "-sign", "-inkey", $key1Pem, "-rawin",
+                "-in", $manifestPath, "-out", $sigGood
+            )
+            if ($rs.ExitCode -ne 0) { throw "Failed to sign test manifest" }
+
+            $goodSigBytes = [System.IO.File]::ReadAllBytes($sigGood)
+            Assert-Eq "test fixture: generated 64-byte ed25519 signature" 64 $goodSigBytes.Length
+            [System.IO.File]::WriteAllBytes($sigShort, ([byte[]]($goodSigBytes[0..62])))
+            [System.IO.File]::WriteAllBytes($sigLong, ([byte[]]($goodSigBytes + [byte]0x78)))
+
+            $verified = Verify-ManifestSignature -ManifestPath $manifestPath -SigPath $sigGood -PubkeyHex $key1Hex -WorkDir $sigWork
+            Assert-Eq "signature: valid ed25519 signature returns true" $true $verified
+            Assert-Eq "signature: temporary pubkey DER cleaned up" $false (Test-Path (Join-Path $sigWork "release-pubkey.der"))
+
+            Assert-ErrContains "signature: tampered manifest fails closed" "signature verification failed" {
+                Verify-ManifestSignature -ManifestPath $manifestTampered -SigPath $sigGood -PubkeyHex $key1Hex -WorkDir $sigWork
+            }
+            Assert-ErrContains "signature: wrong key fails closed" "signature verification failed" {
+                Verify-ManifestSignature -ManifestPath $manifestPath -SigPath $sigGood -PubkeyHex $key2Hex -WorkDir $sigWork
+            }
+            Assert-ErrContains "signature: 63-byte signature fails closed" "invalid length" {
+                Verify-ManifestSignature -ManifestPath $manifestPath -SigPath $sigShort -PubkeyHex $key1Hex -WorkDir $sigWork
+            }
+            Assert-ErrContains "signature: 65-byte signature fails closed" "invalid length" {
+                Verify-ManifestSignature -ManifestPath $manifestPath -SigPath $sigLong -PubkeyHex $key1Hex -WorkDir $sigWork
+            }
+            Assert-ErrContains "signature: missing signature file fails closed" "SHA256SUMS.txt.sig is missing" {
+                Verify-ManifestSignature -ManifestPath $manifestPath -SigPath (Join-Path $tempRoot "missing.sig") -PubkeyHex $key1Hex -WorkDir $sigWork
+            }
+            Assert-ErrContains "signature: missing manifest fails closed" "SHA256SUMS.txt is missing or empty" {
+                Verify-ManifestSignature -ManifestPath (Join-Path $tempRoot "missing.txt") -SigPath $sigGood -PubkeyHex $key1Hex -WorkDir $sigWork
+            }
+            Assert-ErrContains "signature: empty manifest fails closed" "SHA256SUMS.txt is missing or empty" {
+                Verify-ManifestSignature -ManifestPath $sumsEmpty -SigPath $sigGood -PubkeyHex $key1Hex -WorkDir $sigWork
+            }
+            Assert-ErrContains "signature: malformed pubkey fails closed" "public key is malformed" {
+                Verify-ManifestSignature -ManifestPath $manifestPath -SigPath $sigGood -PubkeyHex "not-valid-hex" -WorkDir $sigWork
+            }
+
+            # Simulate stock Windows with no OpenSSL >= 3.0 on PATH.
+            $emptyBinDir = Join-Path $tempRoot "empty-bin"
+            New-Item -ItemType Directory -Path $emptyBinDir | Out-Null
+            $env:Path = $emptyBinDir
+            $noOssl = Verify-ManifestSignature -ManifestPath $manifestPath -SigPath $sigGood -PubkeyHex $key1Hex -WorkDir $sigWork
+            Assert-Eq "signature: without OpenSSL 3 on PATH returns false for 64-byte sig" $false $noOssl
+            Assert-ErrContains "signature: without OpenSSL 3 still rejects wrong-length sig" "invalid length" {
+                Verify-ManifestSignature -ManifestPath $manifestPath -SigPath $sigShort -PubkeyHex $key1Hex -WorkDir $sigWork
+            }
+            Assert-ErrContains "signature: without OpenSSL 3 still rejects missing sig" "SHA256SUMS.txt.sig is missing" {
+                Verify-ManifestSignature -ManifestPath $manifestPath -SigPath (Join-Path $tempRoot "missing.sig") -PubkeyHex $key1Hex -WorkDir $sigWork
+            }
+        } finally {
+            $env:Path = $savedPath
+        }
+    }
+
+    # -- 4. Verify-AuthenticodeBinary ---------------------------------
+
+    $dummyExe = Join-Path $tempRoot "freenet.exe"
+    [System.IO.File]::WriteAllText($dummyExe, "not a real PE binary")
+
+    $script:mockSig = $null
+    function Get-AuthenticodeSignature {
+        param([string]$FilePath)
+        return $script:mockSig
+    }
+
+    $script:mockSig = [pscustomobject]@{
+        Status                = "Valid"
+        TimeStamperCertificate = [pscustomobject]@{ Subject = "CN=Microsoft Time-Stamp Service" }
+        SignerCertificate     = [pscustomobject]@{ Subject = "CN=Freenet Project Inc, O=Freenet Project Inc, L=Austin, S=Texas, C=US" }
+    }
+    Assert-Succeeds "authenticode: valid timestamped Freenet signature passes" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.170" -ExplicitVersionOverride $false -ManifestSigVerified $false
+    }
+
+    $script:mockSig = [pscustomobject]@{
+        Status                = "Valid"
+        TimeStamperCertificate = [pscustomobject]@{ Subject = "CN=Microsoft Time-Stamp Service" }
+        SignerCertificate     = [pscustomobject]@{ Subject = "CN=Freenet Project Inc" }
+    }
+    Assert-Succeeds "authenticode: valid signature with exact CN RDN passes" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.170" -ExplicitVersionOverride $false -ManifestSigVerified $false
+    }
+
+    $script:mockSig = [pscustomobject]@{
+        Status                = "Valid"
+        TimeStamperCertificate = $null
+        SignerCertificate     = [pscustomobject]@{ Subject = "CN=Freenet Project Inc, C=US" }
+    }
+    Assert-ErrContains "authenticode: missing timestamp fails closed" "missing a timestamp" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.170" -ExplicitVersionOverride $false -ManifestSigVerified $true
+    }
+
+    $script:mockSig = [pscustomobject]@{
+        Status                = "Valid"
+        TimeStamperCertificate = [pscustomobject]@{ Subject = "CN=Microsoft Time-Stamp Service" }
+        SignerCertificate     = [pscustomobject]@{ Subject = "CN=Evil Corp, C=US" }
+    }
+    Assert-ErrContains "authenticode: untrusted signer fails closed" "Unexpected Authenticode signer" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.170" -ExplicitVersionOverride $false -ManifestSigVerified $true
+    }
+
+    $script:mockSig = [pscustomobject]@{
+        Status                = "Valid"
+        TimeStamperCertificate = [pscustomobject]@{ Subject = "CN=Microsoft Time-Stamp Service" }
+        SignerCertificate     = [pscustomobject]@{ Subject = "CN=Freenet Project Inc Evil, C=US" }
+    }
+    Assert-ErrContains "authenticode: prefix-spoofed CN fails closed" "Unexpected Authenticode signer" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.170" -ExplicitVersionOverride $false -ManifestSigVerified $true
+    }
+
+    $script:mockSig = [pscustomobject]@{
+        Status                = "NotSigned"
+        TimeStamperCertificate = $null
+        SignerCertificate     = $null
+    }
+    Assert-ErrContains "authenticode: unsigned latest release fails closed" "Authenticode signature missing" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.170" -ExplicitVersionOverride $false -ManifestSigVerified $true
+    }
+    Assert-ErrContains "authenticode: unsigned release at 0.2.131 floor fails closed" "Authenticode signature missing" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.131" -ExplicitVersionOverride $true -ManifestSigVerified $true
+    }
+    Assert-ErrContains "authenticode: unsigned pre-0.2.131 without ed25519 fails closed" "unverified legacy release" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.130" -ExplicitVersionOverride $true -ManifestSigVerified $false
+    }
+    Assert-Succeeds "authenticode: unsigned pre-0.2.131 with verified ed25519 allowed with warning" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.130" -ExplicitVersionOverride $true -ManifestSigVerified $true
+    }
+    Assert-ErrContains "authenticode: unsigned pre-0.2.131 without explicit override fails closed" "Authenticode signature missing" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.130" -ExplicitVersionOverride $false -ManifestSigVerified $true
+    }
+
+    $script:mockSig = [pscustomobject]@{
+        Status                = "HashMismatch"
+        TimeStamperCertificate = $null
+        SignerCertificate     = $null
+    }
+    Assert-ErrContains "authenticode: HashMismatch always fails closed even on legacy override" "Status: HashMismatch" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.130" -ExplicitVersionOverride $true -ManifestSigVerified $true
+    }
+
+    # Unmock and verify against the real Get-AuthenticodeSignature cmdlet:
+    # - an unsigned .ps1 file returns Status = NotSigned (missing signature)
+    # - a non-PE text file named .exe returns Status = UnknownError (also fails closed)
+    Remove-Item Function:\Get-AuthenticodeSignature
+    $dummyUnsignedPs1 = Join-Path $tempRoot "unsigned.ps1"
+    [System.IO.File]::WriteAllText($dummyUnsignedPs1, "Write-Output 'unsigned'`r`n")
+    Assert-ErrContains "authenticode: real Get-AuthenticodeSignature rejects unsigned script (NotSigned)" "Authenticode signature missing" {
+        Verify-AuthenticodeBinary -FilePath $dummyUnsignedPs1 -Version "0.2.170" -ExplicitVersionOverride $false -ManifestSigVerified $true
+    }
+    Assert-ErrContains "authenticode: real Get-AuthenticodeSignature rejects non-PE exe (UnknownError)" "Status: UnknownError" {
+        Verify-AuthenticodeBinary -FilePath $dummyExe -Version "0.2.170" -ExplicitVersionOverride $false -ManifestSigVerified $true
+    }
+
+    # -- 5. Verify-ExtractedVersion & Invoke-NativeCommand ------------
+
+    $cmdMatch = Join-Path $tempRoot "fake-match.cmd"
+    [System.IO.File]::WriteAllText($cmdMatch, "@echo off`r`necho Freenet version: 0.2.170 (abc1234)`r`nexit /b 0`r`n")
+    Assert-Succeeds "version bind: matching extracted binary passes" {
+        Verify-ExtractedVersion -BinaryPath $cmdMatch -ExpectedVersion "0.2.170"
+    }
+    Assert-Succeeds "version bind: build metadata suffix ignored" {
+        Verify-ExtractedVersion -BinaryPath $cmdMatch -ExpectedVersion "0.2.170+build1"
+    }
+
+    $cmdStderr = Join-Path $tempRoot "fake-stderr.cmd"
+    [System.IO.File]::WriteAllText(
+        $cmdStderr,
+        "@echo off`r`necho WARNING: benign stderr line 1>&2`r`necho Freenet version: 0.2.170 (abc1234)`r`nexit /b 0`r`n"
+    )
+    Assert-Succeeds "version bind: benign stderr does not throw NativeCommandError under Stop" {
+        Verify-ExtractedVersion -BinaryPath $cmdStderr -ExpectedVersion "0.2.170"
+    }
+
+    $cmdReplay = Join-Path $tempRoot "fake-replay.cmd"
+    [System.IO.File]::WriteAllText($cmdReplay, "@echo off`r`necho Freenet version: 0.2.131 (oldhash)`r`nexit /b 0`r`n")
+    Assert-ErrContains "version bind: replayed older binary fails closed" "expected '0.2.170'" {
+        Verify-ExtractedVersion -BinaryPath $cmdReplay -ExpectedVersion "0.2.170"
+    }
+
+    $cmdNonZero = Join-Path $tempRoot "fake-nonzero.cmd"
+    [System.IO.File]::WriteAllText($cmdNonZero, "@echo off`r`necho Freenet version: 0.2.170 (abc1234)`r`nexit /b 1`r`n")
+    Assert-ErrContains "version bind: non-zero exit fails closed even with matching text" "exited with code 1" {
+        Verify-ExtractedVersion -BinaryPath $cmdNonZero -ExpectedVersion "0.2.170"
+    }
+
+    $cmdGarbage = Join-Path $tempRoot "fake-garbage.cmd"
+    [System.IO.File]::WriteAllText($cmdGarbage, "@echo off`r`necho not a version`r`nexit /b 0`r`n")
+    Assert-ErrContains "version bind: unparseable --version output fails closed" "expected '0.2.170'" {
+        Verify-ExtractedVersion -BinaryPath $cmdGarbage -ExpectedVersion "0.2.170"
+    }
+
+} finally {
+    if (Test-Path $tempRoot) {
+        Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host ""
+if ($script:fails -eq 0) {
+    Write-Host "All install.ps1 unit tests passed."
+    exit 0
+} else {
+    Write-Host "$($script:fails) test(s) failed." -ForegroundColor Red
+    exit 1
+}
