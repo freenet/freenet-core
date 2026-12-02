@@ -332,8 +332,8 @@ fn extract_fdev_from_zip(
 
     for i in 0..archive.len() {
         let entry = archive.by_index(i).context("Failed to read zip entry")?;
-        let raw_name = entry.name();
-        validate_zip_entry_name(raw_name)?;
+        let raw_name = entry.name().context("Failed to decode zip entry name")?;
+        validate_zip_entry_name(&raw_name)?;
         let Some(enclosed) = entry.enclosed_name() else {
             anyhow::bail!("Security error: zip archive contains unsafe entry path '{raw_name}'");
         };
@@ -1112,8 +1112,10 @@ mod tests {
     #[tokio::test]
     async fn download_fdev_rejects_forged_header_zip_bomb_via_streaming_cap() {
         // Forged zip headers claim 512 bytes uncompressed (under the 4096-byte
-        // cap), while the deflate stream expands to 64 KiB. Must be stopped by
-        // the streaming `Read::take` guard, not the header precheck.
+        // cap), while the deflate stream expands to 64 KiB. The header precheck
+        // cannot see this; it must be stopped while streaming. The zip crate
+        // (9.x on) fails the read once output exceeds the declared size, ahead
+        // of our own `Read::take` cap, which remains as a second guard.
         let (signing, pubkey) = test_keypair(0x63);
         let large_payload = vec![0u8; 64 * 1024];
         let mut zip_bytes = build_zip(&[(FDEV_BINARY_NAME, &large_payload)]);
@@ -1154,8 +1156,8 @@ mod tests {
 
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("Extracted fdev.exe exceeds the 4096-byte cap"),
-            "expected streaming extraction cap error, got: {msg}"
+            msg.contains("larger than its declared uncompressed size"),
+            "expected streaming size rejection, got: {msg}"
         );
         assert!(
             !msg.contains("advertises"),

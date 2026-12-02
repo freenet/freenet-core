@@ -2462,7 +2462,11 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Path) 
         let outpath_str = outpath.to_string_lossy();
         validate_extract_path(dest_dir, dest_dir_canonical, Path::new(&*outpath_str))?;
 
-        if file.name().ends_with('/') {
+        let is_dir = file
+            .name()
+            .context("Failed to decode zip entry name")?
+            .ends_with('/');
+        if is_dir {
             fs::create_dir_all(&outpath)?;
         } else {
             if let Some(p) = outpath.parent() {
