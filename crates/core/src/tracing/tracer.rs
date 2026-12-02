@@ -1099,18 +1099,29 @@ mod console_logging_tests {
         );
     }
 
-    /// Pinned so the container image and the code cannot drift apart: the
-    /// Dockerfile sets this exact name.
+    /// Pinned so the container images and the code cannot drift apart: both
+    /// Dockerfiles set this exact name.
     #[test]
     fn env_var_name_is_the_one_the_container_image_sets() {
         assert_eq!(LOG_TO_CONSOLE_ENV_VAR, "FREENET_LOG_TO_CONSOLE");
 
-        let dockerfile = include_str!("../../../../docker/freenet-node/Dockerfile");
-        assert!(
-            dockerfile.contains(LOG_TO_CONSOLE_ENV_VAR),
-            "docker/freenet-node/Dockerfile must set {LOG_TO_CONSOLE_ENV_VAR}, or a \
-             containerized node logs nothing to `docker logs`"
-        );
+        let dockerfiles: &[(&str, &str)] = &[
+            (
+                "docker/freenet-node/Dockerfile",
+                include_str!("../../../../docker/freenet-node/Dockerfile"),
+            ),
+            (
+                "docker/freenet-gateway/Dockerfile",
+                include_str!("../../../../docker/freenet-gateway/Dockerfile"),
+            ),
+        ];
+        for (path, dockerfile) in dockerfiles {
+            assert!(
+                dockerfile.contains(LOG_TO_CONSOLE_ENV_VAR),
+                "{path} must set {LOG_TO_CONSOLE_ENV_VAR}, or a \
+                 containerized node logs nothing to `docker logs`"
+            );
+        }
     }
 }
 
