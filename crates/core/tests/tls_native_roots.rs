@@ -2,10 +2,11 @@
 //!
 //! Networks that intercept TLS (corporate proxies) re-sign every certificate
 //! with a CA the administrator installed in the OS trust store. With only the
-//! bundled webpki roots, `freenet service report` failed there with
-//! `invalid peer certificate: UnknownIssuer`. It now adds the OS store through
-//! `freenet::util::os_trust`; every other client deliberately does not (see
-//! that module), and the negative control below pins that too.
+//! bundled webpki roots, `freenet service report` and `freenet update` failed
+//! there with `invalid peer certificate: UnknownIssuer`. Those clients now add
+//! the OS store through `freenet::util::os_trust`, while the workspace default
+//! deliberately does not (see that module), and the negative control below pins
+//! that too.
 //!
 //! A local HTTPS server stands in for the proxy: its certificate chains to a
 //! throwaway CA (`tests/data/tls_native_roots/`, valid 2020 to 2126,
@@ -117,7 +118,7 @@ async fn check_trust() {
     // Negative control, and a pin on the workspace default: a client that does
     // not opt in must reject the OS-store CA. This fails if native roots are
     // ever enabled workspace-wide, which would let any OS-installed CA serve
-    // update downloads while release signatures are optional.
+    // fetches whose integrity rests solely on TLS.
     let default_client = test_client_builder().build().unwrap();
     let err = default_client
         .get(&url)
@@ -129,8 +130,9 @@ async fn check_trust() {
         "expected an UnknownIssuer rejection, got: {err:?}"
     );
     // The real rejection must be the failure the trust summary explains, or
-    // report upload drops it in exactly the case it exists for (pins the error
-    // chain shape of reqwest / hyper-rustls / rustls across upgrades)...
+    // report upload and update fetches drop it in exactly the case it exists
+    // for (pins the error chain shape of reqwest / hyper-rustls / rustls
+    // across upgrades)...
     let summary = OsTrustSummary::default();
     assert_eq!(
         summary.explaining(&err),
@@ -150,7 +152,7 @@ async fn check_trust() {
     assert!(refused.is_connect());
     assert_eq!(summary.explaining(&refused), None, "misread: {refused:?}");
 
-    // The helper `freenet service report` builds its client with.
+    // The helper opted-in clients (report upload and update fetches) build with.
     let (builder, os_trust) = add_os_root_certificates(test_client_builder());
     assert_eq!(
         (os_trust.found, os_trust.added),

@@ -201,7 +201,7 @@ const MAX_UNKNOWN_DOWNLOAD: u64 = 128 * 1024 * 1024;
 /// expected to bring, then reconciled to what actually arrived when it ends.
 /// A run killed mid-download (systemd's `TimeoutStopSec` on the updater) has
 /// therefore already paid for it.
-pub(super) struct ByteMeter<'a> {
+pub(in crate::commands) struct ByteMeter<'a> {
     allowance: u64,
     received: std::sync::atomic::AtomicU64,
     /// Bytes charged to the ledger for this meter: `received`, plus what has
@@ -241,7 +241,7 @@ impl<'a> ByteMeter<'a> {
     }
 
     #[cfg(test)]
-    fn unlimited() -> Self {
+    pub(in crate::commands) fn unlimited() -> Self {
         Self::new(u64::MAX)
     }
 
@@ -1512,21 +1512,43 @@ fn remove_quietly(path: &Path) {
 /// the node's download budget: a slow transfer that keeps making progress
 /// is allowed to finish, one that passes the budget is stopped (the bytes
 /// kept, so a later attempt resumes them).
-async fn download_resumable(url: &str, part: &Path, meter: &ByteMeter<'_>) -> Result<bool> {
+pub(in crate::commands) async fn download_resumable(
+    url: &str,
+    part: &Path,
+    meter: &ByteMeter<'_>,
+) -> Result<bool> {
+    download_resumable_within_cap(url, part, meter, super::MAX_ARCHIVE_BYTES).await
+}
+
+async fn download_resumable_within_cap(
+    url: &str,
+    part: &Path,
+    meter: &ByteMeter<'_>,
+    max_bytes: u64,
+) -> Result<bool> {
     use reqwest::StatusCode;
     use reqwest::header::{CONTENT_RANGE, RANGE};
 
     meter.check()?;
     let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-    let client = reqwest::Client::builder()
-        .user_agent(super::super::auto_update::GITHUB_USER_AGENT)
-        .read_timeout(super::STALLED_TRANSFER_TIMEOUT)
-        .build()?;
+    let (builder, os_trust) = freenet::util::os_trust::add_os_root_certificates(
+        reqwest::Client::builder()
+            .user_agent(super::super::auto_update::GITHUB_USER_AGENT)
+            .redirect(super::super::auto_update::update_redirect_policy())
+            .read_timeout(super::STALLED_TRANSFER_TIMEOUT),
+    );
+    let client = builder.build()?;
     let mut request = client.get(url);
     if have > 0 {
         request = request.header(RANGE, format!("bytes={have}-"));
     }
-    let response = request.send().await.context("Failed to download file")?;
+    let response = request.send().await.map_err(|error| {
+        super::super::auto_update::send_error_with_os_trust(
+            error,
+            &os_trust,
+            "Failed to download file",
+        )
+    })?;
     let status = response.status();
     if super::super::auto_update::is_rate_limited_status(status) {
         return Err(super::rate_limited(&response).into());
@@ -1568,7 +1590,8 @@ async fn download_resumable(url: &str, part: &Path, meter: &ByteMeter<'_>) -> Re
     // Charged before the body, so a run killed mid-download has paid for it;
     // reconciled to what arrived once the download ends, however it ends.
     meter.precharge(response.content_length());
-    let received = receive_into(response, file, part, meter).await;
+    let initial_len = if resumed { have } else { 0 };
+    let received = receive_into(response, file, part, initial_len, max_bytes, meter).await;
     meter.flush();
     received.map(|()| resumed)
 }
@@ -1581,6 +1604,8 @@ async fn receive_into(
     response: reqwest::Response,
     mut file: tokio::fs::File,
     part: &Path,
+    initial_len: u64,
+    max_bytes: u64,
     meter: &ByteMeter<'_>,
 ) -> Result<()> {
     use futures::StreamExt;
@@ -1588,8 +1613,15 @@ async fn receive_into(
     let mut stream = response.bytes_stream();
     let mut write_failure = None;
     let mut over_budget = None;
+    let mut over_cap = false;
+    let mut total_written = initial_len;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Error while downloading")?;
+        total_written = total_written.saturating_add(chunk.len() as u64);
+        if total_written > max_bytes {
+            over_cap = true;
+            break;
+        }
         if let Err(e) = file.write_all(&chunk).await {
             write_failure = Some(("writing the download", e));
             break;
@@ -1598,6 +1630,11 @@ async fn receive_into(
             over_budget = Some(e);
             break;
         }
+    }
+    if over_cap {
+        drop(file);
+        remove_quietly(part);
+        anyhow::bail!("release archive exceeds the {max_bytes}-byte cap");
     }
     if write_failure.is_none() {
         if let Err(e) = file.flush().await {
@@ -1708,7 +1745,7 @@ async fn live_manifest_differs(release: &Release, cached: &[u8], timeout: Durati
         Ok(Some(live)) => live != cached,
         Ok(None) => false,
         Err(e) => {
-            tracing::info!(error = %e, "Could not re-check the release manifest; using the verified staged copy");
+            tracing::info!(error = %format!("{e:#}"), "Could not re-check the release manifest; using the verified staged copy");
             false
         }
     }
@@ -4947,6 +4984,159 @@ mod tests {
         assert!(
             calls(up_to_date, "staged::discard();"),
             "the already-up-to-date path must discard the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_resumable_enforces_streaming_cap_with_initial_len_and_cleans_up_part() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_range_chunked_server(
+            initial_len: usize,
+            tail: &'static [u8],
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut req = Vec::with_capacity(512);
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let total = initial_len + tail.len();
+                    let last = total.saturating_sub(1);
+                    // Chunked encoding (no Content-Length) so the streaming cap
+                    // in `receive_into` is what enforces the limit.
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {initial_len}-{last}/{total}\r\n\
+                         Transfer-Encoding: chunked\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                    tcp.write_all(hdr.as_bytes()).await.ok();
+                    let chunk_hdr = format!("{:x}\r\n", tail.len());
+                    tcp.write_all(chunk_hdr.as_bytes()).await.ok();
+                    tcp.write_all(tail).await.ok();
+                    tcp.write_all(b"\r\n0\r\n\r\n").await.ok();
+                    tcp.shutdown().await.ok();
+                }
+            });
+            (port, handle)
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let max_bytes: u64 = 16;
+
+        // Boundary pass: initial_len (10) + streamed tail (6) == max_bytes (16).
+        let ok_part = tmp.path().join("exact.part");
+        fs::write(&ok_part, b"0123456789").unwrap();
+        let (ok_port, ok_srv) = spawn_range_chunked_server(10, b"abcdef").await;
+        let resumed = download_resumable_within_cap(
+            &format!("http://127.0.0.1:{ok_port}/asset"),
+            &ok_part,
+            &ByteMeter::unlimited(),
+            max_bytes,
+        )
+        .await
+        .expect("initial_len + tail == max_bytes must succeed");
+        ok_srv.await.unwrap();
+        assert!(resumed);
+        assert_eq!(fs::read(&ok_part).unwrap(), b"0123456789abcdef");
+
+        // Boundary fail: initial_len (10) + streamed tail (7) == max_bytes + 1 (17).
+        let over_part = tmp.path().join("over.part");
+        fs::write(&over_part, b"0123456789").unwrap();
+        let (over_port, over_srv) = spawn_range_chunked_server(10, b"abcdefg").await;
+        let err = download_resumable_within_cap(
+            &format!("http://127.0.0.1:{over_port}/asset"),
+            &over_part,
+            &ByteMeter::unlimited(),
+            max_bytes,
+        )
+        .await
+        .expect_err("initial_len + tail > max_bytes must fail");
+        over_srv.await.unwrap();
+        assert!(
+            format!("{err:#}").contains("exceeds"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !over_part.exists(),
+            "over_cap breach must delete the partial download file"
+        );
+
+        // Server ignores Range and replies 200 OK (!resumed, initial_len resets
+        // to 0 even though a 10-byte .part file already exists on disk).
+        async fn spawn_full_200_chunked_server(
+            body: &'static [u8],
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut req = Vec::with_capacity(512);
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match tcp.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    tcp.write_all(hdr.as_bytes()).await.ok();
+                    let chunk_hdr = format!("{:x}\r\n", body.len());
+                    tcp.write_all(chunk_hdr.as_bytes()).await.ok();
+                    tcp.write_all(body).await.ok();
+                    tcp.write_all(b"\r\n0\r\n\r\n").await.ok();
+                    tcp.shutdown().await.ok();
+                }
+            });
+            (port, handle)
+        }
+
+        // 200 OK boundary pass: 10-byte .part exists, replacement body is 16 == max_bytes.
+        let reset_ok_part = tmp.path().join("reset_ok.part");
+        fs::write(&reset_ok_part, b"0123456789").unwrap();
+        let (reset_ok_port, reset_ok_srv) =
+            spawn_full_200_chunked_server(b"ABCDEFGHIJKLMNOP").await;
+        let resumed = download_resumable_within_cap(
+            &format!("http://127.0.0.1:{reset_ok_port}/asset"),
+            &reset_ok_part,
+            &ByteMeter::unlimited(),
+            max_bytes,
+        )
+        .await
+        .expect("200 OK reset with body == max_bytes must succeed");
+        reset_ok_srv.await.unwrap();
+        assert!(!resumed, "200 OK response must report resumed == false");
+        assert_eq!(fs::read(&reset_ok_part).unwrap(), b"ABCDEFGHIJKLMNOP");
+
+        // 200 OK boundary fail: 10-byte .part exists, replacement body is 17 == max_bytes + 1.
+        let reset_over_part = tmp.path().join("reset_over.part");
+        fs::write(&reset_over_part, b"0123456789").unwrap();
+        let (reset_over_port, reset_over_srv) =
+            spawn_full_200_chunked_server(b"ABCDEFGHIJKLMNOPQ").await;
+        let err = download_resumable_within_cap(
+            &format!("http://127.0.0.1:{reset_over_port}/asset"),
+            &reset_over_part,
+            &ByteMeter::unlimited(),
+            max_bytes,
+        )
+        .await
+        .expect_err("200 OK reset with body > max_bytes must fail");
+        assert!(
+            format!("{err:#}").contains("exceeds"),
+            "unexpected error: {err:#}"
+        );
+        reset_over_srv.await.unwrap();
+        assert!(
+            !reset_over_part.exists(),
+            "200 OK over_cap breach must delete the partial download file"
         );
     }
 }

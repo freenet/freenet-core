@@ -386,7 +386,7 @@ impl ReportCommand {
 
         // Upload
         // OS roots so this works behind TLS-intercepting proxies, whose CA
-        // lives in the OS store (see util::os_trust for why only here).
+        // lives in the OS store (see util::os_trust for which clients opt in).
         let (builder, os_trust) = add_os_root_certificates(
             base.user_agent("freenet-report")
                 .connect_timeout(StdDuration::from_secs(30))
@@ -406,7 +406,7 @@ impl ReportCommand {
             .map_err(|error| upload_send_error(error, &os_trust))?;
 
         // Capped whatever the status: a captive portal or proxy page can be
-        // large, and this upload trusts more CAs than any other client.
+        // large, and this upload trusts OS-installed CAs in addition to bundled roots.
         let status = response.status();
         let (body, read_error) = read_capped(&mut response).await;
         if !status.is_success() {
@@ -548,7 +548,7 @@ const MAX_ERROR_BODY_CHARS: usize = 500;
 /// block page can be a whole HTML document, and its bytes must not drive the
 /// terminal (escape sequences, line breaks that fake extra output, bidi
 /// overrides), so it is shown as one plain line with runs of spaces collapsed.
-fn printable_error_body(body: &str) -> String {
+pub(super) fn printable_error_body(body: &str) -> String {
     let mut after_space = false;
     // Bounded: the body comes from `read_capped` (at most 64 KiB of bytes).
     let cleaned: String = body
