@@ -2146,6 +2146,9 @@ pub fn record_nat_attempt(success: bool) {
 
 /// Set this node's ring location.
 pub fn set_own_location(location: f64) {
+    if simulated_node() {
+        return;
+    }
     if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.own_location = Some(location);

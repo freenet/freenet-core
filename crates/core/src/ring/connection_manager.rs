@@ -6,6 +6,8 @@
 //! 1. `location_for_peer`
 //! 2. `connections_by_location`
 //! 3. `pending_reservations`
+//! 4. `own_addr` (nested under `connections_by_location` in `apply_observed_address`
+//!    and `prune_connection` -> `forget_pruned_peer`; never acquires any lock above)
 //!
 //! Acquiring locks in any other order risks an ABBA deadlock. This ordering was established
 //! after a deadlock introduced in PR #3091 (fixed in PR #3095), where
@@ -503,16 +505,41 @@ pub(crate) enum ObservedAddrOutcome {
     Applied { location_changed: bool },
 }
 
-/// Returns true for RFC 6598 Shared Address Space (`100.64.0.0/10`, used by
-/// ISP CGNAT and Tailscale).
-fn is_ipv4_cgnat(ip: &std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 100 && (b & 0b1100_0000) == 64
+/// Provenance of [`ConnectionManager::own_addr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnAddrState {
+    /// No address known yet.
+    Unset,
+    /// Local listener fallback installed by [`ConnectionManager::try_set_own_addr`]
+    /// before any peer observation arrived.
+    Fallback(SocketAddr),
+    /// Learned from peer `ObservedAddress` (or test-only setters).
+    Observed(SocketAddr),
+    /// Statically configured in [`NodeConfig::own_addr`] (gateways and static
+    /// nodes). Never overwritten by peer observations.
+    Configured(SocketAddr),
+}
+
+impl OwnAddrState {
+    fn addr(self) -> Option<SocketAddr> {
+        match self {
+            Self::Unset => None,
+            Self::Fallback(addr) | Self::Observed(addr) | Self::Configured(addr) => Some(addr),
         }
-        std::net::IpAddr::V6(_) => false,
     }
+}
+
+/// Returns true for RFC 6598 Shared Address Space (`100.64.0.0/10`, used by
+/// ISP CGNAT and Tailscale), including unnormalized IPv4-mapped IPv6 forms.
+fn is_ipv4_cgnat(ip: &std::net::IpAddr) -> bool {
+    let v4 = match ip {
+        std::net::IpAddr::V4(v4) => Some(*v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    v4.is_some_and(|v4| {
+        let [a, b, ..] = v4.octets();
+        a == 100 && (b & 0b1100_0000) == 64
+    })
 }
 
 /// Non-global addresses for `ObservedAddress` tiering: RFC 1918 / loopback /
@@ -521,6 +548,34 @@ fn is_ipv4_cgnat(ip: &std::net::IpAddr) -> bool {
 /// HTTP/WS API allowlist) is not widened.
 fn is_non_global_observed_ip(ip: &std::net::IpAddr) -> bool {
     crate::server::is_private_ip(ip) || is_ipv4_cgnat(ip)
+}
+
+/// Rejects non-unicast and unroutable/reserved addresses in `ObservedAddress`
+/// after IPv4-mapped IPv6 normalization. TEST-NET (`192.0.2.0/24`,
+/// `198.51.100.0/24`, `203.0.113.0/24`) and `2001:db8::/32` remain permitted
+/// because unit and simulation tests use them as mock public addresses.
+fn is_invalid_observed_addr(addr: &SocketAddr) -> bool {
+    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        return true;
+    }
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_broadcast()
+                || a == 0 // 0.0.0.0/8 ("this network")
+                || a >= 240 // 240.0.0.0/4 (reserved Class E + broadcast)
+                || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments)
+                || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 (benchmarking)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // Reject 0000:0000:0000::/48 except ::1 (prevents deprecated ::a.b.c.d
+            // or ::2 from being accepted as public and hashing ports in Location::deterministic_loc).
+            (!v6.is_loopback() && segs[0] == 0 && segs[1] == 0 && segs[2] == 0)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 discard-only
+                || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -539,8 +594,9 @@ pub(crate) struct ConnectionManager {
     /// Interim connections ongoing handshake or successfully open connections
     /// Is important to keep track of this so no more connections are accepted prematurely.
     own_location: Arc<AtomicU64>,
-    /// Our own socket address, set once we know it (e.g., from gateway observation).
-    own_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Our own socket address and its provenance (unset, startup fallback,
+    /// peer-observed, or statically configured).
+    own_addr: Arc<Mutex<OwnAddrState>>,
     /// Mirror of `own_addr` that telemetry emitters read at emit time (see
     /// `TelemetryPeerId`). Written under the `own_addr` lock at every write of
     /// `own_addr`. Per node, shared with that node's `NodeConfig`.
@@ -899,7 +955,9 @@ impl ConnectionManager {
             pending_reservations: Arc::new(RwLock::new(BTreeMap::new())),
             topology_manager,
             own_location: own_location.into(),
-            own_addr: Arc::new(Mutex::new(own_addr)),
+            own_addr: Arc::new(Mutex::new(
+                own_addr.map_or(OwnAddrState::Unset, OwnAddrState::Configured),
+            )),
             telemetry_learned_addr: Arc::new(parking_lot::RwLock::new(own_addr)),
             location_from_observation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_gateway,
@@ -2095,7 +2153,7 @@ impl ConnectionManager {
 
     /// Returns our own socket address if set.
     pub fn get_own_addr(&self) -> Option<SocketAddr> {
-        *self.own_addr.lock()
+        self.own_addr.lock().addr()
     }
 
     /// Returns our own socket address, or `RingError::PeerNotJoined` if not yet established.
@@ -2551,8 +2609,15 @@ impl ConnectionManager {
     /// Sets the own address if it is not already set, or returns the current address.
     pub fn try_set_own_addr(&self, addr: SocketAddr) -> Option<SocketAddr> {
         let mut own_addr = self.own_addr.lock();
-        if own_addr.is_none() {
-            *own_addr = Some(addr);
+        if let Some(existing) = own_addr.addr() {
+            tracing::debug!(
+                existing = ?existing,
+                attempted = %addr,
+                "try_set_own_addr: address already set, keeping existing"
+            );
+            Some(existing)
+        } else {
+            *own_addr = OwnAddrState::Fallback(addr);
             *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             tracing::info!(
@@ -2560,13 +2625,6 @@ impl ConnectionManager {
                 "try_set_own_addr: initialized own address"
             );
             None
-        } else {
-            tracing::debug!(
-                existing = ?*own_addr,
-                attempted = %addr,
-                "try_set_own_addr: address already set, keeping existing"
-            );
-            *own_addr
         }
     }
 
@@ -2594,8 +2652,8 @@ impl ConnectionManager {
         // silently re-introduce the #4172 TOCTOU.
         let old_addr = {
             let mut own_addr = self.own_addr.lock();
-            let old = *own_addr;
-            *own_addr = Some(addr);
+            let old = own_addr.addr();
+            *own_addr = OwnAddrState::Observed(addr);
             *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             old
@@ -2612,14 +2670,22 @@ impl ConnectionManager {
     /// Applies an address a peer observed for us (`ObservedAddress`) to
     /// `own_addr` and the ring location.
     ///
-    /// Rules enforced atomically under `own_addr.lock()`:
+    /// Rules enforced atomically under `connections_by_location.read()` and
+    /// `own_addr.lock()`:
     ///
     /// 1. **Reject invalid / remote addresses**: canonicalizes IPv4-mapped IPv6
     ///    via [`crate::transport::normalize_mapped_addr`] and ignores non-unicast
-    ///    addresses (port 0, unspecified, multicast, IPv4 broadcast) or any
+    ///    or unroutable/reserved addresses (port 0, unspecified, multicast,
+    ///    broadcast, `0.0.0.0/8`, `240.0.0.0/4`, `192.0.0.0/24`, `198.18.0.0/15`,
+    ///    `0000:0000:0000::/48` except `::1`, `100::/64`, `fec0::/10`) or any
     ///    address matching a connected peer, pending location/reservation,
     ///    transient connection, open transport, or configured remote gateway.
-    /// 2. **Never downgrade from public to non-global (#6378, #6515)**:
+    /// 2. **Keep statically configured addresses pinned (#6515)**: when
+    ///    `own_addr` was configured in `NodeConfig` (`OwnAddrState::Configured`),
+    ///    peer observations are always ignored regardless of tier or connectivity.
+    ///    Startup's local fallback (`try_set_own_addr`, `OwnAddrState::Fallback`)
+    ///    is always replaced by the first valid peer observation.
+    /// 3. **Never downgrade from public to non-global (#6378, #6515)**:
     ///    non-global means [`crate::server::is_private_ip`] or RFC 6598 CGNAT
     ///    (`100.64.0.0/10`, kept local so `is_private_ip` is not widened for the
     ///    HTTP/WS API allowlist). Non-global observations are accepted only while
@@ -2627,15 +2693,13 @@ impl ConnectionManager {
     ///    CGNAT observations are ignored. All-LAN, loopback, and CGNAT-only
     ///    networks still adopt their observed address, and upgrade to a public
     ///    address if one later arrives.
-    /// 3. **No location drift while connected (#6515)**: once `own_addr` and
-    ///    `own_location` are established, a same-tier observation with a
-    ///    *different* ring location (for example dual-stack IPv4 vs IPv6,
-    ///    multi-homed/VPN flapping, or a ring neighbor reporting another IP) is
-    ///    ignored while active ring connections exist (`connection_count() > 0`)
-    ///    or when the address/location was statically configured. Same-prefix
-    ///    port/host rebinds (`Location::from_address(&prev) == new_location`)
-    ///    are still applied with `location_changed: false`.
-    /// 4. **Synchronized roam at 0 connections (#6515)**: when a non-configured
+    /// 4. **No location drift while connected (#6515)**: once `own_addr` is
+    ///    observed, a same-tier observation with a different IP (or loopback port
+    ///    with a different location) is ignored while active ring connections
+    ///    exist or when `own_location` was statically configured. Same-IP port
+    ///    rebinds (`prev.ip() == addr.ip()` with identical ring location) remain
+    ///    allowed with `location_changed: false`.
+    /// 5. **Synchronized roam at 0 connections (#6515)**: when a non-configured
     ///    node has 0 active ring connections (genuine network roam), a differing
     ///    same-tier observation updates both `own_addr` and `own_location`
     ///    together (`location_changed: true`) so `own_location().location()` and
@@ -2643,25 +2707,17 @@ impl ConnectionManager {
     ///    location never moves.
     pub fn apply_observed_address(&self, addr: SocketAddr) -> ObservedAddrOutcome {
         let addr = crate::transport::normalize_mapped_addr(addr);
-        let is_broadcast = match addr.ip() {
-            std::net::IpAddr::V4(v4) => v4.is_broadcast(),
-            std::net::IpAddr::V6(_) => false,
-        };
-        if addr.port() == 0
-            || addr.ip().is_unspecified()
-            || addr.ip().is_multicast()
-            || is_broadcast
-        {
+        if is_invalid_observed_addr(&addr) {
             tracing::warn!(
                 observed_address = %addr,
-                "ignoring invalid ObservedAddress (port 0, unspecified, multicast, or broadcast)"
+                "ignoring invalid ObservedAddress (port 0, unspecified, multicast, broadcast, or reserved)"
             );
             return ObservedAddrOutcome::Ignored;
         }
         // Reject any peer-reported address matching a connected ring peer,
         // pending location/reservation, transient connection, open transport,
-        // or configured remote gateway before taking `own_addr.lock()`
-        // (preserving lock ordering).
+        // or configured remote gateway before taking `connections_by_location`
+        // and `own_addr` (preserving lock ordering).
         let is_known_remote = self.get_peer_by_addr(addr).is_some()
             || self.location_for_peer.read().contains_key(&addr)
             || self.pending_reservations.read().contains_key(&addr)
@@ -2676,56 +2732,77 @@ impl ConnectionManager {
             );
             return ObservedAddrOutcome::Ignored;
         }
-        // Read active ring connection count BEFORE acquiring `own_addr.lock()`
-        // to preserve lock ordering (`connections_by_location` before `own_addr`).
-        let has_active_ring_conns = self.connection_count() > 0;
+        // Hold `connections_by_location.read()` across `own_addr.lock()`
+        // (matching lock ordering: `connections_by_location` -> `own_addr`)
+        // so a concurrent `add_connection` cannot promote a ring peer between
+        // reading active connections and updating `own_addr` / `own_location`.
+        let connections = self.connections_by_location.read();
+        let has_active_ring_conns = connections.values().any(|conns| !conns.is_empty());
         let is_public = |a: &SocketAddr| !is_non_global_observed_ip(&a.ip());
         let mut own_addr = self.own_addr.lock();
-        let previous = *own_addr;
+        let state = *own_addr;
         let before = self.get_stored_location();
         let new_location = Location::from_address(&addr);
         let location_from_obs = self.location_from_observation.load(Ordering::Acquire);
-        let prev_public = previous.as_ref().is_some_and(is_public);
         let new_public = is_public(&addr);
 
-        if prev_public && !new_public {
-            return ObservedAddrOutcome::Ignored;
-        }
+        match state {
+            OwnAddrState::Configured(_) => {
+                return ObservedAddrOutcome::Ignored;
+            }
+            OwnAddrState::Unset | OwnAddrState::Fallback(_) => {}
+            OwnAddrState::Observed(prev) => {
+                let prev_public = is_public(&prev);
+                if prev_public && !new_public {
+                    return ObservedAddrOutcome::Ignored;
+                }
+                let is_upgrade = !prev_public && new_public;
+                let same_ip_same_location =
+                    prev.ip() == addr.ip() && Location::from_address(&prev) == new_location;
 
-        let same_location = previous.is_some_and(|p| Location::from_address(&p) == new_location);
-        let is_initial_or_upgrade =
-            previous.is_none() || before.is_none() || (!prev_public && new_public);
-
-        if !is_initial_or_upgrade && !same_location && (has_active_ring_conns || !location_from_obs)
-        {
-            return ObservedAddrOutcome::Ignored;
+                if !is_upgrade
+                    && !same_ip_same_location
+                    && (has_active_ring_conns || (!location_from_obs && before.is_some()))
+                {
+                    return ObservedAddrOutcome::Ignored;
+                }
+            }
         }
 
         // Same atomicity discipline as `set_own_addr`: hold the lock across
-        // the mirror write.
-        *own_addr = Some(addr);
+        // the mirror writes.
+        *own_addr = OwnAddrState::Observed(addr);
         *self.telemetry_learned_addr.write() = Some(addr);
         crate::node::network_status::set_external_address(addr);
 
         // Keep `own_location` synchronized with `own_addr` for observed
         // locations (initial discovery, non-global -> public upgrade, and
         // 0-connection roam). A statically configured location never moves.
-        if before.is_none() {
-            self.update_location(Some(new_location));
-            if self.get_stored_location().is_some() {
+        let unset_bits = u64::from_le_bytes((-1f64).to_le_bytes());
+        let new_bits = u64::from_le_bytes(new_location.as_f64().to_le_bytes());
+        let location_changed = if before.is_none() {
+            if self
+                .own_location
+                .compare_exchange(unset_bits, new_bits, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
                 self.location_from_observation
                     .store(true, Ordering::Release);
+                true
+            } else {
+                false
             }
-        } else if location_from_obs && !same_location {
-            self.own_location.store(
-                u64::from_le_bytes(new_location.as_f64().to_le_bytes()),
-                Ordering::Release,
-            );
+        } else if location_from_obs && before != Some(new_location) {
+            self.own_location.store(new_bits, Ordering::Release);
+            true
+        } else {
+            false
+        };
+        if location_changed {
+            crate::node::network_status::set_own_location(new_location.as_f64());
         }
 
-        ObservedAddrOutcome::Applied {
-            location_changed: self.get_stored_location() != before,
-        }
+        ObservedAddrOutcome::Applied { location_changed }
     }
 
     /// Outbound requests the topology manager recorded for `peer`. Test-only.
@@ -2754,14 +2831,14 @@ impl ConnectionManager {
     /// previously raced use this helper and not the mirroring setter.
     #[cfg(test)]
     pub(crate) fn set_own_addr_local_for_test(&self, addr: SocketAddr) {
-        *self.own_addr.lock() = Some(addr);
+        *self.own_addr.lock() = OwnAddrState::Observed(addr);
         *self.telemetry_learned_addr.write() = Some(addr);
     }
 
     /// Forgets this node's address, as for a fresh joiner (test-only).
     #[cfg(test)]
     pub(crate) fn clear_own_addr_for_test(&self) {
-        *self.own_addr.lock() = None;
+        *self.own_addr.lock() = OwnAddrState::Unset;
         *self.telemetry_learned_addr.write() = None;
     }
 
@@ -4033,9 +4110,9 @@ mod tests {
 
     /// #6515: CGNAT (`100.64.0.0/10`) is treated as non-global and never
     /// displaces a real public address, while dual-stack IPv4 vs IPv6 roams
-    /// atomically at 0 connections and stays anchored while connected.
+    /// atomically at 0 connections.
     #[test]
-    fn public_vs_cgnat_and_v6_observations_respect_tier_and_connectivity() {
+    fn public_vs_cgnat_and_v6_observations_respect_tier_and_roam() {
         let cgnat = v4(100, 64, 1, 2);
         let public = v4(136, 62, 52, 28);
         let public_v6 = SocketAddr::new("2001:db8::7".parse().unwrap(), 60454);
@@ -4053,19 +4130,30 @@ mod tests {
         assert_eq!(cm.get_stored_location(), loc(&public));
     }
 
-    /// #6515: a statically configured public `own_addr` (gateway/static node)
-    /// ignores a differing public observation even at 0 connections, while
-    /// startup's unlocated local fallback (`try_set_own_addr` with
-    /// `own_location == None`) is still replaced by the first `ObservedAddress`
-    /// even if a connection promoted concurrently.
+    /// #6515: statically configured `own_addr` (public, private, or CGNAT)
+    /// ignores all peer observations (including same-IP port rebinds and
+    /// public upgrades), while startup's local fallback (`try_set_own_addr`)
+    /// is replaced by the first `ObservedAddress` even with active connections
+    /// or a statically configured `--location`.
     #[test]
-    fn configured_public_addr_stays_pinned_and_unlocated_fallback_adopts_observation() {
+    fn configured_addrs_stay_pinned_and_startup_fallback_adopts_observation() {
         let public = v4(136, 62, 52, 28);
+        let public_rebind = SocketAddr::from(([136, 62, 52, 28], 61000));
         let other_public = v4(8, 8, 8, 8);
         let cm = make_connection_manager(Some(public), 1, 10, false);
         assert_eq!(observe(&cm, other_public), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, public_rebind), ObservedAddrOutcome::Ignored);
         assert_eq!(cm.get_own_addr(), Some(public));
         assert_eq!(cm.get_stored_location(), loc(&public));
+
+        // Statically configured private or CGNAT `own_addr` (e.g. local/VPN
+        // gateway) must never be overwritten by a public observation either.
+        for static_non_global in [v4(10, 0, 0, 5), v4(100, 64, 1, 5)] {
+            let cm = make_connection_manager(Some(static_non_global), 1, 10, true);
+            assert_eq!(observe(&cm, public), ObservedAddrOutcome::Ignored);
+            assert_eq!(cm.get_own_addr(), Some(static_non_global));
+            assert_eq!(cm.get_stored_location(), loc(&static_non_global));
+        }
 
         // Startup fallback (`try_set_own_addr(127.0.0.1:...)` before any
         // location is stored): first observed LAN address still applies even
@@ -4073,7 +4161,12 @@ mod tests {
         let cm = ConnectionManager::test_default();
         let fallback = SocketAddr::from(([127, 0, 0, 1], 60454));
         let lan_obs = v4(192, 168, 1, 50);
-        cm.try_set_own_addr(fallback);
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(fallback);
+        }
         assert_eq!(cm.get_stored_location(), None);
         let kp = crate::transport::TransportKeypair::new();
         assert!(cm.add_connection(
@@ -4085,18 +4178,50 @@ mod tests {
         assert_eq!(observe(&cm, lan_obs), APPLIED_MOVED);
         assert_eq!(cm.get_own_addr(), Some(lan_obs));
         assert_eq!(cm.get_stored_location(), loc(&lan_obs));
+
+        // `--location X` with `own_addr = None` plus startup `try_set_own_addr`:
+        // first LAN observation replaces loopback fallback while keeping the
+        // configured location pinned.
+        let cm = ConnectionManager::test_default();
+        let configured_loc = Location::new(0.321);
+        cm.update_location(Some(configured_loc));
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(fallback);
+        }
+        assert_eq!(
+            observe(&cm, lan_obs),
+            ObservedAddrOutcome::Applied {
+                location_changed: false,
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(lan_obs));
+        assert_eq!(cm.get_stored_location(), Some(configured_loc));
     }
 
-    /// #6515: RFC 6598 CGNAT (`100.64.0.0/10`) must never displace a real
-    /// public `own_addr` (either direction), while still being adopted when no
-    /// public address exists and upgraded once a public address arrives.
+    /// #6515: RFC 6598 CGNAT (`100.64.0.0/10`) boundary addresses (including
+    /// IPv4-mapped IPv6) are classified as non-global and never displace a real
+    /// public `own_addr`, while adjacent public ranges (`100.63.255.255`,
+    /// `100.128.0.0`) remain public.
     #[test]
-    fn cgnat_observed_address_never_displaces_a_public_one() {
+    fn cgnat_observed_address_boundaries_and_upgrades() {
         let public = v4(136, 62, 52, 28);
+        assert!(!is_ipv4_cgnat(&v4(100, 63, 255, 255).ip()));
+        assert!(is_ipv4_cgnat(&v4(100, 64, 0, 0).ip()));
+        assert!(is_ipv4_cgnat(&v4(100, 127, 255, 255).ip()));
+        assert!(!is_ipv4_cgnat(&v4(100, 128, 0, 0).ip()));
+        let mapped_cgnat: SocketAddr = "[::ffff:100.64.1.2]:60454".parse().unwrap();
+        assert!(is_ipv4_cgnat(&mapped_cgnat.ip()));
+
         for cgnat in [
+            v4(100, 64, 0, 0),
             v4(100, 64, 0, 1),
             v4(100, 100, 50, 1),
             v4(100, 127, 255, 254),
+            v4(100, 127, 255, 255),
+            mapped_cgnat,
         ] {
             let cm = ConnectionManager::test_default();
             assert_eq!(observe(&cm, public), APPLIED_MOVED);
@@ -4108,23 +4233,34 @@ mod tests {
             // CGNAT first, then public upgrades both addr and stored location.
             let cm = ConnectionManager::test_default();
             assert_eq!(observe(&cm, cgnat), APPLIED_MOVED);
-            assert_eq!(cm.get_own_addr(), Some(cgnat));
+            assert_eq!(
+                cm.get_own_addr(),
+                Some(crate::transport::normalize_mapped_addr(cgnat))
+            );
             assert_eq!(observe(&cm, public), APPLIED_MOVED);
             assert_eq!(cm.get_own_addr(), Some(public));
             assert_eq!(cm.get_stored_location(), loc(&public));
             assert_eq!(cm.own_location().location(), loc(&public));
         }
+
+        // Adjacent non-CGNAT public addresses can still upgrade a private addr.
+        for adjacent_public in [v4(100, 63, 255, 255), v4(100, 128, 0, 0)] {
+            let cm = ConnectionManager::test_default();
+            assert_eq!(observe(&cm, v4(100, 64, 1, 2)), APPLIED_MOVED);
+            assert_eq!(observe(&cm, adjacent_public), APPLIED_MOVED);
+            assert_eq!(cm.get_own_addr(), Some(adjacent_public));
+        }
     }
 
     /// #6515: an established peer with active ring connections must ignore
-    /// differing public (IPv4 or IPv6) `ObservedAddress` reports so it cannot
-    /// drift to a different ring location while neighbors still route to its
-    /// existing address. Same-/24 port rebinds and private/CGNAT -> public
-    /// upgrades remain allowed.
+    /// differing public (IPv4 or IPv6), different-host same-/24, and differing
+    /// private `ObservedAddress` reports so it cannot drift while neighbors
+    /// route to its existing address. Same-IP port rebinds remain allowed.
     #[test]
-    fn connected_peer_ignores_differing_public_and_v6_observed_addresses() {
+    fn connected_peer_ignores_differing_ips_and_allows_same_ip_port_rebind() {
         let public = v4(136, 62, 52, 28);
-        let same_prefix_rebind = SocketAddr::from(([136, 62, 52, 99], 61000));
+        let same_ip_rebind = SocketAddr::from(([136, 62, 52, 28], 61000));
+        let same_prefix_other_host = SocketAddr::from(([136, 62, 52, 99], 61000));
         let other_public = v4(8, 8, 8, 8);
         let public_v6 = SocketAddr::new("2001:db8::7".parse().unwrap(), 60454);
 
@@ -4133,34 +4269,58 @@ mod tests {
 
         // Add an active ring neighbor.
         let kp = crate::transport::TransportKeypair::new();
-        assert!(cm.add_connection(
-            Location::new(0.25),
-            v4(198, 51, 100, 10),
-            kp.public().clone(),
-            false,
-        ));
+        let peer_addr = v4(198, 51, 100, 10);
+        assert!(cm.add_connection(Location::new(0.25), peer_addr, kp.public().clone(), false));
         assert_eq!(cm.connection_count(), 1);
 
-        // Differing public IPv4 and IPv6 observations are ignored while connected.
+        // Differing public IPv4, same-/24 different host, and IPv6 are ignored while connected.
         assert_eq!(observe(&cm, other_public), ObservedAddrOutcome::Ignored);
         assert_eq!(observe(&cm, public_v6), ObservedAddrOutcome::Ignored);
+        assert_eq!(
+            Location::from_address(&public),
+            Location::from_address(&same_prefix_other_host)
+        );
+        assert_eq!(
+            observe(&cm, same_prefix_other_host),
+            ObservedAddrOutcome::Ignored,
+            "a different host in the same /24 must not hijack own_addr while connected"
+        );
         assert_eq!(cm.get_own_addr(), Some(public));
         assert_eq!(cm.get_stored_location(), loc(&public));
         assert_eq!(cm.own_location().location(), loc(&public));
 
-        // Same /24 prefix (identical ring location) port/host rebind is still applied.
+        // Same-IP NAT port rebind (identical IP and ring location) is still applied.
         assert_eq!(
-            Location::from_address(&public),
-            Location::from_address(&same_prefix_rebind)
-        );
-        assert_eq!(
-            observe(&cm, same_prefix_rebind),
+            observe(&cm, same_ip_rebind),
             ObservedAddrOutcome::Applied {
                 location_changed: false,
             }
         );
-        assert_eq!(cm.get_own_addr(), Some(same_prefix_rebind));
+        assert_eq!(cm.get_own_addr(), Some(same_ip_rebind));
         assert_eq!(cm.get_stored_location(), loc(&public));
+
+        // Once the last ring connection is pruned (0 connections), a genuine
+        // roam updates both `own_addr` and `own_location` atomically.
+        assert!(cm.prune_alive_connection(peer_addr).is_some());
+        assert_eq!(cm.connection_count(), 0);
+        assert_eq!(observe(&cm, other_public), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(other_public));
+        assert_eq!(cm.get_stored_location(), loc(&other_public));
+        assert_eq!(cm.own_location().location(), loc(&other_public));
+
+        // Private-to-different-private is also anchored while connected and
+        // roams atomically after dropping to 0 connections.
+        let cm_lan = ConnectionManager::test_default();
+        let lan_a = v4(192, 168, 1, 10);
+        let lan_b = v4(10, 0, 0, 10);
+        assert_eq!(observe(&cm_lan, lan_a), APPLIED_MOVED);
+        assert!(cm_lan.add_connection(Location::new(0.4), peer_addr, kp.public().clone(), false));
+        assert_eq!(observe(&cm_lan, lan_b), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm_lan.get_own_addr(), Some(lan_a));
+        assert!(cm_lan.prune_alive_connection(peer_addr).is_some());
+        assert_eq!(observe(&cm_lan, lan_b), APPLIED_MOVED);
+        assert_eq!(cm_lan.get_own_addr(), Some(lan_b));
+        assert_eq!(cm_lan.get_stored_location(), loc(&lan_b));
     }
 
     /// #6515: when a non-configured peer has 0 ring connections (genuine
@@ -4212,17 +4372,17 @@ mod tests {
     }
 
     /// `apply_observed_address` must ignore any address that matches a
-    /// connected ring peer, a transient connection, or an open transport so a
-    /// remote peer cannot set this node's `own_addr` to its own socket address.
+    /// connected ring peer, a transient connection, or an open transport even
+    /// while `own_addr` is still unset (so the connected-peer drift guard does
+    /// not shadow the `is_known_remote` check).
     #[test]
     fn observed_address_matching_peer_transient_or_open_transport_is_ignored() {
-        let initial_public = v4(136, 62, 52, 28);
         let peer_addr = v4(198, 51, 100, 10);
         let transient_addr = v4(198, 51, 100, 11);
         let open_transport_addr = v4(198, 51, 100, 12);
 
         let cm = ConnectionManager::test_default();
-        assert_eq!(observe(&cm, initial_public), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), None);
 
         let kp1 = TransportKeypair::new();
         assert!(cm.add_connection(Location::new(0.4), peer_addr, kp1.public().clone(), false));
@@ -4237,8 +4397,8 @@ mod tests {
         );
         assert_eq!(
             cm.get_own_addr(),
-            Some(initial_public),
-            "own_addr must remain unchanged after ignoring remote peer addresses"
+            None,
+            "own_addr must remain unset after ignoring remote peer addresses"
         );
     }
 
@@ -4315,13 +4475,21 @@ mod tests {
 
         let cm = ConnectionManager::test_default();
 
-        // Even while own_addr is unset, invalid addresses must be ignored.
-        let invalid_addrs: [SocketAddr; 6] = [
+        // Even while own_addr is unset, invalid and reserved/unroutable
+        // addresses must be ignored.
+        let invalid_addrs: [SocketAddr; 13] = [
             SocketAddr::new("203.0.113.5".parse().unwrap(), 0),
             "0.0.0.0:31337".parse().unwrap(),
+            "0.1.2.3:31337".parse().unwrap(),
             "[::]:31337".parse().unwrap(),
+            "[::2]:31337".parse().unwrap(),
+            "[100::1]:31337".parse().unwrap(),
+            "[fec0::1]:31337".parse().unwrap(),
+            "192.0.0.1:31337".parse().unwrap(),
+            "198.18.0.1:31337".parse().unwrap(),
             "224.0.0.1:31337".parse().unwrap(),
             "[ff02::1]:31337".parse().unwrap(),
+            "240.0.0.1:31337".parse().unwrap(),
             "255.255.255.255:31337".parse().unwrap(),
         ];
         for bad in invalid_addrs {
@@ -4333,24 +4501,9 @@ mod tests {
         }
         assert_eq!(cm.get_own_addr(), None);
 
-        // A valid IPv4-mapped IPv6 observation is canonicalized to plain IPv4.
-        let mapped_initial: SocketAddr = "[::ffff:136.62.52.28]:60454".parse().unwrap();
-        assert_eq!(observe(&cm, mapped_initial), APPLIED_MOVED);
-        assert_eq!(cm.get_own_addr(), Some(initial_public));
-
-        // Invalid addresses (including multicast/broadcast/port 0) must not
-        // overwrite an established public own_addr either.
-        for bad in invalid_addrs {
-            assert_eq!(
-                observe(&cm, bad),
-                ObservedAddrOutcome::Ignored,
-                "invalid address {bad} must not overwrite public own_addr"
-            );
-        }
-        assert_eq!(cm.get_own_addr(), Some(initial_public));
-
         // Connected peer (via IPv4-mapped IPv6), pending reservation, and
-        // pending location must all be ignored.
+        // pending location must all be ignored even while own_addr is unset
+        // (ensuring the connected-peer drift guard cannot shadow `is_known_remote`).
         let kp = TransportKeypair::new();
         assert!(cm.add_connection(Location::new(0.4), peer_addr, kp.public().clone(), false));
         cm.inject_reservation(reserved_addr, Location::new(0.5), Instant::now());
@@ -4360,6 +4513,22 @@ mod tests {
         assert_eq!(observe(&cm, mapped_peer), ObservedAddrOutcome::Ignored);
         assert_eq!(observe(&cm, reserved_addr), ObservedAddrOutcome::Ignored);
         assert_eq!(observe(&cm, pending_loc_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), None);
+
+        // A valid IPv4-mapped IPv6 observation is canonicalized to plain IPv4.
+        let mapped_initial: SocketAddr = "[::ffff:136.62.52.28]:60454".parse().unwrap();
+        assert_eq!(observe(&cm, mapped_initial), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(initial_public));
+
+        // Invalid addresses (including multicast/broadcast/reserved/port 0) must not
+        // overwrite an established public own_addr either.
+        for bad in invalid_addrs {
+            assert_eq!(
+                observe(&cm, bad),
+                ObservedAddrOutcome::Ignored,
+                "invalid address {bad} must not overwrite public own_addr"
+            );
+        }
         assert_eq!(cm.get_own_addr(), Some(initial_public));
 
         // `add_connection` matching `own_addr` must fail cleanly without
