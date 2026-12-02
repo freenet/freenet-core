@@ -289,9 +289,11 @@ the handler through `OpManager::notify_contract_handler_relay`
 `update_contract` when called at `Priority::NetworkRelay`). A relay GET or
 SUBSCRIBE whose local query is refused for overload (or times out on the relay
 lane) answers `NotFound` and does NOT forward
-(`check_local_with_interest_gate` / `wait_for_contract_with_timeout_for_relay`
-returns `HandlerOverloaded`); the node's own GET and SUBSCRIBE query on the
-client lane instead. A relay PUT whose permit or local store is refused for
+(`check_local_with_interest_gate` / `wait_for_inflight_put_for_relay` /
+`wait_for_contract_with_timeout_for_relay` returns `HandlerOverloaded`;
+relay SUBSCRIBE uses `wait_for_inflight_put_for_relay` so hops without an
+in-flight local PUT forward immediately without sleeping 2 s, #6513); the
+node's own GET and SUBSCRIBE query on the client lane instead. A relay PUT whose permit or local store is refused for
 overload is NOT forwarded: the relay answers `PUT_RELAY_OVERLOADED_CAUSE`. A
 first hop's answer reaches the originator's client driver directly (the
 loopback relay forwards without waiting), which classifies it `Overloaded` and

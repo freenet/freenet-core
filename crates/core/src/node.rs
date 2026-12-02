@@ -111,7 +111,7 @@ pub(crate) use op_state_manager::OpManager;
 #[cfg(test)]
 pub(crate) use op_state_manager::test_support as op_state_manager_test_support;
 pub(crate) use op_state_manager::{
-    note_client_op_phase_end, note_client_op_progress, with_client_op_drain,
+    InflightPutGuard, note_client_op_phase_end, note_client_op_progress, with_client_op_drain,
 };
 
 mod network_bridge;

@@ -251,6 +251,12 @@ pub(super) async fn put_contract(
         ));
     }
 
+    // Track this contract as having an in-flight PUT for the duration of
+    // storage so concurrent relay SUBSCRIBE hops wait for `notify_contract_stored`
+    // rather than forwarding immediately (#6513). Nested guards (from a PUT
+    // driver) are refcounted and harmless.
+    let _inflight_put_guard = op_manager.track_inflight_put(*key.id());
+
     let event = ContractHandlerEvent::PutQuery {
         key,
         state,

@@ -110,6 +110,11 @@ pub(crate) async fn start_client_put(
         Some(g) => g,
         None => return Err(OpError::NodeShuttingDown),
     };
+    // Track this contract as having an in-flight PUT before spawning so a
+    // concurrent relay SUBSCRIBE on this node waits for it (#6513). Passed
+    // into `run_client_put` so it drops before `maybe_subscribe_child` (which
+    // can block for minutes under `blocking_subscribe`).
+    let inflight_put_guard = op_manager.track_inflight_put(*contract.key().id());
     GlobalExecutor::spawn(async move {
         let _inflight_guard = inflight_guard;
         // Lets the streaming phases extend this op's shutdown-drain
@@ -126,6 +131,7 @@ pub(crate) async fn start_client_put(
                 htl,
                 subscribe,
                 blocking_subscribe,
+                Some(inflight_put_guard),
             ),
         )
         .await;
@@ -144,6 +150,7 @@ async fn run_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) {
     #[cfg(any(test, feature = "testing"))]
     let key = contract.key();
@@ -156,6 +163,7 @@ async fn run_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        inflight_put_guard,
     )
     .await;
     #[cfg(any(test, feature = "testing"))]
@@ -306,6 +314,7 @@ async fn drive_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> DriverOutcome {
     match drive_client_put_inner(
         &op_manager,
@@ -316,6 +325,7 @@ async fn drive_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        inflight_put_guard,
     )
     .await
     {
@@ -334,6 +344,7 @@ async fn drive_client_put_inner(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    mut inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<DriverOutcome, OpError> {
     let key = contract.key();
 
@@ -438,6 +449,10 @@ async fn drive_client_put_inner(
                 )
                 .await;
 
+                // Drop in-flight PUT guard before spawning/awaiting optional
+                // follow-up subscription (`blocking_subscribe` can run for
+                // minutes long after the PUT itself finished, #6513).
+                drop(inflight_put_guard.take());
                 maybe_subscribe_child(op_manager, client_tx, key, subscribe, blocking_subscribe)
                     .await;
 
@@ -899,6 +914,7 @@ async fn drive_client_put_inner(
             )
             .await;
 
+            drop(inflight_put_guard.take());
             maybe_subscribe_child(
                 op_manager,
                 client_tx,
@@ -947,6 +963,7 @@ async fn drive_client_put_inner(
                      stream, but the contract is already durably stored on this \
                      node; reporting success (#5671, #5458)"
                 );
+                drop(inflight_put_guard.take());
                 return Ok(publish_locally_stored_put(
                     op_manager,
                     client_tx,
@@ -989,6 +1006,7 @@ async fn drive_client_put_inner(
                      reply, but the contract is already durably stored on this \
                      node; reporting success instead of the timeout (#5458)"
                 );
+                drop(inflight_put_guard.take());
                 return Ok(publish_locally_stored_put(
                     op_manager,
                     client_tx,
@@ -2163,9 +2181,11 @@ where
     // blind-spot for that tx. Mirrors UPDATE's pre-spawn guard pattern.
     RELAY_PUT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let inflight_put_guard = Some(op_manager.track_inflight_put(*contract.key().id()));
     let guard = RelayPutInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        inflight_put_guard,
     };
 
     GlobalExecutor::spawn(run_relay_put(
@@ -2250,16 +2270,22 @@ where
 
     RELAY_PUT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let guard = RelayPutInflightGuard {
+    // Only mark the contract as having an in-flight PUT if `(key, params)`
+    // passes the cheap synchronous hash check so forged code-hash requests
+    // never insert into `inflight_puts` (#6513).
+    let key_matches_params = crate::operations::put::verify_key_matches_params(&key, &params);
+    let inflight_put_guard = key_matches_params.then(|| op_manager.track_inflight_put(*key.id()));
+    let mut guard = RelayPutInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        inflight_put_guard,
     };
 
     GlobalExecutor::spawn(async move {
         // Cheap cryptographic pre-check BEFORE touching disk/cache: verify
         // `key.id() == BLAKE3(code_hash || params)` so forged `(key, params)`
         // requests cannot trigger disk reads or wasted `NeedCode` fallbacks.
-        if !crate::operations::put::verify_key_matches_params(&key, &params) {
+        if !key_matches_params {
             tracing::warn!(
                 tx = %incoming_tx,
                 %key,
@@ -2296,6 +2322,10 @@ where
         {
             crate::node::LocalCodeLookup::Hit(c) => c,
             crate::node::LocalCodeLookup::Miss => {
+                // Release the in-flight PUT guard before awaiting NeedCode
+                // send so any waiting subscribe wakes promptly (or picks up
+                // the replacement full PUT).
+                guard.release_inflight_put();
                 let mut ctx = op_manager.op_ctx(incoming_tx);
                 let need = NetMessage::from(PutMsg::NeedCode {
                     id: incoming_tx,
@@ -2315,6 +2345,7 @@ where
                 return;
             }
             crate::node::LocalCodeLookup::Overloaded => {
+                guard.release_inflight_put();
                 if let Err(err) = relay_put_send_error(
                     &op_manager,
                     incoming_tx,
@@ -2341,6 +2372,9 @@ where
         let contract = match reconstruct_and_verify_container(&key, params, code) {
             Ok(c) => c,
             Err(reason) => {
+                // Release the in-flight PUT marker before awaiting the network
+                // send so waiting subscribes do not stall while sending the error.
+                guard.release_inflight_put();
                 tracing::warn!(
                     tx = %incoming_tx,
                     %key,
@@ -2650,11 +2684,19 @@ fn relay_put_error_cause(err: &OpError) -> String {
 }
 
 /// RAII guard that decrements `RELAY_PUT_INFLIGHT`, bumps
-/// `RELAY_PUT_COMPLETED_TOTAL`, and removes the driver's `incoming_tx`
-/// from `active_relay_put_txs` on drop. Mirrors GET/UPDATE relay guards.
+/// `RELAY_PUT_COMPLETED_TOTAL`, removes the driver's `incoming_tx`
+/// from `active_relay_put_txs`, and releases the per-contract in-flight
+/// PUT tracker entry on drop. Mirrors GET/UPDATE relay guards.
 struct RelayPutInflightGuard {
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
+}
+
+impl RelayPutInflightGuard {
+    fn release_inflight_put(&mut self) {
+        self.inflight_put_guard.take();
+    }
 }
 
 impl Drop for RelayPutInflightGuard {
@@ -2669,7 +2711,7 @@ impl Drop for RelayPutInflightGuard {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_relay_put<CB>(
-    guard: RelayPutInflightGuard,
+    mut guard: RelayPutInflightGuard,
     // Held until the driver exits (ANT-2026-K0YQ8CG4).
     _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
     op_manager: Arc<OpManager>,
@@ -2685,6 +2727,7 @@ async fn run_relay_put<CB>(
 ) where
     CB: NetworkBridge + Clone + Send + 'static,
 {
+    let inflight_put_guard = guard.inflight_put_guard.take();
     let _guard = guard;
 
     let drive_result = drive_relay_put(
@@ -2698,6 +2741,7 @@ async fn run_relay_put<CB>(
         skip_list,
         upstream_addr,
         originator_loopback,
+        inflight_put_guard,
     )
     .await;
 
@@ -3113,6 +3157,7 @@ async fn drive_relay_put<CB>(
     skip_list: HashSet<SocketAddr>,
     upstream_addr: SocketAddr,
     originator_loopback: bool,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<(), OpError>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -3160,6 +3205,12 @@ where
         entered,
     )
     .await?;
+    // Local storage either committed (so poll 1 finds it immediately) or was
+    // skipped for `MissingRelated` (so downstream will store). Release the
+    // in-flight PUT guard now so incoming subscribes do not wait 2 s across
+    // the downstream forward (#6513); `RelayPutTerminusStore::fetch_and_store`
+    // re-acquires a guard if this hop later retries as terminus.
+    drop(inflight_put_guard);
     // `stored_here` is the store's own outcome: false when the experiment-only
     // scatter-disabled path returned Ok without storing a copy, and false when
     // the store was skipped for related state this node does not hold.
@@ -4596,6 +4647,9 @@ impl RelayPutTerminusStore {
         &self,
         first: ContractInstanceId,
     ) -> Result<WrappedState, Option<OpError>> {
+        // Re-track this contract while terminus fallback fetches related state
+        // and retries local storage so concurrent subscribes wait (#6513).
+        let _inflight_put_guard = self.op_manager.track_inflight_put(*self.key.id());
         let mut fetched = HashSet::new();
         let mut id = first;
         for _ in 0..RELAY_PUT_TERMINUS_MAX_FETCHES {
@@ -5560,10 +5614,12 @@ where
     RELAY_PUT_STREAMING_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_STREAMING_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     dedup_guard.disarm();
+    let inflight_put_guard = Some(op_manager.track_inflight_put(*contract_key.id()));
     let guard = RelayPutStreamingInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
         _driver_permit: driver_permit,
+        inflight_put_guard,
     };
 
     GlobalExecutor::spawn(run_relay_put_streaming(
@@ -5593,6 +5649,9 @@ struct RelayPutStreamingInflightGuard {
     /// whole lifetime, unlike the stream admission permit, which covers only
     /// the unclaimed phase. `None` for the node's own streaming PUT.
     _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
+    /// Tracks this contract as having an in-flight PUT (#6513) until local
+    /// storage finishes or skips (or the driver exits early).
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 }
 
 /// Cause sent upstream when a streaming PUT announcement is refused, or its
@@ -5612,7 +5671,7 @@ impl Drop for RelayPutStreamingInflightGuard {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_relay_put_streaming<CB>(
-    guard: RelayPutStreamingInflightGuard,
+    mut guard: RelayPutStreamingInflightGuard,
     admission_permit: Option<super::stream_admission::RelayStreamPermit>,
     op_manager: Arc<OpManager>,
     conn_manager: CB,
@@ -5628,6 +5687,7 @@ async fn run_relay_put_streaming<CB>(
 ) where
     CB: NetworkBridge + Clone + Send + 'static,
 {
+    let inflight_put_guard = guard.inflight_put_guard.take();
     let _guard = guard;
 
     let drive_result = drive_relay_put_streaming(
@@ -5643,6 +5703,7 @@ async fn run_relay_put_streaming<CB>(
         subscribe,
         upstream_addr,
         originator_loopback,
+        inflight_put_guard,
     )
     .await;
 
@@ -5837,6 +5898,7 @@ async fn drive_relay_put_streaming<CB>(
     subscribe: bool,
     upstream_addr: SocketAddr,
     originator_loopback: bool,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<(), RelayStreamingFailure>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -6294,6 +6356,9 @@ where
     )
     .await
     .map_err(RelayStreamingFailure::BeforeReply)?;
+    // Release the in-flight PUT guard once local storage completes or skips
+    // (#6513); `RelayPutTerminusStore::fetch_and_store` re-acquires if needed.
+    drop(inflight_put_guard);
 
     // Terminus guard fired (#4363) on the streaming path: finalize here but
     // still replicate the assembled contract one hop onward so the UPDATE
@@ -12039,6 +12104,7 @@ mod route_attempt_driver_tests {
             3,
             false,
             false,
+            None,
         )
         .await
         .expect("driver returns an outcome")
@@ -12353,6 +12419,7 @@ mod route_attempt_driver_tests {
                 HashSet::new(),
                 own,
                 true,
+                None,
             )
             .await
         });
@@ -12538,6 +12605,7 @@ mod route_attempt_driver_tests {
                 3,
                 false,
                 false,
+                None,
             )
             .await
             .expect("driver returns an outcome");
@@ -13332,6 +13400,7 @@ mod streaming_relay_failure_tests {
             false,
             upstream,
             false,
+            None,
         )
         .await;
         assert!(
@@ -16304,6 +16373,7 @@ mod overloaded_first_hop_failover_tests {
             3,
             false,
             false,
+            None,
         )
         .await
         .expect("driver returns an outcome")
@@ -16667,6 +16737,7 @@ mod relay_forward_failure_tests {
             HashSet::new(),
             upstream_addr,
             false,
+            None,
         )
         .await;
         tokio::task::yield_now().await;
@@ -18200,5 +18271,161 @@ mod relay_probe_admission_tests {
                 if id == tx_ov
                     && cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
         ));
+    }
+
+    /// Behavioral coverage for #6513 PUT-driver `InflightPutGuard` sites:
+    /// - `start_relay_put_code_hash` skips `inflight_puts` on forged
+    ///   `(key, params)` mismatch, tracks pre-spawn on valid `(key, params)`,
+    ///   and clears the entry on `LocalCodeLookup::Miss` (`NeedCode`).
+    /// - `start_relay_put_streaming` tracks pre-spawn while awaiting stream
+    ///   claim.
+    /// - `start_relay_put` and `start_client_put` track pre-spawn.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn put_drivers_track_and_clear_inflight_put_guard() {
+        use crate::operations::test_utils::MockNetworkBridge;
+        let (op_manager, mut rx, peers, _guards) =
+            op_manager_with_peers("put-driver-inflight-guards", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let contract = crate::operations::test_utils::make_test_contract(b"inflight-guard-driver");
+        let valid_key = contract.key();
+        let valid_params = contract.params();
+        let forged_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xde; 32]),
+            *valid_key.code_hash(),
+        );
+
+        // 1. Forged `(key, params)` on `start_relay_put_code_hash` must NEVER
+        // insert into `inflight_puts`.
+        let tx_forged = Transaction::new::<PutMsg>();
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_forged,
+            forged_key,
+            valid_params.clone(),
+            RelatedContracts::new(),
+            WrappedState::new(vec![1, 2, 3]),
+            3,
+            HashSet::new(),
+            peer_addr,
+        )
+        .await
+        .expect("forged code-hash returns Ok");
+        assert!(
+            !op_manager.has_inflight_put(forged_key.id()),
+            "forged code-hash PUT must not pollute inflight_puts"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("mismatch error reply");
+
+        // 2. Valid `(key, params)` on `start_relay_put_code_hash` tracks
+        // pre-spawn and clears promptly when `lookup_local_code` misses
+        // (`NeedCode`).
+        let tx_miss = Transaction::new::<PutMsg>();
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_miss,
+            valid_key,
+            valid_params,
+            RelatedContracts::new(),
+            WrappedState::new(vec![1, 2, 3]),
+            3,
+            HashSet::new(),
+            peer_addr,
+        )
+        .await
+        .expect("valid code-hash starts");
+        assert!(
+            op_manager.has_inflight_put(valid_key.id()),
+            "valid start_relay_put_code_hash must track inflight_puts before spawn"
+        );
+        let (_, msg, _) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("NeedCode reply")
+            .expect("channel open");
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Put(PutMsg::NeedCode { .. }))
+        ));
+        tokio::task::yield_now().await;
+        assert!(
+            !op_manager.has_inflight_put(valid_key.id()),
+            "NeedCode exit must release inflight_puts promptly"
+        );
+
+        // 3. `start_relay_put_streaming` tracks pre-spawn while waiting to
+        // claim the stream.
+        let stream_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xef; 32]),
+            CodeHash::new([0xfe; 32]),
+        );
+        let tx_stream = Transaction::new::<PutMsg>();
+        start_relay_put_streaming(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_stream,
+            StreamId::next(),
+            stream_key,
+            1024,
+            3,
+            HashSet::new(),
+            false,
+            peer_addr,
+            false,
+        )
+        .await
+        .expect("streaming PUT starts");
+        assert!(
+            op_manager.has_inflight_put(stream_key.id()),
+            "start_relay_put_streaming must track inflight_puts before spawn"
+        );
+
+        // 4. `start_relay_put` tracks pre-spawn before its driver runs.
+        let relay_contract =
+            crate::operations::test_utils::make_test_contract(b"inflight-guard-relay-put");
+        let relay_id = *relay_contract.key().id();
+        let tx_relay = Transaction::new::<PutMsg>();
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_relay,
+            relay_contract,
+            RelatedContracts::new(),
+            WrappedState::new(vec![4, 5, 6]),
+            3,
+            HashSet::new(),
+            peer_addr,
+            false,
+        )
+        .await
+        .expect("start_relay_put starts");
+        assert!(
+            op_manager.has_inflight_put(&relay_id),
+            "start_relay_put must track inflight_puts before spawn"
+        );
+
+        // 5. `start_client_put` tracks pre-spawn before its driver runs.
+        let client_contract =
+            crate::operations::test_utils::make_test_contract(b"inflight-guard-client-put");
+        let client_id = *client_contract.key().id();
+        let tx_client = Transaction::new::<PutMsg>();
+        start_client_put(
+            op_manager.clone(),
+            tx_client,
+            client_contract,
+            RelatedContracts::new(),
+            WrappedState::new(vec![7, 8, 9]),
+            3,
+            false,
+            false,
+        )
+        .await
+        .expect("start_client_put starts");
+        assert!(
+            op_manager.has_inflight_put(&client_id),
+            "start_client_put must track inflight_puts before spawn"
+        );
     }
 }
