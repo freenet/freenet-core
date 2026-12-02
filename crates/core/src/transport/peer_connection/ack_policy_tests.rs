@@ -5490,3 +5490,43 @@ async fn partial_ack_during_resend_yield_window_preserves_yield_floor() {
         "pkt2 must retransmit once the resend yield window elapses"
     );
 }
+
+/// Clicking "Unlimited" in the local dashboard calls
+/// `GlobalBandwidthManager::clear_per_connection_limit()`. An existing UDP
+/// `PeerConnection` that started with a legacy per-connection `bandwidth_limit`
+/// detects the policy change via `current_bandwidth_state()` even when the
+/// global pool stays at 0 (uncapped) and lifts its `TokenBucket` rate back to
+/// the congestion controller's rate (#6045).
+#[tokio::test(start_paused = true)]
+async fn clearing_per_connection_limit_raises_udp_token_bucket_rate_live() {
+    use crate::transport::global_bandwidth::GlobalBandwidthManager;
+
+    let mut e = single(CAPABLE);
+    let gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+    e.conn.remote_conn.global_bandwidth = Some(Arc::clone(&gbm));
+    e.conn.remote_conn.bandwidth_limit = Some(500_000);
+
+    // Initial sync applies the startup per-connection bandwidth_limit.
+    e.conn.maybe_update_pacing_rate();
+    assert_eq!(e.conn.remote_conn.token_bucket.rate(), 500_000);
+    assert_eq!(e.conn.current_bandwidth_state(), (None, false));
+    assert_eq!(e.conn.last_applied_bandwidth_state, (None, false));
+
+    // Advance past the RTT-adaptive rate-update throttle and clear the
+    // startup per-connection limit as `LiveBandwidthControl::set_limit` does.
+    tokio::time::advance(Duration::from_millis(600)).await;
+    gbm.clear_per_connection_limit();
+    assert_ne!(
+        e.conn.current_bandwidth_state(),
+        e.conn.last_applied_bandwidth_state,
+        "clearing per-connection limit must trigger rate refresh even while global limit stays None"
+    );
+
+    e.conn.maybe_update_pacing_rate();
+    assert!(
+        e.conn.remote_conn.token_bucket.rate() > 500_000,
+        "token bucket rate must rise above cleared 500 KB/s limit, got {}",
+        e.conn.remote_conn.token_bucket.rate()
+    );
+    assert_eq!(e.conn.last_applied_bandwidth_state, (None, true));
+}

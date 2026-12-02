@@ -170,7 +170,7 @@ impl GlobalBandwidthManager {
     ///
     /// Costs a single relaxed atomic load on the uncapped fast path.
     pub fn effective_per_connection_rate(&self) -> Option<usize> {
-        let total = self.total_limit.load(Ordering::Relaxed);
+        let total = self.total_limit.load(Ordering::Acquire);
         if total == 0 {
             return None;
         }

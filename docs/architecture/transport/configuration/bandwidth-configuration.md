@@ -6,10 +6,11 @@ The Freenet transport layer supports two bandwidth configuration modes:
 
 1. **Global pool mode** (default on regular peers, #6045): Total bandwidth is shared across all
    connections under a node-wide `total-bandwidth-limit` cap on everything the node sends (1 MB/s
-   by default for non-gateway peers; uncapped by default for gateways).
-2. **Per-connection mode** (gateways by default, or with `--total-bandwidth-limit 0` / explicit
-   `--bandwidth-limit`): Each connection is paced independently at the congestion controller's
-   rate (1.25 MB/s under the default `fixedrate`) or `--bandwidth-limit`, with no node-wide cap.
+   by default for regular peers; uncapped by default for gateways and `--hosted-mode` servers).
+2. **Per-connection mode** (gateways and `--hosted-mode` servers by default, or with
+   `--total-bandwidth-limit 0` / explicit `--bandwidth-limit`): Each connection is paced
+   independently at the congestion controller's rate (1.25 MB/s under the default `fixedrate`)
+   or `--bandwidth-limit`, with no node-wide cap.
 
 ## Quick Start
 
@@ -26,7 +27,7 @@ freenet --total-bandwidth-limit 50000000 --min-bandwidth-per-connection 1000000
 freenet --total-bandwidth-limit 0
 ```
 
-### Per-Connection Mode (Opt-In or Gateways)
+### Per-Connection Mode (Opt-In, Gateways, or Hosted Nodes)
 
 ```bash
 # Custom per-connection limit: caps each connection's streaming rate (it never raises it
@@ -226,11 +227,12 @@ What this guarantees:
 - Known limitation: there is no isolation between connections inside the cap. A peer
   that drives many streams through this node gets a proportional share of it.
 
-When the cap is disabled (gateways by default, explicit `total-bandwidth-limit = 0`, or
-explicit `--bandwidth-limit` without `--total-bandwidth-limit`), the egress bucket stays
-dormant (zero wait) and `bandwidth-limit` applies to both transports if set. Selecting
-"Unlimited" in the local dashboard writes `total_bandwidth_limit = 0` to `config.toml` so
-the node remains uncapped across restarts.
+When the cap is disabled (gateways and `--hosted-mode` servers by default, explicit
+`total-bandwidth-limit = 0`, or explicit `--bandwidth-limit` without `--total-bandwidth-limit`),
+the egress bucket stays dormant (zero wait) and `bandwidth-limit` applies to both transports
+if set. Selecting "Unlimited" in the local dashboard writes `total_bandwidth_limit = 0` (and
+removes any legacy `bandwidth_limit`) in `config.toml` so the node remains uncapped across
+restarts.
 
 At startup the node logs the cap, warns if `min-bandwidth-per-connection` was above
 the total (it is clamped), and warns if the total is below 4,800 bytes/s (four
@@ -370,11 +372,12 @@ Rates are recalculated on an RTT-adaptive schedule:
 
 Regular peers without an explicit `total-bandwidth-limit` or `bandwidth-limit` now start
 with a 1 MB/s (8 Mbit/s) node-wide upload cap (#6045):
-- Gateways (`--is-gateway`) remain uncapped unless `total-bandwidth-limit` is explicitly set
+- Gateways (`--is-gateway`) and `--hosted-mode` servers remain uncapped unless `total-bandwidth-limit` is explicitly set
 - Peers with an explicit `bandwidth-limit` (and no `total-bandwidth-limit`) keep their
   per-connection limit without being overridden by the 1 MB/s default
 - Any node can disable the node-wide cap by setting `total-bandwidth-limit = 0` or choosing
-  "Unlimited" in the local dashboard (which persists `total_bandwidth_limit = 0` in `config.toml`)
+  "Unlimited" in the local dashboard (which persists `total_bandwidth_limit = 0` and clears
+  any legacy `bandwidth_limit` in `config.toml`)
 
 Before #6047 was fixed, `bandwidth-limit` only set a connection's initial rate: the
 first rate update replaced it with the congestion controller's rate. It now caps every

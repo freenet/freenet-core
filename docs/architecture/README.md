@@ -206,7 +206,7 @@ congestion-control = "fixedrate"  # or "ledbat" or "bbr"
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| Node-wide upload cap | 1 MB/s (peers), uncapped (gateways) | Default `total-bandwidth-limit` for non-gateway peers (`0` disables); per-connection FixedRate cap is 1.25 MB/s when uncapped |
+| Node-wide upload cap | 1 MB/s (regular peers), uncapped (gateways and hosted nodes) | Default `total-bandwidth-limit` for non-gateway, non-hosted peers unless `--bandwidth-limit` is set (`0` disables); per-connection FixedRate cap is 1.25 MB/s when uncapped |
 | Initial window | 38 KB | LEDBAT IW26 |
 | Target delay | 60ms | LEDBAT congestion threshold |
 | Keep-alive interval | 25s | Connection maintenance |

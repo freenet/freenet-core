@@ -14,9 +14,10 @@ fix whichever is wrong in the same change.
 ```
 DemuxSocket holds one shared EgressCap (token bucket, allowed to go into debt)
 whenever global_bandwidth is present, starting at the default 1 MB/s cap on
-regular peers (#6045) or disabled (rate == 0) on gateways / explicit
-`total-bandwidth-limit = 0` so the local dashboard can toggle a cap live
-(#6375). When disabled, egress_cap() returns None after one relaxed atomic load
+regular peers (#6045) or disabled (rate == 0) on gateways, hosted nodes,
+explicit `bandwidth-limit`, or explicit `total-bandwidth-limit = 0` so the local
+dashboard can toggle a cap live (#6375). When disabled, egress_cap() returns None
+after one relaxed atomic load
 and QUIC's SendPacer::is_active() short-circuits before taking a clock reading.
 When enabled (rate > 0), DemuxSocket charges EVERY datagram it sends. Live rate
 updates serialize under LiveBandwidthControl::persist_lock and

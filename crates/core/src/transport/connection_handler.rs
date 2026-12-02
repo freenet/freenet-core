@@ -3687,11 +3687,19 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             // 10 MB/s which is 8x higher than FixedRate's 1.25 MB/s — the
             // initial burst triggered packet loss and immediate loss_pause,
             // collapsing throughput. See #3702.
+            let effective_bw_limit = if global_bandwidth
+                .as_ref()
+                .is_some_and(|global| global.is_per_connection_limit_cleared())
+            {
+                None
+            } else {
+                bandwidth_limit
+            };
             let initial_rate = initial_paced_rate(
                 global_bandwidth
                     .as_ref()
                     .and_then(|global| global.register_connection_effective()),
-                bandwidth_limit,
+                effective_bw_limit,
                 congestion_controller.current_rate(TOKEN_BUCKET_WINDOW),
             );
             // Capacity = one TOKEN_BUCKET_WINDOW worth of tokens at the configured rate.
@@ -3738,7 +3746,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 inbound_symmetric_key: inbound_key,
                 inbound_symmetric_key_bytes: inbound_key_bytes,
                 global_bandwidth: global_bandwidth.clone(),
-                bandwidth_limit,
+                bandwidth_limit: effective_bw_limit,
                 my_address: None,
                 remote_protoc_version,
                 transport_secret_key: secret,
@@ -4126,11 +4134,19 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                             // the controller's rate lowered to bandwidth-limit
                                             // (`initial_paced_rate`), to avoid an initial
                                             // burst. See #3702.
+                                            let effective_bw_limit =
+                                                if global_bandwidth.as_ref().is_some_and(|global| {
+                                                    global.is_per_connection_limit_cleared()
+                                                }) {
+                                                    None
+                                                } else {
+                                                    bandwidth_limit
+                                                };
                                             let initial_rate = initial_paced_rate(
                                                 global_bandwidth.as_ref().and_then(|global| {
                                                     global.register_connection_effective()
                                                 }),
-                                                bandwidth_limit,
+                                                effective_bw_limit,
                                                 congestion_controller
                                                     .current_rate(TOKEN_BUCKET_WINDOW),
                                             );
@@ -4184,7 +4200,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                     token_bucket,
                                                     socket: socket.clone(),
                                                     global_bandwidth: global_bandwidth.clone(),
-                                                    bandwidth_limit,
+                                                    bandwidth_limit: effective_bw_limit,
                                                     rolling_rtt_stats,
                                                     time_source: time_source.clone(),
                                                 },
@@ -4318,11 +4334,19 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // Initialize token bucket at the global share, else the
                                 // controller's rate lowered to bandwidth-limit
                                 // (`initial_paced_rate`), to avoid an initial burst. See #3702.
+                                let effective_bw_limit = if global_bandwidth
+                                    .as_ref()
+                                    .is_some_and(|global| global.is_per_connection_limit_cleared())
+                                {
+                                    None
+                                } else {
+                                    bandwidth_limit
+                                };
                                 let initial_rate = initial_paced_rate(
                                     global_bandwidth
                                         .as_ref()
                                         .and_then(|global| global.register_connection_effective()),
-                                    bandwidth_limit,
+                                    effective_bw_limit,
                                     congestion_controller.current_rate(TOKEN_BUCKET_WINDOW),
                                 );
                                 let bucket_capacity =
@@ -4365,7 +4389,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         token_bucket,
                                         socket: socket.clone(),
                                         global_bandwidth: global_bandwidth.clone(),
-                                        bandwidth_limit,
+                                        bandwidth_limit: effective_bw_limit,
                                         rolling_rtt_stats,
                                         time_source: time_source.clone(),
                                     },

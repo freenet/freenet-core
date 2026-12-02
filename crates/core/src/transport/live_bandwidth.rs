@@ -178,7 +178,7 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(
             &config_path,
-            "mode = \"network\"\nmax_connections = 64\nbandwidth_limit = 500000\ntotal-bandwidth-limit = 999999\n",
+            "mode = \"network\"\nmax_connections = 64\nbandwidth-limit = 500000\ntotal-bandwidth-limit = 999999\n",
         )
         .unwrap();
 

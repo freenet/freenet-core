@@ -11015,6 +11015,14 @@ shutdown-drain-secs = 42
                 .effective_total_bandwidth_limit(false, false),
             None
         );
+        // Verify `third.build()` persisted `total_bandwidth_limit = 0` to disk.
+        let disk_zero = std::fs::read_to_string(cfg_zero.config_dir().join("config.toml")).unwrap();
+        let table_zero: toml::Table = toml::from_str(&disk_zero).unwrap();
+        assert_eq!(
+            table_zero["total_bandwidth_limit"].as_integer(),
+            Some(0),
+            "CLI --total-bandwidth-limit 0 must persist as 0 in config.toml"
+        );
 
         // CLI --total-bandwidth-limit <N> overrides a persisted 0 in config.toml.
         let mut fourth = local_args(temp_dir.path());
@@ -11371,10 +11379,12 @@ shutdown-drain-secs = 42
         );
     }
 
-    /// The node builds its global pool from `global_bandwidth_manager(config.is_gateway)`,
-    /// which applies the 1 MB/s default on peers, leaves gateways uncapped, and
-    /// reads a total of 0 as unlimited. A cross-file scrape of the field in
-    /// `P2pConnManager::build`, as the `bandwidth_limit` pin below.
+    /// The node builds its global pool from
+    /// `global_bandwidth_manager(config.is_gateway, config.config.ws_api.hosted_mode)`,
+    /// which applies the 1 MB/s default on regular peers, leaves gateways and
+    /// hosted nodes uncapped, and reads a total of 0 as unlimited. A cross-file
+    /// scrape of the field in `P2pConnManager::build`, as the `bandwidth_limit`
+    /// pin below.
     #[test]
     fn p2p_conn_manager_builds_the_pool_from_the_effective_total() {
         let source = include_str!("node/network_bridge/p2p_protoc.rs");
