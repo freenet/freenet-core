@@ -10109,8 +10109,13 @@ fn test_relay_route_events_multihop() {
 ///   a second contract, three nodes are crashed, and the remaining nodes GET
 ///   the second contract. Attempts forwarded into a crashed (or otherwise
 ///   silent) peer time out, and those timeouts must reach the routers as
-///   failures. Observed at this seed: timeouts at several nodes, and one
-///   NotFound label (node 9) from an operation that later found the contract.
+///   failures. A third, single-holder contract is seeded only on node 11 via
+///   `SeedDemandlessCopy` and queried by nodes 4..=10 so dead-end `NotFound`
+///   hops followed by a successful reply occur by construction rather than
+///   relying on RNG luck over replicated PUTs. Observed at `0x4485_0000_0001`:
+///   timeouts and send failures across three eligible nodes (6, 7, 8) and six
+///   `NotFound` labels across four nodes (5, 6, 9, 10) from operations that
+///   later found state.
 ///
 /// Labels are read per node from each Ring's per-cause failure counters and
 /// Router totals, not from a proxy.
@@ -10173,6 +10178,9 @@ fn test_router_receives_failures_for_dead_end_gets() {
     let second = SimOperation::create_test_contract(0x86);
     let second_id = *second.key().id();
     register_crdt_contract(second_id);
+    let sparse = SimOperation::create_test_contract(0x87);
+    let sparse_id = *sparse.key().id();
+    register_crdt_contract(sparse_id);
 
     let get_round = |ops: &mut Vec<ScheduledOperation>,
                      network: &'static str,
@@ -10280,12 +10288,20 @@ fn test_router_receives_failures_for_dead_end_gets() {
                 SimOperation::CrashNode,
             ));
         }
+        ops.push(ScheduledOperation::new(
+            NodeLabel::node(EVIDENCE, 11),
+            SimOperation::SeedDemandlessCopy {
+                contract: sparse.clone(),
+                state: SimOperation::create_crdt_state(1, 0x87),
+            },
+        ));
         get_round(
             ops,
             EVIDENCE,
             second_id,
             &mut ((crashed.end() + 1)..=num_nodes),
         );
+        get_round(ops, EVIDENCE, sparse_id, &mut ((crashed.end() + 1)..=10));
     });
 
     let first_key = first.key();
