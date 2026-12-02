@@ -7196,6 +7196,41 @@ pub mod mock_transport {
             Ok((pub_key, handler, inbound.new_connection_notifier, addr))
         }
 
+        // 0. Control: before clearing, a dormant GlobalBandwidthManager (total == 0)
+        // must keep the startup legacy `bandwidth_limit` intact.
+        let ctrl_channels = Arc::new(DashMap::new());
+        let ctrl_joiner_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+        let ctrl_gw_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+        let (_, mut ctrl_joiner, _ctrl_joiner_inbound, _) = make_peer(
+            PacketDropPolicy::ReceiveAll,
+            ctrl_channels.clone(),
+            false,
+            ctrl_joiner_gbm,
+        )
+        .await?;
+        let (ctrl_gw_pub, _ctrl_gw_out, mut ctrl_gw_inbound, ctrl_gw_addr) = make_peer(
+            PacketDropPolicy::ReceiveAll,
+            ctrl_channels,
+            true,
+            ctrl_gw_gbm,
+        )
+        .await?;
+        let (ctrl_joiner_conn, ctrl_gw_conn) =
+            tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    ctrl_joiner.connect(ctrl_gw_pub, ctrl_gw_addr).await,
+                    ctrl_gw_inbound.recv()
+                )
+            })
+            .await?;
+        let ctrl_joiner_conn = ctrl_joiner_conn?;
+        let ctrl_gw_conn =
+            ctrl_gw_conn.ok_or_else(|| anyhow::anyhow!("control gateway accepted nothing"))?;
+        assert_eq!(ctrl_joiner_conn.bandwidth_limit(), Some(LEGACY_LIMIT));
+        assert_eq!(ctrl_joiner_conn.pacing_capacity(), LEGACY_LIMIT / 10);
+        assert_eq!(ctrl_gw_conn.bandwidth_limit(), Some(LEGACY_LIMIT));
+        assert_eq!(ctrl_gw_conn.pacing_capacity(), LEGACY_LIMIT / 10);
+
         // 1. Gateway inbound accept + joiner outbound ack path.
         let channels = Arc::new(DashMap::new());
         let joiner_gbm = Arc::new(GlobalBandwidthManager::new(0, None));

@@ -111,13 +111,10 @@ impl GlobalBandwidthManager {
     }
 
     /// Mask a startup per-connection `bandwidth_limit` to `None` once a live
-    /// dashboard update has superseded it.
+    /// dashboard update has superseded it. Short-circuits when `bandwidth_limit`
+    /// is `None` so uncapped hot paths avoid an extra atomic load.
     pub fn mask_bandwidth_limit(&self, bandwidth_limit: Option<usize>) -> Option<usize> {
-        if self.is_per_connection_limit_cleared() {
-            None
-        } else {
-            bandwidth_limit
-        }
+        bandwidth_limit.filter(|_| !self.is_per_connection_limit_cleared())
     }
 
     /// Register a new connection and return its initial per-connection rate.
