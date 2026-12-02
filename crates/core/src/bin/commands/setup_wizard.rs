@@ -8,7 +8,10 @@
 
 #[cfg(target_os = "windows")]
 pub mod detection;
-#[cfg(target_os = "windows")]
+// Compile `installer` on Windows and under `cfg(test)` on every platform so
+// the fdev signature, checksum, and zip-extraction tests execute on Linux and
+// macOS CI as well as Windows.
+#[cfg(any(target_os = "windows", test))]
 pub mod installer;
 // `ui` compiles on every platform — its `platform` module is the one that
 // is OS-gated (Windows uses tao/wry, non-Windows is a stub). Compiling
