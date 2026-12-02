@@ -334,6 +334,22 @@ impl RetxDeferral {
         decision
     }
 
+    /// Whether this connection is currently in an active deferral run (has a
+    /// live refusal start timestamp or a booked retransmit share slot).
+    pub(in crate::transport) fn is_active(&self) -> bool {
+        self.refused_since.is_some() || self.booking.is_some()
+    }
+
+    /// Deadline (ns on the connection's clock) at which an active refusal run
+    /// reaches its uncapped fallback limit under `rto`, or `None` if no
+    /// refusal run is active.
+    pub(in crate::transport) fn uncapped_deadline_nanos(&self, rto: Duration) -> Option<u64> {
+        let limit_nanos =
+            u64::try_from(rto.saturating_mul(RETX_DEFER_LIMIT_RTOS).as_nanos()).unwrap_or(u64::MAX);
+        self.refused_since
+            .map(|since| since.saturating_add(limit_nanos))
+    }
+
     /// Tests only: the slot this connection has booked in the share.
     #[cfg(test)]
     pub(in crate::transport) fn booked_slot(&self) -> Option<i64> {

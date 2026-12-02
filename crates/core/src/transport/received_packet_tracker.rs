@@ -19,27 +19,11 @@ const MAX_PENDING_RECEIPTS: usize = 20;
 /// This struct is responsible for tracking received packets and deciding when to send receipts
 /// from/to a specific peer.
 ///
-/// The caller must report when packets are received using the `report_received_packets` method.
-/// The caller must also call `get_receipts` periodically to check if any receipts need to be sent.
-///
-/// `get_receipts` should be called whenever a packet is sent.
-///
-/// `get_receipts` must **also** be called every `MAX_CONFIRMATION_DELAY` (100ms) and
-/// if the returned list is not empty, the list should be sent as receipts immediately in a noop.
-/// This may look something like this:
-///
-/// ```ignore
-/// use super::MAX_CONFIRMATION_DELAY;
-/// use std::thread::sleep;
-/// let mut received_packet_tracker = todo!();
-/// loop {
-///    let receipts = received_packet_tracker.get_receipts();
-///     if !receipts.is_empty() {
-///        // Send receipts in a noop message
-///     }
-///     sleep(MAX_CONFIRMATION_DELAY);
-///  }
-/// ```
+/// The caller reports received packets via `report_received_packet` (or `requeue_receipt` for
+/// duplicate re-acks), flushes pending receipts via `get_receipts` on outbound traffic or when
+/// the event-driven `ack_deadline` fires (bounded by `ACK_CHECK_INTERVAL`), and calls `cleanup`
+/// periodically (e.g. on `timeout_check`) so dedup entries expire past `RETAIN_TIME` even while
+/// the connection is idle.
 pub(super) struct ReceivedPacketTracker<T: TimeSource> {
     pending_receipts: Vec<PacketId>,
     packet_id_time: VecDeque<(PacketId, Instant)>,
@@ -96,10 +80,19 @@ impl<T: TimeSource> ReceivedPacketTracker<T> {
         }
     }
 
+    /// Returns true if any received packet IDs are awaiting acknowledgement.
+    pub(super) fn has_pending_receipts(&self) -> bool {
+        !self.pending_receipts.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn dedup_len(&self) -> usize {
+        self.time_by_packet_id.len()
+    }
+
     /// Returns a list of packets that have been received since the last call to this function.
-    /// This should be called every time a packet is sent to ensure that receipts are sent
-    /// promptly. Every `MAX_CONFIRMATION_DELAY` (100ms) this should be called and if the returned
-    /// list is not empty, the list should be sent as receipts immediately in a noop packet.
+    /// Called when piggybacking receipts on outbound traffic or when the event-driven ACK
+    /// deadline fires (`ACK_CHECK_INTERVAL`).
     pub(super) fn get_receipts(&mut self) -> Vec<PacketId> {
         self.cleanup();
 
@@ -108,8 +101,10 @@ impl<T: TimeSource> ReceivedPacketTracker<T> {
 
     /// This function cleans up the `packet_id_time` and `time_by_packet_id` data structures.
     /// It removes entries that are older than `RETAIN_TIME`.
-    fn cleanup(&mut self) {
-        let remove_before = self.time_source.now() - RETAIN_TIME;
+    pub(super) fn cleanup(&mut self) {
+        let Some(remove_before) = self.time_source.now().checked_sub(RETAIN_TIME) else {
+            return;
+        };
         while self
             .packet_id_time
             .front()
@@ -240,6 +235,32 @@ pub(in crate::transport) mod tests {
         tracker.cleanup();
         assert_eq!(tracker.time_by_packet_id.len(), 0);
         assert_eq!(tracker.packet_id_time.len(), 0);
+    }
+
+    #[test]
+    fn test_has_pending_receipts_and_cleanup_retains_fresh_entries() {
+        let mut tracker = mock_received_packet_tracker();
+        assert!(!tracker.has_pending_receipts());
+        assert_eq!(tracker.dedup_len(), 0);
+
+        assert_eq!(tracker.report_received_packet(42), ReportResult::Ok);
+        assert!(tracker.has_pending_receipts());
+        assert_eq!(tracker.dedup_len(), 1);
+
+        // Cleanup just before RETAIN_TIME elapses keeps the dedup entry intact.
+        tracker
+            .time_source
+            .advance_time(RETAIN_TIME - Duration::from_secs(1));
+        tracker.cleanup();
+        assert_eq!(tracker.dedup_len(), 1);
+
+        assert_eq!(tracker.get_receipts(), vec![42]);
+        assert!(!tracker.has_pending_receipts());
+        assert_eq!(tracker.dedup_len(), 1);
+
+        // Re-queuing a duplicate receipt restores `has_pending_receipts()`.
+        assert_eq!(tracker.requeue_receipt(42), ReportResult::Ok);
+        assert!(tracker.has_pending_receipts());
     }
 
     /// A retransmitted packet's receipt is queued again after the original
