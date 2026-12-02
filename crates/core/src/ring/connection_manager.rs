@@ -1806,28 +1806,30 @@ impl ConnectionManager {
     /// This preserves configured locations (set during initialization) while allowing
     /// peers behind NAT to learn their location from the observed address.
     pub fn update_location(&self, loc: Option<Location>) {
+        let unset_bits = u64::from_le_bytes((-1f64).to_le_bytes());
         if let Some(loc) = loc {
-            // Only update if current location is unset (-1.0)
-            let current_bits = self.own_location.load(std::sync::atomic::Ordering::Acquire);
-            let current_val = f64::from_le_bytes(current_bits.to_le_bytes());
-            if current_val >= 0.0 {
-                // Location already set (e.g., from config), don't overwrite
+            // Only update if current location is unset (-1.0); use CAS so a
+            // concurrent `apply_observed_address` cannot interleave and leave
+            // `location_from_observation` out of sync with `own_location`.
+            let new_bits = u64::from_le_bytes(loc.as_f64().to_le_bytes());
+            if let Err(current_bits) = self.own_location.compare_exchange(
+                unset_bits,
+                new_bits,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                let current_val = f64::from_le_bytes(current_bits.to_le_bytes());
                 tracing::debug!(
                     current_location = current_val,
                     new_location = loc.as_f64(),
                     "update_location: preserving existing location"
                 );
-                return;
             }
-            self.own_location.store(
-                u64::from_le_bytes(loc.as_f64().to_le_bytes()),
-                std::sync::atomic::Ordering::Release,
-            );
         } else {
-            self.own_location.store(
-                u64::from_le_bytes((-1f64).to_le_bytes()),
-                std::sync::atomic::Ordering::Release,
-            )
+            self.own_location
+                .store(unset_bits, std::sync::atomic::Ordering::Release);
+            self.location_from_observation
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -2737,7 +2739,25 @@ impl ConnectionManager {
         // so a concurrent `add_connection` cannot promote a ring peer between
         // reading active connections and updating `own_addr` / `own_location`.
         let connections = self.connections_by_location.read();
-        let has_active_ring_conns = connections.values().any(|conns| !conns.is_empty());
+        let mut has_active_ring_conns = false;
+        let mut matches_connected_peer = false;
+        for conns in connections.values() {
+            if !conns.is_empty() {
+                has_active_ring_conns = true;
+                if conns.iter().any(|c| c.location.socket_addr() == Some(addr)) {
+                    matches_connected_peer = true;
+                    break;
+                }
+            }
+        }
+        if matches_connected_peer {
+            drop(connections);
+            tracing::warn!(
+                observed_address = %addr,
+                "ignoring ObservedAddress matching a concurrently added ring peer"
+            );
+            return ObservedAddrOutcome::Ignored;
+        }
         let is_public = |a: &SocketAddr| !is_non_global_observed_ip(&a.ip());
         let mut own_addr = self.own_addr.lock();
         let state = *own_addr;
@@ -4321,6 +4341,174 @@ mod tests {
         assert_eq!(observe(&cm_lan, lan_b), APPLIED_MOVED);
         assert_eq!(cm_lan.get_own_addr(), Some(lan_b));
         assert_eq!(cm_lan.get_stored_location(), loc(&lan_b));
+
+        // Loopback hashes the port into its ring location (`Location::deterministic_loc`),
+        // so a port change on `127.0.0.1` changes location and must be ignored
+        // while connected, then roam atomically at 0 connections.
+        let cm_lo = ConnectionManager::test_default();
+        let lo_a = SocketAddr::from(([127, 0, 0, 1], 60454));
+        let lo_b = SocketAddr::from(([127, 0, 0, 1], 60455));
+        assert_ne!(Location::from_address(&lo_a), Location::from_address(&lo_b));
+        assert_eq!(observe(&cm_lo, lo_a), APPLIED_MOVED);
+        assert!(cm_lo.add_connection(Location::new(0.5), peer_addr, kp.public().clone(), false));
+        assert_eq!(observe(&cm_lo, lo_b), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm_lo.get_own_addr(), Some(lo_a));
+        assert!(cm_lo.prune_alive_connection(peer_addr).is_some());
+        assert_eq!(observe(&cm_lo, lo_b), APPLIED_MOVED);
+        assert_eq!(cm_lo.get_own_addr(), Some(lo_b));
+        assert_eq!(cm_lo.get_stored_location(), loc(&lo_b));
+    }
+
+    /// #6515: boundary tests for `is_invalid_observed_addr` covering both
+    /// sides of every rejected IPv4 and IPv6 range (including `::1` allowed).
+    #[test]
+    fn is_invalid_observed_addr_boundaries() {
+        let parse = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for rejected in [
+            "203.0.113.5:0",
+            "0.0.0.0:31337",
+            "0.255.255.255:31337",
+            "192.0.0.0:31337",
+            "192.0.0.255:31337",
+            "198.18.0.0:31337",
+            "198.19.255.255:31337",
+            "224.0.0.0:31337",
+            "239.255.255.255:31337",
+            "240.0.0.0:31337",
+            "255.255.255.255:31337",
+            "[::]:31337",
+            "[::2]:31337",
+            "[0:0:0:ffff::1]:31337",
+            "[100::]:31337",
+            "[100::ffff:ffff:ffff:ffff]:31337",
+            "[fec0::1]:31337",
+            "[feff::1]:31337",
+            "[ff00::1]:31337",
+        ] {
+            assert!(
+                is_invalid_observed_addr(&parse(rejected)),
+                "expected {rejected} to be rejected"
+            );
+        }
+        for allowed in [
+            "1.0.0.0:31337",
+            "192.0.1.1:31337",
+            "198.17.255.255:31337",
+            "198.20.0.0:31337",
+            "223.255.255.255:31337",
+            "[::1]:31337",
+            "[0:0:1::1]:31337",
+            "[100:0:0:1::1]:31337",
+            "[febf::1]:31337",
+            "[2001:db8::1]:31337",
+        ] {
+            assert!(
+                !is_invalid_observed_addr(&parse(allowed)),
+                "expected {allowed} to be allowed"
+            );
+        }
+    }
+
+    /// #6515: concurrent `add_connection` / `prune_alive_connection` racing
+    /// `apply_observed_address` must be deadlock-free under the
+    /// `connections_by_location` -> `own_addr` lock order and preserve
+    /// atomicity between `own_addr` and `own_location`.
+    #[test]
+    fn concurrent_add_connection_and_apply_observed_address_is_atomic_and_deadlock_free() {
+        let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let initial_public = v4(136, 62, 52, 28);
+        let other_public = v4(8, 8, 8, 8);
+        let third_public = v4(9, 9, 9, 9);
+        let peer_addr = v4(198, 51, 100, 40);
+
+        for _ in 0..64 {
+            let cm = ConnectionManager::test_default();
+            // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+            assert_eq!(cm.apply_observed_address(initial_public), APPLIED_MOVED);
+            let kp = TransportKeypair::new();
+            let barrier = std::sync::Barrier::new(2);
+
+            let (added, race_outcome, post_connect_outcome) = std::thread::scope(|s| {
+                let h_conn = s.spawn(|| {
+                    barrier.wait();
+                    let added = cm.add_connection(
+                        Location::new(0.25),
+                        peer_addr,
+                        kp.public().clone(),
+                        false,
+                    );
+                    // Once connected, any differing public observation must be ignored.
+                    // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+                    let post = cm.apply_observed_address(third_public);
+                    (added, post)
+                });
+                let h_obs = s.spawn(|| {
+                    barrier.wait();
+                    // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+                    cm.apply_observed_address(other_public)
+                });
+                let (added, post) = h_conn.join().expect("conn thread panicked");
+                let race_outcome = h_obs.join().expect("obs thread panicked");
+                (added, race_outcome, post)
+            });
+
+            assert!(added);
+            assert_eq!(post_connect_outcome, ObservedAddrOutcome::Ignored);
+            match race_outcome {
+                ObservedAddrOutcome::Applied {
+                    location_changed: true,
+                } => {
+                    assert_eq!(cm.get_own_addr(), Some(other_public));
+                    assert_eq!(cm.get_stored_location(), loc(&other_public));
+                }
+                ObservedAddrOutcome::Ignored => {
+                    assert_eq!(cm.get_own_addr(), Some(initial_public));
+                    assert_eq!(cm.get_stored_location(), loc(&initial_public));
+                }
+                other => panic!("unexpected race outcome: {other:?}"),
+            }
+            assert_eq!(cm.own_location().location(), cm.get_stored_location());
+        }
+
+        // Sustained add/prune churn racing observed-address updates (including
+        // the peer's own address) must never deadlock, adopt the peer's addr,
+        // or split-brain `own_location()` vs `get_stored_location()`.
+        let cm = ConnectionManager::test_default();
+        // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+        assert_eq!(cm.apply_observed_address(initial_public), APPLIED_MOVED);
+        let kp = TransportKeypair::new();
+        std::thread::scope(|s| {
+            let h_churn = s.spawn(|| {
+                for _ in 0..200 {
+                    assert!(cm.add_connection(
+                        Location::new(0.35),
+                        peer_addr,
+                        kp.public().clone(),
+                        false,
+                    ));
+                    assert!(cm.prune_alive_connection(peer_addr).is_some());
+                }
+            });
+            let h_obs = s.spawn(|| {
+                for i in 0..200u8 {
+                    let candidate = if i % 3 == 0 {
+                        peer_addr
+                    } else if i % 2 == 0 {
+                        other_public
+                    } else {
+                        initial_public
+                    };
+                    // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+                    let _ = cm.apply_observed_address(candidate);
+                }
+            });
+            h_churn.join().expect("churn thread panicked");
+            h_obs.join().expect("obs thread panicked");
+        });
+        assert_ne!(cm.get_own_addr(), Some(peer_addr));
+        assert_eq!(cm.own_location().location(), cm.get_stored_location());
     }
 
     /// #6515: when a non-configured peer has 0 ring connections (genuine
