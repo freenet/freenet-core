@@ -9516,14 +9516,20 @@ fn a_close_wakes_a_send_waiting_for_a_permit_at_once() {
 
 /// A tie at the first chunk: the connection already closed and a chunk ready
 /// on the same poll. The select is biased with the close first, so the send
-/// reports `ConnectionLost` rather than taking the chunk and failing later
-/// for another reason.
+/// reports `ConnectionLost` without taking the chunk from its source. (Taking
+/// it first would also end in `ConnectionLost`, at the stream open, so the
+/// untouched source is what shows which arm won.)
 #[test]
 fn a_closed_connection_wins_the_tie_with_a_ready_first_chunk() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
         let p = paths("quic-path-first-chunk-tie", QuicPathLimits::DEFAULT).await;
         let (a, time) = (p.a.clone(), p.time());
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&taken);
+        let chunks = futures::stream::iter([Ok(Bytes::from_static(b"body"))]).inspect(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
         let outcome = p
             .drive(async move {
                 a.connection().close(QuicCloseCode::Downgrade);
@@ -9533,12 +9539,17 @@ fn a_closed_connection_wins_the_tie_with_a_ready_first_chunk() {
                     StreamId::next(),
                     4,
                     None,
-                    futures::stream::iter([Ok(Bytes::from_static(b"body"))]),
+                    chunks,
                     None,
                 )
                 .await
             })
             .await;
+        assert_eq!(
+            taken.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the close won: no chunk was taken"
+        );
         assert!(
             matches!(
                 outcome,
