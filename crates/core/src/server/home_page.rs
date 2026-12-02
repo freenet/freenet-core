@@ -1258,6 +1258,22 @@ mod tests {
             "hosted dashboard must not expose local upload limit controls"
         );
 
+        // Default peer cap (1 MB/s) activates Home preset with no low-cap warning.
+        let home_html = cards::build_transfer_card_for(
+            &Some(make_snap(Some(
+                crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT as u64,
+            ))),
+            false,
+        );
+        assert!(
+            home_html.contains(r#"class="bw-preset bw-preset-active" data-bw-cap="1000000""#),
+            "default 1 MB/s cap must activate Home preset"
+        );
+        assert!(
+            !home_html.contains("bw-cap-warn"),
+            "default 1 MB/s cap must not trigger low-cap warning"
+        );
+
         // Custom cap activates Custom button with formatted speed.
         let custom_html = cards::build_transfer_card_for(&Some(make_snap(Some(750_000))), false);
         assert!(custom_html.contains("bw-custom-open-btn bw-preset-active"));

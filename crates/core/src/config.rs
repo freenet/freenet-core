@@ -33,6 +33,16 @@ pub use secret::*;
 /// Default maximum number of connections for regular (non-gateway) peers.
 pub const DEFAULT_MAX_CONNECTIONS: usize = crate::ring::Ring::DEFAULT_MAX_CONNECTIONS;
 
+/// Default node-wide upload cap for regular (non-gateway, non-hosted) peers
+/// (#6045): 1 MB/s (8 Mbit/s).
+///
+/// Leaves the median home peer's p95 one-second burst (~850 KB/s) untouched
+/// while preventing multi-connection bursts from saturating a home uplink.
+/// Gateways and `--hosted-mode` servers stay uncapped unless explicitly
+/// configured, and any node can opt out by setting `total-bandwidth-limit = 0`
+/// (or choosing "Unlimited" in the local dashboard).
+pub const DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT: usize = 1_000_000;
+
 /// Default maximum number of connections for gateway nodes.
 pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize =
     crate::ring::Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS;
@@ -1929,10 +1939,13 @@ static LIVE_CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 ///
 /// Refuses to synthesize a new partial `config.toml` if the file does not exist
 /// (a partial file missing required `Config` fields would fail to parse on the
-/// next boot). Removes both `"total_bandwidth_limit"` and its alias
-/// `"total-bandwidth-limit"` so a hand-edited kebab-case key can never collide
-/// with or shadow the updated value on restart. When `limit` is `None` (or
-/// `Some(0)`), both keys are omitted (unlimited). Writes to a PID+sequence
+/// next boot). Removes `"total_bandwidth_limit"`, `"total-bandwidth-limit"`,
+/// `"bandwidth_limit"`, and `"bandwidth-limit"` so a hand-edited kebab-case key
+/// or legacy per-connection cap can never collide with or silently reactivate
+/// behind the updated dashboard setting on restart. When `limit` is `None` (or
+/// `Some(0)`), writes `total_bandwidth_limit = 0` so an explicit "Unlimited"
+/// choice persists across restarts instead of falling back to
+/// [`DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT`] (#6045). Writes to a PID+sequence
 /// temp file (`*.toml.tmp`), fsyncs, and atomically renames into place,
 /// removing the temp file if any step fails.
 pub(crate) fn persist_total_bandwidth_limit(
@@ -1945,19 +1958,20 @@ pub(crate) fn persist_total_bandwidth_limit(
 
     table.remove("total_bandwidth_limit");
     table.remove("total-bandwidth-limit");
+    table.remove("bandwidth_limit");
+    table.remove("bandwidth-limit");
 
-    if let Some(bytes) = limit.filter(|&b| b > 0) {
-        let signed = i64::try_from(bytes).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "bandwidth limit exceeds TOML integer range",
-            )
-        })?;
-        table.insert(
-            "total_bandwidth_limit".to_string(),
-            toml::Value::Integer(signed),
-        );
-    }
+    let persisted = limit.unwrap_or(0);
+    let signed = i64::try_from(persisted).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bandwidth limit exceeds TOML integer range",
+        )
+    })?;
+    table.insert(
+        "total_bandwidth_limit".to_string(),
+        toml::Value::Integer(signed),
+    );
 
     let rendered = toml::to_string(&table)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2629,19 +2643,26 @@ pub struct NetworkArgs {
     /// 0 means unset; a value below 64 KiB/s (65,536 bytes/second) is raised to
     /// it with a warning. Low limits slow large transfers in proportion, and
     /// very large ones (multi-MB contract states) can miss their deadlines.
-    /// Default: unset, so each connection is paced at the congestion
-    /// controller's rate, 1.25 MB/s (1,250,000 bytes/second) for the default
-    /// `fixedrate` controller.
+    /// Default: unset. Regular peers without `--bandwidth-limit` use the 1 MB/s
+    /// default `--total-bandwidth-limit`; on gateways, `--hosted-mode` servers,
+    /// or nodes with `--total-bandwidth-limit 0`, each connection is paced at
+    /// the congestion controller's rate (1.25 MB/s for `fixedrate`).
     #[arg(long)]
     pub bandwidth_limit: Option<usize>,
 
     /// Cap on everything this node sends over UDP, in bytes per second,
     /// across all connections: data, handshakes, ACKs, keepalives and
     /// retransmissions. Each connection is also paced at
-    /// total / active_connections (at least --min-bandwidth-per-connection).
-    /// Overrides the per-connection `--bandwidth-limit`. 0 means unset: no cap
+    /// max(total / active_connections, min_per_connection).min(total)
+    /// (at the 1 MB/s default, `DEFAULT_MIN_PER_CONNECTION` is also 1 MB/s, so
+    /// the node-wide egress cap enforces multi-connection sharing).
+    /// Overrides the per-connection `--bandwidth-limit` when explicitly set
+    /// to a non-zero value. Set to 0 to disable the node-wide cap (no cap
     /// and no per-connection share on UDP or QUIC, and `--bandwidth-limit`, if
-    /// set, then applies to both transports.
+    /// set, then applies to both transports).
+    /// Default: 1 MB/s (1,000,000 bytes/second) for regular peers unless
+    /// `--bandwidth-limit` is set; uncapped for gateways (`--is-gateway`) and
+    /// `--hosted-mode` servers.
     #[arg(long)]
     #[serde(
         rename = "total-bandwidth-limit",
@@ -3036,12 +3057,13 @@ pub struct NetworkApiConfig {
     /// can lower a connection's rate but never raise it. A value of 0 is treated as unset,
     /// and one below `MIN_BANDWIDTH_LIMIT` (64 KiB/s) is raised to it
     /// (`NetworkApiConfig::transport_bandwidth_limit`).
-    /// Default: None, so each connection is paced at the congestion controller's
-    /// rate: 1.25 MB/s (`fixed_rate::DEFAULT_RATE_BYTES_PER_SEC`) for the default
-    /// `fixedrate` controller, which does not adapt to queuing delay or other traffic.
+    /// Default: None. Regular peers without `bandwidth_limit` use the 1 MB/s
+    /// default `total_bandwidth_limit`; on gateways, hosted nodes, or nodes
+    /// with `total_bandwidth_limit = 0`, each connection is paced at the
+    /// congestion controller's rate (`1.25 MB/s` for `fixedrate`).
     ///
-    /// If `total_bandwidth_limit` is set and not 0, this field is ignored and per-connection rates
-    /// are derived from: `total_bandwidth_limit / active_connections`.
+    /// If `total_bandwidth_limit` is explicitly set and non-zero, this field
+    /// is ignored and per-connection rates come from the global bandwidth pool.
     #[serde(alias = "bandwidth-limit", skip_serializing_if = "Option::is_none")]
     pub bandwidth_limit: Option<usize>,
 
@@ -3052,13 +3074,16 @@ pub struct NetworkApiConfig {
     /// stream fragments wait for it, and the rest is sent at once and paid
     /// back by later waits, so the cap holds on average. A cap too low for
     /// the number of concurrent streams fails streams (see the bandwidth
-    /// configuration guide). When set, individual connection rates are also
-    /// computed as: `total / active_connections`. This overrides the
+    /// configuration guide). When active, individual connection rates are
+    /// derived from `max(total / active_connections, min_per_connection).min(total)`.
+    /// When explicitly set to a non-zero value, this overrides the
     /// per-connection `bandwidth_limit`.
     ///
     /// Example: With 50 MB/s total and 5 connections, each gets 10 MB/s.
-    /// A value of 0 is ignored (with a warning) rather than taken as a cap.
-    /// Default: None (use per-connection `bandwidth_limit` instead; no cap)
+    /// A value of 0 explicitly disables the node-wide cap.
+    /// Default when omitted: `DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT` (1 MB/s) for
+    /// regular peers (unless `bandwidth_limit` is explicitly set); uncapped
+    /// (`None`) for gateways and `--hosted-mode` servers (#6045).
     #[serde(
         alias = "total-bandwidth-limit",
         skip_serializing_if = "Option::is_none"
@@ -3228,59 +3253,92 @@ pub struct NetworkApiConfig {
 }
 
 impl NetworkApiConfig {
-    /// The `total-bandwidth-limit` the node applies: the configured value, with
-    /// 0 read as unset. A total of 0 is no cap, so it builds no egress cap, no
-    /// global pool and no per-connection share, for UDP and QUIC alike, and a
-    /// `bandwidth-limit` beside it applies.
-    pub(crate) fn effective_total_bandwidth_limit(&self) -> Option<usize> {
-        self.total_bandwidth_limit.filter(|total| *total > 0)
+    /// The `total-bandwidth-limit` the node applies (#6045):
+    /// - `Some(0)` -> `None` (explicitly unlimited: builds no egress cap, no
+    ///   global pool, and no per-connection share, and `bandwidth-limit`
+    ///   applies if set).
+    /// - `Some(total)` (`total > 0`) -> `Some(total)`.
+    /// - `None` (omitted in CLI and `config.toml`):
+    ///   - `None` for gateways (`is_gateway == true`) and hosted-mode servers
+    ///     (`hosted_mode == true`, e.g. `try.freenet.org`), which serve many
+    ///     users and remain uncapped unless configured.
+    ///   - `None` when a non-zero per-connection `bandwidth-limit` is
+    ///     explicitly configured, so the default total cap does not silently
+    ///     override it.
+    ///   - `Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT)` (1 MB/s) for regular peers.
+    pub(crate) fn effective_total_bandwidth_limit(
+        &self,
+        is_gateway: bool,
+        hosted_mode: bool,
+    ) -> Option<usize> {
+        match self.total_bandwidth_limit {
+            Some(0) => None,
+            Some(total) => Some(total),
+            None => {
+                if is_gateway || hosted_mode || self.bandwidth_limit.is_some_and(|limit| limit > 0)
+                {
+                    None
+                } else {
+                    Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT)
+                }
+            }
+        }
     }
 
-    /// Warn that a `total-bandwidth-limit` of 0 is no limit
-    /// ([`Self::effective_total_bandwidth_limit`]), so an operator who set it
-    /// expecting a cap sees why none applies. Call it once per node.
-    pub(crate) fn warn_if_total_bandwidth_limit_is_zero(&self) {
+    /// Log at startup when `total-bandwidth-limit` is explicitly set to 0
+    /// (unlimited, disabling [`DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT`] on peers).
+    /// Call once per node.
+    pub(crate) fn log_if_total_bandwidth_limit_is_zero(&self) {
         if self.total_bandwidth_limit == Some(0) {
-            tracing::warn!(
-                "total-bandwidth-limit is 0, which is no limit: no node-wide egress cap \
+            tracing::info!(
+                "total-bandwidth-limit is 0 (unlimited): no node-wide egress cap \
                  and no per-connection share is applied, and bandwidth-limit applies \
                  if set"
             );
         }
     }
 
-    /// The node's global bandwidth pool, when `total-bandwidth-limit` is set
+    /// The node's global bandwidth pool, when a node-wide cap applies
     /// ([`Self::effective_total_bandwidth_limit`]). Its per-connection share
     /// paces UDP (`peer_connection::paced_rate`) and QUIC
     /// (`quic::config::QuicRateLimit`) alike.
     ///
-    /// Returns `None` when `total-bandwidth-limit` is unset or 0; for live
+    /// Returns `None` when uncapped (gateways and hosted nodes by default,
+    /// explicit `0`, or explicit per-connection `bandwidth-limit`); for live
     /// dashboard reconfiguration (#6375), `P2pConnManager::build` falls back to
     /// a dormant `GlobalBandwidthManager::new(0, ...)` whose
     /// `effective_per_connection_rate()` returns `None` while total is 0.
     pub(crate) fn global_bandwidth_manager(
         &self,
+        is_gateway: bool,
+        hosted_mode: bool,
     ) -> Option<std::sync::Arc<crate::transport::global_bandwidth::GlobalBandwidthManager>> {
-        self.effective_total_bandwidth_limit().map(|total| {
-            std::sync::Arc::new(
-                crate::transport::global_bandwidth::GlobalBandwidthManager::new(
-                    total,
-                    self.min_bandwidth_per_connection,
-                ),
-            )
-        })
+        self.effective_total_bandwidth_limit(is_gateway, hosted_mode)
+            .map(|total| {
+                std::sync::Arc::new(
+                    crate::transport::global_bandwidth::GlobalBandwidthManager::new(
+                        total,
+                        self.min_bandwidth_per_connection,
+                    ),
+                )
+            })
     }
 
     /// The per-connection `bandwidth-limit` the node hands its transport
     /// (#6047): the configured value after
     /// [`effective_bandwidth_limit`](crate::transport::peer_connection::effective_bandwidth_limit),
-    /// which ignores it whenever `total-bandwidth-limit` is set
-    /// ([`Self::effective_total_bandwidth_limit`]: a total of 0 is unset, so
-    /// the limit then applies). Logs what it decided, so call it once per node.
-    pub(crate) fn transport_bandwidth_limit(&self) -> Option<usize> {
+    /// which ignores it whenever a node-wide `total-bandwidth-limit` applies
+    /// ([`Self::effective_total_bandwidth_limit`]). Logs what it decided, so
+    /// call it once per node.
+    pub(crate) fn transport_bandwidth_limit(
+        &self,
+        is_gateway: bool,
+        hosted_mode: bool,
+    ) -> Option<usize> {
         crate::transport::peer_connection::effective_bandwidth_limit(
             self.bandwidth_limit,
-            self.effective_total_bandwidth_limit().is_some(),
+            self.effective_total_bandwidth_limit(is_gateway, hosted_mode)
+                .is_some(),
         )
     }
 
@@ -10941,6 +10999,40 @@ shutdown-drain-secs = 42
             Some(50_000_000),
             "CLI --total-bandwidth-limit must override the config.toml value"
         );
+
+        // CLI --total-bandwidth-limit 0 overrides a non-zero config.toml value.
+        let mut third = local_args(temp_dir.path());
+        third.network_api.total_bandwidth_limit = Some(0);
+        let cfg_zero = third.build().await.unwrap();
+        assert_eq!(
+            cfg_zero.network_api.total_bandwidth_limit,
+            Some(0),
+            "CLI --total-bandwidth-limit 0 must override non-zero config.toml"
+        );
+        assert_eq!(
+            cfg_zero
+                .network_api
+                .effective_total_bandwidth_limit(false, false),
+            None
+        );
+        // Verify `third.build()` persisted `total_bandwidth_limit = 0` to disk.
+        let disk_zero = std::fs::read_to_string(cfg_zero.config_dir().join("config.toml")).unwrap();
+        let table_zero: toml::Table = toml::from_str(&disk_zero).unwrap();
+        assert_eq!(
+            table_zero["total_bandwidth_limit"].as_integer(),
+            Some(0),
+            "CLI --total-bandwidth-limit 0 must persist as 0 in config.toml"
+        );
+
+        // CLI --total-bandwidth-limit <N> overrides a persisted 0 in config.toml.
+        let mut fourth = local_args(temp_dir.path());
+        fourth.network_api.total_bandwidth_limit = Some(2_000_000);
+        let cfg_cap = fourth.build().await.unwrap();
+        assert_eq!(
+            cfg_cap.network_api.total_bandwidth_limit,
+            Some(2_000_000),
+            "CLI --total-bandwidth-limit must override persisted 0 in config.toml"
+        );
     }
 
     #[tokio::test]
@@ -11063,9 +11155,10 @@ shutdown-drain-secs = 42
         assert!(gateways_dropped_by_remote_replace(&[], &remote).is_empty());
     }
 
-    /// `transport_bandwidth_limit` is what a node hands its transport (#6047):
-    /// ignored under a non-zero `total-bandwidth-limit` (a total of 0 is unset
-    /// and builds no global pool), 0 means unset, and a value below the floor
+    /// `transport_bandwidth_limit` is what a node hands its transport (#6047, #6045):
+    /// ignored whenever an effective node-wide `total-bandwidth-limit` applies
+    /// (explicit non-zero total, or the 1 MB/s default on regular peers when
+    /// `bandwidth-limit` is unset), 0 means unset, and a value below the floor
     /// is raised to it.
     #[tokio::test]
     async fn transport_bandwidth_limit_sanitizes_the_configured_limit() {
@@ -11079,31 +11172,103 @@ shutdown-drain-secs = 42
             .await
             .unwrap()
             .network_api;
+        // (bandwidth_limit, total_bandwidth_limit, is_gateway, hosted_mode, expected_effective_total, expected_per_conn)
         let cases = [
-            (None, None, None),
-            (Some(500_000), None, Some(500_000)),
-            (Some(0), None, None),
-            (Some(1_000), None, Some(MIN_BANDWIDTH_LIMIT)),
-            (Some(500_000), Some(10_000_000), None),
-            // A total of 0 is unset, so the per-connection limit applies.
-            (Some(500_000), Some(0), Some(500_000)),
+            // Regular peer with both omitted gets the 1 MB/s default total cap (#6045).
+            (
+                None,
+                None,
+                false,
+                false,
+                Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT),
+                None,
+            ),
+            // Gateway and hosted-mode server with both omitted stay uncapped.
+            (None, None, true, false, None, None),
+            (None, None, false, true, None, None),
+            // Explicit per-connection bandwidth-limit with omitted total is respected (not overridden by default).
+            (Some(500_000), None, false, false, None, Some(500_000)),
+            (Some(500_000), None, true, false, None, Some(500_000)),
+            (Some(500_000), None, false, true, None, Some(500_000)),
+            // bandwidth-limit = 0 means unset, so regular peer still gets default 1 MB/s total cap.
+            (
+                Some(0),
+                None,
+                false,
+                false,
+                Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT),
+                None,
+            ),
+            (Some(0), None, true, false, None, None),
+            (Some(0), None, false, true, None, None),
+            // Low explicit per-connection limit is raised to MIN_BANDWIDTH_LIMIT.
+            (
+                Some(1_000),
+                None,
+                false,
+                false,
+                None,
+                Some(MIN_BANDWIDTH_LIMIT),
+            ),
+            // Explicit non-zero total overrides per-connection limit on peers, gateways, and hosted nodes alike.
+            (
+                Some(500_000),
+                Some(10_000_000),
+                false,
+                false,
+                Some(10_000_000),
+                None,
+            ),
+            (
+                Some(500_000),
+                Some(10_000_000),
+                true,
+                false,
+                Some(10_000_000),
+                None,
+            ),
+            (
+                Some(500_000),
+                Some(10_000_000),
+                false,
+                true,
+                Some(10_000_000),
+                None,
+            ),
+            // Explicit total of 0 disables the node-wide cap; per-connection limit applies if set.
+            (None, Some(0), false, false, None, None),
+            (Some(500_000), Some(0), false, false, None, Some(500_000)),
+            (Some(500_000), Some(0), true, false, None, Some(500_000)),
+            (Some(500_000), Some(0), false, true, None, Some(500_000)),
         ];
-        for (bandwidth_limit, total_bandwidth_limit, expected) in cases {
+        for (
+            bandwidth_limit,
+            total_bandwidth_limit,
+            is_gateway,
+            hosted_mode,
+            expected_total,
+            expected_per_conn,
+        ) in cases
+        {
             api.bandwidth_limit = bandwidth_limit;
             api.total_bandwidth_limit = total_bandwidth_limit;
             assert_eq!(
-                api.transport_bandwidth_limit(),
-                expected,
-                "bandwidth_limit {bandwidth_limit:?}, total {total_bandwidth_limit:?}"
+                api.effective_total_bandwidth_limit(is_gateway, hosted_mode),
+                expected_total,
+                "effective total: bandwidth_limit {bandwidth_limit:?}, total {total_bandwidth_limit:?}, gw {is_gateway}, hosted {hosted_mode}"
+            );
+            assert_eq!(
+                api.transport_bandwidth_limit(is_gateway, hosted_mode),
+                expected_per_conn,
+                "per-conn: bandwidth_limit {bandwidth_limit:?}, total {total_bandwidth_limit:?}, gw {is_gateway}, hosted {hosted_mode}"
             );
         }
     }
 
-    /// `total-bandwidth-limit = 0` is no cap, on the path the node builds its
-    /// transport from: no global pool, so UDP paces at the controller's rate
-    /// and QUIC gets no pacer and no window cap, and a `bandwidth-limit` beside
-    /// it paces both transports alike. A non-zero total paces both at the
-    /// connection's share. Both transports read the same two values
+    /// `total-bandwidth-limit = 0` is no cap, and omitted `total-bandwidth-limit`
+    /// defaults to `DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT` (1 MB/s) on regular peers
+    /// while leaving gateways and hosted nodes uncapped (#6045), on the path the
+    /// node builds its transport from. Both transports read the same two values
     /// (`global_bandwidth_manager`, `transport_bandwidth_limit`), so they
     /// cannot differ.
     #[tokio::test]
@@ -11117,53 +11282,85 @@ shutdown-drain-secs = 42
             .await
             .unwrap()
             .network_api;
-        // (bandwidth-limit, total, a pool, the rate both transports pace at)
+        // (bandwidth-limit, total, is_gateway, hosted_mode, a pool, the rate both transports pace at)
         let cases = [
-            (None, Some(0), false, None),
-            (Some(500_000), Some(0), false, Some(500_000)),
-            (None, Some(800_000), true, Some(800_000)),
-            (Some(500_000), Some(800_000), true, Some(800_000)),
+            (
+                None,
+                None,
+                false,
+                false,
+                true,
+                Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT),
+            ),
+            (None, None, true, false, false, None),
+            (None, None, false, true, false, None),
+            (None, Some(0), false, false, false, None),
+            (Some(500_000), Some(0), false, false, false, Some(500_000)),
+            (Some(500_000), None, false, false, false, Some(500_000)),
+            (None, Some(800_000), false, false, true, Some(800_000)),
+            (None, Some(800_000), true, false, true, Some(800_000)),
+            (None, Some(800_000), false, true, true, Some(800_000)),
+            (
+                Some(500_000),
+                Some(800_000),
+                false,
+                false,
+                true,
+                Some(800_000),
+            ),
         ];
-        for (bandwidth_limit, total, pool, expected) in cases {
+        for (bandwidth_limit, total, is_gateway, hosted_mode, pool, expected) in cases {
             api.bandwidth_limit = bandwidth_limit;
             api.total_bandwidth_limit = total;
             api.min_bandwidth_per_connection = Some(1_000);
-            let manager = api.global_bandwidth_manager();
-            let limit = api.transport_bandwidth_limit();
+            let manager = api.global_bandwidth_manager(is_gateway, hosted_mode);
+            let limit = api.transport_bandwidth_limit(is_gateway, hosted_mode);
             let udp = paced_rate(
                 CC,
                 manager.as_ref().map(|m| m.current_per_connection_rate()),
                 limit,
             );
             let quic = QuicRateLimit::new(limit, manager.clone()).rate();
-            let case = format!("bandwidth-limit {bandwidth_limit:?}, total {total:?}");
+            let case = format!(
+                "bandwidth-limit {bandwidth_limit:?}, total {total:?}, gw {is_gateway}, hosted {hosted_mode}"
+            );
             assert_eq!(manager.is_some(), pool, "{case}");
             assert_eq!(udp, expected.unwrap_or(CC), "UDP: {case}");
             assert_eq!(quic, expected.map(|rate| rate as u64), "QUIC: {case}");
         }
+
+        // Clearing per_connection_limit via GlobalBandwidthManager (dashboard live
+        // Unlimited) immediately clears QuicRateLimit even when bandwidth_limit was set.
+        let dormant = std::sync::Arc::new(
+            crate::transport::global_bandwidth::GlobalBandwidthManager::new(0, None),
+        );
+        let qr = QuicRateLimit::new(Some(500_000), Some(dormant.clone()));
+        assert_eq!(qr.rate(), Some(500_000));
+        dormant.clear_per_connection_limit();
+        assert_eq!(qr.rate(), None);
     }
 
-    /// A total of 0 warns that it is no limit, and nothing else does: an unset
-    /// total and a non-zero one say nothing. The node calls the warning where
-    /// it builds its transport (pinned below).
+    /// A total of 0 logs at INFO that the node-wide cap is disabled, and
+    /// nothing else does: an unset total and a non-zero one say nothing. The
+    /// node calls the helper where it builds its transport (pinned below).
     #[tokio::test]
-    async fn a_total_of_zero_warns_that_it_is_no_limit() {
+    async fn a_total_of_zero_logs_that_it_is_no_limit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut api = clap_bare_args(temp_dir.path())
             .build()
             .await
             .unwrap()
             .network_api;
-        for (total, warns) in [(Some(0), true), (None, false), (Some(800_000), false)] {
+        for (total, logs_zero) in [(Some(0), true), (None, false), (Some(800_000), false)] {
             api.total_bandwidth_limit = total;
             let (logs, guard) = crate::util::test_log_capture::install();
-            api.warn_if_total_bandwidth_limit_is_zero();
+            api.log_if_total_bandwidth_limit_is_zero();
             drop(guard);
             let captured = logs.lock().unwrap().clone();
-            let warned = captured
+            let logged = captured
                 .iter()
-                .any(|l| l.starts_with("WARN") && l.contains("total-bandwidth-limit is 0"));
-            assert_eq!(warned, warns, "total {total:?}; captured: {captured:?}");
+                .any(|l| l.starts_with("INFO") && l.contains("total-bandwidth-limit is 0"));
+            assert_eq!(logged, logs_zero, "total {total:?}; captured: {captured:?}");
         }
         let source = include_str!("node/network_bridge/p2p_protoc.rs");
         let at = source
@@ -11177,14 +11374,17 @@ shutdown-drain-secs = 42
         // Whitespace stripped, so a rustfmt reflow cannot disarm it.
         let compact: String = build.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            compact.contains("config.config.network_api.warn_if_total_bandwidth_limit_is_zero();"),
-            "P2pConnManager::build must call the warning"
+            compact.contains("config.config.network_api.log_if_total_bandwidth_limit_is_zero();"),
+            "P2pConnManager::build must log explicit total-bandwidth-limit = 0"
         );
     }
 
-    /// The node builds its global pool from `global_bandwidth_manager`, which
-    /// reads a total of 0 as unset. A cross-file scrape of the field in
-    /// `P2pConnManager::build`, as the `bandwidth_limit` pin below.
+    /// The node builds its global pool from
+    /// `global_bandwidth_manager(config.is_gateway, config.config.ws_api.hosted_mode)`,
+    /// which applies the 1 MB/s default on regular peers, leaves gateways and
+    /// hosted nodes uncapped, and reads a total of 0 as unlimited. A cross-file
+    /// scrape of the field in `P2pConnManager::build`, as the `bandwidth_limit`
+    /// pin below.
     #[test]
     fn p2p_conn_manager_builds_the_pool_from_the_effective_total() {
         let source = include_str!("node/network_bridge/p2p_protoc.rs");
@@ -11199,16 +11399,18 @@ shutdown-drain-secs = 42
             .expect("the manager's global_bandwidth field");
         let compact: String = field.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            compact.starts_with(".config.network_api.global_bandwidth_manager()"),
-            "the pool must come from global_bandwidth_manager: {}",
-            &compact[..compact.len().min(80)]
+            compact.starts_with(
+                ".config.network_api.global_bandwidth_manager(config.is_gateway,config.config.ws_api.hosted_mode)"
+            ),
+            "the pool must come from global_bandwidth_manager(config.is_gateway, config.config.ws_api.hosted_mode): {}",
+            &compact[..compact.len().min(100)]
         );
     }
 
     /// The node hands its transport the sanitised limit, not the raw config
-    /// value (#6047). A cross-file scrape scoped to the `bandwidth_limit` field
-    /// of the `P2pConnManager` built in `P2pConnManager::build`, so it cannot
-    /// be satisfied by this test's own text or by another use of the name.
+    /// value (#6047, #6045). A cross-file scrape scoped to the `bandwidth_limit`
+    /// field of the `P2pConnManager` built in `P2pConnManager::build`, so it
+    /// cannot be satisfied by this test's own text or by another use of the name.
     #[test]
     fn p2p_conn_manager_takes_the_sanitised_bandwidth_limit() {
         let source = include_str!("node/network_bridge/p2p_protoc.rs");
@@ -11218,13 +11420,16 @@ shutdown-drain-secs = 42
         let literal = &source[at..];
         let literal = &literal[..literal.find("\n        })").expect("end of the literal")];
         let field = literal
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("bandwidth_limit:"))
+            .split("bandwidth_limit: config")
+            .nth(1)
             .expect("the manager's bandwidth_limit field");
-        assert_eq!(
-            field, "bandwidth_limit: config.config.network_api.transport_bandwidth_limit(),",
-            "the transport must get the sanitised per-connection limit"
+        let compact: String = field.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.starts_with(
+                ".config.network_api.transport_bandwidth_limit(config.is_gateway,config.config.ws_api.hosted_mode),"
+            ),
+            "the transport must get the sanitised per-connection limit: {}",
+            &compact[..compact.len().min(100)]
         );
     }
 
@@ -15183,14 +15388,65 @@ shutdown-drain-secs = 42
         assert_eq!(reboot1.network_api.total_bandwidth_limit, Some(500_000));
         assert_eq!(reboot1.ws_api.port, initial.ws_api.port);
 
-        // Patch to Unlimited (None) and verify a fresh boot reads None.
+        // Patch to Unlimited (None) -> writes total_bandwidth_limit = 0 and
+        // strips any legacy bandwidth_limit so a fresh peer boot stays
+        // Unlimited instead of falling back to the 1 MB/s peer default or
+        // reactivating a legacy per-connection cap (#6045).
+        let mut with_bw = std::fs::read_to_string(&config_path).unwrap();
+        with_bw.push_str("\nbandwidth_limit = 500000\n");
+        std::fs::write(&config_path, with_bw).unwrap();
         persist_total_bandwidth_limit(&config_path, None).unwrap();
         let reboot2 = ws_api_test_args(OperationMode::Network, dir.path())
             .build_with_gateways_index(&index_url)
             .await
             .expect("reboot after removing cap");
-        assert_eq!(reboot2.network_api.total_bandwidth_limit, None);
+        assert_eq!(reboot2.network_api.total_bandwidth_limit, Some(0));
+        assert_eq!(reboot2.network_api.bandwidth_limit, None);
+        assert_eq!(
+            reboot2
+                .network_api
+                .effective_total_bandwidth_limit(false, false),
+            None,
+            "persisted Unlimited must remain uncapped across restarts"
+        );
+        assert_eq!(
+            reboot2.network_api.transport_bandwidth_limit(false, false),
+            None,
+            "legacy bandwidth_limit must not reactivate after clicking Unlimited"
+        );
         assert_eq!(reboot2.ws_api.port, initial.ws_api.port);
+
+        // Fresh bare peer with no total_bandwidth_limit in config.toml omits the
+        // key on disk (never freezing the default), gets the 1 MB/s default for
+        // regular peers, and stays uncapped for gateways and hosted nodes.
+        let bare_dir = tempfile::tempdir().unwrap();
+        let bare = ws_api_test_args(OperationMode::Network, bare_dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("bare peer build");
+        assert_eq!(bare.network_api.total_bandwidth_limit, None);
+        let bare_toml = std::fs::read_to_string(bare.config_dir().join("config.toml")).unwrap();
+        let bare_table: toml::Table = toml::from_str(&bare_toml).unwrap();
+        assert!(
+            !bare_table.contains_key("total_bandwidth_limit")
+                && !bare_table.contains_key("total-bandwidth-limit"),
+            "default peer cap must not be frozen into config.toml on first boot"
+        );
+        assert_eq!(
+            bare.network_api
+                .effective_total_bandwidth_limit(false, false),
+            Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT)
+        );
+        assert_eq!(
+            bare.network_api
+                .effective_total_bandwidth_limit(true, false),
+            None
+        );
+        assert_eq!(
+            bare.network_api
+                .effective_total_bandwidth_limit(false, true),
+            None
+        );
 
         // Missing config.toml must error without synthesizing a partial file.
         let missing = dir.path().join("nonexistent_config.toml");

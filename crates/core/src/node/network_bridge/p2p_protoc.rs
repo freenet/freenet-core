@@ -1636,7 +1636,7 @@ impl P2pConnManager {
         config
             .config
             .network_api
-            .warn_if_total_bandwidth_limit_is_zero();
+            .log_if_total_bandwidth_limit_is_zero();
         let connections = ConnectionMap::new(bridge.op_manager.ring.connection_manager.clone());
         let live_bw_op_manager = bridge.op_manager.clone();
         Ok(P2pConnManager {
@@ -1660,11 +1660,14 @@ impl P2pConnManager {
             advertised_version_override: config.advertised_version_override,
             task_registrar: task_monitor.late_registrar(),
             transport_has_quic: false,
-            bandwidth_limit: config.config.network_api.transport_bandwidth_limit(),
+            bandwidth_limit: config
+                .config
+                .network_api
+                .transport_bandwidth_limit(config.is_gateway, config.config.ws_api.hosted_mode),
             global_bandwidth: config
                 .config
                 .network_api
-                .global_bandwidth_manager()
+                .global_bandwidth_manager(config.is_gateway, config.config.ws_api.hosted_mode)
                 .inspect(|manager| {
                     // The transport builds a node-wide egress cap from the
                     // same total (`transport::egress_cap`); say so at startup,

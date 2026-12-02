@@ -3687,11 +3687,15 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             // 10 MB/s which is 8x higher than FixedRate's 1.25 MB/s — the
             // initial burst triggered packet loss and immediate loss_pause,
             // collapsing throughput. See #3702.
+            let global_rate = global_bandwidth
+                .as_ref()
+                .and_then(|global| global.register_connection_effective());
+            let effective_bw_limit = global_bandwidth.as_ref().map_or(bandwidth_limit, |global| {
+                global.mask_bandwidth_limit(bandwidth_limit)
+            });
             let initial_rate = initial_paced_rate(
-                global_bandwidth
-                    .as_ref()
-                    .and_then(|global| global.register_connection_effective()),
-                bandwidth_limit,
+                global_rate,
+                effective_bw_limit,
                 congestion_controller.current_rate(TOKEN_BUCKET_WINDOW),
             );
             // Capacity = one TOKEN_BUCKET_WINDOW worth of tokens at the configured rate.
@@ -3738,7 +3742,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 inbound_symmetric_key: inbound_key,
                 inbound_symmetric_key_bytes: inbound_key_bytes,
                 global_bandwidth: global_bandwidth.clone(),
-                bandwidth_limit,
+                bandwidth_limit: effective_bw_limit,
                 my_address: None,
                 remote_protoc_version,
                 transport_secret_key: secret,
@@ -4126,11 +4130,18 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                             // the controller's rate lowered to bandwidth-limit
                                             // (`initial_paced_rate`), to avoid an initial
                                             // burst. See #3702.
-                                            let initial_rate = initial_paced_rate(
+                                            let global_rate =
                                                 global_bandwidth.as_ref().and_then(|global| {
                                                     global.register_connection_effective()
-                                                }),
-                                                bandwidth_limit,
+                                                });
+                                            let effective_bw_limit = global_bandwidth
+                                                .as_ref()
+                                                .map_or(bandwidth_limit, |global| {
+                                                    global.mask_bandwidth_limit(bandwidth_limit)
+                                                });
+                                            let initial_rate = initial_paced_rate(
+                                                global_rate,
+                                                effective_bw_limit,
                                                 congestion_controller
                                                     .current_rate(TOKEN_BUCKET_WINDOW),
                                             );
@@ -4184,7 +4195,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                     token_bucket,
                                                     socket: socket.clone(),
                                                     global_bandwidth: global_bandwidth.clone(),
-                                                    bandwidth_limit,
+                                                    bandwidth_limit: effective_bw_limit,
                                                     rolling_rtt_stats,
                                                     time_source: time_source.clone(),
                                                 },
@@ -4318,11 +4329,16 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // Initialize token bucket at the global share, else the
                                 // controller's rate lowered to bandwidth-limit
                                 // (`initial_paced_rate`), to avoid an initial burst. See #3702.
+                                let global_rate = global_bandwidth
+                                    .as_ref()
+                                    .and_then(|global| global.register_connection_effective());
+                                let effective_bw_limit =
+                                    global_bandwidth.as_ref().map_or(bandwidth_limit, |global| {
+                                        global.mask_bandwidth_limit(bandwidth_limit)
+                                    });
                                 let initial_rate = initial_paced_rate(
-                                    global_bandwidth
-                                        .as_ref()
-                                        .and_then(|global| global.register_connection_effective()),
-                                    bandwidth_limit,
+                                    global_rate,
+                                    effective_bw_limit,
                                     congestion_controller.current_rate(TOKEN_BUCKET_WINDOW),
                                 );
                                 let bucket_capacity =
@@ -4365,7 +4381,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         token_bucket,
                                         socket: socket.clone(),
                                         global_bandwidth: global_bandwidth.clone(),
-                                        bandwidth_limit,
+                                        bandwidth_limit: effective_bw_limit,
                                         rolling_rtt_stats,
                                         time_source: time_source.clone(),
                                     },
@@ -7133,6 +7149,179 @@ pub mod mock_transport {
                 "RemoteInbound-arm connection, limits ({a_limit}, {b_limit})"
             );
         }
+        Ok(())
+    }
+
+    /// Once `GlobalBandwidthManager::clear_per_connection_limit()` runs (after
+    /// a live dashboard update), newly established UDP connections on all three
+    /// setup paths (inbound accept, outbound ack, and hole-punched
+    /// `RemoteInbound`) mask the startup `bandwidth_limit` to `None` and size
+    /// their initial token bucket from the controller's rate (#6045).
+    #[tokio::test]
+    async fn cleared_per_connection_limit_is_masked_on_new_udp_connections() -> anyhow::Result<()> {
+        const LEGACY_LIMIT: usize = 400_000;
+        const CC_CAPACITY: usize = 125_000; // FixedRate 1.25 MB/s / 10
+
+        async fn make_peer(
+            packet_drop_policy: PacketDropPolicy,
+            channels: Channels,
+            is_gateway: bool,
+            gbm: Arc<GlobalBandwidthManager>,
+        ) -> anyhow::Result<(
+            TransportPublicKey,
+            OutboundConnectionHandler<MockSocket>,
+            mpsc::Receiver<PeerConnection<MockSocket>>,
+            SocketAddr,
+        )> {
+            let kp = TransportKeypair::new();
+            let pub_key = kp.public.clone();
+            let port = MOCK_PEER_PORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+            let socket = Arc::new(
+                MockSocket::new(packet_drop_policy, Default::default(), addr, channels).await,
+            );
+            let (handler, inbound, _listen) = OutboundConnectionHandler::config_listener(
+                socket,
+                kp,
+                is_gateway,
+                addr,
+                UdpTransportConfig {
+                    bandwidth_limit: Some(LEGACY_LIMIT),
+                    global_bandwidth: Some(gbm),
+                    ..UdpTransportConfig::default()
+                },
+                None,
+                None,
+            )?;
+            Ok((pub_key, handler, inbound.new_connection_notifier, addr))
+        }
+
+        // 0. Control: before clearing, a dormant GlobalBandwidthManager (total == 0)
+        // must keep the startup legacy `bandwidth_limit` intact.
+        let ctrl_channels = Arc::new(DashMap::new());
+        let ctrl_joiner_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+        let ctrl_gw_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+        let (_, mut ctrl_joiner, _ctrl_joiner_inbound, _) = make_peer(
+            PacketDropPolicy::ReceiveAll,
+            ctrl_channels.clone(),
+            false,
+            ctrl_joiner_gbm,
+        )
+        .await?;
+        let (ctrl_gw_pub, _ctrl_gw_out, mut ctrl_gw_inbound, ctrl_gw_addr) = make_peer(
+            PacketDropPolicy::ReceiveAll,
+            ctrl_channels,
+            true,
+            ctrl_gw_gbm,
+        )
+        .await?;
+        let (ctrl_joiner_conn, ctrl_gw_conn) =
+            tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    ctrl_joiner.connect(ctrl_gw_pub, ctrl_gw_addr).await,
+                    ctrl_gw_inbound.recv()
+                )
+            })
+            .await?;
+        let ctrl_joiner_conn = ctrl_joiner_conn?;
+        let ctrl_gw_conn =
+            ctrl_gw_conn.ok_or_else(|| anyhow::anyhow!("control gateway accepted nothing"))?;
+        assert_eq!(ctrl_joiner_conn.bandwidth_limit(), Some(LEGACY_LIMIT));
+        assert_eq!(ctrl_joiner_conn.pacing_capacity(), LEGACY_LIMIT / 10);
+        assert_eq!(ctrl_gw_conn.bandwidth_limit(), Some(LEGACY_LIMIT));
+        assert_eq!(ctrl_gw_conn.pacing_capacity(), LEGACY_LIMIT / 10);
+
+        // 1. Gateway inbound accept + joiner outbound ack path.
+        let channels = Arc::new(DashMap::new());
+        let joiner_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+        let gw_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+        let (_, mut joiner, _joiner_inbound, _) = make_peer(
+            PacketDropPolicy::ReceiveAll,
+            channels.clone(),
+            false,
+            joiner_gbm.clone(),
+        )
+        .await?;
+        let (gw_pub, _gw_out, mut gw_inbound, gw_addr) = make_peer(
+            PacketDropPolicy::ReceiveAll,
+            channels.clone(),
+            true,
+            gw_gbm.clone(),
+        )
+        .await?;
+
+        joiner_gbm.clear_per_connection_limit();
+        gw_gbm.clear_per_connection_limit();
+
+        let (joiner_conn, gw_conn) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(joiner.connect(gw_pub, gw_addr).await, gw_inbound.recv())
+        })
+        .await?;
+        let joiner_conn = joiner_conn?;
+        let gw_conn = gw_conn.ok_or_else(|| anyhow::anyhow!("gateway accepted nothing"))?;
+        assert_eq!(
+            joiner_conn.bandwidth_limit(),
+            None,
+            "outbound ack path must mask cleared bandwidth_limit"
+        );
+        assert_eq!(joiner_conn.pacing_capacity(), CC_CAPACITY);
+        assert_eq!(
+            gw_conn.bandwidth_limit(),
+            None,
+            "inbound accept path must mask cleared bandwidth_limit"
+        );
+        assert_eq!(gw_conn.pacing_capacity(), CC_CAPACITY);
+
+        // 2. Hole-punched peers (drop B's first intro so A completes on the ack
+        // arm and B completes in the RemoteInbound arm, matching
+        // `hole_punch_with_limits`).
+        let hp_channels = Arc::new(DashMap::new());
+        let a_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+        let b_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+        let (a_pub, mut a, _a_inbound, a_addr) = make_peer(
+            PacketDropPolicy::ReceiveAll,
+            hp_channels.clone(),
+            false,
+            a_gbm.clone(),
+        )
+        .await?;
+        let (b_pub, mut b, _b_inbound, b_addr) = make_peer(
+            PacketDropPolicy::Ranges(vec![0..1]),
+            hp_channels,
+            false,
+            b_gbm.clone(),
+        )
+        .await?;
+
+        a_gbm.clear_per_connection_limit();
+        b_gbm.clear_per_connection_limit();
+
+        let connect_a = GlobalExecutor::spawn(async move {
+            let conn = a.connect(b_pub, b_addr).await;
+            Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(30), conn).await??)
+        });
+        let connect_b = GlobalExecutor::spawn(async move {
+            let conn = b.connect(a_pub, a_addr).await;
+            Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(30), conn).await??)
+        });
+        let (conn_a, conn_b) = tokio::try_join!(connect_a, connect_b)?;
+        let (conn_a, conn_b) = (conn_a?, conn_b?);
+        assert!(
+            !completed_in_remote_inbound(a_addr, b_addr),
+            "premise: A completed on the ack arm"
+        );
+        assert!(
+            completed_in_remote_inbound(b_addr, a_addr),
+            "premise: B completed in the RemoteInbound arm"
+        );
+        assert_eq!(conn_a.bandwidth_limit(), None);
+        assert_eq!(conn_a.pacing_capacity(), CC_CAPACITY);
+        assert_eq!(
+            conn_b.bandwidth_limit(),
+            None,
+            "RemoteInbound arm must mask cleared bandwidth_limit"
+        );
+        assert_eq!(conn_b.pacing_capacity(), CC_CAPACITY);
         Ok(())
     }
 

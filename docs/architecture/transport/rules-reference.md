@@ -13,16 +13,22 @@ fix whichever is wrong in the same change.
 
 ```
 DemuxSocket holds one shared EgressCap (token bucket, allowed to go into debt)
-whenever global_bandwidth is present, starting disabled (rate == 0) when
-total-bandwidth-limit is unset so the local dashboard can toggle a cap live
-(#6375). When disabled, egress_cap() returns None after one relaxed atomic load
+whenever global_bandwidth is present, starting at the default 1 MB/s cap on
+regular peers (#6045) or disabled (rate == 0) on gateways, hosted nodes,
+explicit `bandwidth-limit`, or explicit `total-bandwidth-limit = 0` so the local
+dashboard can toggle a cap live (#6375). When disabled, egress_cap() returns None
+after one relaxed atomic load
 and QUIC's SendPacer::is_active() short-circuits before taking a clock reading.
 When enabled (rate > 0), DemuxSocket charges EVERY datagram it sends. Live rate
-updates serialize under LiveBandwidthControl::persist_lock and
-EgressCap::rate_change_lock, rescale empty_at_ns before publishing the new rate,
-bracket rate_bytes_per_sec publication and retransmit-state resets with an
-even/odd rate_epoch seqlock (read by load_rate_and_epoch() on retransmit
-admission), and wake queued waiters when raising or disabling the cap.
+updates serialize under LiveBandwidthControl::persist_lock (persisting
+total_bandwidth_limit = 0 for Unlimited while stripping legacy bandwidth_limit
+keys, and calling GlobalBandwidthManager::clear_per_connection_limit() paired
+with Acquire masking via mask_bandwidth_limit / single-load per_conn_cleared on
+UDP init, UDP rate updates, and QuicRateLimit) and EgressCap::rate_change_lock,
+rescale empty_at_ns before publishing the new rate, bracket rate_bytes_per_sec
+publication and retransmit-state resets with an even/odd rate_epoch seqlock
+(read by load_rate_and_epoch() on retransmit admission), and wake queued waiters
+when raising or disabling the cap.
 
 Only stream fragment tasks WAIT for the bucket (send_stream, pipe_stream;
 outbound_stream.rs::capped_attempt). With a cap, a fragment pays its
@@ -580,9 +586,10 @@ by the 1Hz aggregator tasks:
 - **Global-bandwidth handle** (`register_global_bandwidth`): a `Weak`
   to the node's `GlobalBandwidthManager`, registered at construction
   in `p2p_protoc.rs`, so the demand aggregator can read the effective
-  aggregate rate `R` — present only in global-pool mode
-  (`total_bandwidth_limit` set); null under the default per-connection
-  FixedRate mode.
+  aggregate rate `R`: present whenever a node-wide cap is active
+  (including the 1 MB/s peer default, #6045); null when uncapped
+  (gateways, hosted nodes, explicit `bandwidth-limit`, or
+  `total_bandwidth_limit = 0`).
 
 Two always-on 1Hz tasks (spawned from `p2p_impl.rs`, registered with
 `BackgroundTaskMonitor` as `shadow_demand_aggregator` /
@@ -793,7 +800,10 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   A configured limit only lowers the rate, never raises it above cc_rate.
   bandwidth_limit is the config after NetworkApiConfig::transport_bandwidth_limit
   (effective_bandwidth_limit, called once in p2p_protoc and pinned there by a
-  config.rs test): 0 = unset, ignored under any non-zero total-bandwidth-limit (a total of 0 is unset), and
+  config.rs test): 0 = unset, ignored when an explicit non-zero
+  total-bandwidth-limit is set (0 explicitly disables the node-wide cap; omitted
+  total-bandwidth-limit defaults to 1 MB/s on regular peers unless
+  bandwidth-limit is set, and stays uncapped on gateways and hosted nodes), and
   raised to MIN_BANDWIDTH_LIMIT (2 x MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC,
   64 KiB/s) if lower: near the receiver's age-limit rate, long streams fail.
   The bucket's INITIAL rate comes from peer_connection::initial_paced_rate at
@@ -826,8 +836,10 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   any round trip under about 37 ms; pinned by
   the_floor_keeps_two_datagrams_in_flight_both_ways). On loopback a path ran
   at 3.4 to 34 MB/s with 500 kB/s set.
-  Path pacer (quic/path/pacer.rs): with bandwidth-limit or
-  total-bandwidth-limit set (PeerConnection::path_rate_limit), the session
+  Path pacer (quic/path/pacer.rs): whenever an effective cap applies
+  (including the 1 MB/s default on regular peers via
+  `effective_total_bandwidth_limit`, or explicit `bandwidth-limit` /
+  `total-bandwidth-limit`; `PeerConnection::path_rate_limit`), the session
   builds a LimitPacer on the path's clock (the one the send deadlines run
   on), and every path of the connection draws its data writes from it: a
   token bucket of the connection's QUIC side at QuicRateLimit::rate (the
@@ -853,10 +865,13 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   UDP send succeeds), up to FALLBACK_DEBT (half a second at the rate): an
   unbounded debt refused the next fragment of every stream already open, and
   a refused open stream is dropped. Each refusal counts
-  quic_data_event_pacer_refused. A total-bandwidth-limit of 0 is unset for
-  both transports (NetworkApiConfig::effective_total_bandwidth_limit: no
-  global pool, so no UDP share, no QUIC pacer, no window cap, and a
-  bandwidth-limit beside it applies to both). Bytes taken for a write not
+  quic_data_event_pacer_refused. A total-bandwidth-limit of 0 explicitly disables
+  the cap for both transports (NetworkApiConfig::effective_total_bandwidth_limit:
+  no global pool, so no UDP share, no QUIC pacer, no window cap, and a
+  bandwidth-limit beside it applies to both); omitted total-bandwidth-limit
+  defaults to 1 MB/s (DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT) on regular peers
+  unless bandwidth-limit is set, and stays uncapped on gateways and hosted
+  nodes (#6045). Bytes taken for a write not
   made go back. A refusal is never a timeout for the stall count (route.rs
   timed_out); a pacer wait is NOT progress, so a dark paced path still goes
   suspect and closes. Residual, accepted (lead, 2026-11-06; the design-B
@@ -905,7 +920,9 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   and a 300 kB transfer took 0.74 s (0.21 s); no losses or congestion events.
   No ACK priority: quinn does not mark ACK-only transmits and the poller does
   not know a transmit's size when it polls, so a size rule would be a guess.
-  Only nodes with total-bandwidth-limit are affected.
+  Applies to every node running an active node-wide cap (including regular peers
+  under the 1 MB/s default, #6045); gateways, hosted nodes, and nodes with
+  `total-bandwidth-limit = 0` or explicit `bandwidth-limit` are exempt.
   CappedCubic::metrics reports the capped window as congestion_window.
   The transport sets the rate when it binds (bind_udp_listener, pinned by
   the_transport_gives_the_endpoint_its_bandwidth_settings); QuicSettings
