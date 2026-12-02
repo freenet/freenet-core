@@ -89,19 +89,38 @@ impl RecentRelayedRequests {
         }
     }
 
+    fn rotate_expired(g: &mut Generations, now: Instant, retention: Duration) {
+        let started = *g.current_started.get_or_insert(now);
+        let age = now.saturating_duration_since(started);
+        if age >= retention.saturating_mul(2) {
+            // Both generations are older than the retention window.
+            g.current.clear();
+            g.previous.clear();
+            g.current_started = Some(now);
+        } else if age >= retention {
+            let Generations {
+                current, previous, ..
+            } = g;
+            std::mem::swap(current, previous);
+            current.clear();
+            g.current_started = Some(now);
+        }
+    }
+
     /// Record `tx` as relayed by this node. Returns `true` the first time a
     /// transaction is seen within the retention window and `false` when it has
     /// already been relayed here, in which case the caller must drop it.
     pub(crate) fn first_sighting(&self, tx: Transaction, now: Instant) -> bool {
         let mut g = self.inner.lock();
-        let started = *g.current_started.get_or_insert(now);
-        let age = now.saturating_duration_since(started);
-        if age >= self.retention.saturating_mul(2) {
-            // Both generations are older than the retention window.
-            g.current.clear();
-            g.previous.clear();
-            g.current_started = Some(now);
-        } else if age >= self.retention || g.current.len() >= self.generation_cap {
+        Self::rotate_expired(&mut g, now, self.retention);
+        if g.current.contains(&tx) || g.previous.contains(&tx) {
+            drop(g);
+            self.returned_total.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        // Only rotate for capacity when inserting a genuinely new transaction,
+        // so a lookup hit against `previous` never prematurely evicts itself.
+        if g.current.len() >= self.generation_cap {
             let Generations {
                 current, previous, ..
             } = &mut *g;
@@ -109,13 +128,40 @@ impl RecentRelayedRequests {
             current.clear();
             g.current_started = Some(now);
         }
+        g.current.insert(tx);
+        true
+    }
+
+    /// Check whether `tx` was already recorded within the retention window
+    /// without inserting it. Increments `returned_total` on a hit.
+    pub(crate) fn is_seen(&self, tx: Transaction, now: Instant) -> bool {
+        let mut g = self.inner.lock();
+        Self::rotate_expired(&mut g, now, self.retention);
         if g.current.contains(&tx) || g.previous.contains(&tx) {
             drop(g);
             self.returned_total.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return true;
+        }
+        false
+    }
+
+    /// Record `tx` as seen within the current generation without incrementing
+    /// `returned_total` if it is already present.
+    pub(crate) fn record(&self, tx: Transaction, now: Instant) {
+        let mut g = self.inner.lock();
+        Self::rotate_expired(&mut g, now, self.retention);
+        if g.current.contains(&tx) || g.previous.contains(&tx) {
+            return;
+        }
+        if g.current.len() >= self.generation_cap {
+            let Generations {
+                current, previous, ..
+            } = &mut *g;
+            std::mem::swap(current, previous);
+            current.clear();
+            g.current_started = Some(now);
         }
         g.current.insert(tx);
-        true
     }
 
     /// Requests dropped so far because they returned to this node.
@@ -185,5 +231,29 @@ mod tests {
             assert!(recent.first_sighting(tx(), now));
             assert!(recent.len() <= 16, "held {}", recent.len());
         }
+    }
+
+    #[test]
+    fn previous_generation_hit_is_not_evicted_when_current_is_full() {
+        let recent = RecentRelayedRequests::with_limits(Duration::from_secs(600), 4);
+        let now = Instant::now();
+        let old_tx = tx();
+        assert!(recent.first_sighting(old_tx, now));
+        // Fill the first generation (total 4) and trigger rotation into previous.
+        for _ in 0..3 {
+            assert!(recent.first_sighting(tx(), now));
+        }
+        // Fill the new current generation to exact capacity (4).
+        for _ in 0..4 {
+            assert!(recent.first_sighting(tx(), now));
+        }
+        // Looking up `old_tx` in `previous` while `current` is full must still
+        // recognize it as already seen instead of rotating and erasing it first.
+        assert!(
+            !recent.first_sighting(old_tx, now),
+            "hit in previous must not be prematurely evicted by capacity rotation"
+        );
+        assert!(recent.is_seen(old_tx, now));
+        assert_eq!(recent.returned_total(), 2);
     }
 }

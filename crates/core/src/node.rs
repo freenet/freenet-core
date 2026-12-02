@@ -1656,28 +1656,62 @@ where
             // joiner-side legacy state machine.
             if let connect::ConnectMsg::Request { id, payload } = op {
                 if let Some(upstream_addr) = source_addr {
-                    if !op_manager.active_relay_connect_txs.contains(id) {
-                        if let Err(err) = connect::op_ctx_task::start_relay_connect(
-                            op_manager.clone(),
-                            *id,
-                            payload.clone(),
-                            upstream_addr,
-                        )
-                        .await
-                        {
-                            tracing::error!(
+                    match op_manager.active_relay_connect_txs.get(id).map(|v| *v) {
+                        None => {
+                            if let Err(err) = connect::op_ctx_task::start_relay_connect(
+                                op_manager.clone(),
+                                *id,
+                                payload.clone(),
+                                upstream_addr,
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    tx = %id,
+                                    %upstream_addr,
+                                    error = %err,
+                                    "CONNECT relay dispatch: start_relay_connect failed"
+                                );
+                            }
+                        }
+                        Some(active_upstream) if active_upstream == upstream_addr => {
+                            tracing::debug!(
                                 tx = %id,
                                 %upstream_addr,
-                                error = %err,
-                                "CONNECT relay dispatch: start_relay_connect failed"
+                                "CONNECT: duplicate Request from same upstream, relay driver already running"
                             );
                         }
-                    } else {
-                        tracing::debug!(
-                            tx = %id,
-                            %upstream_addr,
-                            "CONNECT: duplicate Request, relay driver already running"
-                        );
+                        Some(_active_upstream) => {
+                            // Distinct upstream (DFS sibling branch or active cycle):
+                            // the running driver serves `active_upstream` and will
+                            // never reply to `upstream_addr`, so reject immediately
+                            // instead of stalling the sibling until OPERATION_TTL (#6512).
+                            tracing::debug!(
+                                tx = %id,
+                                %upstream_addr,
+                                "CONNECT: Request from distinct upstream while relay driver active, rejecting"
+                            );
+                            let mut ctx = op_manager.op_ctx(*id);
+                            if let Err(err) = ctx
+                                .send_fire_and_forget(
+                                    upstream_addr,
+                                    NetMessage::V1(NetMessageV1::Connect(
+                                        connect::ConnectMsg::Rejected {
+                                            id: *id,
+                                            desired_location: payload.desired_location,
+                                        },
+                                    )),
+                                )
+                                .await
+                            {
+                                tracing::debug!(
+                                    tx = %id,
+                                    %upstream_addr,
+                                    error = %err,
+                                    "CONNECT: failed to send Rejected to distinct upstream"
+                                );
+                            }
+                        }
                     }
                 } else {
                     tracing::debug!(

@@ -403,7 +403,11 @@ pub(crate) struct OpManager {
     /// forward path; Rejected within-relay retries and ConnectFailed
     /// downstream propagation stay on legacy `process_message`, gated
     /// by the dedup set's absence on those branches.
-    pub(crate) active_relay_connect_txs: Arc<DashSet<Transaction>>,
+    /// In-flight CONNECT relay drivers keyed by transaction ID, storing the
+    /// `upstream_addr` each active driver is serving. Same-upstream duplicates
+    /// are dropped silently while distinct-upstream sibling branches receive an
+    /// immediate `Rejected` instead of stalling until `OPERATION_TTL` (#6512).
+    pub(crate) active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
     /// CONNECT transactions this node has already relayed, remembered past the
     /// driver's lifetime so DFS backtracking branches that reach an already
     /// exhausted relay reject immediately instead of spawning a new relay
@@ -806,7 +810,8 @@ impl OpManager {
         let active_relay_update_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
         let active_relay_put_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
         let active_relay_subscribe_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_connect_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
+        let active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>> =
+            Arc::new(DashMap::new());
 
         // Verify-soon checks of this node's own originated UPDATEs (#6143).
         // Started here so every node builder gets it; the task reaches the
@@ -1010,8 +1015,8 @@ impl OpManager {
             active_relay_connect_txs,
             recent_relay_connect_requests: Arc::new(
                 crate::operations::update::recent_requests::RecentRelayedRequests::with_limits(
-                    Duration::from_secs(60),
-                    16_384,
+                    crate::operations::connect::CONNECT_RECENT_TX_RETENTION,
+                    crate::operations::connect::CONNECT_RECENT_TX_GENERATION_CAP,
                 ),
             ),
             inflight_client_ops: Arc::new(AtomicUsize::new(0)),
@@ -3056,7 +3061,7 @@ async fn garbage_cleanup_task(
     active_relay_update_txs: Arc<DashSet<Transaction>>,
     active_relay_put_txs: Arc<DashSet<Transaction>>,
     active_relay_subscribe_txs: Arc<DashSet<Transaction>>,
-    active_relay_connect_txs: Arc<DashSet<Transaction>>,
+    active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
 ) {
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     /// How often to clean up stale contract_waiters entries (every N ticks).
