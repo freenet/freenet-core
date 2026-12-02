@@ -256,4 +256,38 @@ mod tests {
         assert!(recent.is_seen(old_tx, now));
         assert_eq!(recent.returned_total(), 2);
     }
+
+    #[test]
+    fn is_seen_miss_does_not_insert_or_evict_and_expires_after_two_periods() {
+        let retention = Duration::from_secs(10);
+        let recent = RecentRelayedRequests::with_limits(retention, 2);
+        let start = Instant::now();
+        let t_old = tx();
+        let t_miss = tx();
+
+        recent.record(t_old, start);
+        recent.record(tx(), start);
+        // Fill current generation after rotating t_old into previous.
+        recent.record(tx(), start);
+        recent.record(tx(), start);
+        assert_eq!(recent.returned_total(), 0);
+
+        // Miss does not insert, does not bump returned_total, and does not
+        // evict t_old from previous even though current is full.
+        assert!(!recent.is_seen(t_miss, start));
+        assert_eq!(recent.returned_total(), 0);
+        assert!(recent.is_seen(t_old, start));
+        assert_eq!(recent.returned_total(), 1);
+
+        // Re-recording an existing entry is idempotent and does not bump
+        // returned_total or evict previous.
+        recent.record(t_old, start);
+        assert_eq!(recent.returned_total(), 1);
+        assert!(recent.is_seen(t_old, start));
+        assert_eq!(recent.returned_total(), 2);
+
+        // After two full retention periods, is_seen reports false.
+        assert!(!recent.is_seen(t_old, start + Duration::from_secs(21)));
+        assert_eq!(recent.returned_total(), 2);
+    }
 }

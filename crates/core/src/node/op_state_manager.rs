@@ -395,14 +395,6 @@ pub(crate) struct OpManager {
     /// the client driver owns cross-peer retry. Rejects duplicate
     /// inbound `SubscribeMsg::Request`.
     pub(crate) active_relay_subscribe_txs: Arc<DashSet<Transaction>>,
-    /// Same role as `active_relay_get_txs` but for CONNECT relay.
-    /// Rejects duplicate inbound `ConnectMsg::Request` — prevents
-    /// bloom-filter rekey re-entries and uphill-retry false-positive
-    /// retransmissions from spawning
-    /// redundant drivers. The driver covers the Request→Response
-    /// forward path; Rejected within-relay retries and ConnectFailed
-    /// downstream propagation stay on legacy `process_message`, gated
-    /// by the dedup set's absence on those branches.
     /// In-flight CONNECT relay drivers keyed by transaction ID, storing the
     /// `upstream_addr` each active driver is serving. Same-upstream duplicates
     /// are dropped silently while distinct-upstream sibling branches receive an

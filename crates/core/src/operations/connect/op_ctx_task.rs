@@ -1523,31 +1523,37 @@ const RELAY_RECV_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// Spawn a relay driver for a fresh inbound `ConnectMsg::Request`.
 ///
 /// Gated by the dispatch site in `node.rs::handle_pure_network_message_v1`
-/// (commit 3) on `source_addr.is_some() && !has_connect_op(id) &&
-/// !active_relay_connect_txs.contains(id)`. The driver owns the entire
-/// transaction lifetime in task locals — initial `handle_request`
-/// decision, downstream forward, upstream emits (ObservedAddress,
-/// Response, Rejected), and re-entry processing (Response, Rejected,
-/// ObservedAddress, ConnectFailed) — and exits when:
+/// on `source_addr.is_some()` and `active_relay_connect_txs.get(id)`. The
+/// driver owns the entire transaction lifetime in task locals: initial
+/// `handle_request` decision, downstream forward, upstream emits
+/// (ObservedAddress, Response, Rejected), and re-entry processing (Response,
+/// Rejected, ObservedAddress, ConnectFailed). It exits when:
 ///
-/// 1. A successful Response is forwarded upstream (joiner satisfied
-///    on this branch),
-/// 2. A `Rejected` is forwarded upstream after retries exhausted,
-/// 3. The transaction TTL expires (`should_exit_for_ttl`),
+/// 1. A `Rejected` is forwarded upstream after retries are exhausted,
+/// 2. The transaction TTL expires (`should_exit_for_ttl`),
+/// 3. The downstream peer disconnects,
 /// 4. Or the bypass receiver closes (executor shutdown).
 ///
 /// Returns immediately after spawning. All side effects publish from
 /// the spawned task.
 ///
-/// # Dedup gate
+/// # Dedup and recent-tx gates (#6512)
 ///
-/// `active_relay_connect_txs.insert(incoming_tx)` returns `false` if
-/// a driver for the same tx is already in flight on this node (e.g.
-/// gateway retransmit, multi-path Request arriving via two distinct
-/// hops). The duplicate is dropped silently — no `Rejected` upstream,
-/// because the in-flight driver will service the original. The
-/// telemetry counter `RELAY_CONNECT_DEDUP_REJECTS` increments so
-/// re-entry storms are visible.
+/// `start_relay_connect` serializes `active_relay_connect_txs.entry(incoming_tx)`
+/// with `recent_relay_connect_requests.is_seen(incoming_tx, now)` under the
+/// `DashMap` shard guard:
+///
+/// - Active driver for the same `upstream_addr`: dropped silently (the running
+///   driver will service that upstream) and counted in
+///   `RELAY_CONNECT_DEDUP_REJECTS`.
+/// - Active driver for a distinct `upstream_addr`: immediately answered with
+///   `ConnectMsg::Rejected` so sibling branches do not stall until
+///   `OPERATION_TTL`, and counted in `RELAY_CONNECT_DEDUP_REJECTS`.
+/// - Not active, already seen in `recent_relay_connect_requests`: answered
+///   with `ConnectMsg::Rejected` without touching `active_relay_connect_txs`
+///   or spawning a driver.
+/// - Fresh transaction: inserted into `active_relay_connect_txs` atomically
+///   before constructing `RelayConnectInflightGuard` and spawning.
 pub(crate) async fn start_relay_connect(
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
@@ -1557,24 +1563,59 @@ pub(crate) async fn start_relay_connect(
     #[cfg(any(test, feature = "testing"))]
     RELAY_CONNECT_DRIVER_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-    // 1. Check active relay drivers first: same-upstream retransmits drop
-    // silently (the running driver will answer them), while distinct-upstream
-    // sibling branches get an immediate Rejected instead of stalling until
-    // OPERATION_TTL (#6512).
-    if let Some(active_upstream) = op_manager
-        .active_relay_connect_txs
-        .get(&incoming_tx)
-        .map(|v| *v)
-    {
-        RELAY_CONNECT_DEDUP_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if active_upstream == upstream_addr {
+    enum RelayDedupOutcome {
+        Admitted,
+        ActiveSameUpstream,
+        ActiveDistinctUpstream,
+        RecentlyRelayed,
+    }
+
+    let outcome = {
+        let now = op_manager.ring.time_source.now();
+        match op_manager.active_relay_connect_txs.entry(incoming_tx) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => {
+                let active_upstream = *entry.get();
+                drop(entry);
+                if active_upstream == upstream_addr {
+                    RelayDedupOutcome::ActiveSameUpstream
+                } else {
+                    RelayDedupOutcome::ActiveDistinctUpstream
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                // Check `recent_relay_connect_requests` under the active-map
+                // shard guard (lock order: active map -> recent leaf mutex,
+                // never reversed) so a concurrent same-upstream retransmit
+                // cannot race past the active check into `is_seen`, while
+                // recent-tx hits never insert into `active_relay_connect_txs`.
+                if op_manager
+                    .recent_relay_connect_requests
+                    .is_seen(incoming_tx, now)
+                {
+                    drop(entry);
+                    RelayDedupOutcome::RecentlyRelayed
+                } else {
+                    entry.insert(upstream_addr);
+                    RelayDedupOutcome::Admitted
+                }
+            }
+        }
+    };
+
+    match outcome {
+        RelayDedupOutcome::Admitted => {}
+        RelayDedupOutcome::ActiveSameUpstream => {
+            RELAY_CONNECT_DEDUP_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::debug!(
                 tx = %incoming_tx,
                 %upstream_addr,
                 phase = "relay_connect_dedup_reject",
                 "CONNECT relay: duplicate Request from same upstream for in-flight tx, dropping"
             );
-        } else {
+            return Ok(());
+        }
+        RelayDedupOutcome::ActiveDistinctUpstream => {
+            RELAY_CONNECT_DEDUP_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::debug!(
                 tx = %incoming_tx,
                 %upstream_addr,
@@ -1599,102 +1640,46 @@ pub(crate) async fn start_relay_connect(
                     "CONNECT relay: failed to send Rejected for in-flight sibling tx"
                 );
             }
+            return Ok(());
         }
-        return Ok(());
-    }
-
-    // 2. Reject any CONNECT tx this node already relayed (or originated) within
-    // the retention window BEFORE touching `active_relay_connect_txs`, so
-    // concurrent sibling branches never race on the active slot (#6512).
-    let now = op_manager.ring.time_source.now();
-    if op_manager
-        .recent_relay_connect_requests
-        .is_seen(incoming_tx, now)
-    {
-        let returned = op_manager.recent_relay_connect_requests.returned_total();
-        if returned.is_power_of_two() {
-            tracing::info!(
-                tx = %incoming_tx,
-                %upstream_addr,
-                returned_total = returned,
-                phase = "relay_connect_recent_reject",
-                "CONNECT relay: Request for recently relayed tx, rejecting without forwarding"
-            );
-        } else {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %upstream_addr,
-                returned_total = returned,
-                phase = "relay_connect_recent_reject",
-                "CONNECT relay: Request for recently relayed tx, rejecting without forwarding"
-            );
-        }
-        let mut ctx = op_manager.op_ctx(incoming_tx);
-        if let Err(err) = ctx
-            .send_fire_and_forget(
-                upstream_addr,
-                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
-                    id: incoming_tx,
-                    desired_location: payload.desired_location,
-                })),
-            )
-            .await
-        {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %upstream_addr,
-                error = %err,
-                "CONNECT relay: failed to send Rejected for recently relayed tx"
-            );
-        }
-        return Ok(());
-    }
-
-    // 3. Atomically claim the active relay slot (handles concurrent fresh
-    // callers racing past steps 1 and 2). No `.await` between insert and
-    // `RelayConnectInflightGuard` construction below.
-    match op_manager.active_relay_connect_txs.entry(incoming_tx) {
-        dashmap::mapref::entry::Entry::Occupied(entry) => {
-            let active_upstream = *entry.get();
-            drop(entry);
-            RELAY_CONNECT_DEDUP_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if active_upstream == upstream_addr {
-                tracing::debug!(
+        RelayDedupOutcome::RecentlyRelayed => {
+            let returned = op_manager.recent_relay_connect_requests.returned_total();
+            if returned.is_power_of_two() {
+                tracing::info!(
                     tx = %incoming_tx,
                     %upstream_addr,
-                    phase = "relay_connect_dedup_reject",
-                    "CONNECT relay: duplicate Request from same upstream for in-flight tx, dropping"
+                    returned_total = returned,
+                    phase = "relay_connect_recent_reject",
+                    "CONNECT relay: Request for recently relayed tx, rejecting without forwarding"
                 );
             } else {
                 tracing::debug!(
                     tx = %incoming_tx,
                     %upstream_addr,
-                    phase = "relay_connect_dedup_sibling_reject",
-                    "CONNECT relay: Request from distinct upstream for in-flight tx, rejecting"
+                    returned_total = returned,
+                    phase = "relay_connect_recent_reject",
+                    "CONNECT relay: Request for recently relayed tx, rejecting without forwarding"
                 );
-                let mut ctx = op_manager.op_ctx(incoming_tx);
-                if let Err(err) = ctx
-                    .send_fire_and_forget(
-                        upstream_addr,
-                        NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
-                            id: incoming_tx,
-                            desired_location: payload.desired_location,
-                        })),
-                    )
-                    .await
-                {
-                    tracing::debug!(
-                        tx = %incoming_tx,
-                        %upstream_addr,
-                        error = %err,
-                        "CONNECT relay: failed to send Rejected for in-flight sibling tx"
-                    );
-                }
+            }
+            let mut ctx = op_manager.op_ctx(incoming_tx);
+            if let Err(err) = ctx
+                .send_fire_and_forget(
+                    upstream_addr,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
+                        id: incoming_tx,
+                        desired_location: payload.desired_location,
+                    })),
+                )
+                .await
+            {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %upstream_addr,
+                    error = %err,
+                    "CONNECT relay: failed to send Rejected for recently relayed tx"
+                );
             }
             return Ok(());
-        }
-        dashmap::mapref::entry::Entry::Vacant(entry) => {
-            entry.insert(upstream_addr);
         }
     }
 
@@ -2520,32 +2505,44 @@ mod tests {
         let fn_end = prod[fn_start..]
             .find("\n}\n")
             .expect("start_relay_connect has no closing brace");
-        let body = &prod[fn_start..fn_start + fn_end];
+        let raw_body = &prod[fn_start..fn_start + fn_end];
+        // Strip line comments and whitespace so commented-out code cannot
+        // satisfy the pin and rustfmt reflows cannot break it.
+        let code: String = raw_body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(
-            body.contains("active_relay_connect_txs.entry(incoming_tx)"),
+            code.contains("active_relay_connect_txs.entry(incoming_tx)"),
             "start_relay_connect MUST claim `incoming_tx` in `active_relay_connect_txs` \
              before spawning. Without this, racing duplicate Requests spawn N drivers \
              and leak `RelayConnectInflightGuard`s."
         );
         assert!(
-            body.contains("RELAY_CONNECT_DEDUP_REJECTS"),
+            code.contains("RELAY_CONNECT_DEDUP_REJECTS"),
             "start_relay_connect MUST increment RELAY_CONNECT_DEDUP_REJECTS \
              when the dedup gate fires; without it, dedup storms are \
              invisible to telemetry."
         );
-        // Recent-tx lookup must precede claiming the active slot so concurrent
-        // sibling branches on a recently completed tx never touch
-        // `active_relay_connect_txs` or race into a silent drop (#6512).
-        let recent_pos = body
-            .find("recent_relay_connect_requests\n        .is_seen(incoming_tx, now)")
-            .or_else(|| body.find("recent_relay_connect_requests.is_seen(incoming_tx, now)"))
-            .expect("start_relay_connect must consult recent_relay_connect_requests.is_seen");
-        let entry_pos = body
-            .find("active_relay_connect_txs.entry(incoming_tx)")
-            .expect("checked above");
+        // `is_seen` must be serialized inside the `Vacant` entry arm before
+        // `entry.insert(upstream_addr)` so concurrent same-upstream retransmits
+        // cannot race into `is_seen` and recent-tx hits never insert into
+        // `active_relay_connect_txs` (#6512).
+        let vacant_pos = code
+            .find("Entry::Vacant(entry)=>{")
+            .expect("start_relay_connect must handle Entry::Vacant on active_relay_connect_txs");
+        let is_seen_pos = code[vacant_pos..]
+            .find("recent_relay_connect_requests.is_seen(incoming_tx,now)")
+            .expect("Entry::Vacant must check recent_relay_connect_requests.is_seen");
+        let insert_pos = code[vacant_pos..]
+            .find("entry.insert(upstream_addr)")
+            .expect("Entry::Vacant must insert upstream_addr when not recently seen");
         assert!(
-            recent_pos < entry_pos,
-            "recent_relay_connect_requests.is_seen must run before active_relay_connect_txs.entry"
+            is_seen_pos < insert_pos,
+            "recent_relay_connect_requests.is_seen must run before entry.insert(upstream_addr)"
         );
     }
 
@@ -5611,7 +5608,7 @@ mod driver_timing_tests {
             op_manager_with_channels("relay-recent-tx-dedup").await;
         // Give the node a connected neighbor closer to desired_location so a
         // spawned driver WOULD forward a Request if the recent-tx gate failed.
-        let neighbor = peer(24909);
+        let neighbor = peer(25101);
         let neighbor_addr = neighbor.socket_addr().unwrap();
         let desired_location = Location::from_address(&neighbor_addr);
         assert!(op_manager.ring.connection_manager.add_connection(
@@ -5622,9 +5619,9 @@ mod driver_timing_tests {
         ));
 
         let tx = Transaction::new::<ConnectMsg>();
-        let joiner = peer(24910);
-        let upstream_a = peer(24911).socket_addr().unwrap();
-        let upstream_b = peer(24912).socket_addr().unwrap();
+        let joiner = peer(25102);
+        let upstream_a = peer(25103).socket_addr().unwrap();
+        let upstream_b = peer(25104).socket_addr().unwrap();
         let payload = super::ConnectRequest {
             desired_location,
             joiner,
@@ -5724,8 +5721,8 @@ mod driver_timing_tests {
         let (op_manager, _events, mut op_execution) =
             op_manager_with_channels("relay-recent-tx-expiry").await;
         let tx = Transaction::new::<ConnectMsg>();
-        let joiner = peer(24915);
-        let upstream = peer(24916).socket_addr().unwrap();
+        let joiner = peer(25105);
+        let upstream = peer(25106).socket_addr().unwrap();
         let payload = super::ConnectRequest {
             desired_location: Location::new(0.77),
             joiner,
@@ -5809,7 +5806,7 @@ mod driver_timing_tests {
     async fn start_relay_connect_distinguishes_same_vs_distinct_upstream_while_active() {
         let (op_manager, _events, mut op_execution) =
             op_manager_with_channels("relay-active-sibling-reject").await;
-        let neighbor = peer(24920);
+        let neighbor = peer(25110);
         let neighbor_addr = neighbor.socket_addr().unwrap();
         let desired_location = Location::from_address(&neighbor_addr);
         assert!(op_manager.ring.connection_manager.add_connection(
@@ -5820,9 +5817,9 @@ mod driver_timing_tests {
         ));
 
         let tx = Transaction::new::<ConnectMsg>();
-        let joiner = peer(24921);
-        let upstream_a = peer(24922).socket_addr().unwrap();
-        let upstream_b = peer(24923).socket_addr().unwrap();
+        let joiner = peer(25111);
+        let upstream_a = peer(25112).socket_addr().unwrap();
+        let upstream_b = peer(25113).socket_addr().unwrap();
         let payload = super::ConnectRequest {
             desired_location,
             joiner,
@@ -5900,8 +5897,8 @@ mod driver_timing_tests {
         );
 
         let tx = Transaction::new::<ConnectMsg>();
-        let joiner = peer(24925);
-        let upstream = peer(24926).socket_addr().unwrap();
+        let joiner = peer(25115);
+        let upstream = peer(25116).socket_addr().unwrap();
         let payload = super::ConnectRequest {
             desired_location: Location::new(0.33),
             joiner,
@@ -5914,8 +5911,19 @@ mod driver_timing_tests {
         super::start_relay_connect(op_manager.clone(), tx, payload.clone(), upstream)
             .await
             .unwrap();
+        let mut saw_overload_rejected = false;
         for _ in 0..50 {
-            while op_execution.try_recv().is_ok() {}
+            while let Ok((_, msg, target)) = op_execution.try_recv() {
+                if target == Some(upstream)
+                    && matches!(
+                        msg,
+                        NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected { id, .. }))
+                            if id == tx
+                    )
+                {
+                    saw_overload_rejected = true;
+                }
+            }
             if !op_manager.active_relay_connect_txs.contains_key(&tx) {
                 break;
             }
@@ -5923,6 +5931,10 @@ mod driver_timing_tests {
             tokio::time::advance(Duration::from_millis(10)).await;
         }
         assert!(!op_manager.active_relay_connect_txs.contains_key(&tx));
+        assert!(
+            saw_overload_rejected,
+            "overload path must emit ConnectMsg::Rejected upstream"
+        );
         while op_execution.try_recv().is_ok() {}
 
         // Release admission slots: the same tx must NOT be treated as recently
@@ -5947,6 +5959,12 @@ mod driver_timing_tests {
             tokio::time::advance(Duration::from_millis(10)).await;
         }
         assert!(!op_manager.active_relay_connect_txs.contains_key(&tx));
+        assert!(
+            op_manager
+                .recent_relay_connect_requests
+                .is_seen(tx, op_manager.ring.time_source.now()),
+            "admitted second call must record tx in recent_relay_connect_requests"
+        );
     }
 
     /// #6512: driver-level test verifying `drive_relay_connect` clamps wire
@@ -5959,7 +5977,7 @@ mod driver_timing_tests {
             op_manager_with_channels("relay-driver-clamp-and-cap").await;
         // Connect 6 distinct ring neighbors so plenty of closer/uphill hops exist.
         let mut neighbors = Vec::new();
-        for port in 24930..24936 {
+        for port in 25120..25126 {
             let p = peer(port);
             let addr = p.socket_addr().unwrap();
             assert!(op_manager.ring.connection_manager.add_connection(
@@ -5972,8 +5990,8 @@ mod driver_timing_tests {
         }
         let desired_location = Location::from_address(&neighbors[0].socket_addr().unwrap());
         let tx = Transaction::new::<ConnectMsg>();
-        let joiner = peer(24940);
-        let upstream = peer(24941).socket_addr().unwrap();
+        let joiner = peer(25130);
+        let upstream = peer(25131).socket_addr().unwrap();
         let payload = super::ConnectRequest {
             desired_location,
             joiner,
@@ -6084,14 +6102,43 @@ mod driver_timing_tests {
         let (op_manager, mut events, mut op_execution) =
             op_manager_with_channels("relay-reflected-own-tx").await;
         let tx = Transaction::new::<ConnectMsg>();
-        op_manager
-            .recent_relay_connect_requests
-            .record(tx, op_manager.ring.time_source.now());
+        let gateway = peer(25135);
+        let gateway_addr = gateway.socket_addr().unwrap();
+        let own = op_manager.ring.connection_manager.own_location();
 
-        let attacker = peer(24945).socket_addr().unwrap();
+        // Actually invoke `start_client_connect_counted` so removing its
+        // `recent_relay_connect_requests.record(tx, ...)` fails this test.
+        let op_for_client = op_manager.clone();
+        let client_task = tokio::spawn(async move {
+            super::start_client_connect_counted(
+                tx,
+                gateway,
+                gateway_addr,
+                &op_for_client,
+                own,
+                Location::new(0.11),
+                Some(Duration::from_secs(30)),
+                ClientConnectKind::Standard,
+            )
+            .await
+        });
+
+        // Wait until the client driver emits its initial ConnectMsg::Request.
+        let (client_reply_tx, init_msg, init_target) =
+            tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .expect("client connect must emit initial Request")
+                .expect("op_execution open");
+        assert_eq!(init_target, Some(gateway_addr));
+        assert!(matches!(
+            init_msg,
+            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+        ));
+
+        let attacker = peer(25136).socket_addr().unwrap();
         let payload = super::ConnectRequest {
             desired_location: Location::new(0.11),
-            joiner: peer(24946),
+            joiner: peer(25137),
             ttl: 0,
             visited: crate::operations::VisitedPeers::new(&tx),
             uphill_budget: 0,
@@ -6114,9 +6161,81 @@ mod driver_timing_tests {
             msg,
             NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected { id, .. })) if id == tx
         ));
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, Either::Right(NodeEvent::TransactionCompleted(done_tx)) if done_tx == tx),
+                "reflected own tx must never spawn a relay driver or emit TransactionCompleted"
+            );
+        }
+
+        drop(client_reply_tx);
+        let client_res = client_task.await;
         assert!(
-            events.try_recv().is_err(),
-            "reflected own tx must never spawn a relay driver or emit TransactionCompleted"
+            client_res.is_ok(),
+            "client connect task should exit cleanly"
         );
+    }
+
+    /// #6512: two concurrent `start_relay_connect` calls for the same tx from
+    /// the SAME upstream serialize under `active_relay_connect_txs.entry` so
+    /// the second drops silently instead of racing into `is_seen` and sending
+    /// a spurious `Rejected` to the active upstream.
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_same_upstream_requests_never_emit_spurious_rejected() {
+        let (op_manager, _events, mut op_execution) =
+            op_manager_with_channels("relay-concurrent-same-upstream").await;
+        let neighbor = peer(25140);
+        let neighbor_addr = neighbor.socket_addr().unwrap();
+        let desired_location = Location::from_address(&neighbor_addr);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            desired_location,
+            neighbor_addr,
+            neighbor.pub_key().clone(),
+            false,
+        ));
+
+        let tx = Transaction::new::<ConnectMsg>();
+        let upstream = peer(25141).socket_addr().unwrap();
+        let payload = super::ConnectRequest {
+            desired_location,
+            joiner: peer(25142),
+            ttl: 6,
+            visited: crate::operations::VisitedPeers::new(&tx),
+            uphill_budget: crate::operations::connect::DEFAULT_UPHILL_BUDGET,
+            native_offer: None,
+        };
+
+        let (r1, r2) = tokio::join!(
+            super::start_relay_connect(op_manager.clone(), tx, payload.clone(), upstream),
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let (reply_tx, fwd_msg, fwd_target) =
+            tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .expect("winner forwards downstream")
+                .expect("channel open");
+        assert_eq!(fwd_target, Some(neighbor_addr));
+        assert!(matches!(
+            fwd_msg,
+            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+        ));
+        assert!(
+            op_execution.try_recv().is_err(),
+            "concurrent same-upstream retransmit must drop silently, not emit Rejected"
+        );
+
+        drop(reply_tx);
+        for _ in 0..50 {
+            while op_execution.try_recv().is_ok() {}
+            if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        assert!(!op_manager.active_relay_connect_txs.contains_key(&tx));
     }
 }

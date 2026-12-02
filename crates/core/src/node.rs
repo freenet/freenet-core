@@ -12272,10 +12272,10 @@ mod tests {
             );
         }
 
-        /// Relay dispatch must also check `!active_relay_connect_txs.contains(id)`
-        /// to avoid re-spawning a driver while a previous one is still running
-        /// (e.g. duplicate Request retransmission while the driver is mid-
-        /// handle_request).
+        /// Relay dispatch must check `active_relay_connect_txs` before
+        /// spawning a driver: same-upstream retransmits drop silently while
+        /// distinct-upstream sibling branches receive an immediate `Rejected`
+        /// instead of stalling until `OPERATION_TTL` (#6512).
         #[test]
         fn connect_relay_dispatch_guarded_by_active_relay_set() {
             let window = connect_branch_window();
@@ -12287,9 +12287,14 @@ mod tests {
             assert!(
                 gate_window.contains("active_relay_connect_txs"),
                 "CONNECT relay dispatch is not guarded by \
-                 active_relay_connect_txs.contains(id). Without it, a \
+                 active_relay_connect_txs.get(id). Without it, a \
                  duplicate Request retransmission could spawn a second \
-                 driver before the first inserts into the dedup set."
+                 driver before the first inserts into the dedup map."
+            );
+            assert!(
+                window.contains("ConnectMsg::Rejected"),
+                "CONNECT relay dispatch must send ConnectMsg::Rejected to \
+                 distinct-upstream siblings when a driver is already active (#6512)"
             );
         }
     }
