@@ -4957,6 +4957,8 @@ fn put_may_reach(
                 .collect()
         })
         .collect();
+    // The visited set below is a u64 bitmask indexed by node position.
+    assert!(views.len() <= 64, "put_may_reach supports at most 64 nodes");
     let publisher = index_of_name(publisher);
     let probe = index_of_name(probe);
     let gateway = index_of_name("gateway");
@@ -5068,6 +5070,94 @@ fn ring_of_2026_10_27(node_d_has_gateway: bool) -> Vec<RingView> {
 /// Its PUT went node-a -> gateway -> node-d -> node-c -> node-b: node-d had not
 /// yet added the gateway to its ring, so it could not tell it had descended and
 /// forwarded past the local minimum. The model must reject that key, and must
+/// A ring for the pure model tests: `(name, position, ring peers by name)`,
+/// with each node's address derived from its name.
+fn model_ring(nodes: &[(&str, f64, &[&str])]) -> Vec<RingView> {
+    nodes
+        .iter()
+        .map(|(name, position, peers)| {
+            let mut peers: Vec<String> = peers.iter().map(|p| format!("addr-{p}")).collect();
+            peers.sort();
+            RingView {
+                name: name.to_string(),
+                addr: format!("addr-{name}"),
+                position: *position,
+                peers,
+            }
+        })
+        .collect()
+}
+
+/// The publisher-side rejections: no ring peers, or a closest peer that is not
+/// strictly closer to the key (within the margin counts as not closer).
+#[test]
+fn put_route_model_rejects_when_the_first_hop_does_not_descend() {
+    let key = freenet::dev_tool::Location::new(0.5);
+    let alone = model_ring(&[
+        ("gateway", 0.45, &[]),
+        ("node-a", 0.4, &[]),
+        ("node-b", 0.1, &[]),
+    ]);
+    assert!(put_may_reach(&alone, "node-a", "node-b", key));
+    // The gateway is farther from the key than node-a.
+    let farther = model_ring(&[
+        ("gateway", 0.3, &["node-a"]),
+        ("node-a", 0.4, &["gateway"]),
+        ("node-b", 0.1, &[]),
+    ]);
+    assert!(put_may_reach(&farther, "node-a", "node-b", key));
+    // Equal distance (0.4 and 0.6 are both 0.1 from 0.5): not strictly closer.
+    let equal = model_ring(&[
+        ("gateway", 0.6, &["node-a"]),
+        ("node-a", 0.4, &["gateway"]),
+        ("node-b", 0.1, &[]),
+    ]);
+    assert!(put_may_reach(&equal, "node-a", "node-b", key));
+}
+
+/// A guarded relay keeps descending through a strictly closer peer and never
+/// forwards to a farther one: with symmetric rings node-a -> gateway -> node-c
+/// (the closest node) stops at node-c, so node-b is out of reach. When node-c
+/// does not hold its upstream in its ring it is unguarded and node-b is
+/// reachable.
+#[test]
+fn put_route_model_lets_a_guarded_relay_descend_but_not_climb() {
+    let key = freenet::dev_tool::Location::new(0.5);
+    let views = model_ring(&[
+        ("gateway", 0.45, &["node-a", "node-c", "node-b"]),
+        ("node-a", 0.4, &["gateway"]),
+        ("node-c", 0.49, &["gateway", "node-b"]),
+        ("node-b", 0.1, &["gateway", "node-c"]),
+    ]);
+    assert!(!put_may_reach(&views, "node-a", "node-b", key));
+    // Same layout, but node-c does not hold the gateway in its ring: node-c is
+    // unguarded and may forward to node-b.
+    let asymmetric = model_ring(&[
+        ("gateway", 0.45, &["node-a", "node-c", "node-b"]),
+        ("node-a", 0.4, &["gateway"]),
+        ("node-c", 0.49, &["node-b"]),
+        ("node-b", 0.1, &["gateway", "node-c"]),
+    ]);
+    assert!(put_may_reach(&asymmetric, "node-a", "node-b", key));
+}
+
+/// A relay with an empty ring falls back to the gateway, unguarded, and the
+/// gateway may forward on from there.
+#[test]
+fn put_route_model_follows_the_empty_ring_gateway_fallback() {
+    let key = freenet::dev_tool::Location::new(0.5);
+    // node-a -> node-c (closest); node-c has no ring peers, so it forwards to
+    // the gateway, which is unguarded (node-c is not in its ring) and forwards
+    // to node-b.
+    let views = model_ring(&[
+        ("gateway", 0.3, &["node-b"]),
+        ("node-a", 0.4, &["node-c"]),
+        ("node-c", 0.49, &[]),
+        ("node-b", 0.1, &["gateway"]),
+    ]);
+    assert!(put_may_reach(&views, "node-a", "node-b", key));
+}
+
 /// accept it once node-d's ring holds the gateway (the guard then stops the
 /// PUT at node-d, as the old model assumed).
 #[test]
