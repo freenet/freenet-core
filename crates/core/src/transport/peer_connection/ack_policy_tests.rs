@@ -3909,7 +3909,10 @@ async fn charged_stream_bytes_are_returned_when_the_stream_ends() {
 /// the wire closes mid-stream or the inbound pipe source is cancelled (#6171).
 #[tokio::test(start_paused = true)]
 async fn peer_connection_delivery_callback_fires_on_udp_stream_and_pipe_success_not_failure() {
-    use crate::transport::{IncomingStream, PeerConnectionApi, StreamHandle, StreamSendOutcome};
+    use crate::transport::{
+        IncomingStream, PeerConnectionApi, StreamHandle, StreamSendOutcome, TransportError,
+    };
+    use futures::StreamExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::oneshot;
 
@@ -3939,17 +3942,17 @@ async fn peer_connection_delivery_callback_fires_on_udp_stream_and_pipe_success_
         None,
         Some(Box::new(move |n| {
             d.fetch_add(n, Ordering::Relaxed);
-            c.fetch_add(1, Ordering::Relaxed);
+            c.fetch_add(1, Ordering::Release);
         })),
     )
     .await
     .unwrap();
-    pump_until(|| calls.load(Ordering::Relaxed) >= 1).await;
+    pump_until(|| calls.load(Ordering::Acquire) >= 1).await;
     assert_eq!(done_rx.await.unwrap(), StreamSendOutcome::Delivered);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
     assert_eq!(delivered.load(Ordering::Relaxed), 200_000);
 
-    // 2. Wire closed mid-stream: callback must NOT fire.
+    // 2. Wire closed mid-stream: task finishes with error and callback must NOT fire.
     let mut e = single(CAPABLE);
     let failed_calls = Arc::new(AtomicU64::new(0));
     let fc = Arc::clone(&failed_calls);
@@ -3970,18 +3973,21 @@ async fn peer_connection_delivery_callback_fires_on_udp_stream_and_pipe_success_
     tokio::time::advance(Duration::from_millis(10)).await;
     tokio::task::yield_now().await;
     drop(e.wire);
-    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::pin!(done_rx);
+    let task_res = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::select! {
-                res = &mut done_rx => break res,
+                res = e.conn.outbound_stream_futures.next() => break res,
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
         }
     })
     .await
-    .expect("aborted stream resolves completion");
-    assert_ne!(outcome.ok(), Some(StreamSendOutcome::Delivered));
+    .expect("aborted stream task finishes");
+    assert!(
+        matches!(task_res, Some(Ok(Err(_)))),
+        "aborted UDP stream task must end in Err, got {task_res:?}"
+    );
+    assert_ne!(done_rx.await.ok(), Some(StreamSendOutcome::Delivered));
     assert_eq!(
         failed_calls.load(Ordering::Relaxed),
         0,
@@ -4012,16 +4018,16 @@ async fn peer_connection_delivery_callback_fires_on_udp_stream_and_pipe_success_
         None,
         Some(Box::new(move |n| {
             pd.fetch_add(n, Ordering::Relaxed);
-            pc.fetch_add(1, Ordering::Relaxed);
+            pc.fetch_add(1, Ordering::Release);
         })),
     )
     .await
     .unwrap();
-    pump_until(|| pipe_calls.load(Ordering::Relaxed) >= 1).await;
-    assert_eq!(pipe_calls.load(Ordering::Relaxed), 1);
+    pump_until(|| pipe_calls.load(Ordering::Acquire) >= 1).await;
+    assert_eq!(pipe_calls.load(Ordering::Acquire), 1);
     assert_eq!(pipe_delivered.load(Ordering::Relaxed), 4096);
 
-    // 4. Cancelled inbound pipe source: callback must NOT fire.
+    // 4. Cancelled inbound pipe source: task finishes with error and callback must NOT fire.
     let mut e = single(CAPABLE);
     let inbound_cancelled = StreamHandle::new(StreamId::next(), 4096);
     inbound_cancelled.cancel();
@@ -4039,10 +4045,23 @@ async fn peer_connection_delivery_callback_fires_on_udp_stream_and_pipe_success_
     )
     .await
     .unwrap();
-    for _ in 0..50 {
-        tokio::time::advance(Duration::from_millis(10)).await;
-        tokio::task::yield_now().await;
-    }
+    let cancelled_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                res = e.conn.outbound_stream_futures.next() => break res,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    })
+    .await
+    .expect("cancelled UDP pipe task finishes");
+    assert!(
+        matches!(
+            cancelled_res,
+            Some(Ok(Err(TransportError::OutboundStreamFailed(_))))
+        ),
+        "cancelled UDP pipe task must fail with OutboundStreamFailed, got {cancelled_res:?}"
+    );
     assert_eq!(
         cancelled_calls.load(Ordering::Relaxed),
         0,

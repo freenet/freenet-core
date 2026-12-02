@@ -669,10 +669,12 @@ impl From<StreamHandle> for IncomingStream {
     }
 }
 
-/// Callback invoked once when an operations-level stream transfer finishes
-/// cleanly at the transport layer, carrying the actual `bytes_transferred`
-/// (post-zstd wire bytes on QUIC, actual forwarded bytes on UDP). Never called
-/// when the stream fails, is dropped, or stalls before completion (#6171).
+/// Callback invoked once when an operations-level stream transfer finishes with
+/// acknowledged delivery at the transport layer, carrying the actual
+/// `bytes_transferred` (post-zstd wire bytes on QUIC `send_stream`, actual
+/// forwarded bytes on QUIC `pipe_stream` and UDP). Never called when the stream
+/// fails, is dropped, stalls, or ends `MaybeDelivered` without peer
+/// acknowledgement (#6171).
 pub(crate) type StreamDeliveryCallback = Box<dyn FnOnce(u64) + Send>;
 
 /// Observer of an outbound stream's progress, passed into

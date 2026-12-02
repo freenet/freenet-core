@@ -3798,6 +3798,8 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         .await;
     }
 
+    /// Spawn an outbound stream transfer with an optional transport-level
+    /// delivery callback invoked only upon acknowledged completion.
     async fn outbound_stream_with_id_observed(
         &mut self,
         stream_id: StreamId,
@@ -3812,23 +3814,17 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             crate::transport::wire_compression::version_supports_wire_zstd(self.remote_version());
         let task = match self.quic_data_route() {
             Some(route) => GlobalExecutor::spawn(
-                async move {
-                    let result = quic_send::send_stream_on_path(
-                        route,
-                        stream_id,
-                        data,
-                        metadata,
-                        completion_tx,
-                        progress,
-                        udp,
-                        allow_zstd,
-                    )
-                    .await;
-                    if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
-                        cb(stats.bytes_transferred);
-                    }
-                    result
-                }
+                quic_send::send_stream_on_path(
+                    route,
+                    stream_id,
+                    data,
+                    metadata,
+                    completion_tx,
+                    progress,
+                    udp,
+                    allow_zstd,
+                    on_delivered,
+                )
                 .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
             ),
             None => GlobalExecutor::spawn(
@@ -3847,11 +3843,6 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         self.outbound_stream_futures.push(task);
     }
 
-    /// Pipe an inbound stream to an outbound connection.
-    ///
-    /// This forwards fragments from `inbound_handle` to the remote peer as they arrive,
-    /// without waiting for full reassembly. Used by intermediate nodes for low-latency
-    /// stream forwarding.
     #[cfg(test)]
     async fn pipe_stream_to_remote(
         &mut self,
@@ -3870,6 +3861,11 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         .await;
     }
 
+    /// Pipe an inbound stream to an outbound connection.
+    ///
+    /// This forwards fragments from `inbound_handle` to the remote peer as they arrive,
+    /// without waiting for full reassembly. Used by intermediate nodes for low-latency
+    /// stream forwarding. Invokes `on_delivered` only upon acknowledged completion.
     async fn pipe_stream_to_remote_observed(
         &mut self,
         outbound_stream_id: StreamId,
@@ -3881,21 +3877,15 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         let udp = self.udp_stream_sender();
         let task = match self.quic_data_route() {
             Some(route) => GlobalExecutor::spawn(
-                async move {
-                    let result = quic_send::pipe_stream_on_path(
-                        route,
-                        outbound_stream_id,
-                        inbound_handle,
-                        metadata,
-                        progress,
-                        udp,
-                    )
-                    .await;
-                    if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
-                        cb(stats.bytes_transferred);
-                    }
-                    result
-                }
+                quic_send::pipe_stream_on_path(
+                    route,
+                    outbound_stream_id,
+                    inbound_handle,
+                    metadata,
+                    progress,
+                    udp,
+                    on_delivered,
+                )
                 .instrument(span!(tracing::Level::DEBUG, "pipe_stream")),
             ),
             None => GlobalExecutor::spawn(

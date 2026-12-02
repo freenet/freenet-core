@@ -555,25 +555,19 @@ impl PeerConnectionApi for NativePeerConnection {
         let route = self.route.clone();
         let remote_addr = self.remote_addr;
         let clock = self.clock.clone();
-        self.spawn(async move {
-            let result = quic_send::send_stream_with(
-                route,
-                stream_id,
-                data,
-                metadata,
-                completion_tx,
-                progress,
-                None,
-                remote_addr,
-                clock,
-                allow_zstd,
-            )
-            .await;
-            if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
-                cb(stats.bytes_transferred);
-            }
-            result
-        });
+        self.spawn(quic_send::send_stream_with(
+            route,
+            stream_id,
+            data,
+            metadata,
+            completion_tx,
+            progress,
+            None,
+            remote_addr,
+            clock,
+            allow_zstd,
+            on_delivered,
+        ));
         Box::pin(async { Ok(()) })
     }
 
@@ -606,23 +600,17 @@ impl PeerConnectionApi for NativePeerConnection {
         let route = self.route.clone();
         let remote_addr = self.remote_addr;
         let clock = self.clock.clone();
-        self.spawn(async move {
-            let result = quic_send::pipe_stream_with(
-                route,
-                outbound_stream_id,
-                inbound_handle,
-                metadata,
-                progress,
-                None,
-                remote_addr,
-                clock,
-            )
-            .await;
-            if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
-                cb(stats.bytes_transferred);
-            }
-            result
-        });
+        self.spawn(quic_send::pipe_stream_with(
+            route,
+            outbound_stream_id,
+            inbound_handle,
+            metadata,
+            progress,
+            None,
+            remote_addr,
+            clock,
+            on_delivered,
+        ));
         Box::pin(async { Ok(()) })
     }
 }

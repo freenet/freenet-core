@@ -5190,10 +5190,11 @@ pub(crate) mod tests {
         > {
             // Model real transport behavior: `send_stream_data` spawns a task
             // and invokes `on_delivered` with actual transferred wire bytes
-            // only when the transfer succeeds; on transfer failure it drops the
-            // callback without invoking it.
+            // (distinct from `data.len()`, e.g. post-zstd) only when the
+            // transfer succeeds; on transfer failure it drops the callback
+            // without invoking it.
             let fail = self.fail;
-            let delivered_bytes = data.len() as u64;
+            let delivered_bytes = (data.len() as u64) / 2;
             Box::pin(async move {
                 if !fail {
                     if let Some(cb) = on_delivered {
@@ -5232,8 +5233,10 @@ pub(crate) mod tests {
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), super::TransportError>> + Send + '_>,
         > {
+            // Use a value distinct from `total_bytes()` so the bridge test
+            // catches any regression that ignores the callback's byte count.
             let fail = self.fail;
-            let delivered_bytes = inbound_handle.total_bytes();
+            let delivered_bytes = inbound_handle.total_bytes().saturating_sub(17);
             Box::pin(async move {
                 if !fail {
                     if let Some(cb) = on_delivered {
@@ -5597,20 +5600,26 @@ pub(crate) mod tests {
         .await
         .expect("spawn returns Ok even when async pipe fails");
 
+        // RecordingConnection reports `data.len() / 2` for StreamSend (512, 2048, 256, 0)
+        // and `total_bytes - 17` for PipeStream (2031, 495), proving the bridge
+        // records the transport callback's wire byte count rather than raw input lengths.
         let rollup = mix.rollup_body_for_test();
         assert_eq!(rollup["total_msgs"], 0);
         assert_eq!(rollup["total_bytes"], 0);
         assert_eq!(rollup["stream_total_streams"], 6);
-        assert_eq!(rollup["stream_total_bytes"], 1024 + 4096 + 512 + 2048 + 512);
+        assert_eq!(
+            rollup["stream_total_bytes"],
+            512 + 2048 + 256 + (2048 - 17) + (512 - 17)
+        );
         assert_eq!(rollup["stream_update_streams"], 3);
-        assert_eq!(rollup["stream_update_bytes"], 1024 + 4096 + 512);
-        assert_eq!(rollup["stream_update_max_bytes"], 4096);
+        assert_eq!(rollup["stream_update_bytes"], 512 + 2048 + 256);
+        assert_eq!(rollup["stream_update_max_bytes"], 2048);
         assert_eq!(rollup["stream_get_serve_streams"], 1);
         assert_eq!(rollup["stream_get_serve_bytes"], 0);
         assert_eq!(rollup["stream_get_serve_max_bytes"], 0);
         assert_eq!(rollup["stream_get_relay_streams"], 2);
-        assert_eq!(rollup["stream_get_relay_bytes"], 2048 + 512);
-        assert_eq!(rollup["stream_get_relay_max_bytes"], 2048);
+        assert_eq!(rollup["stream_get_relay_bytes"], (2048 - 17) + (512 - 17));
+        assert_eq!(rollup["stream_get_relay_max_bytes"], 2048 - 17);
         assert_eq!(rollup["stream_put_streams"], 0);
         assert_eq!(rollup["stream_put_bytes"], 0);
         assert_eq!(rollup["stream_put_max_bytes"], 0);

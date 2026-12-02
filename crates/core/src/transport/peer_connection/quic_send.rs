@@ -40,8 +40,8 @@ use crate::transport::quic::upgrade::data_route::DataRoute;
 use crate::transport::sent_packet_tracker::SentPacketTracker;
 use crate::transport::token_bucket::TokenBucket;
 use crate::transport::{
-    IncomingStream, Socket, StreamProgressObserver, StreamSendOutcome, TransferStats,
-    TransportError,
+    IncomingStream, Socket, StreamDeliveryCallback, StreamProgressObserver, StreamSendOutcome,
+    TransferStats, TransportError,
 };
 
 /// What `send_stream` and `pipe_stream` take of a connection, to start one on the
@@ -355,6 +355,7 @@ pub(super) async fn send_stream_on_path<S: Socket, T: TimeSource>(
     progress: Option<Arc<dyn StreamProgressObserver>>,
     udp: UdpStreamSender<S, T>,
     allow_zstd: bool,
+    on_delivered: Option<StreamDeliveryCallback>,
 ) -> OutboundStreamResult {
     let (remote_addr, time_source) = (udp.remote_addr, udp.time_source.clone());
     send_stream_with(
@@ -368,6 +369,7 @@ pub(super) async fn send_stream_on_path<S: Socket, T: TimeSource>(
         remote_addr,
         time_source,
         allow_zstd,
+        on_delivered,
     )
     .await
 }
@@ -385,6 +387,7 @@ pub(super) async fn send_stream_with<T: TimeSource>(
     remote_addr: SocketAddr,
     time_source: T,
     allow_zstd: bool,
+    on_delivered: Option<StreamDeliveryCallback>,
 ) -> OutboundStreamResult {
     let bytes = data.len() as u64;
     let compressed_wire = if allow_zstd {
@@ -436,7 +439,16 @@ pub(super) async fn send_stream_with<T: TimeSource>(
     {
         NextStep::Done => {
             complete(completion_tx, stream_send_outcome(&outcome));
-            transfer.completed()
+            let result = transfer.completed();
+            // Only invoke the delivery callback when the peer acknowledged the
+            // full stream (`BoundedSend::Sent`), matching `StreamSendOutcome::Delivered`
+            // and excluding `MaybeDelivered` where quinn may still have held bytes unsent.
+            if matches!(outcome, BoundedSend::Sent) {
+                if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                    cb(stats.bytes_transferred);
+                }
+            }
+            result
         }
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
@@ -444,6 +456,9 @@ pub(super) async fn send_stream_with<T: TimeSource>(
                     .send_stream(stream_id, data, metadata, completion_tx, progress)
                     .await;
                 charge_fallback_if_sent(&route, &outcome, bytes, &sent);
+                if let (Ok(stats), Some(cb)) = (&sent, on_delivered) {
+                    cb(stats.bytes_transferred);
+                }
                 sent
             }
             None => {
@@ -469,6 +484,7 @@ pub(super) async fn pipe_stream_on_path<S: Socket, T: TimeSource>(
     metadata: Option<Bytes>,
     progress: Option<Arc<dyn StreamProgressObserver>>,
     udp: UdpStreamSender<S, T>,
+    on_delivered: Option<StreamDeliveryCallback>,
 ) -> OutboundStreamResult {
     let (remote_addr, time_source) = (udp.remote_addr, udp.time_source.clone());
     pipe_stream_with(
@@ -480,6 +496,7 @@ pub(super) async fn pipe_stream_on_path<S: Socket, T: TimeSource>(
         Some(Box::new(udp)),
         remote_addr,
         time_source,
+        on_delivered,
     )
     .await
 }
@@ -495,6 +512,7 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     udp: Option<Box<dyn UdpStreams>>,
     remote_addr: SocketAddr,
     time_source: T,
+    on_delivered: Option<StreamDeliveryCallback>,
 ) -> OutboundStreamResult {
     let bytes = inbound_handle.total_bytes();
     let quic_fed = inbound_handle.is_quic_fed();
@@ -547,13 +565,27 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
         .settle(SendKind::Pipe, &outcome, stalled, route.clock().now_nanos());
     record_pipe_end(&route, quic_fed, &outcome, stalled, step);
     match step {
-        NextStep::Done => transfer.completed(),
+        NextStep::Done => {
+            let result = transfer.completed();
+            // Only invoke the delivery callback when the peer acknowledged the
+            // piped stream (`BoundedSend::Sent`), matching `PipeEnd::Sent` and
+            // excluding `MaybeDelivered`.
+            if matches!(outcome, BoundedSend::Sent) {
+                if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                    cb(stats.bytes_transferred);
+                }
+            }
+            result
+        }
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
                 let sent = udp
                     .pipe_stream(stream_id, inbound_handle, metadata, progress)
                     .await;
                 charge_fallback_if_sent(&route, &outcome, bytes, &sent);
+                if let (Ok(stats), Some(cb)) = (&sent, on_delivered) {
+                    cb(stats.bytes_transferred);
+                }
                 sent
             }
             None => transfer.failed(&outcome),

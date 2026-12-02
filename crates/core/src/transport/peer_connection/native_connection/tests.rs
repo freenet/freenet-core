@@ -1387,6 +1387,15 @@ fn stream_delivery_callback_reports_post_zstd_wire_bytes_on_success_and_skips_fa
                 rig.conn.recv().await,
                 Err(TransportError::ConnectionClosed(_))
             ));
+            // Drain any remaining outbound task if `recv` did not already reap it.
+            while let Some(outbound_res) = rig.conn.outbound.next().await {
+                assert!(
+                    matches!(outbound_res, Ok(Err(_))),
+                    "refused QUIC stream task must complete with Err, got {outbound_res:?}"
+                );
+            }
+            assert!(rig.conn.outbound.is_empty());
+            assert_eq!(rig.sends(SendKind::Stream, QuicSendResult::Dropped), 1);
             assert_eq!(
                 refused_calls.load(Ordering::Relaxed),
                 0,

@@ -51,10 +51,11 @@
 //!   used for full-state broadcast, large streamed deltas, and large GET/PUT
 //!   payloads) do NOT pass through `send_bytes` and are NOT included in
 //!   `total_msgs` / `total_bytes` (so existing non-stream `NetMessage` totals
-//!   keep their exact meaning). Instead, they are attributed upon transport
-//!   delivery (via `TransferStats::bytes_transferred`: post-zstd wire bytes on
-//!   QUIC, actual forwarded bytes on UDP, excluding failed or stalled streams)
-//!   in the separate `stream_*` arms (`stream_total_streams`,
+//!   keep their exact meaning). Instead, they are attributed upon acknowledged
+//!   transport delivery (via `TransferStats::bytes_transferred`: post-zstd wire
+//!   bytes on QUIC `send_stream`, actual forwarded bytes on QUIC `pipe_stream`
+//!   and UDP, excluding failed, stalled, or `MaybeDelivered` streams) in the
+//!   separate `stream_*` arms (`stream_total_streams`,
 //!   `stream_total_bytes`, and per-[`OutboundStreamKind`]
 //!   `stream_<stem>_{streams,bytes,max_bytes}`), closing the #6171 attribution
 //!   gap without double-counting against the `NetMessage` arms. They are also
@@ -334,7 +335,8 @@ pub(crate) enum OutboundStreamKind {
     /// local contract/code storage.
     GetServe,
     /// Forwarding a downstream peer's GET response stream upstream (via
-    /// `pipe_stream` or buffered code-hash-first relay).
+    /// `pipe_stream` or buffered R12a relay, whether code-hash-first or legacy
+    /// `ResponseStreaming`).
     GetRelay,
     /// Originating a PUT stream from this node.
     Put,
@@ -1052,11 +1054,12 @@ impl OutboundMix {
     /// Record one operations-level stream (`send_stream` or `pipe_stream`)
     /// delivered by the transport (#6171).
     ///
-    /// `bytes` is `TransferStats::bytes_transferred` from the completed stream
-    /// transfer (post-zstd wire bytes on QUIC, actual forwarded bytes on UDP),
-    /// invoked via [`crate::transport::StreamDeliveryCallback`] only when the
-    /// transport transfer finishes with `Ok(stats)`. Failed, dropped, or
-    /// stalled streams are never recorded.
+    /// `bytes` is `TransferStats::bytes_transferred` from the acknowledged
+    /// stream transfer (post-zstd wire bytes on QUIC `send_stream`, actual
+    /// forwarded bytes on QUIC `pipe_stream` and UDP), invoked via
+    /// [`crate::transport::StreamDeliveryCallback`] only when delivery is
+    /// confirmed (`BoundedSend::Sent` on QUIC, `Ok(stats)` on UDP). Failed,
+    /// dropped, stalled, or `MaybeDelivered` streams are never recorded.
     pub(crate) fn record_stream_sent(&self, kind: OutboundStreamKind, bytes: u64) {
         let idx = kind.index();
         let mut w = self.window.lock();
