@@ -4004,11 +4004,6 @@ impl ConnectionManager {
     /// (25) while staying well below `min_connections` for other configs.
     pub(crate) const PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR: usize = 3;
 
-    /// Open connections a PUT relay needs before it may claim terminus.
-    pub(crate) fn put_terminus_min_connections(&self) -> usize {
-        put_terminus_floor(self.min_connections)
-    }
-
     /// True when this relay has too few ESTABLISHED ring connections (pending
     /// reservations and transient connections do not count) for "no connected
     /// peer is strictly closer" to say anything about the network, or has not
@@ -8985,7 +8980,6 @@ mod tests {
         // min_connections 6 -> floor 2.
         let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 6, 10, false, 0);
         assert!(cm.is_underconnected_for_put_terminus(), "no connections");
-        assert_eq!(cm.put_terminus_min_connections(), 2);
         let peer = |port: u16| {
             PeerKeyLocation::new(
                 TransportKeypair::new().public().clone(),
