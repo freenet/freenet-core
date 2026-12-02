@@ -103,9 +103,11 @@ impl LiveBandwidthControl {
 
     /// Validate, persist to `config.toml`, and apply a new upload cap live.
     ///
-    /// `None` or `Some(0)` removes the cap (unlimited). Callers on async tasks
-    /// should run this via `tokio::task::spawn_blocking` because persisting
-    /// `config.toml` performs blocking fsync + rename I/O.
+    /// `None` or `Some(0)` removes the cap (unlimited) and persists
+    /// `total_bandwidth_limit = 0` so the unlimited choice survives restarts
+    /// instead of falling back to the 1 MB/s peer default (#6045). Callers on
+    /// async tasks should run this via `tokio::task::spawn_blocking` because
+    /// persisting `config.toml` performs blocking fsync + rename I/O.
     pub(crate) fn set_limit(
         &self,
         requested: Option<u64>,
@@ -213,7 +215,7 @@ mod tests {
 
         let disk = std::fs::read_to_string(&config_path).unwrap();
         let parsed: toml::Table = toml::from_str(&disk).unwrap();
-        assert!(!parsed.contains_key("total_bandwidth_limit"));
+        assert_eq!(parsed["total_bandwidth_limit"].as_integer(), Some(0));
         assert!(!parsed.contains_key("total-bandwidth-limit"));
         assert_eq!(parsed["max_connections"].as_integer(), Some(64));
     }
@@ -323,7 +325,7 @@ mod tests {
         let disk_limit = parsed
             .get("total_bandwidth_limit")
             .and_then(|v| v.as_integer())
-            .map(|v| v as u64);
+            .and_then(|v| (v > 0).then_some(v as u64));
         let live_limit = ctrl.snapshot().upload_cap_bytes_per_sec;
         assert_eq!(
             disk_limit, live_limit,

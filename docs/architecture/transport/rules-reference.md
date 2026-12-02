@@ -13,8 +13,9 @@ fix whichever is wrong in the same change.
 
 ```
 DemuxSocket holds one shared EgressCap (token bucket, allowed to go into debt)
-whenever global_bandwidth is present, starting disabled (rate == 0) when
-total-bandwidth-limit is unset so the local dashboard can toggle a cap live
+whenever global_bandwidth is present, starting at the default 1 MB/s cap on
+regular peers (#6045) or disabled (rate == 0) on gateways / explicit
+`total-bandwidth-limit = 0` so the local dashboard can toggle a cap live
 (#6375). When disabled, egress_cap() returns None after one relaxed atomic load
 and QUIC's SendPacer::is_active() short-circuits before taking a clock reading.
 When enabled (rate > 0), DemuxSocket charges EVERY datagram it sends. Live rate
@@ -853,10 +854,12 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   UDP send succeeds), up to FALLBACK_DEBT (half a second at the rate): an
   unbounded debt refused the next fragment of every stream already open, and
   a refused open stream is dropped. Each refusal counts
-  quic_data_event_pacer_refused. A total-bandwidth-limit of 0 is unset for
-  both transports (NetworkApiConfig::effective_total_bandwidth_limit: no
-  global pool, so no UDP share, no QUIC pacer, no window cap, and a
-  bandwidth-limit beside it applies to both). Bytes taken for a write not
+  quic_data_event_pacer_refused. A total-bandwidth-limit of 0 explicitly disables
+  the cap for both transports (NetworkApiConfig::effective_total_bandwidth_limit:
+  no global pool, so no UDP share, no QUIC pacer, no window cap, and a
+  bandwidth-limit beside it applies to both); omitted total-bandwidth-limit
+  defaults to 1 MB/s (DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT) on non-gateway peers
+  unless bandwidth-limit is set, and stays uncapped on gateways (#6045). Bytes taken for a write not
   made go back. A refusal is never a timeout for the stall count (route.rs
   timed_out); a pacer wait is NOT progress, so a dark paced path still goes
   suspect and closes. Residual, accepted (lead, 2026-11-06; the design-B
