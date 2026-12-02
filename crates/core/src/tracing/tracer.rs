@@ -250,6 +250,19 @@ fn parse_log_dir_max_bytes(raw: Option<&str>) -> u64 {
     }
 }
 
+/// Compute the age-retention cutoff safely even when the system clock is unset
+/// or near the platform's minimum `SystemTime` (for example, embedded devices
+/// or uninitialized Windows RTC before NTP sync). Returning `None` on
+/// underflow skips the age pass without panicking (and without clamping to a
+/// future timestamp like `UNIX_EPOCH` that would delete pre-epoch logs) while
+/// still letting the byte-cap pass bound log disk usage.
+fn retention_cutoff(
+    now: std::time::SystemTime,
+    retention: std::time::Duration,
+) -> Option<std::time::SystemTime> {
+    now.checked_sub(retention)
+}
+
 /// Prune the log directory. The single pruning authority for the two
 /// rolling appenders (see the `max_log_files` note in `init_tracer`).
 ///
@@ -259,7 +272,7 @@ fn cleanup_old_logs(log_dir: &std::path::Path) {
     use std::time::{Duration, SystemTime};
 
     let retention = Duration::from_secs(LOG_RETENTION_HOURS * 3600);
-    let cutoff = SystemTime::now() - retention;
+    let cutoff = retention_cutoff(SystemTime::now(), retention);
     let max_bytes = parse_log_dir_max_bytes(log_dir_max_bytes_env().as_deref());
 
     let Ok(entries) = std::fs::read_dir(log_dir) else {
@@ -393,7 +406,7 @@ fn live_file_indices(files: &[LogFile]) -> Vec<usize> {
 /// the GC gains nothing and the node loses the rest of that hour's logs.
 /// It would reintroduce precisely the bug this function exists to fix.
 /// Do not add one.
-fn prune_log_files(mut files: Vec<LogFile>, cutoff: std::time::SystemTime, max_bytes: u64) {
+fn prune_log_files(mut files: Vec<LogFile>, cutoff: Option<std::time::SystemTime>, max_bytes: u64) {
     // Sorting is load-bearing, not cosmetic: `live_file_indices` reads
     // the live file off the END of each family's run, and the size pass
     // walks this order to delete oldest-first. `cleanup_old_logs` feeds
@@ -416,11 +429,11 @@ fn prune_log_files(mut files: Vec<LogFile>, cutoff: std::time::SystemTime, max_b
     // Computed once, on the full set, and honoured by both passes below.
     let live = live_file_indices(&files);
 
-    // Pass 1 — age.
+    // Pass 1: age (skipped when `cutoff` is `None`, e.g. clock underflow).
     let mut retained: Vec<usize> = Vec::with_capacity(files.len());
     let mut retained_bytes: u64 = 0;
     for (idx, file) in files.iter().enumerate() {
-        if !live.contains(&idx) && file.modified < cutoff {
+        if !live.contains(&idx) && cutoff.is_some_and(|c| file.modified < c) {
             if let Err(e) = std::fs::remove_file(&file.path) {
                 eprintln!(
                     "Failed to remove old log file {}: {}",
@@ -481,6 +494,33 @@ async fn periodic_log_prune(log_dir: PathBuf) {
         interval.tick().await;
         cleanup_old_logs(&log_dir);
     }
+}
+
+/// Environment variable that sends the node's logs to stderr INSTEAD of the
+/// log directory's files. Presence is what counts, so any value enables it.
+///
+/// netcheck depends on this exact name: its ephemeral getter node
+/// (`crates/netcheck/src/ephemeral.rs`) sets it so the node's logs land in the
+/// file netcheck prints on failure. netcheck does not link this crate, so it
+/// cannot use the constant; `netcheck_sets_the_env_vars_this_crate_reads`
+/// pins the two together.
+pub(crate) const LOG_TO_STDERR_ENV_VAR: &str = "FREENET_LOG_TO_STDERR";
+
+/// Environment variable selecting the log format. `json` (any case) gives one
+/// JSON object per line; anything else, or unset, the default format.
+pub(crate) const LOG_FORMAT_ENV_VAR: &str = "FREENET_LOG_FORMAT";
+
+/// Whether logs go to the rolling files: when there is a directory for them
+/// and [`LOG_TO_STDERR_ENV_VAR`] does not redirect them to stderr.
+///
+/// Pure for the same reason as [`console_logging_enabled`].
+fn file_logging_enabled(to_stderr_set: bool, has_log_dir: bool) -> bool {
+    !to_stderr_set && has_log_dir
+}
+
+/// Whether [`LOG_FORMAT_ENV_VAR`]'s raw value asks for JSON.
+fn json_format_requested(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.eq_ignore_ascii_case("json"))
 }
 
 /// Environment variable that forces the console log layer on even when stdout
@@ -622,10 +662,8 @@ pub fn init_tracer(
         return Ok(());
     }
 
-    let to_stderr = std::env::var("FREENET_LOG_TO_STDERR").is_ok();
-    let use_json = std::env::var("FREENET_LOG_FORMAT")
-        .map(|v| v.eq_ignore_ascii_case("json"))
-        .unwrap_or(false);
+    let to_stderr = std::env::var(LOG_TO_STDERR_ENV_VAR).is_ok();
+    let use_json = json_format_requested(std::env::var(LOG_FORMAT_ENV_VAR).ok().as_deref());
 
     // Determine if we should write to files:
     // - Always write to files when a log directory is available (ensures diagnostic reports work)
@@ -634,7 +672,7 @@ pub fn init_tracer(
     //
     // Note: On Windows especially, logs must go to files because Task Scheduler
     // doesn't capture stdout, making `freenet service report` unable to collect logs.
-    let use_file_logging = !to_stderr && log_dir.is_some();
+    let use_file_logging = file_logging_enabled(to_stderr, log_dir.is_some());
 
     // Build filter (we'll create separate instances for each layer since filters are consumed)
     fn build_filter(default_filter: LevelFilter) -> tracing_subscriber::EnvFilter {
@@ -900,9 +938,7 @@ pub fn init_cli_stderr_tracer(level: LevelFilter) -> anyhow::Result<()> {
     if std::env::var("FREENET_DISABLE_LOGS").is_ok() {
         return Ok(());
     }
-    let use_json = std::env::var("FREENET_LOG_FORMAT")
-        .map(|v| v.eq_ignore_ascii_case("json"))
-        .unwrap_or(false);
+    let use_json = json_format_requested(std::env::var(LOG_FORMAT_ENV_VAR).ok().as_deref());
     let filter_layer = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(level.into())
         .from_env_lossy()
@@ -1063,18 +1099,99 @@ mod console_logging_tests {
         );
     }
 
-    /// Pinned so the container image and the code cannot drift apart: the
-    /// Dockerfile sets this exact name.
+    /// Pinned so the container images and the code cannot drift apart: both
+    /// Dockerfiles set this exact name.
     #[test]
     fn env_var_name_is_the_one_the_container_image_sets() {
         assert_eq!(LOG_TO_CONSOLE_ENV_VAR, "FREENET_LOG_TO_CONSOLE");
 
-        let dockerfile = include_str!("../../../../docker/freenet-node/Dockerfile");
+        let dockerfiles: &[(&str, &str)] = &[
+            (
+                "docker/freenet-node/Dockerfile",
+                include_str!("../../../../docker/freenet-node/Dockerfile"),
+            ),
+            (
+                "docker/freenet-gateway/Dockerfile",
+                include_str!("../../../../docker/freenet-gateway/Dockerfile"),
+            ),
+        ];
+        for (path, dockerfile) in dockerfiles {
+            assert!(
+                dockerfile.contains(LOG_TO_CONSOLE_ENV_VAR),
+                "{path} must set {LOG_TO_CONSOLE_ENV_VAR}, or a \
+                 containerized node logs nothing to `docker logs`"
+            );
+        }
+    }
+}
+
+/// Coverage for the stderr and format switches, which netcheck's ephemeral
+/// getter node depends on by name.
+#[cfg(test)]
+mod log_destination_tests {
+    use super::{
+        LOG_FORMAT_ENV_VAR, LOG_TO_STDERR_ENV_VAR, file_logging_enabled, json_format_requested,
+    };
+
+    #[test]
+    fn the_stderr_switch_takes_logs_off_the_files() {
         assert!(
-            dockerfile.contains(LOG_TO_CONSOLE_ENV_VAR),
-            "docker/freenet-node/Dockerfile must set {LOG_TO_CONSOLE_ENV_VAR}, or a \
-             containerized node logs nothing to `docker logs`"
+            !file_logging_enabled(true, true),
+            "{LOG_TO_STDERR_ENV_VAR} must stop file logging even with a log dir, or a node \
+             whose stderr is captured (netcheck's getter) writes nothing there"
         );
+        assert!(
+            file_logging_enabled(false, true),
+            "without the switch a node with a log dir must keep logging to files, which \
+             `freenet service report` reads"
+        );
+        assert!(!file_logging_enabled(false, false));
+    }
+
+    #[test]
+    fn json_is_requested_by_value_in_any_case() {
+        assert!(json_format_requested(Some("json")));
+        assert!(json_format_requested(Some("JSON")));
+        assert!(!json_format_requested(Some("pretty")));
+        assert!(!json_format_requested(None));
+    }
+
+    /// netcheck cannot import these constants (it does not link this crate),
+    /// so it repeats the names as literals. Renaming one here without
+    /// netcheck silently sends its getter's logs back to the default log dir,
+    /// and its failure diagnostics come out empty again.
+    #[test]
+    fn netcheck_sets_the_env_vars_this_crate_reads() {
+        assert_eq!(LOG_TO_STDERR_ENV_VAR, "FREENET_LOG_TO_STDERR");
+        assert_eq!(LOG_FORMAT_ENV_VAR, "FREENET_LOG_FORMAT");
+
+        // Bounded to the function that spawns the node, with comment lines
+        // dropped, so a commented-out call or a mention elsewhere in the file
+        // cannot satisfy this.
+        let src = include_str!("../../../netcheck/src/ephemeral.rs");
+        let sig = "pub async fn spawn_ephemeral(";
+        let at = src
+            .find(sig)
+            .expect("spawn_ephemeral not found in crates/netcheck/src/ephemeral.rs");
+        let body = src[at..]
+            .split_once("\n}\n")
+            .expect("could not locate the end of spawn_ephemeral")
+            .0;
+        let ephemeral: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.split_whitespace())
+            .collect();
+        for call in [
+            format!(".env(\"{LOG_TO_STDERR_ENV_VAR}\","),
+            format!(".env(\"{LOG_FORMAT_ENV_VAR}\",\"json\")"),
+        ] {
+            assert!(
+                ephemeral.contains(&call),
+                "spawn_ephemeral in crates/netcheck/src/ephemeral.rs no longer calls \
+                 `{call}` on its node; rename both sides together"
+            );
+        }
     }
 }
 
@@ -1537,10 +1654,9 @@ mod cleanup_tests {
         }
     }
 
-    /// Run only the size pass, by giving the age pass a cutoff nothing
-    /// can be older than.
+    /// Run only the size pass, by skipping the age pass (`cutoff = None`).
     fn size_pass_only(files: Vec<LogFile>, max_bytes: u64) {
-        prune_log_files(files, SystemTime::UNIX_EPOCH, max_bytes);
+        prune_log_files(files, None, max_bytes);
     }
 
     /// Regression for issue #4251: when log volume blows past the
@@ -2359,5 +2475,68 @@ mod cleanup_tests {
         assert!(!oldest.exists(), "oldest file must be pruned by the loop");
         assert!(!middle.exists(), "middle file must be pruned by the loop");
         assert!(live.exists(), "live (newest) file must be preserved");
+    }
+
+    #[test]
+    fn retention_cutoff_does_not_panic_when_clock_is_near_unix_epoch() {
+        use super::{LOG_RETENTION_HOURS, retention_cutoff};
+
+        let retention = Duration::from_secs(LOG_RETENTION_HOURS * 3600);
+        let near_epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+
+        // Must not panic when now < UNIX_EPOCH + retention or when subtraction
+        // underflows SystemTime's minimum representable timestamp.
+        let cutoff = retention_cutoff(near_epoch, retention);
+        assert!(cutoff.is_none_or(|c| c <= SystemTime::UNIX_EPOCH));
+        assert_eq!(
+            retention_cutoff(near_epoch, Duration::MAX),
+            None,
+            "underflowing subtraction must return None without panicking"
+        );
+
+        // Normal clock subtracts retention accurately.
+        let normal = SystemTime::UNIX_EPOCH + retention + Duration::from_secs(1234);
+        assert_eq!(
+            retention_cutoff(normal, retention),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1234))
+        );
+
+        // Passing `None` (underflow) to prune_log_files skips the age pass
+        // even for pre-epoch files while still enforcing the byte cap.
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("freenet.1970-01-01-00.log");
+        let live = dir.path().join("freenet.1970-01-01-01.log");
+        let older_ts = SystemTime::UNIX_EPOCH
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        write_with_mtime(&older, 4096, older_ts);
+        write_with_mtime(&live, 4096, near_epoch);
+
+        let files = vec![
+            LogFile {
+                path: older.clone(),
+                modified: older_ts,
+                size: 4096,
+                family: LogFamily::Main,
+            },
+            LogFile {
+                path: live.clone(),
+                modified: near_epoch,
+                size: 4096,
+                family: LogFamily::Main,
+            },
+        ];
+        // Generous byte cap with `cutoff = None`: age pass must not delete even pre-epoch files.
+        prune_log_files(files.clone(), None, 1024 * 1024);
+        assert!(older.exists());
+        assert!(live.exists());
+
+        // Tight byte cap still prunes the older file when `cutoff = None`.
+        prune_log_files(files, None, 4096);
+        assert!(
+            !older.exists(),
+            "byte-cap pass must still enforce max_bytes"
+        );
+        assert!(live.exists(), "live file must still be spared");
     }
 }

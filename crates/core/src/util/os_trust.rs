@@ -1,17 +1,22 @@
 //! Opt-in trust of the OS certificate store for HTTPS clients.
 //!
 //! The workspace reqwest trusts only the bundled webpki (Mozilla) roots, and
-//! that is deliberate. Update downloads and other fetches whose integrity rests
-//! on TLS must not accept a CA merely because something installed it in the OS
-//! store: release signatures are not yet mandatory (`REQUIRE_RELEASE_SIGNATURE`
-//! in `bin/commands/update.rs`), and OS stores can hold adware or local
-//! development roots whose keys are not private.
+//! that is deliberate. Fetches whose integrity rests solely on TLS must not
+//! accept a CA merely because something installed it in the OS store: OS stores
+//! can hold adware or local development roots whose keys are not private.
 //!
-//! Requests with nothing integrity-critical opt in here, so they also work
-//! behind TLS-intercepting proxies, whose CA the administrator installs in the
-//! OS store. Their contents are then readable by any CA in that store. Today
-//! that is only `freenet service report`; `freenet update` and auto-update
-//! still fail behind such proxies until signatures are mandatory.
+//! Callers opt in here when they need to work behind TLS-intercepting proxies
+//! (whose CA the administrator installs in the OS store) and do not rely on
+//! TLS alone for integrity:
+//!
+//! - `freenet service report`: diagnostic upload with nothing integrity-critical
+//!   in the response.
+//! - `freenet update`, auto-update, and pre-staging (#5815): release integrity
+//!   is authenticated independently of TLS by the mandatory Ed25519 manifest
+//!   signature (`REQUIRE_RELEASE_SIGNATURE = true` in `bin/commands/update.rs`)
+//!   and SHA-256 archive checksums.
+//!
+//! Their traffic is readable by any CA in the OS store.
 
 use std::ffi::OsString;
 

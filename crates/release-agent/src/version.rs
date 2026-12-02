@@ -63,14 +63,56 @@ impl VersionCache {
     }
 }
 
+/// Spawn `program` with `args` bounded by `timeout`, retrying briefly on Linux
+/// `ETXTBSY` (`ExecutableFileBusy`) when a freshly written script/binary fd is
+/// still closing across a concurrent fork.
+async fn spawn_output_with_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, std::io::Error> {
+    let deadline = Instant::now() + timeout;
+    let mut attempt = 0u8;
+    loop {
+        attempt += 1;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timed out",
+            ));
+        }
+        match tokio::time::timeout(remaining, Command::new(program).args(args).output()).await {
+            Ok(Ok(out)) => return Ok(out),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
+                let sleep_for = Duration::from_millis(10)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                if sleep_for.is_zero() {
+                    return Err(e);
+                }
+                tokio::time::sleep(sleep_for).await;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "command timed out",
+                ));
+            }
+        }
+    }
+}
+
 async fn read_version(binary_path: &Path) -> Result<Version> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(binary_path).arg("--version").output(),
-    )
-    .await
-    .context("freenet --version timed out")?
-    .with_context(|| format!("failed to spawn {}", binary_path.display()))?;
+    let output = spawn_output_with_timeout(binary_path, &["--version"], Duration::from_secs(5))
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                anyhow::anyhow!("freenet --version timed out")
+            } else {
+                anyhow::Error::new(e).context(format!("failed to spawn {}", binary_path.display()))
+            }
+        })?;
 
     if !output.status.success() {
         anyhow::bail!(
@@ -237,23 +279,21 @@ async fn query_service_active(systemctl: &Path, service: &str) -> bool {
         format!("{service}.service")
     };
 
-    let output = match tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(systemctl).arg("is-active").arg(&unit).output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            // systemctl missing (non-systemd host) or otherwise unspawnable.
-            tracing::warn!(error = %e, unit, "could not spawn `systemctl is-active`");
-            return false;
-        }
-        Err(_) => {
-            tracing::warn!(unit, "`systemctl is-active` timed out");
-            return false;
-        }
-    };
+    let output =
+        match spawn_output_with_timeout(systemctl, &["is-active", &unit], Duration::from_secs(5))
+            .await
+        {
+            Ok(output) => output,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::warn!(unit, "`systemctl is-active` timed out");
+                return false;
+            }
+            Err(e) => {
+                // systemctl missing (non-systemd host) or otherwise unspawnable.
+                tracing::warn!(error = %e, unit, "could not spawn `systemctl is-active`");
+                return false;
+            }
+        };
 
     // `is-active` prints exactly the active state on stdout (e.g. `active`,
     // `inactive`, `failed`, `activating`). Match `active` precisely so

@@ -42,7 +42,7 @@
 //! second sustained — well above this ceiling.
 //!
 //! [`MIN_BROADCAST_INTERVAL`] defaults to 20ms (≈50/sec) and applies to
-//! the four `BroadcastTo*` opcodes. A broadcast is not a write, it is
+//! the five `BroadcastTo*` opcodes. A broadcast is not a write, it is
 //! the derived fan-out of a write some peer already committed, so its
 //! rate on one pair is a contract's AGGREGATE commit rate rather than
 //! one writer's cadence — see that constant's own doc, which carries the
@@ -233,7 +233,7 @@
 //!   throttle: honest broadcasts were refused, the sender recorded them
 //!   as delivered, and the two peers diverged permanently. Broadcasts
 //!   therefore get their own, still-bounded interval, uniform across the
-//!   four broadcast opcodes so switching opcode gains nothing. The
+//!   five broadcast opcodes so switching opcode gains nothing. The
 //!   sender-side half of the doc's design is still unbuilt, and pacing
 //!   there would reduce these refusals rather than widen the allowance.
 
@@ -242,7 +242,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dashmap::DashMap;
 use freenet_stdlib::prelude::ContractInstanceId;
 use tokio::time::Instant;
 
@@ -414,8 +413,8 @@ pub(crate) const MIN_BROADCAST_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Which budget an inbound UPDATE is charged against.
 ///
-/// The two classes have SEPARATE stamps inside one map entry, so neither
-/// starves the other. That is deliberate: with a single shared stamp, a
+/// The classes have SEPARATE stamps inside one map entry, so none
+/// starves another. That is deliberate: with a single shared stamp, a
 /// pair busy with fan-out would advance it every ~20 ms and a routed
 /// `RequestUpdate` from the same neighbour for the same contract would
 /// essentially never see its 100 ms of quiet — a client write silently
@@ -435,6 +434,14 @@ pub(crate) enum UpdateClass {
     /// [`MIN_BROADCAST_INTERVAL`], UNIFORMLY across all four so switching
     /// broadcast opcode gains nothing.
     Broadcast,
+    /// `PutMsg::ProbeReconcile`: the delta half of a summary-first PUT,
+    /// merged through the same `update_contract` path as an UPDATE
+    /// (ANT-2026-0ILTPRIJ). Charged against [`MIN_UPDATE_INTERVAL`] with
+    /// its OWN stamp: a client's PUT followed within 100 ms by an UPDATE
+    /// of the same contract through the same first hop must not have the
+    /// UPDATE refused, because a refused `RequestUpdate` is fire-and-forget
+    /// and is lost until anti-entropy.
+    Reconcile,
 }
 
 /// The last accepted timestamp per [`UpdateClass`] for one
@@ -450,6 +457,7 @@ pub(crate) enum UpdateClass {
 pub(crate) struct PairStamps {
     request: Option<Instant>,
     broadcast: Option<Instant>,
+    reconcile: Option<Instant>,
     /// The most recent accepted stamp of EITHER class — the entry's
     /// recency for LRU eviction and for the TTL sweep.
     ///
@@ -469,6 +477,7 @@ impl UpdateClass {
         match self {
             UpdateClass::Request => 0,
             UpdateClass::Broadcast => 1,
+            UpdateClass::Reconcile => 2,
         }
     }
 
@@ -477,6 +486,7 @@ impl UpdateClass {
         match self {
             UpdateClass::Request => "request",
             UpdateClass::Broadcast => "broadcast",
+            UpdateClass::Reconcile => "reconcile",
         }
     }
 }
@@ -487,6 +497,7 @@ impl PairStamps {
         let mut stamps = Self {
             request: None,
             broadcast: None,
+            reconcile: None,
             latest: now,
         };
         stamps.set(class, now);
@@ -497,6 +508,7 @@ impl PairStamps {
         match class {
             UpdateClass::Request => self.request,
             UpdateClass::Broadcast => self.broadcast,
+            UpdateClass::Reconcile => self.reconcile,
         }
     }
 
@@ -507,6 +519,7 @@ impl PairStamps {
         match class {
             UpdateClass::Request => self.request = Some(now),
             UpdateClass::Broadcast => self.broadcast = Some(now),
+            UpdateClass::Reconcile => self.reconcile = Some(now),
         }
         self.latest = self.latest.max(now);
     }
@@ -813,7 +826,7 @@ impl RateLimitDecision {
 /// most recent of them for sweeping and eviction. Two `Instant`s and a
 /// copy, so per-entry memory is still tiny.
 pub(crate) struct UpdateRateLimiter {
-    last_accepted: DashMap<(SocketAddr, ContractInstanceId), PairStamps>,
+    last_accepted: crate::util::DecisionDashMap<(SocketAddr, ContractInstanceId), PairStamps>,
     /// Authoritative size counter for capacity enforcement. Held
     /// in sync with `last_accepted.len()` at every stable point
     /// (incremented by successful new-pair inserts in
@@ -892,7 +905,7 @@ pub(crate) struct UpdateRateLimiter {
     /// the diagnosis: a shared slot lets a busy broadcast pair suppress the
     /// line that would have told the operator a client's routed writes are
     /// being refused, which is the more alarming of the two and the rarer.
-    last_rejected_log: [Mutex<Option<Instant>>; 2],
+    last_rejected_log: [Mutex<Option<Instant>>; 3],
 }
 
 impl UpdateRateLimiter {
@@ -973,8 +986,8 @@ impl UpdateRateLimiter {
             new_pair_budget_rejected_total: AtomicU64::new(0),
             new_pair_budget_untracked_total: AtomicU64::new(0),
             last_new_pair_log: Mutex::new(None),
-            last_rejected_log: [Mutex::new(None), Mutex::new(None)],
-            last_accepted: DashMap::new(),
+            last_rejected_log: [Mutex::new(None), Mutex::new(None), Mutex::new(None)],
+            last_accepted: Default::default(),
             size: AtomicUsize::new(0),
             min_interval,
             broadcast_interval,
@@ -1022,7 +1035,7 @@ impl UpdateRateLimiter {
     ) -> RateLimitDecision {
         let now = self.time_source.now();
         // The window this message is measured against. Uniform across the
-        // four broadcast opcodes, so switching opcode gains nothing — see
+        // five broadcast opcodes, so switching opcode gains nothing; see
         // [`UpdateClass`].
         let min_interval = self.interval_for(class);
         let key = (sender, contract);
@@ -1190,7 +1203,7 @@ impl UpdateRateLimiter {
     /// The minimum inter-message interval charged to `class`.
     fn interval_for(&self, class: UpdateClass) -> Duration {
         match class {
-            UpdateClass::Request => self.min_interval,
+            UpdateClass::Request | UpdateClass::Reconcile => self.min_interval,
             UpdateClass::Broadcast => self.broadcast_interval,
         }
     }
@@ -1693,6 +1706,41 @@ mod tests {
         );
     }
 
+    /// ANT-2026-0ILTPRIJ: a PUT's reconcile and a following UPDATE of the same
+    /// contract through the same hop are both admitted with no time between
+    /// them, because the reconcile has its own stamp. A second reconcile inside
+    /// the request interval is refused, and so is a second request.
+    #[test]
+    fn a_reconcile_does_not_spend_the_request_budget() {
+        let (l, ts) = mk_limiter();
+        let (sender, contract) = (mk_sender(1), mk_contract(1));
+
+        assert!(
+            l.check_and_record(sender, contract, UpdateClass::Reconcile)
+                .is_allowed()
+        );
+        assert!(
+            l.check_and_record(sender, contract, UpdateClass::Request)
+                .is_allowed(),
+            "an UPDATE right after the PUT's reconcile must be admitted"
+        );
+        assert!(
+            !l.check_and_record(sender, contract, UpdateClass::Reconcile)
+                .is_allowed(),
+            "a second reconcile inside the interval is refused"
+        );
+        assert!(
+            !l.check_and_record(sender, contract, UpdateClass::Request)
+                .is_allowed()
+        );
+        ts.advance(MIN_UPDATE_INTERVAL);
+        assert!(
+            l.check_and_record(sender, contract, UpdateClass::Reconcile)
+                .is_allowed(),
+            "the reconcile class is charged at the request interval"
+        );
+    }
+
     /// #5510: on a pair that exists but has never carried this class, the first
     /// message of the class is ALLOWED.
     ///
@@ -1895,12 +1943,13 @@ mod tests {
             "UpdateMsg::BroadcastToV2{..}",
             "UpdateMsg::BroadcastToStreaming{..}",
             "UpdateMsg::BroadcastToStreamingV2{..}",
+            "UpdateMsg::BroadcastToDeltaStreaming{..}",
         ] {
             assert_eq!(
                 class_at(opcode),
                 "Broadcast",
                 "broadcast opcode `{opcode}` must be charged to the Broadcast \
-                 class — the four broadcast opcodes MUST share one budget so \
+                 class: the five broadcast opcodes MUST share one budget so \
                  switching between them gains nothing (#5510)"
             );
         }
@@ -1915,6 +1964,22 @@ mod tests {
                 "request opcode `{opcode}` must be charged to the Request class — \
                  a routed client write must not gain the wider fan-out budget \
                  (#5510)"
+            );
+        }
+
+        // Offer control variants (`OfferState`, `OfferResponse`) are handled
+        // before `update_rate_limiter` by `StreamOfferRegistry`'s dedicated
+        // admission guards so they never self-throttle the follow-up stream
+        // within the 20 ms broadcast window or emit spurious `ResyncRequest`s.
+        for opcode in [
+            "UpdateMsg::OfferState{..}",
+            "UpdateMsg::OfferResponse{..}",
+            "UpdateMsg::BroadcastPrune{..}",
+            "UpdateMsg::BroadcastGraft{..}",
+        ] {
+            assert!(
+                body.contains(opcode),
+                "classifier must explicitly match `{opcode}` as unreachable after early dispatch"
             );
         }
 
@@ -1933,8 +1998,8 @@ mod tests {
 
         let variants = body.matches("UpdateMsg::").count();
         assert_eq!(
-            variants, 6,
-            "the classifier must name all six UpdateMsg variants explicitly, found \
+            variants, 11,
+            "the classifier must name all eleven UpdateMsg variants explicitly, found \
              {variants}. Fewer means a variant is being matched by something other \
              than its own name — which is a catch-all however it is spelled"
         );
@@ -1945,9 +2010,9 @@ mod tests {
         // needing to enumerate them.
         let arms = body.matches("=>").count();
         assert_eq!(
-            arms, 2,
-            "expected exactly two arms (Request and Broadcast), found {arms}; a \
-             third arm is a catch-all or an unintended reclassification"
+            arms, 3,
+            "expected exactly three arms (Request, Broadcast, and early-returned Offer control), \
+             found {arms}; an extra arm is a catch-all or an unintended reclassification"
         );
         for (i, _) in body.match_indices("=>") {
             let preceding = &body[..i];
@@ -3307,6 +3372,11 @@ mod tests {
             // but the guard had stopped guarding.
             "UpdateMsg::BroadcastToV2 {",
             "UpdateMsg::BroadcastToStreamingV2 {",
+            "UpdateMsg::OfferState {",
+            "UpdateMsg::OfferResponse {",
+            "UpdateMsg::BroadcastPrune {",
+            "UpdateMsg::BroadcastGraft {",
+            "UpdateMsg::BroadcastToDeltaStreaming {",
         ] {
             assert!(
                 block.contains(variant),

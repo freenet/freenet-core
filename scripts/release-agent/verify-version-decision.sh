@@ -151,3 +151,94 @@ stability_confirmed() {
         echo "keep-polling"
     fi
 }
+
+# Pure bash strict semver `<` comparison for X.Y.Z release versions.
+# Returns 0 iff both arguments match X.Y.Z and a < b.
+semver_lt() {
+    local a="$1" b="$2"
+    if [[ ! "$a" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ ! "$b" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        return 1
+    fi
+    local a_maj a_min a_pat b_maj b_min b_pat
+    IFS='.' read -r a_maj a_min a_pat <<< "$a"
+    IFS='.' read -r b_maj b_min b_pat <<< "$b"
+    if (( 10#$a_maj != 10#$b_maj )); then
+        (( 10#$a_maj < 10#$b_maj ))
+        return
+    fi
+    if (( 10#$a_min != 10#$b_min )); then
+        (( 10#$a_min < 10#$b_min ))
+        return
+    fi
+    (( 10#$a_pat < 10#$b_pat ))
+}
+
+# Decision logic for gateway-update.yml's "Verify GitHub release exists and is
+# latest" poll. GitHub's /releases/latest endpoint can lag 39-52s behind
+# release.published.
+#
+# Usage:
+#   decision=$(latest_release_decision "$LATEST" "$TARGET")
+#
+# Echoes one token on stdout:
+#   match  LATEST equals TARGET; proceed with rollout.
+#   wait   LATEST is empty/unparseable (transient API failure) or strictly older
+#          than TARGET (propagation lag); keep polling until deadline.
+#   older  TARGET is strictly older than LATEST; waiting cannot help, fail fast.
+latest_release_decision() {
+    local latest="${1#v}" target="${2#v}"
+    if [[ -n "$target" && "$latest" == "$target" ]]; then
+        echo "match"
+        return 0
+    fi
+    if semver_lt "$target" "$latest"; then
+        echo "older"
+    else
+        echo "wait"
+    fi
+}
+
+# Decision logic for gateway-update.yml's "Sign and POST /update" step.
+#
+# Usage:
+#   decision=$(update_post_decision "$HTTP_STATUS" "$RESPONSE_BODY" "$TARGET")
+#
+# Echoes one token on stdout:
+#   accepted      HTTP 200 or 202.
+#   in-flight     HTTP 409 (update already running on gateway).
+#   rate-limited  HTTP 429 (recent update already in effect).
+#   retry         transient gateway/GitHub error (000, 502, 503, 504), or HTTP
+#                 403 where release-agent reports a stale GitHub latest strictly
+#                 older than TARGET (CDN propagation lag).
+#   fail          permanent rejection (400, 401, downgrade 403, or 403 where
+#                 GitHub latest is already newer than TARGET).
+update_post_decision() {
+    local status="$1" body="$2" target="${3#v}"
+    case "$status" in
+        200|202)
+            echo "accepted"
+            ;;
+        409)
+            echo "in-flight"
+            ;;
+        429)
+            echo "rate-limited"
+            ;;
+        000|502|503|504)
+            echo "retry"
+            ;;
+        403)
+            if [[ "$body" =~ does\ not\ match\ GitHub\ latest\ v?([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$) ]]; then
+                local seen_latest="${BASH_REMATCH[1]}"
+                if semver_lt "$seen_latest" "$target"; then
+                    echo "retry"
+                    return 0
+                fi
+            fi
+            echo "fail"
+            ;;
+        *)
+            echo "fail"
+            ;;
+    esac
+}

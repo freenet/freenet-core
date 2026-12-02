@@ -9,13 +9,20 @@
 //! the post-merge propagation helpers survive here because the
 //! drivers consume them.
 
+pub(crate) mod broadcast_tree;
+pub(crate) mod inline_leg_fault_injection;
 pub(crate) mod op_ctx_task;
 pub(crate) mod pending_broadcast;
 pub(crate) mod propagation_stats;
+pub(crate) mod recent_requests;
+pub(crate) mod stream_offer;
+pub(crate) mod verify_soon;
 
 use freenet_stdlib::prelude::*;
 
-pub(crate) use self::messages::{BroadcastStreamingPayload, UpdateMsg, UpdateStreamingPayload};
+pub(crate) use self::messages::{
+    BroadcastStreamingPayload, BroadcastStreamingPayloadRef, UpdateMsg, UpdateStreamingPayload,
+};
 use super::OpError;
 use crate::contract::{ContractHandlerEvent, ExecutorError, StoreResponse};
 use crate::message::{NodeEvent, Transaction};
@@ -33,6 +40,13 @@ use tokio::time::Instant;
 /// When the same delta/state is broadcast to us by multiple peers (which is
 /// expected in the gossip topology), we skip the expensive WASM merge call
 /// for duplicates. Uses ahash for fast hashing of payload bytes.
+///
+/// Kept alongside [`crate::ring::applied_payloads`], which remembers payloads
+/// already merged into the current state with no time limit. The two differ in
+/// when they learn a payload: this cache inserts BEFORE the merge, so it also
+/// drops copies that arrive while the first copy is still queued for or inside
+/// the merge; the applied-payload record learns a payload only after its merge
+/// commits. The receive drivers check this cache first.
 pub(crate) struct BroadcastDedupCache {
     /// Per-contract dedup entries, newest at back.
     entries: DashMap<ContractKey, VecDeque<DedupEntry>>,
@@ -575,7 +589,10 @@ impl OpManager {
                 // per-miss log to DEBUG (mirroring the interest arm below); the
                 // aggregate counter (proximity_resolve_failed) still feeds the
                 // summary log.
+                let dropped_contracts = self.neighbor_hosting.contracts_for_peer(&pub_key);
                 self.neighbor_hosting.on_peer_disconnected(&pub_key);
+                self.broadcast_tree
+                    .on_peer_disconnected(self, &pub_key, &dropped_contracts);
                 tracing::debug!(
                     contract = %format!("{:.8}", key),
                     proximity_neighbor = %pub_key,
@@ -767,6 +784,24 @@ pub(crate) fn log_broadcast_to_streaming_failure(
     !err.is_contract_exec_rejection() && !err.is_contract_queue_full()
 }
 
+/// Route `Priority::NetworkRelay` events through `notify_contract_handler_relay`
+/// (`RELAY_HANDLER_TIMEOUT` = `OPERATION_TTL`, with `sim_overload` support) so a
+/// stalled contract handler cannot pin relay driver permits for the 300 s
+/// default timeout; other priorities use `notify_contract_handler_prioritized`.
+async fn notify_contract_handler_for_priority(
+    op_manager: &OpManager,
+    event: ContractHandlerEvent,
+    priority: crate::contract::Priority,
+) -> Result<ContractHandlerEvent, crate::contract::ContractError> {
+    if priority == crate::contract::Priority::NetworkRelay {
+        op_manager.notify_contract_handler_relay(event).await
+    } else {
+        op_manager
+            .notify_contract_handler_prioritized(event, priority)
+            .await
+    }
+}
+
 /// Fetch the contract's REAL `summarize_state` output for `key`, falling back
 /// to an EMPTY summary when the summarize is unavailable (missing state,
 /// saturated executor queue, WASM failure).
@@ -799,12 +834,12 @@ async fn contract_summary_or_empty(
     key: ContractKey,
     priority: crate::contract::Priority,
 ) -> StateSummary<'static> {
-    match op_manager
-        .notify_contract_handler_prioritized(
-            ContractHandlerEvent::GetSummaryQuery { key },
-            priority,
-        )
-        .await
+    match notify_contract_handler_for_priority(
+        op_manager,
+        ContractHandlerEvent::GetSummaryQuery { key },
+        priority,
+    )
+    .await
     {
         Ok(ContractHandlerEvent::GetSummaryResponse {
             summary: Ok(summary),
@@ -880,15 +915,15 @@ pub(crate) async fn update_contract(
         covered,
     );
 
-    let previous_state = match op_manager
-        .notify_contract_handler_prioritized(
-            ContractHandlerEvent::GetQuery {
-                instance_id: *key.id(),
-                return_contract_code: false,
-            },
-            priority,
-        )
-        .await
+    let previous_state = match notify_contract_handler_for_priority(
+        op_manager,
+        ContractHandlerEvent::GetQuery {
+            instance_id: *key.id(),
+            return_contract_code: false,
+        },
+        priority,
+    )
+    .await
     {
         Ok(ContractHandlerEvent::GetResponse {
             response: Ok(StoreResponse { state, .. }),
@@ -904,16 +939,16 @@ pub(crate) async fn update_contract(
         }
     };
 
-    match op_manager
-        .notify_contract_handler_prioritized(
-            ContractHandlerEvent::UpdateQuery {
-                key,
-                data: update_data.clone(),
-                related_contracts,
-            },
-            priority,
-        )
-        .await
+    match notify_contract_handler_for_priority(
+        op_manager,
+        ContractHandlerEvent::UpdateQuery {
+            key,
+            data: update_data.clone(),
+            related_contracts,
+        },
+        priority,
+    )
+    .await
     {
         Ok(ContractHandlerEvent::UpdateResponse {
             new_value: Ok(new_val),
@@ -932,6 +967,19 @@ pub(crate) async fn update_contract(
             // causes the executor to emit a fan-out, modulo the residuals
             // enumerated there.
             op_manager.payload_mix.record_apply(origin, state_changed);
+            if state_changed && origin == crate::node::ApplyOrigin::ClientLocal {
+                // #6143: a client update that changed state emitted a
+                // fan-out. Read against `sent_*` in the summary, it shows
+                // whether this node's own updates are leaving it.
+                propagation_stats::record_propagation_event(
+                    op_manager,
+                    key.id(),
+                    propagation_stats::PropagationEvent::ClientOriginated,
+                );
+                // #6143: check a few seconds from now that the fan-out
+                // targets really hold this write (`verify_soon`).
+                verify_soon::note_originated(op_manager, key);
+            }
             if state_changed {
                 // A `BroadcastStateChange` was emitted for this write, so hand
                 // the coverage to it. Otherwise the guard's drop clears it —
@@ -992,47 +1040,49 @@ pub(crate) async fn update_contract(
                     // Try to fetch current state from store (same priority as
                     // the rest of this update — keep the ClientLocal lane for a
                     // client UPDATE that CRDT-merges to no change; #4534).
-                    let fetched_state = op_manager
-                        .notify_contract_handler_prioritized(
-                            ContractHandlerEvent::GetQuery {
-                                instance_id: *key.id(),
-                                return_contract_code: false,
-                            },
-                            priority,
-                        )
-                        .await
-                        .ok()
-                        .and_then(|event| match event {
-                            ContractHandlerEvent::GetResponse {
-                                response: Ok(StoreResponse { state, .. }),
-                                ..
-                            } => state,
-                            ContractHandlerEvent::DelegateRequest { .. }
-                            | ContractHandlerEvent::DelegateResponse(_)
-                            | ContractHandlerEvent::ExportUserSecrets { .. }
-                            | ContractHandlerEvent::ExportUserSecretsResponse(_)
-                            | ContractHandlerEvent::ImportSecrets { .. }
-                            | ContractHandlerEvent::ImportSecretsResponse(_)
-                            | ContractHandlerEvent::PutQuery { .. }
-                            | ContractHandlerEvent::PutResponse { .. }
-                            | ContractHandlerEvent::GetQuery { .. }
-                            | ContractHandlerEvent::GetResponse { .. }
-                            | ContractHandlerEvent::UpdateQuery { .. }
-                            | ContractHandlerEvent::UpdateResponse { .. }
-                            | ContractHandlerEvent::UpdateNoChange { .. }
-                            | ContractHandlerEvent::RegisterSubscriberListener { .. }
-                            | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
-                            | ContractHandlerEvent::QuerySubscriptions { .. }
-                            | ContractHandlerEvent::QuerySubscriptionsResponse
-                            | ContractHandlerEvent::GetSummaryQuery { .. }
-                            | ContractHandlerEvent::GetSummaryResponse { .. }
-                            | ContractHandlerEvent::GetDeltaQuery { .. }
-                            | ContractHandlerEvent::GetDeltaResponse { .. }
-                            | ContractHandlerEvent::GetStateAndSummaryQuery { .. }
-                            | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
-                            | ContractHandlerEvent::ClientDisconnect { .. }
-                            | ContractHandlerEvent::EvictContract { .. } => None,
-                        });
+                    let fetched_state = notify_contract_handler_for_priority(
+                        op_manager,
+                        ContractHandlerEvent::GetQuery {
+                            instance_id: *key.id(),
+                            return_contract_code: false,
+                        },
+                        priority,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|event| match event {
+                        ContractHandlerEvent::GetResponse {
+                            response: Ok(StoreResponse { state, .. }),
+                            ..
+                        } => state,
+                        ContractHandlerEvent::DelegateRequest { .. }
+                        | ContractHandlerEvent::DelegateResponse(_)
+                        | ContractHandlerEvent::ExportUserSecrets { .. }
+                        | ContractHandlerEvent::ExportUserSecretsResponse(_)
+                        | ContractHandlerEvent::ImportSecrets { .. }
+                        | ContractHandlerEvent::ImportSecretsResponse(_)
+                        | ContractHandlerEvent::PutQuery { .. }
+                        | ContractHandlerEvent::PutResponse { .. }
+                        | ContractHandlerEvent::GetQuery { .. }
+                        | ContractHandlerEvent::GetResponse { .. }
+                        | ContractHandlerEvent::UpdateQuery { .. }
+                        | ContractHandlerEvent::UpdateResponse { .. }
+                        | ContractHandlerEvent::UpdateNoChange { .. }
+                        | ContractHandlerEvent::RegisterSubscriberListener { .. }
+                        | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+                        | ContractHandlerEvent::QuerySubscriptions { .. }
+                        | ContractHandlerEvent::QuerySubscriptionsResponse
+                        | ContractHandlerEvent::GetSummaryQuery { .. }
+                        | ContractHandlerEvent::GetSummaryResponse { .. }
+                        | ContractHandlerEvent::GetDeltaQuery { .. }
+                        | ContractHandlerEvent::GetDeltaResponse { .. }
+                        | ContractHandlerEvent::GetStateAndSummaryQuery { .. }
+                        | ContractHandlerEvent::GetStateAndSummaryResponse { .. }
+                        | ContractHandlerEvent::ClientDisconnect { .. }
+                        | ContractHandlerEvent::EvictContract { .. }
+                        | ContractHandlerEvent::FetchCodeByHash { .. }
+                        | ContractHandlerEvent::FetchCodeByHashResponse { .. } => None,
+                    });
 
                     match fetched_state {
                         Some(state) => state,
@@ -1631,6 +1681,18 @@ mod messages {
         pub sender_summary_bytes: Vec<u8>,
     }
 
+    /// The sender's borrowed form of [`BroadcastStreamingPayload`].
+    ///
+    /// Serializes to the same bytes (serde writes a `&[u8]` and a `Vec<u8>` the
+    /// same way), so a sender can serialize from a state it shares with other
+    /// broadcast legs without first copying it into a `Vec`. Pinned by
+    /// `broadcast_streaming_payload_ref_serializes_like_the_owned_payload`.
+    #[derive(Serialize)]
+    pub(crate) struct BroadcastStreamingPayloadRef<'a> {
+        pub state_bytes: &'a [u8],
+        pub sender_summary_bytes: &'a [u8],
+    }
+
     #[derive(Debug, Serialize, Deserialize, Clone)]
     /// Update operation messages.
     ///
@@ -1744,6 +1806,56 @@ mod messages {
             total_size: u64,
             covered: crate::ring::broadcast_coverage::CoveredPeers,
         },
+
+        /// Compact pre-send offer (`IHAVE`) sent before a non-forced full-state
+        /// broadcast (`>= OFFER_STATE_MIN_SIZE` (8 KiB) or `> streaming_threshold`)
+        /// to a peer at or above [`crate::node::HASH_BEFORE_STREAM_MIN_VERSION`].
+        ///
+        /// Carries no originator target list (preserving the #5147 security
+        /// rule that only payload-bearing broadcast variants carry one).
+        OfferState {
+            id: Transaction,
+            key: ContractKey,
+            /// `blake3` digest of the offered full state bytes.
+            state_hash: [u8; 32],
+            /// Uncompressed full state size in bytes.
+            total_size: u64,
+        },
+
+        /// Receiver's response to [`Self::OfferState`]. Gated by
+        /// [`crate::node::HASH_BEFORE_STREAM_MIN_VERSION`].
+        OfferResponse {
+            id: Transaction,
+            key: ContractKey,
+            decision: crate::operations::update::stream_offer::OfferDecision,
+        },
+
+        /// Plumtree receiver-initiated edge demotion (`PRUNE`): asks the sender
+        /// to move this receiver from eager push to delayed `OfferState` lazy
+        /// offers for `key`. Gated by [`crate::node::PLUMTREE_MIN_VERSION`].
+        BroadcastPrune { id: Transaction, key: ContractKey },
+
+        /// Plumtree receiver-initiated edge promotion (`GRAFT`): asks the
+        /// sender to move this receiver back to eager push for `key` (e.g.
+        /// after losing its remaining eager parent on disconnect or
+        /// retraction). Gated by [`crate::node::PLUMTREE_MIN_VERSION`].
+        BroadcastGraft { id: Transaction, key: ContractKey },
+
+        /// Streaming variant of `BroadcastToV2` for large broadcast deltas
+        /// (`> streaming_threshold`, strictly smaller than the full state).
+        ///
+        /// The separate stream carries [`BroadcastStreamingPayload`] with the
+        /// delta bytes in `state_bytes` and the sender's current summary in
+        /// `sender_summary_bytes`. Gated per recipient by
+        /// [`crate::node::STREAM_DELTA_MIN_VERSION`]; pre-floor peers keep
+        /// receiving full-state streams (`BroadcastToStreaming[V2]`).
+        BroadcastToDeltaStreaming {
+            id: Transaction,
+            stream_id: StreamId,
+            key: ContractKey,
+            total_size: u64,
+            covered: crate::ring::broadcast_coverage::CoveredPeers,
+        },
     }
 
     impl InnerMessage for UpdateMsg {
@@ -1754,7 +1866,12 @@ mod messages {
                 | UpdateMsg::RequestUpdateStreaming { id, .. }
                 | UpdateMsg::BroadcastToStreaming { id, .. }
                 | UpdateMsg::BroadcastToV2 { id, .. }
-                | UpdateMsg::BroadcastToStreamingV2 { id, .. } => id,
+                | UpdateMsg::BroadcastToStreamingV2 { id, .. }
+                | UpdateMsg::OfferState { id, .. }
+                | UpdateMsg::OfferResponse { id, .. }
+                | UpdateMsg::BroadcastPrune { id, .. }
+                | UpdateMsg::BroadcastGraft { id, .. }
+                | UpdateMsg::BroadcastToDeltaStreaming { id, .. } => id,
             }
         }
 
@@ -1765,7 +1882,14 @@ mod messages {
                 | UpdateMsg::RequestUpdateStreaming { key, .. }
                 | UpdateMsg::BroadcastToStreaming { key, .. }
                 | UpdateMsg::BroadcastToV2 { key, .. }
-                | UpdateMsg::BroadcastToStreamingV2 { key, .. } => Some(Location::from(key.id())),
+                | UpdateMsg::BroadcastToStreamingV2 { key, .. }
+                | UpdateMsg::OfferState { key, .. }
+                | UpdateMsg::OfferResponse { key, .. }
+                | UpdateMsg::BroadcastPrune { key, .. }
+                | UpdateMsg::BroadcastGraft { key, .. }
+                | UpdateMsg::BroadcastToDeltaStreaming { key, .. } => {
+                    Some(Location::from(key.id()))
+                }
             }
         }
     }
@@ -1796,6 +1920,26 @@ mod messages {
                         covered.len()
                     )
                 }
+                UpdateMsg::OfferState { id, total_size, .. } => {
+                    write!(f, "OfferState(id: {id}, total_size: {total_size})")
+                }
+                UpdateMsg::OfferResponse { id, decision, .. } => {
+                    write!(f, "OfferResponse(id: {id}, decision: {decision:?})")
+                }
+                UpdateMsg::BroadcastPrune { id, .. } => write!(f, "BroadcastPrune(id: {id})"),
+                UpdateMsg::BroadcastGraft { id, .. } => write!(f, "BroadcastGraft(id: {id})"),
+                UpdateMsg::BroadcastToDeltaStreaming {
+                    id,
+                    stream_id,
+                    covered,
+                    ..
+                } => {
+                    write!(
+                        f,
+                        "BroadcastToDeltaStreaming(id: {id}, stream: {stream_id}, covered: {})",
+                        covered.len()
+                    )
+                }
             }
         }
     }
@@ -1806,6 +1950,35 @@ mod messages {
 mod tests {
     use super::*;
     use crate::operations::test_utils::make_contract_key;
+
+    /// The borrowed payload a broadcast sender serializes must decode as the
+    /// owned payload a receiver deserializes, byte for byte, including the
+    /// empty summary a sender without one sends.
+    #[test]
+    fn broadcast_streaming_payload_ref_serializes_like_the_owned_payload() {
+        for (state, summary) in [
+            (vec![1u8, 2, 3, 250], vec![9u8, 8]),
+            (vec![0u8; 70_000], Vec::new()),
+            (Vec::new(), Vec::new()),
+        ] {
+            let borrowed = bincode::serialize(&BroadcastStreamingPayloadRef {
+                state_bytes: &state,
+                sender_summary_bytes: &summary,
+            })
+            .unwrap();
+            let owned = bincode::serialize(&BroadcastStreamingPayload {
+                state_bytes: state.clone(),
+                sender_summary_bytes: summary.clone(),
+            })
+            .unwrap();
+            assert_eq!(borrowed, owned);
+            let decoded: BroadcastStreamingPayload = bincode::deserialize(&borrowed).unwrap();
+            assert_eq!(
+                (decoded.state_bytes, decoded.sender_summary_bytes),
+                (state, summary)
+            );
+        }
+    }
 
     /// Wire-compatibility guard for #5147, in two independent halves.
     ///
@@ -1841,10 +2014,16 @@ mod tests {
                 UpdateMsg::BroadcastToStreaming { .. } => 3,
                 UpdateMsg::BroadcastToV2 { .. } => 4,
                 UpdateMsg::BroadcastToStreamingV2 { .. } => 5,
+                UpdateMsg::OfferState { .. } => 6,
+                UpdateMsg::OfferResponse { .. } => 7,
+                UpdateMsg::BroadcastPrune { .. } => 8,
+                UpdateMsg::BroadcastGraft { .. } => 9,
+                UpdateMsg::BroadcastToDeltaStreaming { .. } => 10,
             }
         }
 
-        use crate::message::DeltaOrFullState;
+        use crate::message::{DeltaOrFullState, InnerMessage};
+        use crate::operations::update::stream_offer::OfferDecision;
         use crate::ring::broadcast_coverage::CoveredPeers;
         use crate::transport::StreamId;
 
@@ -1855,7 +2034,7 @@ mod tests {
 
         let id = Transaction::new::<UpdateMsg>();
         let key = make_contract_key(1);
-        let expected: [(u32, UpdateMsg); 6] = [
+        let expected: [(u32, UpdateMsg); 11] = [
             (
                 0,
                 UpdateMsg::RequestUpdate {
@@ -1912,15 +2091,53 @@ mod tests {
                     covered: CoveredPeers::empty(),
                 },
             ),
+            (
+                6,
+                UpdateMsg::OfferState {
+                    id,
+                    key,
+                    state_hash: [0xAB; 32],
+                    total_size: 65_536,
+                },
+            ),
+            (
+                7,
+                UpdateMsg::OfferResponse {
+                    id,
+                    key,
+                    decision: OfferDecision::AlreadyHave,
+                },
+            ),
+            (8, UpdateMsg::BroadcastPrune { id, key }),
+            (9, UpdateMsg::BroadcastGraft { id, key }),
+            (
+                10,
+                UpdateMsg::BroadcastToDeltaStreaming {
+                    id,
+                    stream_id: StreamId::next(),
+                    key,
+                    total_size: 1,
+                    covered: CoveredPeers::empty(),
+                },
+            ),
         ];
 
         for (index, msg) in &expected {
+            let bytes = bincode::serialize(msg).expect("serialize UpdateMsg");
             assert_eq!(
-                variant_index(msg),
+                u32::from_le_bytes(bytes[..4].try_into().expect("variant index prefix")),
                 *index,
                 "UpdateMsg variant indices are wire-visible and MUST NOT move; \
                  the V2 variants have to stay appended at the end"
             );
+            let decoded: UpdateMsg = bincode::deserialize(&bytes).expect("deserialize UpdateMsg");
+            assert_eq!(
+                variant_index(&decoded),
+                *index,
+                "round-tripped UpdateMsg must preserve discriminant {index}"
+            );
+            assert_eq!(decoded.id(), msg.id());
+            assert_eq!(decoded.requested_location(), msg.requested_location());
         }
     }
 
@@ -2033,7 +2250,11 @@ mod tests {
 
         assert_eq!(
             carriers,
-            vec!["BroadcastToV2", "BroadcastToStreamingV2"],
+            vec![
+                "BroadcastToV2",
+                "BroadcastToStreamingV2",
+                "BroadcastToDeltaStreaming",
+            ],
             "ONLY the payload-bearing broadcast variants may carry a `covered:` \
              target list (#5147). A list on a control message would let any \
              relayer fabricate an everyone-is-covered claim and suppress \
@@ -2697,6 +2918,37 @@ mod tests {
         StateSummary<'static>,
         Box<dyn std::any::Any>,
     ) {
+        let reply = if update_changes_state {
+            StandInUpdateReply::Changed
+        } else {
+            StandInUpdateReply::NoChange
+        };
+        build_summary_test_node_with(id, summary_ok, reply).await
+    }
+
+    /// How `build_summary_test_node_with`'s stand-in answers an `UpdateQuery`.
+    #[derive(Clone, Copy)]
+    enum StandInUpdateReply {
+        /// `UpdateResponse { state_changed: true }`.
+        Changed,
+        /// `UpdateNoChange`.
+        NoChange,
+        /// `UpdateResponse { new_value: Ok, state_changed: false }`: the
+        /// executor's `CurrentWon` reply, where the merge kept our state.
+        CurrentWon,
+    }
+
+    /// [`build_summary_test_node`] with the stand-in's update reply chosen.
+    async fn build_summary_test_node_with(
+        id: &str,
+        summary_ok: bool,
+        update_reply: StandInUpdateReply,
+    ) -> (
+        std::sync::Arc<OpManager>,
+        WrappedState,
+        StateSummary<'static>,
+        Box<dyn std::any::Any>,
+    ) {
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
@@ -2751,19 +3003,22 @@ mod tests {
                             },
                         }
                     }
-                    ContractHandlerEvent::UpdateQuery { key, .. } => {
-                        if update_changes_state {
-                            ContractHandlerEvent::UpdateResponse {
-                                new_value: Ok(handler_state.clone()),
-                                state_changed: true,
-                            }
-                        } else {
-                            // The merged-to-no-change reply. `update_contract`
-                            // answers this by re-fetching state via GetQuery,
-                            // which this stand-in already serves.
+                    ContractHandlerEvent::UpdateQuery { key, .. } => match update_reply {
+                        StandInUpdateReply::Changed => ContractHandlerEvent::UpdateResponse {
+                            new_value: Ok(handler_state.clone()),
+                            state_changed: true,
+                        },
+                        // The merged-to-no-change reply. `update_contract`
+                        // answers this by re-fetching state via GetQuery,
+                        // which this stand-in already serves.
+                        StandInUpdateReply::NoChange => {
                             ContractHandlerEvent::UpdateNoChange { key }
                         }
-                    }
+                        StandInUpdateReply::CurrentWon => ContractHandlerEvent::UpdateResponse {
+                            new_value: Ok(handler_state.clone()),
+                            state_changed: false,
+                        },
+                    },
                     other => panic!("unexpected handler event: {other:?}"),
                 };
                 if ch_channel.send_to_sender(id, response).await.is_err() {
@@ -2887,6 +3142,18 @@ mod tests {
             .expect("update must succeed");
             let after = op_manager.payload_mix.applies_snapshot();
 
+            // #6143: only a CLIENT apply that changed state counts as
+            // `client_originated`.
+            let originated = op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(propagation_stats::PropagationEvent::ClientOriginated);
+            assert_eq!(
+                originated, 1,
+                "{origin:?}: the client apply counts once and the relay apply \
+                 after it adds nothing"
+            );
+
             assert_eq!(
                 after[arm][CHANGED],
                 before[arm][CHANGED] + 1,
@@ -2932,6 +3199,43 @@ mod tests {
             after[RELAY][CHANGED], before[RELAY][CHANGED],
             "a no-op merge emits no broadcast, so it must NOT be counted as \
              changed — that slot is the fan-out multiplier's denominator"
+        );
+
+        // #6143: a CLIENT apply whose merge kept our state (`UpdateResponse`
+        // with `state_changed: false`, the executor's `CurrentWon`) emitted no
+        // fan-out, so it is not an origination: counting it would make
+        // `client_originated` promise sends that were never owed. (`UpdateNoChange`,
+        // the stand-in above, never reaches the counting branch at all.)
+        let (op_manager, _state, _summary, _guard) = build_summary_test_node_with(
+            "update-applies-6143-current-won",
+            true,
+            StandInUpdateReply::CurrentWon,
+        )
+        .await;
+        let execution = update_contract(
+            &op_manager,
+            key,
+            UpdateData::Delta(StateDelta::from(vec![1u8, 2, 3])),
+            RelatedContracts::default(),
+            crate::contract::Priority::ClientLocal,
+            ApplyOrigin::ClientLocal,
+            BroadcastOrigin::local(),
+        )
+        .await
+        .expect("a merge that kept our state is still a successful apply");
+        assert!(!execution.changed, "premise: the state did not change");
+        assert_eq!(
+            op_manager.payload_mix.applies_snapshot()[CLIENT][UNCHANGED],
+            1,
+            "premise: counted as an unchanged client apply"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(propagation_stats::PropagationEvent::ClientOriginated),
+            0,
+            "an unchanged client apply is not an origination"
         );
     }
 
@@ -3831,6 +4135,43 @@ mod tests {
              contract must not emit standalone summary notifications either — \
              ungated, this path also pays an unbounded WASM summarize for \
              every phantom contract, the #4473 storm the gate exists to stop"
+        );
+    }
+
+    /// Pin: `update_contract` and `contract_summary_or_empty` must route
+    /// `Priority::NetworkRelay` through `notify_contract_handler_relay`
+    /// (`RELAY_HANDLER_TIMEOUT` = 60 s) rather than the 300 s prioritized wait.
+    #[test]
+    fn update_contract_uses_relay_handler_timeout_for_network_relay() {
+        let src = include_str!("update.rs");
+        let cutoff = src.find("\n#[cfg(test)]").expect("test cutoff");
+        let prod = &src[..cutoff];
+        assert!(
+            prod.contains("async fn notify_contract_handler_for_priority(")
+                && prod.contains("op_manager.notify_contract_handler_relay(event).await"),
+            "update.rs must route Priority::NetworkRelay through notify_contract_handler_relay"
+        );
+        let cs_start = prod
+            .find("async fn contract_summary_or_empty(")
+            .expect("contract_summary_or_empty");
+        let uc_start = prod
+            .find("pub(crate) async fn update_contract(")
+            .expect("update_contract");
+        let cs_body = &prod[cs_start..uc_start];
+        assert!(
+            cs_body.contains("notify_contract_handler_for_priority(")
+                && !cs_body.contains("notify_contract_handler_prioritized("),
+            "contract_summary_or_empty must route through notify_contract_handler_for_priority"
+        );
+        let uc_end = prod[uc_start..]
+            .find("\n/// Send proactive summary notifications")
+            .expect("anchor after update_contract")
+            + uc_start;
+        let uc_body = &prod[uc_start..uc_end];
+        assert!(
+            uc_body.contains("notify_contract_handler_for_priority(")
+                && !uc_body.contains("notify_contract_handler_prioritized("),
+            "update_contract must route all contract-handler calls through notify_contract_handler_for_priority"
         );
     }
 }

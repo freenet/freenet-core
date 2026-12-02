@@ -329,7 +329,10 @@ pub(crate) struct NetworkEfficiencyV1 {
     /// events that reached the worker: channel-full drops before it are
     /// `tel[2]`, not per type. The admitted column does not reconcile with
     /// `tel[4] + tel[15]` alone: the `router_snapshot` row also counts the
-    /// snapshots carrying this block, whose admissions are `eff[3]`. A `Vec` only
+    /// snapshots carrying this block, whose admissions are `eff[3]`. Collector-
+    /// discarded types (`ignored`, `transfer_started`) are peer-prefiltered
+    /// before enqueue and therefore remain `[0, 0]` while keeping their
+    /// append-only row indices stable. A `Vec` only
     /// because serde does not implement arrays longer than 32. Added so the
     /// mix of event types a node offers, and which ones the cap drops, can be
     /// measured instead of inferred from the aggregate `tel` counts.
@@ -437,6 +440,16 @@ pub(crate) struct NetworkEfficiencyV1 {
     /// so the series is monotonically non-increasing and reads as "of the
     /// streaks that got to 1, how many got to 32".
     pub futile_ladder: [u64; crate::ring::futile_repair::LADDER_LEN],
+    /// Received payloads skipped because this node had already merged them
+    /// into its current state (`crate::ring::applied_payloads`): delta count,
+    /// full-state count, delta bytes, full-state bytes. Not included in
+    /// `recv_tn`/`recv_tb`. Added without bumping `v`: an older node simply
+    /// does not send the field. Kept LAST so positional bincode decoding of the
+    /// fields before it is unchanged; a buffered pre-upgrade record lacks it
+    /// and is skipped once, as `RouterSnapshotInfo::network_efficiency_v1`
+    /// documents.
+    #[serde(default)]
+    pub recv_ap: [u64; 4],
 }
 
 /// Periodic snapshot of the router model state for telemetry.
@@ -545,6 +558,11 @@ pub(crate) struct RouterSnapshotInfo {
     pub delegate_module_cache_total_bytes: Option<u64>,
     pub delegate_module_cache_budget_bytes: Option<u64>,
     pub delegate_module_cache_evictions_total: Option<u64>,
+    /// Counters and log2 histograms of the compile path (verdicts, worker wall,
+    /// CPU and memory, slot wait, accepted-set hits). Aggregates only: no code
+    /// hashes, no peer or contract identifiers, sizes in log2 buckets.
+    #[serde(default)]
+    pub compile: Option<crate::wasm_runtime::CompileTelemetry>,
     /// Capability-relative hosting-budget gauges (#4642 A2), populated by `Ring`
     /// from the `HostingManager` on the snapshot cadence. `hosting_budget_bytes`
     /// is the RAM-scaled default (or operator override); `hosting_current_bytes`
@@ -751,6 +769,26 @@ pub(crate) struct RouterSnapshotInfo {
     /// populated them.
     pub hosting_retractions_emitted: Option<u64>,
     pub hosting_retractions_dropped: Option<u64>,
+    /// Delegate lane refusals (full intake), caught run panics, lane task
+    /// deaths (permanent fallback to the loop) and dropped inter-delegate
+    /// messages (`network_status::delegate_lane_counts`). Monotonic lifetime
+    /// totals; `None` until the ring's snapshot task has populated them.
+    pub delegate_lane_requests_refused: Option<u64>,
+    pub delegate_lane_panics: Option<u64>,
+    pub delegate_lane_deaths: Option<u64>,
+    pub inter_delegate_messages_dropped: Option<u64>,
+    /// Client delegate requests the delegate lane ran itself, and those it
+    /// forwarded to the contract loop, by reason
+    /// (`contract::delegate_lane::ForwardReason`). Shows whether the lane is
+    /// actually serving a delegate or has fallen back to the loop for it.
+    pub delegate_lane_runs: Option<u64>,
+    pub delegate_lane_forwarded_busy: Option<u64>,
+    pub delegate_lane_forwarded_parked: Option<u64>,
+    pub delegate_lane_forwarded_loop_owned: Option<u64>,
+    pub delegate_lane_forwarded_unit_bound: Option<u64>,
+    pub delegate_lane_forwarded_not_runnable: Option<u64>,
+    pub delegate_lane_forwarded_forged: Option<u64>,
+    pub delegate_lane_forwarded_lane_down: Option<u64>,
     /// Computed-upstream vs. stored-`is_upstream`-flag divergence counters
     /// (hosting redesign piece D, #4642 / #4671). `comparisons` is the
     /// denominator (one per `send_unsubscribe_upstream`), `divergences` the times
@@ -1064,6 +1102,9 @@ pub(crate) struct RouterSnapshotInfo {
     /// populates them.
     pub ring_connections: Option<u64>,
     pub transient_connections: Option<u64>,
+    /// Gauge: the most transient slots any one source (IPv4 address or IPv6
+    /// /64) holds now, against its share of the budget.
+    pub transient_largest_source: Option<u64>,
     pub connections_to_gateways: Option<u64>,
     pub relayed_gets_total: Option<u64>,
     pub relayed_puts_total: Option<u64>,
@@ -1105,6 +1146,11 @@ pub(crate) struct RouterSnapshotInfo {
     /// cadence; `None` until the ring's snapshot task populates them.
     pub bootstrap_transient_registered: Option<u64>,
     pub bootstrap_transient_expired: Option<u64>,
+    /// Monotonic: transient registrations refused for their source's share
+    /// of the budget, and unpromoted connections closed to admit a newcomer
+    /// at the budget.
+    pub bootstrap_transient_source_refusals: Option<u64>,
+    pub bootstrap_transient_evictions: Option<u64>,
     pub bootstrap_promoted_to_ring: Option<u64>,
     pub bootstrap_time_to_min_connections_secs: Option<f64>,
     pub bootstrap_completed: Option<bool>,
@@ -1338,6 +1384,31 @@ pub(crate) struct RouterSnapshotInfo {
     /// 25-of-`max_connections` truncation is costing anything.
     #[serde(default)]
     pub selection_ranks: SelectionRankSnapshot,
+    /// Contract-handler admission refusals (ANT-2026-K0YQ8CG4), monotonic
+    /// process totals populated by `Ring` on the snapshot cadence: events a
+    /// full admission lane refused, per lane (`contract::handler::Lane`);
+    /// relay requests the relay driver admission refused; and relay GETs
+    /// answered `NotFound` because this node could not take them, as opposed
+    /// to a real miss. Appended last with `serde(default)`, like the fields
+    /// above. `None` until populated.
+    #[serde(default)]
+    pub contract_lane_refused_client_total: Option<u64>,
+    #[serde(default)]
+    pub contract_lane_refused_relay_total: Option<u64>,
+    #[serde(default)]
+    pub contract_lane_refused_background_total: Option<u64>,
+    #[serde(default)]
+    pub relay_admission_refused_total: Option<u64>,
+    #[serde(default)]
+    pub relay_get_overload_not_found_total: Option<u64>,
+    #[serde(default)]
+    pub put_finalized_local_after_forward_failure_total: Option<u64>,
+    /// Idle-contract TTL eviction counter: monotonic count of zero-subscriber
+    /// idle contracts shed under closer co-host quorum independently of byte or
+    /// resident pressure. Appended last with `serde(default)` for wire and
+    /// snapshot compatibility. Populated by `Ring` on the snapshot cadence.
+    #[serde(default)]
+    pub hosting_idle_ttl_evictions_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -1996,7 +2067,7 @@ pub(crate) struct PeerSelectionCounts {
 
 #[derive(Debug, Clone)]
 struct PeerSelectionTable {
-    entries: HashMap<PeerKeyLocation, PeerSelectionEntry>,
+    entries: crate::util::DecisionHashMap<PeerKeyLocation, PeerSelectionEntry>,
     capacity: usize,
     use_clock: u64,
     evictions: u64,
@@ -2043,7 +2114,7 @@ impl PeerSelectionCounts {
     fn new(capacity: usize) -> Self {
         PeerSelectionCounts {
             table: parking_lot::Mutex::new(PeerSelectionTable {
-                entries: HashMap::new(),
+                entries: Default::default(),
                 capacity: capacity.max(1),
                 use_clock: 0,
                 evictions: 0,
@@ -3214,6 +3285,37 @@ impl Router {
         RoutingDecisionInfo,
         Option<dataset::DecisionCapture<'a>>,
     ) {
+        self.select_k_best_peers_inner(peers, target_location, k, capture, routes, true)
+    }
+
+    /// A selection that updates NO router statistics (neither the selection
+    /// ranks nor the peer-selection counts) and captures nothing: the answer to
+    /// "what would the router pick", for a caller that may discard it. The PUT
+    /// stop rule probes the cost pick this way before deciding whether to
+    /// narrow the candidates; the selection it then uses is the recorded one.
+    pub(crate) fn select_k_best_peers_unrecorded<'a>(
+        &self,
+        peers: impl IntoIterator<Item = &'a PeerKeyLocation>,
+        target_location: Location,
+        k: usize,
+    ) -> Vec<&'a PeerKeyLocation> {
+        self.select_k_best_peers_inner(peers, target_location, k, false, false, false)
+            .0
+    }
+
+    fn select_k_best_peers_inner<'a>(
+        &self,
+        peers: impl IntoIterator<Item = &'a PeerKeyLocation>,
+        target_location: Location,
+        k: usize,
+        capture: bool,
+        routes: bool,
+        record_stats: bool,
+    ) -> (
+        Vec<&'a PeerKeyLocation>,
+        RoutingDecisionInfo,
+        Option<dataset::DecisionCapture<'a>>,
+    ) {
         let total_routing_events = self.failure_estimator.len();
 
         if k == 0 {
@@ -3365,7 +3467,7 @@ impl Router {
 
             // Record where the winner sat in distance order, so the cost of the
             // candidate-window truncation can be measured rather than guessed.
-            if let Some((distance_rank, winner, _, _)) = scored.first() {
+            if let (true, Some((distance_rank, winner, _, _))) = (record_stats, scored.first()) {
                 self.selection_ranks
                     .record(*distance_rank, closest.len(), candidates_available);
                 if routes {
@@ -3518,6 +3620,7 @@ impl Router {
             delegate_module_cache_total_bytes: None,
             delegate_module_cache_budget_bytes: None,
             delegate_module_cache_evictions_total: None,
+            compile: None,
             // Capability-relative hosting-budget gauges populated by Ring on the
             // snapshot cadence (#4642 A2).
             hosting_budget_bytes: None,
@@ -3542,6 +3645,7 @@ impl Router {
             hosting_oom_valve_evictions_total: None,
             hosting_subscribed_evictions_total: None,
             hosting_cost_evictions_total: None,
+            hosting_idle_ttl_evictions_total: None,
             hosting_resident_overhead_budget_bytes: None,
             hosting_resident_overhead_bytes: None,
             hosting_resident_overhead_evictions_total: None,
@@ -3565,6 +3669,18 @@ impl Router {
             // path as the consult counters above.
             hosting_retractions_emitted: None,
             hosting_retractions_dropped: None,
+            delegate_lane_requests_refused: None,
+            delegate_lane_panics: None,
+            delegate_lane_deaths: None,
+            inter_delegate_messages_dropped: None,
+            delegate_lane_runs: None,
+            delegate_lane_forwarded_busy: None,
+            delegate_lane_forwarded_parked: None,
+            delegate_lane_forwarded_loop_owned: None,
+            delegate_lane_forwarded_unit_bound: None,
+            delegate_lane_forwarded_not_runnable: None,
+            delegate_lane_forwarded_forged: None,
+            delegate_lane_forwarded_lane_down: None,
             // Computed-upstream vs. stored-flag divergence counters (piece D,
             // #4642 / #4671), populated by Ring from the network_status
             // singleton on the snapshot cadence.
@@ -3687,6 +3803,7 @@ impl Router {
             // cadence (Group C).
             ring_connections: None,
             transient_connections: None,
+            transient_largest_source: None,
             connections_to_gateways: None,
             relayed_gets_total: None,
             relayed_puts_total: None,
@@ -3700,6 +3817,8 @@ impl Router {
             // snapshot cadence (#4787).
             bootstrap_transient_registered: None,
             bootstrap_transient_expired: None,
+            bootstrap_transient_source_refusals: None,
+            bootstrap_transient_evictions: None,
             bootstrap_promoted_to_ring: None,
             bootstrap_time_to_min_connections_secs: None,
             bootstrap_completed: None,
@@ -3766,6 +3885,12 @@ impl Router {
             isotonic_fallback_enabled: isotonic_fallback_enabled(),
             route_events_discarded_unlocated: self.route_events_discarded_unlocated,
             selection_ranks: self.selection_ranks.snapshot(),
+            contract_lane_refused_client_total: None,
+            contract_lane_refused_relay_total: None,
+            contract_lane_refused_background_total: None,
+            relay_admission_refused_total: None,
+            relay_get_overload_not_found_total: None,
+            put_finalized_local_after_forward_failure_total: None,
         }
     }
 
@@ -10729,7 +10854,7 @@ mod tests {
     #[test]
     fn eviction_memory_holds_capacity_distinct_peers() {
         let mut table = PeerSelectionTable {
-            entries: HashMap::new(),
+            entries: Default::default(),
             capacity: 8,
             use_clock: 0,
             evictions: 0,

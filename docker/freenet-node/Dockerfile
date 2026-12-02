@@ -54,17 +54,11 @@ RUN set -eu; \
     curl -fsSL --retry 5 --retry-delay 2 -o "${asset}" "${base}/${asset}"; \
     curl -fsSL --retry 5 --retry-delay 2 -o SHA256SUMS.txt "${base}/SHA256SUMS.txt"; \
     # Signature handling mirrors the node's own updater, which sets
-    # REQUIRE_RELEASE_SIGNATURE = false during the two-release signing
-    # transition: a signature that is PRESENT must verify, an ABSENT one warns
-    # and proceeds so older unsigned release lineages remain buildable.
-    #
-    # The distinction that matters is 404 versus everything else. Treating any
-    # curl failure as "absent" would skip verification entirely on a GitHub 403
-    # secondary rate limit, a proxy error, a TLS failure or a DNS blip, and the
-    # resulting image would be indistinguishable from a verified one. The
-    # manifest is the whole trust root here, since `sha256sum -c` is only as
-    # good as the SHA256SUMS.txt it reads. So only a real 404 is tolerated; any
-    # other status aborts the build.
+    # REQUIRE_RELEASE_SIGNATURE = true: every release must publish a valid
+    # SHA256SUMS.txt.sig. The manifest is the trust root here, since
+    # `sha256sum -c` is only as good as the SHA256SUMS.txt it reads. Any
+    # non-200 status (including 404, 403 rate limits, proxy/TLS errors, or DNS
+    # blips) aborts the build so no unverified image can be produced.
     sig_status="$(curl -sSL --retry 3 --retry-delay 2 \
         -o SHA256SUMS.txt.sig -w '%{http_code}' \
         "${base}/SHA256SUMS.txt.sig" || echo 000)"; \
@@ -75,20 +69,16 @@ RUN set -eu; \
                 -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig; \
             echo "Release manifest signature verified"; \
             echo verified > /tmp/signature-status ;; \
-        404) \
-            echo "WARNING: ${FREENET_VERSION} publishes no SHA256SUMS.txt.sig; manifest is unsigned" >&2; \
-            echo absent > /tmp/signature-status ;; \
         *) \
             echo "ERROR: could not fetch SHA256SUMS.txt.sig (HTTP ${sig_status}); refusing to build an unverified image" >&2; \
             exit 1 ;; \
     esac; \
-    # Reduce the manifest to our one asset. `grep` exiting 1 on no match already
-    # aborts under `set -eu`, and `sha256sum -c` rejects empty input, so the
-    # emptiness check below is belt and braces rather than the thing that makes
-    # this fail closed. Kept because it states the requirement locally and costs
-    # nothing.
-    grep -E "[[:space:]]\\*?${asset}\$" SHA256SUMS.txt > asset.sha256; \
-    test -s asset.sha256; \
+    # Reduce the manifest to our one asset with an exact filename match on $2
+    # (stripping optional binary-mode '*'), asserting exactly one line matches
+    # before running sha256sum -c.
+    awk -v f="${asset}" 'NF == 2 { n = $2; sub(/^\*/, "", n); if (n == f) print }' \
+        SHA256SUMS.txt > asset.sha256; \
+    test "$(wc -l < asset.sha256)" -eq 1; \
     sha256sum -c asset.sha256; \
     tar xzf "${asset}"; \
     test -f freenet; \
@@ -125,9 +115,9 @@ RUN apt-get update \
 # writable to install to and so an applied update survives container recreation.
 # Nothing ever writes to this path, which keeps the image layer immutable.
 COPY --from=fetch /tmp/freenet /usr/local/lib/freenet/freenet
-# Records whether the release manifest signature was verified or genuinely
-# absent. Asserted by the publish workflow so a release image can never ship
-# unverified.
+# Records that the release manifest signature was verified at build time.
+# Asserted by the publish workflow as a positive signal so a release image can
+# never ship unverified.
 COPY --from=fetch /tmp/signature-status /etc/freenet/signature-status
 COPY freenet-node-startup.sh /usr/local/bin/freenet-node-startup
 COPY healthcheck.sh /usr/local/bin/freenet-healthcheck

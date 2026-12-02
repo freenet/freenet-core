@@ -49,6 +49,7 @@ use crate::node::OpManager;
 #[rustfmt::skip]
 use crate::operations::op_ctx::{
     AdvanceOutcome, AttemptOutcome, RetryDriver, RetryLoopOutcome, drive_retry_loop,
+    reply_key_matches_request,
 };
 use crate::operations::OpError;
 use crate::operations::VisitedPeers;
@@ -64,8 +65,9 @@ use crate::tracing::{GetTerminalOutcome, StreamAbortCause};
 use crate::transport::StreamId;
 use crate::transport::peer_connection::streaming::StreamError;
 
-use super::{GetMsg, GetMsgResult, GetStreamingPayload};
+use super::{GetCodeHashStreamingPayload, GetMsg, GetMsgResult, GetStreamingPayload};
 use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
+use crate::operations::put::reconstruct_and_verify_container;
 
 /// Test-only counter that increments every time `start_client_get` is
 /// called. Used by integration tests to verify that a GET actually
@@ -462,10 +464,12 @@ async fn drive_client_get_inner(
         ),
         terminal_hop: None,
         not_found_hops: Vec::new(),
+        last_reply_wrong_key: false,
         asked_hops: Vec::new(),
         guesses_exhausted: false,
         first_hop_pin: None,
         pinned_only: false,
+        first_hops: Default::default(),
     };
 
     let (loop_result, streaming_assembly) = drive_get_with_assembly_retry(
@@ -483,10 +487,8 @@ async fn drive_client_get_inner(
     // returns (and the side-effect block below has run). Do not add
     // explicit `completed()` calls in the arms here — doing so would
     // race the originator-side side effects (`cache_contract_locally`,
-    // `maybe_subscribe_child`) because once the tx is in `ops.completed`, any
-    // `op_manager.push(...)` for that tx is silently dropped (see
-    // `op_state_manager.rs::push` short-circuit on
-    // `ops.completed.contains`).
+    // `maybe_subscribe_child`): `completed()` also drops the tx from the
+    // request router and the live-transaction tracker.
 
     match loop_result {
         RetryLoopOutcome::Done(terminal) => {
@@ -538,6 +540,7 @@ async fn drive_client_get_inner(
                         state.size() + contract.as_ref().map(|c| c.data().len()).unwrap_or(0);
                     let state_stored = cache_contract_locally(
                         op_manager,
+                        &instance_id,
                         *key,
                         state.clone(),
                         contract.clone(),
@@ -545,7 +548,7 @@ async fn drive_client_get_inner(
                         crate::ring::HostingCause::ClientGet,
                     )
                     .await;
-                    driver.note_stored_state(key, state_stored);
+                    driver.note_stored_state(key, state_stored.accepted_remote);
                     *key
                 }
                 Terminal::Streaming {
@@ -583,6 +586,12 @@ async fn drive_client_get_inner(
                         Some(k) => k,
                         None => synthetic_key(&instance_id),
                     }
+                }
+                Terminal::InlineCodeHash { key, .. } | Terminal::StreamingCodeHash { key, .. } => {
+                    // `drive_get_with_assembly_retry` resolves code-hash
+                    // terminals into `InlineFound` or `Streaming` before
+                    // returning.
+                    *key
                 }
             };
 
@@ -715,7 +724,10 @@ async fn drive_client_get_inner(
             let streamed = matches!(terminal, Terminal::Streaming { .. });
             let hop_count = match &terminal {
                 Terminal::InlineFound { hop_count, .. } => Some(*hop_count),
-                Terminal::Streaming { .. } | Terminal::LocalCompletion => None,
+                Terminal::Streaming { .. }
+                | Terminal::LocalCompletion
+                | Terminal::InlineCodeHash { .. }
+                | Terminal::StreamingCodeHash { .. } => None,
             };
             let outcome = done_terminal_outcome(host_result.is_ok());
             let is_sub_op = client_tx.is_sub_operation();
@@ -811,6 +823,20 @@ async fn drive_client_get_inner(
                 %cause,
                 "GET client: retry loop exhausted — returning NotFound to client"
             );
+            // Which peers were asked is DEBUG-only elsewhere; one rate-limited
+            // INFO line makes a repeated fast NotFound diagnosable on a release
+            // build. Sub-op GETs are not client-visible failures: skip them.
+            if !client_tx.is_sub_operation() {
+                super::first_hops_log::report_notfound_first_hops(
+                    &super::first_hops_log::FirstHopsContext {
+                        tx: client_tx,
+                        instance_id,
+                        own_loc: op_manager.ring.connection_manager.own_location().location(),
+                        cause: &cause,
+                    },
+                    &driver.first_hops,
+                );
+            }
             // Terminal event for the previously-silent exhaustion path
             // (only a `tracing::info!` fired before). `not_found` vs
             // `timeout_exhausted` is distinguished by whether any reachable
@@ -932,6 +958,10 @@ struct GetRetryDriver<'a> {
     /// exclusions (see `first_hop_exclusions`), so a retry starts from a
     /// different peer.
     not_found_hops: Vec<SocketAddr>,
+    /// The last classified reply named a different contract than the one
+    /// asked for; `retry_failure_label` consumes it. That hop is already in
+    /// `not_found_hops` through `on_not_found_hop`, so retries skip it.
+    last_reply_wrong_key: bool,
     /// Every peer an attempt of this GET was actually forwarded to, whatever
     /// the outcome, with the number of attempts forwarded to it. `advance`
     /// falls back on these when its own `tried` guesses run out. An attempt
@@ -955,6 +985,9 @@ struct GetRetryDriver<'a> {
     /// onward. For a fetch from one specific holder, where routing toward the
     /// key is known to find nothing (#5846, stranded-holder recovery).
     pinned_only: bool,
+    /// Where each attempt of this GET was forwarded and how it ended, for the
+    /// one rate-limited INFO line emitted when the search ends NotFound.
+    first_hops: super::first_hops_log::FirstHopsLog,
 }
 
 /// Terminal value for the GET driver.
@@ -998,11 +1031,61 @@ enum Terminal {
     /// local-cache shortcut), so no new PutQuery is needed. The
     /// driver just resolves the key from the store.
     LocalCompletion,
+    /// Inline code-hash-first GET response (#5707): state + params arrived
+    /// inline without WASM bytes. Resolved locally via `ContractStore` or via
+    /// a single-hop `GetMsg::FetchCode` before caching/forwarding.
+    InlineCodeHash {
+        key: ContractKey,
+        state: WrappedState,
+        params: Parameters<'static>,
+        hop_count: usize,
+    },
+    /// Streaming code-hash-first GET response (#5707): state + params exceed
+    /// `streaming_threshold` and arrive as `GetCodeHashStreamingPayload` without
+    /// WASM bytes.
+    StreamingCodeHash {
+        key: ContractKey,
+        stream_id: StreamId,
+        total_size: u64,
+        hop_count: usize,
+    },
 }
 
 /// Classify a reply into a driver outcome. Extracted from the
 /// `RetryDriver::classify` impl so it's reachable from unit tests.
-fn classify(reply: NetMessage) -> AttemptOutcome<Terminal> {
+///
+/// `requested` is the contract the request was for. A `Found` or streaming
+/// reply carrying any other key is a failed attempt (`Retry`), so the caller
+/// advances to the next candidate and nothing is cached, forwarded or
+/// credited under the reply's key. The second element is true when the
+/// `Retry` is because of that key mismatch, so the client driver, sub-op
+/// driver and relay label the attempt without comparing the key again.
+fn classify_checked(
+    requested: &ContractInstanceId,
+    reply: NetMessage,
+) -> (AttemptOutcome<Terminal>, bool) {
+    match reply {
+        NetMessage::V1(NetMessageV1::Get(
+            GetMsg::Response {
+                result: GetMsgResult::Found { key, .. },
+                ..
+            }
+            | GetMsg::ResponseStreaming { key, .. }
+            | GetMsg::ResponseCodeHash { key, .. }
+            | GetMsg::ResponseCodeHashStreaming { key, .. },
+        )) if !reply_key_matches_request(requested, &key) => {
+            tracing::warn!(
+                requested = %requested,
+                reply_key = %key,
+                "get: reply key differs from the requested key; treating as a failed attempt"
+            );
+            (AttemptOutcome::Retry, true)
+        }
+        other => (classify_matching_key(other), false),
+    }
+}
+
+fn classify_matching_key(reply: NetMessage) -> AttemptOutcome<Terminal> {
     match reply {
         NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
             result:
@@ -1045,6 +1128,30 @@ fn classify(reply: NetMessage) -> AttemptOutcome<Terminal> {
             includes_contract,
             total_size,
         }),
+        NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHash {
+            key,
+            state,
+            params,
+            hop_count,
+            ..
+        })) => AttemptOutcome::Terminal(Terminal::InlineCodeHash {
+            key,
+            state,
+            params,
+            hop_count,
+        }),
+        NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+            key,
+            stream_id,
+            total_size,
+            hop_count,
+            ..
+        })) => AttemptOutcome::Terminal(Terminal::StreamingCodeHash {
+            key,
+            stream_id,
+            total_size,
+            hop_count,
+        }),
         NetMessage::V1(NetMessageV1::Get(GetMsg::Request { .. })) => {
             AttemptOutcome::Terminal(Terminal::LocalCompletion)
         }
@@ -1054,7 +1161,11 @@ fn classify(reply: NetMessage) -> AttemptOutcome<Terminal> {
         // on terminal variants only — so their arrival here
         // indicates a bug in the bypass gate.
         NetMessage::V1(NetMessageV1::Get(
-            GetMsg::ForwardingAck { .. } | GetMsg::ResponseStreamingAck { .. },
+            GetMsg::ForwardingAck { .. }
+            | GetMsg::ResponseStreamingAck { .. }
+            | GetMsg::FetchCode { .. }
+            | GetMsg::CodeResponse { .. }
+            | GetMsg::CodeResponseStreaming { .. },
         )) => AttemptOutcome::Unexpected,
         // Non-GET NetMessage variants (or any future `GetMsg` variant
         // added without updating this match) fall through to
@@ -1143,15 +1254,17 @@ impl RetryDriver for GetRetryDriver<'_> {
     }
 
     fn classify(&mut self, reply: NetMessage) -> AttemptOutcome<Terminal> {
-        let outcome = classify(reply);
+        let (outcome, wrong_key) = classify_checked(&self.instance_id, reply);
+        self.last_reply_wrong_key = wrong_key;
         if matches!(outcome, AttemptOutcome::Terminal(_)) {
             // Only capture on Terminal so non-terminal Retry/Unexpected
             // outcomes leave the field as None until a terminal arrives.
             self.response_received_at = Some(tokio::time::Instant::now());
         }
-        // GET's ONLY source of `AttemptOutcome::Retry` is a
-        // `GetMsg::Response{NotFound}` (see the free `classify` fn — the
-        // NotFound arm is the sole `Retry` producer). Record it so the
+        // GET's sources of `AttemptOutcome::Retry` are a
+        // `GetMsg::Response{NotFound}` and a reply for a different key (see
+        // the free `classify` fn; a mismatched key is treated like a peer
+        // that could not serve the request). Record it so the
         // terminal-telemetry event can report `not_found` vs
         // `timeout_exhausted` on exhaustion. If a future non-NotFound Retry
         // source is added to `classify`, this must be narrowed accordingly.
@@ -1224,6 +1337,7 @@ impl RetryDriver for GetRetryDriver<'_> {
     }
 
     fn on_not_found_hop(&mut self, hop: Option<&PeerKeyLocation>) {
+        self.first_hops.mark_not_found();
         if let Some(addr) = hop.and_then(|h| h.socket_addr()) {
             if !self.not_found_hops.contains(&addr) {
                 self.not_found_hops.push(addr);
@@ -1231,7 +1345,16 @@ impl RetryDriver for GetRetryDriver<'_> {
         }
     }
 
+    fn retry_failure_label(&mut self) -> AttemptFailure {
+        if std::mem::take(&mut self.last_reply_wrong_key) {
+            AttemptFailure::WrongReply
+        } else {
+            AttemptFailure::NotFound
+        }
+    }
+
     fn on_attempt_hop(&mut self, hop: Option<&PeerKeyLocation>) {
+        self.first_hops.record_attempt(hop);
         if let Some(addr) = hop.and_then(|h| h.socket_addr()) {
             match self.asked_hops.iter_mut().find(|(asked, _)| *asked == addr) {
                 Some((_, asks)) => *asks += 1,
@@ -1364,7 +1487,7 @@ struct AssemblyOutcome {
 
 /// Fragment progress from a streaming GET assembly attempt (#4345 telemetry),
 /// threaded into the terminal event on the SUCCESS path.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug)]
 struct StreamProgress {
     fragments_received: Option<u32>,
     total_fragments: Option<u32>,
@@ -1377,6 +1500,7 @@ struct StreamProgress {
 /// human-readable cause kept for the existing client-error synthesis
 /// (`synthesized_get_error_cause`); `cause` + fragment counts feed the terminal
 /// telemetry event so analysts can see WHERE a large fetch died.
+#[derive(Debug)]
 struct AssemblyFailure {
     message: String,
     cause: StreamAbortCause,
@@ -1453,6 +1577,216 @@ pub(crate) fn stream_failure_is_peer_caused(failure: &StreamFailure) -> bool {
     }
 }
 
+/// Originator post-loop step for `Terminal::InlineCodeHash` and
+/// `Terminal::StreamingCodeHash` (#5707).
+enum CodeHashOriginatorStep {
+    Done(RetryLoopOutcome<Terminal>),
+    Retry,
+}
+
+/// Code-hash-first GET terminal passed to [`resolve_originator_code_hash`] so
+/// the helper handles only the two code-hash variants without `unreachable!()`.
+enum CodeHashTerminal {
+    Inline {
+        key: ContractKey,
+        state: WrappedState,
+        params: Parameters<'static>,
+        hop_count: usize,
+    },
+    Streaming {
+        key: ContractKey,
+        stream_id: StreamId,
+        total_size: u64,
+    },
+}
+
+/// Resolve a code-hash-first GET terminal (`InlineCodeHash` or
+/// `StreamingCodeHash`) on the originator path, preserving the exact #4345
+/// retry-advance, peer-penalization, and `failed_header` invariants.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_originator_code_hash(
+    op_manager: &OpManager,
+    driver: &mut GetRetryDriver<'_>,
+    assembly: &mut AssemblyOutcome,
+    failed_header: &mut Option<(ContractKey, StreamId, bool, u64)>,
+    attempt_tx: &mut Transaction,
+    emit_route_failure_on_retry: bool,
+    cause: crate::ring::HostingCause,
+    terminal: CodeHashTerminal,
+) -> CodeHashOriginatorStep {
+    let (key, fallback_stream_id, fallback_total_size) = match &terminal {
+        CodeHashTerminal::Inline { key, state, .. } => {
+            (*key, StreamId::next(), state.size() as u64)
+        }
+        CodeHashTerminal::Streaming {
+            key,
+            stream_id,
+            total_size,
+        } => (*key, *stream_id, *total_size),
+    };
+
+    let claim_from = driver
+        .terminal_hop
+        .as_ref()
+        .and_then(|hop| hop.socket_addr())
+        .or_else(|| driver.current_target.socket_addr());
+    let Some(peer_addr) = claim_from else {
+        tracing::warn!(
+            %key,
+            "get: no socket address for the responder; cannot resolve code-hash response"
+        );
+        *assembly = AssemblyOutcome {
+            error: Some(
+                "selected target has no socket address; cannot resolve code-hash response"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        return CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming {
+            key,
+            stream_id: fallback_stream_id,
+            includes_contract: true,
+            total_size: fallback_total_size,
+        }));
+    };
+
+    let lookup_priority = if matches!(cause, crate::ring::HostingCause::ClientGet) {
+        crate::contract::Priority::ClientLocal
+    } else {
+        crate::contract::Priority::NetworkRelay
+    };
+    let stream_start = tokio::time::Instant::now();
+    let resolved: Result<RetryLoopOutcome<Terminal>, AssemblyFailure> = match terminal {
+        CodeHashTerminal::Inline {
+            key,
+            state,
+            params,
+            hop_count,
+        } => resolve_code_hash_contract(op_manager, peer_addr, key, params, lookup_priority)
+            .await
+            .map(|contract| {
+                *assembly = AssemblyOutcome::default();
+                RetryLoopOutcome::Done(Terminal::InlineFound {
+                    key,
+                    state,
+                    contract: Some(contract),
+                    hop_count,
+                })
+            }),
+        CodeHashTerminal::Streaming {
+            key,
+            stream_id,
+            total_size,
+        } => {
+            async {
+                let (payload, mut progress) = assemble_code_hash_stream_payload(
+                    op_manager,
+                    peer_addr,
+                    stream_id,
+                    key,
+                    &driver.instance_id,
+                )
+                .await?;
+                let contract = resolve_code_hash_contract(
+                    op_manager,
+                    peer_addr,
+                    key,
+                    payload.params,
+                    lookup_priority,
+                )
+                .await?;
+                let is_client_requester = matches!(cause, crate::ring::HostingCause::ClientGet);
+                let cached = cache_contract_locally(
+                    op_manager,
+                    &driver.instance_id,
+                    key,
+                    payload.state,
+                    Some(contract),
+                    is_client_requester,
+                    cause,
+                )
+                .await;
+                progress.state_stored = cached.accepted_remote;
+                driver.note_stored_state(&key, progress.state_stored);
+                assembly.transfer_duration = Some(stream_start.elapsed());
+                assembly.error = None;
+                assembly.fragments_received = progress.fragments_received;
+                assembly.total_fragments = progress.total_fragments;
+                assembly.abort_cause = None;
+                Ok(RetryLoopOutcome::Done(Terminal::Streaming {
+                    key,
+                    stream_id,
+                    includes_contract: true,
+                    total_size,
+                }))
+            }
+            .await
+        }
+    };
+
+    match resolved {
+        Ok(done) => CodeHashOriginatorStep::Done(done),
+        Err(e) => {
+            // Capture the failing candidate and hop BEFORE `driver.advance()`
+            // replaces `current_target` (#5657 / #4345).
+            let failed_target = driver.current_target.clone();
+            let failed_hop = driver
+                .terminal_hop
+                .clone()
+                .filter(|hop| hop.socket_addr() == Some(peer_addr));
+            driver.recorder.record_attempt(
+                failed_hop.as_ref(),
+                AttemptFailure::SendFailure,
+                e.peer_caused,
+            );
+            assembly.fragments_received = e.fragments_received;
+            assembly.total_fragments = e.total_fragments;
+            assembly.abort_cause = Some(e.cause);
+            match driver.advance() {
+                AdvanceOutcome::Next => {
+                    tracing::warn!(
+                        %key,
+                        error = %e.message,
+                        retries = driver.retries,
+                        "get: code-hash resolution failed; retrying the GET (#5707)"
+                    );
+                    if emit_route_failure_on_retry {
+                        emit_get_route_failure(
+                            op_manager,
+                            *attempt_tx,
+                            &failed_target,
+                            &key,
+                            driver.recorder.mode(),
+                        )
+                        .await;
+                    }
+                    #[cfg(any(test, feature = "testing"))]
+                    assembly_fault_injection::ASSEMBLY_RETRY_COUNT
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assembly.error = Some(e.message);
+                    *failed_header = Some((key, fallback_stream_id, true, fallback_total_size));
+                    *attempt_tx = driver.new_attempt_tx();
+                    CodeHashOriginatorStep::Retry
+                }
+                AdvanceOutcome::Exhausted => {
+                    tracing::warn!(
+                        %key,
+                        error = %e.message,
+                        "get: code-hash resolution failed and retry budget exhausted; state will not be cached locally"
+                    );
+                    assembly.error = Some(e.message);
+                    CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming {
+                        key,
+                        stream_id: fallback_stream_id,
+                        includes_contract: true,
+                        total_size: fallback_total_size,
+                    }))
+                }
+            }
+        }
+    }
+}
+
 /// Drive the shared GET retry loop, treating stream-assembly failure
 /// as a retryable attempt failure (#4345).
 ///
@@ -1511,19 +1845,65 @@ async fn drive_get_with_assembly_retry(
     let outcome = loop {
         let result = drive_retry_loop(op_manager, attempt_tx, op_label, driver).await;
 
-        // Only a streaming terminal has a post-loop assembly step;
-        // everything else passes through unchanged. Match by reference
-        // (the fields are all Copy) so `result` stays whole — every
-        // give-up exit below is then `break result`, returning the
-        // original `Done(Streaming)` outcome without rebuilding it.
-        let (key, stream_id, includes_contract, total_size) = match &result {
+        let (key, stream_id, includes_contract, total_size) = match result {
             RetryLoopOutcome::Done(Terminal::Streaming {
                 key,
                 stream_id,
                 includes_contract,
                 total_size,
-            }) => (*key, *stream_id, *includes_contract, *total_size),
-            RetryLoopOutcome::Done(Terminal::InlineFound { .. } | Terminal::LocalCompletion) => {
+            }) => (key, stream_id, includes_contract, total_size),
+            RetryLoopOutcome::Done(Terminal::InlineCodeHash {
+                key,
+                state,
+                params,
+                hop_count,
+            }) => match resolve_originator_code_hash(
+                op_manager,
+                driver,
+                &mut assembly,
+                &mut failed_header,
+                &mut attempt_tx,
+                emit_route_failure_on_retry,
+                cause,
+                CodeHashTerminal::Inline {
+                    key,
+                    state,
+                    params,
+                    hop_count,
+                },
+            )
+            .await
+            {
+                CodeHashOriginatorStep::Done(done) => break done,
+                CodeHashOriginatorStep::Retry => continue,
+            },
+            RetryLoopOutcome::Done(Terminal::StreamingCodeHash {
+                key,
+                stream_id,
+                total_size,
+                ..
+            }) => match resolve_originator_code_hash(
+                op_manager,
+                driver,
+                &mut assembly,
+                &mut failed_header,
+                &mut attempt_tx,
+                emit_route_failure_on_retry,
+                cause,
+                CodeHashTerminal::Streaming {
+                    key,
+                    stream_id,
+                    total_size,
+                },
+            )
+            .await
+            {
+                CodeHashOriginatorStep::Done(done) => break done,
+                CodeHashOriginatorStep::Retry => continue,
+            },
+            other @ RetryLoopOutcome::Done(
+                Terminal::InlineFound { .. } | Terminal::LocalCompletion,
+            ) => {
                 // A non-streaming terminal delivered the state inline,
                 // so any earlier assembly failure is moot — clear the
                 // remembered error or an unrelated store-lookup miss
@@ -1535,7 +1915,7 @@ async fn drive_get_with_assembly_retry(
                 // another attempt's fragment counts + abort cause. Reset the
                 // whole outcome so no stale stream field survives.
                 assembly = AssemblyOutcome::default();
-                break result;
+                break other;
             }
             RetryLoopOutcome::Exhausted(cause) => {
                 if let Some((key, stream_id, includes_contract, total_size)) = failed_header {
@@ -1560,10 +1940,18 @@ async fn drive_get_with_assembly_retry(
                         total_size,
                     });
                 }
-                break result;
+                break RetryLoopOutcome::Exhausted(cause);
             }
-            RetryLoopOutcome::Unexpected | RetryLoopOutcome::InfraError(_) => break result,
+            other @ (RetryLoopOutcome::Unexpected | RetryLoopOutcome::InfraError(_)) => {
+                break other;
+            }
         };
+        let result = RetryLoopOutcome::Done(Terminal::Streaming {
+            key,
+            stream_id,
+            includes_contract,
+            total_size,
+        });
 
         // Claim from the hop this attempt was actually forwarded to: relays
         // pipe the stream hop-by-hop, so the fragments arrive from that
@@ -1581,15 +1969,10 @@ async fn drive_get_with_assembly_retry(
         let Some(peer_addr) = claim_from else {
             tracing::warn!(
                 %key,
-                "get: no socket address for the streaming responder; \
-                 cannot claim orphan stream"
+                %stream_id,
+                "get: no socket address for the responder; \
+                 cannot claim the response stream"
             );
-            // Reset the whole assembly outcome (not just `error`): a prior
-            // failed streaming attempt may have left `fragments_received` /
-            // `total_fragments` / `abort_cause` set, and those belong to that
-            // attempt, not to this routing failure. Keep only the error string
-            // so the terminal event does not report another attempt's fragment
-            // progress or stream-abort cause.
             assembly = AssemblyOutcome {
                 error: Some(
                     "selected target has no socket address; \
@@ -1598,7 +1981,12 @@ async fn drive_get_with_assembly_retry(
                 ),
                 ..Default::default()
             };
-            break result;
+            break RetryLoopOutcome::Done(Terminal::Streaming {
+                key,
+                stream_id,
+                includes_contract,
+                total_size,
+            });
         };
 
         let stream_start = tokio::time::Instant::now();
@@ -1607,6 +1995,7 @@ async fn drive_get_with_assembly_retry(
             peer_addr,
             stream_id,
             key,
+            &driver.instance_id,
             includes_contract,
             cause,
         )
@@ -1619,34 +2008,26 @@ async fn drive_get_with_assembly_retry(
                 assembly.fragments_received = progress.fragments_received;
                 assembly.total_fragments = progress.total_fragments;
                 assembly.abort_cause = None;
-                break result;
+                break RetryLoopOutcome::Done(Terminal::Streaming {
+                    key,
+                    stream_id,
+                    includes_contract,
+                    total_size,
+                });
             }
             Err(e) => {
-                // Penalize the candidate whose header never became a stream —
-                // capture it BEFORE advance() replaces `current_target`. This is
-                // the pre-#5657 telemetry / peer_health / topology input.
+                // Penalize the candidate whose header never became a valid
+                // stream; capture it BEFORE advance() replaces `current_target`.
                 let failed_target = driver.current_target.clone();
-                // Router label (#5657): the hop this attempt was actually
-                // forwarded to, and only when the stream was claimed from that
-                // hop (a claim from any other address says nothing about it).
-                // Router only, and at most once per peer per operation (the
-                // recorder deduplicates), so a header re-surfaced after a later
-                // wire exhaustion cannot count it twice.
                 let failed_hop = driver
                     .terminal_hop
                     .clone()
                     .filter(|hop| hop.socket_addr() == Some(peer_addr));
-                // Labelled only when attributed to the peer
-                // (`stream_failure_is_peer_caused`).
                 driver.recorder.record_attempt(
                     failed_hop.as_ref(),
                     AttemptFailure::SendFailure,
                     e.peer_caused,
                 );
-                // Capture the structured progress/cause for the terminal
-                // telemetry event BEFORE `e.message` is moved into
-                // `assembly.error`, so the emitted `get_terminal` carries WHERE
-                // this attempt died even after the string is consumed.
                 assembly.fragments_received = e.fragments_received;
                 assembly.total_fragments = e.total_fragments;
                 assembly.abort_cause = Some(e.cause);
@@ -1654,22 +2035,12 @@ async fn drive_get_with_assembly_retry(
                     AdvanceOutcome::Next => {
                         tracing::warn!(
                             %key,
+                            %stream_id,
                             error = %e.message,
                             retries = driver.retries,
                             "get: stream assembly failed; \
                              retrying the GET (#4345)"
                         );
-                        // Penalize the failed candidate so the router
-                        // learns (mirrors the relay driver's
-                        // claim-failure handling). Only on the
-                        // advancing path: when the budget is
-                        // exhausted, the caller's final route event
-                        // (driven by the failed host_result) already
-                        // records the Failure for the last target —
-                        // emitting here too would double-count it.
-                        // Since #5657 the router half goes through the
-                        // recorder above unless the legacy switch is on;
-                        // telemetry, peer_health and topology are unchanged.
                         if emit_route_failure_on_retry {
                             emit_get_route_failure(
                                 op_manager,
@@ -1684,9 +2055,6 @@ async fn drive_get_with_assembly_retry(
                         assembly_fault_injection::ASSEMBLY_RETRY_COUNT
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         assembly.error = Some(e.message);
-                        // Remember the header so a later wire
-                        // exhaustion converts back to Done(Streaming)
-                        // instead of surfacing a false NotFound.
                         failed_header = Some((key, stream_id, includes_contract, total_size));
                         attempt_tx = driver.new_attempt_tx();
                         continue;
@@ -1694,6 +2062,7 @@ async fn drive_get_with_assembly_retry(
                     AdvanceOutcome::Exhausted => {
                         tracing::warn!(
                             %key,
+                            %stream_id,
                             error = %e.message,
                             "get: stream assembly failed and retry budget \
                              exhausted — state will not be cached locally"
@@ -1890,12 +2259,42 @@ fn stored_state_and_code_match(
     )
 }
 
+/// What `cache_contract_locally` established. Two facts that must not be
+/// merged into one boolean: whether this node accepted STATE FROM THE REPLY
+/// (the only thing that says anything about a remote peer), and whether this
+/// node has a copy it can serve (which may be an older local copy).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CacheOutcome {
+    /// The reply's state matched the stored copy or the executor accepted it.
+    /// Only this may feed a routing existence proof.
+    accepted_remote: bool,
+    /// Current-or-older state is held locally after the call: the reply was
+    /// accepted, or an already hosted copy answered the read. Gates what needs
+    /// state on this node, such as registering a downstream subscriber.
+    local_copy: bool,
+}
+
+/// Count a GET reply that names a different contract than the one requested.
+/// The peer sets the rate, so log the 1st, 2nd, 4th, 8th, ... occurrence only.
+fn note_reply_not_for_request() {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen.is_power_of_two() {
+        tracing::warn!(
+            seen,
+            "get: reply does not match the requested contract; not hosting it \
+             (logged at doubling counts)"
+        );
+    }
+}
+
 /// Store the fetched contract state in the local executor and run
 /// the originator-side hosting side effects. Mirrors the legacy
 /// `process_message` Response{Found} branch at `get.rs:2218-2450`.
 ///
-/// Returns `true` when this node holds the contract's current state after the
-/// call (`state_matches || put_persisted`) — D-CACHE-RET (step 10 §1a). Relay
+/// Returns a [`CacheOutcome`]. `local_copy` is `true` when this node holds the contract's current state after the
+/// call (`state_matches || put_persisted`, or an already hosted copy answered
+/// the read), and `false` for a reply that names another contract — D-CACHE-RET (step 10 §1a). Relay
 /// callers gate downstream-subscriber registration on this so a peer registers
 /// demand only after it actually holds state; registering after state makes the
 /// phantom (`contract_in_use && !contract_state_present`) unrepresentable.
@@ -1905,12 +2304,14 @@ fn stored_state_and_code_match(
 ///    state, skip `PutQuery` entirely so contracts that enforce
 ///    identical-state rejection in `update_state()` aren't invoked
 ///    redundantly.
-/// 2. **Unconditional hosting refresh** — `record_get_access` and
-///    interest-manager eviction cleanup run for BOTH the
-///    state-matches short-circuit AND the PutQuery-failed error paths.
-///    Legacy behaviour at `get.rs:2420-2435` continues these side
-///    effects on error so re-GETs keep refreshing the hosting LRU/TTL
-///    even when the executor rejected the write.
+/// 2. **Hosting refresh** — `record_get_access` and interest-manager
+///    eviction cleanup run when the state is held after this call
+///    (state-matches short-circuit or an accepted write), and also for a
+///    contract this node ALREADY hosts when the executor rejected the
+///    incoming state: the read is real demand, charged at the held copy's
+///    size. A contract not already hosted is not hosted off a rejected reply.
+///    A reply naming another contract, or code that does not match its
+///    key, is dropped before anything else.
 /// 3. **`mark_local_client_access` gated on `is_client_requester`** —
 ///    the sticky flag that moves the contract into the
 ///    `contracts_needing_renewal()` set (see `ring/hosting.rs:889`) must
@@ -1940,12 +2341,13 @@ fn stored_state_and_code_match(
 // hosting-* AFTER 0.2.94. See .claude/rules/hosting-invariants.md + epic #4642.
 async fn cache_contract_locally(
     op_manager: &OpManager,
+    requested: &ContractInstanceId,
     key: ContractKey,
     state: WrappedState,
     contract: Option<ContractContainer>,
     is_client_requester: bool,
     cause: crate::ring::HostingCause,
-) -> bool {
+) -> CacheOutcome {
     // EXPERIMENT-ONLY (findability_probe): suppress RELAY-path GET-return caching
     // so the seeded copy cannot self-scatter along successful GET return paths
     // (the confound that invalidated an earlier lone-holder run). The client
@@ -1957,9 +2359,22 @@ async fn cache_contract_locally(
         // Experiment suppressed the relay-path store, so no state was cached
         // here — report not-present so a caller gating registration on the
         // return value does not register a downstream against uncached state.
-        return false;
+        return CacheOutcome::default();
     }
-    let state_size = state.size() as u64;
+    // A reply for some other contract, or one whose code does not belong to
+    // the key it names, is not this GET's answer: nothing about it reaches the
+    // hosting cache. The code hash is compared as well as the instance id,
+    // because key equality ignores the hash.
+    if key.id() != requested
+        || contract.as_ref().is_some_and(|code| {
+            let derived = code.key();
+            derived.id() != key.id() || derived.code_hash() != key.code_hash()
+        })
+    {
+        note_reply_not_for_request();
+        return CacheOutcome::default();
+    }
+    let reply_state_size = state.size() as u64;
 
     // (1) Idempotency short-circuit: re-query the local store FIRST.
     // Comparing bytes against the incoming state avoids re-invoking
@@ -1984,8 +2399,7 @@ async fn cache_contract_locally(
 
     // (2) Decide whether PutQuery must run. If local state already
     // matches or we lack the contract code (issue #2306), skip the
-    // PutQuery but STILL run hosting side effects below so LRU/TTL
-    // refresh does not depend on the write path.
+    // PutQuery; step (3) decides what hosting side effects still run.
     let put_persisted = if state_matches {
         tracing::debug!(
             %key,
@@ -1999,6 +2413,7 @@ async fn cache_contract_locally(
                 state,
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract_code),
+                origin: crate::contract::PutOrigin::GetCacheWrite,
             })
             .await
         {
@@ -2035,8 +2450,7 @@ async fn cache_contract_locally(
         }
     } else {
         // No contract code + state differs — we can't cache (issue #2306).
-        // Still refresh hosting side effects below so re-GET TTL bookkeeping
-        // isn't gated on the write path.
+        // Nothing is held, so the hosting side effects below are skipped too.
         tracing::debug!(
             %key,
             "get: skipping local cache — contract code missing"
@@ -2044,10 +2458,49 @@ async fn cache_contract_locally(
         false
     };
 
-    // (3) Hosting side effects ALWAYS run (state_matches, put_persisted,
-    // or put failed). This mirrors the legacy invariant that a
-    // successful wire-level GET must refresh the hosting LRU/TTL
-    // regardless of what the local executor did with the state.
+    // (3) A contract this node does not hold only starts hosting if the reply
+    // was accepted (it already matched, or the executor took it). A reply the
+    // executor rejected, or one we cannot store for lack of contract code, does
+    // not make a new hosted contract. A contract this node already hosts keeps
+    // its read-recency refresh either way: the read is real demand, and the
+    // size charged is that of the copy held, not of the rejected reply.
+    let accepted = state_matches || put_persisted;
+    // The key the store holds the contract under, when the store has it. The
+    // executor verified it, unlike a key named by a code-less reply.
+    let stored_key = match &local_state {
+        Ok(ContractHandlerEvent::GetResponse {
+            key: Some(stored_key),
+            ..
+        }) => Some(*stored_key),
+        _ => None,
+    };
+    let held_size = match &local_state {
+        Ok(ContractHandlerEvent::GetResponse {
+            response: Ok(StoreResponse {
+                state: Some(local), ..
+            }),
+            ..
+        }) => Some(local.size() as u64),
+        _ => None,
+    };
+    let held = match (stored_key, held_size) {
+        (Some(stored_key), Some(size))
+            if !accepted && op_manager.ring.is_hosting_contract(&stored_key) =>
+        {
+            Some((stored_key, size))
+        }
+        _ => None,
+    };
+    if !accepted && held.is_none() {
+        return CacheOutcome::default();
+    }
+    let (key, state_size) = match (held, stored_key) {
+        (Some((stored_key, stored_size)), _) => (stored_key, stored_size),
+        // Identical bytes already in the store: host under the stored key, not
+        // the one a code-less reply names.
+        (None, Some(stored_key)) if state_matches => (stored_key, reply_state_size),
+        _ => (key, reply_state_size),
+    };
     let access_result = op_manager.ring.record_get_access(key, state_size, cause);
     // Sticky flag gating subscription renewal; only the client-originating
     // node sets it. Relays that pass through a Found MUST NOT taint their
@@ -2147,10 +2600,14 @@ async fn cache_contract_locally(
         crate::operations::broadcast_change_interests(op_manager, vec![], removed_contracts).await;
     }
 
-    // D-CACHE-RET: current state is held locally iff it already matched or we
-    // just persisted it. Relay callers gate register_downstream_subscriber on
-    // this (register-after-state, step 10 §1a).
-    state_matches || put_persisted
+    // D-CACHE-RET: current state is held locally iff it already matched, we
+    // just persisted it, or an already hosted copy answered the read. Relay
+    // callers gate register_downstream_subscriber on this (register-after-state,
+    // step 10 §1a).
+    CacheOutcome {
+        accepted_remote: accepted,
+        local_copy: accepted || held.is_some(),
+    }
 }
 
 /// Await `phase`, calling `on_tick` at once and then once a second while
@@ -2193,26 +2650,27 @@ async fn claim_noting_progress<T>(claim: impl std::future::Future<Output = T>) -
 
 /// Await a stream's `assembly`, noting client-op progress (#5838) when it
 /// starts and whenever `received_fragments` has grown since the last
-/// check (once a second), with the transport's own stall window plus the
-/// check spacing, and with the tail window when assembly succeeds. The
+/// check (once a second), with the stream's own stall window
+/// (`fragment_gap`, `StreamHandle::fragment_gap_limit`: 5 s on the UDP
+/// transport, the source path's gap on a QUIC path) plus the check
+/// spacing, and with the tail window when assembly succeeds. The
 /// shutdown drain then keeps waiting for a client GET whose body is
 /// streaming in, and stops soon after the stream stalls. A no-op on the
 /// sub-op path, which has no client-op scope.
 async fn assemble_noting_progress<T, E>(
     assembly: impl std::future::Future<Output = Result<T, E>>,
     received_fragments: impl Fn() -> usize,
+    fragment_gap: std::time::Duration,
 ) -> Result<T, E> {
-    // The transport's own stall rule for an inbound stream, plus the
-    // one-second spacing of the checks below.
-    const FRAGMENT_WINDOW: std::time::Duration = std::time::Duration::from_secs(
-        crate::transport::peer_connection::streaming::STREAM_INACTIVITY_TIMEOUT.as_secs() + 1,
-    );
+    // The stream's own stall rule, plus the one-second spacing of the
+    // checks below.
+    let fragment_window = fragment_gap + std::time::Duration::from_secs(1);
     let mut seen: Option<usize> = None;
     let result = await_with_ticks(assembly, || {
         let received = received_fragments();
         if seen.is_none_or(|seen| received > seen) {
             seen = Some(received);
-            crate::node::note_client_op_progress(FRAGMENT_WINDOW);
+            crate::node::note_client_op_progress(fragment_window);
         }
     })
     .await;
@@ -2245,10 +2703,27 @@ async fn assemble_and_cache_stream(
     peer_addr: std::net::SocketAddr,
     stream_id: StreamId,
     expected_key: ContractKey,
+    // The instance id this GET asked for. `expected_key` comes from the
+    // replying peer's header, so it cannot be the reference for what was
+    // requested.
+    requested: &ContractInstanceId,
     includes_contract: bool,
     // Hosting attribution for the store below; see `cache_contract_locally`.
     cause: crate::ring::HostingCause,
 ) -> Result<StreamProgress, AssemblyFailure> {
+    if expected_key.id() != requested {
+        note_reply_not_for_request();
+        return Err(AssemblyFailure {
+            message: format!(
+                "stream header is for {expected_key}, which is not the requested contract {requested}"
+            ),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
+
     // Test-only deterministic fault injection (#4345). Returning before
     // the claim mirrors the production claim-timeout failure (the inbound
     // stream is left orphaned for GC), so the retry path is exercised
@@ -2296,25 +2771,30 @@ async fn assemble_and_cache_stream(
         }
     };
 
-    let bytes =
-        match assemble_noting_progress(handle.assemble(), || handle.received_fragments()).await {
-            Ok(b) => b,
-            Err(e) => {
-                // Read fragment counts BEFORE building the error (the WHERE
-                // signal). The inactivity / cancelled AGGREGATE counters are
-                // recorded by the transport `StreamHandle::assemble` site itself
-                // (which also covers relay receive paths), so they are NOT
-                // re-recorded here — only the per-op terminal-event cause is
-                // classified from the `StreamError` variant.
-                let fragments_received = Some(handle.received_fragments() as u32);
-                let total_fragments = Some(handle.total_fragments() as u32);
-                return Err(AssemblyFailure::from_failure(
-                    &StreamFailure::Assembly(e),
-                    fragments_received,
-                    total_fragments,
-                ));
-            }
-        };
+    let bytes = match assemble_noting_progress(
+        handle.assemble(),
+        || handle.received_fragments(),
+        handle.fragment_gap_limit(),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            // Read fragment counts BEFORE building the error (the WHERE
+            // signal). The inactivity / cancelled AGGREGATE counters are
+            // recorded by the transport `StreamHandle::assemble` site itself
+            // (which also covers relay receive paths), so they are NOT
+            // re-recorded here — only the per-op terminal-event cause is
+            // classified from the `StreamError` variant.
+            let fragments_received = Some(handle.received_fragments() as u32);
+            let total_fragments = Some(handle.total_fragments() as u32);
+            return Err(AssemblyFailure::from_failure(
+                &StreamFailure::Assembly(e),
+                fragments_received,
+                total_fragments,
+            ));
+        }
+    };
 
     // Assembly succeeded: every expected fragment is present.
     let fragments_received = Some(handle.received_fragments() as u32);
@@ -2386,6 +2866,7 @@ async fn assemble_and_cache_stream(
     let is_client_requester = matches!(cause, crate::ring::HostingCause::ClientGet);
     let state_stored = cache_contract_locally(
         op_manager,
+        requested,
         payload.key,
         state,
         contract,
@@ -2396,7 +2877,7 @@ async fn assemble_and_cache_stream(
     Ok(StreamProgress {
         fragments_received,
         total_fragments,
-        state_stored,
+        state_stored: state_stored.accepted_remote,
     })
 }
 
@@ -2544,8 +3025,8 @@ fn advance_to_next_peer(
         // `k_closest_potentially_hosting` does admit addressless candidates
         // past its addr-keyed filters, but it can only ever be handed
         // `PeerAddr::Known` entries: every production write to
-        // `ConnectionManager::connections_by_location` (`add_connection`,
-        // `update_peer_identity`) stores an addr, `prune_connection` only
+        // `ConnectionManager::connections_by_location` (`add_connection`)
+        // stores an addr, `prune_connection` only
         // removes, and the getter returns a clone so no caller can mutate an
         // entry back to `Unknown`. Expect a flat zero on this reason; do NOT
         // treat its absence as a measured ring-health signal.
@@ -2960,10 +3441,12 @@ fn sub_op_driver<'a>(
         ),
         terminal_hop: None,
         not_found_hops: Vec::new(),
+        last_reply_wrong_key: false,
         asked_hops: Vec::new(),
         guesses_exhausted: false,
         first_hop_pin,
         pinned_only,
+        first_hops: Default::default(),
     }
 }
 
@@ -3005,6 +3488,7 @@ async fn drive_sub_op_get(
                 } => {
                     cache_contract_locally(
                         op_manager,
+                        &instance_id,
                         *key,
                         state.clone(),
                         contract.clone(),
@@ -3019,18 +3503,25 @@ async fn drive_sub_op_get(
                 // returns NotFound with the assembly cause attached.
                 Terminal::Streaming { .. } => {}
                 Terminal::LocalCompletion => {}
+                Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. } => {}
             }
 
             // Capture telemetry fields from the terminal before the store
             // re-query consumes ownership below.
             let terminal_key = match &terminal {
-                Terminal::InlineFound { key, .. } | Terminal::Streaming { key, .. } => Some(*key),
+                Terminal::InlineFound { key, .. }
+                | Terminal::Streaming { key, .. }
+                | Terminal::InlineCodeHash { key, .. }
+                | Terminal::StreamingCodeHash { key, .. } => Some(*key),
                 Terminal::LocalCompletion => None,
             };
             let streamed = matches!(terminal, Terminal::Streaming { .. });
             let hop_count = match &terminal {
                 Terminal::InlineFound { hop_count, .. } => Some(*hop_count),
-                Terminal::Streaming { .. } | Terminal::LocalCompletion => None,
+                Terminal::Streaming { .. }
+                | Terminal::LocalCompletion
+                | Terminal::InlineCodeHash { .. }
+                | Terminal::StreamingCodeHash { .. } => None,
             };
 
             // Resolve a GetResult by re-querying the local store. Mirrors
@@ -3201,6 +3692,7 @@ pub(crate) async fn start_relay_get<CB>(
     instance_id: ContractInstanceId,
     htl: usize,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     visited: VisitedPeers,
     fetch_contract: bool,
     subscribe: bool,
@@ -3236,15 +3728,51 @@ where
 
     // Routing/hosting attribution (Group C): count this as a genuine relayed
     // GET (past the dedup gate — a deduped duplicate is not a relay). Exclude
-    // the originator-loopback case: node.rs maps a client-originated GET
-    // (`source_addr=None`) to `upstream_addr=own_addr` and drives it through
-    // this same entry, so counting it would inflate `relayed_gets_total` with
-    // the node's OWN originations rather than genuine downstream forwards.
-    let originator_loopback =
-        Some(upstream_addr) == op_manager.ring.connection_manager.get_own_addr();
+    // the originator-loopback case (`originator_loopback == true` from
+    // `source_addr.is_none()` in `node.rs`), so counting it would not inflate
+    // `relayed_gets_total` with the node's own originations.
     if !originator_loopback {
         crate::node::network_status::record_relayed_get();
     }
+
+    // Bound the relay drivers one source may have in flight, and the node's
+    // total (ANT-2026-K0YQ8CG4). Held for the driver's lifetime. The node's
+    // own client GET (originator loopback) is not counted. Taken after the
+    // dedup gate, so a duplicate takes no slot.
+    let driver_permit = if originator_loopback {
+        None
+    } else {
+        match op_manager
+            .relay_driver_admission
+            .try_admit_logged(upstream_addr, "get")
+        {
+            Ok(permit) => Some(permit),
+            Err(_refusal) => {
+                op_manager.active_relay_get_txs.remove(&incoming_tx);
+                crate::operations::relay_admission::record_overload_not_found();
+                // One NotFound per refused request, so the requester moves on
+                // to its next peer now instead of waiting out its attempt.
+                let hop_count = op_manager
+                    .ring
+                    .max_hops_to_live
+                    .saturating_sub(htl.min(op_manager.ring.max_hops_to_live));
+                relay_send_not_found(
+                    &op_manager,
+                    incoming_tx,
+                    instance_id,
+                    upstream_addr,
+                    false,
+                    hop_count,
+                )
+                .await;
+                // Release the reply's `pending_op_results` slot now, as
+                // `run_relay_get` does at driver exit (see the yield there).
+                tokio::task::yield_now().await;
+                op_manager.release_pending_op_slot(incoming_tx).await;
+                return Ok(());
+            }
+        }
+    };
 
     tracing::debug!(
         tx = %incoming_tx,
@@ -3256,12 +3784,14 @@ where
     );
 
     GlobalExecutor::spawn(run_relay_get(
+        driver_permit,
         op_manager,
         conn_manager,
         incoming_tx,
         instance_id,
         htl,
         upstream_addr,
+        originator_loopback,
         visited,
         fetch_contract,
         subscribe,
@@ -3291,12 +3821,15 @@ impl Drop for RelayInflightGuard {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_relay_get<CB>(
+    // Held until the driver exits (ANT-2026-K0YQ8CG4).
+    _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
     op_manager: Arc<OpManager>,
     conn_manager: CB,
     incoming_tx: Transaction,
     instance_id: ContractInstanceId,
     htl: usize,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     visited: VisitedPeers,
     fetch_contract: bool,
     subscribe: bool,
@@ -3317,6 +3850,7 @@ async fn run_relay_get<CB>(
         instance_id,
         htl,
         upstream_addr,
+        originator_loopback,
         visited,
         fetch_contract,
         subscribe,
@@ -3341,15 +3875,15 @@ async fn run_relay_get<CB>(
     // removes the entry immediately so `test_pending_op_results_bounded`
     // stays under its leak ceiling.
     //
-    // Originator-loopback exception: when this driver runs on the
-    // originator's own node (`upstream_addr == own_addr`), the
+    // Originator-loopback exception: when this driver runs for a locally
+    // originated request (`originator_loopback == true`), the
     // `pending_op_results` callback for `incoming_tx` is the
-    // originator's `send_and_await` waiter — NOT one this driver
+    // originator's `send_and_await` waiter, not one this driver
     // installed. Releasing it here would emit `TransactionCompleted`
     // and remove the originator's callback BEFORE the loopback
     // `GetMsg::Response` arrives at the bypass, racing the
     // originator's wait. The originator's own driver completion
-    // path (via `ClientGetCompletionGuard` →
+    // path (via `ClientGetCompletionGuard` ->
     // `release_pending_op_slot`) cleans up the slot.
     //
     // Yield first so any in-flight `send_fire_and_forget` has time to
@@ -3359,8 +3893,6 @@ async fn run_relay_get<CB>(
     // the TransactionCompleted arrives before the insert and the
     // cleanup is a no-op (per the caveat in `OpCtx::send_fire_and_forget`
     // docs).
-    let own_addr = op_manager.ring.connection_manager.get_own_addr();
-    let originator_loopback = Some(upstream_addr) == own_addr;
     tokio::task::yield_now().await;
     if !originator_loopback {
         op_manager.release_pending_op_slot(incoming_tx).await;
@@ -3382,6 +3914,7 @@ async fn drive_relay_get<CB>(
     instance_id: ContractInstanceId,
     htl: usize,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     visited: VisitedPeers,
     fetch_contract: bool,
     subscribe: bool,
@@ -3396,6 +3929,7 @@ where
         instance_id,
         htl,
         upstream_addr,
+        originator_loopback,
         visited,
         fetch_contract,
         subscribe,
@@ -3419,6 +3953,7 @@ where
                 incoming_tx,
                 instance_id,
                 upstream_addr,
+                originator_loopback,
                 hop_count,
             )
             .await;
@@ -3434,22 +3969,41 @@ type LocalFallback = (ContractKey, WrappedState, Option<ContractContainer>);
 ///
 /// Mirrors `GetMsg::Request` match arm at `get.rs:1369-1433`.
 ///
-/// Returns `(local_value, local_fallback)`:
+/// Returns `Ok((local_value, local_fallback))`:
 /// - `local_value`: Some if we should serve immediately (active interest or
 ///   originator).  None if we should forward.
 /// - `local_fallback`: Some if we have stale local state with no active
 ///   interest — used as a fallback if all downstream peers return NotFound.
+///
+/// `Err(HandlerOverloaded)` when the contract handler refused the query for
+/// overload (ANT-2026-K0YQ8CG4). That says nothing about whether this node
+/// holds the contract, and the caller must not forward in that case: a
+/// forward would pass the overload on to the next hop, and from there along
+/// the whole path.
+///
+/// `originator_loopback`: the GET is this node's own client's. Its query goes
+/// on the client lane (`Priority::ClientLocal`), so a full relay lane cannot
+/// turn the node's own read of a contract it holds into a network lookup.
 async fn check_local_with_interest_gate(
     op_manager: &OpManager,
     instance_id: &ContractInstanceId,
     fetch_contract: bool,
-) -> (Option<LocalFallback>, Option<LocalFallback>) {
-    let get_result = op_manager
-        .notify_contract_handler(ContractHandlerEvent::GetQuery {
-            instance_id: *instance_id,
-            return_contract_code: fetch_contract,
-        })
-        .await;
+    originator_loopback: bool,
+) -> Result<(Option<LocalFallback>, Option<LocalFallback>), HandlerOverloaded> {
+    let query = ContractHandlerEvent::GetQuery {
+        instance_id: *instance_id,
+        return_contract_code: fetch_contract,
+    };
+    let get_result = if originator_loopback {
+        op_manager
+            .notify_contract_handler_prioritized(query, crate::contract::Priority::ClientLocal)
+            .await
+    } else {
+        op_manager.notify_contract_handler_relay(query).await
+    };
+    if local_get_was_refused(&get_result) {
+        return Err(HandlerOverloaded);
+    }
 
     let raw_local = match get_result {
         Ok(ContractHandlerEvent::GetResponse {
@@ -3471,7 +4025,7 @@ async fn check_local_with_interest_gate(
         _ => None,
     };
 
-    match raw_local {
+    Ok(match raw_local {
         None => (None, None),
         Some((key, state, contract)) => {
             // Interest gate (mirrors get.rs:1408-1433):
@@ -3479,18 +4033,47 @@ async fn check_local_with_interest_gate(
             // Peers with only stale LRU cache (no active interest) defer to
             // the network but keep the local value as fallback.
             if !op_manager.interest_manager.has_local_interest(&key) {
-                // Stale cache only — defer to network, keep as fallback.
+                // Stale cache only — defer to network, keep as fallback, but
+                // only while this node still hosts the contract or has it in use (the
+                // same rule as `Ring::may_merge_relayed_update`: such a copy
+                // still receives updates). An evicted
+                // copy awaiting reclamation is not in the update mesh and no
+                // longer receives updates, so its bytes are frozen: serving
+                // them would answer a read from a stale copy (hosting
+                // invariant 1).
                 tracing::debug!(
                     %instance_id,
                     "GET relay: stale cache (no local interest), will forward"
                 );
-                (None, Some((key, state, contract)))
+                if op_manager.ring.may_merge_relayed_update(&key) {
+                    (None, Some((key, state, contract)))
+                } else {
+                    (None, None)
+                }
             } else {
                 // Actively hosting with interest — serve immediately.
                 (Some((key, state, contract)), None)
             }
         }
-    }
+    })
+}
+
+/// The contract handler refused a relay GET's local query for overload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HandlerOverloaded;
+
+/// Whether the handler answered a local GET query with the typed
+/// `ContractQueueFull` refusal (a full admission lane or a full fair queue).
+fn local_get_was_refused(
+    result: &Result<ContractHandlerEvent, crate::contract::ContractError>,
+) -> bool {
+    matches!(
+        result,
+        Ok(ContractHandlerEvent::GetResponse {
+            response: Err(err),
+            ..
+        }) if err.is_contract_queue_full()
+    )
 }
 
 /// A skip list that admits exactly one peer, so
@@ -3732,6 +4315,7 @@ async fn relay_send_not_found(
     tx: Transaction,
     instance_id: ContractInstanceId,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     hop_count: usize,
 ) {
     let msg = NetMessage::from(GetMsg::Response {
@@ -3741,16 +4325,15 @@ async fn relay_send_not_found(
         hop_count,
     });
     let mut ctx = op_manager.op_ctx(tx);
-    // Originator-loopback: when this driver runs on the originator's
-    // own node (`upstream_addr == own_addr`), routing the wire-bound
+    // Originator-loopback: when this driver runs for a locally originated
+    // request (`originator_loopback == true`), routing the wire-bound
     // `send_fire_and_forget(own_addr, ...)` would attempt a
     // self-connection (no peer entry exists for own_addr). Use
     // `send_local_loopback` to route as `InboundMessage` instead, so
     // the bypass at `handle_pure_network_message_v1` can forward the
     // terminal Response to the originator's `pending_op_results`
     // waiter. Mirrors `relay_put_send_response`'s loopback branch.
-    let own_addr = op_manager.ring.connection_manager.get_own_addr();
-    let send_result = if Some(upstream_addr) == own_addr {
+    let send_result = if originator_loopback {
         ctx.send_local_loopback(msg).await
     } else {
         ctx.send_fire_and_forget(upstream_addr, msg).await
@@ -3766,13 +4349,739 @@ async fn relay_send_not_found(
     }
 }
 
-/// Build and send a `GetMsg::Response{Found}` (inline, non-streaming) to
-/// `upstream_addr`.  Returns an error on serialization failure.
+/// Extract the underlying WASM code `Arc` and owned `Parameters` from a V1
+/// `ContractContainer` (#5707).
+fn extract_code_and_params(
+    contract: &ContractContainer,
+) -> Option<(Arc<ContractCode<'static>>, Parameters<'static>)> {
+    match contract {
+        ContractContainer::Wasm(ContractWasmAPIVersion::V1(v1)) => {
+            Some((v1.code().clone(), v1.params().clone()))
+        }
+        // `ContractContainer` / `ContractWasmAPIVersion` are `#[non_exhaustive]`
+        // in `freenet-stdlib`; future container versions fall back to legacy send.
+        ContractContainer::Wasm(_) | _ => None,
+    }
+}
+
+/// Pull verified raw WASM bytes for `code_hash` from a single hop via
+/// `GetMsg::FetchCode` -> `CodeResponse` / `CodeResponseStreaming` (#5707).
+async fn fetch_remote_code_once(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    code_hash: CodeHash,
+) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
+    let code_tx = Transaction::new::<GetMsg>();
+    let mut ctx = op_manager.op_ctx(code_tx);
+    let req = NetMessage::from(GetMsg::FetchCode {
+        id: code_tx,
+        code_hash,
+    });
+    let reply = tokio::time::timeout(OPERATION_TTL, ctx.send_to_and_await(peer_addr, req)).await;
+    op_manager.release_pending_op_slot(code_tx).await;
+
+    let reply = match reply {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(err)) => {
+            // Only a disconnect of the contacted peer blames that peer; local
+            // callback drops (`NotificationError`) or disconnects of some other
+            // peer blame nobody (operations.md).
+            let peer_caused =
+                matches!(&err, OpError::PeerDisconnected { peer } if *peer == peer_addr);
+            return Err(AssemblyFailure {
+                message: format!("FetchCode({code_hash}) to {peer_addr} failed: {err}"),
+                cause: StreamAbortCause::ClaimTimeout,
+                peer_caused,
+                fragments_received: None,
+                total_fragments: None,
+            });
+        }
+        Err(_elapsed) => {
+            return Err(AssemblyFailure {
+                message: format!("FetchCode({code_hash}) to {peer_addr} timed out"),
+                cause: StreamAbortCause::ClaimTimeout,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            });
+        }
+    };
+
+    let raw_bytes = match reply {
+        NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+            code_hash: reply_hash,
+            code: Some(bytes),
+            ..
+        })) => {
+            if reply_hash != code_hash {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponse hash mismatch: expected {code_hash}, got {reply_hash}"
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
+            if bytes.len() > crate::wasm_runtime::MAX_MODULE_BYTES {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponse size {} exceeds MAX_MODULE_BYTES ({}) from {peer_addr}",
+                        bytes.len(),
+                        crate::wasm_runtime::MAX_MODULE_BYTES
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
+            bytes
+        }
+        NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+            code_hash: reply_hash,
+            code: None,
+            ..
+        })) => {
+            return Err(AssemblyFailure {
+                message: format!("peer {peer_addr} does not hold code {reply_hash}"),
+                cause: StreamAbortCause::PayloadInvalid,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            });
+        }
+        NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
+            code_hash: reply_hash,
+            stream_id,
+            total_size,
+            ..
+        })) => {
+            if reply_hash != code_hash {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming hash mismatch: expected {code_hash}, got {reply_hash}"
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
+            // Enforce MAX_MODULE_BYTES BEFORE claiming or assembling the stream
+            // so a malicious peer cannot force a 158 MiB stream allocation.
+            if total_size > crate::wasm_runtime::MAX_MODULE_BYTES as u64 {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming total_size {total_size} exceeds MAX_MODULE_BYTES ({}) from {peer_addr}",
+                        crate::wasm_runtime::MAX_MODULE_BYTES
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
+            let handle =
+                match claim_noting_progress(op_manager.orphan_stream_registry().claim_or_wait(
+                    peer_addr,
+                    stream_id,
+                    STREAM_CLAIM_TIMEOUT,
+                ))
+                .await
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        return Err(AssemblyFailure::from_failure(
+                            &StreamFailure::Claim(e),
+                            None,
+                            None,
+                        ));
+                    }
+                };
+            // Verify transport-level stream length BEFORE awaiting assembly so a
+            // peer cannot advertise a small `total_size` in the control header
+            // while streaming up to MAX_STREAM_SIZE (~158 MiB) on `stream_id`.
+            let handle_bytes = handle.total_bytes();
+            if handle_bytes > crate::wasm_runtime::MAX_MODULE_BYTES as u64
+                || handle_bytes != total_size
+            {
+                handle.cancel();
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming stream length {handle_bytes} mismatches advertised {total_size} or exceeds MAX_MODULE_BYTES ({}) from {peer_addr}",
+                        crate::wasm_runtime::MAX_MODULE_BYTES
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
+            let assembled = match assemble_noting_progress(
+                handle.assemble(),
+                || handle.received_fragments(),
+                handle.fragment_gap_limit(),
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    let fragments_received = Some(handle.received_fragments() as u32);
+                    let total_fragments = Some(handle.total_fragments() as u32);
+                    return Err(AssemblyFailure::from_failure(
+                        &StreamFailure::Assembly(e),
+                        fragments_received,
+                        total_fragments,
+                    ));
+                }
+            };
+            if assembled.len() > crate::wasm_runtime::MAX_MODULE_BYTES
+                || assembled.len() as u64 != total_size
+            {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming assembled {} bytes (advertised {total_size}, max {}) from {peer_addr}",
+                        assembled.len(),
+                        crate::wasm_runtime::MAX_MODULE_BYTES
+                    ),
+                    cause: StreamAbortCause::PayloadInvalid,
+                    peer_caused: true,
+                    fragments_received: Some(handle.received_fragments() as u32),
+                    total_fragments: Some(handle.total_fragments() as u32),
+                });
+            }
+            assembled.to_vec()
+        }
+        other => {
+            return Err(AssemblyFailure {
+                message: format!("unexpected reply to FetchCode({code_hash}): {other}"),
+                cause: StreamAbortCause::PayloadInvalid,
+                peer_caused: false,
+                fragments_received: None,
+                total_fragments: None,
+            });
+        }
+    };
+
+    let actual_hash = CodeHash::from_code(&raw_bytes);
+    if actual_hash != code_hash {
+        return Err(AssemblyFailure {
+            message: format!(
+                "fetched WASM bytes hash {actual_hash} != expected {code_hash} from {peer_addr}"
+            ),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
+    Ok(Arc::new(ContractCode::from(raw_bytes)))
+}
+
+/// Resolve and cryptographically verify a `ContractContainer` from `(key, params)`
+/// using local code first, falling back to a single-hop `GetMsg::FetchCode` pull
+/// from `peer_addr` on a cache/disk miss (#5707).
+async fn resolve_code_hash_contract(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    key: ContractKey,
+    params: Parameters<'static>,
+    priority: crate::contract::Priority,
+) -> Result<ContractContainer, AssemblyFailure> {
+    // Reject forged `(key, params)` immediately before any disk read or remote
+    // `FetchCode` round-trip.
+    if !crate::operations::put::verify_key_matches_params(&key, &params) {
+        return Err(AssemblyFailure {
+            message: format!("code-hash GET params do not derive expected instance id for {key}"),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
+
+    let code_hash = *key.code_hash();
+    if let crate::node::LocalCodeLookup::Hit(local_code) =
+        op_manager.lookup_local_code(code_hash, priority).await
+    {
+        return reconstruct_and_verify_container(&key, params, local_code).map_err(|reason| {
+            AssemblyFailure {
+                message: format!("code-hash GET verification failed for {key}: {reason}"),
+                cause: StreamAbortCause::PayloadInvalid,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            }
+        });
+    }
+
+    let fetched = fetch_remote_code_once(op_manager, peer_addr, code_hash).await?;
+    let container =
+        reconstruct_and_verify_container(&key, params, fetched.clone()).map_err(|reason| {
+            AssemblyFailure {
+                message: format!("fetched code verification failed for {key}: {reason}"),
+                cause: StreamAbortCause::PayloadInvalid,
+                peer_caused: true,
+                fragments_received: None,
+                total_fragments: None,
+            }
+        })?;
+    op_manager.cache_recent_code(fetched);
+    Ok(container)
+}
+
+/// Claim and assemble a `GetMsg::ResponseCodeHashStreaming` payload (#5707).
+async fn assemble_code_hash_stream_payload(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    stream_id: StreamId,
+    expected_key: ContractKey,
+    requested: &ContractInstanceId,
+) -> Result<(GetCodeHashStreamingPayload, StreamProgress), AssemblyFailure> {
+    if expected_key.id() != requested {
+        note_reply_not_for_request();
+        return Err(AssemblyFailure {
+            message: format!(
+                "code-hash stream header is for {expected_key}, not requested {requested}"
+            ),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
+    let handle = match claim_noting_progress(op_manager.orphan_stream_registry().claim_or_wait(
+        peer_addr,
+        stream_id,
+        STREAM_CLAIM_TIMEOUT,
+    ))
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            if matches!(e, OrphanStreamError::Timeout) {
+                crate::node::network_status::record_stream_recv_abort_claim_timeout();
+            }
+            return Err(AssemblyFailure::from_failure(
+                &StreamFailure::Claim(e),
+                None,
+                None,
+            ));
+        }
+    };
+    let bytes = match assemble_noting_progress(
+        handle.assemble(),
+        || handle.received_fragments(),
+        handle.fragment_gap_limit(),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let fragments_received = Some(handle.received_fragments() as u32);
+            let total_fragments = Some(handle.total_fragments() as u32);
+            return Err(AssemblyFailure::from_failure(
+                &StreamFailure::Assembly(e),
+                fragments_received,
+                total_fragments,
+            ));
+        }
+    };
+    let fragments_received = Some(handle.received_fragments() as u32);
+    let total_fragments = Some(handle.total_fragments() as u32);
+    let payload: GetCodeHashStreamingPayload = match bincode::deserialize(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            crate::node::network_status::record_stream_recv_abort_deserialize(
+                fragments_received,
+                total_fragments,
+            );
+            return Err(AssemblyFailure {
+                message: format!("deserialize GetCodeHashStreamingPayload: {e}"),
+                cause: StreamAbortCause::Deserialize,
+                peer_caused: true,
+                fragments_received,
+                total_fragments,
+            });
+        }
+    };
+    if payload.key.id() != expected_key.id()
+        || payload.key.code_hash() != expected_key.code_hash()
+        || payload.key.id() != requested
+    {
+        crate::node::network_status::record_stream_recv_abort_deserialize(
+            fragments_received,
+            total_fragments,
+        );
+        return Err(AssemblyFailure {
+            message: format!(
+                "code-hash stream key mismatch: expected {expected_key}, got {}",
+                payload.key
+            ),
+            cause: StreamAbortCause::PayloadInvalid,
+            peer_caused: true,
+            fragments_received,
+            total_fragments,
+        });
+    }
+    Ok((
+        payload,
+        StreamProgress {
+            fragments_received,
+            total_fragments,
+            state_stored: false,
+        },
+    ))
+}
+
+/// Send a code-hash-first GET Found response (`ResponseCodeHash` or
+/// `ResponseCodeHashStreaming`) to a remote peer at or above
+/// `CODE_HASH_FIRST_MIN_VERSION` (#5707).
+#[allow(clippy::too_many_arguments)]
+async fn relay_send_found_code_hash<CB>(
+    op_manager: &OpManager,
+    conn_manager: &CB,
+    ctx: &mut crate::operations::op_ctx::OpCtx,
+    tx: Transaction,
+    instance_id: ContractInstanceId,
+    upstream_addr: SocketAddr,
+    key: ContractKey,
+    state: WrappedState,
+    code: Arc<ContractCode<'static>>,
+    params: Parameters<'static>,
+    hop_count: usize,
+    stream_kind: crate::node::OutboundStreamKind,
+) -> Result<(), OpError>
+where
+    CB: NetworkBridge + Clone + Send + 'static,
+{
+    // Populate `contract_code_cache` BEFORE sending upstream so an immediate
+    // single-hop `GetMsg::FetchCode` from `upstream_addr` hits O(1) without
+    // racing `cache_contract_locally` or eviction.
+    op_manager.cache_recent_code(code);
+
+    let payload = GetCodeHashStreamingPayload { key, state, params };
+    let payload_len = match bincode::serialized_size(&payload) {
+        Ok(len) => len,
+        Err(e) => {
+            return Err(OpError::NotificationChannelError(format!(
+                "Failed to size GET code-hash relay payload: {e}"
+            )));
+        }
+    };
+
+    if crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_len as usize)
+    {
+        if let Err(refusal) = op_manager.outbound_payload_budget.precheck(
+            upstream_addr,
+            key,
+            crate::node::outbound_budget::SharedPayloadKind::CodeHashStateAndParams,
+            payload_len,
+        ) {
+            tracing::debug!(
+                tx = %tx,
+                contract = %key,
+                target = %upstream_addr,
+                total_size = payload_len,
+                reason = %refusal,
+                "GET relay (code-hash): response refused by outbound payload budget"
+            );
+            return Err(OpError::NotificationChannelError(format!(
+                "GET code-hash response of {payload_len} bytes for {key} to {upstream_addr} refused: {refusal}"
+            )));
+        }
+        let state_hash: [u8; 32] = blake3::hash(payload.state.as_ref()).into();
+        let shared_key = crate::node::outbound_budget::SharedPayloadKey {
+            contract: key,
+            state_hash,
+            kind: crate::node::outbound_budget::SharedPayloadKind::CodeHashStateAndParams,
+        };
+        let payload_bytes = match op_manager.outbound_payload_budget.try_reserve_shared(
+            upstream_addr,
+            shared_key,
+            payload_len,
+            || bincode::serialize(&payload),
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Err(OpError::NotificationChannelError(format!(
+                    "GET code-hash response budget/serialize error for {key}: {err:?}"
+                )));
+            }
+        };
+        let sid = StreamId::next();
+        let header = NetMessage::from(GetMsg::ResponseCodeHashStreaming {
+            id: tx,
+            instance_id,
+            stream_id: sid,
+            key,
+            total_size: payload_bytes.len() as u64,
+            hop_count,
+        });
+        let embedded = bincode::serialize(&header).ok().map(bytes::Bytes::from);
+        ctx.send_fire_and_forget(upstream_addr, header)
+            .await
+            .map_err(|_| OpError::NotificationError)?;
+        // Once the `ResponseCodeHashStreaming` header has been sent, do NOT
+        // propagate a `send_stream` failure as `Err` (which would cause
+        // `drive_relay_get` to emit a contradictory `Response{NotFound}` to the
+        // same upstream); log and return `Ok(())` so upstream's stream claim
+        // times out cleanly (parity with `pipe_stream`).
+        if let Err(e) = conn_manager
+            .send_stream(upstream_addr, sid, payload_bytes, embedded, stream_kind)
+            .await
+        {
+            tracing::warn!(
+                tx = %tx,
+                contract = %key,
+                %upstream_addr,
+                %sid,
+                error = %e,
+                "GET relay (code-hash): send_stream failed AFTER ResponseCodeHashStreaming header went upstream"
+            );
+        }
+        Ok(())
+    } else {
+        let msg = NetMessage::from(GetMsg::ResponseCodeHash {
+            id: tx,
+            instance_id,
+            key: payload.key,
+            state: payload.state,
+            params: payload.params,
+            hop_count,
+        });
+        ctx.send_fire_and_forget(upstream_addr, msg)
+            .await
+            .map_err(|_| OpError::NotificationError)
+    }
+}
+
+/// RAII guard removing `incoming_tx` from `active_relay_get_txs` when a
+/// `FetchCode` responder finishes or panics (#5707).
+struct CodeFetchDedupGuard {
+    op_manager: Arc<OpManager>,
+    incoming_tx: Transaction,
+}
+
+impl Drop for CodeFetchDedupGuard {
+    fn drop(&mut self) {
+        self.op_manager
+            .active_relay_get_txs
+            .remove(&self.incoming_tx);
+    }
+}
+
+/// Handle a single-hop inbound `GetMsg::FetchCode` request (#5707), bounded by
+/// `active_relay_get_txs` deduplication and `relay_driver_admission`. Replies
+/// with inline `CodeResponse` (or `None` if absent) or `CodeResponseStreaming`
+/// + raw WASM stream when the blob exceeds `streaming_threshold`.
+pub(crate) async fn start_code_fetch_responder<CB>(
+    op_manager: Arc<OpManager>,
+    conn_manager: CB,
+    incoming_tx: Transaction,
+    code_hash: CodeHash,
+    upstream_addr: SocketAddr,
+) -> Result<(), OpError>
+where
+    CB: NetworkBridge + Clone + Send + 'static,
+{
+    if !op_manager.active_relay_get_txs.insert(incoming_tx) {
+        RELAY_DEDUP_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+
+    let permit = match op_manager
+        .relay_driver_admission
+        .try_admit_logged(upstream_addr, "get_fetch_code")
+    {
+        Ok(permit) => permit,
+        Err(_refusal) => {
+            op_manager.active_relay_get_txs.remove(&incoming_tx);
+            let mut ctx = op_manager.op_ctx(incoming_tx);
+            let msg = NetMessage::from(GetMsg::CodeResponse {
+                id: incoming_tx,
+                code_hash,
+                code: None,
+            });
+            if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %code_hash,
+                    target = %upstream_addr,
+                    error = %err,
+                    "FetchCode responder: failed to send overload None reply"
+                );
+            }
+            // Note: fire-and-forget never installed a `pending_op_results`
+            // entry, so never call `release_pending_op_slot(incoming_tx)`.
+            return Ok(());
+        }
+    };
+
+    let dedup_guard = CodeFetchDedupGuard {
+        op_manager: op_manager.clone(),
+        incoming_tx,
+    };
+
+    GlobalExecutor::spawn(async move {
+        let _dedup_guard = dedup_guard;
+        let _permit = permit;
+        let mut ctx = op_manager.op_ctx(incoming_tx);
+        let code = match op_manager
+            .lookup_local_code(code_hash, crate::contract::Priority::NetworkRelay)
+            .await
+        {
+            crate::node::LocalCodeLookup::Hit(c) => Some(c),
+            crate::node::LocalCodeLookup::Miss | crate::node::LocalCodeLookup::Overloaded => None,
+        };
+        match code {
+            None => {
+                let msg = NetMessage::from(GetMsg::CodeResponse {
+                    id: incoming_tx,
+                    code_hash,
+                    code: None,
+                });
+                if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        %code_hash,
+                        target = %upstream_addr,
+                        error = %err,
+                        "FetchCode responder: failed to send None reply"
+                    );
+                }
+            }
+            Some(code) => {
+                let raw_len = code.data().len();
+                if crate::operations::should_use_streaming(op_manager.streaming_threshold, raw_len)
+                {
+                    let synthetic_key = ContractKey::from_id_and_code(
+                        ContractInstanceId::new(*code_hash),
+                        code_hash,
+                    );
+                    let raw_len_u64 = raw_len as u64;
+                    if op_manager
+                        .outbound_payload_budget
+                        .precheck(
+                            upstream_addr,
+                            synthetic_key,
+                            crate::node::outbound_budget::SharedPayloadKind::CodeResponse,
+                            raw_len_u64,
+                        )
+                        .is_err()
+                    {
+                        let msg = NetMessage::from(GetMsg::CodeResponse {
+                            id: incoming_tx,
+                            code_hash,
+                            code: None,
+                        });
+                        if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await {
+                            tracing::debug!(
+                                tx = %incoming_tx,
+                                %code_hash,
+                                target = %upstream_addr,
+                                error = %err,
+                                "FetchCode responder: failed to send budget-refused None reply"
+                            );
+                        }
+                    } else {
+                        let state_hash: [u8; 32] = *code_hash;
+                        let shared_key = crate::node::outbound_budget::SharedPayloadKey {
+                            contract: synthetic_key,
+                            state_hash,
+                            kind: crate::node::outbound_budget::SharedPayloadKind::CodeResponse,
+                        };
+                        match op_manager.outbound_payload_budget.try_reserve_shared(
+                            upstream_addr,
+                            shared_key,
+                            raw_len_u64,
+                            || Ok::<Vec<u8>, std::convert::Infallible>(code.data().to_vec()),
+                        ) {
+                            Ok(payload_bytes) => {
+                                let sid = StreamId::next();
+                                let header = NetMessage::from(GetMsg::CodeResponseStreaming {
+                                    id: incoming_tx,
+                                    code_hash,
+                                    stream_id: sid,
+                                    total_size: payload_bytes.len() as u64,
+                                });
+                                let embedded =
+                                    bincode::serialize(&header).ok().map(bytes::Bytes::from);
+                                if ctx
+                                    .send_fire_and_forget(upstream_addr, header)
+                                    .await
+                                    .is_ok()
+                                {
+                                    if let Err(err) = conn_manager
+                                        .send_stream(
+                                            upstream_addr,
+                                            sid,
+                                            payload_bytes,
+                                            embedded,
+                                            crate::node::OutboundStreamKind::GetServe,
+                                        )
+                                        .await
+                                    {
+                                        tracing::debug!(
+                                            tx = %incoming_tx,
+                                            %code_hash,
+                                            target = %upstream_addr,
+                                            error = %err,
+                                            "FetchCode responder: send_stream failed"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let msg = NetMessage::from(GetMsg::CodeResponse {
+                                    id: incoming_tx,
+                                    code_hash,
+                                    code: None,
+                                });
+                                if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await
+                                {
+                                    tracing::debug!(
+                                        tx = %incoming_tx,
+                                        %code_hash,
+                                        target = %upstream_addr,
+                                        error = %err,
+                                        "FetchCode responder: failed to send reserve-failed None reply"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let msg = NetMessage::from(GetMsg::CodeResponse {
+                        id: incoming_tx,
+                        code_hash,
+                        code: Some(code.data().to_vec()),
+                    });
+                    if let Err(err) = ctx.send_fire_and_forget(upstream_addr, msg).await {
+                        tracing::debug!(
+                            tx = %incoming_tx,
+                            %code_hash,
+                            target = %upstream_addr,
+                            error = %err,
+                            "FetchCode responder: failed to send inline CodeResponse"
+                        );
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Build and send a `GetMsg::Response{Found}` (or code-hash-first variant for
+/// capable remote peers, or `ResponseStreaming` when above threshold) to
+/// `upstream_addr`. Returns an error on serialization or send failure.
 ///
-/// `hop_count` is the forward-path hop count to embed in the Response. For
-/// the storer's own initial Found, this is `max_htl - incoming_htl`. For a
-/// relay bubbling up a downstream Found, this is the downstream Response's
-/// `hop_count` (preserved through the bubble-up chain).
+/// `hop_count` is the forward-path hop count to embed in the Response:
+/// `max_htl - incoming_htl` for the storer's initial Found, or the downstream
+/// Response's `hop_count` preserved through the bubble-up chain.
 #[allow(clippy::too_many_arguments)]
 async fn relay_send_found<CB>(
     op_manager: &OpManager,
@@ -3780,10 +5089,12 @@ async fn relay_send_found<CB>(
     tx: Transaction,
     instance_id: ContractInstanceId,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     key: ContractKey,
     state: WrappedState,
     contract: Option<ContractContainer>,
     hop_count: usize,
+    stream_kind: crate::node::OutboundStreamKind,
 ) -> Result<(), OpError>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -3793,8 +5104,7 @@ where
     // the wire-bound self-connection failure. See `relay_send_not_found`
     // for the full rationale. No streaming over loopback — there's no
     // network benefit and it avoids loopback-stream complexity.
-    let own_addr = op_manager.ring.connection_manager.get_own_addr();
-    if Some(upstream_addr) == own_addr {
+    if originator_loopback {
         let msg = NetMessage::from(GetMsg::Response {
             id: tx,
             instance_id,
@@ -3811,6 +5121,36 @@ where
             .send_local_loopback(msg)
             .await
             .map_err(|_| OpError::NotificationError);
+    }
+
+    // Code-hash-first GET (#5707): when sending a Found response with contract
+    // code to a remote peer at or above `CODE_HASH_FIRST_MIN_VERSION`, omit the
+    // WASM binary and send `ResponseCodeHash` / `ResponseCodeHashStreaming`.
+    if op_manager
+        .ring
+        .connection_manager
+        .supports_code_hash_first(upstream_addr)
+        && let Some(ref c) = contract
+        && let Some((code, params)) = extract_code_and_params(c)
+        && CodeHash::from_code(code.data()) == *key.code_hash()
+        && *code.hash() == *key.code_hash()
+        && crate::contract::wasm_is_valid_without_debug_sections(code.data()).is_ok()
+    {
+        return relay_send_found_code_hash(
+            op_manager,
+            conn_manager,
+            &mut ctx,
+            tx,
+            instance_id,
+            upstream_addr,
+            key,
+            state,
+            code,
+            params,
+            hop_count,
+            stream_kind,
+        )
+        .await;
     }
 
     // Remote upstream: stream large payloads instead of falling back to
@@ -3830,17 +5170,95 @@ where
             contract,
         },
     };
-    let payload_bytes = match bincode::serialize(&payload) {
-        Ok(b) => b,
+    // The length, without allocating, so a response the budget refuses is
+    // never serialized.
+    let payload_len = match bincode::serialized_size(&payload) {
+        Ok(len) => len,
         Err(e) => {
             return Err(OpError::NotificationChannelError(format!(
-                "Failed to serialize GET relay forward payload: {e}"
+                "Failed to size GET relay forward payload: {e}"
             )));
         }
     };
 
-    if crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_bytes.len())
+    if crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_len as usize)
     {
+        // The relay dedup gate bounds requests, not queued response bytes.
+        // Charge this response to the recipient's source and to the node
+        // BEFORE the header goes out; concurrent streams of the same response
+        // share one serialized copy. The charge lives as long as the transport
+        // holds the bytes. A refusal is an `Err`, which `drive_relay_get` answers
+        // upstream with NotFound, so the requester moves on to its next peer.
+        // A response the budget has no room for is refused on its length
+        // alone, before the state is hashed.
+        if let Err(refusal) = op_manager.outbound_payload_budget.precheck(
+            upstream_addr,
+            key,
+            crate::node::outbound_budget::SharedPayloadKind::Legacy { includes_contract },
+            payload_len,
+        ) {
+            tracing::debug!(
+                tx = %tx,
+                contract = %key,
+                target = %upstream_addr,
+                total_size = payload_len,
+                reason = %refusal,
+                "GET relay: response refused by the outbound payload budget"
+            );
+            return Err(OpError::NotificationChannelError(format!(
+                "GET response of {payload_len} bytes for {key} to {upstream_addr} \
+                 refused: {refusal}"
+            )));
+        }
+        // The state's hash names the serialized copy that concurrent streams
+        // of this response share. Only an admitted streamed response needs it.
+        let state_hash: [u8; 32] = payload
+            .value
+            .state
+            .as_ref()
+            .map(|state| blake3::hash(state.as_ref()).into())
+            .unwrap_or([0; 32]);
+        let shared_key = crate::node::outbound_budget::SharedPayloadKey {
+            contract: key,
+            state_hash,
+            kind: crate::node::outbound_budget::SharedPayloadKind::Legacy { includes_contract },
+        };
+        let payload_bytes = match op_manager.outbound_payload_budget.try_reserve_shared(
+            upstream_addr,
+            shared_key,
+            payload_len,
+            || bincode::serialize(&payload),
+        ) {
+            Ok(bytes) => bytes,
+            Err(crate::node::outbound_budget::SharedReserveError::Refused(refusal)) => {
+                // Debug: the driver logs the returned error at warn already.
+                tracing::debug!(
+                    tx = %tx,
+                    contract = %key,
+                    target = %upstream_addr,
+                    total_size = payload_len,
+                    reason = %refusal,
+                    "GET relay: response refused by the outbound payload budget"
+                );
+                return Err(OpError::NotificationChannelError(format!(
+                    "GET response of {payload_len} bytes for {key} to {upstream_addr} \
+                     refused: {refusal}"
+                )));
+            }
+            Err(crate::node::outbound_budget::SharedReserveError::Serialize(e)) => {
+                return Err(OpError::NotificationChannelError(format!(
+                    "Failed to serialize GET relay forward payload: {e}"
+                )));
+            }
+            Err(crate::node::outbound_budget::SharedReserveError::LengthMismatch {
+                charged,
+                produced,
+            }) => {
+                return Err(OpError::NotificationChannelError(format!(
+                    "GET relay payload serialized to {produced} bytes, charged {charged}"
+                )));
+            }
+        };
         let sid = StreamId::next();
         tracing::info!(
             tx = %tx,
@@ -3888,12 +5306,7 @@ where
             .await
             .map_err(|_| OpError::NotificationError)?;
         conn_manager
-            .send_stream(
-                upstream_addr,
-                sid,
-                bytes::Bytes::from(payload_bytes),
-                embedded,
-            )
+            .send_stream(upstream_addr, sid, payload_bytes, embedded, stream_kind)
             .await
             .map_err(|e| {
                 OpError::NotificationChannelError(format!("get relay send_stream failed: {e}"))
@@ -3921,24 +5334,119 @@ where
 /// did this node's OWN request put the contract here, or did someone else's
 /// merely transit?
 ///
-/// `node.rs` maps a locally-originated GET (`source_addr = None`) to
-/// `upstream_addr = own_addr` and drives it through this same forwarding driver,
+/// `node.rs` passes `originator_loopback = source_addr.is_none()` explicitly
+/// when driving a locally-originated GET through this same forwarding driver,
 /// so "this driver is running" does NOT imply transit. Counting that loopback as
 /// transit defeats the whole point of the enum, which exists to separate our own
-/// demand from someone else's. `start_relay_get` already applies exactly this
-/// gate before `record_relayed_get`; this is the hosting-side twin of it.
-///
-/// Fails safe to [`HostingCause::TransitGet`] when our own address is unknown:
-/// an unattributable store is someone else's until proven otherwise, and the
-/// symmetric mistake (inflating this node's own demand) is the one that would
-/// mislead a hosting-policy decision.
-fn relay_get_hosting_cause(
-    own_addr: Option<SocketAddr>,
-    upstream_addr: SocketAddr,
-) -> crate::ring::HostingCause {
-    match own_addr {
-        Some(own) if own == upstream_addr => crate::ring::HostingCause::ClientGet,
-        _ => crate::ring::HostingCause::TransitGet,
+/// demand from someone else's. `start_relay_get` already applies the same
+/// `originator_loopback` gate before `record_relayed_get`; this is the
+/// hosting-side twin of it.
+fn relay_get_hosting_cause(originator_loopback: bool) -> crate::ring::HostingCause {
+    if originator_loopback {
+        crate::ring::HostingCause::ClientGet
+    } else {
+        crate::ring::HostingCause::TransitGet
+    }
+}
+
+/// Resolve code-hash-first GET replies (`InlineCodeHash` / `StreamingCodeHash`)
+/// into `Terminal::InlineFound` before `drive_relay_get_inner`'s main outcome
+/// match (#5707), so forwarding-before-caching, existence proofs, and
+/// downstream subscriber registration stay centralized in the single
+/// `InlineFound` arm.
+async fn resolve_relay_code_hash_outcome(
+    op_manager: &OpManager,
+    incoming_tx: Transaction,
+    instance_id: &ContractInstanceId,
+    peer_addr: SocketAddr,
+    outcome: AttemptOutcome<Terminal>,
+) -> Result<AttemptOutcome<Terminal>, AssemblyFailure> {
+    match outcome {
+        AttemptOutcome::Terminal(Terminal::InlineCodeHash {
+            key,
+            state,
+            params,
+            hop_count,
+        }) => {
+            let contract = resolve_code_hash_contract(
+                op_manager,
+                peer_addr,
+                key,
+                params,
+                crate::contract::Priority::NetworkRelay,
+            )
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    %instance_id,
+                    contract = %key,
+                    target = %peer_addr,
+                    error = %err.message,
+                    "GET relay: failed to resolve code-hash response, trying next peer"
+                );
+            })?;
+            Ok(AttemptOutcome::Terminal(Terminal::InlineFound {
+                key,
+                state,
+                contract: Some(contract),
+                hop_count,
+            }))
+        }
+        AttemptOutcome::Terminal(Terminal::StreamingCodeHash {
+            key,
+            stream_id,
+            hop_count,
+            ..
+        }) => {
+            let (payload, _) = assemble_code_hash_stream_payload(
+                op_manager,
+                peer_addr,
+                stream_id,
+                key,
+                instance_id,
+            )
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    %instance_id,
+                    contract = %key,
+                    target = %peer_addr,
+                    error = %err.message,
+                    "GET relay: failed to assemble code-hash stream, trying next peer"
+                );
+            })?;
+            let contract = resolve_code_hash_contract(
+                op_manager,
+                peer_addr,
+                key,
+                payload.params,
+                crate::contract::Priority::NetworkRelay,
+            )
+            .await
+            .inspect_err(|err| {
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        %instance_id,
+                        contract = %key,
+                        target = %peer_addr,
+                        error = %err.message,
+                        "GET relay: failed to resolve code for streamed code-hash response, trying next peer"
+                    );
+                })?;
+            Ok(AttemptOutcome::Terminal(Terminal::InlineFound {
+                key,
+                state: payload.state,
+                contract: Some(contract),
+                hop_count,
+            }))
+        }
+        other @ (AttemptOutcome::Terminal(
+            Terminal::InlineFound { .. } | Terminal::Streaming { .. } | Terminal::LocalCompletion,
+        )
+        | AttemptOutcome::Retry
+        | AttemptOutcome::Unexpected) => Ok(other),
     }
 }
 
@@ -3950,6 +5458,7 @@ async fn drive_relay_get_inner<CB>(
     instance_id: ContractInstanceId,
     htl: usize,
     upstream_addr: SocketAddr,
+    originator_loopback: bool,
     visited: VisitedPeers,
     fetch_contract: bool,
     subscribe: bool,
@@ -3960,58 +5469,6 @@ where
     let ring_max_htl = op_manager.ring.max_hops_to_live.max(1);
     let htl = htl.min(ring_max_htl);
 
-    // ── Short-circuit 1: HTL = 0 ────────────────────────────────────────
-    if htl == 0 {
-        tracing::warn!(
-            tx = %incoming_tx,
-            %instance_id,
-            %upstream_addr,
-            htl = 0,
-            phase = "not_found",
-            "GET relay: HTL exhausted — sending NotFound upstream"
-        );
-        if let Some(event) = crate::tracing::NetEventLog::get_not_found(
-            &incoming_tx,
-            &op_manager.ring,
-            instance_id,
-            Some(op_manager.ring.max_hops_to_live),
-        ) {
-            op_manager
-                .ring
-                .register_events(either::Either::Left(event))
-                .await;
-        }
-        // HTL=0 path: the original Request reached us with htl already at 0,
-        // meaning the request traversed the full max_htl forward hops to get
-        // here. hop_count = max_htl - 0 = max_htl.
-        let hop_count = op_manager.ring.max_hops_to_live;
-        // EXPERIMENT-ONLY (findability_probe): record the HTL-exhaustion GET
-        // terminus. NOT for ship.
-        #[cfg(any(test, feature = "testing"))]
-        {
-            let visited = visited.clone();
-            crate::operations::findability_probe::record_terminus(
-                &op_manager.ring,
-                crate::operations::findability_probe::ProbeOpKind::Get,
-                &incoming_tx,
-                crate::ring::Location::from(&instance_id),
-                htl,
-                hop_count,
-                crate::operations::findability_probe::ProbeStopReason::HtlZero,
-                move |addr| visited.probably_visited(addr),
-            );
-        }
-        relay_send_not_found(
-            op_manager,
-            incoming_tx,
-            instance_id,
-            upstream_addr,
-            hop_count,
-        )
-        .await;
-        return Ok(());
-    }
-
     let own_addr = op_manager.ring.connection_manager.get_own_addr();
 
     // Hosting attribution for EVERY local store this driver makes. Computed once
@@ -4020,7 +5477,7 @@ where
     // leaked into the transit row in the first place. See
     // `relay_get_hosting_cause` for why loopback is not transit; `start_relay_get`
     // applies the identical gate to `record_relayed_get`.
-    let hosting_cause = relay_get_hosting_cause(own_addr, upstream_addr);
+    let hosting_cause = relay_get_hosting_cause(originator_loopback);
 
     // ── Update visited set: mark this peer and the upstream ─────────────
     let mut new_visited = visited.with_transaction(&incoming_tx);
@@ -4029,9 +5486,44 @@ where
     }
     new_visited.mark_visited(upstream_addr);
 
-    // ── Short-circuit 2: Local cache hit with interest ───────────────────
-    let (local_value, local_fallback) =
-        check_local_with_interest_gate(op_manager, &instance_id, fetch_contract).await;
+    // ── Short-circuit 1: Local cache hit with interest ───────────────────
+    let (local_value, local_fallback) = match check_local_with_interest_gate(
+        op_manager,
+        &instance_id,
+        fetch_contract,
+        originator_loopback,
+    )
+    .await
+    {
+        Ok(local) => local,
+        // The handler refused the query for overload (ANT-2026-K0YQ8CG4).
+        // Answer NotFound and do NOT forward: forwarding would pass the
+        // overload on to the next hop. The requester moves on to
+        // its next peer. The node's own client GET (originator loopback)
+        // still goes to the network, since it has no other peer to try.
+        Err(HandlerOverloaded) if !originator_loopback => {
+            tracing::debug!(
+                tx = %incoming_tx,
+                %instance_id,
+                %upstream_addr,
+                phase = "local_query_refused",
+                "GET relay: contract handler overloaded — sending NotFound upstream, not forwarding"
+            );
+            crate::operations::relay_admission::record_overload_not_found();
+            let hop_count = op_manager.ring.max_hops_to_live.saturating_sub(htl);
+            relay_send_not_found(
+                op_manager,
+                incoming_tx,
+                instance_id,
+                upstream_addr,
+                false,
+                hop_count,
+            )
+            .await;
+            return Ok(());
+        }
+        Err(HandlerOverloaded) => (None, None),
+    };
 
     if let Some((key, state, contract)) = local_value {
         tracing::info!(
@@ -4134,9 +5626,8 @@ where
         // O(channel_send).
         //
         // Caching ALWAYS runs after forwarding, even when forwarding
-        // returns Err — this preserves the legacy invariant that LRU/TTL
-        // bookkeeping and `announce_contract_hosted` fire on any successful
-        // wire-level GET. The send error is deferred via `let send_result`
+        // returns Err, so the hosting bookkeeping for state this node holds
+        // does not depend on the send. The send error is deferred via `let send_result`
         // and propagated after the cache call.
         //
         // R4 (this site) and R10 read from the local store, so the
@@ -4163,14 +5654,142 @@ where
             incoming_tx,
             instance_id,
             upstream_addr,
+            originator_loopback,
             key,
             state.clone(),
             contract.clone(),
             hop_count,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await;
-        cache_contract_locally(op_manager, key, state, contract, false, hosting_cause).await;
+        cache_contract_locally(
+            op_manager,
+            &instance_id,
+            key,
+            state,
+            contract,
+            false,
+            hosting_cause,
+        )
+        .await;
         send_result?;
+        return Ok(());
+    }
+
+    // ── Short-circuit 2: HTL = 0, nothing fresh to serve ─────────────────
+    // Runs AFTER the local-hit arm above on purpose: a peer that holds a
+    // fresh copy answers Found whatever the HTL. HTL only bounds FORWARDING,
+    // so HTL = 0 never forwards but must not hide a copy this node serves at
+    // any other HTL (the sim trace in ~/code/scratch/placement-gap/TRACE.md:
+    // a GET reached the holder exactly at HTL 0 and got NotFound). Reaching
+    // here means the local arm found no FRESH copy. A stale-but-hosted copy
+    // (`local_fallback`: no local interest, still in the update mesh) is served
+    // as well, exactly as the exhaustion arm below serves it: at HTL 0 routing
+    // is exhausted by definition (this node cannot forward), so the same rule
+    // applies. Fresh copy first, fallback second, NotFound only with neither.
+    if htl == 0 {
+        if let Some((key, state, contract)) = local_fallback {
+            tracing::info!(
+                tx = %incoming_tx,
+                %instance_id,
+                contract = %key,
+                htl = 0,
+                "GET relay: HTL exhausted — serving local fallback"
+            );
+            // Forward upstream first, cache after (#4155), as at R4 and R10.
+            let hop_count = op_manager.ring.max_hops_to_live;
+            // EXPERIMENT-ONLY (findability_probe), as at R4: record that a GET
+            // reached a live local copy. NOT for ship.
+            #[cfg(any(test, feature = "testing"))]
+            {
+                let visited = new_visited.clone();
+                crate::operations::findability_probe::record_terminus(
+                    &op_manager.ring,
+                    crate::operations::findability_probe::ProbeOpKind::Get,
+                    &incoming_tx,
+                    crate::ring::Location::from(&instance_id),
+                    htl,
+                    hop_count,
+                    crate::operations::findability_probe::ProbeStopReason::Found,
+                    move |addr| visited.probably_visited(addr),
+                );
+            }
+            let send_result = relay_send_found(
+                op_manager,
+                conn_manager,
+                incoming_tx,
+                instance_id,
+                upstream_addr,
+                originator_loopback,
+                key,
+                state.clone(),
+                contract.clone(),
+                hop_count,
+                crate::node::OutboundStreamKind::GetServe,
+            )
+            .await;
+            cache_contract_locally(
+                op_manager,
+                &instance_id,
+                key,
+                state,
+                contract,
+                false,
+                hosting_cause,
+            )
+            .await;
+            send_result?;
+            return Ok(());
+        }
+        tracing::warn!(
+            tx = %incoming_tx,
+            %instance_id,
+            %upstream_addr,
+            htl = 0,
+            phase = "not_found",
+            "GET relay: HTL exhausted — sending NotFound upstream"
+        );
+        if let Some(event) = crate::tracing::NetEventLog::get_not_found(
+            &incoming_tx,
+            &op_manager.ring,
+            instance_id,
+            Some(op_manager.ring.max_hops_to_live),
+            None,
+        ) {
+            op_manager
+                .ring
+                .register_events(either::Either::Left(event))
+                .await;
+        }
+        // HTL=0 path: the original Request reached us with htl already at 0,
+        // meaning the request traversed the full max_htl forward hops to get
+        // here. hop_count = max_htl - 0 = max_htl.
+        let hop_count = op_manager.ring.max_hops_to_live;
+        // EXPERIMENT-ONLY (findability_probe): record the HTL-exhaustion GET
+        // terminus. NOT for ship.
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let visited = new_visited.clone();
+            crate::operations::findability_probe::record_terminus(
+                &op_manager.ring,
+                crate::operations::findability_probe::ProbeOpKind::Get,
+                &incoming_tx,
+                crate::ring::Location::from(&instance_id),
+                htl,
+                hop_count,
+                crate::operations::findability_probe::ProbeStopReason::HtlZero,
+                move |addr| visited.probably_visited(addr),
+            );
+        }
+        relay_send_not_found(
+            op_manager,
+            incoming_tx,
+            instance_id,
+            upstream_addr,
+            originator_loopback,
+            hop_count,
+        )
+        .await;
         return Ok(());
     }
 
@@ -4215,6 +5834,10 @@ where
     // consult waiter and bubble a false result — so we do NOT consult after a
     // failed forward (Codex P2). Reset by any forward that received a reply.
     let mut last_forward_failed = false;
+    // Telemetry only: time this relay spent waiting on downstream peers, and
+    // how many of those waits ended in a timeout (silent downstream peers).
+    let mut downstream_wait_ms: u64 = 0;
+    let mut downstream_timeout_attempts: u32 = 0;
     // True once at least one location-routing forward has happened. When
     // `relay_advance_to_next_peer` returns None on the FIRST iteration (no
     // routing candidate at all), consulting is a no-op — every advertised host
@@ -4230,7 +5853,7 @@ where
     // retry loop asked this relay not to pick as the attempt's first hop, and
     // the first hop it chose itself, if any. Applied to that pick only;
     // `new_visited`, which is forwarded, never carries them.
-    let (first_hop_exclusions, first_hop_pin) = if Some(upstream_addr) == own_addr {
+    let (first_hop_exclusions, first_hop_pin) = if originator_loopback {
         let registry = op_manager.attempt_hop_registry();
         (
             registry.first_hop_exclusions(&incoming_tx),
@@ -4285,14 +5908,24 @@ where
                         incoming_tx,
                         instance_id,
                         upstream_addr,
+                        originator_loopback,
                         key,
                         state.clone(),
                         contract.clone(),
                         hop_count,
+                        crate::node::OutboundStreamKind::GetServe,
                     )
                     .await;
-                    cache_contract_locally(op_manager, key, state, contract, false, hosting_cause)
-                        .await;
+                    cache_contract_locally(
+                        op_manager,
+                        &instance_id,
+                        key,
+                        state,
+                        contract,
+                        false,
+                        hosting_cause,
+                    )
+                    .await;
                     send_result?;
                     return Ok(());
                 }
@@ -4434,6 +6067,7 @@ where
                         &op_manager.ring,
                         instance_id,
                         Some(hop_count),
+                        Some((downstream_wait_ms, downstream_timeout_attempts)),
                     ) {
                         op_manager
                             .ring
@@ -4445,6 +6079,7 @@ where
                         incoming_tx,
                         instance_id,
                         upstream_addr,
+                        originator_loopback,
                         hop_count,
                     )
                     .await;
@@ -4488,6 +6123,10 @@ where
             instance_id,
             peer.clone(),
             new_htl,
+            op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_addr(upstream_addr),
         ) {
             op_manager
                 .ring
@@ -4532,8 +6171,6 @@ where
         // originator's still-installed callback. The client driver
         // owns retry semantics; the relay driver has nothing to add.
         // Mirrors `drive_relay_put`'s originator-loopback branch.
-        let own_addr = op_manager.ring.connection_manager.get_own_addr();
-        let originator_loopback = Some(upstream_addr) == own_addr;
         let mut ctx = op_manager.op_ctx(incoming_tx);
         if originator_loopback {
             // Tell the client driver's retry loop which peer this attempt
@@ -4563,8 +6200,13 @@ where
             return Ok(());
         }
 
+        // Telemetry only (`downstream_wait_ms`): not read by any decision, so
+        // not simulation-visible.
+        let wait_started = tokio::time::Instant::now();
         let round_trip =
             tokio::time::timeout(OPERATION_TTL, ctx.send_to_and_await(peer_addr, request)).await;
+        downstream_wait_ms =
+            downstream_wait_ms.saturating_add(wait_started.elapsed().as_millis() as u64);
 
         // Always release the slot so the next retry can re-register.
         op_manager.release_pending_op_slot(incoming_tx).await;
@@ -4608,6 +6250,7 @@ where
                     timeout_secs = OPERATION_TTL.as_secs(),
                     "GET relay: attempt timed out; advancing to next peer"
                 );
+                downstream_timeout_attempts = downstream_timeout_attempts.saturating_add(1);
                 recorder.record_attempt(Some(&peer), AttemptFailure::Timeout, true);
                 // Timed out with no reply — the peer may reply late on the
                 // reused tx, so do NOT consult after this (Codex P2).
@@ -4626,7 +6269,10 @@ where
         // The reply envelope's instance id, for the existence-proof check
         // below (#5657).
         let reply_instance_id = if let NetMessage::V1(NetMessageV1::Get(
-            GetMsg::Response { instance_id, .. } | GetMsg::ResponseStreaming { instance_id, .. },
+            GetMsg::Response { instance_id, .. }
+            | GetMsg::ResponseStreaming { instance_id, .. }
+            | GetMsg::ResponseCodeHash { instance_id, .. }
+            | GetMsg::ResponseCodeHashStreaming { instance_id, .. },
         )) = &reply
         {
             Some(*instance_id)
@@ -4635,7 +6281,23 @@ where
         };
 
         // Classify the reply.
-        let attempt_outcome = classify(reply);
+        let (attempt_outcome, reply_for_another_key) = classify_checked(&instance_id, reply);
+        let attempt_outcome = match resolve_relay_code_hash_outcome(
+            op_manager,
+            incoming_tx,
+            &instance_id,
+            peer_addr,
+            attempt_outcome,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                recorder.record_attempt(Some(&peer), AttemptFailure::SendFailure, err.peer_caused);
+                new_visited.mark_visited(peer_addr);
+                continue;
+            }
+        };
         // Terminal-consult telemetry is NOT recorded here: attributing a Found
         // reply from a consulted host at classify time would be premature,
         // because delivery of that Found can still fail by a fallible
@@ -4692,10 +6354,12 @@ where
                     incoming_tx,
                     instance_id,
                     upstream_addr,
+                    originator_loopback,
                     key,
                     state.clone(),
                     contract.clone(),
                     downstream_hop_count,
+                    crate::node::OutboundStreamKind::GetRelay,
                 )
                 .await;
 
@@ -4708,12 +6372,21 @@ where
                 // state held locally (`forms_host`), so first-time hosting at
                 // a relay is still broadcast (matches legacy `get.rs:2370`,
                 // which announces on any first-time relay cache).
-                let state_present =
-                    cache_contract_locally(op_manager, key, state, contract, false, hosting_cause)
-                        .await;
-                // Existence proof (#5657) requires state this node stored; it
-                // settles earlier NotFounds as failures.
-                if state_present
+                let cached = cache_contract_locally(
+                    op_manager,
+                    &instance_id,
+                    key,
+                    state,
+                    contract,
+                    false,
+                    hosting_cause,
+                )
+                .await;
+                let state_present = cached.local_copy;
+                // Existence proof (#5657) requires state from THIS reply that
+                // this node accepted; an older local copy proves nothing about
+                // the peer. It settles earlier NotFounds as failures.
+                if cached.accepted_remote
                     && is_existence_proof(&instance_id, &key, reply_instance_id.as_ref())
                 {
                     recorder.contract_exists();
@@ -4763,8 +6436,6 @@ where
                 // relay caches a best-effort local copy from the held handle
                 // AFTER initiating the pipe. Mirrors
                 // `drive_relay_put_streaming`.
-                let own_addr = op_manager.ring.connection_manager.get_own_addr();
-
                 tracing::info!(
                     tx = %incoming_tx,
                     %instance_id,
@@ -4837,7 +6508,7 @@ where
                 //    interactive client GET uses the separate
                 //    `drive_client_get_inner` driver, which owns its own
                 //    client delivery.
-                if Some(upstream_addr) == own_addr {
+                if originator_loopback {
                     match handle.assemble().await {
                         Ok(bytes) => match bincode::deserialize::<GetStreamingPayload>(&bytes) {
                             Ok(payload) => {
@@ -4849,13 +6520,15 @@ where
                                     };
                                     let stored = cache_contract_locally(
                                         op_manager,
+                                        &instance_id,
                                         payload.key,
                                         state,
                                         contract,
                                         false,
                                         hosting_cause,
                                     )
-                                    .await;
+                                    .await
+                                    .accepted_remote;
                                     // Existence proof (#5657) requires state
                                     // this node stored.
                                     if stored
@@ -4946,8 +6619,9 @@ where
                 // upstream's claim simply times out without a NotFound. We do
                 // NOT fall through to the local-cache step: the held `handle`
                 // may be partial after a pipe failure.
+                let kind = crate::node::OutboundStreamKind::GetRelay;
                 if let Err(e) = conn_manager
-                    .pipe_stream(upstream_addr, outbound_sid, forked, embedded)
+                    .pipe_stream(upstream_addr, outbound_sid, forked, embedded, kind)
                     .await
                 {
                     tracing::warn!(
@@ -4970,23 +6644,34 @@ where
                     crate::operations::record_terminal_consult_outcome(true);
                 }
 
-                // ── Step 4: Record the relay route event for the downstream
-                //    peer that served the stream (it behaved correctly).
-                crate::operations::record_relay_route_event(
-                    op_manager,
-                    peer.clone(),
-                    crate::ring::Location::from(&instance_id),
-                    crate::router::RouteOutcome::SuccessUntimed,
-                    crate::node::network_status::OpType::Get,
-                );
+                // ── Step 4 (after Step 6): the route outcome for the downstream
+                //    peer is recorded once the payload has been read, because
+                //    the key inside the stream body can only be compared with
+                //    the requested key after assembly. The header already went
+                //    upstream and the body is piped as it arrives; holding the
+                //    pipe back until assembly would stall the upstream's stream
+                //    claim. The originator rejects a payload whose key differs
+                //    from the one it asked for, and nothing is cached under it.
 
                 // ── Step 6: Best-effort local cache (legacy parity — relays
                 //    cache forwarded payloads). `fork()` SHARES the buffer,
                 //    so the held `handle` can still assemble. On error, log
                 //    and continue — the pipe already succeeded. The returned
                 //    bool (state-present-after) gates Step 7's registration.
+                let mut payload_for_another_key = false;
                 let state_present = match handle.assemble().await {
                     Ok(bytes) => match bincode::deserialize::<GetStreamingPayload>(&bytes) {
+                        Ok(payload) if !reply_key_matches_request(&instance_id, &payload.key) => {
+                            tracing::warn!(
+                                tx = %incoming_tx,
+                                requested = %instance_id,
+                                payload_key = %payload.key,
+                                "GET relay: streamed payload key differs from the requested \
+                                 key; not caching it and not crediting the peer"
+                            );
+                            payload_for_another_key = true;
+                            false
+                        }
                         Ok(payload) => {
                             if let Some(state) = payload.value.state {
                                 let contract = if includes_contract {
@@ -4994,8 +6679,9 @@ where
                                 } else {
                                     None
                                 };
-                                let stored = cache_contract_locally(
+                                let cached = cache_contract_locally(
                                     op_manager,
+                                    &instance_id,
                                     payload.key,
                                     state,
                                     contract,
@@ -5003,9 +6689,9 @@ where
                                     hosting_cause,
                                 )
                                 .await;
-                                // Existence proof (#5657) requires state
-                                // this node stored.
-                                if stored
+                                // Existence proof (#5657) requires state from
+                                // this reply that this node accepted.
+                                if cached.accepted_remote
                                     && is_existence_proof(
                                         &instance_id,
                                         &payload.key,
@@ -5014,7 +6700,7 @@ where
                                 {
                                     recorder.contract_exists();
                                 }
-                                stored
+                                cached.local_copy
                             } else {
                                 tracing::warn!(
                                     tx = %incoming_tx,
@@ -5045,6 +6731,21 @@ where
                     }
                 };
 
+                // ── Step 4: Record the relay route event for the downstream
+                //    peer that served the stream: a failure if the body named
+                //    another contract, otherwise it behaved correctly.
+                if payload_for_another_key {
+                    recorder.record_attempt(Some(&peer), AttemptFailure::WrongReply, true);
+                } else {
+                    crate::operations::record_relay_route_event(
+                        op_manager,
+                        peer.clone(),
+                        crate::ring::Location::from(&instance_id),
+                        crate::router::RouteOutcome::SuccessUntimed,
+                        crate::node::network_status::OpType::Get,
+                    );
+                }
+
                 // ── Step 7: Subscriber-forwarding parity (subscribe only).
                 //    register-after-state (step 10 §1a): moved AFTER the Step 6
                 //    cache and gated on `state_present`. Registering the
@@ -5068,6 +6769,19 @@ where
                 }
 
                 return Ok(());
+            }
+            AttemptOutcome::Terminal(
+                Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. },
+            ) => {
+                // Defensive: `resolve_relay_code_hash_outcome` normalizes both
+                // variants before this match; log and advance rather than panic.
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    %instance_id,
+                    "GET relay: unnormalized code-hash terminal reached outcome match; trying next peer"
+                );
+                new_visited.mark_visited(peer_addr);
+                continue;
             }
             AttemptOutcome::Terminal(Terminal::LocalCompletion) => {
                 // A relay driver should never receive a Request-echo because
@@ -5095,7 +6809,15 @@ where
                     target = %peer,
                     "GET relay: downstream returned NotFound; advancing to next peer"
                 );
-                recorder.record_attempt(Some(&peer), AttemptFailure::NotFound, true);
+                recorder.record_attempt(
+                    Some(&peer),
+                    if reply_for_another_key {
+                        AttemptFailure::WrongReply
+                    } else {
+                        AttemptFailure::NotFound
+                    },
+                    true,
+                );
                 // Mark the failed peer so future iterations don't re-select it.
                 new_visited.mark_visited(peer_addr);
                 // Loop iterates to next peer.
@@ -5360,7 +7082,7 @@ mod tests {
             hop_count: 0,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::InlineFound { .. })
         ));
     }
@@ -5390,7 +7112,7 @@ mod tests {
                 },
                 hop_count: hc,
             }));
-            match classify(msg) {
+            match classify(dummy_key().id(), msg) {
                 AttemptOutcome::Terminal(Terminal::InlineFound { hop_count, .. }) => {
                     assert_eq!(
                         hop_count, hc,
@@ -5406,6 +7128,134 @@ mod tests {
         }
     }
 
+    /// [`classify_checked`] without the mismatch flag.
+    fn classify(requested: &ContractInstanceId, reply: NetMessage) -> AttemptOutcome<Terminal> {
+        classify_checked(requested, reply).0
+    }
+
+    fn other_key() -> ContractKey {
+        ContractKey::from_id_and_code(ContractInstanceId::new([9u8; 32]), CodeHash::new([2u8; 32]))
+    }
+
+    /// A reply for a different contract is a failed attempt, never a terminal
+    /// success, whether it is inline or the header of a stream.
+    #[test]
+    fn classify_found_for_another_key_is_retry() {
+        let requested = dummy_key();
+        for state in [Some(WrappedState::new(vec![1u8])), None] {
+            let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                id: dummy_tx(),
+                instance_id: *requested.id(),
+                result: GetMsgResult::Found {
+                    key: other_key(),
+                    value: StoreResponse {
+                        state,
+                        contract: None,
+                    },
+                },
+                hop_count: 0,
+            }));
+            assert!(
+                matches!(classify(requested.id(), msg), AttemptOutcome::Retry),
+                "a Found for another key must advance to the next candidate"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_streaming_for_another_key_is_retry() {
+        let requested = dummy_key();
+        let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseStreaming {
+            id: dummy_tx(),
+            instance_id: *requested.id(),
+            stream_id: crate::transport::StreamId::next(),
+            key: other_key(),
+            total_size: 1024,
+            includes_contract: true,
+        }));
+        assert!(matches!(
+            classify(requested.id(), msg),
+            AttemptOutcome::Retry
+        ));
+    }
+
+    /// The same key with a different code hash is the same instance: the
+    /// comparison is on the instance id, which is what the request names.
+    #[test]
+    fn classify_found_with_other_code_hash_for_same_instance_is_accepted() {
+        let requested = dummy_key();
+        let same_instance =
+            ContractKey::from_id_and_code(*requested.id(), CodeHash::new([7u8; 32]));
+        let msg = NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+            id: dummy_tx(),
+            instance_id: *requested.id(),
+            result: GetMsgResult::Found {
+                key: same_instance,
+                value: StoreResponse {
+                    state: Some(WrappedState::new(vec![1u8])),
+                    contract: None,
+                },
+            },
+            hop_count: 0,
+        }));
+        assert!(matches!(
+            classify(requested.id(), msg),
+            AttemptOutcome::Terminal(Terminal::InlineFound { .. })
+        ));
+    }
+
+    /// Source pins, read with comments stripped: every GET reply
+    /// classification goes through `classify_checked`, which consults the
+    /// shared comparison, and the driver and relay hand it the REQUESTED id.
+    #[test]
+    fn reply_key_comparison_is_applied_by_every_get_classify_caller() {
+        use crate::contract::source_pin_util::strip_comments;
+        let src = production_source();
+        let free = strip_comments(extract_fn_body(src, "fn classify_checked("));
+        assert!(
+            free.contains("reply_key_matches_request(requested, &key)")
+                && free.contains("(AttemptOutcome::Retry, true)"),
+            "GET classify_checked must compare the reply key with the requested key \
+             and report the mismatch"
+        );
+        let driver = strip_comments(extract_fn_body(
+            src,
+            "fn classify(&mut self, reply: NetMessage)",
+        ));
+        assert!(
+            driver.contains("classify_checked(&self.instance_id, reply)")
+                && driver.contains("self.last_reply_wrong_key = wrong_key;"),
+            "the client and sub-op driver must classify against the requested id \
+             and keep the mismatch for the label"
+        );
+        let relay = strip_comments(extract_fn_body(src, "async fn drive_relay_get_inner<CB>("));
+        assert!(
+            relay.contains("classify_checked(&instance_id, reply)"),
+            "the relay must classify against the requested id before forwarding or crediting"
+        );
+        // The relay credits a route success only inside the Found arm, which
+        // classify gates.
+        let classify_at = relay.find("classify_checked(&instance_id, reply)").unwrap();
+        let credit_at = relay
+            .find("RouteOutcome::SuccessUntimed")
+            .expect("relay Found arm credits the route");
+        assert!(classify_at < credit_at);
+        // The streamed payload's own key is compared before the stream's
+        // sender is credited, and a mismatch is labelled instead.
+        let payload_cmp = relay
+            .find("reply_key_matches_request(&instance_id, &payload.key)")
+            .expect("the relay compares the streamed payload's key");
+        let stream_credit = relay[payload_cmp..]
+            .find("if payload_for_another_key {")
+            .map(|i| payload_cmp + i)
+            .expect("the streaming credit is decided by the payload comparison");
+        assert!(
+            relay[stream_credit..].contains("AttemptFailure::WrongReply")
+                && relay[stream_credit..].contains("RouteOutcome::SuccessUntimed"),
+            "a mismatching payload is labelled WrongReply, a matching one credited"
+        );
+    }
+
     #[test]
     fn classify_response_notfound_is_retry() {
         let tx = dummy_tx();
@@ -5416,7 +7266,10 @@ mod tests {
             result: GetMsgResult::NotFound,
             hop_count: 0,
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Retry));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Retry
+        ));
     }
 
     #[test]
@@ -5432,7 +7285,7 @@ mod tests {
             includes_contract: true,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::Streaming { .. })
         ));
     }
@@ -5446,7 +7299,7 @@ mod tests {
             instance_id: *key.id(),
         }));
         assert!(
-            matches!(classify(msg), AttemptOutcome::Unexpected),
+            matches!(classify(dummy_key().id(), msg), AttemptOutcome::Unexpected),
             "ForwardingAck must NOT be classified as terminal"
         );
     }
@@ -5458,7 +7311,10 @@ mod tests {
             id: tx,
             stream_id: crate::transport::StreamId::next(),
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
@@ -5477,7 +7333,7 @@ mod tests {
             subscribe: false,
         }));
         assert!(matches!(
-            classify(msg),
+            classify(dummy_key().id(), msg),
             AttemptOutcome::Terminal(Terminal::LocalCompletion)
         ));
     }
@@ -5501,14 +7357,20 @@ mod tests {
             },
             hop_count: 0,
         }));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
     fn classify_unexpected_for_non_get_message() {
         let tx = dummy_tx();
         let msg = NetMessage::V1(NetMessageV1::Aborted(tx));
-        assert!(matches!(classify(msg), AttemptOutcome::Unexpected));
+        assert!(matches!(
+            classify(dummy_key().id(), msg),
+            AttemptOutcome::Unexpected
+        ));
     }
 
     #[test]
@@ -5965,10 +7827,12 @@ mod tests {
             ),
             terminal_hop: None,
             not_found_hops: Vec::new(),
+            last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
             first_hop_pin: None,
             pinned_only: false,
+            first_hops: Default::default(),
         };
 
         assert!(
@@ -6158,6 +8022,70 @@ mod tests {
         panic!("unterminated fn body for {signature_prefix}");
     }
 
+    /// GET hop diagnostics: the relay driver must pass its upstream into the
+    /// forward `get_request` event and its accumulated downstream wait /
+    /// timeout-attempt counters into the exhaustion `get_not_found` event, and
+    /// count timeouts only in the timeout arm. Fields reach production only
+    /// through these call sites.
+    #[test]
+    fn relay_get_hop_telemetry_is_populated_at_emit_sites() {
+        let body = extract_fn_body(production_source(), "async fn drive_relay_get_inner<CB>(");
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let window = |from: usize, to_marker: &str| -> String {
+            let rest = &code[from..];
+            rest[..rest.find(to_marker).expect("window end")].to_string()
+        };
+
+        let req = window(
+            code.find("NetEventLog::get_request(")
+                .expect("get_request call"),
+            "register_events",
+        );
+        assert!(
+            req.contains("get_peer_by_addr(upstream_addr)"),
+            "forward get_request must carry the upstream peer"
+        );
+
+        // The exhaustion NotFound is the LAST get_not_found call; the HTL=0
+        // one legitimately has no downstream wait.
+        let nf = window(
+            code.rfind("NetEventLog::get_not_found(")
+                .expect("get_not_found call"),
+            "register_events",
+        );
+        assert!(
+            nf.contains("Some((downstream_wait_ms, downstream_timeout_attempts))"),
+            "exhaustion get_not_found must carry the downstream wait counters"
+        );
+
+        let timeout_arm = window(
+            code.find("Err(_elapsed) =>").expect("timeout arm"),
+            "continue;",
+        );
+        assert!(
+            timeout_arm.contains("downstream_timeout_attempts =")
+                && timeout_arm.contains("saturating_add(1)"),
+            "timeout arm must count the timed-out attempt"
+        );
+        let send_err_arm = window(
+            code.find("Ok(Err(err)) =>").expect("send-error arm"),
+            "continue;",
+        );
+        assert!(
+            !send_err_arm.contains("downstream_timeout_attempts"),
+            "send errors must not be counted as timeouts"
+        );
+        let wait = window(
+            code.find("let wait_started").expect("wait start"),
+            "release_pending_op_slot",
+        );
+        assert!(wait.contains("downstream_wait_ms =") && wait.contains("wait_started.elapsed()"));
+    }
+
     /// Isolate a single `match` arm's brace-delimited block, returning
     /// `(arm_block, everything_else)`.
     ///
@@ -6261,38 +8189,98 @@ mod tests {
         );
     }
 
-    /// Bug #4 reproduction: the legacy branch at `get.rs:2420-2435`
-    /// logs on PutQuery error but **continues** to run the hosting /
-    /// interest / access-tracking side effects. Hosting LRU / TTL
-    /// must refresh for ANY successful wire-level GET, not only when
-    /// the local store write succeeded.
-    ///
-    /// After the fix the side effects live OUTSIDE the PutQuery match:
-    /// the match result feeds a `put_persisted: bool` and
-    /// `record_get_access` / `announce_contract_hosted` run after the
-    /// match closes — reachable from state-matches, PutQuery-Ok, and
-    /// PutQuery-Err paths alike. We pin that structure here by
-    /// requiring the `record_get_access` call to appear AFTER the
-    /// PutResponse match arms (identified by the `Err(err)` arm) in
-    /// the source order.
+    /// The hosting side effects (`record_get_access` and what follows) sit
+    /// AFTER the PutResponse match and AFTER the held-or-accepted gate, so a
+    /// rejected reply for a contract this node does not host never reaches
+    /// them. The behavioural tests in `reply_hosting_gate_tests` are the real
+    /// pin; this one fails if the call is moved above the gate.
     #[test]
-    fn cache_contract_locally_runs_side_effects_on_put_error() {
+    fn cache_contract_locally_gates_hosting_side_effects_on_held_or_accepted() {
         let src = production_source();
         let body = extract_fn_body(src, "async fn cache_contract_locally(");
         let err_arm = body
             .find("new_value: Err(")
             .expect("PutResponse Err arm must exist");
+        let gate = body
+            .find("if !accepted && held.is_none()")
+            .expect("the held-or-accepted gate must exist");
         let side_effect = body
             .find("record_get_access")
             .expect("record_get_access must be called");
         assert!(
-            side_effect > err_arm,
-            "record_get_access must run AFTER the PutResponse match \
-             (outside both Ok and Err arms) so hosting LRU/TTL refresh on \
-             any successful wire-level GET — including when the local \
-             executor rejects the PutQuery. The legacy branch at \
-             get.rs:2420-2435 continues these side effects on error; \
-             the driver must match."
+            err_arm < gate && gate < side_effect,
+            "record_get_access must run after the PutResponse match and after \
+             the held-or-accepted gate"
+        );
+    }
+
+    /// Existence proofs may only come from reply state this node accepted
+    /// (`accepted_remote`), never from `local_copy`, which an older local copy
+    /// also satisfies (operations.md, existence proofs). The client path is
+    /// driven by `a_rejected_reply_for_a_held_contract_is_no_existence_proof`;
+    /// the relay arms cannot be reached with a held copy in the fixture (a
+    /// held copy ends the relay's consult at the local fallback), so they are
+    /// pinned here by source.
+    #[test]
+    fn existence_proofs_read_accepted_remote_state_only() {
+        let src = production_source();
+        let relay = code_only(extract_fn_body(src, "async fn drive_relay_get_inner<CB>("));
+        // Relay inline arm and relay stream-forward arm.
+        assert_eq!(
+            relay
+                .matches("cached.accepted_remote&&is_existence_proof(")
+                .count(),
+            2,
+            "both relay cache arms must gate the existence proof on accepted_remote"
+        );
+        // Relay loopback arm: the stored flag IS accepted_remote, and the proof
+        // is gated on it.
+        assert_eq!(
+            relay
+                .matches(".await.accepted_remote;ifstored&&is_existence_proof(")
+                .count(),
+            1,
+            "the loopback arm must bind `stored` from accepted_remote and gate on it"
+        );
+        assert_eq!(
+            relay.matches("ifstored&&").count(),
+            1,
+            "no other relay proof may be gated on a bare `stored`"
+        );
+        assert!(
+            !relay.contains("local_copy&&is_existence_proof")
+                && !relay.contains("state_present&&is_existence_proof"),
+            "a local copy is not an existence proof"
+        );
+        let client = code_only(extract_fn_body(src, "async fn drive_client_get_inner("));
+        assert!(
+            client.contains("driver.note_stored_state(key,state_stored.accepted_remote)"),
+            "originator inline path"
+        );
+        let stream = code_only(extract_fn_body(src, "async fn assemble_and_cache_stream("));
+        assert!(
+            stream.contains("state_stored:state_stored.accepted_remote"),
+            "originator stream path"
+        );
+    }
+
+    /// Every originator and relay call must pass the request's OWN instance id
+    /// as `requested`; an id read from the reply makes the check compare the
+    /// reply with itself. The streamed originator path takes the driver's id.
+    #[test]
+    fn cache_contract_locally_callers_pass_the_requests_own_instance_id() {
+        let code = code_only(production_source());
+        assert!(
+            code.contains(
+                "assemble_and_cache_stream(op_manager,peer_addr,stream_id,key,&driver.instance_id,"
+            ),
+            "the streamed originator path must pass driver.instance_id"
+        );
+        assert!(
+            !code.contains("cache_contract_locally(op_manager,key.id(),")
+                && !code.contains("cache_contract_locally(op_manager,payload.key.id(),")
+                && !code.contains("cache_contract_locally(op_manager,expected_key.id(),"),
+            "a reply-derived id must not stand in for the requested one"
         );
     }
 
@@ -7072,7 +9060,11 @@ mod tests {
         let counter = fragments.clone();
         crate::node::with_client_op_drain(
             guard.drain_handle(),
-            assemble_noting_progress(assembly, move || counter.load(Ordering::SeqCst)),
+            assemble_noting_progress(
+                assembly,
+                move || counter.load(Ordering::SeqCst),
+                crate::transport::peer_connection::streaming::STREAM_INACTIVITY_TIMEOUT,
+            ),
         )
         .await
         .unwrap();
@@ -7121,10 +9113,15 @@ mod tests {
             "assemble_and_cache_stream must claim the stream via \
              orphan_stream_registry().claim_or_wait()"
         );
-        // Assembly runs through `assemble_noting_progress` (#5838).
+        // Assembly runs through `assemble_noting_progress` (#5838), with the
+        // stream's own gap limit, which is not 5 s on a QUIC path.
+        let compact: String = body.split_whitespace().collect();
         assert!(
-            body.contains("assemble_noting_progress(handle.assemble()") && body.contains(".await"),
-            "assemble_and_cache_stream must await stream assembly"
+            compact.contains(
+                "assemble_noting_progress(handle.assemble(),||handle.received_fragments(),handle.fragment_gap_limit(),)"
+            ) && body.contains(".await"),
+            "assemble_and_cache_stream must await stream assembly, noting \
+             progress against the stream's own gap limit"
         );
         assert!(
             body.contains("GetStreamingPayload") && body.contains("bincode::deserialize"),
@@ -7165,9 +9162,9 @@ mod tests {
     // without requiring a full simulation harness.  They mirror the pattern
     // established by the client driver tests above.
 
-    /// T1: HTL=0 short-circuit must send NotFound upstream without entering
-    /// the retry loop.  The source must contain the htl==0 guard BEFORE the
-    /// first `relay_advance_to_next_peer` call.
+    /// T1: the HTL=0 short-circuit (serve a held copy, else NotFound) must
+    /// return without entering the retry loop.  The source must contain the
+    /// htl==0 guard BEFORE the first `relay_advance_to_next_peer` call.
     #[test]
     fn relay_driver_htl_zero_guard_precedes_retry_loop() {
         let src = production_source();
@@ -7187,7 +9184,9 @@ mod tests {
 
     /// T2: Local cache short-circuit must send Found upstream without entering
     /// the retry loop.  The source must contain the local-cache check BEFORE
-    /// `relay_advance_to_next_peer` and AFTER the HTL guard.
+    /// `relay_advance_to_next_peer` and BEFORE the HTL guard (HTL only bounds
+    /// forwarding, so a held copy is served at HTL 0 too; see
+    /// `htl_zero_relay_serves_a_held_copy_before_answering_not_found`).
     #[test]
     fn relay_driver_local_cache_check_precedes_retry_loop() {
         let src = production_source();
@@ -7222,6 +9221,108 @@ mod tests {
             body.contains("None, Some("),
             "check_local_with_interest_gate must return (None, Some(fallback)) \
              when there is local state but no active interest"
+        );
+    }
+
+    // ── ANT-2026-K0YQ8CG4: overload is not "not held here" ─────────────────
+
+    /// Only the typed `ContractQueueFull` refusal counts as overload. A miss,
+    /// a hit, a timeout or another error must keep today's handling.
+    /// FALSIFY: make `local_get_was_refused` return true for any `Err`
+    /// response, or false always.
+    #[test]
+    fn only_a_queue_full_answer_counts_as_overload() {
+        use crate::contract::{ContractError, ContractQueueFull, ExecutorError};
+        let refused = Ok(ContractHandlerEvent::GetResponse {
+            key: None,
+            response: Err(ExecutorError::other(ContractQueueFull)),
+        });
+        assert!(local_get_was_refused(&refused));
+        let other_error = Ok(ContractHandlerEvent::GetResponse {
+            key: None,
+            response: Err(ExecutorError::other(anyhow::anyhow!("boom"))),
+        });
+        assert!(!local_get_was_refused(&other_error));
+        let miss = Ok(ContractHandlerEvent::GetResponse {
+            key: None,
+            response: Ok(StoreResponse {
+                state: None,
+                contract: None,
+            }),
+        });
+        assert!(!local_get_was_refused(&miss));
+        let no_answer: Result<ContractHandlerEvent, ContractError> =
+            Err(ContractError::NoEvHandlerResponse);
+        assert!(!local_get_was_refused(&no_answer));
+    }
+
+    /// A relay GET whose local query the handler refused for overload answers
+    /// NotFound and returns BEFORE the forward loop, so the overload is not
+    /// passed down the path; the node's own client GET is exempt. The query
+    /// itself goes through the relay wait ([`RELAY_HANDLER_TIMEOUT`]).
+    ///
+    /// FALSIFY: map `Err(HandlerOverloaded)` to `(None, None)` for every
+    /// upstream (the arm no longer replies and returns), or send the query with
+    /// `notify_contract_handler` (the 300 s wait).
+    #[test]
+    fn a_refused_local_query_answers_not_found_without_forwarding() {
+        let src = production_source();
+        let gate = extract_fn_body(src, "async fn check_local_with_interest_gate(");
+        assert!(
+            gate.contains("notify_contract_handler_relay(")
+                && gate.contains("local_get_was_refused("),
+            "the local query must use the relay wait and detect the refusal"
+        );
+        let body = extract_fn_body(src, "async fn drive_relay_get_inner<CB>(");
+        let arm_start = body
+            .find("Err(HandlerOverloaded) if !originator_loopback =>")
+            .expect("drive_relay_get_inner must handle an overloaded local query for a peer");
+        let arm = &body[arm_start..];
+        let arm = &arm[..arm.find("Err(HandlerOverloaded) =>").expect("loopback arm")];
+        let reply = arm
+            .find("relay_send_not_found(")
+            .expect("the arm answers NotFound");
+        let ret = arm.find("return Ok(());").expect("the arm returns");
+        assert!(reply < ret, "NotFound is sent before returning");
+        let forward = body
+            .find("relay_advance_to_next_peer")
+            .expect("drive_relay_get_inner must have a forward loop");
+        assert!(
+            arm_start < forward,
+            "the overload arm must come before the forward loop"
+        );
+    }
+
+    /// `start_relay_get` takes a relay driver permit after the dedup gate,
+    /// for every request from a peer, and the driver holds it until it exits.
+    /// A refusal undoes the dedup entry and answers NotFound.
+    ///
+    /// FALSIFY: skip `try_admit`, or drop the permit before spawning.
+    #[test]
+    fn start_relay_get_holds_a_driver_permit_for_the_driver_lifetime() {
+        let src = production_source();
+        let body = extract_fn_body(src, "pub(crate) async fn start_relay_get<CB>(");
+        let dedup = body
+            .find("active_relay_get_txs.insert(incoming_tx)")
+            .expect("dedup gate");
+        let admit = body
+            .find(".try_admit_logged(upstream_addr,")
+            .expect("start_relay_get must take a relay driver permit");
+        assert!(dedup < admit, "a duplicate must take no slot");
+        let refusal = &body[admit..];
+        assert!(
+            refusal.contains("active_relay_get_txs.remove(&incoming_tx)")
+                && refusal.contains("relay_send_not_found("),
+            "a refusal must undo the dedup entry and answer NotFound"
+        );
+        assert!(
+            body.contains("GlobalExecutor::spawn(run_relay_get(\n        driver_permit,"),
+            "the permit must move into the spawned driver"
+        );
+        let run = extract_fn_body(src, "async fn run_relay_get<CB>(");
+        assert!(
+            !run.contains("drop(_driver_permit)"),
+            "the driver holds its permit until it exits"
         );
     }
 
@@ -7269,12 +9370,12 @@ mod tests {
         );
     }
 
-    /// T4b: All three relay-driver callsites must forward upstream
+    /// T4b: All four relay-driver callsites must forward upstream
     /// BEFORE caching locally (issue #4155). Mirrors T4 for the other
-    /// two relay paths that the source-scrape
+    /// three relay paths that the source-scrape
     /// `all_relay_callsites_pass_is_client_requester_false` test already
-    /// recognizes (R4 immediate-serve, R10 exhaustion fallback, R12a
-    /// bubble-up).
+    /// recognizes (R4 immediate-serve, the HTL-0 stale fallback, R10
+    /// exhaustion fallback, R12a bubble-up).
     #[test]
     fn all_relay_callsites_forward_before_caching() {
         let src = production_source();
@@ -7293,29 +9394,33 @@ mod tests {
             .collect();
         assert_eq!(
             send_positions.len(),
-            3,
-            "drive_relay_get_inner should have exactly three \
-             `relay_send_found(` callsites (R4 immediate, R10 fallback, \
-             R12a bubble-up). Found {} — a refactor has changed the shape.",
+            4,
+            "drive_relay_get_inner should have exactly four \
+             `relay_send_found(` callsites (R4 immediate, the HTL-0 stale \
+             fallback, R10 exhaustion fallback, R12a bubble-up). The HTL-0 \
+             site exists because at HTL 0 routing is exhausted by definition \
+             (the node cannot forward), so a stale-but-hosted copy is served \
+             exactly as R10 serves it. Found {} — a refactor has changed the \
+             shape.",
             send_positions.len(),
         );
         assert_eq!(
             cache_positions.len(),
-            5,
-            "drive_relay_get_inner should have exactly five \
-             `cache_contract_locally(` callsites (R4, R10, R12a, plus the \
-             two #4307 streaming-arm caches). Found {} — a refactor has \
-             changed the shape.",
+            6,
+            "drive_relay_get_inner should have exactly six \
+             `cache_contract_locally(` callsites (R4, HTL-0 fallback, R10, \
+             R12a, plus the two #4307 streaming-arm caches). Found {} — a \
+             refactor has changed the shape.",
             cache_positions.len(),
         );
-        // Pair the three `relay_send_found` callsites (R4, R10, R12a) with
+        // Pair the four `relay_send_found` callsites (R4, HTL-0, R10, R12a) with
         // their corresponding inline-Found caches and verify each `send`
         // comes before its `cache`. The streaming-arm caches (positions
-        // 4 and 5) forward via `pipe_stream` rather than `relay_send_found`
+        // 5 and 6) forward via `pipe_stream` rather than `relay_send_found`
         // and are covered by `relay_streaming_arm_forwards_before_caching`,
         // so they are intentionally excluded from this positional pairing.
-        // The three sends all precede the streaming arm in source order, so
-        // zipping against the first three caches is correct.
+        // The four sends all precede the streaming arm in source order, so
+        // zipping against the first four caches is correct.
         for (idx, (send_pos, cache_pos)) in send_positions
             .iter()
             .zip(cache_positions.iter())
@@ -7463,8 +9568,8 @@ mod tests {
         let src = production_source();
         let body = extract_fn_body(src, "async fn drive_relay_get_inner<CB>(");
         assert!(
-            body.contains("classify(reply)"),
-            "drive_relay_get_inner must call `classify(reply)` to classify \
+            body.contains("classify_checked(&instance_id, reply)"),
+            "drive_relay_get_inner must call `classify_checked(&instance_id, reply)` to classify \
              downstream replies — reusing the client driver's classify avoids \
              duplicate terminal-variant handling"
         );
@@ -7590,10 +9695,78 @@ mod tests {
             "HTL=0 NotFound must be sent to `upstream_addr`, not any other \
              peer. Guard body was: {guard_block}"
         );
+        // The fallback arm also returns, so look for the return only after the
+        // NotFound send.
+        let not_found_at = guard_block
+            .find("relay_send_not_found")
+            .expect("checked above");
         assert!(
-            guard_block.contains("return Ok(())"),
+            guard_block[not_found_at..].contains("return Ok(())"),
             "HTL=0 guard must return early after sending NotFound; otherwise \
              execution would fall into the retry loop with htl=0."
+        );
+    }
+
+    /// A relay that holds a servable copy answers Found whatever the request's
+    /// HTL: HTL only bounds forwarding. A GET that reached the holder with
+    /// HTL = 0 used to get NotFound because the `htl == 0` guard ran before the
+    /// local lookup (sim trace, placement-gap TRACE.md). The guard must come
+    /// after the local-hit arm, so a held copy is served by the same
+    /// `check_local_with_interest_gate` path (and its interest/freshness rule)
+    /// as at any other HTL, and only a node with nothing to serve answers
+    /// NotFound. HTL = 0 still never forwards.
+    ///
+    /// Source-scrape pin: the relay driver needs a full `OpManager`, which no
+    /// unit harness builds. Mutation check: moving the guard back above the
+    /// local lookup turns this red (run when written; see the commit message).
+    #[test]
+    fn htl_zero_relay_serves_a_held_copy_before_answering_not_found() {
+        let body = code_only(extract_fn_body(
+            production_source(),
+            "async fn drive_relay_get_inner<CB>(",
+        ));
+        let guard = body
+            .find("ifhtl==0{")
+            .expect("htl==0 guard must exist at statement position");
+        let lookup = body
+            .find("check_local_with_interest_gate(")
+            .expect("local lookup must exist");
+        let serve = body
+            .find("ifletSome((key,state,contract))=local_value{")
+            .expect("local-hit arm must exist");
+        assert!(
+            lookup < guard && serve < guard,
+            "the `htl == 0` guard must come AFTER the local lookup and the \
+             local-hit arm, or a peer holding the contract answers NotFound \
+             when the request arrives with HTL 0"
+        );
+        // Fresh copy first, then the stale-but-hosted fallback (routing is
+        // exhausted at HTL 0), then NotFound; and HTL 0 never forwards.
+        let tail = &body[guard..];
+        let fallback = tail
+            .find("ifletSome((key,state,contract))=local_fallback{")
+            .expect("HTL 0 must serve a stale-but-hosted local_fallback");
+        let not_found = tail
+            .find("relay_send_not_found(")
+            .expect("the not-held branch must send NotFound upstream");
+        assert!(
+            fallback < not_found,
+            "the HTL-0 fallback must be tried before NotFound is sent"
+        );
+        let fallback_arm = &tail[fallback..not_found];
+        assert!(
+            fallback_arm.contains("relay_send_found("),
+            "the HTL-0 fallback arm must send Found upstream, not just log"
+        );
+        let guard_end = not_found
+            + tail[not_found..]
+                .find("returnOk(());")
+                .expect("guard returns early");
+        let guard_block = &tail[..guard_end];
+        assert!(
+            !guard_block.contains("relay_advance_to_next_peer")
+                && !guard_block.contains("send_to_and_await"),
+            "HTL=0 must never forward"
         );
     }
 
@@ -7845,9 +10018,37 @@ mod tests {
              metadata header on the streaming branch (#4307)."
         );
         assert!(
-            body.contains("conn_manager") && body.contains("send_stream"),
+            body.contains("conn_manager") && body.contains(".send_stream("),
             "`relay_send_found` must call `conn_manager.send_stream(..)` to \
              push raw fragments on the streaming branch (#4307)."
+        );
+        // The response is charged before anything is sent, and refused on its
+        // length before the state is hashed.
+        // Search the code only: comment text cannot satisfy these.
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let precheck = code.find("outbound_payload_budget.precheck(");
+        let hash = code.find("blake3::hash(");
+        let reserve = code.find("try_reserve_shared(");
+        let header = code.find("GetMsg::ResponseStreaming {");
+        let send = code.find(".send_stream(");
+        assert!(
+            precheck.is_some() && hash.is_some() && reserve.is_some(),
+            "`relay_send_found` must precheck, hash and reserve against the outbound \
+             payload budget"
+        );
+        assert!(
+            precheck < hash && hash < reserve,
+            "`relay_send_found` must refuse on length (`precheck`) before hashing \
+             the state, and reserve after"
+        );
+        assert!(
+            reserve < header && header < send,
+            "`relay_send_found` must charge the response before the \
+             `ResponseStreaming` header goes out, and send the stream after it"
         );
     }
 
@@ -8067,9 +10268,9 @@ mod tests {
             .expect("round_trip match must exist");
         let tail = &body[round_trip..];
         // Clip at the end of the match (the `classify(reply)` call that
-        // follows it — now bound to `let attempt_outcome = classify(reply);`).
+        // follows it — now bound to `let attempt_outcome = classify_checked(&instance_id, reply);`).
         let clip = tail
-            .find("classify(reply)")
+            .find("classify_checked(&instance_id, reply)")
             .expect("classify call must follow round_trip match");
         let match_body = &tail[..clip];
         // Channel-error arm: `Ok(Err(err)) => { ... continue; }`.
@@ -8146,63 +10347,44 @@ mod tests {
         );
     }
 
-    /// Pin: `run_relay_get` MUST skip `release_pending_op_slot` when
-    /// running in originator-loopback mode (`upstream_addr ==
-    /// own_addr`). The `pending_op_results` callback for `incoming_tx`
-    /// in that mode is the originator's `send_and_await` waiter, not
-    /// one this driver installed; releasing it would emit
-    /// `TransactionCompleted` and remove the originator's callback
-    /// BEFORE the loopback `GetMsg::Response` reaches the bypass
-    /// (notifications channel has higher priority than op_execution
-    /// in priority_select). Repro:
-    /// `test_get_notfound_no_forwarding_targets`.
+    /// Pin: `run_relay_get` MUST skip `release_pending_op_slot` when running
+    /// with `originator_loopback == true`, and MUST NOT infer loopback from
+    /// `get_own_addr()`.
     #[test]
     fn run_relay_get_skips_release_in_originator_loopback() {
-        let src = include_str!("../get/op_ctx_task.rs");
-        let fn_start = src
-            .find("async fn run_relay_get<CB>(")
-            .expect("run_relay_get not found");
-        // Bound the search window: `drive_relay_get` follows
-        // `run_relay_get` in source order, gated by the
-        // `clippy::too_many_arguments` attr.
-        let fn_end = src[fn_start..]
-            .find("\n#[allow(clippy::too_many_arguments)]\nasync fn drive_relay_get<CB>(")
-            .expect("end-of-run_relay_get marker not found")
-            + fn_start;
-        let body = &src[fn_start..fn_end];
-        // The release call must be guarded by an own_addr comparison.
+        let src = production_source();
+        let fn_name = "async fn run_relay_get<CB>(";
+        let fn_start = src.find(fn_name).expect("run_relay_get not found");
+        let brace = src[fn_start..].find('{').expect("fn sig must have body");
+        let sig = &src[fn_start..fn_start + brace];
+        let body = extract_fn_body(src, fn_name);
+        // The release call must be guarded by the explicit `originator_loopback`
+        // parameter rather than comparing `upstream_addr == get_own_addr()`.
         let release_pos = body
             .find("release_pending_op_slot(incoming_tx)")
             .expect("release_pending_op_slot call not found in run_relay_get");
         let preceding = &body[..release_pos];
         assert!(
-            preceding.rfind("get_own_addr()").is_some(),
-            "run_relay_get must call get_own_addr() before \
-             release_pending_op_slot to gate the release on the \
-             upstream != own_addr case"
+            sig.contains("originator_loopback: bool"),
+            "run_relay_get must accept explicit originator_loopback provenance"
+        );
+        assert!(
+            !body.contains("get_own_addr()"),
+            "run_relay_get must not infer loopback by comparing against get_own_addr()"
         );
         assert!(
             preceding.rfind("!originator_loopback").is_some(),
             "run_relay_get must guard release_pending_op_slot with the \
              `!originator_loopback` check (originator-loopback exception)"
         );
-        assert!(
-            body.contains("originator_loopback"),
-            "run_relay_get must compute originator_loopback to gate the \
-             release path"
-        );
     }
 
     /// Pin: `relay_send_not_found` and `relay_send_found` MUST use
-    /// `send_local_loopback` when `upstream_addr == own_addr`.
-    /// Sending wire-bound `send_fire_and_forget(own_addr, ...)` would
-    /// attempt a UDP self-connection that has no peer entry, failing
-    /// silently. Routing as `InboundMessage` via `send_local_loopback`
-    /// lands at the bypass in `handle_pure_network_message_v1` and
-    /// forwards to the originator's `pending_op_results` waiter.
+    /// `send_local_loopback` when `originator_loopback` is true, and MUST NOT
+    /// infer loopback by comparing `upstream_addr` to `get_own_addr()`.
     #[test]
     fn relay_send_responses_use_local_loopback_on_own_addr() {
-        let src = include_str!("../get/op_ctx_task.rs");
+        let src = production_source();
         for fn_name in [
             "async fn relay_send_not_found(",
             "async fn relay_send_found<CB>(",
@@ -8210,21 +10392,21 @@ mod tests {
             let fn_start = src
                 .find(fn_name)
                 .unwrap_or_else(|| panic!("{fn_name} not found"));
-            // Bound the search at the next async fn declaration.
-            let fn_end = src[fn_start + fn_name.len()..]
-                .find("\nasync fn ")
-                .map(|idx| idx + fn_start + fn_name.len())
-                .unwrap_or(src.len());
-            let body = &src[fn_start..fn_end];
+            let brace = src[fn_start..].find('{').expect("fn sig must have body");
+            let sig = &src[fn_start..fn_start + brace];
+            let body = extract_fn_body(src, fn_name);
             assert!(
-                body.contains("send_local_loopback("),
-                "{fn_name} must call send_local_loopback for \
-                 upstream==own_addr (originator-loopback path)"
+                sig.contains("originator_loopback: bool"),
+                "{fn_name} must take explicit originator_loopback: bool"
             );
             assert!(
-                body.contains("get_own_addr()"),
-                "{fn_name} must compare upstream_addr to \
-                 connection_manager.get_own_addr() to detect loopback"
+                body.contains("if originator_loopback") && body.contains("send_local_loopback("),
+                "{fn_name} must branch on originator_loopback and call \
+                 send_local_loopback"
+            );
+            assert!(
+                !body.contains("get_own_addr()"),
+                "{fn_name} must not infer loopback from get_own_addr()"
             );
         }
     }
@@ -8324,13 +10506,14 @@ mod tests {
 
     /// All relay-driver cache callsites must pass `false`.
     /// Relay caches forwarded Found payloads but MUST NOT flag them as
-    /// client-accessed on the relay's own hosting cache. There are five
+    /// client-accessed on the relay's own hosting cache. There are six
     /// relay cache callsites in `drive_relay_get_inner`:
     ///   1. Active-interest local Found (R4, immediate serve)
-    ///   2. Exhaustion fallback (R10, stale local state)
-    ///   3. Downstream Found bubble-up (R12a, forwarded payload)
-    ///   4. Streaming loopback safety-net (#4307, upstream == own_addr)
-    ///   5. Streaming forward best-effort cache (#4307, after pipe_stream)
+    ///   2. HTL-0 fallback (stale local state, routing exhausted at HTL 0)
+    ///   3. Exhaustion fallback (R10, stale local state)
+    ///   4. Downstream Found bubble-up (R12a, forwarded payload)
+    ///   5. Streaming loopback safety-net (#4307, upstream == own_addr)
+    ///   6. Streaming forward best-effort cache (#4307, after pipe_stream)
     #[test]
     fn all_relay_callsites_pass_is_client_requester_false() {
         let src = production_source();
@@ -8341,10 +10524,11 @@ mod tests {
             .collect();
         assert_eq!(
             callsites.len(),
-            5,
-            "drive_relay_get_inner should have exactly five \
-             cache_contract_locally callsites (R4 immediate, R10 fallback, \
-             R12a bubble-up, plus the two #4307 streaming-arm caches). \
+            6,
+            "drive_relay_get_inner should have exactly six \
+             cache_contract_locally callsites (R4 immediate, HTL-0 fallback, \
+             R10 fallback, R12a bubble-up, plus the two #4307 streaming-arm \
+             caches). \
              Found {} — a refactor has changed the shape.",
             callsites.len(),
         );
@@ -8406,13 +10590,18 @@ mod tests {
             }
             assert_eq!(
                 args.len(),
-                6,
-                "relay callsite #{idx} should pass six arguments (op_manager, \
-                 key, state, contract, is_client_requester, cause). \
+                7,
+                "relay callsite #{idx} should pass seven arguments (op_manager, \
+                 requested, key, state, contract, is_client_requester, cause). \
                  Call text: {call}"
             );
             assert_eq!(
-                args[4], "false",
+                args[1], "&instance_id",
+                "Relay callsite #{idx} must pass the request's own instance id \
+                 as `requested`. Call text: {call}"
+            );
+            assert_eq!(
+                args[5], "false",
                 "Relay callsite #{idx} of cache_contract_locally must pass \
                  `false` for is_client_requester (relay is not the client). \
                  Call text: {call}"
@@ -8428,7 +10617,7 @@ mod tests {
             // value computed by `relay_get_hosting_cause` is what keeps that
             // impossible; a literal at any site re-opens it.
             assert_eq!(
-                args[5], "hosting_cause",
+                args[6], "hosting_cause",
                 "Relay callsite #{idx} of cache_contract_locally must pass the \
                  driver-computed `hosting_cause`, not a hardcoded variant — \
                  dispatch routes an originator-loopback GET through this same \
@@ -8441,9 +10630,9 @@ mod tests {
         // whitespace stripped so a future rustfmt line-split cannot disarm it.
         let packed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            packed.contains("lethosting_cause=relay_get_hosting_cause(own_addr,upstream_addr);"),
+            packed.contains("lethosting_cause=relay_get_hosting_cause(originator_loopback);"),
             "drive_relay_get_inner must bind `hosting_cause` from \
-             `relay_get_hosting_cause(own_addr, upstream_addr)`; binding it to a \
+             `relay_get_hosting_cause(originator_loopback)`; binding it to a \
              constant would satisfy the per-callsite check while re-introducing \
              the mislabelling."
         );
@@ -8452,37 +10641,17 @@ mod tests {
     /// The loopback gate itself: `relay_get_hosting_cause` must map an
     /// originator-loopback GET to `ClientGet` and a genuine forward to
     /// `TransitGet`.
-    ///
-    /// Dispatch (`node.rs`) maps a locally-originated GET (`source_addr = None`)
-    /// to `upstream_addr = own_addr` and runs it through the forwarding driver,
-    /// so the driver cannot infer transit from its own existence. Recording that
-    /// case as transit is not a cosmetic mislabel: the ONLY thing this enum adds
-    /// over `AccessType` is the own-demand-vs-transit split, so leaking one into
-    /// the other empties the counter of meaning while it keeps reporting
-    /// plausible numbers.
     #[test]
     fn relay_get_hosting_cause_attributes_originator_loopback_to_client_get() {
-        let own: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        let peer: SocketAddr = "127.0.0.1:5001".parse().unwrap();
-
         assert_eq!(
-            super::relay_get_hosting_cause(Some(own), own),
+            super::relay_get_hosting_cause(true),
             crate::ring::HostingCause::ClientGet,
-            "an originator-loopback GET (upstream == own_addr) is this node's \
-             OWN demand, not transit"
+            "an originator-loopback GET is this node's OWN demand, not transit"
         );
         assert_eq!(
-            super::relay_get_hosting_cause(Some(own), peer),
+            super::relay_get_hosting_cause(false),
             crate::ring::HostingCause::TransitGet,
             "a GET forwarded from a genuine upstream peer is transit"
-        );
-        // Fail safe: an unknown own address must not be read as loopback, or a
-        // node that has not yet learned its address would file every forwarded
-        // GET as its own client demand.
-        assert_eq!(
-            super::relay_get_hosting_cause(None, peer),
-            crate::ring::HostingCause::TransitGet,
-            "unknown own address must fall back to transit"
         );
     }
 
@@ -8796,7 +10965,11 @@ mod tests {
             // SuccessUntimed.
             (
                 "downstream returned NotFound; advancing",
-                &["recorder.record_attempt(Some(&peer), AttemptFailure::NotFound, true);"][..],
+                &[
+                    "recorder.record_attempt(",
+                    "AttemptFailure::WrongReply",
+                    "AttemptFailure::NotFound",
+                ][..],
             ),
         ] {
             let pos = body.unwrap_or_default_pos(log_phrase);
@@ -8841,7 +11014,7 @@ mod tests {
             .find("recorder.contract_exists();")
             .expect("InlineFound arm settles pending NotFounds");
         assert!(
-            cache < proof && found_arm[cache..proof].contains("if state_present"),
+            cache < proof && found_arm[cache..proof].contains("if cached.accepted_remote"),
             "existence proof requires state this node stored: \
              contract_exists() must follow the store and be gated on it"
         );
@@ -8864,7 +11037,8 @@ mod tests {
                 .rfind("cache_contract_locally(")
                 .expect("a store precedes each streaming contract_exists()");
             assert!(
-                streaming_arm[store..at].contains("if stored"),
+                streaming_arm[store..at].contains("if stored")
+                    || streaming_arm[store..at].contains("if cached.accepted_remote"),
                 "existence proof requires state this node stored: each streaming \
                  contract_exists() must be gated on its store's result"
             );
@@ -9025,7 +11199,19 @@ mod route_attempt_driver_tests {
         })
     }
 
+    /// The instance id of the contract code the fixtures carry. A reply that
+    /// carries code is stored only when the key it names is the key that code
+    /// derives, so fixtures that send code request this id.
+    fn coded_id() -> ContractInstanceId {
+        *crate::operations::test_utils::make_test_contract(&[9u8; 8])
+            .key()
+            .id()
+    }
+
     fn key_for(instance_id: ContractInstanceId) -> ContractKey {
+        if instance_id == coded_id() {
+            return crate::operations::test_utils::make_test_contract(&[9u8; 8]).key();
+        }
         ContractKey::from_id_and_code(instance_id, CodeHash::new([9u8; 32]))
     }
 
@@ -9061,6 +11247,31 @@ mod route_attempt_driver_tests {
         })
     }
 
+    /// [`found_with_code`] for `instance_id`, in an envelope naming
+    /// `envelope_id`. The key matches the request, so the reply is accepted,
+    /// but the envelope does not match, so it is not existence proof.
+    fn found_with_code_in_envelope(
+        msg: &NetMessage,
+        instance_id: ContractInstanceId,
+        envelope_id: ContractInstanceId,
+    ) -> NetMessage {
+        let NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+            id,
+            result,
+            hop_count,
+            ..
+        })) = found_with_code(msg, instance_id)
+        else {
+            unreachable!("found_with_code builds a GET Response")
+        };
+        NetMessage::from(GetMsg::Response {
+            id,
+            instance_id: envelope_id,
+            result,
+            hop_count,
+        })
+    }
+
     /// [`streaming_header`] announcing that the stream carries the contract
     /// code.
     fn streaming_header_with_code(
@@ -9087,8 +11298,21 @@ mod route_attempt_driver_tests {
         stream_id: StreamId,
         instance_id: ContractInstanceId,
     ) {
+        register_stream_keyed(op_manager, from, stream_id, instance_id, instance_id);
+    }
+
+    /// [`register_stream`] for a payload whose own key names
+    /// `payload_instance_id`, which a header for `instance_id` may disagree
+    /// with.
+    fn register_stream_keyed(
+        op_manager: &OpManager,
+        from: SocketAddr,
+        stream_id: StreamId,
+        _instance_id: ContractInstanceId,
+        payload_instance_id: ContractInstanceId,
+    ) {
         let payload = GetStreamingPayload {
-            key: key_for(instance_id),
+            key: key_for(payload_instance_id),
             value: StoreResponse {
                 state: Some(WrappedState::new(vec![1, 2, 3])),
                 contract: Some(crate::operations::test_utils::make_test_contract(&[9u8; 8])),
@@ -9157,10 +11381,12 @@ mod route_attempt_driver_tests {
             ),
             terminal_hop: None,
             not_found_hops: Vec::new(),
+            last_reply_wrong_key: false,
             asked_hops: Vec::new(),
             guesses_exhausted: false,
             first_hop_pin: None,
             pinned_only: false,
+            first_hops: Default::default(),
         }
     }
 
@@ -9191,7 +11417,7 @@ mod route_attempt_driver_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn not_found_then_found_blames_the_forwarded_not_found_hop() {
         let (op_manager, rx, peers, _guards) = op_manager_with_peers("get-nf-then-found", 3).await;
-        let instance_id = ContractInstanceId::new([41u8; 32]);
+        let instance_id = coded_id();
         let (hop_nf, hop_found) = (peers[2].clone(), peers[1].clone());
         serve_attempts(
             op_manager.clone(),
@@ -9683,7 +11909,7 @@ mod route_attempt_driver_tests {
     async fn relay_not_found_then_consulted_found_labels_both_peers_once() {
         let (op_manager, rx, peers, _guards, _store) =
             op_manager_with_peers_and_store("get-relay", 4).await;
-        let instance_id = ContractInstanceId::new([53u8; 32]);
+        let instance_id = coded_id();
         let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
         let upstream = peers[0].clone();
         let greedy = op_manager
@@ -9755,6 +11981,7 @@ mod route_attempt_driver_tests {
             instance_id,
             3,
             addr(&upstream),
+            false,
             VisitedPeers::new(&incoming_tx),
             false,
             false,
@@ -9789,7 +12016,7 @@ mod route_attempt_driver_tests {
     /// `entries` sorted by peer address, for assertions about which peers got
     /// which label regardless of the order they were recorded in.
     fn by_peer<T>(mut entries: Vec<(Option<SocketAddr>, T)>) -> Vec<(Option<SocketAddr>, T)> {
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by_key(|a| a.0);
         entries
     }
 
@@ -10033,8 +12260,7 @@ mod route_attempt_driver_tests {
     async fn not_found_is_trained_only_with_existence_proof() {
         for (label, proof) in [("get-proof", true), ("get-no-proof", false)] {
             let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
-            let instance_id = ContractInstanceId::new([63u8; 32]);
-            let non_proof = ContractInstanceId::new([64u8; 32]);
+            let instance_id = coded_id();
             let (nf_hop, found_hop) = (peers[2].clone(), peers[1].clone());
             serve_attempts(
                 op_manager.clone(),
@@ -10047,10 +12273,14 @@ mod route_attempt_driver_tests {
                     },
                     _ => Step {
                         hop: Some(found_hop.clone()),
-                        answer: Answer::Reply(found_with_code(
-                            msg,
-                            if proof { instance_id } else { non_proof },
-                        )),
+                        answer: Answer::Reply(if proof {
+                            found_with_code(msg, instance_id)
+                        } else {
+                            // Accepted (it names the requested contract) but
+                            // not proof: it carries no contract code, so this
+                            // node cannot store it.
+                            found(msg, instance_id)
+                        }),
                     },
                 },
             );
@@ -10075,7 +12305,7 @@ mod route_attempt_driver_tests {
         for (label, proof) in [("get-relay-proof", true), ("get-relay-no-proof", false)] {
             let (op_manager, rx, _store, upstream, greedy, host, _guards) =
                 relay_fixture(label, true).await;
-            let instance_id = ContractInstanceId::new([53u8; 32]);
+            let instance_id = coded_id();
             let non_proof = ContractInstanceId::new([54u8; 32]);
             let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
             serve_attempts(
@@ -10088,10 +12318,11 @@ mod route_attempt_driver_tests {
                     } else if target == Some(greedy_addr) {
                         Answer::Reply(not_found(msg, instance_id))
                     } else if target == Some(host_addr) {
-                        Answer::Reply(found_with_code(
-                            msg,
-                            if proof { instance_id } else { non_proof },
-                        ))
+                        Answer::Reply(if proof {
+                            found_with_code(msg, instance_id)
+                        } else {
+                            found_with_code_in_envelope(msg, instance_id, non_proof)
+                        })
                     } else {
                         Answer::Never
                     };
@@ -10102,6 +12333,73 @@ mod route_attempt_driver_tests {
             let expected = if proof { vec![greedy_addr] } else { vec![] };
             assert_eq!(failed_addrs(&op_manager), expected, "{label}");
         }
+    }
+
+    /// A reply naming another contract is a failure for the peer that sent it
+    /// (`WrongReply`), and it does not settle an earlier NotFound: that hop
+    /// stays untrained because the wrong-key reply is not existence proof.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wrong_key_reply_labels_its_sender_and_is_not_existence_proof() {
+        let (op_manager, rx, peers, _guards) = op_manager_with_peers("get-wrong-key", 3).await;
+        let instance_id = coded_id();
+        let other = ContractInstanceId::new([64u8; 32]);
+        let (nf_hop, wrong_hop) = (peers[2].clone(), peers[1].clone());
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| match i {
+                0 => Step {
+                    hop: Some(nf_hop.clone()),
+                    answer: Answer::Reply(not_found(msg, instance_id)),
+                },
+                _ => Step {
+                    hop: Some(wrong_hop.clone()),
+                    // The envelope names the requested contract; the key does not.
+                    answer: Answer::Reply(found_with_code_in_envelope(msg, other, instance_id)),
+                },
+            },
+        );
+        let _outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            false,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(failed_addrs(&op_manager), vec![addr(&peers[1])]);
+    }
+
+    /// Relay side of the same: the host that answered for another contract is
+    /// a failure, the greedy hop's NotFound stays untrained.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_wrong_key_reply_labels_its_sender_and_is_not_existence_proof() {
+        let (op_manager, rx, _store, upstream, greedy, host, _guards) =
+            relay_fixture("get-relay-wrong-key", true).await;
+        let instance_id = coded_id();
+        let other = ContractInstanceId::new([54u8; 32]);
+        let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, target| {
+                let answer = if !is_request(msg) {
+                    Answer::DropWaiter
+                } else if target == Some(greedy_addr) {
+                    Answer::Reply(not_found(msg, instance_id))
+                } else if target == Some(host_addr) {
+                    Answer::Reply(found_with_code_in_envelope(msg, other, instance_id))
+                } else {
+                    Answer::Never
+                };
+                Step { hop: None, answer }
+            },
+        );
+        run_relay(&op_manager, &upstream).await;
+        assert_eq!(failed_addrs(&op_manager), vec![host_addr]);
     }
 
     /// Existence proof requires state this node stored (#5657): a NotFound
@@ -10117,7 +12415,7 @@ mod route_attempt_driver_tests {
             if rejected {
                 reject_stores(label);
             }
-            let instance_id = ContractInstanceId::new([65u8; 32]);
+            let instance_id = coded_id();
             let (nf_hop, found_hop) = (peers[2].clone(), peers[1].clone());
             serve_attempts(
                 op_manager.clone(),
@@ -10174,7 +12472,7 @@ mod route_attempt_driver_tests {
             if rejected {
                 reject_stores(label);
             }
-            let instance_id = ContractInstanceId::new([53u8; 32]);
+            let instance_id = coded_id();
             let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
             serve_attempts(
                 op_manager.clone(),
@@ -10197,6 +12495,62 @@ mod route_attempt_driver_tests {
             let expected = if rejected { vec![] } else { vec![greedy_addr] };
             assert_eq!(failed_addrs(&op_manager), expected, "{label}");
         }
+    }
+
+    /// A rejected reply for a contract this node already hosts must not be read
+    /// as proof the contract exists at the peer that answered: the only copy
+    /// behind the `true` is this node's own older one (operations.md, existence
+    /// proofs). Driven through the client driver.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_rejected_reply_for_a_held_contract_is_no_existence_proof() {
+        let label = "get-held-rejected";
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        let instance_id = coded_id();
+        let held_key = key_for(instance_id);
+        *store.lock() = Some((held_key, WrappedState::new(vec![8; 4])));
+        op_manager.ring.host_contract(
+            held_key,
+            4,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        reject_stores(label);
+        let (nf_hop, found_hop) = (peers[2].clone(), peers[1].clone());
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                if i == 0 {
+                    Step {
+                        hop: Some(nf_hop.clone()),
+                        answer: Answer::Reply(not_found(msg, instance_id)),
+                    }
+                } else {
+                    Step {
+                        hop: Some(found_hop.clone()),
+                        answer: Answer::Reply(found_with_code(msg, instance_id)),
+                    }
+                }
+            },
+        );
+        let _outcome = drive_client_get_inner(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            false,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(failed_addrs(&op_manager), Vec::<SocketAddr>::new());
     }
 
     /// A timeout is blamed on the recorded hop only if the hop had a meaningful
@@ -10399,15 +12753,15 @@ mod route_attempt_driver_tests {
     /// state is stored.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn not_found_is_trained_only_after_a_streamed_store() {
-        for (label, seed, refused) in [
-            ("get-stream-stored", 76u8, false),
-            ("get-stream-store-refused", 77u8, true),
+        for (label, refused) in [
+            ("get-stream-stored", false),
+            ("get-stream-store-refused", true),
         ] {
             let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
             if refused {
                 reject_stores(label);
             }
-            let instance_id = ContractInstanceId::new([seed; 32]);
+            let instance_id = coded_id();
             let stream_id = StreamId::next();
             // The stream is claimed from the driver's `current_target` after
             // its advance; offer it from every peer so the pick does not matter.
@@ -10475,7 +12829,7 @@ mod route_attempt_driver_tests {
             if refused {
                 reject_stores(label);
             }
-            let instance_id = ContractInstanceId::new([53u8; 32]);
+            let instance_id = coded_id();
             let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
             let stream_id = StreamId::next();
             register_stream(&op_manager, host_addr, stream_id, instance_id);
@@ -10508,6 +12862,55 @@ mod route_attempt_driver_tests {
                 "{label}"
             );
         }
+    }
+
+    /// A streamed reply whose header names the requested contract but whose
+    /// payload names another one: the relay labels the sender `WrongReply`
+    /// (never credits it), caches nothing, and the greedy hop's NotFound stays
+    /// untrained.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_streamed_payload_for_another_key_is_not_credited() {
+        let label = "get-relay-stream-wrong-payload";
+        let (op_manager, rx, store, upstream, greedy, host, _guards) =
+            relay_fixture(label, true).await;
+        let instance_id = coded_id();
+        let other = ContractInstanceId::new([55u8; 32]);
+        let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
+        let stream_id = StreamId::next();
+        register_stream_keyed(&op_manager, host_addr, stream_id, instance_id, other);
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, target| {
+                let answer = if !is_request(msg) {
+                    Answer::DropWaiter
+                } else if target == Some(greedy_addr) {
+                    Answer::Reply(not_found(msg, instance_id))
+                } else if target == Some(host_addr) {
+                    Answer::Reply(streaming_header_with_code(msg, instance_id, stream_id))
+                } else {
+                    Answer::Never
+                };
+                Step { hop: None, answer }
+            },
+        );
+        run_relay(&op_manager, &upstream).await;
+        assert_eq!(
+            by_peer(failure_window(&op_manager)),
+            by_peer(vec![(Some(host_addr), 1.0)]),
+            "the host is a failure and the greedy NotFound stays untrained"
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get),
+            1
+        );
+        assert!(
+            store.lock().is_none(),
+            "nothing is cached under the payload's key"
+        );
     }
 
     /// A remote reply whose state equals the copy this node already holds is
@@ -10599,6 +13002,7 @@ mod route_attempt_driver_tests {
                 instance_id,
                 3,
                 own,
+                true,
                 VisitedPeers::new(&tx),
                 false,
                 false,
@@ -10704,7 +13108,7 @@ mod route_attempt_driver_tests {
         ] {
             let (op_manager, rx, _store, upstream, greedy, host, _guards) =
                 relay_fixture(label, true).await;
-            let instance_id = ContractInstanceId::new([53u8; 32]);
+            let instance_id = coded_id();
             let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
             let stream_id = StreamId::next();
             serve_attempts(
@@ -10760,7 +13164,7 @@ mod route_attempt_driver_tests {
             op_manager_with_peers_and_store(label, 4).await;
         let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
         let upstream = peers[0].clone();
-        let instance_id = ContractInstanceId::new([53u8; 32]);
+        let instance_id = coded_id();
         let greedy = op_manager
             .ring
             .k_closest_potentially_hosting(
@@ -10895,9 +13299,10 @@ mod route_attempt_driver_tests {
             op_manager,
             &conn_manager,
             incoming_tx,
-            ContractInstanceId::new([53u8; 32]),
+            coded_id(),
             3,
             addr(upstream),
+            false,
             VisitedPeers::new(&incoming_tx),
             false,
             false,
@@ -10912,7 +13317,7 @@ mod route_attempt_driver_tests {
     async fn relay_stale_local_copy_after_not_found_is_not_proof() {
         let (op_manager, rx, store, upstream, greedy, _host, _guards) =
             relay_fixture("get-relay-stale", false).await;
-        let instance_id = ContractInstanceId::new([53u8; 32]);
+        let instance_id = coded_id();
         // A local copy with no local interest: the relay forwards first and
         // falls back to it only after the downstream NotFound.
         *store.lock() = Some((key_for(instance_id), WrappedState::new(vec![9, 9])));
@@ -11006,7 +13411,7 @@ mod route_attempt_driver_tests {
             let _mode = force_label_mode(mode);
             let (op_manager, rx, _store, upstream, greedy, host, _guards) =
                 relay_fixture(&format!("get-relay-mode-{mode:?}"), true).await;
-            let instance_id = ContractInstanceId::new([53u8; 32]);
+            let instance_id = coded_id();
             let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
             serve_attempts(
                 op_manager.clone(),
@@ -11404,6 +13809,7 @@ mod route_attempt_driver_tests {
                 instance_id,
                 3,
                 own,
+                true,
                 VisitedPeers::new(&tx),
                 false,
                 false,
@@ -11507,6 +13913,7 @@ mod route_attempt_driver_tests {
                 instance_id,
                 3,
                 own,
+                true,
                 VisitedPeers::new(&tx),
                 false,
                 false,
@@ -12910,5 +15317,1876 @@ mod candidate_log_call_site_tests {
             lines[2]["selected"],
             serde_json::json!([dataset::peer_hash(&pinned)])
         );
+    }
+}
+
+#[cfg(test)]
+mod evicted_copy_fallback_tests {
+    use super::*;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+
+    /// A relay's routing-exhausted fallback must not be an evicted copy that is
+    /// awaiting reclamation: it no longer receives updates, so serving it
+    /// answers a read from a frozen copy. A hosted contract keeps being served.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_stale_fallback_is_not_an_evicted_unhosted_copy() {
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("get-fallback-evicted", 1).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x5a; 32]),
+            freenet_stdlib::prelude::CodeHash::new([0x5b; 32]),
+        );
+        *store.lock() = Some((key, WrappedState::new(vec![1; 8])));
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        assert!(!op_manager.interest_manager.has_local_interest(&key));
+
+        let (served, fallback) =
+            check_local_with_interest_gate(&op_manager, key.id(), false, false)
+                .await
+                .expect("the handler is not overloaded here");
+        assert!(served.is_none());
+        assert!(
+            fallback.is_none(),
+            "an evicted, unreclaimed copy must not be offered as the stale fallback"
+        );
+
+        op_manager.ring.host_contract(
+            key,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        let (served, fallback) =
+            check_local_with_interest_gate(&op_manager, key.id(), false, false)
+                .await
+                .expect("the handler is not overloaded here");
+        assert!(
+            served.is_some() || fallback.is_some(),
+            "a hosted contract's local copy is served or kept as the fallback"
+        );
+    }
+}
+
+/// ANT-2026-K0YQ8CG4: a full relay lane on this node.
+#[cfg(test)]
+mod relay_overload_tests {
+    use super::*;
+    use crate::operations::route_attempt::driver_test_support::{
+        LocalStore, op_manager_with_peers_and_store, overload_relay_lane,
+    };
+    use crate::operations::test_utils::MockNetworkBridge;
+    use std::time::Duration;
+
+    type Sent = Arc<parking_lot::Mutex<Vec<(NetMessage, Option<SocketAddr>)>>>;
+
+    /// Record every GET message handed to the event loop; no waiter is answered.
+    fn record_sends(mut rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>) -> Sent {
+        let sent = Sent::default();
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if crate::message::MessageStats::id(&msg).transaction_type()
+                    == crate::message::TransactionType::Get
+                {
+                    log.lock().push((msg.clone(), target));
+                }
+                held.push(reply_tx);
+            }
+        });
+        sent
+    }
+
+    fn hosted_contract(op_manager: &OpManager, store: &LocalStore, seed: u8) -> ContractKey {
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([seed; 32]),
+            freenet_stdlib::prelude::CodeHash::new([seed; 32]),
+        );
+        *store.lock() = Some((key, WrappedState::new(vec![1; 8])));
+        op_manager.ring.host_contract(
+            key,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        key
+    }
+
+    /// M2: the node's own GET of a contract it holds is answered locally even
+    /// while the relay lane refuses: it queries on the client lane. A peer's
+    /// relay GET of the same contract sees the overload.
+    ///
+    /// FALSIFY: send the loopback query through `notify_contract_handler_relay`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_nodes_own_get_is_answered_through_a_full_relay_lane() {
+        let label = "get-overload-loopback";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        let key = hosted_contract(&op_manager, &store, 0x61);
+        overload_relay_lane(label);
+
+        let own = check_local_with_interest_gate(&op_manager, key.id(), false, true)
+            .await
+            .expect("the node's own query is not refused");
+        assert!(
+            own.0.is_some() || own.1.is_some(),
+            "the node's own GET finds the contract it holds"
+        );
+        assert!(
+            matches!(
+                check_local_with_interest_gate(&op_manager, key.id(), false, false).await,
+                Err(HandlerOverloaded)
+            ),
+            "a peer's relay GET sees the overload"
+        );
+    }
+
+    /// A relay GET the handler refuses for overload is answered `NotFound`
+    /// upstream and is NOT forwarded, and is counted as an overload NotFound.
+    ///
+    /// FALSIFY: map the overload to `(None, None)` for a peer's GET (the GET is
+    /// then forwarded to a ring peer).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_overloaded_relay_get_answers_not_found_without_forwarding() {
+        let label = "get-overload-no-forward";
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        overload_relay_lane(label);
+        let sent = record_sends(rx);
+        let upstream: SocketAddr = "10.0.0.42:31337".parse().unwrap();
+        let tx = Transaction::new::<GetMsg>();
+        let before = crate::operations::relay_admission::telemetry_counts().1;
+        start_relay_get(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            ContractInstanceId::new([0x62; 32]),
+            op_manager.ring.max_hops_to_live,
+            upstream,
+            false,
+            VisitedPeers::new(&tx),
+            false,
+            false,
+        )
+        .await
+        .expect("the relay starts");
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let sent = sent.lock().clone();
+        assert!(
+            sent.iter().any(|(msg, target)| *target == Some(upstream)
+                && matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                        result: GetMsgResult::NotFound,
+                        ..
+                    }))
+                )),
+            "NotFound goes upstream, got {sent:?}"
+        );
+        assert!(
+            sent.iter().all(|(_, target)| *target == Some(upstream)),
+            "nothing is forwarded downstream, got {sent:?}"
+        );
+        assert!(
+            crate::operations::relay_admission::telemetry_counts().1 > before,
+            "the overload NotFound is counted"
+        );
+    }
+
+    /// A remote GET whose `upstream_addr` equals `own_addr` (with
+    /// `originator_loopback = false`) must still hit `relay_driver_admission`
+    /// and shed on an overloaded relay lane instead of bypassing as loopback.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_relay_get_non_loopback_matching_own_addr_is_not_exempt() {
+        let label = "get-non-loopback-own-addr";
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        overload_relay_lane(label);
+        let sent = record_sends(rx);
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .expect("own addr");
+
+        let held: Vec<_> = (0..crate::operations::relay_admission::PER_SOURCE_CAP)
+            .map(|_| {
+                op_manager
+                    .relay_driver_admission
+                    .try_admit(own_addr)
+                    .expect("fill own_addr cap")
+            })
+            .collect();
+
+        let tx_refused = Transaction::new::<GetMsg>();
+        start_relay_get(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_refused,
+            ContractInstanceId::new([0x63; 32]),
+            op_manager.ring.max_hops_to_live,
+            own_addr,
+            false,
+            VisitedPeers::new(&tx_refused),
+            false,
+            false,
+        )
+        .await
+        .expect("refused relay starts cleanly");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            op_manager.relay_driver_admission.refused_total(),
+            1,
+            "non-loopback GET matching own_addr must still hit relay_driver_admission"
+        );
+
+        // Once admitted, an overloaded relay lane must still shed with NotFound
+        // rather than forwarding downstream or querying on ClientLocal.
+        drop(held);
+        let tx_shed = Transaction::new::<GetMsg>();
+        start_relay_get(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_shed,
+            ContractInstanceId::new([0x64; 32]),
+            op_manager.ring.max_hops_to_live,
+            own_addr,
+            false,
+            VisitedPeers::new(&tx_shed),
+            false,
+            false,
+        )
+        .await
+        .expect("admitted relay starts");
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let sent = sent.lock().clone();
+        assert!(
+            sent.iter().any(|(msg, target)| *target == Some(own_addr)
+                && matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                        id,
+                        result: GetMsgResult::NotFound,
+                        ..
+                    })) if *id == tx_shed
+                )),
+            "non-loopback GET matching own_addr must shed on overloaded relay lane: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|(msg, _)| matches!(
+                msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, .. })) if *id == tx_shed
+            )),
+            "non-loopback GET matching own_addr must not forward when relay lane is overloaded: {sent:?}"
+        );
+    }
+
+    /// `relay_send_found` with `upstream_addr == own_addr` and
+    /// `originator_loopback == false` must dispatch over the wire to
+    /// `Some(own_addr)` instead of taking the `send_local_loopback` (`None`)
+    /// branch.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_send_found_non_loopback_matching_own_addr_uses_wire_send() {
+        use crate::message::MessageStats;
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-send-found-own-addr-non-lb", 1).await;
+        let own_addr = op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .expect("own addr");
+        let bridge = MockNetworkBridge::new();
+        let key = crate::operations::test_utils::make_contract_key(77);
+        let tx = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &bridge,
+            tx,
+            *key.id(),
+            own_addr,
+            false,
+            key,
+            WrappedState::new(vec![0x77u8; 32]),
+            None,
+            1,
+            crate::node::OutboundStreamKind::GetServe,
+        )
+        .await
+        .expect("relay_send_found succeeds");
+
+        let mut target_for_tx = None;
+        while let Ok((_reply, msg, target)) = rx.try_recv() {
+            if *msg.id() == tx {
+                target_for_tx = Some(target);
+                break;
+            }
+        }
+        assert_eq!(
+            target_for_tx,
+            Some(Some(own_addr)),
+            "non-loopback relay_send_found matching own_addr must target Some(own_addr), not loopback None"
+        );
+    }
+}
+
+/// `relay_send_found` charges every response it streams to
+/// the node's outbound payload budget before the header goes out, and
+/// concurrent streams of one response share one serialized copy.
+#[cfg(test)]
+mod outbound_budget_relay_tests {
+    use super::*;
+    use crate::node::OpExecutionPayload;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers;
+    use crate::operations::test_utils::{MockNetworkBridge, make_contract_key};
+
+    /// Above the 64 KiB streaming threshold.
+    const STATE_LEN: usize = 100_000;
+
+    fn upstream(host: u8, port: u16) -> SocketAddr {
+        SocketAddr::from(([10, 9, 0, host], port))
+    }
+
+    /// Streaming headers the driver handed to the event loop, by target.
+    fn headers(rx: &mut tokio::sync::mpsc::Receiver<OpExecutionPayload>) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        while let Ok((_, msg, target)) = rx.try_recv() {
+            if matches!(
+                msg,
+                NetMessage::V1(crate::message::NetMessageV1::Get(
+                    GetMsg::ResponseStreaming { .. }
+                ))
+            ) {
+                out.push(target.expect("a wire-bound header"));
+            }
+        }
+        out
+    }
+
+    async fn send(
+        op_manager: &OpManager,
+        bridge: &MockNetworkBridge,
+        to: SocketAddr,
+        seed: u8,
+    ) -> Result<(), OpError> {
+        let key = make_contract_key(seed);
+        relay_send_found(
+            op_manager,
+            bridge,
+            Transaction::new::<GetMsg>(),
+            *key.id(),
+            to,
+            false,
+            key,
+            WrappedState::new(vec![seed; STATE_LEN]),
+            None,
+            1,
+            crate::node::OutboundStreamKind::GetServe,
+        )
+        .await
+    }
+
+    /// A response over the source's cap is refused BEFORE its header is sent:
+    /// a header with no stream behind it would leave the upstream waiting.
+    #[tokio::test]
+    async fn a_refused_response_sends_nothing() {
+        let (op_manager, mut rx, _peers, _guards) =
+            op_manager_with_peers("get-budget-refuse", 1).await;
+        // P fits one response, not two.
+        op_manager
+            .outbound_payload_budget
+            .set_caps_for_test(64 * STATE_LEN as u64, 3 * STATE_LEN as u64 / 2);
+        let bridge = MockNetworkBridge::new();
+        let to = upstream(1, 1000);
+        send(&op_manager, &bridge, to, 1).await.expect("first fits");
+        assert_eq!(headers(&mut rx), vec![to]);
+        assert_eq!(bridge.sent_streams().len(), 1);
+
+        // A different contract, another port on the same host: same source.
+        let refused = send(&op_manager, &bridge, upstream(1, 2000), 2).await;
+        assert!(refused.is_err(), "over the source's cap");
+        assert!(
+            headers(&mut rx).is_empty(),
+            "no header for a refused response"
+        );
+        assert_eq!(bridge.sent_streams().len(), 1, "no stream either");
+        assert_eq!(op_manager.outbound_payload_budget.refused_totals().0, 1);
+    }
+
+    /// Two sources that each fill their share do not lock a third out.
+    #[tokio::test]
+    async fn two_saturated_sources_leave_a_third_served() {
+        let (op_manager, mut rx, _peers, _guards) =
+            op_manager_with_peers("get-budget-three", 1).await;
+        let len = STATE_LEN as u64;
+        // P holds two responses; G holds nine.
+        op_manager
+            .outbound_payload_budget
+            .set_caps_for_test(9 * len, 5 * len / 2);
+        let bridge = MockNetworkBridge::new();
+        for host in 1..=2u8 {
+            let mut served = 0;
+            for seed in 0..10u8 {
+                let to = upstream(host, 1000 + u16::from(seed));
+                if send(&op_manager, &bridge, to, 10 * host + seed)
+                    .await
+                    .is_ok()
+                {
+                    served += 1;
+                }
+            }
+            assert_eq!(served, 2, "source {host} is held to its cap");
+        }
+        send(&op_manager, &bridge, upstream(3, 1), 99)
+            .await
+            .expect("a third source is still served");
+        assert_eq!(headers(&mut rx).len(), 5);
+    }
+
+    /// The bound must not break legitimate large GETs: with the budget a
+    /// typical 8 GiB host gets (G = 512 MiB, P = 128 MiB), a contract at
+    /// MAX_STATE_SIZE is served to several peers at once, and a second
+    /// largest contract to a peer that already holds one.
+    #[tokio::test]
+    async fn a_largest_state_get_is_served_to_several_peers_at_once() {
+        let (op_manager, mut rx, _peers, _guards) =
+            op_manager_with_peers("get-budget-large", 1).await;
+        let max = crate::wasm_runtime::MAX_STATE_SIZE;
+        op_manager
+            .outbound_payload_budget
+            .set_caps_for_test(512 * 1024 * 1024, 128 * 1024 * 1024);
+        let bridge = MockNetworkBridge::new();
+        let key = make_contract_key(5);
+        let mut targets = Vec::new();
+        for host in 1..=4u8 {
+            let to = upstream(host, 1000);
+            relay_send_found(
+                &op_manager,
+                &bridge,
+                Transaction::new::<GetMsg>(),
+                *key.id(),
+                to,
+                false,
+                key,
+                WrappedState::new(vec![5; max]),
+                None,
+                1,
+                crate::node::OutboundStreamKind::GetServe,
+            )
+            .await
+            .expect("a largest-state response is served");
+            targets.push(to);
+        }
+        // Another contract of the largest size to a peer already holding one.
+        let key2 = make_contract_key(6);
+        relay_send_found(
+            &op_manager,
+            &bridge,
+            Transaction::new::<GetMsg>(),
+            *key2.id(),
+            upstream(1, 2000),
+            false,
+            key2,
+            WrappedState::new(vec![6; max]),
+            None,
+            1,
+            crate::node::OutboundStreamKind::GetServe,
+        )
+        .await
+        .expect("a second largest state to a source holding one is served");
+        assert_eq!(headers(&mut rx).len(), 5);
+        assert_eq!(bridge.sent_streams().len(), 5);
+        assert_eq!(op_manager.outbound_payload_budget.refused_totals(), (0, 0));
+        // Four streams of one copy plus the other contract's copy.
+        assert!(op_manager.outbound_payload_budget.node_total() <= 2 * (max as u64 + 4096));
+    }
+
+    /// Concurrent GETs for one contract to different peers share one
+    /// serialized copy: the node is charged once and both streams carry the
+    /// same bytes. The charge goes when the transport drops them.
+    #[tokio::test]
+    async fn concurrent_streams_share_one_copy() {
+        let (op_manager, _rx, _peers, _guards) = op_manager_with_peers("get-budget-share", 1).await;
+        let budget = op_manager.outbound_payload_budget.clone();
+        let bridge = MockNetworkBridge::new();
+        send(&op_manager, &bridge, upstream(1, 1), 5).await.unwrap();
+        send(&op_manager, &bridge, upstream(2, 1), 5).await.unwrap();
+        let streams = bridge.sent_streams();
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].2.as_ptr(), streams[1].2.as_ptr(), "one copy");
+        let len = streams[0].2.len() as u64;
+        let key = make_contract_key(5);
+        let shared = crate::node::outbound_budget::SharedPayloadKey {
+            contract: key,
+            state_hash: blake3::hash(&[5u8; STATE_LEN]).into(),
+            kind: crate::node::outbound_budget::SharedPayloadKind::Legacy {
+                includes_contract: false,
+            },
+        };
+        assert_eq!(budget.shared_strong_count(&shared), 2);
+        assert_eq!(budget.node_total(), len, "counted once");
+        assert_eq!(
+            budget.charged_to(upstream(1, 9)),
+            len,
+            "each source per stream"
+        );
+        assert_eq!(budget.charged_to(upstream(2, 9)), len);
+        // The bytes decode as the response the upstream expects.
+        let decoded: GetStreamingPayload = bincode::deserialize(&streams[0].2).unwrap();
+        assert_eq!(decoded.key, key);
+        drop(streams);
+        bridge.clear();
+        assert_eq!(budget.node_total(), 0, "released with the last reference");
+        assert_eq!(budget.charged_to(upstream(1, 9)), 0);
+        assert_eq!(budget.shared_entries(), 0);
+    }
+}
+
+/// A GET reply reaches the hosting cache only if it is the contract that was
+/// asked for and this node ends up holding its state (or already hosted it).
+#[cfg(test)]
+mod reply_hosting_gate_tests {
+    use super::*;
+    use crate::operations::route_attempt::driver_test_support::{
+        op_manager_with_peers_and_store, reject_stores,
+    };
+    use crate::operations::test_utils::make_contract_key;
+    use freenet_stdlib::prelude::CodeHash;
+
+    /// A container and the key derived from it (code hash included).
+    fn contract(seed: u8) -> (ContractContainer, ContractKey) {
+        let container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(ContractCode::from(vec![1u8, 2, 3])),
+            Parameters::from(vec![seed]),
+        )));
+        let key = container.key();
+        (container, key)
+    }
+
+    struct Delivery {
+        outcome: CacheOutcome,
+        reply_hosted: bool,
+        incumbent_hosted: bool,
+        hosted_count: usize,
+        client_access: bool,
+    }
+
+    /// Host one unrelated incumbent, then deliver `state` for `reply_key` while
+    /// answering a GET for `requested`.
+    async fn deliver(
+        label: &str,
+        reject: bool,
+        requested: ContractInstanceId,
+        reply_key: ContractKey,
+        container: Option<ContractContainer>,
+        client: bool,
+        preload_held: bool,
+    ) -> Delivery {
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(label, 1).await;
+        let incumbent = make_contract_key(90);
+        op_manager.ring.host_contract(
+            incumbent,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        if preload_held {
+            *store.lock() = Some((reply_key, WrappedState::new(vec![1; 4])));
+            op_manager.ring.host_contract(
+                reply_key,
+                4,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::Other,
+            );
+        }
+        let before = op_manager.ring.hosting_contracts_count();
+        if reject {
+            reject_stores(label);
+        }
+        let outcome = cache_contract_locally(
+            &op_manager,
+            &requested,
+            reply_key,
+            WrappedState::new(vec![9; 16]),
+            container,
+            client,
+            crate::ring::HostingCause::Other,
+        )
+        .await;
+        let hosted_count = op_manager.ring.hosting_contracts_count();
+        assert!(hosted_count >= before.min(2));
+        Delivery {
+            outcome,
+            reply_hosted: op_manager.ring.is_hosting_contract(&reply_key),
+            incumbent_hosted: op_manager.ring.is_hosting_contract(&incumbent),
+            hosted_count,
+            client_access: op_manager.ring.has_recent_local_client_access(&reply_key),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_accepted_reply_is_hosted() {
+        let (code, key) = contract(11);
+        let d = deliver(
+            "gate-accept",
+            false,
+            *key.id(),
+            key,
+            Some(code),
+            false,
+            false,
+        )
+        .await;
+        assert!(d.outcome.accepted_remote && d.outcome.local_copy);
+        assert!(d.reply_hosted && d.incumbent_hosted);
+        assert_eq!(d.hosted_count, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reply_the_executor_rejects_is_not_hosted() {
+        let (code, key) = contract(12);
+        let d = deliver(
+            "gate-reject",
+            true,
+            *key.id(),
+            key,
+            Some(code),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(d.outcome, CacheOutcome::default());
+        assert!(
+            !d.reply_hosted,
+            "a rejected reply must not enter the hosting cache"
+        );
+        assert!(d.incumbent_hosted, "the hosted contract is untouched");
+        assert_eq!(d.hosted_count, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reply_for_a_different_contract_is_not_hosted() {
+        let (code, key) = contract(14);
+        let (_, asked) = contract(13);
+        let d = deliver(
+            "gate-mismatch",
+            false,
+            *asked.id(),
+            key,
+            Some(code),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(d.outcome, CacheOutcome::default());
+        assert!(
+            !d.reply_hosted,
+            "a reply for another contract must not be hosted"
+        );
+        assert!(d.incumbent_hosted);
+        assert_eq!(d.hosted_count, 1);
+    }
+
+    /// The reply names the requested instance but its code derives another key.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reply_whose_code_does_not_match_its_key_is_not_hosted() {
+        let (code, real) = contract(15);
+        let named = ContractKey::from_id_and_code(*real.id(), CodeHash::new([0x77; 32]));
+        let d = deliver(
+            "gate-codehash",
+            false,
+            *real.id(),
+            named,
+            Some(code),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(d.outcome, CacheOutcome::default());
+        assert!(!d.reply_hosted);
+        assert_eq!(d.hosted_count, 1);
+    }
+
+    /// A contract this node already hosts keeps its read refresh, and reports
+    /// that it holds state, when the executor rejects the incoming state.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_held_contract_stays_hosted_when_the_reply_is_rejected() {
+        let (code, key) = contract(16);
+        let d = deliver("gate-held", true, *key.id(), key, Some(code), true, true).await;
+        assert!(d.outcome.local_copy, "a held copy answers the read");
+        assert!(
+            !d.outcome.accepted_remote,
+            "an older local copy is not accepted remote state"
+        );
+        assert!(d.reply_hosted && d.incumbent_hosted);
+        assert_eq!(d.hosted_count, 2);
+        assert!(d.client_access, "the client read of a held contract counts");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_access_is_marked_only_for_state_this_node_holds() {
+        let (code, key) = contract(17);
+        let rejected = deliver(
+            "gate-client-rej",
+            true,
+            *key.id(),
+            key,
+            Some(code.clone()),
+            true,
+            false,
+        )
+        .await;
+        assert!(!rejected.client_access);
+        let accepted = deliver(
+            "gate-client-ok",
+            false,
+            *key.id(),
+            key,
+            Some(code),
+            true,
+            false,
+        )
+        .await;
+        assert!(accepted.client_access);
+    }
+
+    /// A code-less reply carrying the bytes the store already holds is hosted
+    /// under the key the store has, not the code hash the reply names.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn identical_bytes_are_hosted_under_the_stored_key() {
+        let (_, real) = contract(20);
+        let named = ContractKey::from_id_and_code(*real.id(), CodeHash::new([0x66; 32]));
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("gate-stored-key", 1).await;
+        *store.lock() = Some((real, WrappedState::new(vec![5; 8])));
+        let outcome = cache_contract_locally(
+            &op_manager,
+            real.id(),
+            named,
+            WrappedState::new(vec![5; 8]),
+            None,
+            false,
+            crate::ring::HostingCause::Other,
+        )
+        .await;
+        assert!(outcome.accepted_remote && outcome.local_copy);
+        let hosted = op_manager.ring.hosting_contract_keys();
+        assert_eq!(hosted.len(), 1);
+        assert_eq!(
+            hosted[0].code_hash(),
+            real.code_hash(),
+            "hosted under the stored key, not the named one"
+        );
+    }
+
+    /// A rejected reply for a held contract refreshes the entry, charged at the
+    /// size of the copy held (4 bytes), not the size the entry had (2) or the
+    /// rejected reply's (16).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_rejected_reply_refreshes_a_held_entry_at_the_held_size() {
+        let (code, key) = contract(21);
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("gate-held-size", 1).await;
+        *store.lock() = Some((key, WrappedState::new(vec![1; 4])));
+        op_manager.ring.host_contract(
+            key,
+            2,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        assert_eq!(op_manager.ring.hosting_contract_size(&key), 2);
+        // A second hosted contract, touched after `key`: `key` is the older one.
+        let newer = make_contract_key(91);
+        op_manager.ring.host_contract(
+            newer,
+            4,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        let recency = |wanted: &ContractKey| {
+            op_manager
+                .ring
+                .dashboard_hosting_snapshot()
+                .contracts
+                .iter()
+                .find(|row| row.key_full == wanted.to_string())
+                .map(|row| row.recency_seq)
+                .expect("the contract is hosted")
+        };
+        assert!(recency(&key) < recency(&newer));
+        reject_stores("gate-held-size");
+        let held = cache_contract_locally(
+            &op_manager,
+            key.id(),
+            key,
+            WrappedState::new(vec![9; 16]),
+            Some(code),
+            false,
+            crate::ring::HostingCause::Other,
+        )
+        .await;
+        assert!(held.local_copy && !held.accepted_remote);
+        assert_eq!(op_manager.ring.hosting_contract_size(&key), 4);
+        assert!(
+            recency(&key) > recency(&newer),
+            "the read must reset the held entry's recency, not only its size"
+        );
+    }
+
+    /// The streamed originator path compares the stream header with the id the
+    /// GET asked for, before claiming anything.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stream_header_for_another_contract_is_refused_before_the_claim() {
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("gate-stream", 1).await;
+        let (_, header_key) = contract(19);
+        let (_, asked) = contract(18);
+        let failure = assemble_and_cache_stream(
+            &op_manager,
+            SocketAddr::from(([10, 8, 0, 1], 4000)),
+            StreamId::next(),
+            header_key,
+            asked.id(),
+            false,
+            crate::ring::HostingCause::ClientGet,
+        )
+        .await
+        .expect_err("a header for another contract must be refused");
+        assert!(failure.peer_caused);
+        assert!(
+            failure.message.contains("not the requested contract"),
+            "refused for the header mismatch, not for a claim timeout: {}",
+            failure.message
+        );
+        assert!(!op_manager.ring.is_hosting_contract(&header_key));
+    }
+}
+
+#[cfg(test)]
+mod code_hash_first_get_tests {
+    use super::*;
+    use crate::node::CODE_HASH_FIRST_MIN_VERSION;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+    use crate::operations::test_utils::MockNetworkBridge;
+
+    fn clean_contract(
+        param_seed: u8,
+    ) -> (ContractContainer, ContractKey, Arc<ContractCode<'static>>) {
+        let wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let code = Arc::new(ContractCode::from(wasm));
+        let params = Parameters::from(vec![param_seed]);
+        let container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            code.clone(),
+            params,
+        )));
+        let key = container.key();
+        (container, key, code)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_send_found_emits_code_hash_for_capable_peer_and_legacy_for_pre_floor() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-get-gate", 2).await;
+        let capable_addr = peers[0].socket_addr().unwrap();
+        let legacy_addr = peers[1].socket_addr().unwrap();
+
+        let pre_floor_version = (
+            CODE_HASH_FIRST_MIN_VERSION.0,
+            CODE_HASH_FIRST_MIN_VERSION.1,
+            CODE_HASH_FIRST_MIN_VERSION.2 - 1,
+        );
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(capable_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(legacy_addr, Some(pre_floor_version));
+
+        let (container, key, code) = clean_contract(1);
+        let tx_new = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &MockNetworkBridge::new(),
+            tx_new,
+            *key.id(),
+            capable_addr,
+            false,
+            key,
+            WrappedState::new(vec![1, 2, 3]),
+            Some(container.clone()),
+            2,
+            crate::node::OutboundStreamKind::GetServe,
+        )
+        .await
+        .expect("capable peer send succeeds");
+
+        assert!(
+            op_manager
+                .contract_code_cache
+                .get(key.code_hash())
+                .is_some(),
+            "sending ResponseCodeHash must populate contract_code_cache for immediate FetchCode"
+        );
+
+        let (_cb, sent_new, target_new) = rx.recv().await.expect("capable msg");
+        match (sent_new, target_new) {
+            (
+                NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHash {
+                    id,
+                    key: sent_key,
+                    params,
+                    hop_count,
+                    ..
+                })),
+                Some(t),
+            ) => {
+                assert_eq!(id, tx_new);
+                assert_eq!(t, capable_addr);
+                assert_eq!(sent_key, key);
+                assert_eq!(params.as_ref(), &[1]);
+                assert_eq!(hop_count, 2);
+            }
+            other => panic!(
+                "expected ResponseCodeHash for >= CODE_HASH_FIRST_MIN_VERSION peer, got {other:?}"
+            ),
+        }
+
+        // Non-WASM synthetic contract must fall back to legacy GetMsg::Response even
+        // for a CODE_HASH_FIRST_MIN_VERSION-capable peer so relays never send uncacheable ResponseCodeHash.
+        let non_wasm_code = Arc::new(ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        let non_wasm_container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            WrappedContract::new(non_wasm_code, Parameters::from(vec![2])),
+        ));
+        let non_wasm_key = non_wasm_container.key();
+        let tx_non_wasm = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &MockNetworkBridge::new(),
+            tx_non_wasm,
+            *non_wasm_key.id(),
+            capable_addr,
+            false,
+            non_wasm_key,
+            WrappedState::new(vec![4, 5, 6]),
+            Some(non_wasm_container),
+            2,
+            crate::node::OutboundStreamKind::GetServe,
+        )
+        .await
+        .expect("non-wasm legacy fallback succeeds");
+        let (_cb, sent_non_wasm, target_non_wasm) = rx.recv().await.expect("non-wasm msg");
+        assert_eq!(target_non_wasm, Some(capable_addr));
+        assert!(
+            matches!(
+                sent_non_wasm,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response { id, .. }))
+                    if id == tx_non_wasm
+            ),
+            "non-WASM contract must emit legacy GetMsg::Response, got {sent_non_wasm:?}"
+        );
+
+        // Pre-floor peer must receive legacy GetMsg::Response with full contract.
+        let tx_old = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &MockNetworkBridge::new(),
+            tx_old,
+            *key.id(),
+            legacy_addr,
+            false,
+            key,
+            WrappedState::new(vec![1, 2, 3]),
+            Some(container),
+            2,
+            crate::node::OutboundStreamKind::GetServe,
+        )
+        .await
+        .expect("legacy peer send succeeds");
+
+        let (_cb, sent_old, target_old) = rx.recv().await.expect("legacy msg");
+        match (sent_old, target_old) {
+            (
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    id,
+                    result:
+                        GetMsgResult::Found {
+                            key: sent_key,
+                            value,
+                        },
+                    ..
+                })),
+                Some(t),
+            ) => {
+                assert_eq!(id, tx_old);
+                assert_eq!(t, legacy_addr);
+                assert_eq!(sent_key, key);
+                assert_eq!(
+                    value
+                        .contract
+                        .expect("legacy peer must get full WASM")
+                        .data(),
+                    code.data()
+                );
+            }
+            other => panic!("expected legacy GetMsg::Response for pre-floor peer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn resolve_code_hash_contract_hits_locally_and_fetches_remotely_on_miss() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-get-resolve", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+
+        // 1. Local cache hit: resolves without sending any FetchCode over the wire.
+        let (_c1, key1, code) = clean_contract(10);
+        let (_c2, key2, _) = clean_contract(20);
+        op_manager.cache_recent_code(code.clone());
+        let resolved = resolve_code_hash_contract(
+            &op_manager,
+            peer_addr,
+            key2,
+            Parameters::from(vec![20]),
+            crate::contract::Priority::ClientLocal,
+        )
+        .await
+        .expect("shared code hash must hit locally for brand-new instance");
+        assert_eq!(resolved.key(), key2);
+        assert!(
+            rx.try_recv().is_err(),
+            "local code hit must send zero network FetchCode messages"
+        );
+
+        // 2. Forged params (even for uncached code!) must be rejected with zero FetchCode.
+        let forged_err = resolve_code_hash_contract(
+            &op_manager,
+            peer_addr,
+            key1,
+            Parameters::from(vec![99]),
+            crate::contract::Priority::ClientLocal,
+        )
+        .await
+        .unwrap_err();
+        assert!(forged_err.peer_caused);
+        assert!(rx.try_recv().is_err());
+
+        // 3. Cache miss triggers single-hop FetchCode -> CodeResponse and caches verified code.
+        op_manager.contract_code_cache.invalidate(key2.code_hash());
+        let code_bytes = code.data().to_vec();
+        let responder = tokio::spawn(async move {
+            while let Some((cb, msg, _target)) = rx.recv().await {
+                if let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg
+                {
+                    let reply = NetMessage::from(GetMsg::CodeResponse {
+                        id,
+                        code_hash,
+                        code: Some(code_bytes),
+                    });
+                    cb.send(crate::node::WaiterReply::Reply(reply))
+                        .await
+                        .expect("deliver CodeResponse");
+                    break;
+                }
+            }
+        });
+
+        let fetched = resolve_code_hash_contract(
+            &op_manager,
+            peer_addr,
+            key2,
+            Parameters::from(vec![20]),
+            crate::contract::Priority::ClientLocal,
+        )
+        .await
+        .expect("remote FetchCode must reconstruct and verify contract");
+        responder.await.unwrap();
+        assert_eq!(fetched.key(), key2);
+        assert!(
+            op_manager
+                .contract_code_cache
+                .get(key2.code_hash())
+                .is_some(),
+            "verified fetched code must be cached in contract_code_cache"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fetch_remote_code_rejects_adversarial_replies_without_poisoning_cache() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-get-adv", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, code) = clean_contract(33);
+        let expected_hash = *key.code_hash();
+
+        // 1. Corrupted CodeResponse bytes fail BLAKE3 check and do not enter cache.
+        let responder = tokio::spawn(async move {
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #1");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponse {
+                    id,
+                    code_hash,
+                    code: Some(vec![0x00, 0x61, 0x73, 0x6d, 0xFF, 0xFF, 0xFF, 0xFF]),
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 2. CodeResponse { code: None } -> peer_caused = true.
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #2");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponse {
+                    id,
+                    code_hash,
+                    code: None,
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 3. Oversized CodeResponseStreaming (> MAX_MODULE_BYTES) rejected before claim.
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #3");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponseStreaming {
+                    id,
+                    code_hash,
+                    stream_id: StreamId::next(),
+                    total_size: crate::wasm_runtime::MAX_MODULE_BYTES as u64 + 1,
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 4. Unexpected reply variant blames nobody (`peer_caused == false`).
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #4");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, .. })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::ForwardingAck {
+                    id,
+                    instance_id: *key.id(),
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 5. Non-WASM bytes with matching hash must fail structural parse and NOT pollute cache.
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode #5");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponse {
+                    id,
+                    code_hash,
+                    code: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                },
+            )))
+            .await
+            .unwrap();
+
+            // 6. Dropped callback (`NotificationError`) blames nobody (`peer_caused == false`).
+            let (cb, _msg, _) = rx.recv().await.expect("FetchCode #6");
+            drop(cb);
+            rx
+        });
+
+        let err1 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(err1.peer_caused);
+        assert!(op_manager.contract_code_cache.get(&expected_hash).is_none());
+
+        let err2 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(err2.peer_caused);
+
+        let err3 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(err3.peer_caused);
+        assert!(
+            err3.message.contains("MAX_MODULE_BYTES"),
+            "got: {}",
+            err3.message
+        );
+
+        let err4 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(
+            !err4.peer_caused,
+            "unexpected reply must blame nobody (operations.md)"
+        );
+
+        let garbage = ContractCode::from(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let garbage_params = Parameters::from(vec![7]);
+        let garbage_key = ContractKey::from_params_and_code(&garbage_params, &garbage);
+        let err5 = resolve_code_hash_contract(
+            &op_manager,
+            peer_addr,
+            garbage_key,
+            garbage_params,
+            crate::contract::Priority::NetworkRelay,
+        )
+        .await
+        .unwrap_err();
+        assert!(err5.peer_caused);
+        assert!(
+            op_manager
+                .contract_code_cache
+                .get(garbage_key.code_hash())
+                .is_none(),
+            "non-WASM bytes must never pollute shared contract_code_cache"
+        );
+
+        let err6 = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(
+            !err6.peer_caused,
+            "local NotificationError must blame nobody (operations.md)"
+        );
+
+        let _rx = responder.await.unwrap();
+        let _ = code;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_code_fetch_responder_inline_streaming_miss_and_dedup() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-responder", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, code) = clean_contract(44);
+        let bridge = MockNetworkBridge::new();
+
+        // 1. Miss replies CodeResponse { code: None }.
+        let tx_miss = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_miss,
+            *key.code_hash(),
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("miss reply timeout")
+            .expect("miss reply");
+        assert_eq!(target, Some(peer_addr));
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+                id,
+                code: None,
+                ..
+            })) if id == tx_miss
+        ));
+
+        // 2. Inline hit replies CodeResponse { code: Some(bytes) }.
+        op_manager.cache_recent_code(code.clone());
+        let tx_inline = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_inline,
+            *key.code_hash(),
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("inline reply timeout")
+            .expect("inline reply");
+        assert_eq!(target, Some(peer_addr));
+        match msg {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+                id,
+                code_hash,
+                code: Some(bytes),
+            })) => {
+                assert_eq!(id, tx_inline);
+                assert_eq!(code_hash, *key.code_hash());
+                assert_eq!(bytes, code.data());
+            }
+            other => panic!("expected inline CodeResponse, got {other:?}"),
+        }
+
+        // 3. Streaming hit (> streaming_threshold) emits CodeResponseStreaming + raw stream.
+        let mut big_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Valid WASM custom section ("pad") pushing total size > streaming_threshold (64 KiB).
+        let pad_len = op_manager.streaming_threshold + 1024;
+        // Custom section id = 0; payload = name_len(3) + "pad" + pad_len zeros.
+        let section_body_len = 1 + 3 + pad_len;
+        big_wasm.push(0x00);
+        // LEB128 encode section_body_len.
+        let mut n = section_body_len;
+        loop {
+            let mut byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            big_wasm.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        big_wasm.push(3);
+        big_wasm.extend_from_slice(b"pad");
+        big_wasm.resize(big_wasm.len() + pad_len, 0u8);
+        let big_code = Arc::new(ContractCode::from(big_wasm));
+        let big_hash = *big_code.hash();
+        op_manager.cache_recent_code(big_code.clone());
+
+        let tx_stream = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_stream,
+            big_hash,
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("streaming header timeout")
+            .expect("streaming header");
+        assert_eq!(target, Some(peer_addr));
+        let sid = match msg {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
+                id,
+                code_hash,
+                stream_id,
+                total_size,
+            })) => {
+                assert_eq!(id, tx_stream);
+                assert_eq!(code_hash, big_hash);
+                assert_eq!(total_size, big_code.data().len() as u64);
+                stream_id
+            }
+            other => panic!("expected CodeResponseStreaming, got {other:?}"),
+        };
+        tokio::task::yield_now().await;
+        let streams = bridge.sent_streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].0, peer_addr);
+        assert_eq!(streams[0].1, sid);
+        assert_eq!(streams[0].2.as_ref(), big_code.data());
+
+        // 4. Duplicate in-flight tx is rejected by active_relay_get_txs without spawning.
+        let tx_dup = Transaction::new::<GetMsg>();
+        op_manager.active_relay_get_txs.insert(tx_dup);
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_dup,
+            *key.code_hash(),
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate FetchCode tx must be dropped without replying"
+        );
+        op_manager.active_relay_get_txs.remove(&tx_dup);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn assemble_code_hash_stream_payload_rejects_mismatched_code_hash() {
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-stream-mismatch", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(55);
+        let mismatched_key = ContractKey::from_id_and_code(*key.id(), CodeHash::new([0xBB; 32]));
+        assert_eq!(mismatched_key, key, "ContractKey::Eq ignores code_hash");
+
+        let payload = GetCodeHashStreamingPayload {
+            key: mismatched_key,
+            state: WrappedState::new(vec![1, 2, 3]),
+            params: Parameters::from(vec![55]),
+        };
+        let bytes = bincode::serialize(&payload).unwrap();
+        let total = bytes.len() as u64;
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, total);
+        handle
+            .push_fragment(1, bytes::Bytes::from(bytes))
+            .expect("fragment accepted");
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle);
+
+        let err = assemble_code_hash_stream_payload(&op_manager, peer_addr, sid, key, key.id())
+            .await
+            .unwrap_err();
+        assert!(err.peer_caused);
+        assert!(
+            err.message.contains("key mismatch"),
+            "mismatched code_hash must be rejected despite ContractKey::Eq ignoring it: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_send_found_code_hash_streaming_and_budget_refusal() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-stream-send", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
+        let (container, key, _code) = clean_contract(61);
+        let big_state = WrappedState::new(vec![0x42u8; op_manager.streaming_threshold + 2048]);
+        let bridge = MockNetworkBridge::new();
+
+        // 1. Streaming code-hash response (> streaming_threshold) emits header + payload.
+        let tx = Transaction::new::<GetMsg>();
+        relay_send_found(
+            &op_manager,
+            &bridge,
+            tx,
+            *key.id(),
+            peer_addr,
+            false,
+            key,
+            big_state.clone(),
+            Some(container.clone()),
+            3,
+            crate::node::OutboundStreamKind::GetServe,
+        )
+        .await
+        .expect("streaming code-hash send succeeds");
+
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("header timeout")
+            .expect("header");
+        assert_eq!(target, Some(peer_addr));
+        let (sid, total_size) = match msg {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+                id,
+                key: sent_key,
+                stream_id,
+                total_size,
+                hop_count,
+                ..
+            })) => {
+                assert_eq!(id, tx);
+                assert_eq!(sent_key, key);
+                assert_eq!(hop_count, 3);
+                (stream_id, total_size)
+            }
+            other => panic!("expected ResponseCodeHashStreaming, got {other:?}"),
+        };
+        let streams = bridge.sent_streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].1, sid);
+        assert_eq!(streams[0].2.len() as u64, total_size);
+        let decoded: GetCodeHashStreamingPayload =
+            bincode::deserialize(&streams[0].2).expect("decode code-hash stream payload");
+        assert_eq!(decoded.key, key);
+        assert_eq!(decoded.state.as_ref(), big_state.as_ref());
+        assert_eq!(decoded.params.as_ref(), &[61]);
+        drop(streams);
+        bridge.clear();
+
+        // 2. Budget precheck refusal returns Err and emits ZERO header and ZERO stream.
+        op_manager
+            .outbound_payload_budget
+            .set_caps_for_test(1024, 256);
+        let _busy = op_manager
+            .outbound_payload_budget
+            .try_reserve_shared(
+                peer_addr,
+                crate::node::outbound_budget::SharedPayloadKey::for_test(91),
+                128,
+                || Ok::<_, std::convert::Infallible>(vec![0u8; 128]),
+            )
+            .expect("mark peer_addr busy");
+        let tx_refused = Transaction::new::<GetMsg>();
+        let err = relay_send_found(
+            &op_manager,
+            &bridge,
+            tx_refused,
+            *key.id(),
+            peer_addr,
+            false,
+            key,
+            big_state,
+            Some(container),
+            3,
+            crate::node::OutboundStreamKind::GetServe,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err}").contains("refused"),
+            "budget refusal must return Err: {err}"
+        );
+        assert!(rx.try_recv().is_err(), "budget refusal must send no header");
+        assert!(
+            bridge.sent_streams().is_empty(),
+            "budget refusal must send no stream"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fetch_remote_code_streaming_rejects_mismatched_handle_total_bytes_before_assembly() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-stream-len", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(62);
+        let expected_hash = *key.code_hash();
+        let sid = StreamId::next();
+        // Register an incomplete stream whose transport-level total_bytes (4096)
+        // disagrees with the control header's advertised total_size (100).
+        // Because no fragments are pushed, calling handle.assemble() would hang
+        // until stream timeout; early rejection must return immediately.
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle);
+
+        let responder = tokio::spawn(async move {
+            let (cb, msg, _) = rx.recv().await.expect("FetchCode");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                panic!("expected FetchCode");
+            };
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponseStreaming {
+                    id,
+                    code_hash,
+                    stream_id: sid,
+                    total_size: 100,
+                },
+            )))
+            .await
+            .unwrap();
+            rx
+        });
+
+        let err = fetch_remote_code_once(&op_manager, peer_addr, expected_hash)
+            .await
+            .unwrap_err();
+        assert!(err.peer_caused);
+        assert!(
+            err.message.contains("mismatches advertised"),
+            "got: {}",
+            err.message
+        );
+        let _rx = responder.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn resolve_originator_and_relay_code_hash_streaming_retry_and_exhaustion() {
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store("code-hash-resolve-steps", 2).await;
+        let peer0_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, code) = clean_contract(63);
+        let state = WrappedState::new(vec![7, 8, 9]);
+        op_manager.cache_recent_code(code.clone());
+
+        // 1. `resolve_relay_code_hash_outcome` on `StreamingCodeHash` normalizes
+        // to `InlineFound` with preserved `hop_count`.
+        let payload = GetCodeHashStreamingPayload {
+            key,
+            state: state.clone(),
+            params: Parameters::from(vec![63]),
+        };
+        let bytes = bincode::serialize(&payload).unwrap();
+        let total = bytes.len() as u64;
+        let sid_relay = StreamId::next();
+        let h_relay =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_relay, total);
+        h_relay
+            .push_fragment(1, bytes::Bytes::from(bytes.clone()))
+            .unwrap();
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer0_addr, sid_relay, h_relay);
+
+        let normalized = resolve_relay_code_hash_outcome(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            key.id(),
+            peer0_addr,
+            AttemptOutcome::Terminal(Terminal::StreamingCodeHash {
+                key,
+                stream_id: sid_relay,
+                total_size: total,
+                hop_count: 4,
+            }),
+        )
+        .await
+        .expect("relay StreamingCodeHash must normalize to InlineFound");
+        match normalized {
+            AttemptOutcome::Terminal(Terminal::InlineFound {
+                key: out_key,
+                state: out_state,
+                contract: Some(out_c),
+                hop_count,
+            }) => {
+                assert_eq!(out_key, key);
+                assert_eq!(out_state.as_ref(), state.as_ref());
+                assert_eq!(out_c.key(), key);
+                assert_eq!(hop_count, 4);
+            }
+            AttemptOutcome::Terminal(
+                Terminal::InlineFound { contract: None, .. }
+                | Terminal::Streaming { .. }
+                | Terminal::InlineCodeHash { .. }
+                | Terminal::StreamingCodeHash { .. }
+                | Terminal::LocalCompletion,
+            )
+            | AttemptOutcome::Retry
+            | AttemptOutcome::Unexpected => panic!("expected InlineFound with contract"),
+        }
+
+        // 2. `resolve_originator_code_hash`: StreamingCodeHash happy path caches locally.
+        let sid_orig = StreamId::next();
+        let h_orig =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_orig, total);
+        h_orig.push_fragment(1, bytes::Bytes::from(bytes)).unwrap();
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer0_addr, sid_orig, h_orig);
+
+        let mut attempt_tx = Transaction::new::<GetMsg>();
+        let mut driver = GetRetryDriver {
+            op_manager: &op_manager,
+            instance_id: *key.id(),
+            htl: 5,
+            tried: vec![peer0_addr],
+            retries: 0,
+            current_target: peers[0].clone(),
+            attempt_visited: VisitedPeers::new(&attempt_tx),
+            request_sent_at: None,
+            response_received_at: None,
+            saw_not_found: false,
+            requests_sent: 1,
+            exhaustion_reason: None,
+            recorder: RouteAttemptRecorder::new(
+                op_manager.ring.clone(),
+                *key.id(),
+                crate::node::network_status::OpType::Get,
+                AttemptOrigin::Originator,
+            ),
+            terminal_hop: Some(peers[0].clone()),
+            not_found_hops: Vec::new(),
+            last_reply_wrong_key: false,
+            asked_hops: Vec::new(),
+            guesses_exhausted: false,
+            first_hop_pin: None,
+            pinned_only: false,
+            first_hops: Default::default(),
+        };
+        let mut assembly = AssemblyOutcome::default();
+        let mut failed_header = None;
+        let step = resolve_originator_code_hash(
+            &op_manager,
+            &mut driver,
+            &mut assembly,
+            &mut failed_header,
+            &mut attempt_tx,
+            false,
+            crate::ring::HostingCause::ClientGet,
+            CodeHashTerminal::Streaming {
+                key,
+                stream_id: sid_orig,
+                total_size: total,
+            },
+        )
+        .await;
+        assert!(matches!(
+            step,
+            CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming { .. }))
+        ));
+        assert!(assembly.error.is_none());
+        assert!(
+            store.lock().is_some(),
+            "StreamingCodeHash happy path must store state in local store"
+        );
+
+        // 3. Failure with retry budget remaining -> Retry, sets `failed_header`, mints fresh tx.
+        let prev_tx = attempt_tx;
+        let retry_step = resolve_originator_code_hash(
+            &op_manager,
+            &mut driver,
+            &mut assembly,
+            &mut failed_header,
+            &mut attempt_tx,
+            false,
+            crate::ring::HostingCause::ClientGet,
+            CodeHashTerminal::Inline {
+                key,
+                state: state.clone(),
+                params: Parameters::from(vec![99]), // forged params -> failure
+                hop_count: 1,
+            },
+        )
+        .await;
+        assert!(matches!(retry_step, CodeHashOriginatorStep::Retry));
+        assert!(failed_header.is_some(), "retry must record failed_header");
+        assert_ne!(attempt_tx, prev_tx, "retry must mint a fresh attempt_tx");
+
+        // 4. Failure with retry budget exhausted -> Done(Terminal::Streaming) with error set.
+        driver.retries = MAX_RETRIES;
+        let exhausted_step = resolve_originator_code_hash(
+            &op_manager,
+            &mut driver,
+            &mut assembly,
+            &mut failed_header,
+            &mut attempt_tx,
+            false,
+            crate::ring::HostingCause::ClientGet,
+            CodeHashTerminal::Inline {
+                key,
+                state,
+                params: Parameters::from(vec![99]),
+                hop_count: 1,
+            },
+        )
+        .await;
+        assert!(matches!(
+            exhausted_step,
+            CodeHashOriginatorStep::Done(RetryLoopOutcome::Done(Terminal::Streaming { .. }))
+        ));
+        assert!(
+            assembly.error.is_some(),
+            "exhausted code-hash failure must carry error message"
+        );
+        drop(rx);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn start_code_fetch_responder_budget_refusal_and_overload_return_none() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-resp-edge", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let bridge = MockNetworkBridge::new();
+
+        // Build a valid WASM module larger than streaming_threshold.
+        let mut big_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let pad_len = op_manager.streaming_threshold + 1024;
+        let section_body_len = 1 + 3 + pad_len;
+        big_wasm.push(0x00);
+        let mut n = section_body_len;
+        loop {
+            let mut byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            big_wasm.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        big_wasm.push(3);
+        big_wasm.extend_from_slice(b"pad");
+        big_wasm.resize(big_wasm.len() + pad_len, 0u8);
+        let big_code = Arc::new(ContractCode::from(big_wasm));
+        let big_hash = *big_code.hash();
+        op_manager.cache_recent_code(big_code);
+
+        // Exhaust outbound payload budget so precheck refuses.
+        op_manager
+            .outbound_payload_budget
+            .set_caps_for_test(1024, 256);
+        let _busy = op_manager
+            .outbound_payload_budget
+            .try_reserve_shared(
+                peer_addr,
+                crate::node::outbound_budget::SharedPayloadKey::for_test(92),
+                128,
+                || Ok::<_, std::convert::Infallible>(vec![0u8; 128]),
+            )
+            .expect("mark peer_addr busy");
+        let tx_budget = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            bridge.clone(),
+            tx_budget,
+            big_hash,
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("budget refusal reply timeout")
+            .expect("budget refusal reply");
+        assert_eq!(target, Some(peer_addr));
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+                id,
+                code: None,
+                ..
+            })) if id == tx_budget
+        ));
+        assert!(bridge.sent_streams().is_empty());
+
+        // Non-vacuous relay_driver_admission overload refusal: even when the
+        // requested code IS cached locally, exhausting `peer_addr`'s per-source
+        // admission cap forces `CodeResponse { code: None }` without spawning.
+        let (_c, cached_key, cached_code) = clean_contract(88);
+        op_manager.cache_recent_code(cached_code);
+        let mut held_permits = Vec::new();
+        while let Ok(p) = op_manager
+            .relay_driver_admission
+            .try_admit_logged(peer_addr, "fill_test")
+        {
+            held_permits.push(p);
+        }
+        let tx_ov = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_ov,
+            *cached_key.code_hash(),
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("admission overload reply timeout")
+            .expect("admission overload reply");
+        drop(held_permits);
+        assert_eq!(target, Some(peer_addr));
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse {
+                id,
+                code: None,
+                ..
+            })) if id == tx_ov
+        ));
     }
 }

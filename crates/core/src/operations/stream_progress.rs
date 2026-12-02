@@ -208,6 +208,7 @@ impl crate::transport::StreamProgressObserver for StreamProgressHandle {
 pub(crate) struct StreamProgress {
     handle: StreamProgressHandle,
     sleep: Arc<dyn Fn(Duration) -> BoxFuture + Send + Sync>,
+    now: Arc<dyn Fn() -> Duration + Send + Sync>,
 }
 
 impl StreamProgress {
@@ -215,11 +216,20 @@ impl StreamProgress {
     /// closure share this one clock, guaranteeing the single-epoch invariant.
     pub(crate) fn new<T: TimeSource>(time_source: T) -> Self {
         let handle = StreamProgressHandle::new(time_source.clone());
-        let sleep_ts = time_source;
+        let sleep_ts = time_source.clone();
+        let now_ts = time_source;
         Self {
             handle,
             sleep: Arc::new(move |d| sleep_ts.sleep(d)),
+            now: Arc::new(move || now_ts.now()),
         }
+    }
+
+    /// The current time on the driver's `TimeSource` (VirtualTime-aware). The
+    /// streaming retry budget must read this same clock the ceiling sleep
+    /// uses, or under DST the budget never advances.
+    pub(crate) fn now(&self) -> Duration {
+        (self.now)()
     }
 
     /// The progress handle (cloned).
@@ -411,6 +421,12 @@ impl Drop for StreamProgressGuard {
 /// `operations::put::op_ctx_task` for what "success" does and does not
 /// confirm, and freenet/freenet-core#5458 for the still-open question of
 /// making the downstream reply itself reliable.
+///
+/// **Dead first hop:** a stall is still ONE attempt, but an attempt known
+/// not to have left this node (dispatch failure, first-hop disconnect before a
+/// reply) may be retried on another peer, within one shared
+/// `STREAMING_ATTEMPT_TIMEOUT_CAP` budget for the whole PUT. If every candidate
+/// then fails the client gets the failure, not the #5458 local success.
 ///
 /// The real fix for both is to make the terminal reply arrive; until then this
 /// constant is a compromise between two bad outcomes rather than a derivation

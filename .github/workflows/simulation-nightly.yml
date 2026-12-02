@@ -6,9 +6,25 @@ name: Simulation Tests (Nightly)
 #   - Nightly-gated nextest tests (1h virtual time, 250-contract scale)
 #   - Large scale (500 nodes, 10000 events)
 
+# Despite the name, the large simulation runs WEEKLY; only WAN Bench R1 is
+# still nightly. The name stays because scripts/release.sh filters on the
+# check names "Simulation Tests (Nightly)" and "Large Scale Simulation", and
+# "nightly" also names the `nightly_tests` feature and nextest profile.
 on:
   schedule:
-    # Run at 3 AM UTC every day
+    # Each job runs on exactly ONE of these crons (see each job's `if:`), and
+    # the concurrency group includes the cron string, so the two never cancel
+    # each other.
+    #
+    # Large Scale Simulation: Sundays 02:00 UTC. Daily until 2026-11: at
+    # ~2.5 h on a ubicloud-standard-16 the daily run cost ~$42/month, about a
+    # tenth of the project's Ubicloud bill, and a daily cadence had not bought
+    # fast detection in practice -- the 500-node step was silently cancelled
+    # for weeks before anyone noticed (see the timeout note on the job below).
+    # Run it by hand (workflow_dispatch) to check a specific change.
+    - cron: "0 2 * * 0"
+    # WAN Bench R1: daily 03:00 UTC, unchanged. A short congestion-controller
+    # gate (~$1.30/month), so it keeps its nightly cadence.
     - cron: "0 3 * * *"
   workflow_dispatch:
     # Allow manual triggering from any branch
@@ -24,12 +40,14 @@ on:
 
 # Cancel in-progress runs when a new run is triggered
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.schedule || 'manual' }}
   cancel-in-progress: true
 
 jobs:
   large-scale-simulation:
     name: Large Scale Simulation
+    # Weekly cron only (see `on.schedule`); always on a manual dispatch.
+    if: github.event_name != 'schedule' || github.event.schedule == '0 2 * * 0'
     runs-on: ubicloud-standard-16
     # This job runs the nextest suite (~109 min) then the 500-node step
     # (≤60 min, its own cap below) sequentially, plus ~4 min build/setup.
@@ -66,7 +84,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -115,6 +133,9 @@ jobs:
       # Includes:
       #   - test_long_running_deterministic: 1 hour virtual time
       #   - test_subscription_renewal_at_scale: 250 contracts regression test
+      #   - test_quic_data_ramp_turns_on_every_pair_within_a_day: the QUIC data
+      #     ramp over a 26 h virtual day (about 13 min); PR CI runs two short
+      #     runs of the same curve instead
       # NOTE: Gated by nightly_tests feature — does NOT run in regular CI
       - name: Nightly simulation tests (long-running + high-scale)
         run: |
@@ -186,6 +207,8 @@ jobs:
   # Once the cause is fixed, add a seed that caught a real bug to GATE_SEEDS.
   wan-bench-r1:
     name: WAN Bench R1
+    # Daily cron only (see `on.schedule`); always on a manual dispatch.
+    if: github.event_name != 'schedule' || github.event.schedule == '0 3 * * *'
     runs-on: ubicloud-standard-16
     # Steps carry their own timeouts, and this cap is above their sum (5 + 40
     # + 30 + 40 = 115 min, plus setup), so a hang always trips a step first: a
@@ -218,7 +241,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.present.outputs.run == 'true'
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       - uses: Swatinem/rust-cache@v2
         if: steps.present.outputs.run == 'true'
@@ -268,23 +291,20 @@ jobs:
       # BBR and LEDBAT++ are #[ignore]d as known failures (#5929, #5930). Run
       # them anyway so they keep running to their verdict. This step fails if
       # one now PASSES on every seed (remove its #[ignore] and close the
-      # issue), or fails in a way its expected failure does not cover: every
-      # per-seed reason must match the test's allowed list below, so a new
-      # failure mode cannot hide behind a known one.
+      # issue), or fails in a way its expected failure does not cover, judged
+      # seed by seed by scripts/wan-bench-classify.sh (rules in its header,
+      # tested by scripts/wan-bench-classify_test.sh), so a new failure mode
+      # cannot hide behind a known one.
       - name: R1 and R1b, known failures (BBR, LEDBAT++) still fail the known way
         if: ${{ !cancelled() && steps.present.outputs.run == 'true' }}
         timeout-minutes: 40
         env:
           FREENET_WAN_BENCH_SEEDS: ${{ steps.seeds.outputs.list }}
         run: |
-          # Allowed per-seed reasons. A stream that aborts before the spiked
-          # ACKs return also leaves no evidence the spike drove its timers.
-          slow='^(did not complete within |goodput never reached )'
-          abort='^(did not complete within |goodput never reached |sender gave up on the stream )'
-          abort_early='^(did not complete within |goodput never reached |sender gave up on the stream |no evidence the spike drove)'
           status=0
+          # check <test> <max seeds that may abort the stream, or "all">
           check() {
-            test_name=$1 allowed=$2
+            test_name=$1 max_aborts=$2
             set +e
             cargo nextest run -p freenet --lib --profile nightly --no-capture --run-ignored only \
               -E "test(/link_model::r1_tests::${test_name}\$/)" > "${test_name}.log" 2>&1
@@ -296,23 +316,20 @@ jobs:
               status=1
               return
             fi
-            if ! grep -qE '^R1b? failed for' "${test_name}.log"; then
-              echo "::error::${test_name} failed without reaching its verdict (panic, hang or build error)"
-              status=1
-              return
-            fi
-            unexpected=$(sed -nE 's/^  seed 0x[0-9a-f]+: //p' "${test_name}.log" | grep -vE "$allowed" || true)
-            if [ -n "$unexpected" ]; then
+            if ! uncovered=$(bash scripts/wan-bench-classify.sh "${test_name}.log" "$max_aborts"); then
               echo "::error::${test_name} failed in a way its known failure does not cover:"
-              echo "$unexpected" | sort | uniq -c
+              echo "$uncovered" | sort | uniq -c
               status=1
             fi
           }
-          check r1_spike_recovery_bbr "$abort_early"
-          check r1_spike_recovery_ledbat "$abort_early"
-          # At the shorter stall BBR has never aborted; an abort would be new.
-          check r1b_spike_recovery_bbr "$slow"
-          check r1b_spike_recovery_ledbat "$abort_early"
+          check r1_spike_recovery_bbr all
+          check r1_spike_recovery_ledbat all
+          # BBR also aborts at the shorter stall when the one ACK batch for its
+          # initial window is lost: no ACK returns until an RTO (1 s) plus the
+          # spike, past the 3 s cwnd-wait timeout. Seen on 2 of 160 nightly
+          # seeds (7228, 7299), at most 1 in a night's 20; more than 4 is new.
+          check r1b_spike_recovery_bbr 4
+          check r1b_spike_recovery_ledbat all
           exit "$status"
 
   # Notify the Freenet dev room on failure.
@@ -337,7 +354,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       - name: Install riverctl
         run: cargo install riverctl

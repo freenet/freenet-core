@@ -44,12 +44,25 @@ pub(crate) const FRAGMENT_PAYLOAD_SIZE: usize = packet_data::MAX_DATA_SIZE - 41;
 ///
 /// A chunk is 2 KiB of slot pointers covering ~280 KiB of payload. Small
 /// enough that the fragment which triggers a chunk's allocation is the same
-/// order of size as the chunk; large enough that the table of chunk pointers
-/// stays small (about 14 KiB at `MAX_STREAM_TOTAL_BYTES`).
+/// order of size as the chunk; large enough that the table of chunk entries
+/// stays small (about 18 KiB at `MAX_STREAM_TOTAL_BYTES`).
 const SLOTS_PER_CHUNK: usize = 256;
 
 /// One lazily allocated chunk of fragment slots.
-type SlotChunk = Box<[AtomicPtr<Bytes>]>;
+struct SlotChunk {
+    slots: Box<[AtomicPtr<Bytes>]>,
+    /// Synchronizes readers dereferencing published slot pointers (`get`,
+    /// `assemble`, `iter`, `iter_contiguous`) against reclaimers freeing them
+    /// (`take`, `mark_consumed`).
+    ///
+    /// `insert` never acquires this lock, so fragment writes remain lock-free.
+    /// Readers hold a short shared `read()` guard only while dereferencing a
+    /// slot pointer to clone `Bytes` (an O(1) refcount increment) or copy bytes
+    /// into an assembly buffer. Reclaimers hold the exclusive `write()` guard
+    /// while swapping a slot to [`TAKEN`], ensuring no reader can still hold a
+    /// raw pointer to a slot whose `Box<Bytes>` is about to be freed.
+    reclaim_barrier: parking_lot::RwLock<()>,
+}
 
 /// Marker stored in a slot while an insert that has claimed it checks the
 /// byte limit, before the fragment is published. Never dereferenced or freed;
@@ -239,13 +252,18 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         base + 1
     }
 
+    /// The allocated chunk containing 0-based index `idx`, or `None` if it has
+    /// not yet been allocated. `idx` must be below `total_fragments`.
+    fn chunk(&self, idx: usize) -> Option<&SlotChunk> {
+        self.chunks[idx / SLOTS_PER_CHUNK].get()
+    }
+
     /// The slot for 0-based index `idx`, or `None` if its chunk has not been
     /// allocated (every slot in such a chunk is empty). `idx` must be below
     /// `total_fragments`.
     fn slot(&self, idx: usize) -> Option<&AtomicPtr<Bytes>> {
-        self.chunks[idx / SLOTS_PER_CHUNK]
-            .get()
-            .map(|chunk| &chunk[idx % SLOTS_PER_CHUNK])
+        self.chunk(idx)
+            .map(|chunk| &chunk.slots[idx % SLOTS_PER_CHUNK])
     }
 
     /// The slot for 0-based index `idx`, allocating its chunk if needed.
@@ -256,9 +274,12 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
             // The last chunk only covers the slots that exist.
             let start = chunk_idx * SLOTS_PER_CHUNK;
             let len = (self.total_fragments as usize - start).min(SLOTS_PER_CHUNK);
-            (0..len).map(|_| AtomicPtr::new(ptr::null_mut())).collect()
+            SlotChunk {
+                slots: (0..len).map(|_| AtomicPtr::new(ptr::null_mut())).collect(),
+                reclaim_barrier: parking_lot::RwLock::new(()),
+            }
         });
-        &chunk[idx % SLOTS_PER_CHUNK]
+        &chunk.slots[idx % SLOTS_PER_CHUNK]
     }
 
     /// The raw pointer in slot `idx`, markers included (NULL if the chunk is
@@ -268,21 +289,49 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
             .map_or(ptr::null_mut(), |slot| slot.load(Ordering::Acquire))
     }
 
-    /// The fragment in slot `idx`: NULL if the slot is empty, its chunk is
-    /// unallocated, an insert has claimed it but not yet published, or a
-    /// reader has taken it.
-    fn load(&self, idx: usize) -> *mut Bytes {
+    /// Whether slot `idx` currently holds a published (non-marker) fragment.
+    /// Does not dereference the pointer and does not acquire `reclaim_barrier`.
+    fn has_slot(&self, idx: usize) -> bool {
         let ptr = self.load_raw(idx);
-        if is_marker(ptr) { ptr::null_mut() } else { ptr }
+        !ptr.is_null() && !is_marker(ptr)
     }
 
-    /// Atomically take the published fragment in slot `idx`, leaving
-    /// [`TAKEN`] behind (NULL if there was none). A slot claimed by an
+    /// Lock-free presence check for a 1-indexed fragment number.
+    ///
+    /// Unlike [`Self::get`], this never acquires `reclaim_barrier` or clones
+    /// `Bytes`, because it never dereferences the slot pointer.
+    pub(crate) fn has_fragment(&self, fragment_number: u32) -> bool {
+        if fragment_number == 0 || fragment_number > self.total_fragments {
+            return false;
+        }
+        self.has_slot((fragment_number - 1) as usize)
+    }
+
+    /// Returns a cheap refcount-cloned `Bytes` for slot `idx` if published and
+    /// not yet reclaimed.
+    fn load_cloned(&self, idx: usize) -> Option<Bytes> {
+        let chunk = self.chunk(idx)?;
+        let _guard = chunk.reclaim_barrier.read();
+        let ptr = chunk.slots[idx % SLOTS_PER_CHUNK].load(Ordering::Acquire);
+        if ptr.is_null() || is_marker(ptr) {
+            return None;
+        }
+        // SAFETY: `ptr` was published by `insert()` and points to a valid
+        // `Box<Bytes>`. Reclaimers (`take`, `mark_consumed`) must acquire
+        // `chunk.reclaim_barrier.write()` before swapping the slot to `TAKEN`
+        // and freeing the `Box<Bytes>`, so holding `_guard` keeps `ptr` live
+        // across this clone.
+        Some(unsafe { (*ptr).clone() })
+    }
+
+    /// Atomically take the published fragment at `slot_idx` inside `chunk`,
+    /// leaving [`TAKEN`] behind (NULL if there was none). A slot claimed by an
     /// in-progress insert is left alone.
-    fn take_slot(&self, idx: usize) -> *mut Bytes {
-        let Some(slot) = self.slot(idx) else {
-            return ptr::null_mut();
-        };
+    ///
+    /// Callers must hold `chunk.reclaim_barrier.write()` so no concurrent
+    /// reader can still be dereferencing the returned pointer.
+    fn take_slot_in_chunk(chunk: &SlotChunk, slot_idx: usize) -> *mut Bytes {
+        let slot = &chunk.slots[slot_idx];
         let mut current = slot.load(Ordering::Acquire);
         loop {
             if current.is_null() || is_marker(current) {
@@ -366,7 +415,7 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         );
 
         // A present slot is a duplicate, whatever its length.
-        if !self.load(idx).is_null() {
+        if self.has_slot(idx) {
             return Ok(false);
         }
 
@@ -421,7 +470,7 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
             .is_err()
         {
             // Unreachable: only the claiming insert writes a claimed slot,
-            // and `take_slot` leaves claimed slots alone. Undo regardless.
+            // and `take_slot_in_chunk` leaves claimed slots alone. Undo regardless.
             self.reserved_bytes.fetch_sub(len, Ordering::AcqRel);
             // SAFETY: new_ptr was just created by Box::into_raw and not shared
             unsafe {
@@ -547,7 +596,7 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         self.chunks
             .iter()
             .filter_map(OnceLock::get)
-            .flat_map(|chunk| chunk.iter())
+            .flat_map(|chunk| chunk.slots.iter())
             .filter(|s| {
                 let ptr = s.load(Ordering::Acquire);
                 !ptr.is_null() && !is_marker(ptr)
@@ -581,7 +630,11 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         self.consumed_frontier.load(Ordering::Acquire)
     }
 
-    /// Gets a reference to a fragment if it is present and not consumed.
+    /// Gets a cloned handle to a fragment if it is present and not consumed.
+    ///
+    /// Cloning [`Bytes`] is an O(1) reference-count increment (no payload copy).
+    /// Returning an owned [`Bytes`] instead of `&Bytes` keeps concurrent
+    /// `take()` / `mark_consumed()` calls sound.
     ///
     /// # Arguments
     ///
@@ -589,25 +642,12 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
     ///
     /// # Returns
     ///
-    /// `Some(&Bytes)` if the fragment is present, `None` otherwise.
-    ///
-    /// # Safety
-    ///
-    /// The returned reference is valid as long as `mark_consumed` is not called
-    /// for this number. Callers must ensure they don't hold references across
-    /// consumption boundaries.
-    pub fn get(&self, fragment_number: u32) -> Option<&Bytes> {
+    /// `Some(Bytes)` if the fragment is present, `None` otherwise.
+    pub fn get(&self, fragment_number: u32) -> Option<Bytes> {
         if fragment_number == 0 || fragment_number > self.total_fragments {
             return None;
         }
-        let idx = (fragment_number - 1) as usize;
-        let ptr = self.load(idx);
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: If ptr is non-null, it was set by insert() and points to valid Bytes.
-        // The reference is valid until mark_consumed is called for this index.
-        Some(unsafe { &*ptr })
+        self.load_cloned((fragment_number - 1) as usize)
     }
 
     /// Takes a fragment, returning ownership and clearing the slot.
@@ -627,14 +667,22 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
             return None;
         }
         let idx = (fragment_number - 1) as usize;
+        let chunk = self.chunk(idx)?;
 
-        // Atomically empty the slot. An unallocated chunk holds nothing.
-        let ptr = self.take_slot(idx);
+        // Hold the chunk's reclaim write lock across swapping the slot to
+        // `TAKEN` so no concurrent reader can still be dereferencing `ptr`
+        // once we take ownership and free the `Box<Bytes>`.
+        let ptr = {
+            let _guard = chunk.reclaim_barrier.write();
+            Self::take_slot_in_chunk(chunk, idx % SLOTS_PER_CHUNK)
+        };
         if ptr.is_null() {
             return None;
         }
 
-        // SAFETY: ptr was set by insert() and we just took exclusive ownership via swap
+        // SAFETY: `ptr` was published by `insert()` and swapped to `TAKEN`
+        // while holding `chunk.reclaim_barrier.write()`, giving us exclusive
+        // ownership with no live readers.
         let boxed = unsafe { Box::from_raw(ptr) };
         Some(*boxed)
     }
@@ -666,16 +714,41 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         let mut freed_count = 0;
         let current_consumed = self.consumed_frontier.load(Ordering::Acquire);
 
-        // Only process fragments we haven't already consumed
-        for idx in current_consumed..up_to_index {
-            let ptr = self.take_slot(idx as usize);
-            if !ptr.is_null() {
-                // SAFETY: ptr was set by insert() and we just took exclusive ownership via swap
-                unsafe {
-                    drop(Box::from_raw(ptr));
+        // Only process fragments we haven't already consumed, acquiring each
+        // chunk's reclaim write lock once per chunk so concurrent readers
+        // finish dereferencing any slot before its `Box<Bytes>` is freed.
+        let mut idx = current_consumed as usize;
+        let end = up_to_index as usize;
+        while idx < end {
+            let chunk_idx = idx / SLOTS_PER_CHUNK;
+            let chunk_base = chunk_idx * SLOTS_PER_CHUNK;
+            let chunk_end = (chunk_base + SLOTS_PER_CHUNK).min(end);
+            if let Some(chunk) = self.chunks[chunk_idx].get() {
+                // Declared before `_guard` so reclaimed `Box<Bytes>` values are
+                // dropped after the write lock is released (including on unwind),
+                // with zero heap allocation inside the critical section.
+                let mut taken: [Option<Box<Bytes>>; SLOTS_PER_CHUNK] =
+                    [const { None }; SLOTS_PER_CHUNK];
+                let mut taken_len = 0usize;
+                {
+                    let _guard = chunk.reclaim_barrier.write();
+                    for slot_idx in (idx - chunk_base)..(chunk_end - chunk_base) {
+                        let ptr = Self::take_slot_in_chunk(chunk, slot_idx);
+                        if !ptr.is_null() {
+                            // SAFETY: `ptr` was published by `insert()` and swapped to
+                            // `TAKEN` while holding `chunk.reclaim_barrier.write()`, so
+                            // no reader holds or can load `ptr`. Wrapping into
+                            // `Box<Bytes>` here does not run `Drop`; the array drops
+                            // after `_guard` is released.
+                            taken[taken_len] = Some(unsafe { Box::from_raw(ptr) });
+                            taken_len += 1;
+                        }
+                    }
                 }
-                freed_count += 1;
+                freed_count += taken_len;
+                drop(taken);
             }
+            idx = chunk_end;
         }
 
         // Update the consumed frontier (use fetch_max for thread safety)
@@ -712,17 +785,37 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         // equal `total_size` and all sit in contiguous slots from fragment 1.
         let target_size = self.total_size as usize;
         let mut result = Vec::with_capacity(self.received_bytes() as usize);
-        for idx in 0..self.total_fragments as usize {
-            let ptr = self.load(idx);
-            if ptr.is_null() {
-                // The extra overflow slot may be empty when no metadata was
-                // embedded. Stop iterating once we've collected enough data.
+        let total_fragments = self.total_fragments as usize;
+        let mut idx = 0usize;
+        while idx < total_fragments {
+            let Some(chunk) = self.chunk(idx) else {
                 break;
+            };
+            let _guard = chunk.reclaim_barrier.read();
+            let chunk_start = idx - (idx % SLOTS_PER_CHUNK);
+            let chunk_end = (chunk_start + chunk.slots.len()).min(total_fragments);
+            let mut hit_empty = false;
+            while idx < chunk_end {
+                let ptr = chunk.slots[idx - chunk_start].load(Ordering::Acquire);
+                if ptr.is_null() || is_marker(ptr) {
+                    // The extra overflow slot may be empty when no metadata was
+                    // embedded, or a concurrent consumer reclaimed this slot.
+                    hit_empty = true;
+                    break;
+                }
+                // SAFETY: `ptr` was published by `insert()`, and holding
+                // `chunk.reclaim_barrier.read()` prevents `take` and
+                // `mark_consumed` from freeing any slot in this chunk while we
+                // read its bytes.
+                let data = unsafe { &*ptr };
+                result.extend_from_slice(data);
+                idx += 1;
+                if result.len() >= target_size {
+                    break;
+                }
             }
-            // SAFETY: ptr is non-null and was set by insert()
-            let data = unsafe { &*ptr };
-            result.extend_from_slice(data);
-            if result.len() >= target_size {
+            drop(_guard);
+            if hit_empty || result.len() >= target_size {
                 break;
             }
         }
@@ -736,17 +829,9 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
 
     /// Returns an iterator over the fragments in order.
     ///
-    /// Yields `None` for missing/consumed fragments and `Some(&Bytes)` for present ones.
-    pub fn iter(&self) -> impl Iterator<Item = Option<&Bytes>> {
-        (0..self.total_fragments as usize).map(|idx| {
-            let ptr = self.load(idx);
-            if ptr.is_null() {
-                None
-            } else {
-                // SAFETY: ptr is non-null and was set by insert()
-                Some(unsafe { &*ptr })
-            }
-        })
+    /// Yields `None` for missing/consumed fragments and `Some(Bytes)` for present ones.
+    pub fn iter(&self) -> impl Iterator<Item = Option<Bytes>> + '_ {
+        (0..self.total_fragments as usize).map(|idx| self.load_cloned(idx))
     }
 
     /// Returns an iterator over contiguous fragments starting from index 1.
@@ -754,16 +839,8 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
     /// Stops at the first missing fragment. This is the key method for
     /// streaming consumption - it yields only fragments that can be
     /// processed in order.
-    pub fn iter_contiguous(&self) -> impl Iterator<Item = &Bytes> {
-        (0..self.total_fragments as usize).map_while(|idx| {
-            let ptr = self.load(idx);
-            if ptr.is_null() {
-                None
-            } else {
-                // SAFETY: ptr is non-null and was set by insert()
-                Some(unsafe { &*ptr })
-            }
-        })
+    pub fn iter_contiguous(&self) -> impl Iterator<Item = Bytes> + '_ {
+        (0..self.total_fragments as usize).map_while(|idx| self.load_cloned(idx))
     }
 
     /// Collects all contiguous fragments into a single buffer.
@@ -774,7 +851,7 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
     pub fn collect_contiguous(&self) -> Vec<u8> {
         let mut result = Vec::new();
         for data in self.iter_contiguous() {
-            result.extend_from_slice(data);
+            result.extend_from_slice(&data);
         }
         result
     }
@@ -787,7 +864,7 @@ impl<T: TimeSource> Drop for LockFreeStreamBuffer<T> {
             .chunks
             .iter()
             .filter_map(OnceLock::get)
-            .flat_map(|chunk| chunk.iter())
+            .flat_map(|chunk| chunk.slots.iter())
         {
             let ptr = slot.load(Ordering::Acquire);
             if !ptr.is_null() && !is_marker(ptr) {
@@ -893,7 +970,7 @@ mod tests {
         let last = buffer.total_fragments() as u32;
         assert!(buffer.insert(last, Bytes::from_static(b"tail")).unwrap());
         assert_eq!(buffer.allocated_chunks(), 1);
-        assert_eq!(buffer.get(last).map(|b| &b[..]), Some(&b"tail"[..]));
+        assert_eq!(buffer.get(last).as_deref(), Some(&b"tail"[..]));
         assert_eq!(buffer.inserted_count(), 1);
 
         // The first fragment allocates the first chunk, and contiguity across
@@ -1007,7 +1084,7 @@ mod tests {
 
         assert_eq!(buffer.inserted_count(), 1);
         assert!(buffer.is_complete());
-        assert_eq!(buffer.get(1), Some(&data));
+        assert_eq!(buffer.get(1), Some(data));
     }
 
     #[test]
@@ -1020,7 +1097,7 @@ mod tests {
         assert!(!buffer.insert(1, data2).unwrap()); // Duplicate returns false
 
         // Original data is preserved
-        assert_eq!(buffer.get(1), Some(&data1));
+        assert_eq!(buffer.get(1), Some(data1));
     }
 
     #[test]
@@ -1792,5 +1869,282 @@ mod tests {
 
         assert_eq!(buffer.consumed_frontier(), 10);
         assert_eq!(buffer.inserted_count(), 0);
+    }
+
+    #[test]
+    fn get_and_iter_values_remain_valid_after_reclaim() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<LockFreeStreamBuffer>();
+
+        let total = (FRAGMENT_PAYLOAD_SIZE * 3) as u64;
+        let buffer = LockFreeStreamBuffer::new(total);
+        for i in 1..=3 {
+            buffer
+                .insert(i, Bytes::from(vec![i as u8; FRAGMENT_PAYLOAD_SIZE]))
+                .unwrap();
+        }
+
+        // Hold owned Bytes returned from get/iter/iter_contiguous across
+        // take(), mark_consumed(), and dropping the buffer itself; previously
+        // these returned &Bytes tied to &self, making this sequence UB.
+        let held_get: Bytes = buffer.get(1).expect("fragment 1 present");
+        let held_iter: Vec<Option<Bytes>> = buffer.iter().collect();
+        let held_contig: Vec<Bytes> = buffer.iter_contiguous().collect();
+
+        assert_eq!(
+            buffer.take(1).expect("take fragment 1"),
+            vec![1u8; FRAGMENT_PAYLOAD_SIZE]
+        );
+        assert_eq!(buffer.mark_consumed(3), 2);
+        assert_eq!(buffer.inserted_count(), 0);
+        drop(buffer);
+
+        assert_eq!(
+            held_get.as_ref(),
+            vec![1u8; FRAGMENT_PAYLOAD_SIZE].as_slice()
+        );
+        assert_eq!(
+            held_iter[1].as_deref(),
+            Some(vec![2u8; FRAGMENT_PAYLOAD_SIZE].as_slice())
+        );
+        assert_eq!(held_contig.len(), 3);
+        assert_eq!(
+            held_contig[2].as_ref(),
+            vec![3u8; FRAGMENT_PAYLOAD_SIZE].as_slice()
+        );
+    }
+
+    #[test]
+    fn mark_consumed_across_chunks_respects_exact_boundaries_and_counts() {
+        let frag_count = SLOTS_PER_CHUNK + 24;
+        let total = (frag_count * FRAGMENT_PAYLOAD_SIZE) as u64;
+        let buffer = LockFreeStreamBuffer::new(total);
+        for i in 1..=frag_count {
+            buffer
+                .insert(
+                    i as u32,
+                    Bytes::from(vec![(i & 0xff) as u8; FRAGMENT_PAYLOAD_SIZE]),
+                )
+                .unwrap();
+        }
+
+        let step1 = (SLOTS_PER_CHUNK / 2) as u32;
+        assert_eq!(buffer.mark_consumed(step1), step1 as usize);
+        assert!(!buffer.has_fragment(step1));
+        assert!(buffer.has_fragment(step1 + 1));
+
+        let step2 = (SLOTS_PER_CHUNK + 10) as u32;
+        assert_eq!(buffer.mark_consumed(step2), (step2 - step1) as usize);
+        assert!(!buffer.has_fragment(step2));
+        assert!(buffer.has_fragment(step2 + 1));
+        assert!(buffer.has_fragment(frag_count as u32));
+
+        let step3 = frag_count as u32;
+        assert_eq!(buffer.mark_consumed(step3), (step3 - step2) as usize);
+        assert_eq!(buffer.inserted_count(), 0);
+        assert_eq!(buffer.consumed_frontier(), step3);
+    }
+
+    #[test]
+    fn assemble_returns_none_when_fragment_taken_without_mark_consumed() {
+        let total = (FRAGMENT_PAYLOAD_SIZE * 2) as u64;
+        let buffer = LockFreeStreamBuffer::new(total);
+        buffer
+            .insert(1, Bytes::from(vec![1u8; FRAGMENT_PAYLOAD_SIZE]))
+            .unwrap();
+        buffer
+            .insert(2, Bytes::from(vec![2u8; FRAGMENT_PAYLOAD_SIZE]))
+            .unwrap();
+
+        assert!(buffer.take(2).is_some());
+        assert_eq!(buffer.consumed_frontier(), 0);
+        assert!(buffer.assemble().is_none());
+    }
+
+    #[test]
+    fn concurrent_reads_and_reclaim_across_chunks_are_sound() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        // Span two SlotChunks so both intra-chunk and cross-chunk locking paths
+        // in get/iter/iter_contiguous/assemble/take/mark_consumed are exercised.
+        let frag_count = SLOTS_PER_CHUNK + 24;
+        let payload_len = FRAGMENT_PAYLOAD_SIZE;
+        let total = (frag_count * payload_len) as u64;
+        let expected_full: Vec<u8> = (1..=frag_count)
+            .flat_map(|i| std::iter::repeat_n((i & 0xff) as u8, payload_len))
+            .collect();
+
+        for round in 0..40 {
+            let buffer = Arc::new(LockFreeStreamBuffer::new(total));
+            for i in 1..=frag_count {
+                buffer
+                    .insert(i as u32, Bytes::from(vec![(i & 0xff) as u8; payload_len]))
+                    .unwrap();
+            }
+
+            let barrier = Arc::new(Barrier::new(5));
+
+            let b_get = Arc::clone(&buffer);
+            let bar_get = Arc::clone(&barrier);
+            let t_get = thread::spawn(move || {
+                bar_get.wait();
+                for i in 1..=frag_count {
+                    if let Some(bytes) = b_get.get(i as u32) {
+                        assert_eq!(bytes.len(), payload_len);
+                        assert!(bytes.iter().all(|&b| b == (i & 0xff) as u8));
+                    }
+                }
+            });
+
+            let b_iter = Arc::clone(&buffer);
+            let bar_iter = Arc::clone(&barrier);
+            let t_iter = thread::spawn(move || {
+                bar_iter.wait();
+                for (idx, opt) in b_iter.iter().enumerate() {
+                    if let Some(bytes) = opt {
+                        let expected_byte = ((idx + 1) & 0xff) as u8;
+                        assert_eq!(bytes.len(), payload_len);
+                        assert!(bytes.iter().all(|&b| b == expected_byte));
+                    }
+                }
+                for (idx, bytes) in b_iter.iter_contiguous().enumerate() {
+                    let expected_byte = ((idx + 1) & 0xff) as u8;
+                    assert_eq!(bytes.len(), payload_len);
+                    assert!(bytes.iter().all(|&b| b == expected_byte));
+                }
+            });
+
+            let b_asm = Arc::clone(&buffer);
+            let bar_asm = Arc::clone(&barrier);
+            let exp_asm = expected_full.clone();
+            let t_asm = thread::spawn(move || {
+                bar_asm.wait();
+                if let Some(assembled) = b_asm.assemble() {
+                    assert_eq!(assembled, exp_asm);
+                }
+            });
+
+            let b_take = Arc::clone(&buffer);
+            let bar_take = Arc::clone(&barrier);
+            let t_take = thread::spawn(move || {
+                bar_take.wait();
+                let mut taken_count = 0usize;
+                for i in (1..=frag_count).step_by(2) {
+                    if let Some(bytes) = b_take.take(i as u32) {
+                        assert_eq!(bytes.len(), payload_len);
+                        assert!(bytes.iter().all(|&b| b == (i & 0xff) as u8));
+                        taken_count += 1;
+                    }
+                }
+                taken_count
+            });
+
+            let b_mc = Arc::clone(&buffer);
+            let bar_mc = Arc::clone(&barrier);
+            let t_mc = thread::spawn(move || {
+                bar_mc.wait();
+                if round % 2 == 0 {
+                    b_mc.mark_consumed(frag_count as u32)
+                } else {
+                    b_mc.mark_consumed((SLOTS_PER_CHUNK / 2) as u32)
+                        + b_mc.mark_consumed(frag_count as u32)
+                }
+            });
+
+            t_get.join().unwrap();
+            t_iter.join().unwrap();
+            t_asm.join().unwrap();
+            let taken_count = t_take.join().unwrap();
+            let mc_freed_count = t_mc.join().unwrap();
+
+            assert_eq!(taken_count + mc_freed_count, frag_count);
+            assert_eq!(buffer.inserted_count(), 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_insert_reads_and_reclaim_across_chunks_are_sound() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let frag_count = SLOTS_PER_CHUNK + 24;
+        let payload_len = FRAGMENT_PAYLOAD_SIZE;
+        let total = (frag_count * payload_len) as u64;
+
+        for _ in 0..20 {
+            let buffer = Arc::new(LockFreeStreamBuffer::new(total));
+            let barrier = Arc::new(Barrier::new(4));
+
+            let b_ins = Arc::clone(&buffer);
+            let bar_ins = Arc::clone(&barrier);
+            let t_ins = thread::spawn(move || {
+                bar_ins.wait();
+                for i in 1..=frag_count {
+                    let res =
+                        b_ins.insert(i as u32, Bytes::from(vec![(i & 0xff) as u8; payload_len]));
+                    assert!(
+                        matches!(res, Ok(true) | Err(InsertError::AlreadyConsumed { .. })),
+                        "unexpected insert result for fragment {i}: {res:?}"
+                    );
+                }
+            });
+
+            let b_read = Arc::clone(&buffer);
+            let bar_read = Arc::clone(&barrier);
+            let t_read = thread::spawn(move || {
+                bar_read.wait();
+                for i in 1..=frag_count {
+                    if let Some(bytes) = b_read.get(i as u32) {
+                        assert_eq!(bytes.len(), payload_len);
+                        assert!(bytes.iter().all(|&b| b == (i & 0xff) as u8));
+                    }
+                }
+                for (idx, bytes) in b_read.iter_contiguous().enumerate() {
+                    let expected_byte = ((idx + 1) & 0xff) as u8;
+                    assert_eq!(bytes.len(), payload_len);
+                    assert!(bytes.iter().all(|&b| b == expected_byte));
+                }
+            });
+
+            let b_asm = Arc::clone(&buffer);
+            let bar_asm = Arc::clone(&barrier);
+            let t_asm = thread::spawn(move || {
+                bar_asm.wait();
+                if let Some(assembled) = b_asm.assemble() {
+                    assert_eq!(assembled.len(), total as usize);
+                    for i in 1..=frag_count {
+                        let start = (i - 1) * payload_len;
+                        let expected_byte = (i & 0xff) as u8;
+                        assert!(
+                            assembled[start..start + payload_len]
+                                .iter()
+                                .all(|&b| b == expected_byte)
+                        );
+                    }
+                }
+            });
+
+            let b_reclaim = Arc::clone(&buffer);
+            let bar_reclaim = Arc::clone(&barrier);
+            let t_reclaim = thread::spawn(move || {
+                bar_reclaim.wait();
+                for i in 1..=frag_count {
+                    if let Some(bytes) = b_reclaim.take(i as u32) {
+                        assert_eq!(bytes.len(), payload_len);
+                        assert!(bytes.iter().all(|&b| b == (i & 0xff) as u8));
+                    }
+                    if i % 64 == 0 {
+                        b_reclaim.mark_consumed(i as u32);
+                    }
+                }
+                b_reclaim.mark_consumed(frag_count as u32);
+            });
+
+            t_ins.join().unwrap();
+            t_read.join().unwrap();
+            t_asm.join().unwrap();
+            t_reclaim.join().unwrap();
+        }
     }
 }

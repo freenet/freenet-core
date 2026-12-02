@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use quinn::{AsyncTimer, AsyncUdpSocket, Runtime};
 
-use super::liveness::{EndpointHealth, watch_endpoint_driver};
+use super::breaker::QuicCode;
+use super::liveness::{EndpointHealth, watch_connection_driver, watch_endpoint_driver};
 use crate::config::GlobalExecutor;
 use crate::simulation::TimeSource;
 
@@ -71,6 +72,8 @@ pub(crate) struct QuicRuntime<T> {
     clock: Arc<Clock<T>>,
     /// Taken by the first spawn, quinn's endpoint driver.
     endpoint_driver: parking_lot::Mutex<Option<Arc<EndpointHealth>>>,
+    /// Where a panic in a connection driver is reported.
+    health: Arc<EndpointHealth>,
 }
 
 impl<T: TimeSource> QuicRuntime<T> {
@@ -79,7 +82,8 @@ impl<T: TimeSource> QuicRuntime<T> {
     pub(crate) fn new(time: T, health: Arc<EndpointHealth>) -> Self {
         Self {
             clock: Arc::new(Clock::new(time)),
-            endpoint_driver: parking_lot::Mutex::new(Some(health)),
+            endpoint_driver: parking_lot::Mutex::new(Some(health.clone())),
+            health,
         }
     }
 }
@@ -104,13 +108,17 @@ impl<T: TimeSource> Runtime for QuicRuntime<T> {
         // connection; each ends when its endpoint or connection does. None
         // is registered with BackgroundTaskMonitor: their end must not stop
         // the node. The endpoint driver's end is reported instead.
+        // Each poll of a driver runs inside a `QuicCode` guard, so the Windows
+        // crash-loop breaker counts a panic in anything the driver calls
+        // (#6031), wherever it is located.
+        let future = Box::pin(InQuicCode(future));
         let endpoint_driver = self.endpoint_driver.lock().take();
         match endpoint_driver {
             Some(health) => {
                 GlobalExecutor::spawn(watch_endpoint_driver(future, health));
             }
             None => {
-                GlobalExecutor::spawn(future);
+                GlobalExecutor::spawn(watch_connection_driver(future, self.health.clone()));
             }
         }
     }
@@ -126,6 +134,18 @@ impl<T: TimeSource> Runtime for QuicRuntime<T> {
 
     fn now(&self) -> Instant {
         self.clock.now()
+    }
+}
+
+/// A quinn driver future, polled inside a [`QuicCode`] guard.
+struct InQuicCode(Pin<Box<dyn Future<Output = ()> + Send>>);
+
+impl Future for InQuicCode {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let _quic = QuicCode::enter();
+        self.0.as_mut().poll(cx)
     }
 }
 

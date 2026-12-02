@@ -1,8 +1,16 @@
 # cargo-deny configuration for freenet-core.
 # See: https://embarkstudios.github.io/cargo-deny/
 
+[advisories]
+# Weekly non-blocking advisory check in .github/workflows/cargo-deny.yml.
+# Keep unmaintained and yanked notices non-blocking so unrelated transitive
+# crate metadata changes do not drown out real vulnerability advisories.
+yanked = "warn"
+unmaintained = "workspace"
+ignore = []
+
 [bans]
-# Allow multiple versions — most duplicates are semver-incompatible
+# Allow multiple versions: most duplicates are semver-incompatible
 # versions pulled in by different dependency ecosystems (e.g., wasmtime
 # vs reqwest, rustls 0.21 vs 0.23). These cannot be unified without
 # upstream changes. Tracked in #4177.
@@ -13,8 +21,8 @@ multiple-versions = "allow"
 # `ring`). aws-lc-sys needs cmake and a C toolchain on every release target,
 # and two providers in one rustls make `CryptoProvider::get_default` ambiguous.
 # A dependency that turns on a default feature pulling it in fails here.
-# Enforced only where cargo-deny runs, which is scripts/static-checks.sh; no CI
-# job runs cargo-deny, so CI does not enforce this ban.
+# Enforced in CI via .github/workflows/cargo-deny.yml (`cargo deny --locked check bans`)
+# and locally via scripts/static-checks.sh.
 deny = [
     { name = "aws-lc-rs" },
     { name = "aws-lc-sys" },

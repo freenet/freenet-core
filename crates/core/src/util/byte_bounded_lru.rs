@@ -216,9 +216,30 @@ impl<K: std::hash::Hash + Eq, V> ByteBoundedLruCache<K, V> {
         (self.weigh)(value).saturating_add(CACHE_ENTRY_OVERHEAD_BYTES)
     }
 
+    /// Whether [`Self::put`] would keep `value` rather than refuse it as
+    /// larger than one entry may be. Lets a caller that must copy a value to
+    /// offer it skip the copy when the cache would discard it anyway.
+    pub(crate) fn would_admit(&self, value: &V) -> bool {
+        self.entry_weight(value) <= self.max_entry_bytes
+    }
+
     /// Look up a key, marking it most-recently-used on a hit.
     pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
         self.inner.get(key)
+    }
+
+    /// Remove and return the value for `key`, updating accounted byte totals
+    /// and gauges if an entry was present.
+    pub(crate) fn pop(&mut self, key: &K) -> Option<V> {
+        let len_before = self.inner.len();
+        let bytes_before = self.total_bytes;
+        let removed = self.inner.pop(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(self.entry_weight(&removed));
+        if let Some(g) = &self.gauges {
+            ByteLruGauges::adjust(&g.entries, len_before, self.inner.len());
+            ByteLruGauges::adjust(&g.bytes, bytes_before, self.total_bytes);
+        }
+        Some(removed)
     }
 
     /// Insert (or replace) a value, then evict LRU entries until within the byte
@@ -691,6 +712,7 @@ mod tests {
         let bytes_before = cache.total_bytes();
 
         // Fits the budget (~half of it) but exceeds the per-entry cap.
+        assert!(!cache.would_admit(&vec![0u8; budget / 2]));
         cache.put(999, vec![0u8; budget / 2]);
         assert!(cache.get(&999).is_none(), "over-cap value must be refused");
         assert_eq!(cache.len(), 50, "nothing resident may be evicted");
@@ -698,6 +720,8 @@ mod tests {
         assert_eq!(cache.evictions(), 0);
 
         // Exactly at the cap is admitted.
+        assert!(cache.would_admit(&vec![0u8; cap - CACHE_ENTRY_OVERHEAD_BYTES]));
+        assert!(!cache.would_admit(&vec![0u8; cap - CACHE_ENTRY_OVERHEAD_BYTES + 1]));
         cache.put(1000, vec![0u8; cap - CACHE_ENTRY_OVERHEAD_BYTES]);
         assert!(cache.get(&1000).is_some(), "an at-cap value must be cached");
 
@@ -706,5 +730,48 @@ mod tests {
             ByteBoundedLruCache::new(NonZeroUsize::new(4).unwrap(), 1000, vec_len)
                 .with_max_entry_bytes(usize::MAX);
         assert_eq!(clamped.max_entry_bytes(), 1000);
+    }
+
+    #[test]
+    fn pop_reclaims_bytes_and_updates_gauges() {
+        let gauges = Arc::new(ByteLruGauges::default());
+        let entry_w = 100 + CACHE_ENTRY_OVERHEAD_BYTES;
+        let budget = 2 * entry_w;
+        let mut cache: ByteBoundedLruCache<u64, Vec<u8>> =
+            ByteBoundedLruCache::new(NonZeroUsize::new(8).unwrap(), budget, vec_len)
+                .with_gauges(Arc::clone(&gauges));
+
+        // Popping a missing key is a no-op.
+        assert!(cache.pop(&99).is_none());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+
+        cache.put(1, vec![1u8; 100]);
+        cache.put(2, vec![2u8; 100]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 2 * entry_w);
+        assert_eq!(gauges.snapshot().entries, 2);
+        assert_eq!(gauges.snapshot().bytes, (2 * entry_w) as u64);
+
+        // Popping key 1 reclaims its exact weight and updates gauges.
+        let popped = cache.pop(&1).expect("key 1 must be present");
+        assert_eq!(popped.len(), 100);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), entry_w);
+        assert_eq!(gauges.snapshot().entries, 1);
+        assert_eq!(gauges.snapshot().bytes, entry_w as u64);
+
+        // Reclaimed budget lets key 3 fit without evicting key 2.
+        cache.put(3, vec![3u8; 100]);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&2).is_some(), "key 2 must not have been evicted");
+        assert_eq!(cache.evictions(), 0);
+
+        drop(cache);
+        let snap = gauges.snapshot();
+        assert_eq!(
+            (snap.entries, snap.bytes, snap.budget_bytes, snap.count_cap),
+            (0, 0, 0, 0)
+        );
     }
 }

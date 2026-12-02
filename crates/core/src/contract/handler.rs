@@ -237,8 +237,304 @@ pub(crate) struct ContractHandlerChannel<End: sealed::ChannelHalve> {
 }
 
 pub(crate) struct ContractHandlerHalve {
-    event_receiver: mpsc::UnboundedReceiver<InternalCHEvent>,
+    lanes: LaneReceivers,
     waiting_response: BTreeMap<u64, tokio::sync::oneshot::Sender<(EventId, ContractHandlerEvent)>>,
+    /// Shared with the [`SenderHalve`]: `contract_handling` installs the
+    /// delegate lane's intake here once it has started the lane.
+    delegate_lane: DelegateLaneSlot,
+    /// WEAK handles on this channel's own lane senders, for the delegate
+    /// lane to forward requests into ([`LoopForwarder`]). Weak, so that they
+    /// do not keep the channel open: the loop still sees the channel close
+    /// when every client-side sender is gone.
+    event_sender: WeakLaneSenders,
+}
+
+// ── Admission lanes (ANT-2026-K0YQ8CG4) ────────────────────────────────────
+//
+// The fair queue's caps, its `ClientLocal` reserve and its priority tiers
+// apply to an event only once `contract_handling` has moved it out of the
+// handler channel. Event admission into that channel is therefore bounded per
+// class here, ahead of the fair queue.
+//
+// Each class has its own channel, every send is non-blocking, and a full
+// bounded channel refuses at the sender with the same typed `ContractQueueFull`
+// response the fair queue gives (`queue_full_response_for`). The loop drains
+// the lanes in precedence order each iteration, so a client event reaches the
+// fair queue's `ClientLocal` tier on the next iteration, whatever is queued in
+// the other lanes.
+
+/// Capacity of the lane carrying [`Priority::ClientLocal`] events: eight times
+/// the fair queue's `CLIENT_LOCAL_RESERVE`, which covers concurrent
+/// multi-WebSocket bursts such as freenet-git's 8-way parallel chunked PUT
+/// pool (#4056). A client sending beyond it gets an error at once.
+///
+/// [`Priority::ClientLocal`]: super::fair_queue::Priority::ClientLocal
+pub(crate) const CLIENT_CHANNEL_CAPACITY: usize = 8 * super::fair_queue::CLIENT_LOCAL_RESERVE;
+
+/// Capacity of the lane carrying `Priority::NetworkRelay` events. Each relay
+/// driver holds at most one event here at a time, and drivers are capped per
+/// source (`operations::relay_admission`), so one peer cannot fill it alone.
+pub(crate) const RELAY_CHANNEL_CAPACITY: usize = 1024;
+
+/// Capacity of the lane carrying `Priority::Background` events. Background
+/// work (interest-sync summaries, renewal, placement caching) is periodic and
+/// re-runs on its next cycle when refused.
+pub(crate) const BACKGROUND_CHANNEL_CAPACITY: usize = 256;
+
+/// Which admission channel an event travels on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// `ClientDisconnect` and `EvictContract`. Unbounded and never refused:
+    /// it grows only with the number of clients and with hosting churn, and
+    /// dropping either event would leak state (a client's registrations, an
+    /// evicted contract's disk). Its events still take their own priority
+    /// once in the fair queue.
+    Control,
+    Client,
+    Relay,
+    Background,
+}
+
+impl Lane {
+    pub(crate) fn of(ev: &ContractHandlerEvent, priority: super::fair_queue::Priority) -> Self {
+        use super::fair_queue::Priority;
+        if matches!(
+            ev,
+            ContractHandlerEvent::ClientDisconnect { .. }
+                | ContractHandlerEvent::EvictContract { .. }
+        ) {
+            return Lane::Control;
+        }
+        match priority {
+            Priority::ClientLocal => Lane::Client,
+            Priority::NetworkRelay => Lane::Relay,
+            Priority::Background => Lane::Background,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Lane::Control => 0,
+            Lane::Client => 1,
+            Lane::Relay => 2,
+            Lane::Background => 3,
+        }
+    }
+}
+
+/// Events refused at admission so far, per lane (the control lane never
+/// refuses, so its slot stays zero).
+static LANE_REFUSALS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Events a full lane has refused so far.
+pub(crate) fn lane_refusals(lane: Lane) -> u64 {
+    LANE_REFUSALS[lane.index()].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count a refusal and log it at powers of two of the running total, so a
+/// sustained refusal costs a handful of log lines rather than one per event.
+fn record_lane_refusal(lane: Lane, ev: &ContractHandlerEvent) {
+    let total = LANE_REFUSALS[lane.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    // A refused local client request is something the node's user sees, so
+    // warn. Relay and background refusals are the lanes working as intended
+    // under load (the requester or the next cycle retries), so info.
+    match lane {
+        Lane::Client | Lane::Control => tracing::warn!(
+            ?lane,
+            event = %ev,
+            total_refused = total,
+            "Refused a contract-handler event: its admission lane is full. \
+             Logged at powers of two of the running total"
+        ),
+        Lane::Relay | Lane::Background => tracing::info!(
+            ?lane,
+            event = %ev,
+            total_refused = total,
+            "Refused a contract-handler event: its admission lane is full. \
+             Logged at powers of two of the running total"
+        ),
+    }
+}
+
+/// A refused send, with the event handed back. Boxed: the event is large and
+/// the error path is the rare one.
+type LaneSendError = Box<mpsc::error::TrySendError<InternalCHEvent>>;
+
+struct LaneSenders {
+    control: mpsc::UnboundedSender<InternalCHEvent>,
+    client: mpsc::Sender<InternalCHEvent>,
+    relay: mpsc::Sender<InternalCHEvent>,
+    background: mpsc::Sender<InternalCHEvent>,
+}
+
+impl LaneSenders {
+    /// Non-blocking: a full bounded lane hands the event back as `Full`.
+    fn try_send(&self, ev: InternalCHEvent) -> Result<(), LaneSendError> {
+        match Lane::of(&ev.ev, ev.priority) {
+            Lane::Control => self
+                .control
+                .send(ev)
+                .map_err(|err| Box::new(mpsc::error::TrySendError::Closed(err.0))),
+            Lane::Client => self.client.try_send(ev).map_err(Box::new),
+            Lane::Relay => self.relay.try_send(ev).map_err(Box::new),
+            Lane::Background => self.background.try_send(ev).map_err(Box::new),
+        }
+    }
+
+    fn downgrade(&self) -> WeakLaneSenders {
+        WeakLaneSenders {
+            control: self.control.downgrade(),
+            client: self.client.downgrade(),
+            relay: self.relay.downgrade(),
+            background: self.background.downgrade(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WeakLaneSenders {
+    control: mpsc::WeakUnboundedSender<InternalCHEvent>,
+    client: mpsc::WeakSender<InternalCHEvent>,
+    relay: mpsc::WeakSender<InternalCHEvent>,
+    background: mpsc::WeakSender<InternalCHEvent>,
+}
+
+impl WeakLaneSenders {
+    /// As [`LaneSenders::try_send`]; `Closed` also when the channel is gone.
+    fn try_send(&self, ev: InternalCHEvent) -> Result<(), LaneSendError> {
+        fn bounded(
+            weak: &mpsc::WeakSender<InternalCHEvent>,
+            ev: InternalCHEvent,
+        ) -> Result<(), LaneSendError> {
+            match weak.upgrade() {
+                Some(tx) => tx.try_send(ev).map_err(Box::new),
+                None => Err(Box::new(mpsc::error::TrySendError::Closed(ev))),
+            }
+        }
+        match Lane::of(&ev.ev, ev.priority) {
+            Lane::Control => match self.control.upgrade() {
+                Some(tx) => tx
+                    .send(ev)
+                    .map_err(|err| Box::new(mpsc::error::TrySendError::Closed(err.0))),
+                None => Err(Box::new(mpsc::error::TrySendError::Closed(ev))),
+            },
+            Lane::Client => bounded(&self.client, ev),
+            Lane::Relay => bounded(&self.relay, ev),
+            Lane::Background => bounded(&self.background, ev),
+        }
+    }
+}
+
+struct LaneReceivers {
+    control: mpsc::UnboundedReceiver<InternalCHEvent>,
+    client: mpsc::Receiver<InternalCHEvent>,
+    relay: mpsc::Receiver<InternalCHEvent>,
+    background: mpsc::Receiver<InternalCHEvent>,
+}
+
+impl LaneReceivers {
+    fn try_recv(&mut self, lane: Lane) -> Result<InternalCHEvent, mpsc::error::TryRecvError> {
+        match lane {
+            Lane::Control => self.control.try_recv(),
+            Lane::Client => self.client.try_recv(),
+            Lane::Relay => self.relay.try_recv(),
+            Lane::Background => self.background.try_recv(),
+        }
+    }
+
+    fn len(&self, lane: Lane) -> usize {
+        match lane {
+            Lane::Control => self.control.len(),
+            Lane::Client => self.client.len(),
+            Lane::Relay => self.relay.len(),
+            Lane::Background => self.background.len(),
+        }
+    }
+}
+
+/// Where client delegate requests go instead of the contract loop, once the
+/// loop has started a delegate lane (`contract::delegate_lane`). Empty until
+/// then, and for executors that do not provide a delegate runner.
+type DelegateLaneSlot = Arc<std::sync::OnceLock<DelegateLaneIntake>>;
+
+/// A started delegate lane's intake channel.
+pub(crate) struct DelegateLaneIntake {
+    pub(crate) tx: mpsc::Sender<super::delegate_lane::LaneRequest>,
+}
+
+/// Puts a request the delegate lane does not run back on the loop's
+/// ordinary path: the same event channel, with the same id, priority and
+/// responder the handler would have sent it with before the lane existed.
+pub(crate) struct LoopForwarder {
+    event_sender: WeakLaneSenders,
+}
+
+impl super::delegate_lane::LoopForward for LoopForwarder {
+    fn forward(
+        &self,
+        request: super::delegate_lane::LaneRequest,
+        ticket: super::delegate_lane::LaneTicket,
+    ) {
+        let super::delegate_lane::LaneRequest {
+            id,
+            responder,
+            req,
+            origin_contract,
+            connection_scope,
+            user_context,
+            priority,
+        } = request;
+        let event = InternalCHEvent {
+            ev: ContractHandlerEvent::DelegateRequest {
+                req,
+                origin_contract,
+                connection_scope,
+                user_context,
+                lane_ticket: ticket,
+            },
+            id,
+            priority,
+            result: responder,
+        };
+        // Non-blocking, like every other send into the lanes: the lane task
+        // must never wait on the contract loop. A full lane refuses the
+        // request exactly as it refuses one from the handler; no loop left
+        // (node shutdown) drops it. Either way the responder drops with the
+        // event, so the client sees an error, and the loop-owned mark is
+        // released with the ticket.
+        match self.event_sender.try_send(event).map_err(|err| *err) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(refused)) => {
+                record_lane_refusal(Lane::of(&refused.ev, refused.priority), &refused.ev);
+                // Answer the client with the typed refusal, as a refusal at
+                // the handler's own send would. The event (and the mark in
+                // it) is dropped first, so the delegate is free again before
+                // the client hears back.
+                let InternalCHEvent { ev, id, result, .. } = refused;
+                let response = super::queue_full_response_for(&ev);
+                drop(ev);
+                if let Some(response) = response
+                    && result.send((EventId { id }, response)).is_err()
+                {
+                    tracing::debug!(id, "Delegate lane: the refused client is gone");
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!(
+                    id,
+                    "Delegate lane: the contract loop is gone; dropping a request"
+                );
+            }
+        }
+    }
 }
 
 /// Ownership of a client's response oneshot, removed from `waiting_response`
@@ -278,8 +574,9 @@ impl StashedResponder {
 }
 
 pub(crate) struct SenderHalve {
-    event_sender: mpsc::UnboundedSender<InternalCHEvent>,
+    event_sender: LaneSenders,
     wait_for_res_tx: mpsc::Sender<(ClientId, WaitingTransaction)>,
+    delegate_lane: DelegateLaneSlot,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -354,25 +651,45 @@ pub(crate) fn contract_handler_channel() -> (
     ContractHandlerChannel<ContractHandlerHalve>,
     ContractHandlerChannel<WaitingResolution>,
 ) {
-    let (event_sender, event_receiver) = mpsc::unbounded_channel();
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (client_tx, client_rx) = mpsc::channel(CLIENT_CHANNEL_CAPACITY);
+    let (relay_tx, relay_rx) = mpsc::channel(RELAY_CHANNEL_CAPACITY);
+    let (background_tx, background_rx) = mpsc::channel(BACKGROUND_CHANNEL_CAPACITY);
+    let event_sender = LaneSenders {
+        control: control_tx,
+        client: client_tx,
+        relay: relay_tx,
+        background: background_tx,
+    };
+    let event_receiver = LaneReceivers {
+        control: control_rx,
+        client: client_rx,
+        relay: relay_rx,
+        background: background_rx,
+    };
     // Capacity sized to comfortably absorb concurrent multi-WebSocket bursts
     // (e.g. freenet-git's 8-way parallel chunked PUT pool) while the event
     // loop's anti-starvation force-poll drains it. Smaller values caused
     // 30s producer-side timeouts on the production gateway under realistic
     // mirror traffic. See issue #4056.
     let (wait_for_res_tx, wait_for_res_rx) = mpsc::channel(1000);
+    let delegate_lane: DelegateLaneSlot = Arc::new(std::sync::OnceLock::new());
+    let weak_event_sender = event_sender.downgrade();
     (
         ContractHandlerChannel {
             end: SenderHalve {
                 event_sender,
                 wait_for_res_tx,
+                delegate_lane: delegate_lane.clone(),
             },
             session_adapter_tx: None,
         },
         ContractHandlerChannel {
             end: ContractHandlerHalve {
-                event_receiver,
+                lanes: event_receiver,
                 waiting_response: BTreeMap::new(),
+                delegate_lane,
+                event_sender: weak_event_sender,
             },
             session_adapter_tx: None,
         },
@@ -383,20 +700,30 @@ pub(crate) fn contract_handler_channel() -> (
     )
 }
 
-const EV_ID_BLOCK: u64 = 1_000_000;
-
 thread_local! {
-    static EV_ID: Cell<u64> = {
-        let idx = crate::config::GlobalRng::thread_index();
-        Cell::new(idx * EV_ID_BLOCK)
-    };
+    static EV_ID: Cell<crate::util::id_block::IdBlock> =
+        Cell::new(crate::util::id_block::IdBlock::for_thread(
+            crate::config::GlobalRng::thread_index(),
+            0,
+        ));
+}
+
+/// Next contract-handler event id for this thread; never overlaps another
+/// thread's ids (ANT-2026-8LFV3MG8).
+fn next_event_id() -> u64 {
+    EV_ID.with(|c| {
+        let mut block = c.get();
+        let id = block.take();
+        c.set(block);
+        id
+    })
 }
 
 /// Reset the event ID counter to initial state for this thread.
 /// Thread-local, so safe for parallel test execution.
 pub fn reset_event_id_counter() {
     let idx = crate::config::GlobalRng::thread_index();
-    EV_ID.with(|c| c.set(idx * EV_ID_BLOCK));
+    EV_ID.with(|c| c.set(crate::util::id_block::IdBlock::for_thread(idx, 0)));
 }
 
 impl Stream for ContractHandlerChannel<WaitingResolution> {
@@ -448,24 +775,167 @@ impl ContractHandlerChannel<SenderHalve> {
         timeout: Duration,
         priority: super::fair_queue::Priority,
     ) -> Result<ContractHandlerEvent, ContractError> {
-        let id = EV_ID.with(|c| {
-            let v = c.get();
-            c.set(v + 1);
-            v
-        });
+        let id = next_event_id();
         let (result, result_receiver) = tokio::sync::oneshot::channel();
-        self.end
-            .event_sender
-            .send(InternalCHEvent {
+        let internal = InternalCHEvent {
+            ev,
+            id,
+            priority,
+            result,
+        };
+        // Client delegate requests go to the delegate lane when one is
+        // running, so they do not wait behind contract WASM on the loop.
+        if let Some(internal) = self.offer_to_delegate_lane(internal) {
+            match self.end.event_sender.try_send(internal).map_err(|err| *err) {
+                Ok(()) => {}
+                // A full lane refuses at once, with the response the fair
+                // queue gives a refused event (ANT-2026-K0YQ8CG4), so every
+                // caller handles it on the path it already has.
+                Err(mpsc::error::TrySendError::Full(refused)) => {
+                    record_lane_refusal(Lane::of(&refused.ev, refused.priority), &refused.ev);
+                    return super::queue_full_response_for(&refused.ev)
+                        .ok_or(ContractError::NoEvHandlerResponse);
+                }
+                Err(mpsc::error::TrySendError::Closed(refused)) => {
+                    return Err(ContractError::ChannelDropped(Box::new(refused.ev)));
+                }
+            }
+        }
+        match tokio::time::timeout(timeout, result_receiver).await {
+            Ok(Ok((_, res))) => Ok(res),
+            Ok(Err(_)) | Err(_) => Err(ContractError::NoEvHandlerResponse),
+        }
+    }
+
+    /// Hand a `DelegateRequest` to the delegate lane. Returns the event back
+    /// when it is not a delegate request, when no lane is installed, or when
+    /// the lane has exited, so the caller sends it to the loop as before.
+    ///
+    /// A FULL lane refuses the request: the responder is dropped, so the
+    /// client sees an error at once, the same shape the fair queue's own
+    /// refusal produces. Falling back to the loop instead would let a later
+    /// request for the same delegate overtake it on the lane.
+    fn offer_to_delegate_lane(&self, internal: InternalCHEvent) -> Option<InternalCHEvent> {
+        use super::delegate_lane::LaneRequest;
+        let Some(lane) = self.end.delegate_lane.get() else {
+            return Some(internal);
+        };
+        let InternalCHEvent {
+            ev,
+            id,
+            priority,
+            result,
+        } = internal;
+        let ContractHandlerEvent::DelegateRequest {
+            req,
+            origin_contract,
+            connection_scope,
+            user_context,
+            lane_ticket: _,
+        } = ev
+        else {
+            return Some(InternalCHEvent {
                 ev,
                 id,
                 priority,
                 result,
-            })
-            .map_err(|err| ContractError::ChannelDropped(Box::new(err.0.ev)))?;
-        match tokio::time::timeout(timeout, result_receiver).await {
-            Ok(Ok((_, res))) => Ok(res),
-            Ok(Err(_)) | Err(_) => Err(ContractError::NoEvHandlerResponse),
+            });
+        };
+        // The LOCAL reserve (`delegate_lane::LOCAL_INTAKE_RESERVE`): a
+        // request that is not from the node's own local client may not take
+        // the last slots. Check-then-act against concurrent senders: N remote
+        // senders racing here can overshoot the reserve by up to N - 1 slots,
+        // so the reserve is approximate, not exact.
+        if !super::delegate_lane::is_local_client(connection_scope, user_context.as_ref())
+            && lane.tx.capacity() <= super::delegate_lane::LOCAL_INTAKE_RESERVE
+        {
+            let total = super::delegate_lane::record_refusal();
+            if super::delegate_lane::log_this_refusal(total) {
+                tracing::warn!(
+                    delegate_key = %req.key(),
+                    total_refused = total,
+                    "Refused a non-local delegate request: the delegate lane's intake \
+                     is full apart from its local reserve. Logged at powers of two \
+                     of the running total"
+                );
+            }
+            // `result` (the responder) drops here: the client sees an error.
+            return None;
+        }
+        let request = LaneRequest {
+            id,
+            responder: result,
+            req,
+            origin_contract,
+            connection_scope,
+            user_context,
+            priority,
+        };
+        match lane.tx.try_send(request) {
+            Ok(()) => None,
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                let total = super::delegate_lane::record_refusal();
+                if super::delegate_lane::log_this_refusal(total) {
+                    tracing::warn!(
+                        delegate_key = %request.req.key(),
+                        capacity = super::delegate_lane::LANE_INTAKE_CAPACITY,
+                        total_refused = total,
+                        "Refused a delegate request: the delegate lane is full. \
+                         Logged at powers of two of the running total"
+                    );
+                }
+                None
+            }
+            Err(mpsc::error::TrySendError::Closed(request)) => {
+                // No lane (its task exited): the request goes to the loop.
+                // Counted, so traffic after a lane death does not look flat.
+                // The count also ticks while the node shuts down, when the
+                // lane is stopped with the loop. No loop-owned mark: the mark
+                // only tells the lane to forward, and no lane is left to
+                // check it.
+                super::delegate_lane::record_forward(super::delegate_lane::ForwardReason::LaneDown);
+                Some(InternalCHEvent {
+                    ev: ContractHandlerEvent::DelegateRequest {
+                        req: request.req,
+                        origin_contract: request.origin_contract,
+                        connection_scope: request.connection_scope,
+                        user_context: request.user_context,
+                        lane_ticket: Default::default(),
+                    },
+                    id: request.id,
+                    priority: request.priority,
+                    result: request.responder,
+                })
+            }
+        }
+    }
+
+    /// Tell the session actor that `client_id` is gone, so it drops every
+    /// transaction still registered for that client. Without this the actor
+    /// only forgets a registration when a result is delivered for it, and a
+    /// request that was refused after registering never gets one
+    /// (ANT-2026-DN7GTB1F).
+    pub async fn notify_session_actor_client_disconnect(&self, client_id: ClientId) {
+        let Some(session_tx) = &self.session_adapter_tx else {
+            return;
+        };
+        let msg = SessionMessage::ClientDisconnect { client_id };
+        match tokio::time::timeout(Self::WAIT_FOR_RES_SEND_TIMEOUT, session_tx.send(msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(
+                    client = %client_id,
+                    error = %e,
+                    "Failed to notify session actor of client disconnect — receiver dropped"
+                );
+            }
+            Err(_) => {
+                tracing::error!(
+                    client = %client_id,
+                    timeout_secs = Self::WAIT_FOR_RES_SEND_TIMEOUT.as_secs(),
+                    "Timed out notifying session actor of client disconnect — channel full"
+                );
+            }
         }
     }
 
@@ -486,24 +956,28 @@ impl ContractHandlerChannel<SenderHalve> {
         ev: ContractHandlerEvent,
         priority: super::fair_queue::Priority,
     ) -> Result<(), ContractError> {
-        let id = EV_ID.with(|c| {
-            let v = c.get();
-            c.set(v + 1);
-            v
-        });
+        let id = next_event_id();
         // Create a oneshot but immediately drop the receiver — the handler
         // won't send a response, and if it does, the send will harmlessly fail.
         let (result, _) = tokio::sync::oneshot::channel();
-        self.end
-            .event_sender
-            .send(InternalCHEvent {
-                ev,
-                id,
-                priority,
-                result,
-            })
-            .map_err(|err| ContractError::ChannelDropped(Box::new(err.0.ev)))?;
-        Ok(())
+        let sent = self.end.event_sender.try_send(InternalCHEvent {
+            ev,
+            id,
+            priority,
+            result,
+        });
+        match sent.map_err(|err| *err) {
+            Ok(()) => Ok(()),
+            // Only a non-control event can be refused (`Lane::Control` is
+            // unbounded); the caller logs the error.
+            Err(mpsc::error::TrySendError::Full(refused)) => {
+                record_lane_refusal(Lane::of(&refused.ev, refused.priority), &refused.ev);
+                Err(ContractError::NoEvHandlerResponse)
+            }
+            Err(mpsc::error::TrySendError::Closed(refused)) => {
+                Err(ContractError::ChannelDropped(Box::new(refused.ev)))
+            }
+        }
     }
 
     /// Install session adapter for migration
@@ -678,51 +1152,117 @@ impl ContractHandlerChannel<ContractHandlerHalve> {
             .map(|sender| StashedResponder { id: id.id, sender })
     }
 
+    /// Register a responder the delegate lane received directly, so the loop
+    /// can answer a request the lane handed it exactly as it answers one it
+    /// received itself.
+    pub(crate) fn insert_waiting_response(
+        &mut self,
+        id: u64,
+        responder: tokio::sync::oneshot::Sender<(EventId, ContractHandlerEvent)>,
+    ) -> EventId {
+        self.end.waiting_response.insert(id, responder);
+        EventId { id }
+    }
+
+    /// Route client delegate requests to `lane` from now on. Called once by
+    /// `contract_handling`; a second call is ignored.
+    pub(crate) fn install_delegate_lane(&mut self, lane: DelegateLaneIntake) {
+        if self.end.delegate_lane.set(lane).is_err() {
+            tracing::warn!("A delegate lane is already installed; ignoring the second one");
+        }
+    }
+
+    /// The handle the delegate lane forwards requests with.
+    pub(crate) fn loop_forwarder(&self) -> LoopForwarder {
+        LoopForwarder {
+            event_sender: self.end.event_sender.clone(),
+        }
+    }
+
     /// Check if a waiting_response entry exists for the given event ID.
     #[cfg(test)]
     pub fn has_waiting_response(&self, id: &EventId) -> bool {
         self.end.waiting_response.contains_key(&id.id)
     }
 
-    pub async fn recv_from_sender(
+    fn accept(
         &mut self,
-    ) -> Result<(EventId, ContractHandlerEvent, super::fair_queue::Priority), ContractError> {
-        if let Some(InternalCHEvent {
+        internal: InternalCHEvent,
+    ) -> (EventId, ContractHandlerEvent, super::fair_queue::Priority) {
+        let InternalCHEvent {
             ev,
             id,
             priority,
             result,
-        }) = self.end.event_receiver.recv().await
-        {
-            self.end.waiting_response.insert(id, result);
-            return Ok((EventId { id }, ev, priority));
-        }
-        Err(ContractError::NoEvHandlerResponse)
+        } = internal;
+        self.end.waiting_response.insert(id, result);
+        (EventId { id }, ev, priority)
     }
 
-    /// Try to receive an event without blocking.
+    /// Wait for the next event on any lane. `Err` once every lane is closed.
     ///
-    /// Returns `Ok(None)` if the channel is empty, `Err` if the channel is closed.
-    /// Used by the fair-queue drain loop to batch-fill the fair queue before processing.
+    /// `biased` in lane precedence order. It takes ONE event per call, and
+    /// `contract_handling` calls it only from its idle select, after draining
+    /// every lane with a per-lane budget, so precedence here cannot starve a
+    /// lower lane. Cancellation-safe: each arm is an mpsc `recv`.
+    pub async fn recv_from_sender(
+        &mut self,
+    ) -> Result<(EventId, ContractHandlerEvent, super::fair_queue::Priority), ContractError> {
+        let lanes = &mut self.end.lanes;
+        let internal = tokio::select! {
+            biased;
+            Some(ev) = lanes.control.recv() => ev,
+            Some(ev) = lanes.client.recv() => ev,
+            Some(ev) = lanes.relay.recv() => ev,
+            Some(ev) = lanes.background.recv() => ev,
+            else => return Err(ContractError::NoEvHandlerResponse),
+        };
+        Ok(self.accept(internal))
+    }
+
+    /// Try to receive an event from one lane without blocking.
+    ///
+    /// Returns `Ok(None)` if the lane is empty, `Err` if it is closed. Used by
+    /// the fair-queue drain to fill the fair queue lane by lane.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn try_recv_lane(
+        &mut self,
+        lane: Lane,
+    ) -> Result<Option<(EventId, ContractHandlerEvent, super::fair_queue::Priority)>, ContractError>
+    {
+        match self.end.lanes.try_recv(lane) {
+            Ok(internal) => Ok(Some(self.accept(internal))),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(ContractError::NoEvHandlerResponse),
+        }
+    }
+
+    /// Events waiting in `lane` right now.
+    pub(crate) fn lane_len(&self, lane: Lane) -> usize {
+        self.end.lanes.len(lane)
+    }
+
+    /// Try to receive an event from any lane, in precedence order, without
+    /// blocking. `Ok(None)` if every lane is empty, `Err` once every lane is
+    /// closed.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub fn try_recv_from_sender(
         &mut self,
     ) -> Result<Option<(EventId, ContractHandlerEvent, super::fair_queue::Priority)>, ContractError>
     {
-        match self.end.event_receiver.try_recv() {
-            Ok(InternalCHEvent {
-                ev,
-                id,
-                priority,
-                result,
-            }) => {
-                self.end.waiting_response.insert(id, result);
-                Ok(Some((EventId { id }, ev, priority)))
+        let mut open = false;
+        for lane in [Lane::Control, Lane::Client, Lane::Relay, Lane::Background] {
+            match self.end.lanes.try_recv(lane) {
+                Ok(internal) => return Ok(Some(self.accept(internal))),
+                Err(mpsc::error::TryRecvError::Empty) => open = true,
+                Err(mpsc::error::TryRecvError::Disconnected) => {}
             }
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Ok(None),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                Err(ContractError::NoEvHandlerResponse)
-            }
+        }
+        if open {
+            Ok(None)
+        } else {
+            Err(ContractError::NoEvHandlerResponse)
         }
     }
 }
@@ -815,6 +1355,22 @@ impl std::fmt::Debug for ImportBundle {
     }
 }
 
+/// Where a [`ContractHandlerEvent::PutQuery`] came from.
+///
+/// Carried on the event itself, never inferred from its scheduling priority:
+/// the priority is a lane choice that other senders share. Only
+/// [`PutOrigin::RelayedPutStore`] is refused (rather than deferred for a fetch)
+/// when the contract needs related state this node does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutOrigin {
+    /// This node's own client's PUT (or a store made on its behalf).
+    LocalClient,
+    /// Caching the result of a GET this node ran.
+    GetCacheWrite,
+    /// The local store of a PUT relayed by another peer.
+    RelayedPutStore,
+}
+
 #[derive(Debug)]
 pub(crate) enum ContractHandlerEvent {
     DelegateRequest {
@@ -834,6 +1390,10 @@ pub(crate) enum ContractHandlerEvent {
         /// `UserSecretContext` holds the `dek_secret` in `Zeroizing`; its
         /// `Debug` impl redacts the secret, so logging this event is safe.
         user_context: Option<UserSecretContext>,
+        /// The delegate lane's loop-owned mark, when the lane forwarded this
+        /// request (`delegate_lane::LaneTicket`); empty otherwise. Released
+        /// wherever this event is dropped.
+        lane_ticket: super::delegate_lane::LaneTicket,
     },
     /// `Err` on a genuine delegate execution failure (#5263 — previously
     /// every failure here silently became an empty successful
@@ -891,6 +1451,7 @@ pub(crate) enum ContractHandlerEvent {
         state: WrappedState,
         related_contracts: RelatedContracts<'static>,
         contract: Option<ContractContainer>,
+        origin: PutOrigin,
     },
     /// The response to a push query
     PutResponse {
@@ -1000,6 +1561,15 @@ pub(crate) enum ContractHandlerEvent {
     EvictContract {
         key: ContractKey,
         expected_generation: u64,
+    },
+    /// Look up raw verified WASM bytes directly by `CodeHash` (#5707),
+    /// independent of whether any specific `ContractInstanceId` is indexed.
+    FetchCodeByHash {
+        code_hash: CodeHash,
+    },
+    /// Reply to [`FetchCodeByHash`](Self::FetchCodeByHash).
+    FetchCodeByHashResponse {
+        code: Option<std::sync::Arc<ContractCode<'static>>>,
     },
 }
 
@@ -1172,6 +1742,16 @@ impl std::fmt::Display for ContractHandlerEvent {
                 ),
                 Err(e) => write!(f, "import secrets failed {{ {e} }}"),
             },
+            ContractHandlerEvent::FetchCodeByHash { code_hash } => {
+                write!(f, "fetch code by hash {{ {code_hash} }}")
+            }
+            ContractHandlerEvent::FetchCodeByHashResponse { code } => {
+                write!(
+                    f,
+                    "fetch code by hash response {{ found: {} }}",
+                    code.is_some()
+                )
+            }
         }
     }
 }
@@ -1182,6 +1762,448 @@ pub mod test {
 
     use super::*;
     use crate::config::GlobalExecutor;
+
+    fn lane_delegate_request() -> ContractHandlerEvent {
+        let key = DelegateKey::new([9u8; 32], CodeHash::new([9u8; 32]));
+        ContractHandlerEvent::DelegateRequest {
+            req: freenet_stdlib::client_api::DelegateRequest::ApplicationMessages {
+                key,
+                params: Parameters::from(Vec::new()),
+                inbound: vec![InboundDelegateMsg::ApplicationMessage(
+                    ApplicationMessage::new(b"payload".to_vec()),
+                )],
+            },
+            origin_contract: None,
+            connection_scope: crate::client_events::ConnectionScope::Local,
+            user_context: None,
+            lane_ticket: Default::default(),
+        }
+    }
+
+    fn lane_filler() -> crate::contract::delegate_lane::LaneRequest {
+        let ContractHandlerEvent::DelegateRequest {
+            req,
+            origin_contract,
+            connection_scope,
+            user_context,
+            lane_ticket: _,
+        } = lane_delegate_request()
+        else {
+            unreachable!()
+        };
+        let (responder, rx) = tokio::sync::oneshot::channel();
+        std::mem::forget(rx);
+        crate::contract::delegate_lane::LaneRequest {
+            id: u64::MAX,
+            responder,
+            req,
+            origin_contract,
+            connection_scope,
+            user_context,
+            priority: super::super::fair_queue::Priority::ClientLocal,
+        }
+    }
+
+    /// A FULL lane intake refuses a delegate request at once (the client gets
+    /// an error) and does NOT fall back to the loop, which would let a later
+    /// request for the same delegate overtake it on the lane.
+    ///
+    /// FALSIFY: in `offer_to_delegate_lane`, return `Some(..)` (fall back) from
+    /// the `Full` arm; the request reaches the loop's channel.
+    #[tokio::test]
+    async fn a_full_delegate_lane_refuses_without_falling_back() -> anyhow::Result<()> {
+        let (send, mut rcv, _) = contract_handler_channel();
+        let (tx, mut lane_rx) = mpsc::channel(1);
+        tx.try_send(lane_filler()).expect("room for the filler");
+        rcv.install_delegate_lane(DelegateLaneIntake { tx });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            send.send_to_handler(lane_delegate_request()),
+        )
+        .await?;
+        assert!(
+            matches!(result, Err(super::ContractError::NoEvHandlerResponse)),
+            "a full lane refuses the request with an error, got {result:?}"
+        );
+        assert!(
+            rcv.try_recv_from_sender()?.is_none(),
+            "a refused request must not fall back to the loop"
+        );
+        assert_eq!(
+            lane_rx.try_recv()?.id,
+            u64::MAX,
+            "only the filler is queued"
+        );
+        assert!(lane_rx.try_recv().is_err());
+        Ok(())
+    }
+
+    /// A CLOSED lane (its task died) sends the request to the loop instead,
+    /// with the same event id, the same priority and the client's own
+    /// responder, so the loop's answer reaches the client.
+    ///
+    /// The fallback is counted as `LaneDown`, so traffic after a lane death
+    /// does not read as no traffic. The counter is process-global and only
+    /// increases, so the assertion is on a delta.
+    ///
+    /// FALSIFY: refuse in the `Closed` arm (return `None`), or rebuild the
+    /// event with a fresh id/responder (the client is not answered); or drop
+    /// the `record_forward(LaneDown)` call (the count does not move).
+    #[tokio::test]
+    async fn a_closed_delegate_lane_falls_back_to_the_loop() -> anyhow::Result<()> {
+        use crate::contract::delegate_lane::{ForwardReason, routing_counts};
+        let down_before = routing_counts().forwarded(ForwardReason::LaneDown);
+        let (send, mut rcv, _) = contract_handler_channel();
+        let (tx, lane_rx) = mpsc::channel(8);
+        drop(lane_rx);
+        rcv.install_delegate_lane(DelegateLaneIntake { tx });
+        let client = GlobalExecutor::spawn(async move {
+            send.send_to_handler_prioritized(
+                lane_delegate_request(),
+                crate::contract::fair_queue::Priority::ClientLocal,
+            )
+            .await
+        });
+        let (id, ev, priority) =
+            tokio::time::timeout(Duration::from_secs(5), rcv.recv_from_sender()).await??;
+        assert!(
+            matches!(ev, ContractHandlerEvent::DelegateRequest { .. }),
+            "the loop receives the delegate request, got {ev}"
+        );
+        assert!(
+            routing_counts().forwarded(ForwardReason::LaneDown) > down_before,
+            "the fallback is counted as LaneDown"
+        );
+        assert_eq!(priority, crate::contract::fair_queue::Priority::ClientLocal);
+        rcv.send_to_sender(id, ContractHandlerEvent::DelegateResponse(Ok(Vec::new())))
+            .await?;
+        let answer = tokio::time::timeout(Duration::from_secs(5), client).await???;
+        assert!(
+            matches!(answer, ContractHandlerEvent::DelegateResponse(Ok(_))),
+            "the loop's answer reaches the client through its own responder"
+        );
+        Ok(())
+    }
+
+    /// A flood of requests that are not from the node's own local client
+    /// (remote connections, or hosted users arriving through the loopback
+    /// proxy) fills the lane's intake only up to its local reserve, so a
+    /// local request is still admitted.
+    ///
+    /// The flood is sent ONE request at a time, each settled (queued in the
+    /// intake or refused) before the next is sent. The reserve check is
+    /// check-then-act, so concurrent senders may overshoot it (see
+    /// `offer_to_delegate_lane`); sequential senders make the boundary
+    /// exact, which is what lets this test assert it exactly.
+    ///
+    /// FALSIFY: drop the local-reserve refusal in `offer_to_delegate_lane`;
+    /// no remote request is refused and the local one is refused instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_flood_leaves_the_local_reserve() -> anyhow::Result<()> {
+        use crate::contract::delegate_lane::{LANE_INTAKE_CAPACITY, LOCAL_INTAKE_RESERVE};
+        for hosted in [false, true] {
+            let (send, mut rcv, _) = contract_handler_channel();
+            let (tx, lane_rx) = mpsc::channel(LANE_INTAKE_CAPACITY);
+            rcv.install_delegate_lane(DelegateLaneIntake { tx });
+            let send = Arc::new(send);
+            let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut tasks = Vec::new();
+            for sent in 1..=LANE_INTAKE_CAPACITY {
+                let (s, r) = (send.clone(), refused.clone());
+                let ContractHandlerEvent::DelegateRequest {
+                    req,
+                    origin_contract,
+                    ..
+                } = lane_delegate_request()
+                else {
+                    panic!("lane_delegate_request builds a DelegateRequest");
+                };
+                let ev = ContractHandlerEvent::DelegateRequest {
+                    req,
+                    origin_contract,
+                    connection_scope: if hosted {
+                        crate::client_events::ConnectionScope::Local
+                    } else {
+                        crate::client_events::ConnectionScope::Remote
+                    },
+                    user_context: hosted.then(|| UserSecretContext::from_token(b"hosted")),
+                    lane_ticket: Default::default(),
+                };
+                tasks.push(GlobalExecutor::spawn(async move {
+                    if s.send_to_handler(ev).await.is_err() {
+                        r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }));
+                // Settle this request before sending the next.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while refused.load(std::sync::atomic::Ordering::SeqCst) + lane_rx.len() < sent {
+                    anyhow::ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "remote request {sent} neither queued nor refused (hosted={hosted})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            assert_eq!(
+                refused.load(std::sync::atomic::Ordering::SeqCst),
+                LOCAL_INTAKE_RESERVE,
+                "exactly the reserve is refused to non-local requests (hosted={hosted})"
+            );
+            assert_eq!(lane_rx.len(), LANE_INTAKE_CAPACITY - LOCAL_INTAKE_RESERVE);
+            let s = send.clone();
+            let local =
+                GlobalExecutor::spawn(
+                    async move { s.send_to_handler(lane_delegate_request()).await },
+                );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while lane_rx.len() < LANE_INTAKE_CAPACITY - LOCAL_INTAKE_RESERVE + 1 {
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline && !local.is_finished(),
+                    "the local request must be queued, not refused (hosted={hosted})"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            local.abort();
+            for t in tasks {
+                t.abort();
+            }
+        }
+        Ok(())
+    }
+
+    /// The lane's forwarder puts a request on the loop's ordinary path
+    /// exactly as the handler would have: same id, same priority, and the
+    /// client's own responder, so the loop's answer reaches the client.
+    ///
+    /// The lane's loop-owned mark (`LaneTicket`) rides in the event, and is
+    /// released only when the event is dropped.
+    ///
+    /// FALSIFY: in `LoopForwarder::forward`, send with `Priority::DEFAULT`
+    /// instead of the request's priority, or a fresh responder, or
+    /// `lane_ticket: Default::default()`; the assertions on priority / the
+    /// client's answer / the mark fail.
+    #[tokio::test]
+    async fn a_forwarded_request_reaches_the_loop_as_the_client_sent_it() -> anyhow::Result<()> {
+        use crate::contract::delegate_lane::LoopForward;
+        let (_send, mut rcv, _) = contract_handler_channel();
+        let forwarder = rcv.loop_forwarder();
+        let (mut request, answer) = {
+            let (responder, rx) = tokio::sync::oneshot::channel();
+            let mut r = lane_filler();
+            r.responder = responder;
+            (r, rx)
+        };
+        request.id = 4242;
+        request.priority = crate::contract::fair_queue::Priority::Background;
+        let key = request.req.key().clone();
+        let gate = crate::contract::delegate_lane::DelegateGate::new();
+        forwarder.forward(request, gate.ticket_for_test(&key, None));
+        let (id, ev, priority) =
+            tokio::time::timeout(Duration::from_secs(5), rcv.recv_from_sender()).await??;
+        assert_eq!(id.id, 4242);
+        assert_eq!(priority, crate::contract::fair_queue::Priority::Background);
+        let ContractHandlerEvent::DelegateRequest { lane_ticket, .. } = &ev else {
+            panic!("the loop receives the delegate request, got {ev}");
+        };
+        assert!(lane_ticket.is_held(), "the mark rides in the event");
+        assert!(gate.is_tracking(&key));
+        drop(ev);
+        assert!(
+            !gate.is_tracking(&key),
+            "dropping the event releases the mark"
+        );
+        rcv.send_to_sender(id, ContractHandlerEvent::DelegateResponse(Ok(Vec::new())))
+            .await?;
+        let (_, answer) = tokio::time::timeout(Duration::from_secs(5), answer).await??;
+        assert!(matches!(
+            answer,
+            ContractHandlerEvent::DelegateResponse(Ok(_))
+        ));
+        Ok(())
+    }
+
+    // ── Admission lanes (ANT-2026-K0YQ8CG4) ─────────────────────────────
+
+    fn get_query(byte: u8) -> ContractHandlerEvent {
+        ContractHandlerEvent::GetQuery {
+            instance_id: ContractInstanceId::new([byte; 32]),
+            return_contract_code: false,
+        }
+    }
+
+    /// A full bounded lane refuses at once, without waiting for the loop:
+    /// a fire-and-forget send gets an error, an awaited one the typed
+    /// `ContractQueueFull` response. The other lanes are unaffected, and the
+    /// control lane takes `EvictContract` and `ClientDisconnect` whatever
+    /// their priority, so neither is ever refused.
+    ///
+    /// FALSIFY: route `EvictContract` by its priority in `Lane::of` (the
+    /// eviction is refused), or make the `Full` arm of
+    /// `send_to_handler_with_timeout` wait (the awaited send times out).
+    #[tokio::test]
+    async fn a_full_lane_refuses_at_once_and_the_control_lane_never_does() -> anyhow::Result<()> {
+        use crate::contract::fair_queue::Priority;
+        let (send, mut rcv, _) = contract_handler_channel();
+        for _ in 0..BACKGROUND_CHANNEL_CAPACITY {
+            send.send_to_handler_fire_and_forget_prioritized(get_query(1), Priority::Background)?;
+        }
+        assert!(
+            send.send_to_handler_fire_and_forget_prioritized(get_query(1), Priority::Background)
+                .is_err(),
+            "the background lane is full"
+        );
+        let awaited = tokio::time::timeout(
+            Duration::from_secs(5),
+            send.send_to_handler_with_timeout(
+                get_query(2),
+                Duration::from_secs(3600),
+                Priority::Background,
+            ),
+        )
+        .await
+        .expect("a refusal must not wait for the loop")?;
+        let ContractHandlerEvent::GetResponse {
+            response: Err(err), ..
+        } = &awaited
+        else {
+            panic!("expected a queue-full GetResponse, got {awaited}");
+        };
+        assert!(err.is_contract_queue_full());
+        assert_eq!(rcv.lane_len(Lane::Background), BACKGROUND_CHANNEL_CAPACITY);
+
+        // Control events at Background priority still go through.
+        let key =
+            ContractKey::from_id_and_code(ContractInstanceId::new([3; 32]), CodeHash::new([3; 32]));
+        send.send_to_handler_fire_and_forget_prioritized(
+            ContractHandlerEvent::EvictContract {
+                key,
+                expected_generation: 7,
+            },
+            Priority::Background,
+        )?;
+        send.send_to_handler_fire_and_forget(ContractHandlerEvent::ClientDisconnect {
+            client_id: ClientId::FIRST,
+        })?;
+        // Other lanes are unaffected.
+        send.send_to_handler_fire_and_forget_prioritized(get_query(4), Priority::ClientLocal)?;
+        send.send_to_handler_fire_and_forget_prioritized(get_query(5), Priority::NetworkRelay)?;
+
+        let (_, first, priority) = rcv.try_recv_lane(Lane::Control)?.expect("eviction");
+        assert!(matches!(first, ContractHandlerEvent::EvictContract { .. }));
+        assert_eq!(priority, Priority::Background, "it keeps its own priority");
+        let (_, second, _) = rcv.try_recv_lane(Lane::Control)?.expect("disconnect");
+        assert!(matches!(
+            second,
+            ContractHandlerEvent::ClientDisconnect { .. }
+        ));
+        assert!(rcv.try_recv_lane(Lane::Client)?.is_some());
+        assert!(rcv.try_recv_lane(Lane::Relay)?.is_some());
+        Ok(())
+    }
+
+    /// The delegate lane's forwarder never waits on a full contract lane: it
+    /// refuses the request, answers the client at once with the typed
+    /// `ContractQueueFull` refusal, and releases the loop-owned mark.
+    ///
+    /// FALSIFY: have `LoopForwarder::forward` fall back to an unbounded send,
+    /// keep the event, or drop the responder unanswered.
+    #[tokio::test]
+    async fn the_loop_forwarder_refuses_on_a_full_lane() -> anyhow::Result<()> {
+        use crate::contract::delegate_lane::LoopForward;
+        use crate::contract::fair_queue::Priority;
+        let (send, rcv, _) = contract_handler_channel();
+        for _ in 0..CLIENT_CHANNEL_CAPACITY {
+            send.send_to_handler_fire_and_forget_prioritized(get_query(6), Priority::ClientLocal)?;
+        }
+        let forwarder = rcv.loop_forwarder();
+        let (responder, answer) = tokio::sync::oneshot::channel();
+        let mut request = lane_filler();
+        request.responder = responder;
+        request.priority = Priority::ClientLocal;
+        let key = request.req.key().clone();
+        let gate = crate::contract::delegate_lane::DelegateGate::new();
+        let before = lane_refusals(Lane::Client);
+        forwarder.forward(request, gate.ticket_for_test(&key, None));
+        let (_, answer) = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the client is answered at once")
+            .expect("with a response, not a closed channel");
+        let ContractHandlerEvent::DelegateResponse(Err(err)) = &answer else {
+            panic!("expected the typed refusal, got {answer}");
+        };
+        assert!(err.is_contract_queue_full(), "the refusal is typed");
+        assert!(!gate.is_tracking(&key), "the mark is released");
+        // Not an exact count: the counter is process-global.
+        assert!(lane_refusals(Lane::Client) > before);
+        Ok(())
+    }
+
+    /// No send into the lanes may wait (bug-prevention-patterns: no
+    /// `.send().await` on a bounded channel from an event or recv loop).
+    /// The client API, the relay drivers, the delegate lane task and the
+    /// node's own loops all send here; one waiting on a full lane would stall
+    /// whatever it runs in.
+    #[test]
+    fn no_send_into_the_lanes_waits() {
+        let src = include_str!("handler.rs");
+        let production = crate::contract::source_pin_util::strip_comments(
+            &src[..src
+                .find("#[cfg(test)]\npub mod test {")
+                .expect("test module")],
+        );
+        for signature in [
+            "impl LaneSenders",
+            "impl WeakLaneSenders",
+            "fn forward(",
+            "pub async fn send_to_handler_with_timeout(",
+            "pub fn send_to_handler_fire_and_forget_prioritized(",
+        ] {
+            let body = crate::contract::tests::fn_region(&production, signature);
+            for banned in ["blocking_send", "block_on", ".reserve(", "send_timeout"] {
+                assert!(
+                    !body.contains(banned),
+                    "`{signature}` must not use `{banned}`: a send into the lanes must not wait"
+                );
+            }
+            assert!(
+                !body.contains(".event_sender.send(") && !body.contains(".upgrade().is_some_and("),
+                "`{signature}` must go through the lanes' non-blocking `try_send`"
+            );
+            if signature.starts_with("impl ") {
+                // A plain `.send(` only on the unbounded control lane, where
+                // it cannot wait; every bounded lane uses `try_send`.
+                assert_eq!(
+                    body.matches(".send(").count(),
+                    1,
+                    "`{signature}`: only the control lane may use `send`"
+                );
+                for lane in ["client", "relay", "background"] {
+                    assert!(
+                        !body.contains(&format!("self.{lane}.send(")),
+                        "`{signature}`: the {lane} lane must use `try_send`"
+                    );
+                    // And positively: each bounded lane is sent to with
+                    // `try_send`, directly or through `bounded`.
+                    assert!(
+                        body.contains(&format!("self.{lane}.try_send(ev)"))
+                            || (body.contains(&format!("bounded(&self.{lane}, ev)"))
+                                && body.contains("tx.try_send(ev)")),
+                        "`{signature}`: the {lane} lane must be sent to with `try_send`"
+                    );
+                }
+            }
+        }
+        // The only awaited thing in the send path is the response.
+        let send_path = crate::contract::tests::fn_region(
+            &production,
+            "pub async fn send_to_handler_with_timeout(",
+        );
+        assert_eq!(
+            send_path.matches(".await").count(),
+            1,
+            "send_to_handler_with_timeout may await only the response"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn channel_test() -> anyhow::Result<()> {
@@ -1199,6 +2221,7 @@ pub mod test {
                     state: vec![6, 7, 8].into(),
                     related_contracts: RelatedContracts::default(),
                     contract: Some(contract),
+                    origin: crate::contract::PutOrigin::LocalClient,
                 })
                 .await
         });
@@ -1263,6 +2286,7 @@ pub mod test {
                         state: vec![6, 7, 8].into(),
                         related_contracts: RelatedContracts::default(),
                         contract: None,
+                        origin: crate::contract::PutOrigin::LocalClient,
                     })
                     .await
             }
@@ -1448,6 +2472,7 @@ pub mod test {
                     state: vec![20, 21].into(),
                     related_contracts: RelatedContracts::default(),
                     contract: None,
+                    origin: crate::contract::PutOrigin::LocalClient,
                 })
                 .await
         });
@@ -1780,6 +2805,20 @@ pub(super) mod in_memory {
                 Executor::new_mock_wasm(identifier, MockStateStorage::new(), None, op_manager)
                     .await
                     .expect("create MockWasmRuntime executor for test");
+            Self { channel, runtime }
+        }
+
+        /// As [`Self::new_test`], over a caller-supplied `MockStateStorage` so the
+        /// test can count the writes the executor makes (`store_count`).
+        pub(crate) async fn new_test_with_storage(
+            channel: ContractHandlerChannel<ContractHandlerHalve>,
+            op_manager: Option<Arc<OpManager>>,
+            identifier: &str,
+            storage: MockStateStorage,
+        ) -> Self {
+            let runtime = Executor::new_mock_wasm(identifier, storage, None, op_manager)
+                .await
+                .expect("create MockWasmRuntime executor for test");
             Self { channel, runtime }
         }
 

@@ -41,6 +41,14 @@
 //!    have three different fixes, published as
 //!    `tracked_missing_<reason>_{sends,bytes}` plus a
 //!    `tracked_missing_unattributed_*` residual that must stay at zero.
+//! 7. [`PayloadArm::FullLargeDeltaStreamed`] — a delta WAS computed, but the
+//!    state is large and the delta too large to send inline, so the state went
+//!    out as a stream to keep the fan-out's resident memory under the lane
+//!    bound. Can be several times the bytes of the delta it replaced.
+//! 8. [`PayloadArm::FullVerifyForced`] — a verify-soon escalation (#6143): a
+//!    peer still stale in the confirm round, past every force condition, gets
+//!    full state on the stream whatever its size. Its bytes are the forced
+//!    bytes this node sent.
 //!
 //! Arms 4-6 were a single `full_no_summary` bucket when #4922 first shipped.
 //! The 2026-07-25 measurement then found that bucket was the LARGEST single
@@ -306,6 +314,7 @@ use freenet_stdlib::prelude::ContractInstanceId;
 use parking_lot::Mutex;
 
 use crate::node::background_task_monitor::BackgroundTaskMonitor;
+use crate::operations::update::propagation_stats::PropagationEvent;
 use crate::ring::interest::SummaryMissingReason;
 use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
 
@@ -376,13 +385,23 @@ pub(crate) enum PayloadArm {
     /// cleared by a delta-apply failure / `ResyncRequest`. The next delivered
     /// broadcast caches a summary and the pair collapses to deltas.
     FullNoTheirSummaryTracked,
+    /// Full state: the contract's state is large and the computed delta was
+    /// too large to send inline, so the state went out as a stream instead,
+    /// where the lane permit bounds how many are resident. Kept apart from
+    /// [`Self::FullNotEfficient`]: that arm is the delta not being smaller than
+    /// the state, this one is a memory bound chosen over a smaller payload.
+    /// See `broadcast_queue::delta_sent_as_full_state`.
+    FullLargeDeltaStreamed,
+    /// Full state on the stream: a verify-soon escalation (#6143) for a peer
+    /// still stale in the confirm round, past every force condition.
+    FullVerifyForced,
 }
 
 impl PayloadArm {
     /// Every arm, in reporting order. Exhaustive by construction: the
     /// `match` in [`PayloadArm::index`] fails to compile if a variant is
     /// added without being listed here.
-    pub(crate) const ALL: [PayloadArm; 7] = [
+    pub(crate) const ALL: [PayloadArm; 9] = [
         PayloadArm::Delta,
         PayloadArm::FullDeltaSuppressed,
         PayloadArm::FullNotEfficient,
@@ -390,6 +409,8 @@ impl PayloadArm {
         PayloadArm::FullNoOurSummary,
         PayloadArm::FullNoTheirSummaryUntracked,
         PayloadArm::FullNoTheirSummaryTracked,
+        PayloadArm::FullLargeDeltaStreamed,
+        PayloadArm::FullVerifyForced,
     ];
 
     /// The three arms that together make up the legacy `full_no_summary`
@@ -412,6 +433,8 @@ impl PayloadArm {
             PayloadArm::FullNoOurSummary => 4,
             PayloadArm::FullNoTheirSummaryUntracked => 5,
             PayloadArm::FullNoTheirSummaryTracked => 6,
+            PayloadArm::FullLargeDeltaStreamed => 7,
+            PayloadArm::FullVerifyForced => 8,
         }
     }
 
@@ -426,6 +449,8 @@ impl PayloadArm {
             PayloadArm::FullNoOurSummary => "full_no_our_summary",
             PayloadArm::FullNoTheirSummaryUntracked => "full_no_their_summary_untracked",
             PayloadArm::FullNoTheirSummaryTracked => "full_no_their_summary_tracked",
+            PayloadArm::FullLargeDeltaStreamed => "full_large_delta_streamed",
+            PayloadArm::FullVerifyForced => "full_verify_forced",
         }
     }
 
@@ -499,19 +524,6 @@ impl PayloadArm {
 ///     LOAD-CORRELATED — it happens hardest under exactly the fan-out
 ///     pressure being measured, so it biases the multiplier DOWN when the
 ///     signal is strongest.
-///   * broken-invariant suppression (`ring::broken_invariants`) is gated in
-///     many places — grep `is_contract_broken` for the current set, it is
-///     comfortably more than the three described here — and several leave a
-///     `changed` apply with no fan-out. `commit_state_update`'s POST-commit
-///     gate suppresses the `BroadcastStateChange` emit outright. A gate at the
-///     handler (`p2p_protoc/broadcast.rs`) drops the fan-out after a successful
-///     commit, later still, and its own comment says it exists because the
-///     re-emission funnels bypass the executor's gates. `commit_state_update`'s
-///     PRE-commit gate returns `Ok(())` while the caller still reports
-///     `Updated` — but on the dominant UPDATE path the merge short-circuits to
-///     `NoChange` before reaching it, so that one bites only the
-///     related-contract-retry and validation-re-attempt callers.
-///     (Affects R/C and `total_sends` alike.)
 ///   * the contract-BAN egress gate (`p2p_protoc/broadcast.rs`) silently
 ///     returns the entire fan-out for a banned contract. Every
 ///     `update_contract` call site is ban-gated upstream and the executor has
@@ -716,6 +728,19 @@ struct Window {
     /// Fixed cardinality (2 x 2 `u64`s), no per-contract map: see the module
     /// docs for why the per-contract refinement is deliberately not here.
     applies: [[u64; 2]; ApplyOrigin::COUNT],
+
+    /// Node-wide [`PropagationEvent`] counts (#6143): what each fan-out leg
+    /// actually did, how the transport carried it, the best-effort
+    /// fan-out/heal events dropped before they started, and the receiver's
+    /// pre-merge skips. The per-contract split is in the
+    /// `update_propagation_summary` INFO line; this is the fleet-queryable
+    /// copy.
+    ///
+    /// Not the same count as `delta_sends` / the full-state arms above. Those
+    /// count a full-state STREAM when it completes; `prop_sent_full` counts it
+    /// when it is handed to the bridge, and the `prop_wire_stream_*` fields
+    /// count how each stream then ended.
+    propagation_events: [u64; PropagationEvent::COUNT],
 }
 
 impl Default for Window {
@@ -737,6 +762,7 @@ impl Default for Window {
             tracked_missing_sends: [0; SummaryMissingReason::ALL.len()],
             tracked_missing_bytes: [0; SummaryMissingReason::ALL.len()],
             applies: [[0; 2]; ApplyOrigin::COUNT],
+            propagation_events: [0; PropagationEvent::COUNT],
         }
     }
 }
@@ -841,6 +867,14 @@ pub(crate) struct ReceiverApplyStats {
     /// whether a 49 MiB no-op was a full state or an oversized delta.
     pub(crate) terminal_counts: [[u64; STATE_SIZE_BUCKET_COUNT]; 10],
     pub(crate) terminal_bytes: [[u64; STATE_SIZE_BUCKET_COUNT]; 10],
+    /// Received payloads skipped because this node had already merged them
+    /// into its current state (`crate::ring::applied_payloads`): delta count,
+    /// full-state count, delta bytes, full-state bytes. Counted at the skip
+    /// decision. Kept apart from `terminal_*` so that array's documented
+    /// ten-row layout does not move, and without size buckets to keep the
+    /// telemetry block small. A payload counted here is not also counted in
+    /// `terminal_*`.
+    pub(crate) already_applied: [u64; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -850,6 +884,8 @@ enum ReceiverTerminalOutcome {
     Dedup,
     Backoff,
     Failed,
+    /// Recorded in `already_applied_*`, not in `terminal_*`.
+    AlreadyApplied,
 }
 
 impl ReceiverTerminalOutcome {
@@ -872,6 +908,12 @@ impl ReceiverTerminalGuard<'_> {
 
     pub(crate) fn mark_backoff(&mut self) {
         self.outcome = ReceiverTerminalOutcome::Backoff;
+    }
+
+    /// The payload was skipped because it is already merged into this node's
+    /// current state (`crate::ring::applied_payloads`).
+    pub(crate) fn mark_already_applied(&mut self) {
+        self.outcome = ReceiverTerminalOutcome::AlreadyApplied;
     }
 
     pub(crate) fn mark_applied(&mut self, changed: bool, state_size: usize) {
@@ -930,8 +972,14 @@ impl PayloadMix {
         // redundancy count cannot drift from the decision it describes.
         crate::config::GlobalTestMetrics::record_broadcast_delivery(matches!(
             outcome,
-            ReceiverTerminalOutcome::Dedup | ReceiverTerminalOutcome::NoOp
+            ReceiverTerminalOutcome::Dedup
+                | ReceiverTerminalOutcome::NoOp
+                | ReceiverTerminalOutcome::AlreadyApplied
         ));
+        if matches!(outcome, ReceiverTerminalOutcome::AlreadyApplied) {
+            self.record_already_applied(is_delta, payload_bytes);
+            return;
+        }
         let outcome_index = outcome.index();
         let kind_index = usize::from(!is_delta) * 5 + outcome_index;
         let bucket = state_size_bucket(payload_bytes as u64);
@@ -941,6 +989,17 @@ impl PayloadMix {
             stats.terminal_counts[kind_index][bucket].saturating_add(1);
         stats.terminal_bytes[kind_index][bucket] =
             stats.terminal_bytes[kind_index][bucket].saturating_add(bytes);
+    }
+
+    /// Count one received payload skipped because it was already merged into
+    /// this node's current state. Called from the receiver terminal guard.
+    pub(crate) fn record_already_applied(&self, is_delta: bool, payload_bytes: usize) {
+        crate::config::GlobalTestMetrics::record_already_applied_skip();
+        let row = usize::from(!is_delta);
+        let bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
+        let mut stats = self.receiver_applies.lock();
+        stats.already_applied[row] = stats.already_applied[row].saturating_add(1);
+        stats.already_applied[2 + row] = stats.already_applied[2 + row].saturating_add(bytes);
     }
 
     /// Read cumulative receiver totals without resetting them.
@@ -1088,6 +1147,35 @@ impl PayloadMix {
             // obviously-clamped one.
             counts[changed_idx] = counts[changed_idx].saturating_add(1);
         }
+    }
+
+    /// Count one [`PropagationEvent`] (#6143). Production code calls this
+    /// through `propagation_stats::record_propagation_event`, which also
+    /// feeds the per-contract INFO summary.
+    pub(crate) fn record_propagation_event(&self, ev: PropagationEvent) {
+        let mut w = self.window.lock();
+        // Fallible indexing for the same reason as `record_apply`.
+        if let Some(slot) = w.propagation_events.get_mut(ev.index()) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    /// Test-only view of one arm's delivered `(sends, bytes)`, without draining.
+    #[cfg(test)]
+    pub(crate) fn arm_for_test(&self, arm: PayloadArm) -> (u64, u64) {
+        let w = self.window.lock();
+        (w.sends[arm.index()], w.bytes[arm.index()])
+    }
+
+    /// Test-only view of the [`PropagationEvent`] counts, without draining.
+    #[cfg(test)]
+    pub(crate) fn propagation_event_for_test(&self, ev: PropagationEvent) -> u64 {
+        self.window
+            .lock()
+            .propagation_events
+            .get(ev.index())
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Test-only view of the apply counters, indexed `[origin][changed]`.
@@ -1537,6 +1625,24 @@ fn payload_mix_json(
     serde_json::Value::Object(obj)
 }
 
+/// Add the #6143 propagation counts to a rollup payload, as
+/// `prop_<label>` fields.
+///
+/// Every event is always published, zero or not, so a dashboard can tell "no
+/// skips" from "a node too old to report skips" by the field's presence.
+fn insert_propagation_fields(
+    payload: &mut serde_json::Value,
+    events: &[u64; PropagationEvent::COUNT],
+) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    for ev in PropagationEvent::ALL {
+        let n = events.get(ev.index()).copied().unwrap_or(0);
+        obj.insert(format!("prop_{}", ev.label()), n.into());
+    }
+}
+
 /// Emit one `broadcast_payload_mix` rollup and reset the window.
 ///
 /// Returns the payload so callers (and tests) can inspect what was sent.
@@ -1549,7 +1655,7 @@ pub(crate) fn emit_payload_mix_rollup(
     // exactly the same set of broadcasts, so the top-N list always reconciles
     // against `full_state_bytes`.
     let window = mix.take_window();
-    let payload = payload_mix_json(
+    let mut payload = payload_mix_json(
         &window.arms(),
         &window.top_contracts(),
         &window.top_not_efficient_contracts(),
@@ -1563,6 +1669,7 @@ pub(crate) fn emit_payload_mix_rollup(
         &window.applies(),
         window_secs,
     );
+    insert_propagation_fields(&mut payload, &window.propagation_events);
     crate::tracing::telemetry::send_standalone_event_with_peer_id(
         "broadcast_payload_mix",
         local_peer_id,
@@ -1594,7 +1701,7 @@ fn rollup_window_secs(elapsed: Duration) -> u64 {
 /// a decision, and nothing on the hot path ever reads them at all.
 pub(crate) fn spawn_payload_mix_aggregator(
     mix: std::sync::Arc<PayloadMix>,
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &BackgroundTaskMonitor,
 ) {
     let handle = tokio::spawn(async move {
@@ -1610,7 +1717,7 @@ pub(crate) fn spawn_payload_mix_aggregator(
             let now = tokio::time::Instant::now();
             let elapsed = now.saturating_duration_since(last_rollup);
             last_rollup = now;
-            emit_payload_mix_rollup(&mix, &local_peer_id, rollup_window_secs(elapsed));
+            emit_payload_mix_rollup(&mix, &local_peer_id.get(), rollup_window_secs(elapsed));
         }
     });
     monitor.register("broadcast_payload_mix_aggregator", handle);
@@ -1709,6 +1816,34 @@ mod tests {
         assert_eq!(stats.terminal_bytes[8][bucket], (large + 1) as u64);
         assert_eq!(stats.terminal_counts[9][bucket], 1);
         assert_eq!(stats.terminal_bytes[9][bucket], (large + 2) as u64);
+    }
+
+    #[test]
+    fn already_applied_skips_are_counted_apart_from_the_terminal_rows() {
+        let mix = PayloadMix::new();
+        let size = 300;
+
+        let mut delta = mix.receiver_terminal_guard(true, size);
+        delta.mark_already_applied();
+        drop(delta);
+        let mut full = mix.receiver_terminal_guard(false, size + 1);
+        full.mark_already_applied();
+        drop(full);
+        mix.record_already_applied(false, size + 2);
+
+        let stats = mix.receiver_apply_stats();
+        assert_eq!(
+            stats.already_applied,
+            [1, 2, size as u64, (2 * size + 3) as u64]
+        );
+        // Not counted a second time as a failure or anything else.
+        assert!(
+            stats
+                .terminal_counts
+                .iter()
+                .all(|row| row.iter().all(|n| *n == 0)),
+            "an already-applied skip leaked into the terminal rows"
+        );
     }
 
     /// #4979 / #5056: a contract whose entire cost sits in the `delta` arm must
@@ -3123,5 +3258,33 @@ mod tests {
             "the no-change apply must be recorded BEFORE the state-recovery \
              fallback can bail out ({no_change_pos} < {fallback_err_pos})"
         );
+    }
+
+    /// #6143: the propagation counts reach the telemetry payload, every event
+    /// as its own `prop_<label>` field (zeros included), and the window resets.
+    #[test]
+    fn rollup_publishes_propagation_events() {
+        let mix = PayloadMix::new();
+        mix.record_propagation_event(PropagationEvent::SkipSummaryEqual);
+        mix.record_propagation_event(PropagationEvent::SkipSummaryEqual);
+        mix.record_propagation_event(PropagationEvent::RxBackoff);
+
+        let payload = emit_payload_mix_rollup(&mix, "peer", 60);
+        for ev in PropagationEvent::ALL {
+            let want = if ev == PropagationEvent::SkipSummaryEqual {
+                2
+            } else if ev == PropagationEvent::RxBackoff {
+                1
+            } else {
+                0
+            };
+            assert_eq!(
+                payload[format!("prop_{}", ev.label())],
+                serde_json::json!(want),
+                "{ev:?}"
+            );
+        }
+        let next = emit_payload_mix_rollup(&mix, "peer", 60);
+        assert_eq!(next["prop_skip_summary_equal"], serde_json::json!(0));
     }
 }

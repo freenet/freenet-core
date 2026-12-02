@@ -19,7 +19,9 @@ use std::{
 
 use dashmap::{DashMap, DashSet};
 use either::Either;
-use freenet_stdlib::prelude::{ContractInstanceId, ContractKey, WrappedState};
+use freenet_stdlib::prelude::{
+    CodeHash, ContractCode, ContractInstanceId, ContractKey, WrappedState,
+};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
@@ -31,7 +33,7 @@ use crate::{
     message::{InterestMessage, MessageStats, NetMessage, NetMessageV1, NodeEvent, Transaction},
     operations::{
         OpCtx, OpError, connect::ConnectForwardEstimator, orphan_streams::OrphanStreamRegistry,
-        stream_progress::StreamProgressRegistry,
+        stream_progress::StreamProgressRegistry, update::pending_broadcast::StateRead,
     },
     ring::{
         ConnectionManager, Distance, LiveTransactionTracker, Location, PeerConnectionBackoff,
@@ -50,9 +52,10 @@ use super::{
 struct Ops {
     // No per-op DashMaps remain. CONNECT, GET, PUT, UPDATE, and
     // SUBSCRIBE all run on drivers that own state in task
-    // locals; the only state retained here is the global completed /
-    // under_progress sets used by the GC sweep.
-    completed: DashSet<Transaction>,
+    // locals; the only state retained here is the global under_progress
+    // set used by the GC sweep. There is deliberately no `completed` set:
+    // nothing read it, and since #4110 nothing removed from it, so every
+    // finished transaction stayed in memory (ANT-2026-OZWLXLHH).
     under_progress: DashSet<Transaction>,
 }
 
@@ -62,14 +65,12 @@ struct Ops {
 /// run.
 #[derive(Debug, Default)]
 struct OpsSizes {
-    completed: usize,
     under_progress: usize,
 }
 
 impl Ops {
     fn sizes(&self) -> OpsSizes {
         OpsSizes {
-            completed: self.completed.len(),
             under_progress: self.under_progress.len(),
         }
     }
@@ -81,6 +82,14 @@ impl Ops {
 /// connection-map scan), so this bounds the expensive per-drop work. Contracts
 /// past the cap are unmeasured for that drop.
 const CONNECTION_DROP_SHADOW_SAMPLE_CAP: usize = 32;
+
+/// How long a relay driver waits for the contract handler
+/// ([`OpManager::notify_contract_handler_relay`]).
+pub(crate) const RELAY_HANDLER_TIMEOUT: std::time::Duration = crate::config::OPERATION_TTL;
+
+// A relay driver must wait less than the handler's 300 s default, and no
+// longer than its upstream does.
+const _: () = assert!(RELAY_HANDLER_TIMEOUT.as_secs() <= crate::config::OPERATION_TTL.as_secs());
 
 /// Max number of our active-subscription entries to EXAMINE per dropped
 /// connection while looking for the ≤`CONNECTION_DROP_SHADOW_SAMPLE_CAP` matches
@@ -193,6 +202,24 @@ pub(crate) struct OpManager {
         Arc<crate::ring::interest::InterestManager<crate::util::time_source::DynTimeSource>>,
     /// Dedup cache for skipping redundant broadcast WASM merges
     pub broadcast_dedup_cache: Arc<crate::operations::update::BroadcastDedupCache>,
+    /// Bounded pending-offer registry for hash-before-stream (`OfferState` /
+    /// `OfferResponse`) negotiation on large full-state broadcasts (`> 64 KiB`).
+    pub stream_offers: Arc<crate::operations::update::stream_offer::StreamOfferRegistry>,
+    /// Shared byte-bounded cache of verified WASM code blobs keyed by `CodeHash`
+    /// (#5707), shared with `RuntimePool`'s `SharedStores::contract_code` so the
+    /// node keeps a single `SOURCE_CODE_CACHE_MAX_BYTES` cache with zero extra
+    /// memory budget. Populated before sending `GetMsg::ResponseCodeHash*`
+    /// upstream and after verifying fetched WASM so immediate single-hop
+    /// `GetMsg::FetchCode` and `PutMsg::RequestCodeHash` lookups hit O(1).
+    pub(crate) contract_code_cache: crate::wasm_runtime::SharedCodeCache,
+    /// On-disk `contracts/` directory populated by `RuntimePool::new` (#5707).
+    /// When set, `lookup_local_code` offloads disk reads + BLAKE3 checks via
+    /// `tokio::task::spawn_blocking` instead of blocking the single-threaded
+    /// `contract_handling` event loop.
+    contract_code_dir: Arc<OnceLock<std::path::PathBuf>>,
+    /// Plumtree-style `(eager_peers, lazy_peers)` overlay on top of
+    /// `NeighborHostingManager` for pruning redundant broadcast mesh edges.
+    pub(crate) broadcast_tree: Arc<crate::operations::update::broadcast_tree::BroadcastTreeManager>,
     /// Originator target lists awaiting the fan-out they belong to (#5147).
     ///
     /// Written by `update_contract` immediately before the apply enters the
@@ -206,6 +233,13 @@ pub(crate) struct OpManager {
     /// than the receiver's rate limit allows (#5842). See
     /// [`crate::node::network_bridge::broadcast_spacing`].
     pub broadcast_spacing: Arc<crate::node::network_bridge::broadcast_spacing::BroadcastSpacing>,
+    /// Per-contract outbound broadcast byte budget (#5057). Bounds what any
+    /// single contract can push onto the wire regardless of subscriber count,
+    /// deferring and coalescing pending legs while a contract is in debt.
+    pub broadcast_budget: Arc<crate::node::network_bridge::broadcast_budget::BroadcastBudget>,
+    /// Verify-soon checks of this node's own originated UPDATEs (#6143),
+    /// driven by `verify_soon::run_verify_soon`.
+    pub(crate) verify_soon: Arc<crate::operations::update::verify_soon::VerifySoon>,
     /// Bounded per-contract UPDATE-propagation counters. Fed from the
     /// broadcast fan-out path and drained by a periodic background task that
     /// emits an INFO `update_propagation_summary` line per window. Restores
@@ -270,6 +304,9 @@ pub(crate) struct OpManager {
     /// Backoff tracker for failed gateway connection attempts.
     /// Used to implement exponential backoff when retrying connections.
     pub gateway_backoff: Arc<Mutex<PeerConnectionBackoff>>,
+    /// Base interval the connect-failure backoffs were built with, when the
+    /// node was given one (`NodeConfig::connect_backoff_base`).
+    pub(crate) connect_backoff_base: Option<Duration>,
     /// Notifies `initial_join_procedure` when gateway backoff is cleared,
     /// so it can wake from backoff sleep and retry immediately.
     pub gateway_backoff_cleared: Arc<tokio::sync::Notify>,
@@ -316,18 +353,43 @@ pub(crate) struct OpManager {
     /// amplification observed in workflow run 24600634908 (6.8M spawns
     /// in 100s, 63GB RSS).
     pub(crate) active_relay_get_txs: Arc<DashSet<Transaction>>,
+    /// Bytes of GET responses this node has serialized and not yet finished
+    /// sending, per recipient source and node-wide. The relay dedup above
+    /// does not bound how many responses one peer can have queued; this does.
+    /// See `node::outbound_budget`.
+    pub(crate) outbound_payload_budget: Arc<super::outbound_budget::OutboundPayloadBudget>,
     /// Same role as `active_relay_get_txs` but for UPDATE relay.
     /// UPDATE relay has no retry loop and no upstream reply, so the
     /// amplification risk is structurally lower than GET — the gate
     /// exists primarily for robustness against GC-spawned re-entries
     /// and routing-bloom false-positive retransmissions.
     pub(crate) active_relay_update_txs: Arc<DashSet<Transaction>>,
+    /// `RequestUpdate*` transactions this node has relayed, remembered past
+    /// the driver's lifetime so a request that comes back around a routing
+    /// cycle is dropped (#3911). See
+    /// [`crate::operations::update::recent_requests`].
+    pub(crate) recent_relay_update_requests:
+        Arc<crate::operations::update::recent_requests::RecentRelayedRequests>,
+    /// Per-source and node-wide bound on streaming PUT relay drivers in
+    /// flight. See [`crate::operations::put::stream_admission`].
+    pub(crate) relay_put_stream_admission:
+        Arc<crate::operations::put::stream_admission::RelayStreamAdmission>,
+    /// Per-source and node-wide bound on relay GET and PUT drivers in
+    /// flight (ANT-2026-K0YQ8CG4). See
+    /// [`crate::operations::relay_admission`].
+    pub(crate) relay_driver_admission:
+        Arc<crate::operations::relay_admission::RelayDriverAdmission>,
     /// Same role as `active_relay_get_txs` but for PUT relay. PUT
     /// relay has req/response semantics like GET (but forwards once
     /// — no per-hop retry), so amplification risk is comparable.
     /// Rejects duplicate inbound `PutMsg::Request` for a tx that
     /// already has a live driver.
     pub(crate) active_relay_put_txs: Arc<DashSet<Transaction>>,
+    /// Related-contract fetches this node has in flight on behalf of other
+    /// work (deferred PUT/UPDATE upserts and the last hop of a relayed PUT),
+    /// bounded by one node-wide cap with a per-source share and a reserve for
+    /// the node's own client. See [`crate::contract::related_fetch`].
+    pub(crate) related_fetches: Arc<crate::contract::related_fetch::RelatedFetches>,
     /// Same role as `active_relay_get_txs` but for SUBSCRIBE relay.
     /// SUBSCRIBE relay forwards once — no per-hop retry — because
     /// the client driver owns cross-peer retry. Rejects duplicate
@@ -370,6 +432,11 @@ pub(crate) struct OpManager {
     /// as shutdown begins — any in-flight op already past the
     /// check at that moment is still covered by the drain wait.
     pub(crate) shutting_down: Arc<AtomicBool>,
+    /// Per-node live upload bandwidth cap controller (#6375), populated when
+    /// `P2pConnManager` builds and wired to the socket's `EgressCap` on bind.
+    live_bandwidth: Arc<
+        parking_lot::RwLock<Option<Arc<crate::transport::live_bandwidth::LiveBandwidthControl>>>,
+    >,
 }
 
 impl Clone for OpManager {
@@ -390,8 +457,14 @@ impl Clone for OpManager {
             outbound_mix: self.outbound_mix.clone(),
             interest_manager: self.interest_manager.clone(),
             broadcast_dedup_cache: self.broadcast_dedup_cache.clone(),
+            stream_offers: self.stream_offers.clone(),
+            contract_code_cache: self.contract_code_cache.clone(),
+            contract_code_dir: self.contract_code_dir.clone(),
+            broadcast_tree: self.broadcast_tree.clone(),
             broadcast_coverage: self.broadcast_coverage.clone(),
             broadcast_spacing: self.broadcast_spacing.clone(),
+            broadcast_budget: self.broadcast_budget.clone(),
+            verify_soon: self.verify_soon.clone(),
             update_propagation_stats: self.update_propagation_stats.clone(),
             pending_broadcasts: self.pending_broadcasts.clone(),
             request_router: self.request_router.clone(),
@@ -401,6 +474,7 @@ impl Clone for OpManager {
             attempt_hop_registry: self.attempt_hop_registry.clone(),
             streaming_threshold: self.streaming_threshold,
             gateway_backoff: self.gateway_backoff.clone(),
+            connect_backoff_base: self.connect_backoff_base,
             gateway_backoff_cleared: self.gateway_backoff_cleared.clone(),
             bootstrap_pacer: self.bootstrap_pacer.clone(),
             blocked_addresses: self.blocked_addresses.clone(),
@@ -410,13 +484,19 @@ impl Clone for OpManager {
             // one node look like two to the delegate-interest hold map.
             node_identity: self.node_identity,
             active_relay_get_txs: self.active_relay_get_txs.clone(),
+            outbound_payload_budget: self.outbound_payload_budget.clone(),
             active_relay_update_txs: self.active_relay_update_txs.clone(),
+            recent_relay_update_requests: self.recent_relay_update_requests.clone(),
+            relay_put_stream_admission: self.relay_put_stream_admission.clone(),
+            relay_driver_admission: self.relay_driver_admission.clone(),
             active_relay_put_txs: self.active_relay_put_txs.clone(),
+            related_fetches: self.related_fetches.clone(),
             active_relay_subscribe_txs: self.active_relay_subscribe_txs.clone(),
             active_relay_connect_txs: self.active_relay_connect_txs.clone(),
             inflight_client_ops: self.inflight_client_ops.clone(),
             inflight_client_op_deadlines: self.inflight_client_op_deadlines.clone(),
             shutting_down: self.shutting_down.clone(),
+            live_bandwidth: self.live_bandwidth.clone(),
         }
     }
 }
@@ -657,6 +737,18 @@ impl Drop for ClientOpGuard {
     }
 }
 
+/// Result of looking up locally held verified WASM bytes by `CodeHash` (#5707).
+#[derive(Debug)]
+pub(crate) enum LocalCodeLookup {
+    /// Verified WASM bytes are present locally.
+    Hit(Arc<ContractCode<'static>>),
+    /// This node does not hold WASM bytes for `code_hash`.
+    Miss,
+    /// Contract handler queue was saturated; caller should surface overload
+    /// rather than reporting a false miss (`NeedCode`).
+    Overloaded,
+}
+
 impl OpManager {
     // `pub(crate)` (widened from `pub(super)`) so in-crate unit tests outside
     // `crate::node` can stand up a real `OpManager` — specifically the
@@ -681,7 +773,7 @@ impl OpManager {
         let ring = Ring::new(
             config,
             notification_channel.clone(),
-            event_register.clone(),
+            event_register,
             config.is_gateway,
             connection_manager,
             task_monitor,
@@ -709,6 +801,22 @@ impl OpManager {
         let active_relay_subscribe_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
         let active_relay_connect_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
 
+        // Verify-soon checks of this node's own originated UPDATEs (#6143).
+        // Started here so every node builder gets it; the task reaches the
+        // OpManager through the ring once `attach_op_manager` has run.
+        task_monitor.register(
+            "verify_soon",
+            GlobalExecutor::spawn(crate::operations::update::verify_soon::run_verify_soon(
+                ring.clone(),
+            )),
+        );
+        task_monitor.register(
+            "broadcast_tree_lazy_offers",
+            GlobalExecutor::spawn(
+                crate::operations::update::broadcast_tree::run_lazy_offer_flusher(ring.clone()),
+            ),
+        );
+
         task_monitor.register(
             "garbage_cleanup",
             GlobalExecutor::spawn(
@@ -717,7 +825,6 @@ impl OpManager {
                     ops.clone(),
                     ring.live_tx_tracker.clone(),
                     notification_channel.clone(),
-                    event_register,
                     result_router_tx.clone(),
                     request_router.clone(),
                     contract_waiters.clone(),
@@ -814,14 +921,30 @@ impl OpManager {
             ),
             interest_manager,
             broadcast_dedup_cache: Arc::new(crate::operations::update::BroadcastDedupCache::new()),
+            stream_offers: Arc::new(
+                crate::operations::update::stream_offer::StreamOfferRegistry::new(),
+            ),
+            contract_code_cache: crate::wasm_runtime::new_code_cache(
+                crate::contract::executor::SOURCE_CODE_CACHE_MAX_BYTES,
+            ),
+            contract_code_dir: Arc::new(OnceLock::new()),
+            broadcast_tree: Arc::new(
+                crate::operations::update::broadcast_tree::BroadcastTreeManager::new(),
+            ),
             broadcast_coverage: Arc::new(
                 crate::ring::broadcast_coverage::BroadcastCoverageStore::new(),
             ),
+            verify_soon: Arc::new(crate::operations::update::verify_soon::VerifySoon::new()),
             // The spacing waits on tokio time (`tokio::time::sleep`), so
             // it reads the same clock rather than the hosting override, which
             // sims advance by hand.
             broadcast_spacing: Arc::new(
                 crate::node::network_bridge::broadcast_spacing::BroadcastSpacing::new(Arc::new(
+                    InstantTimeSrc::new(),
+                )),
+            ),
+            broadcast_budget: Arc::new(
+                crate::node::network_bridge::broadcast_budget::BroadcastBudget::new(Arc::new(
                     InstantTimeSrc::new(),
                 )),
             ),
@@ -831,13 +954,17 @@ impl OpManager {
             ),
             request_router,
             delegate_capabilities: Arc::new(OnceLock::new()),
+            live_bandwidth: Arc::new(parking_lot::RwLock::new(None)),
             orphan_stream_registry,
             stream_progress_registry: Arc::new(StreamProgressRegistry::new()),
             attempt_hop_registry: Arc::new(
                 crate::operations::route_attempt::AttemptHopRegistry::new(),
             ),
             streaming_threshold,
-            gateway_backoff: Arc::new(Mutex::new(PeerConnectionBackoff::new())),
+            gateway_backoff: Arc::new(Mutex::new(PeerConnectionBackoff::with_optional_base(
+                config.connect_backoff_base,
+            ))),
+            connect_backoff_base: config.connect_backoff_base,
             gateway_backoff_cleared: Arc::new(tokio::sync::Notify::new()),
             bootstrap_pacer,
             blocked_addresses: config
@@ -854,8 +981,24 @@ impl OpManager {
             pending_contract_fetches,
             node_identity,
             active_relay_get_txs,
+            outbound_payload_budget:
+                super::outbound_budget::OutboundPayloadBudget::for_memory_limit(
+                    crate::wasm_runtime::read_total_ram_bytes().unwrap_or(
+                        super::outbound_budget::OUTBOUND_PAYLOAD_FALLBACK_TOTAL_RAM_BYTES,
+                    ),
+                ),
             active_relay_update_txs,
+            recent_relay_update_requests: Arc::new(
+                crate::operations::update::recent_requests::RecentRelayedRequests::new(),
+            ),
+            relay_put_stream_admission: Arc::new(
+                crate::operations::put::stream_admission::RelayStreamAdmission::new(),
+            ),
+            relay_driver_admission: Arc::new(
+                crate::operations::relay_admission::RelayDriverAdmission::new(),
+            ),
             active_relay_put_txs,
+            related_fetches: Arc::new(crate::contract::related_fetch::RelatedFetches::default()),
             active_relay_subscribe_txs,
             active_relay_connect_txs,
             inflight_client_ops: Arc::new(AtomicUsize::new(0)),
@@ -1063,6 +1206,21 @@ impl OpManager {
             .and_then(std::sync::Weak::upgrade)
     }
 
+    /// Wire this node's live upload bandwidth cap controller (#6375).
+    pub(crate) fn set_live_bandwidth(
+        &self,
+        control: Arc<crate::transport::live_bandwidth::LiveBandwidthControl>,
+    ) {
+        *self.live_bandwidth.write() = Some(control);
+    }
+
+    /// Return this node's live upload bandwidth cap controller, if wired.
+    pub(crate) fn live_bandwidth(
+        &self,
+    ) -> Option<Arc<crate::transport::live_bandwidth::LiveBandwidthControl>> {
+        self.live_bandwidth.read().clone()
+    }
+
     /// Set the request router for cleaning up stale entries when operations complete.
     ///
     /// This is called from client_event_handling after the request_router is created.
@@ -1163,12 +1321,24 @@ impl OpManager {
     /// error as advisory and continue.**
     pub fn try_notify_node_event(&self, msg: NodeEvent) -> Result<(), OpError> {
         tracing::debug!(event = %msg, "try_notify_node_event: queuing node event (non-blocking)");
-        try_notify_node_event_on(
+        // #6143: a dropped fan-out or heal is a whole UPDATE that never left
+        // this node, and the drop below logs at debug only. Count it in the
+        // propagation summary so release builds can see it.
+        let dropped_event = propagation_drop_event(&msg);
+        let result = try_notify_node_event_on(
             self.to_event_listener.notifications_sender(),
             self.to_event_listener.notification_channel_pending(),
             self.to_event_listener.notifications_sender().capacity(),
             msg,
-        )
+        );
+        if result.is_err() {
+            if let Some((contract, ev)) = dropped_event {
+                crate::operations::update::propagation_stats::record_propagation_event(
+                    self, &contract, ev,
+                );
+            }
+        }
+        result
     }
 
     // The blocking `notify_node_event` is still used by callers that
@@ -1184,21 +1354,20 @@ impl OpManager {
     /// Issue #4359: a never-before-seen contract id loses the race between the
     /// broadcast give-up window (~6 s) and the much slower interest/
     /// subscription/proximity resolve. When the broadcast handler gives up it
-    /// stashes the state in [`Self::pending_broadcasts`]. This is called on the
+    /// records the contract in [`Self::pending_broadcasts`]. This is called on the
     /// **first viable-target signal** for the contract — see the call-site list
     /// in the trigger-completeness note below — so the deferred state is
     /// re-emitted as a `BroadcastStateChange { is_retry: false, is_reemit: true }`,
     /// which now finds the just-appeared target and propagates.
     ///
-    /// ## Stale-state safety (issue #4359 re-review, SHOULD-FIX 4)
+    /// ## State is read at flush time
     ///
-    /// Rather than re-emit the give-up-time *bytes* (which a newer locally
-    /// applied UPDATE could have superseded in the meantime), this re-reads the
-    /// **current** local state for the contract and broadcasts that. The stash
-    /// entry's role is "this contract still owes a fan-out"; its bytes are only
-    /// a fallback used when the live read fails (contract handler unavailable),
-    /// which is strictly no worse than the give-up-time state we would otherwise
-    /// have re-emitted.
+    /// [`Self::pending_broadcasts`] holds only the contract id and the stash
+    /// time, never state bytes (#5551). This re-reads the **current** local
+    /// state for the contract and broadcasts that, so a newer locally-applied
+    /// UPDATE is never clobbered. If the contract is no longer held locally
+    /// the broadcast is skipped and counted (a node must not re-serve a copy it
+    /// no longer hosts).
     ///
     /// ## Trigger completeness (issue #4359 re-review, MUST-FIX 1)
     ///
@@ -1235,7 +1404,7 @@ impl OpManager {
     /// future `register_peer_interest` call site forgetting the flush.
     ///
     /// Best-effort via [`Self::try_notify_node_event`]: if the channel is full
-    /// the state is re-stashed for the next signal. No-op (no read, no emit)
+    /// the id is re-stashed for the next signal. No-op (no read, no emit)
     /// when nothing is pending for the contract — the overwhelmingly common
     /// case, kept cheap by checking membership before any contract-handler read.
     pub(crate) async fn flush_pending_broadcast_on_interest(&self, key: &ContractKey) {
@@ -1252,10 +1421,12 @@ impl OpManager {
         .await;
     }
 
-    /// Read the current local state for `key` from the contract handler, or
-    /// `None` if we don't host it / the read fails. Used by the #4359 deferred
-    /// re-broadcast flush to avoid re-emitting superseded give-up-time bytes.
-    async fn read_current_contract_state(&self, key: &ContractKey) -> Option<WrappedState> {
+    /// Read the current local state for `key` from the contract handler. Used
+    /// by the #4359 deferred re-broadcast flush, which stores no state bytes.
+    /// Only a handler answer of "no state" is [`StateRead::NotHeld`]; a timeout,
+    /// queue refusal, dropped channel or store error is [`StateRead::Error`],
+    /// which the flush treats as transient.
+    async fn read_current_contract_state(&self, key: &ContractKey) -> StateRead {
         use crate::contract::ContractHandlerEvent;
         match self
             .notify_contract_handler(ContractHandlerEvent::GetQuery {
@@ -1267,8 +1438,11 @@ impl OpManager {
             Ok(ContractHandlerEvent::GetResponse {
                 response: Ok(store_response),
                 ..
-            }) => store_response.state,
-            _ => None,
+            }) => match store_response.state {
+                Some(state) => StateRead::Held(state),
+                None => StateRead::NotHeld,
+            },
+            _ => StateRead::Error,
         }
     }
 
@@ -1773,6 +1947,32 @@ impl OpManager {
             .await
     }
 
+    /// Send a relay driver's event to the contract handler and await the
+    /// answer for at most [`RELAY_HANDLER_TIMEOUT`] (ANT-2026-K0YQ8CG4).
+    ///
+    /// A relay driver holds its relay-lane slot and its driver permit while
+    /// it waits, and its upstream gives up at `OPERATION_TTL` anyway, so it
+    /// waits no longer than that rather than the handler's 300 s default.
+    pub async fn notify_contract_handler_relay(
+        &self,
+        msg: ContractHandlerEvent,
+    ) -> Result<ContractHandlerEvent, ContractError> {
+        #[cfg(any(test, feature = "testing"))]
+        if crate::operations::relay_admission::sim_overload::is_saturated(
+            self.ring.connection_manager.get_own_addr(),
+        ) {
+            return crate::contract::queue_full_response_for(&msg)
+                .ok_or(ContractError::NoEvHandlerResponse);
+        }
+        self.ch_outbound
+            .send_to_handler_with_timeout(
+                msg,
+                RELAY_HANDLER_TIMEOUT,
+                crate::contract::Priority::NetworkRelay,
+            )
+            .await
+    }
+
     /// Fire-and-forget notification to the contract handler at an explicit
     /// priority class (#4534). Used for maintenance events (e.g. EvictContract)
     /// where no response is needed and the caller must not block.
@@ -1786,6 +1986,133 @@ impl OpManager {
             .send_to_handler_fire_and_forget_prioritized(ev, priority)
         {
             tracing::warn!(error = %e, "failed to send fire-and-forget event to contract handler");
+        }
+    }
+
+    /// Record the on-disk `contracts/` directory owned by `RuntimePool` so
+    /// `lookup_local_code` can offload cold `.wasm` reads + BLAKE3 verification
+    /// to `tokio::task::spawn_blocking` instead of blocking `contract_handling`
+    /// (#5707).
+    pub(crate) fn set_contract_code_dir(&self, dir: std::path::PathBuf) {
+        if self.contract_code_dir.set(dir).is_err() {
+            tracing::debug!("contract_code_dir was already initialized");
+        }
+    }
+
+    /// Cache a verified `ContractCode` blob in the shared `contract_code_cache`
+    /// keyed by its BLAKE3 `CodeHash` (#5707).
+    ///
+    /// Enforces `len <= MAX_MODULE_BYTES`, `CodeHash::from_code(data) == hash`,
+    /// and structural WASM validity without `.debug_*` sections at runtime so
+    /// unverified, oversized, or non-WASM blobs can never poison or evict the
+    /// shared `ContractStore` cache.
+    pub(crate) fn cache_recent_code(&self, code: Arc<ContractCode<'static>>) {
+        let code_hash = *code.hash();
+        if crate::contract::wasm_is_valid_without_debug_sections(code.data()).is_err()
+            || CodeHash::from_code(code.data()) != code_hash
+        {
+            tracing::debug!(
+                code_hash = %code_hash,
+                size_bytes = code.data().len(),
+                "Skipping contract_code_cache insert for unverified, oversized, or non-WASM blob"
+            );
+            return;
+        }
+        self.contract_code_cache.insert(code_hash, code);
+    }
+
+    /// Look up verified WASM bytes for `code_hash` locally (#5707):
+    /// 1. Check `contract_code_cache` first (O(1), lock-free, shared with
+    ///    `ContractStore`; entries are verified at insertion time).
+    /// 2. If `contract_code_dir` is set (production `RuntimePool`), offload the
+    ///    disk read + BLAKE3 check via `tokio::task::spawn_blocking` so the
+    ///    single-threaded `contract_handling` loop is never blocked by multi-MB
+    ///    file I/O.
+    /// 3. Otherwise (in-memory/mock simulation runtimes), query the contract
+    ///    handler with `FetchCodeByHash` at the caller's `priority`.
+    pub(crate) async fn lookup_local_code(
+        &self,
+        code_hash: CodeHash,
+        priority: crate::contract::Priority,
+    ) -> LocalCodeLookup {
+        if let Some(cached) = self.contract_code_cache.get(&code_hash) {
+            if *cached.hash() == code_hash
+                && cached.data().len() <= crate::wasm_runtime::MAX_MODULE_BYTES
+            {
+                return LocalCodeLookup::Hit(cached);
+            }
+            self.contract_code_cache.invalidate(&code_hash);
+        }
+
+        if let Some(dir) = self.contract_code_dir.get().cloned() {
+            let cache = self.contract_code_cache.clone();
+            return match tokio::task::spawn_blocking(move || {
+                crate::wasm_runtime::ContractStore::fetch_code_by_hash_from(
+                    &cache, &dir, &code_hash,
+                )
+            })
+            .await
+            {
+                Ok(Some(code)) => LocalCodeLookup::Hit(code),
+                Ok(None) => LocalCodeLookup::Miss,
+                Err(err) => {
+                    tracing::warn!(
+                        code_hash = %code_hash,
+                        error = %err,
+                        "spawn_blocking failed during local code lookup"
+                    );
+                    LocalCodeLookup::Miss
+                }
+            };
+        }
+
+        let res = match priority {
+            crate::contract::Priority::NetworkRelay => {
+                self.notify_contract_handler_relay(ContractHandlerEvent::FetchCodeByHash {
+                    code_hash,
+                })
+                .await
+            }
+            other @ (crate::contract::Priority::ClientLocal
+            | crate::contract::Priority::Background) => {
+                self.notify_contract_handler_prioritized(
+                    ContractHandlerEvent::FetchCodeByHash { code_hash },
+                    other,
+                )
+                .await
+            }
+        };
+        match res {
+            Ok(ContractHandlerEvent::FetchCodeByHashResponse { code: Some(c) }) => {
+                if c.data().len() <= crate::wasm_runtime::MAX_MODULE_BYTES
+                    && CodeHash::from_code(c.data()) == code_hash
+                    && *c.hash() == code_hash
+                {
+                    self.contract_code_cache.insert(code_hash, c.clone());
+                    return LocalCodeLookup::Hit(c);
+                }
+                LocalCodeLookup::Miss
+            }
+            Ok(ContractHandlerEvent::FetchCodeByHashResponse { code: None }) => {
+                LocalCodeLookup::Miss
+            }
+            Ok(other) => {
+                tracing::warn!(
+                    code_hash = %code_hash,
+                    response = %other,
+                    "Unexpected response to FetchCodeByHash"
+                );
+                LocalCodeLookup::Miss
+            }
+            Err(crate::contract::ContractError::NoEvHandlerResponse) => LocalCodeLookup::Overloaded,
+            Err(error) => {
+                tracing::debug!(
+                    code_hash = %code_hash,
+                    error = %error,
+                    "FetchCodeByHash query failed"
+                );
+                LocalCodeLookup::Miss
+            }
         }
     }
 
@@ -1869,7 +2196,6 @@ impl OpManager {
     pub fn completed(&self, id: Transaction) {
         self.ring.live_tx_tracker.remove_finished_transaction(id);
         self.ops.under_progress.remove(&id);
-        self.ops.completed.insert(id);
 
         // Clean up request router to prevent stale entries from blocking subsequent requests
         if let Some(router) = self.request_router.get() {
@@ -2042,9 +2368,17 @@ impl OpManager {
         let dropped_contracts = self.neighbor_hosting.contracts_for_peer(pub_key);
 
         // Production disconnect bookkeeping (unchanged).
+        let peer_key = PeerKey::from(pub_key.clone());
         self.neighbor_hosting.on_peer_disconnected(pub_key);
+        self.broadcast_tree
+            .on_peer_disconnected(self, pub_key, &dropped_contracts);
+        // Evict cached interest-hash digest view and per-peer digest/request
+        // throttles immediately on disconnect (#5157): reconnects always send
+        // fresh `Interests`, so retaining this cache for the 90s grace period
+        // only wastes RAM and lets churning peers pin cache capacity.
         self.interest_manager
-            .schedule_deferred_removal(&PeerKey::from(pub_key.clone()));
+            .evict_peer_interest_hash_cache(&peer_key);
+        self.interest_manager.schedule_deferred_removal(&peer_key);
 
         // FLIP: this site used to only RECORD a shadow ("production never re-roots
         // on a connection drop today"). It now DRIVES a storm-safe PROMPT re-root —
@@ -2436,6 +2770,34 @@ async fn notify_node_event_on(
     }
 }
 
+/// The contract and [`PropagationEvent`] to count if `msg` is dropped by
+/// [`OpManager::try_notify_node_event`]: a fan-out or a targeted heal, which
+/// carry UPDATE propagation, and nothing else.
+///
+/// [`PropagationEvent`]: crate::operations::update::propagation_stats::PropagationEvent
+fn propagation_drop_event(
+    msg: &NodeEvent,
+) -> Option<(
+    ContractInstanceId,
+    crate::operations::update::propagation_stats::PropagationEvent,
+)> {
+    use crate::operations::update::propagation_stats::PropagationEvent;
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two UPDATE-propagation events are counted; every \
+                  other node event is unrelated to propagation"
+    )]
+    match msg {
+        NodeEvent::BroadcastStateChange { key, .. } => {
+            Some((*key.id(), PropagationEvent::FanoutEventDropped))
+        }
+        NodeEvent::SyncStateToPeer { key, .. } => {
+            Some((*key.id(), PropagationEvent::HealEventDropped))
+        }
+        _ => None,
+    }
+}
+
 /// Non-blocking emit of a [`NodeEvent`] on the event-loop notification
 /// channel.
 ///
@@ -2503,9 +2865,9 @@ fn try_notify_node_event_on(
 ///    to a concurrent drain (TTL expiry, a targets-found take, another flush);
 ///    again a no-op.
 /// 3. **stashed → re-read current state** — re-broadcast the CURRENT local
-///    state (`read_current_state` returned `Some`) rather than the possibly
-///    superseded give-up-time bytes; fall back to the stashed `bytes` when the
-///    live read fails (`None`) so we never regress to dropping the broadcast.
+///    state (`StateRead::Held`); the store holds no bytes. `NotHeld` skips and
+///    counts; a failed read (`StateRead::Error`) re-stashes the id under its
+///    original TTL so a transient failure does not lose the broadcast.
 ///
 /// `read_current_state` is a closure returning the read future so it is only
 /// polled once a stash entry is actually drained (preserving the fast path).
@@ -2518,7 +2880,7 @@ async fn flush_pending_broadcast_on_interest_on<F, Fut>(
     read_current_state: F,
 ) where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Option<WrappedState>>,
+    Fut: std::future::Future<Output = StateRead>,
 {
     // Fast path: nothing stashed for this contract. Avoid the take()/contract-
     // handler read entirely.
@@ -2527,14 +2889,25 @@ async fn flush_pending_broadcast_on_interest_on<F, Fut>(
     }
     // Drain the stash marker. If it raced away (TTL expiry, a concurrent
     // targets-found take, or another flush) there is nothing to do.
-    let Some(stashed) = pending.take(key.id()) else {
+    let Some(stashed_at_ms) = pending.take_stamped(key.id()) else {
         return;
     };
 
-    // Stale-state safety: re-read the CURRENT local state instead of
-    // re-broadcasting the give-up-time bytes. Fall back to the stashed bytes
-    // if the live read fails so we never regress to dropping the broadcast.
-    let state = read_current_state().await.unwrap_or(stashed);
+    // The store holds no state bytes: read the CURRENT local state. A
+    // definitive "not held" (evicted) skips and counts rather than re-serving a
+    // copy this node does not host. A failed read says nothing about whether
+    // it is held, so the entry goes back under its original TTL.
+    let state = match read_current_state().await {
+        StateRead::Held(state) => state,
+        StateRead::NotHeld => {
+            pending.note_flush_skipped_not_held(key.id());
+            return;
+        }
+        StateRead::Error => {
+            pending.restash_after_failed_read(*key.id(), stashed_at_ms);
+            return;
+        }
+    };
 
     emit_pending_broadcast_reemit_on(
         notifications_sender,
@@ -2547,7 +2920,7 @@ async fn flush_pending_broadcast_on_interest_on<F, Fut>(
 }
 
 /// Emit a deferred fresh-contract re-broadcast for `key` carrying `state` on the
-/// event-loop notification channel, re-stashing `state` in `pending` if the
+/// event-loop notification channel, re-stashing the contract id in `pending` if the
 /// channel can't accept it. The emit-core of
 /// [`OpManager::flush_pending_broadcast_on_interest`], extracted as a free
 /// function so the channel-full re-stash mechanics are unit-testable against a
@@ -2555,8 +2928,8 @@ async fn flush_pending_broadcast_on_interest_on<F, Fut>(
 /// [`release_pending_op_slot_on`] / [`try_notify_node_event_on`]).
 ///
 /// Issue #4359: when the broadcast handler gives up on a never-before-seen id
-/// (no targets), it stashes the state in `pending`. The caller has already
-/// drained the stash and resolved the (current) `state` to broadcast; this
+/// (no targets), it records the contract id in `pending`. The caller has already
+/// drained the entry and resolved the (current) `state` to broadcast; this
 /// re-emits it as `BroadcastStateChange { is_retry: false, is_reemit: true }`
 /// so the now-present target receives it instead of the state staying
 /// locally-hosted only. `is_reemit` suppresses #4281 no_targets double-counting
@@ -2594,7 +2967,7 @@ fn emit_pending_broadcast_reemit_on(
         // Re-emit dropped (channel full / closed). Put the state back so a
         // later signal can retry — losing it here would re-open the
         // locally-hosted-only failure this fix closes.
-        pending.stash(*key.id(), state);
+        pending.stash(*key.id());
         tracing::debug!(
             contract = %key,
             "emit_pending_broadcast_reemit_on: re-emit dropped; re-stashed for the next signal"
@@ -2655,12 +3028,11 @@ fn notify_transaction_timeout(
 // has a `ConnectOp` to inspect.
 
 #[allow(clippy::too_many_arguments)]
-async fn garbage_cleanup_task<ER: NetEventRegister>(
+async fn garbage_cleanup_task(
     mut new_transactions: tokio::sync::mpsc::Receiver<Transaction>,
     ops: Arc<Ops>,
     live_tx_tracker: LiveTransactionTracker,
     event_loop_notifier: EventLoopNotificationsSender,
-    mut event_register: ER,
     _result_router_tx: mpsc::Sender<(Transaction, HostResult)>,
     request_router: Arc<OnceLock<Arc<RequestRouter>>>,
     contract_waiters: Arc<
@@ -2766,7 +3138,6 @@ async fn garbage_cleanup_task<ER: NetEventRegister>(
                         ops_get = 0,
                         ops_subscribe = 0,
                         ops_update = 0,
-                        ops_completed = ops_sizes.completed,
                         ops_under_progress = ops_sizes.under_progress,
                         pending_contract_fetches = pending_fetches,
                         contract_waiters = waiters_len,
@@ -2830,15 +3201,6 @@ async fn garbage_cleanup_task<ER: NetEventRegister>(
 
                 let old_missing = std::mem::take(&mut delayed);
                 for tx in old_missing {
-                    if let Some(tx) = ops.completed.remove(&tx) {
-                        if cfg!(feature = "trace-ot") {
-                            let op_type = tx.transaction_type().description();
-                            event_register.notify_of_time_out(tx, op_type, None).await;
-                        } else {
-                            _ = tx;
-                        }
-                        continue;
-                    }
                     // Every op runs on a driver and owns
                     // its own timeout reporting (via
                     // `Relay*InflightGuard` failure paths or
@@ -2849,7 +3211,6 @@ async fn garbage_cleanup_task<ER: NetEventRegister>(
                         delayed.push(tx);
                     } else {
                         ops.under_progress.remove(&tx);
-                        ops.completed.remove(&tx);
                         tracing::info!(
                             tx = %tx,
                             tx_type = ?tx.transaction_type(),
@@ -2888,15 +3249,6 @@ async fn garbage_cleanup_task<ER: NetEventRegister>(
                         ops.under_progress.remove(&tx);
                         // Fall through to normal cleanup below
                     }
-                    if let Some(tx) = ops.completed.remove(&tx) {
-                        tracing::debug!("Clean up timed out: {tx}");
-                        if cfg!(feature = "trace-ot") {
-                            let op_type = tx.transaction_type().description();
-                            event_register.notify_of_time_out(tx, op_type, None).await;
-                        } else {
-                            _ = tx;
-                        }
-                    }
                     // Same as above: every op owns its own timeout
                     // reporting; the GC sweep has nothing per-op to
                     // remove.
@@ -2933,6 +3285,33 @@ mod tests {
     use crate::node::network_bridge::EventLoopNotificationsReceiver;
     use either::Either;
     use tokio::time::{Duration, Instant, timeout};
+
+    /// ANT-2026-OZWLXLHH: `OpManager::completed` used to insert every finished
+    /// transaction into a set that nothing read and nothing removed from (the
+    /// sweep that drained it has had no sender since #4110), so a long-running
+    /// node grew by one entry per client operation, forever. A source-level
+    /// pin, because the fix is the absence of a field: no behaviour is left to
+    /// observe.
+    #[test]
+    fn completed_does_not_record_finished_transactions_in_an_unbounded_set() {
+        const SRC: &str = include_str!("op_state_manager.rs");
+        let prod = &SRC[..SRC.find("#[cfg(test)]\nmod tests {").expect("test module")];
+        let start = prod.find("pub fn completed(").expect("completed() exists");
+        let body = &prod[start..start + prod[start..].find("\n    }\n").expect("end of fn")];
+        assert!(
+            !body.contains(".insert("),
+            "completed() must not accumulate transactions: {body}"
+        );
+        // Needles are split so this test does not match itself.
+        assert!(
+            !prod.contains(&["ops.", "completed"].concat()),
+            "no production code may touch an ops.completed set"
+        );
+        assert!(
+            !prod.contains(&["completed: ", "DashSet"].concat()),
+            "Ops must not hold a completed set"
+        );
+    }
 
     /// Piece-D H2 pin (keystone step-2, #4642): the strictly-farther
     /// downstream-subscriber filter the reconcile input-builder delegates to
@@ -3336,11 +3715,19 @@ mod tests {
     /// the op_manager plus a guard box that keeps the receivers + task monitor
     /// alive for the test scope.
     async fn build_reroot_test_op_manager(id: &str) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
-        let config_args = crate::config::ConfigArgs {
+        build_reroot_test_op_manager_with_max_connections(id, None).await
+    }
+
+    async fn build_reroot_test_op_manager_with_max_connections(
+        id: &str,
+        max_connections: Option<usize>,
+    ) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
+        let mut config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
             ..Default::default()
         };
+        config_args.network_api.max_connections = max_connections;
         let node_config =
             crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
                 .await
@@ -3445,7 +3832,11 @@ mod tests {
         std::net::SocketAddr,
         Vec<crate::transport::TransportKeypair>,
     ) {
-        let (op_manager, guards) = build_reroot_test_op_manager(id).await;
+        let (op_manager, guards) = build_reroot_test_op_manager_with_max_connections(
+            id,
+            Some(count.max(crate::ring::Ring::DEFAULT_MAX_CONNECTIONS)),
+        )
+        .await;
         let self_addr: std::net::SocketAddr = "127.0.0.1:12000".parse().unwrap();
         op_manager
             .ring
@@ -4981,10 +5372,10 @@ mod tests {
         );
 
         // State must still be present (re-stashed) for a later retry.
-        let recovered = store
-            .take(key.id())
-            .expect("state must be re-stashed after a full-channel drop, not lost");
-        assert_eq!(recovered.as_ref(), state.as_ref());
+        assert!(
+            store.take(key.id()),
+            "the id must be re-stashed after a full-channel drop, not lost"
+        );
 
         drop(notifications_receiver);
         GlobalSimulationTime::clear_time();
@@ -5035,7 +5426,7 @@ mod tests {
             &key,
             || {
                 read_called.set(true);
-                std::future::ready(None)
+                std::future::ready(StateRead::NotHeld)
             },
         )
         .await;
@@ -5072,7 +5463,7 @@ mod tests {
         let key = test_contract_key(22);
         let stale = freenet_stdlib::prelude::WrappedState::new(vec![0xAA; 8]);
         let current = freenet_stdlib::prelude::WrappedState::new(vec![0xBB; 12]);
-        store.stash(*key.id(), stale.clone());
+        store.stash(*key.id());
 
         let current_for_read = current.clone();
         super::flush_pending_broadcast_on_interest_on(
@@ -5081,7 +5472,7 @@ mod tests {
             notifier.notification_channel_pending(),
             notifier.notifications_sender().capacity(),
             &key,
-            || std::future::ready(Some(current_for_read.clone())),
+            || std::future::ready(StateRead::Held(current_for_read.clone())),
         )
         .await;
 
@@ -5115,21 +5506,19 @@ mod tests {
         }
         // The stash must have been drained.
         assert!(
-            store.take(key.id()).is_none(),
+            !store.take(key.id()),
             "the stash entry must be drained by the flush"
         );
         GlobalSimulationTime::clear_time();
     }
 
-    /// Load-bearing: stashed + live read returns `None` (contract handler
-    /// unavailable / not hosted) → the re-emit must FALL BACK to the stashed
-    /// bytes rather than dropping the broadcast. This pins the None-fallback
-    /// branch of `read_current_contract_state` handling: a failed live read is
-    /// strictly no worse than re-emitting the give-up-time state. If the
-    /// fallback regressed (e.g. `?`-style early return on None), nothing would
-    /// be emitted and this fails on the recv timeout.
+    /// Load-bearing: stashed + live read returns `None` (contract no longer
+    /// held, or the handler cannot produce it) -> NOTHING is emitted and the
+    /// skip is counted. The store holds no state bytes, and a node must not
+    /// re-serve a copy it no longer hosts (hosting-invariants, invariant 1).
+    /// The entry is still drained, so the skip happens once.
     #[tokio::test]
-    async fn flush_falls_back_to_stashed_bytes_when_live_read_absent() {
+    async fn flush_skips_and_counts_when_contract_no_longer_held() {
         use crate::operations::update::pending_broadcast::PendingBroadcastStore;
 
         GlobalSimulationTime::set_time_ms(0);
@@ -5141,8 +5530,7 @@ mod tests {
 
         let store = PendingBroadcastStore::new();
         let key = test_contract_key(23);
-        let stashed = freenet_stdlib::prelude::WrappedState::new(vec![0xCC; 10]);
-        store.stash(*key.id(), stashed.clone());
+        store.stash(*key.id());
 
         super::flush_pending_broadcast_on_interest_on(
             &store,
@@ -5150,32 +5538,89 @@ mod tests {
             notifier.notification_channel_pending(),
             notifier.notifications_sender().capacity(),
             &key,
-            // Live read fails (handler unavailable / not hosted).
-            || std::future::ready(None),
+            // Live read fails (not hosted / handler unavailable).
+            || std::future::ready(StateRead::NotHeld),
         )
         .await;
 
+        match notifications_receiver.try_recv() {
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            other => panic!("a not-held contract must not be re-broadcast, got {other:?}"),
+        }
+        assert_eq!(
+            store.flush_skipped_not_held(),
+            1,
+            "the skip must be counted"
+        );
+        assert!(!store.contains(key.id()), "the entry must be drained");
+        GlobalSimulationTime::clear_time();
+    }
+
+    /// A transient read failure (timeout, queue refusal, dropped channel) must
+    /// NOT lose the deferred broadcast: nothing is emitted, the entry is put
+    /// back under its original stash time, and the failure is counted apart
+    /// from a definitive not-held skip. Removing the re-stash reopens #4359
+    /// under WASM load.
+    #[tokio::test]
+    async fn flush_restashes_on_transient_read_error() {
+        use crate::operations::update::pending_broadcast::PendingBroadcastStore;
+
+        GlobalSimulationTime::set_time_ms(0);
+        let (receiver, notifier) = event_loop_notification_channel();
+        let EventLoopNotificationsReceiver {
+            mut notifications_receiver,
+            ..
+        } = receiver;
+
+        let store = PendingBroadcastStore::new();
+        let key = test_contract_key(24);
+        store.stash(*key.id());
+
+        super::flush_pending_broadcast_on_interest_on(
+            &store,
+            notifier.notifications_sender(),
+            notifier.notification_channel_pending(),
+            notifier.notifications_sender().capacity(),
+            &key,
+            || std::future::ready(StateRead::Error),
+        )
+        .await;
+
+        match notifications_receiver.try_recv() {
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            other => panic!("a failed read must not emit, got {other:?}"),
+        }
+        assert!(
+            store.contains(key.id()),
+            "the entry must be re-stashed after a transient read failure"
+        );
+        assert_eq!(store.read_failed_restashed(), 1);
+        assert_eq!(
+            store.flush_skipped_not_held(),
+            0,
+            "a failed read is not a not-held skip"
+        );
+
+        // The next flush, with a working read, delivers it.
+        let current = freenet_stdlib::prelude::WrappedState::new(vec![0x11; 4]);
+        let current_for_read = current.clone();
+        super::flush_pending_broadcast_on_interest_on(
+            &store,
+            notifier.notifications_sender(),
+            notifier.notification_channel_pending(),
+            notifier.notifications_sender().capacity(),
+            &key,
+            || std::future::ready(StateRead::Held(current_for_read.clone())),
+        )
+        .await;
         let received = timeout(Duration::from_millis(200), notifications_receiver.recv())
             .await
-            .expect("timed out: the None live-read path must fall back to stashed bytes, not drop")
+            .expect("the re-stashed entry must be delivered by the next flush")
             .expect("notification channel closed");
-        match received {
-            Either::Right(NodeEvent::BroadcastStateChange {
-                key: observed_key,
-                new_state,
-                ..
-            }) => {
-                assert_eq!(observed_key, key);
-                assert_eq!(
-                    new_state.as_ref(),
-                    stashed.as_ref(),
-                    "must fall back to the stashed bytes when the live read returns None"
-                );
-            }
-            other @ Either::Left(_) | other @ Either::Right(_) => {
-                panic!("expected BroadcastStateChange, got {other:?}")
-            }
-        }
+        assert!(matches!(
+            received,
+            Either::Right(NodeEvent::BroadcastStateChange { .. })
+        ));
         GlobalSimulationTime::clear_time();
     }
 
@@ -5793,6 +6238,10 @@ mod tests {
         (
             "node/network_bridge/p2p_protoc/broadcast.rs",
             include_str!("network_bridge/p2p_protoc/broadcast.rs"),
+        ),
+        (
+            "operations/update/broadcast_tree.rs",
+            include_str!("../operations/update/broadcast_tree.rs"),
         ),
     ];
 
@@ -6487,6 +6936,97 @@ mod tests {
              after load_hosting_cache so restored hosted contracts serve locally and \
              rejoin anti-entropy (#4780)",
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_local_code_covers_cache_invalidation_disk_offload_and_overload() {
+        use freenet_stdlib::prelude::{
+            APIVersion, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        };
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "lookup-local-code-unit",
+                1,
+            )
+            .await;
+
+        // 1. Without contract_code_dir: handler Miss, and handler Overloaded
+        // when relay lane is saturated (exercising `queue_full_response_for`).
+        // Use a dedicated per-test own_addr (not the default 127.0.0.1:12000)
+        // + RAII SaturateGuard so parallel tests never interfere.
+        let own_addr: SocketAddr = ([127, 0, 0, 1], 29701).into();
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
+        let absent_hash = CodeHash::new([0xEE; 32]);
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                .await,
+            LocalCodeLookup::Miss
+        ));
+        {
+            let _sat = crate::operations::relay_admission::sim_overload::saturate_guard(own_addr);
+            assert!(matches!(
+                op_manager
+                    .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                    .await,
+                LocalCodeLookup::Overloaded
+            ));
+        }
+
+        // 2. Cache entry with mismatched stored hash is invalidated on lookup.
+        let valid_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let valid_code = Arc::new(ContractCode::from(valid_wasm));
+        let valid_hash = *valid_code.hash();
+        let bogus_key = CodeHash::new([0x11; 32]);
+        op_manager
+            .contract_code_cache
+            .insert(bogus_key, valid_code.clone());
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(bogus_key, crate::contract::Priority::ClientLocal)
+                .await,
+            LocalCodeLookup::Miss
+        ));
+        assert!(
+            op_manager.contract_code_cache.get(&bogus_key).is_none(),
+            "mismatched cache entry must be invalidated"
+        );
+
+        // 3. With contract_code_dir set (production RuntimePool shape): cold disk hit
+        // via spawn_blocking succeeds, populates cache, and absent hash returns Miss.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(valid_hash.encode()).with_extension("wasm");
+        let version = APIVersion::from(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            WrappedContract::new(valid_code.clone(), Parameters::from(vec![])),
+        )));
+        let versioned = valid_code
+            .to_bytes_versioned(version)
+            .expect("serialize versioned wasm");
+        std::fs::write(&path, versioned).expect("write versioned wasm");
+        op_manager.set_contract_code_dir(tmp.path().to_path_buf());
+
+        match op_manager
+            .lookup_local_code(valid_hash, crate::contract::Priority::ClientLocal)
+            .await
+        {
+            LocalCodeLookup::Hit(loaded) => assert_eq!(loaded.data(), valid_code.data()),
+            other @ (LocalCodeLookup::Miss | LocalCodeLookup::Overloaded) => {
+                panic!("expected Hit from disk offload, got {other:?}")
+            }
+        }
+        assert!(
+            op_manager.contract_code_cache.get(&valid_hash).is_some(),
+            "disk offload hit must warm contract_code_cache"
+        );
+        assert!(matches!(
+            op_manager
+                .lookup_local_code(absent_hash, crate::contract::Priority::NetworkRelay)
+                .await,
+            LocalCodeLookup::Miss
+        ));
     }
 }
 

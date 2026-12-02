@@ -242,8 +242,14 @@ and every `SimNetwork::Drop` cleared it. Under plain `cargo test` the first
 simulation to finish turned crash enforcement off for every other one, so
 crash tests could pass without the crash ever happening. The fix was to key
 the state by the network that owns it, as every other harness registry
-already was. The same family still has one open member: `ADDRESS_NETWORKS`
-is keyed by bare `SocketAddr`, and simulations share one port range (#5676).
+already was. A third member was a global keyed by something two simulations
+can share. `ADDRESS_NETWORKS` mapped each socket address to one network, last
+registration wins, and simulations derive addresses from seed and node
+locations, so concurrent simulations registered identical addresses and a node
+could bind into the other simulation's network (#5676). Keying by owner is not
+enough when the key itself collides: the address now records every network
+that registered it, and a bind resolves to the one registered from its own
+thread.
 
 Audit question for any new or changed test: *could this interact with other
 tests through global state* (a static cache, `set_global_default`, an env var,
@@ -884,16 +890,23 @@ Audit questions for any new byte budget:
 aggregate (listed in `NOT_SUMMED` with the reason). They bound one stream and
 one peer, not the node: reassembly memory across the node is at most the
 number of peers times the per-peer allowance (one budget, shared by a peer's
-UDP connection and QUIC path). The QUIC
-flow-control windows (`quic::config::connection_window_bytes`, #5940) are
-the same class of per-connection exception and are in `NOT_SUMMED`. They are
-NOT covered by the reassembly allowance: they come on top of it, the send
-window is outbound, and quinn's own per-connection state is unbounded by
-the windows. That memory (measurements of some of its terms, and a list of
-what was not measured, are in `quic/config.rs`) is not accounted in the
-aggregate and must be before QUIC is on by default. A node-wide share
-and fairness between connections are deferred to the transport redesign. Do
-not copy this shape for memory the node holds on its own initiative.
+UDP connection and QUIC path). QUIC memory is NOT covered by the reassembly
+allowance: it comes on top of it, the send window is outbound, and quinn holds
+per-connection state of its own. Since the buffer budget (#5940) a QUIC data
+path at its floor windows is charged a floor grant (`quic::budget::floor_grant`),
+part of its per-path fixed charge, and its windows grow above that from one
+node-wide budget (`quic::budget`, `quic_buffer_budget_for`, memory / 16)
+shared max-min between the paths; what does not scale with the windows is a
+fixed charge per connection (`quic::config::QUIC_CONNECTION_CHARGE_BYTES`).
+The budget holds only growth, so the node's QUIC memory is data paths x
+(fixed charge + floor grant) + budget. It is not in `declared_cache_ceiling`
+(caches keep their own half-of-memory rule): it is the transport share,
+`quic::config::quic_memory_ceiling_terms`, summed at the QUIC connection cap
+with the caches and the hosting budget in
+`declared_caches_plus_hosting_budget_leave_room_for_the_runtime`. The node's
+connection limit is lowered to that cap while it may carry QUIC data, so the
+bound holds when data is on. Do not copy the per-connection
+exception shape for memory the node holds on its own initiative.
 
 ```bash
 # Flat byte budgets, which should be rare:
@@ -1196,3 +1209,24 @@ straddle a commit.
 Audit question when touching the fan-out: *can this path send twice to one
 peer for one contract inside the receiver's budget, and does every summary it
 records come from the same read as the bytes it sent?*
+
+## A new transport whose bytes bypass the socket-layer counters
+
+Wire bytes are metered at two different layers. Sent bytes are counted at the
+socket (`record_packet_sent`, every transport). Received bytes are counted only
+after legacy symmetric decryption (`record_packet_received`). A transport that
+decrypts elsewhere (QUIC, inside quinn) is counted on send and missing on
+receive, so upload and download diverge with no error. #6301: once the QUIC
+data ramp reached 100%, the fleet upload/download ratio read 2.41.
+
+Fix shape: `recycle::PathReport::report` feeds the connection's authenticated
+stream-read byte count (`ConnRanges::read_bytes`) into
+`TransportMetrics::record_quic_received`. Do NOT use quinn's `udp_rx`: it is
+incremented before decryption, so a datagram with a live connection ID and bad
+ciphertext inflates it (#3999). The cost is a unit difference: payload only, not
+the whole datagram the sent side counts (about 4% on a bulk transfer, more for
+ack-only traffic). Never call `record_packet_received` for QUIC (double count).
+Audit question when adding a transport: *for each direction, where is it
+metered, and is it the same layer?* Pinned by
+`received_wire_bytes_count_only_authenticated_reads` (real path lifecycle, forged
+datagrams) and `a_path_report_counts_stream_reads_per_peer_on_ticks_and_cumulative_on_drop`.

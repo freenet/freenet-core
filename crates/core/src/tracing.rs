@@ -106,7 +106,7 @@ pub(crate) use event_kind::{
 };
 pub use event_kind::{
     ConnectionType, DisconnectReason, EventKind, HostingStoppedReason, InterestSyncEvent,
-    OperationFailure, PeerLifecycleEvent, TransferDirection, TransferEvent,
+    OperationFailure, PeerLifecycleEvent, TransferDirection, TransferEvent, TransferTransport,
 };
 pub(crate) use metrics_client::{
     connect_to_metrics_server, received_from_metrics_server, send_to_metrics_server,
@@ -632,6 +632,9 @@ mod get_outcome_summary_tests {
                 hop_count: Some(0),
                 elapsed_ms,
                 timestamp: 100,
+                key_location: None,
+                downstream_wait_ms: None,
+                downstream_timeout_attempts: None,
             }),
         }
     }

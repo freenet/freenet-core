@@ -44,6 +44,9 @@ pub(crate) fn rerun_if_changed_paths(manifest_dir: &Path) -> Vec<PathBuf> {
         manifest_dir.join("scripts"),
         manifest_dir.join("Cargo.toml"),
         manifest_dir.join("Cargo.lock"),
+        // Present only in a crates.io package, where it is the source of
+        // `GIT_COMMIT_HASH` and `GIT_DIRTY` (`build/vcs_info.rs`).
+        manifest_dir.join(".cargo_vcs_info.json"),
     ];
     watched.extend(git_metadata_paths(manifest_dir).unwrap_or_default());
     watched.retain(|p| p.exists());
@@ -388,6 +391,18 @@ mod tests {
             canonical(rerun_if_changed_paths(tmp.path())),
             canonical([tmp.path().join("src"), tmp.path().join("Cargo.toml")])
         );
+
+        // A crates.io package also carries `.cargo_vcs_info.json`, the source
+        // of its commit hash, so a change to it reruns the script.
+        std::fs::write(tmp.path().join(".cargo_vcs_info.json"), "{}").unwrap();
+        assert_eq!(
+            canonical(rerun_if_changed_paths(tmp.path())),
+            canonical([
+                tmp.path().join("src"),
+                tmp.path().join("Cargo.toml"),
+                tmp.path().join(".cargo_vcs_info.json"),
+            ])
+        );
     }
 
     /// The real checkout this crate is being tested from: the watched HEAD and
@@ -433,11 +448,20 @@ mod tests {
             "docs/architecture/contracts/README.md",
             "docker/freenet-node/Dockerfile",
             "docker/freenet-node/release-signing-key.der",
+            "docker/freenet-gateway/Dockerfile",
+            "docker/freenet-gateway/release-signing-key.der",
             // Shared freenet:// link-validation vectors, read only by the
             // `commands::open_link` tests.
             "crates/core/tests/data/share-link-vectors.json",
             // Throwaway TLS fixture, read only by the `util::os_trust` tests.
             "crates/core/tests/data/tls_native_roots/leaf.der",
+            // netcheck's getter spawn, read only by the `tracing::tracer`
+            // tests that pin the log env var names it sets.
+            "crates/netcheck/src/ephemeral.rs",
+            // A real built contract, read only by the
+            // `wasm_runtime::engine::{compile_limits, wasmtime_engine}` tests that
+            // check the compile limits do not refuse modules shipped in this tree.
+            "crates/fdev/resources/website_contract.wasm",
         ];
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let src = manifest_dir.join("src").canonicalize().unwrap();

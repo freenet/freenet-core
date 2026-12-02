@@ -1342,11 +1342,26 @@ fn register_transport_metrics(meter: &opentelemetry::metrics::Meter) {
 
     let _inbound_streams = meter
         .u64_observable_counter("freenet.transport.inbound_stream_limits")
-        .with_description("Inbound streams refused or evicted, by reason")
+        .with_description(
+            "Inbound streams refused or evicted, by reason; complete_charge_past_age is \
+neither: a complete stream its consumer still holds past the age limit",
+        )
         .with_callback(|observer| {
             for (outcome, count) in TRANSPORT_METRICS.cumulative_inbound_stream_outcomes() {
                 observer.observe(count, &[KeyValue::new("reason", outcome.label())]);
             }
+        })
+        .build();
+
+    let _outbound_budget = meter
+        .u64_observable_counter("freenet.get.outbound_budget_refusals")
+        .with_description(
+            "GET responses not sent because the outbound payload budget had no room, by reason",
+        )
+        .with_callback(|observer| {
+            let (source, node) = crate::node::outbound_budget::refused_totals_process();
+            observer.observe(source, &[KeyValue::new("reason", "source_cap")]);
+            observer.observe(node, &[KeyValue::new("reason", "node_cap")]);
         })
         .build();
 }
@@ -1479,6 +1494,14 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
                 observer.observe(
                     status.bootstrap_transient_expired,
                     &[KeyValue::new("event", "transient_expired")],
+                );
+                observer.observe(
+                    status.bootstrap_transient_source_refusals,
+                    &[KeyValue::new("event", "transient_source_refused")],
+                );
+                observer.observe(
+                    status.bootstrap_transient_evictions,
+                    &[KeyValue::new("event", "transient_evicted")],
                 );
                 observer.observe(
                     status.bootstrap_promoted_to_ring,
@@ -1728,6 +1751,27 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
                     ring.updates_capacity_dropped,
                     &[KeyValue::new("result", "capacity_dropped")],
                 );
+                observer.observe(
+                    ring.updates_merge_budget_dropped,
+                    &[KeyValue::new("result", "merge_budget_dropped")],
+                );
+                observer.observe(
+                    ring.updates_merge_budget_unmetered,
+                    &[KeyValue::new("result", "merge_budget_unmetered")],
+                );
+            }
+        })
+        .build();
+
+    let _broken = meter
+        .u64_observable_counter("freenet.contract.broken_invariant.detections")
+        .with_description(
+            "Broken-invariant detections that started, restarted or escalated a flag. \
+             Diagnostic only: a flag does not change how the contract is handled.",
+        )
+        .with_callback(move |observer| {
+            if let Some(ring) = (sources.ring_stats)() {
+                observer.observe(ring.broken_invariant_detections, &[]);
             }
         })
         .build();
@@ -2018,6 +2062,8 @@ mod tests {
                 bootstrap_connect_attempts_before_first_connection: 3,
                 bootstrap_transient_registered: 10,
                 bootstrap_transient_expired: 9,
+                bootstrap_transient_source_refusals: 6,
+                bootstrap_transient_evictions: 8,
                 bootstrap_promoted_to_ring: 1,
                 bootstrap_startup_rounds_connect_issued_gateway: 4,
                 bootstrap_startup_rounds_connect_issued_routed: 5,
@@ -3020,6 +3066,7 @@ mod tests {
             "freenet.transport.transfers",
             "freenet.transport.nat_traversal",
             "freenet.transport.inbound_stream_limits",
+            "freenet.get.outbound_budget_refusals",
             "freenet.contract.queue.depth",
             "freenet.contract.queue.depth.high_water",
             "freenet.contract.queue.rejected",
@@ -3035,6 +3082,7 @@ mod tests {
             "freenet.ring.lattice.neighbor.distance",
             "freenet.ring.lattice.probes",
             "freenet.contract.updates",
+            "freenet.contract.broken_invariant.detections",
             // Bootstrap-acceptance-churn instrumentation (#4787).
             "freenet.bootstrap.churn",
             "freenet.bootstrap.time_to_min_connections_seconds",
@@ -3128,6 +3176,14 @@ mod tests {
                 "freenet.transport.inbound_stream_limits",
                 "reason=evicted_age",
             ),
+            (
+                "freenet.transport.inbound_stream_limits",
+                "reason=stream_id_on_both_paths",
+            ),
+            (
+                "freenet.transport.inbound_stream_limits",
+                "reason=complete_charge_past_age",
+            ),
             // Every `HostingReason::as_str` value: its own rustdoc calls these
             // a metrics contract where renaming one empties a panel.
             ("freenet.node.contracts.hosted", "reason=local_client"),
@@ -3164,6 +3220,8 @@ mod tests {
             ("freenet.ring.lattice.probes", "result=improvement"),
             ("freenet.bootstrap.churn", "event=transient_registered"),
             ("freenet.bootstrap.churn", "event=transient_expired"),
+            ("freenet.bootstrap.churn", "event=transient_source_refused"),
+            ("freenet.bootstrap.churn", "event=transient_evicted"),
             ("freenet.bootstrap.churn", "event=promoted_to_ring"),
             (
                 "freenet.bootstrap.startup_rounds",
@@ -3181,6 +3239,8 @@ mod tests {
             ("freenet.contract.updates", "result=accepted"),
             ("freenet.contract.updates", "result=rate_limited"),
             ("freenet.contract.updates", "result=capacity_dropped"),
+            ("freenet.contract.updates", "result=merge_budget_dropped"),
+            ("freenet.contract.updates", "result=merge_budget_unmetered"),
         ] {
             assert!(
                 attributes_of(name).iter().any(|a| a == attribute),

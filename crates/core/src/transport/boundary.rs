@@ -88,35 +88,98 @@ use super::{TransportError, TransportPublicKey};
 /// ([`StreamId::next_transport_internal`]). The UDP transport relies on that
 /// split to route a stream (see [`StreamId::is_caller_named`]).
 ///
-/// The split is a convention, not a guarantee: both allocators share one
-/// per-thread counter, so once it passes 2^31 an internal id also has the top
-/// bit, and each thread's 100,000-id block overlaps the next thread's after
-/// 100,000 allocations. Receivers key streams by (peer, id), so a collision
-/// needs both within one connection's live streams.
+/// Both allocators share one counter (the thread's or the process's, see
+/// below) that lives in the low 31 bits ([`COUNTER_MASK`]); the top bit is
+/// set or cleared by the allocator, never by the counter. It used to be a
+/// plain per-thread `u32` starting at `thread_index *
+/// 100_000`, and `thread_index` grows by one for every thread that ever
+/// allocates, so a node creating a few threads a minute (tokio's blocking pool
+/// and `block_in_place` replacements) passed index 21,475 after a few days of
+/// uptime. From then on every transport-internal id carried the top bit, the
+/// receiver routed it as a caller-named operations stream that nothing claims,
+/// and every oversized message the node sent was silently dropped (#6143).
+///
+/// Where the counter lives depends on the thread (#6270). A node's own
+/// threads share ONE process-wide counter, so no two streams it sends carry
+/// the same id until 2^31 have been allocated. A per-thread counter starting
+/// at the thread's 100,000-id block let a long-lived worker run into a newer
+/// thread's block, and two streams on one connection could then share an id:
+/// the receiver drops the second as already completed. A simulation thread
+/// (one with a [`GlobalRng`] seed) and a test that calls
+/// [`StreamId::reset_counter`] keep a per-thread block instead. A thread
+/// enters block mode at its first allocation while seeded, or at a reset, and
+/// stays in it for its life (clearing the seed does not end it); an unseeded
+/// thread that has not reset uses the process counter. A simulation's ids are
+/// deterministic when its thread resets the counter after seeding, as
+/// `setup_deterministic_state` does. The process counter starts at 2^30,
+/// above the block every seeded thread uses (seeding pins the thread index to
+/// 0), so a seeded and an unseeded thread in one test process do not hand out
+/// the same ids either.
+///
+/// [`GlobalRng`]: crate::config::GlobalRng
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(transparent)]
 #[serde(transparent)]
 pub struct StreamId(pub(in crate::transport) u32);
 
-/// Each thread's counter starts at its own block, so ids from parallel
-/// simulation threads start apart (they overlap after `STREAM_ID_BLOCK`
-/// allocations on one thread).
+/// A deterministic thread's counter starts at its thread index's block.
+/// Seeding pins the thread index to 0, so every seeded thread starts at 0;
+/// threads that reset the counter without a seed start apart and overlap
+/// after `STREAM_ID_BLOCK` allocations on one thread.
 const STREAM_ID_BLOCK: u32 = 100_000;
 
 /// Top bit of ids from [`StreamId::next`].
 const CALLER_NAMED_BIT: u32 = 0x8000_0000;
 
+/// The bits the shared counter may occupy. Keeping the counter below the top
+/// bit is what makes [`StreamId::is_caller_named`] reliable: the bit is only
+/// ever set by [`StreamId::next`].
+const COUNTER_MASK: u32 = !CALLER_NAMED_BIT;
+
+/// Where a deterministic thread `idx`'s counter starts: its block, wrapped
+/// into the 31-bit counter space. Identical to the old `idx * 100_000` for
+/// every index below 21,475, so simulation ids are unchanged.
+fn block_start(idx: u64) -> u32 {
+    (idx.wrapping_mul(u64::from(STREAM_ID_BLOCK)) & u64::from(COUNTER_MASK)) as u32
+}
+
 thread_local! {
-    static STREAM_ID_COUNTER: std::cell::Cell<u32> = {
-        let idx = crate::config::GlobalRng::thread_index();
-        std::cell::Cell::new((idx as u32) * STREAM_ID_BLOCK)
-    };
+    /// `Some` when this thread allocates from its own deterministic block (a
+    /// seeded simulation thread, or a test that reset the counter); `None`
+    /// when it draws from [`PROCESS_STREAM_COUNTER`].
+    static STREAM_ID_COUNTER: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The counter every unseeded thread of this process draws from, read
+/// through [`process_counter_id`]. It starts at 2^30, above every block a
+/// simulation uses (a seeded thread starts at 0 and would need 2^30
+/// allocations to get there).
+static PROCESS_STREAM_COUNTER: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1 << 30);
+
+/// The id for a raw value of [`PROCESS_STREAM_COUNTER`]: its low 31 bits, so
+/// the counter wraps after 2^31 allocations without reaching the
+/// caller-named bit (the u32 wraps at 2^32, a multiple of 2^31, so the
+/// sequence stays continuous).
+fn process_counter_id(raw: u32) -> u32 {
+    raw & COUNTER_MASK
 }
 
 fn next_stream_counter() -> u32 {
     STREAM_ID_COUNTER.with(|c| {
-        let v = c.get();
-        c.set(v + 1);
+        let v = match c.get() {
+            Some(v) => v,
+            None if crate::config::GlobalRng::is_seeded() => {
+                block_start(crate::config::GlobalRng::thread_index())
+            }
+            None => {
+                return process_counter_id(
+                    PROCESS_STREAM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                );
+            }
+        };
+        c.set(Some(v.wrapping_add(1) & COUNTER_MASK));
         v
     })
 }
@@ -129,11 +192,12 @@ impl StreamId {
     }
 
     /// A fresh id for a stream a transport opens for its own purposes (the
-    /// UDP transport's oversized messages). Distinct from ids from
-    /// [`Self::next`] until the shared counter passes 2^31 (see the type
-    /// docs).
+    /// UDP transport's oversized messages). It never has the top bit, so it
+    /// is always distinct from ids from [`Self::next`]. The counter is
+    /// already kept below the bit; the mask here keeps that true at the one
+    /// place receivers depend on it, whatever the counter does.
     pub(crate) fn next_transport_internal() -> Self {
-        Self(next_stream_counter())
+        Self(next_stream_counter() & COUNTER_MASK)
     }
 
     /// Whether this id came from [`Self::next`]: a stream named by the
@@ -144,9 +208,22 @@ impl StreamId {
 
     /// Reset the stream ID counter to initial state for this thread.
     /// Thread-local, so safe for parallel test execution.
+    ///
+    /// The thread then allocates from its own deterministic block, starting
+    /// at its thread index's block, instead of the process-wide counter, for
+    /// the rest of its life. For simulations and tests only: on a node's own
+    /// thread it would bring back the per-thread blocks whose overlap #6270
+    /// fixed.
     pub fn reset_counter() {
         let idx = crate::config::GlobalRng::thread_index();
-        STREAM_ID_COUNTER.with(|c| c.set((idx as u32) * STREAM_ID_BLOCK));
+        STREAM_ID_COUNTER.with(|c| c.set(Some(block_start(idx))));
+    }
+
+    /// Put this thread's counter where thread `idx` would start, so a test can
+    /// allocate as the thread of a node that has been up for days.
+    #[cfg(test)]
+    pub(crate) fn reset_counter_as_thread(idx: u64) {
+        STREAM_ID_COUNTER.with(|c| c.set(Some(block_start(idx))));
     }
 }
 
@@ -196,12 +273,35 @@ pub(crate) enum StreamSendOutcome {
     /// NOT after a receiver ACK — this path has no end-to-end delivery
     /// acknowledgement. It is the strongest "the send actually happened" signal
     /// the broadcast queue can observe, as distinct from the message being
-    /// dropped before/while transmitting.
+    /// dropped before/while transmitting. On a QUIC path this is a stream the
+    /// peer acknowledged whole; one whose acknowledgement did not come back is
+    /// `Dropped`, though it is not sent again.
     Delivered,
     /// The stream fragment was dropped before/while transferring (channel
     /// closed, congestion timeout, no connection, transport send error). The
     /// permit is released but the message was NOT delivered.
     Dropped,
+    /// Not delivered: the stream was failed because its next fragment could
+    /// not be sent within the node-wide egress deadline. A `Dropped` with a
+    /// named cause, kept apart so the node can attribute these abandons to a
+    /// contract (#6143); the transport logs them per stream at debug only.
+    EgressAbandoned,
+}
+
+/// How the transport carried one message given to
+/// [`PeerConnectionApi::send_bytes_observed`] (#6143).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservedSend {
+    /// One packet on the UDP session. It is retransmitted until acknowledged
+    /// or abandoned, but nothing reports which, so its fate is not observed.
+    Short,
+    /// A stream on the UDP session. The `completion_tx` handed in reports its
+    /// fate: `Delivered` once the last fragment leaves the sender (NOT a
+    /// receiver acknowledgement), otherwise a drop.
+    Stream,
+    /// A path that reports no per-message fate: the QUIC data path, or an
+    /// implementation that does not observe. `completion_tx` is dropped.
+    Unobserved,
 }
 
 /// Everything the node holds of an open transport.
@@ -215,6 +315,16 @@ pub(crate) struct TransportHandle {
     /// Resolves when the transport's listener stops. The node treats that as
     /// fatal.
     pub(crate) listener: ListenerLiveness,
+    /// Whether the transport built a QUIC endpoint (`transport-quic` on and
+    /// the endpoint bound). Only then does the node give a connection's
+    /// transport its peer key, which only a QUIC upgrade reads.
+    pub(crate) quic_endpoint: bool,
+    /// This node's QUIC endpoint, as it goes up and down: what decides
+    /// whether the node can set up a QUIC-native connection now.
+    pub(crate) quic_availability: super::quic::QuicAvailabilityWatch,
+    /// Shared live-reconfigurable egress cap attached to this transport's
+    /// socket, if any.
+    pub(crate) egress_cap: Option<Arc<super::EgressCap>>,
 }
 
 /// Registers peers the node expects to connect in, so the transport accepts
@@ -238,7 +348,33 @@ pub(crate) enum ListenerExit {
     Panicked(String),
     /// It was cancelled; the message is the join error's text.
     Cancelled(String),
+    /// The listener is still running, but this gateway's QUIC endpoint died
+    /// and the node is set to exit for its supervisor to restart it
+    /// (`quic::liveness::gateway_quic_restarts`).
+    QuicEndpointDown,
+    /// The listener is still running, but this gateway started with QUIC
+    /// kept off by the crash-loop breaker and the cooldown has ended: the
+    /// node exits for its supervisor to restart it with QUIC on.
+    QuicCooldownEnded,
 }
+
+/// The error that ends the event loop when a gateway exits on purpose for
+/// its supervisor to restart it with a working QUIC endpoint
+/// ([`ListenerExit::QuicEndpointDown`], [`ListenerExit::QuicCooldownEnded`]).
+/// The node's fatal-listener path recognises it, so the exit is logged as
+/// the planned restart it is.
+#[derive(Debug)]
+pub(crate) struct GatewayQuicRestart {
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for GatewayQuicRestart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "gateway restart for QUIC: {}", self.reason)
+    }
+}
+
+impl std::error::Error for GatewayQuicRestart {}
 
 impl ListenerExit {
     /// Classify a listener task's join result.
@@ -294,7 +430,26 @@ pub(crate) trait OutboundConnector: Send + Sync {
         remote_addr: SocketAddr,
         origin: super::NatAttemptOrigin,
     ) -> std::pin::Pin<Box<dyn Future<Output = PendingConnection> + Send + '_>>;
+
+    /// Set up a QUIC-native connection to `dial`'s peer, with no UDP session
+    /// under it (#5940). One stage: the future ends when the connection has
+    /// finished its Hello exchange or the setup failed, within the setup's own
+    /// window (`quic::native::setup`), so no outer timeout is needed. A
+    /// transport with no QUIC upgrades hub answers
+    /// `NativeSetupOutcome::Unavailable`. Every end is counted as
+    /// `connect_native_setup_<label>`.
+    fn connect_native(&self, dial: super::NativeDial) -> NativeConnectFuture<'_>;
 }
+
+/// What [`OutboundConnector::connect_native`] returns: the connection, or
+/// how the setup ended without one.
+pub(crate) type NativeConnectFuture<'a> = std::pin::Pin<
+    Box<
+        dyn Future<Output = Result<Box<dyn PeerConnectionApi>, super::NativeSetupOutcome>>
+            + Send
+            + 'a,
+    >,
+>;
 
 /// Why a connection's `recv` ended it, as reported by
 /// [`PeerConnectionApi::close_reason`].
@@ -305,6 +460,59 @@ pub(crate) enum CloseReason {
     /// The peer had more refused inbound streams outstanding than are
     /// remembered.
     InboundStreamRefusals,
+    /// A QUIC-native connection's path ended, for the reason given.
+    QuicPath(QuicPathEnd),
+}
+
+/// Why a QUIC-native connection's path ended, other than the idle timeout
+/// ([`CloseReason::IdleTimeout`]). A cause this node closed for is recorded
+/// where it closed (`QuicCloser::close_for`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuicPathEnd {
+    /// This node's sends kept timing out with nothing acknowledged (the
+    /// path's stall count).
+    Stalled,
+    /// The peer acknowledged none of this node's packets while it kept
+    /// sending, or stopped acknowledging data (the acknowledgement watch).
+    NotAcknowledging,
+    /// This node reset more sends on the connection than it remembers
+    /// (`recycle::SEND_ABORT_LIMIT`).
+    SendAborts,
+    /// The peer held more of this node's buffer budget than it allows.
+    PeerOverBudget,
+    /// The peer sent data on a path that refuses it.
+    RefusedData,
+    /// The peer refused this node's data (`NOT_ACCEPTING_DATA`) on a path that
+    /// has no UDP session to send it on instead.
+    PeerRefusedData,
+    /// The path's receive task panicked.
+    ReceiveTaskPanicked,
+    /// The peer closed the connection.
+    ClosedByPeer,
+    /// This node closed it for another reason (its connection was dropped).
+    ClosedLocally,
+    /// The connection was lost: a reset, a transport error, or an end quinn
+    /// reports in any other way.
+    Lost,
+}
+
+impl QuicPathEnd {
+    /// The disconnect label. None contains "timeout", "limit", "pruned" or
+    /// "unresponsive", which `DisconnectReason` parses as other reasons.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Stalled => "quic_path_stalled",
+            Self::NotAcknowledging => "quic_peer_not_acknowledging",
+            Self::SendAborts => "quic_send_aborts",
+            Self::PeerOverBudget => "quic_peer_over_budget",
+            Self::RefusedData => "quic_refused_data",
+            Self::PeerRefusedData => "quic_peer_refused_data",
+            Self::ReceiveTaskPanicked => "quic_receive_task_panicked",
+            Self::ClosedByPeer => "quic_closed_by_peer",
+            Self::ClosedLocally => "quic_closed_locally",
+            Self::Lost => "quic_connection_lost",
+        }
+    }
 }
 
 /// An inbound stream, as the layers above the transport see it: claimed from
@@ -347,6 +555,22 @@ impl IncomingStream {
         self.0.total_fragments()
     }
 
+    /// The longest gap between two pieces of this stream a consumer should
+    /// wait before it gives up: `STREAM_INACTIVITY_TIMEOUT` (5 s) when the
+    /// UDP transport fills it, and `streaming::quic_fragment_gap` of the
+    /// path when a QUIC path does (24 round trips, at least 5 s, at most the
+    /// reader's idle limit). [`Self::assemble`] applies it already; a
+    /// consumer of [`Self::chunks`] brings its own timer, and uses this only
+    /// if what it forwards to allows the same (the UDP pipe keeps 5 s).
+    pub(crate) fn fragment_gap_limit(&self) -> std::time::Duration {
+        self.0.fragment_gap_limit()
+    }
+
+    /// Whether a QUIC path fills this stream, not the UDP transport.
+    pub(crate) fn is_quic_fed(&self) -> bool {
+        self.0.is_quic_fed()
+    }
+
     /// Abandon the stream: anyone waiting on it gets `StreamError::Cancelled`.
     pub(crate) fn cancel(&self) {
         self.0.cancel()
@@ -386,8 +610,12 @@ impl IncomingStream {
 ///
 /// - It yields `Err` once, if the stream is cancelled or fails, and then ends.
 /// - It has **no inactivity timer**: if the sender stalls, it waits forever.
-///   A consumer must bring its own timeout (the UDP pipe uses
-///   `STREAM_INACTIVITY_TIMEOUT`).
+///   A consumer must bring its own timeout. One that forwards to a QUIC path
+///   uses [`IncomingStream::fragment_gap_limit`] (the source path's gap for a
+///   stream a QUIC path fills, taken when the pipe starts), but no longer than
+///   an estimate of the gap that path's receiver allows (`QuicPath::receiver_gap`); one that
+///   forwards over UDP (the UDP pipe) keeps 5 s, the gap its UDP receiver
+///   allows.
 /// - Under UDP it ends cleanly only once every declared byte was yielded: a
 ///   sender that filled every fragment slot short gets an `Err` instead
 ///   (#5445). A consumer should still count bytes against
@@ -423,16 +651,14 @@ impl futures::Stream for IncomingChunks {
 /// [`IncomingStream`]s that are the same stream (clones or forks) both match
 /// its identity; any other stream does not.
 ///
-/// The representation is private: today it is a weak reference to the UDP
-/// transport's reassembly buffer.
+/// The representation is private: today it is a weak reference to the
+/// reassembly buffer, which both paths fill.
 #[derive(Clone, Debug)]
 pub struct StreamIdentity(std::sync::Weak<LockFreeStreamBuffer>);
 
 impl StreamIdentity {
-    /// The identity of the UDP stream reassembled into `buffer`.
-    pub(in crate::transport) fn from_udp_buffer(
-        buffer: std::sync::Weak<LockFreeStreamBuffer>,
-    ) -> Self {
+    /// The identity of the stream reassembled into `buffer`.
+    pub(in crate::transport) fn from_buffer(buffer: std::sync::Weak<LockFreeStreamBuffer>) -> Self {
         Self(buffer)
     }
 }
@@ -442,6 +668,14 @@ impl From<StreamHandle> for IncomingStream {
         Self(handle)
     }
 }
+
+/// Callback invoked once when an operations-level stream transfer finishes with
+/// acknowledged delivery at the transport layer, carrying the actual
+/// `bytes_transferred` (post-zstd wire bytes on QUIC `send_stream`, actual
+/// forwarded bytes on QUIC `pipe_stream` and UDP). Never called when the stream
+/// fails, is dropped, stalls, or ends `MaybeDelivered` without peer
+/// acknowledgement (#6171).
+pub(crate) type StreamDeliveryCallback = Box<dyn FnOnce(u64) + Send>;
 
 /// Observer of an outbound stream's progress, passed into
 /// [`PeerConnectionApi::send_stream_data`] and
@@ -487,6 +721,55 @@ pub(crate) trait InboundStreamRegistry: Send + Sync {
     );
 }
 
+/// When a connection last received an authenticated packet, on its UDP session
+/// or on its active QUIC path, readable from outside the task that owns the
+/// connection. Cheap to clone; every clone reads the same stamp.
+#[derive(Clone)]
+pub(crate) struct ReceiptStamp {
+    last_nanos: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    quic_last_nanos: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    now_nanos: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl ReceiptStamp {
+    /// `last_nanos` and `quic_last_nanos` are the times of the last
+    /// authenticated receipt on each side, and `now_nanos` reads the clock
+    /// both were stamped with. `quic_last_nanos` is 0 until a path has been active; it then keeps its last
+    /// write when the path ends, and ages out against `now_nanos`.
+    pub(crate) fn new(
+        last_nanos: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        quic_last_nanos: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        now_nanos: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        Self {
+            last_nanos,
+            quic_last_nanos,
+            now_nanos,
+        }
+    }
+
+    /// Time since the connection last received an authenticated packet, on
+    /// either side.
+    pub(crate) fn since_last_receipt(&self) -> std::time::Duration {
+        let last = self
+            .last_nanos
+            .load(std::sync::atomic::Ordering::Acquire)
+            .max(
+                self.quic_last_nanos
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+        std::time::Duration::from_nanos((self.now_nanos)().saturating_sub(last))
+    }
+}
+
+impl std::fmt::Debug for ReceiptStamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiptStamp")
+            .field("since_last_receipt", &self.since_last_receipt())
+            .finish()
+    }
+}
+
 /// Type-erased interface for peer connections.
 ///
 /// This trait provides the minimal interface needed by `peer_connection_listener`
@@ -503,6 +786,14 @@ pub(crate) trait PeerConnectionApi: Send {
     /// path whose `AckConnection` carries no version). Callers must treat
     /// `None` as "unsupported" when gating version-dependent message types.
     fn remote_version(&self) -> Option<(u8, u8, u16)>;
+
+    /// When this connection last received an authenticated packet (any
+    /// packet that decrypted under the session key, keepalives included, or
+    /// frames on its active QUIC path, within a tick of the path's watch).
+    /// `None` when the connection does not track it, as for test doubles.
+    fn receipt_stamp(&self) -> Option<ReceiptStamp> {
+        None
+    }
 
     /// Why `recv` ended this connection, when the transport knows. Read
     /// after `recv` returns an error, to label the disconnect in telemetry.
@@ -528,6 +819,23 @@ pub(crate) trait PeerConnectionApi: Send {
         data: Vec<u8>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>>;
 
+    /// [`Self::send_bytes`], also saying how the message was carried and, for
+    /// a stream, reporting its fate on `completion_tx`. The bytes on the wire
+    /// are the same as `send_bytes` would send. Used to attribute UPDATE
+    /// broadcast losses below the bridge to their contract (#6143).
+    ///
+    /// The default sends with `send_bytes` and observes nothing.
+    fn send_bytes_observed(
+        &mut self,
+        data: Vec<u8>,
+        completion_tx: tokio::sync::oneshot::Sender<StreamSendOutcome>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ObservedSend, TransportError>> + Send + '_>>
+    {
+        drop(completion_tx);
+        let send = self.send_bytes(data);
+        Box::pin(async move { send.await.map(|()| ObservedSend::Unobserved) })
+    }
+
     /// Receives raw bytes from the remote peer.
     ///
     /// Returns one message's bytes, exactly as the remote passed them to
@@ -547,6 +855,22 @@ pub(crate) trait PeerConnectionApi: Send {
     /// This should be called by the node layer after connection establishment,
     /// before any messages are processed.
     fn set_inbound_stream_registry(&mut self, registry: std::sync::Arc<dyn InboundStreamRegistry>);
+
+    /// The key a gateway's admitted native joiner proved in its handshake
+    /// (#5940, phase B), which the node binds the connection to. `None` for
+    /// any other connection.
+    fn native_joiner_key(&self) -> Option<TransportPublicKey> {
+        None
+    }
+
+    /// Records the peer key the node promoted this connection into the ring
+    /// under. The node calls it at promotion, when the transport has a QUIC
+    /// endpoint, with the key the node bound to the connection
+    /// (`identity::bind`), never a key from an upgrade message. A transport
+    /// that already holds a different key (the one it dialled, or one given
+    /// earlier) keeps it, refuses this one and counts the refusal. A QUIC
+    /// upgrade of the connection authenticates the peer against the held key.
+    fn set_peer_identity(&mut self, key: TransportPublicKey);
 
     /// Sends raw stream data to the remote peer as the stream `stream_id`
     /// (from [`StreamId::next`]), which the transport delivers with the
@@ -568,6 +892,22 @@ pub(crate) trait PeerConnectionApi: Send {
         progress: Option<std::sync::Arc<dyn StreamProgressObserver>>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>>;
 
+    /// Like [`Self::send_stream_data`], plus a delivery callback invoked once
+    /// when the stream transfer finishes cleanly at the transport layer with
+    /// `TransferStats::bytes_transferred` (#6171). The default delegates to
+    /// [`Self::send_stream_data`] (dropping the callback) for test mocks.
+    fn send_stream_data_with_delivery(
+        &mut self,
+        stream_id: StreamId,
+        data: bytes::Bytes,
+        metadata: Option<bytes::Bytes>,
+        completion_tx: Option<tokio::sync::oneshot::Sender<StreamSendOutcome>>,
+        progress: Option<std::sync::Arc<dyn StreamProgressObserver>>,
+        _on_delivered: Option<StreamDeliveryCallback>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+        self.send_stream_data(stream_id, data, metadata, completion_tx, progress)
+    }
+
     /// Pipes an inbound stream to the remote peer, forwarding its data as it
     /// arrives.
     ///
@@ -584,21 +924,36 @@ pub(crate) trait PeerConnectionApi: Send {
         metadata: Option<bytes::Bytes>,
         progress: Option<std::sync::Arc<dyn StreamProgressObserver>>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>>;
+
+    /// Like [`Self::pipe_stream_data`], plus a delivery callback invoked once
+    /// when the piped stream transfer finishes cleanly at the transport layer
+    /// with `TransferStats::bytes_transferred` (#6171). The default delegates
+    /// to [`Self::pipe_stream_data`] (dropping the callback) for test mocks.
+    fn pipe_stream_data_with_delivery(
+        &mut self,
+        outbound_stream_id: StreamId,
+        inbound_handle: IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<std::sync::Arc<dyn StreamProgressObserver>>,
+        _on_delivered: Option<StreamDeliveryCallback>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + '_>> {
+        self.pipe_stream_data(outbound_stream_id, inbound_handle, metadata, progress)
+    }
 }
 
 #[cfg(test)]
 mod stream_id_tests {
     use super::StreamId;
 
-    /// The values are part of the wire protocol with existing peers: the two
-    /// allocators share one per-thread counter starting at the thread's
-    /// block, ids from `next` carry the top bit, and transport-internal ids
-    /// do not. These are exactly the values `next_operations` and `next`
-    /// produced before `StreamId` moved into the boundary.
+    /// The values are part of the wire protocol with existing peers: after
+    /// `reset_counter` the two allocators share the thread's counter starting
+    /// at its block, ids from `next` carry the top bit, and transport-internal
+    /// ids do not. These are exactly the values a simulation thread got
+    /// before `StreamId` moved into the boundary.
     #[test]
     fn stream_id_values_are_unchanged() {
         StreamId::reset_counter();
-        let base = (crate::config::GlobalRng::thread_index() as u32) * 100_000;
+        let base = super::block_start(crate::config::GlobalRng::thread_index());
         let internal = StreamId::next_transport_internal();
         let named = StreamId::next();
         let internal_again = StreamId::next_transport_internal();
@@ -608,6 +963,145 @@ mod stream_id_tests {
         assert!(named.is_caller_named());
         assert!(!internal.is_caller_named());
         assert!(!internal_again.is_caller_named());
+    }
+
+    /// #6143: a node's thread indices keep growing for its whole uptime, and
+    /// from index 21,475 on, `idx * 100_000` reaches the top bit. Every thread
+    /// must still hand out transport-internal ids WITHOUT it, and caller-named
+    /// ids WITH it, including across the counter wrapping. Index 24,160 is the
+    /// one Ian's laptop was allocating from on 2026-11-13, read back from its
+    /// logged stream ids.
+    #[test]
+    fn transport_internal_ids_never_carry_the_caller_named_bit() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                StreamId::reset_counter();
+            }
+        }
+        let _reset = Reset;
+        for idx in [
+            0u64,
+            21_474,
+            21_475,
+            24_160,
+            42_949,
+            42_950,
+            64_425,
+            1 << 40,
+        ] {
+            StreamId::reset_counter_as_thread(idx);
+            for _ in 0..3 {
+                let internal = StreamId::next_transport_internal();
+                let named = StreamId::next();
+                assert!(!internal.is_caller_named(), "idx {idx}: {internal:?}");
+                assert!(named.is_caller_named(), "idx {idx}: {named:?}");
+            }
+        }
+        // The counter wraps inside the 31-bit space instead of into the bit.
+        super::STREAM_ID_COUNTER.with(|c| c.set(Some(super::COUNTER_MASK)));
+        assert_eq!(StreamId::next_transport_internal().0, super::COUNTER_MASK);
+        assert_eq!(
+            super::STREAM_ID_COUNTER.with(|c| c.get()),
+            Some(0),
+            "wrapped to 0"
+        );
+        assert!(!StreamId::next_transport_internal().is_caller_named());
+        // The allocator clears the bit itself, even from a counter that holds it.
+        super::STREAM_ID_COUNTER.with(|c| c.set(Some(0x8000_0005)));
+        assert_eq!(StreamId::next_transport_internal().0, 5);
+    }
+
+    /// Every thread index below 21,475 keeps the block start it always had,
+    /// `idx * 100_000`, so simulation ids are unchanged.
+    #[test]
+    fn block_starts_below_the_old_overflow_are_unchanged() {
+        for idx in 0u64..21_475 {
+            assert_eq!(super::block_start(idx), idx as u32 * 100_000, "idx {idx}");
+        }
+    }
+
+    /// A seeded (simulation) thread still allocates from its own block, so
+    /// its ids are deterministic, and past index 21,475 that block stays
+    /// below the caller-named bit (#6143).
+    #[test]
+    fn a_seeded_thread_with_a_high_index_allocates_from_its_block() {
+        std::thread::spawn(|| {
+            crate::config::GlobalRng::set_seed(7);
+            crate::config::GlobalRng::pin_thread_index_for_test(24_160);
+            let first = StreamId::next_transport_internal();
+            let second = StreamId::next();
+            crate::config::GlobalRng::clear_seed();
+            assert!(!first.is_caller_named(), "{first:?}");
+            assert_eq!(first.0, super::block_start(24_160));
+            assert_eq!(second.0, (super::block_start(24_160) + 1) | 0x8000_0000);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// #6270: a node's own threads share one counter, so two threads never
+    /// hand out the same id. Per-thread blocks did: thread 21,475's block
+    /// starts 16,352 ids into thread 0's, so once thread 0 had allocated that
+    /// many, the next id from thread 21,475 was one thread 0 had already
+    /// used, and two streams on one connection could share it.
+    #[test]
+    fn unseeded_threads_never_hand_out_the_same_id() {
+        let first = std::thread::spawn(|| {
+            crate::config::GlobalRng::pin_thread_index_for_test(0);
+            (0..=16_353)
+                .map(|_| StreamId::next_transport_internal().0)
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .join()
+        .unwrap();
+        let later = std::thread::spawn(|| {
+            crate::config::GlobalRng::pin_thread_index_for_test(21_475);
+            let internal = StreamId::next_transport_internal();
+            let named = StreamId::next();
+            (internal, named)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(first.len(), 16_354, "thread 0 repeated an id");
+        assert!(!later.0.is_caller_named() && later.1.is_caller_named());
+        assert!(!first.contains(&later.0.0), "{:?} reused", later.0);
+        assert!(
+            !first.contains(&(later.1.0 & super::COUNTER_MASK)),
+            "{:?} reused",
+            later.1
+        );
+    }
+
+    /// An unseeded thread draws from the process counter, which starts at
+    /// 2^30, and a seeded one from block 0, so the two cannot meet in a test
+    /// process (one never allocates 2^30 ids).
+    #[test]
+    fn unseeded_and_seeded_threads_allocate_from_separate_ranges() {
+        let unseeded = std::thread::spawn(StreamId::next_transport_internal)
+            .join()
+            .unwrap();
+        assert!(unseeded.0 >= 1 << 30, "{unseeded:?}");
+        let seeded = std::thread::spawn(|| {
+            crate::config::GlobalRng::set_seed(5);
+            let id = StreamId::next_transport_internal();
+            crate::config::GlobalRng::clear_seed();
+            id
+        })
+        .join()
+        .unwrap();
+        assert_eq!(seeded.0, 0);
+    }
+
+    /// The process counter yields its low 31 bits, so it wraps from
+    /// 2^31 - 1 back to 0 without ever reaching the caller-named bit.
+    #[test]
+    fn the_process_counter_wraps_below_the_caller_named_bit() {
+        assert_eq!(super::process_counter_id(0), 0);
+        assert_eq!(super::process_counter_id(1 << 30), 1 << 30);
+        assert_eq!(super::process_counter_id(0x7FFF_FFFF), 0x7FFF_FFFF);
+        assert_eq!(super::process_counter_id(0x8000_0000), 0);
+        assert_eq!(super::process_counter_id(u32::MAX), 0x7FFF_FFFF);
     }
 
     /// A `StreamId` is serialized as its bare `u32`, as before.

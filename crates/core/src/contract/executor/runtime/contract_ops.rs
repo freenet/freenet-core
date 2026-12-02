@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Concrete contract operations for `Executor<Runtime>`.
 //!
 //! These are the local-mode PUT/UPDATE/GET/verify/reclaim implementations
@@ -18,7 +19,7 @@ impl Executor<Runtime> {
         let key = contract.key();
         let params = contract.params();
 
-        if self.get_local_contract(key.id()).await.is_ok() {
+        if self.has_local_contract(key.id()).await {
             // The container's key and params drive the merge and the commit below,
             // so verify they belong together first. `store_contract` is the store's
             // guarded ingress: it refuses a key not derived from the container's code
@@ -405,34 +406,17 @@ impl Executor<Runtime> {
             return Err(Self::validation_error(key, result));
         }
         if new_state.as_ref() != current_state.as_ref() {
-            // Outcome discarded deliberately: nothing after this depends on
-            // whether the commit was suppressed for a flagged contract.
-            let _ = self
-                .commit_state_update(&key, parameters, &new_state)
+            self.commit_state_update(&key, parameters, &new_state)
                 .await?;
         }
         Ok(new_state)
     }
 
-    async fn get_local_contract(
-        &self,
-        id: &ContractInstanceId,
-    ) -> Result<State<'static>, Either<Box<RequestError>, anyhow::Error>> {
+    async fn has_local_contract(&self, id: &ContractInstanceId) -> bool {
         let Some(full_key) = self.lookup_key(id) else {
-            return Err(Either::Right(
-                StdContractError::MissingRelated { key: *id }.into(),
-            ));
+            return false;
         };
-        let Ok(contract) = self.state_store.get(&full_key).await else {
-            return Err(Either::Right(
-                StdContractError::MissingRelated { key: *id }.into(),
-            ));
-        };
-        // SAFETY: `contract` is alive for the remainder of this function,
-        // and `state` does not escape this scope, so the reborrowed slice
-        // remains valid for its entire use.
-        let state: &[u8] = unsafe { std::mem::transmute::<&[u8], &'_ [u8]>(contract.as_ref()) };
-        Ok(State::from(state))
+        self.state_store.get(&full_key).await.is_ok()
     }
 
     /// Verify and store a contract with depth=1 related contract resolution.
@@ -440,7 +424,7 @@ impl Executor<Runtime> {
     /// 1. Store the contract code in the runtime store
     /// 2. Validate state (fetching related contracts if requested, one round only)
     /// 3. If valid, persist to state_store
-    async fn verify_and_store_contract(
+    pub(in crate::contract::executor) async fn verify_and_store_contract(
         &mut self,
         state: WrappedState,
         contract: ContractContainer,
@@ -457,6 +441,23 @@ impl Executor<Runtime> {
             params_size = params.as_ref().len(),
             "starting contract verification and storage"
         );
+
+        // Classify new vs already-hosted contract BEFORE mutating `contract_store`
+        // or disk accounting, so failure on an already-hosted contract (for
+        // example a re-store via `get_updated_state` or a transient storage
+        // error) never deletes a live contract's index or `.wasm` blob.
+        let is_new_contract = match self.state_store.get(&key).await {
+            Ok(_) => false,
+            Err(StateStoreError::MissingContract(_)) => true,
+            Err(err @ (StateStoreError::Any(_) | StateStoreError::StateTooLarge { .. })) => {
+                return Err(ExecutorError::other(err));
+            }
+        };
+        let instance_already_indexed = self
+            .runtime
+            .contract_store
+            .code_hash_from_id(key.id())
+            .is_some();
 
         // Disk-budget admission gate for the code blob (#4683, PR 3): charge the
         // blob only if it is not already on disk (dedup — a re-PUT of existing
@@ -510,8 +511,9 @@ impl Executor<Runtime> {
         // Charge the newly-written blob to the disk tracker NOW (#4683), before
         // the state gate below, so the state gate sees the wasm just stored (no
         // per-PUT double-count overshoot) and a burst of distinct-code PUTs stays
-        // bounded within a du-walk window. Reversed at each removal site below if
-        // the PUT fails. Only when the code was newly stored (deduped away above).
+        // bounded within a du-walk window. Rolled back by the single error
+        // handler below if a new-contract PUT fails. Only when the code was
+        // newly stored (deduped away above).
         let charged_wasm: Option<usize> = if !code_already_stored {
             if let Some(op_manager) = &self.op_manager {
                 op_manager.ring.record_wasm_write(blob_len);
@@ -522,98 +524,110 @@ impl Executor<Runtime> {
         } else {
             None
         };
+        let mut pending = super::executor_impl::PendingNewContractRollback {
+            remove_contract: is_new_contract && (!code_already_stored || !instance_already_indexed),
+            charged_wasm,
+            init_started: false,
+        };
 
-        // Validate with depth=1 related contract resolution.
-        //
-        // DEPTH PROTECTION: fetch_related_for_validation enforces depth=1 —
-        // if validate_state returns RequestRelated(ids), we fetch those contracts
-        // and retry exactly once. A second RequestRelated is rejected as an error.
-        // This prevents:
-        //   - Recursive depth (related contracts requesting their own related contracts)
-        //   - Amplification attacks (contract requesting new contracts on every retry)
-        //   - Self-reference (contract requesting its own state)
-        //   - Excessive fan-out (max 10 related contracts per request)
-        // See MAX_RELATED_CONTRACTS_PER_REQUEST and RELATED_FETCH_TIMEOUT constants.
-        let result = self
-            .fetch_related_for_validation_network(
-                &key,
-                &params,
-                &state,
-                &related_contracts,
-                Some(&contract_for_validation),
-                // Fresh PUT (verify_and_store_contract) returns a PutResponse, so a
-                // validation failure must surface as a Put variant, not Update
-                // (#4864 round-9 item 4).
-                ValidationOpKind::Put,
-            )
-            .await
-            .inspect_err(|_| {
-                if let Err(e) = self.runtime.contract_store.remove_contract(&key) {
-                    tracing::warn!(contract = %key, error = %e, "failed to remove contract after validation failure");
-                }
-                // Reverse the wasm charge (#4683): the blob is removed.
-                if let (Some(len), Some(op_manager)) = (charged_wasm, &self.op_manager) {
-                    op_manager.ring.record_wasm_removed(len);
-                }
-            })?;
-
-        // fetch_related_for_validation resolves RequestRelated internally,
-        // so only Valid or Invalid are possible here.
-        if result != ValidateResult::Valid {
-            if let Err(e) = self.runtime.contract_store.remove_contract(&key) {
-                tracing::warn!(contract = %key, error = %e, "failed to remove contract after invalid validation");
-            }
-            // Reverse the wasm charge (#4683): the blob is removed.
-            if let (Some(len), Some(op_manager)) = (charged_wasm, &self.op_manager) {
-                op_manager.ring.record_wasm_removed(len);
-            }
-            return Err(ExecutorError::request(StdContractError::Put {
-                key,
-                cause: "not valid".into(),
-            }));
-        }
-
-        tracing::debug!(
-            contract = %key,
-            state_size = state.as_ref().len(),
-            "storing contract state"
-        );
         let written_bytes = state.as_ref().len();
-        // Disk-budget admission gate for the state (#4683, PR 3): reject before
-        // the store. Roll back the contract code we stored above (reuse the same
-        // `remove_contract` rollback the validation-failure paths use) so a
-        // rejected PUT leaves no partial state on disk.
-        if let Some(op_manager) = &self.op_manager {
-            if let Err(over) = op_manager.ring.admit_state_write(&key, written_bytes) {
-                tracing::warn!(
-                    contract = %key,
-                    %over,
-                    "Rejecting PUT: disk budget exceeded"
-                );
-                if let Err(e) = self.runtime.contract_store.remove_contract(&key) {
-                    tracing::warn!(contract = %key, error = %e, "failed to remove contract after disk-budget rejection");
-                }
-                // Reverse the wasm charge (#4683): the blob is removed.
-                if let Some(len) = charged_wasm {
-                    op_manager.ring.record_wasm_removed(len);
-                }
+        let store_result: Result<(), ExecutorError> = async {
+            // Validate with depth=1 related contract resolution.
+            //
+            // DEPTH PROTECTION: fetch_related_for_validation enforces depth=1 —
+            // if validate_state returns RequestRelated(ids), we fetch those contracts
+            // and retry exactly once. A second RequestRelated is rejected as an error.
+            // This prevents:
+            //   - Recursive depth (related contracts requesting their own related contracts)
+            //   - Amplification attacks (contract requesting new contracts on every retry)
+            //   - Self-reference (contract requesting its own state)
+            //   - Excessive fan-out (max 10 related contracts per request)
+            // See MAX_RELATED_CONTRACTS_PER_REQUEST and RELATED_FETCH_TIMEOUT constants.
+            let result = self
+                .fetch_related_for_validation_network(
+                    &key,
+                    &params,
+                    &state,
+                    &related_contracts,
+                    Some(&contract_for_validation),
+                    // Fresh PUT (verify_and_store_contract) returns a PutResponse, so a
+                    // validation failure must surface as a Put variant, not Update
+                    // (#4864 round-9 item 4).
+                    ValidationOpKind::Put,
+                )
+                .await?;
+
+            // fetch_related_for_validation resolves RequestRelated internally,
+            // so only Valid or Invalid are possible here.
+            if result != ValidateResult::Valid {
                 return Err(ExecutorError::request(StdContractError::Put {
                     key,
-                    cause: over.to_string().into(),
+                    cause: "not valid".into(),
                 }));
             }
+
+            tracing::debug!(
+                contract = %key,
+                state_size = state.as_ref().len(),
+                "storing contract state"
+            );
+            // Disk-budget admission gate for the state (#4683, PR 3): reject before
+            // the store. Any error in this block rolls back the contract code and
+            // wasm charge below for new contracts so a rejected PUT leaves no
+            // partial state on disk.
+            if let Some(op_manager) = &self.op_manager {
+                if let Err(over) = op_manager.ring.admit_state_write(&key, written_bytes) {
+                    tracing::warn!(
+                        contract = %key,
+                        %over,
+                        "Rejecting PUT: disk budget exceeded"
+                    );
+                    return Err(ExecutorError::request(StdContractError::Put {
+                        key,
+                        cause: over.to_string().into(),
+                    }));
+                }
+                // A store, not a merge: the applied-payload record no longer
+                // describes the state (`crate::ring::applied_payloads`). Covers
+                // both callers, the fresh install and the re-store from a fetched
+                // copy. Reset before the write; clearing early only loses skips.
+                op_manager.ring.applied_payloads.reset(&key);
+            }
+            if let Err(err) = self
+                .state_store
+                .store(key, state, params)
+                .await
+                .map_err(|e| {
+                    tracing::error!(
+                        contract = %key,
+                        error = %e,
+                        "failed to store contract state"
+                    );
+                    ExecutorError::other(e)
+                })
+            {
+                if let Some(op_manager) = &self.op_manager {
+                    // `StateStore::store` writes state before params, so a
+                    // failure (or subsequent partial-state cleanup) may have
+                    // mutated on-disk state. Invalidate the BLAKE3 cache and
+                    // advance its epoch without bumping `write_gen`.
+                    op_manager.ring.invalidate_state_blake3(&key);
+                }
+                if is_new_contract {
+                    self.cleanup_partial_state_on_store_err(&key, &mut pending)
+                        .await;
+                }
+                return Err(err);
+            }
+            pending.disarm();
+            Ok(())
         }
-        self.state_store
-            .store(key, state, params)
-            .await
-            .map_err(|e| {
-                tracing::error!(
-                    contract = %key,
-                    error = %e,
-                    "failed to store contract state"
-                );
-                ExecutorError::other(e)
-            })?;
+        .await;
+
+        if store_result.is_err() {
+            self.rollback_pending_new_contract(&key, pending);
+            return store_result;
+        }
         // State-write chokepoint (verify_and_store PUT): delegate to
         // `Ring::commit_state_write` for bump + refresh + report. See
         // its rustdoc and `RuntimePool::remove_contract` for the
@@ -665,6 +679,9 @@ impl Executor<Runtime> {
                 // only in this PR. No-op until the tracker is seeded.
                 if let Some(op_manager) = &self.op_manager {
                     op_manager.ring.record_state_removed(key);
+                    // The state is gone: no recorded payload describes what a
+                    // later install will hold (`crate::ring::applied_payloads`).
+                    op_manager.ring.applied_payloads.reset(key);
                 }
                 Ok(())
             }
@@ -794,7 +811,8 @@ impl Executor<Runtime> {
                 cause: "contract cannot request itself as a related contract".into(),
             }));
         }
-        let unique_ids: HashSet<ContractInstanceId> = requested_ids.into_iter().collect();
+        let unique_ids: crate::util::DecisionHashSet<ContractInstanceId> =
+            requested_ids.into_iter().collect();
         if unique_ids.len() > MAX_RELATED_CONTRACTS_PER_REQUEST {
             return Err(ExecutorError::request(StdContractError::Put {
                 key: *key,

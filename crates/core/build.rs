@@ -4,6 +4,10 @@ use std::process::Command;
 // Unit-tested from the library via a `#[cfg(test)]` module in `src/lib.rs`.
 #[path = "build/git_watch.rs"]
 mod git_watch;
+#[path = "build/vcs_info.rs"]
+mod vcs_info;
+#[path = "build/version_floor.rs"]
+mod version_floor;
 
 fn main() {
     // Emit build metadata for startup logging
@@ -41,7 +45,8 @@ fn main() {
 
 fn emit_min_compatible_version() {
     // Priority for min-compatible version:
-    // 1. FREENET_MIN_COMPATIBLE_VERSION env var (set by release.sh)
+    // 1. FREENET_MIN_COMPATIBLE_VERSION env var (a manual override; the
+    //    release paths never set it, and release.sh clears it)
     // 2. package.metadata.freenet.min-compatible-version in Cargo.toml
     // 3. CARGO_PKG_VERSION (strict match — same as old behavior)
     //
@@ -57,33 +62,42 @@ fn emit_min_compatible_version() {
     let pkg_parts: Vec<&str> = pkg_version.split('.').collect();
     let min_parts: Vec<&str> = min_compat.split('.').collect();
 
-    // Must be a valid X.Y.Z version.
-    if min_parts.len() < 3 {
+    // Must be a strict X.Y.Z version (no extra trailing segments or newlines
+    // that could slip into the cargo:rustc-env directive below).
+    if min_parts.len() != 3 {
         panic!("FREENET_MIN_COMPATIBLE_VERSION ({min_compat}) must be in X.Y.Z format");
     }
 
-    // Must share major.minor (wire format only encodes min_patch).
-    if pkg_parts.len() >= 2 && (pkg_parts[0] != min_parts[0] || pkg_parts[1] != min_parts[1]) {
-        panic!(
-            "FREENET_MIN_COMPATIBLE_VERSION ({min_compat}) must share major.minor \
-             with package version ({pkg_version}). The wire format only encodes \
-             min_patch; major.minor is inherited from the version field."
-        );
-    }
+    let num = |name: &str, v: &str| -> u64 {
+        v.parse()
+            .unwrap_or_else(|_| panic!("{name} component {v:?} is not numeric"))
+    };
+    let narrow = |name: &str, parts: &[&str]| -> (u8, u8, u16) {
+        let conv = |v: &str, max: u64| {
+            let n = num(name, v);
+            if n > max {
+                panic!("{name} component {v} is out of range for the wire format");
+            }
+            n
+        };
+        (
+            conv(parts[0], 255) as u8,
+            conv(parts[1], 255) as u8,
+            conv(parts[2], 65535) as u16,
+        )
+    };
+    let pkg = narrow("CARGO_PKG_VERSION", &pkg_parts);
+    let min = narrow("FREENET_MIN_COMPATIBLE_VERSION", &min_parts);
 
-    // Must not exceed the package version (would reject all peers including ourselves).
-    // Compare numerically, not lexicographically ("0.1.9" > "0.1.152" in string order).
-    let min_patch: u64 = min_parts[2].parse().unwrap_or_else(|_| {
-        panic!("FREENET_MIN_COMPATIBLE_VERSION ({min_compat}) has non-numeric patch")
-    });
-    let pkg_patch: u64 = pkg_parts[2]
-        .parse()
-        .unwrap_or_else(|_| panic!("CARGO_PKG_VERSION ({pkg_version}) has non-numeric patch"));
-    if min_patch > pkg_patch {
+    // Floor must not exceed the version (would reject all peers including
+    // ourselves), must be encodable on the wire (format 1 for same series,
+    // format 2 for a representable earlier series, see version_cmp.rs), and
+    // for cross-series builds must be at least 0.2.157 (first release that
+    // decodes wire format 2).
+    if let Err(why) = version_floor::check_build_floor(pkg, min) {
         panic!(
-            "FREENET_MIN_COMPATIBLE_VERSION ({min_compat}) must be <= package version \
-             ({pkg_version}). A min_compatible higher than our own version would \
-             reject all peers."
+            "FREENET_MIN_COMPATIBLE_VERSION / Cargo.toml min-compatible-version ({min_compat}) \
+             is not valid for package version ({pkg_version}): {why}."
         );
     }
 
@@ -97,16 +111,18 @@ fn read_min_compatible_from_cargo_toml() -> Option<String> {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
     let cargo_toml = std::path::Path::new(&manifest_dir).join("Cargo.toml");
     let contents = std::fs::read_to_string(cargo_toml).ok()?;
-    // Simple line-based parsing — avoids adding a toml dependency to build.rs.
+    // Simple line-based parsing (avoids adding a toml dependency to build.rs).
     // Looks for: min-compatible-version = "X.Y.Z"
     for line in contents.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("min-compatible-version") {
-            if let Some(value) = trimmed.split('=').nth(1) {
-                let version = value.trim().trim_matches('"').trim().to_string();
-                if !version.is_empty() {
-                    return Some(version);
-                }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "min-compatible-version" {
+            let value = value.split('#').next().unwrap_or(value).trim();
+            let version = value.trim_matches('"').trim().to_string();
+            if !version.is_empty() {
+                return Some(version);
             }
         }
     }
@@ -122,7 +138,7 @@ fn emit_build_metadata() {
     // A caller with no VCS information MUST pass empty rather than a placeholder
     // like "unknown": the validation below rejects a non-hex value outright, so
     // a placeholder turns "I have no commit hash" into a failed build.
-    let git_hash = match std::env::var("FREENET_GIT_COMMIT_HASH") {
+    let commit_override = match std::env::var("FREENET_GIT_COMMIT_HASH") {
         Ok(v) if !v.trim().is_empty() => {
             let v = v.trim().to_string();
             // Validated because a `cargo:` directive is newline-delimited: an
@@ -134,18 +150,10 @@ fn emit_build_metadata() {
                      Pass an EMPTY value when there is no VCS information."
                 );
             }
-            v
+            Some(v)
         }
-        _ => Command::new("git")
-            .args(["rev-parse", "--short=12", "HEAD"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown".to_string()),
+        _ => None,
     };
-    println!("cargo:rustc-env=GIT_COMMIT_HASH={git_hash}");
 
     // Git dirty flag. `GIT_OPTIONAL_LOCKS=0` stops `git status` from
     // rewriting the index to refresh stat info: the index is one of the
@@ -159,21 +167,50 @@ fn emit_build_metadata() {
     // would read `=false` as DIRTY and ship a binary that never updates itself.
     // An unrecognised value fails the build rather than being guessed at in
     // either direction.
-    let git_dirty = match std::env::var("FREENET_GIT_IS_DIRTY")
+    let dirty_override = match std::env::var("FREENET_GIT_IS_DIRTY")
         .as_deref()
         .map(str::trim)
     {
-        Ok("1") | Ok("true") => true,
-        Ok("0") | Ok("false") => false,
-        Ok("") | Err(_) => Command::new("git")
-            .args(["status", "--porcelain"])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok()
-            .map(|o| !o.stdout.is_empty())
-            .unwrap_or(false),
+        Ok("1") | Ok("true") => Some(true),
+        Ok("0") | Ok("false") => Some(false),
+        Ok("") | Err(_) => None,
         Ok(other) => panic!("FREENET_GIT_IS_DIRTY ({other}) must be 1, true, 0, false, or empty"),
     };
+
+    // A crates.io package has no `.git`; `cargo publish` recorded the commit
+    // and dirty flag in `.cargo_vcs_info.json` instead (`build/vcs_info.rs`),
+    // and when it is present it replaces both git probes.
+    let published = std::env::var("CARGO_MANIFEST_DIR")
+        .ok()
+        .and_then(|dir| {
+            std::fs::read_to_string(std::path::Path::new(&dir).join(vcs_info::VCS_INFO_FILE)).ok()
+        })
+        .and_then(|contents| vcs_info::published(&contents));
+
+    let (git_hash, git_dirty) = vcs_info::resolve_git_provenance(
+        commit_override,
+        dirty_override,
+        published,
+        || {
+            Command::new("git")
+                .args(["rev-parse", "--short=12", "HEAD"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        },
+        || {
+            Command::new("git")
+                .args(["status", "--porcelain"])
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()
+                .ok()
+                .map(|o| !o.stdout.is_empty())
+                .unwrap_or(false)
+        },
+    );
+    println!("cargo:rustc-env=GIT_COMMIT_HASH={git_hash}");
     let dirty_suffix = if git_dirty { "-dirty" } else { "" };
     println!("cargo:rustc-env=GIT_DIRTY={dirty_suffix}");
 

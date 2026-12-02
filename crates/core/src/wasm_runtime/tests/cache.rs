@@ -437,11 +437,7 @@ async fn test_compiled_module_size_is_in_expected_range() -> Result<(), Box<dyn 
         measured as f64 / (1024.0 * 1024.0),
         default_budget,
         default_budget / (1024 * 1024),
-        if measured > 0 {
-            default_budget / measured
-        } else {
-            0
-        },
+        default_budget.checked_div(measured).unwrap_or(0),
     );
 
     assert!(
@@ -509,7 +505,10 @@ async fn concurrent_calls_on_one_code_converge_to_one_cached_module()
         Arc::new(Mutex::new(super::super::ModuleCache::new(
             config.module_cache_budget_bytes,
         )));
-    let backend = Engine::create_backend_engine(&config)?;
+    let backend = Engine::create_backend_engine(
+        &config,
+        std::sync::Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+    )?;
     let delegate_contexts = super::super::new_delegate_context_cache();
     let delegate_counter = super::super::new_delegate_counter();
     let inherited_origins = super::super::new_inherited_origins();

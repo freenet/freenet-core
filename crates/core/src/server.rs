@@ -35,7 +35,7 @@ use crate::{
     wasm_runtime::UserSecretContext,
 };
 
-pub use app_packaging::WebApp;
+pub use app_packaging::{MAX_XZ_DECODER_MEM_BYTES, WebApp};
 
 // Export types needed for integration testing
 pub use client_api::{OriginContract, OriginContractMap};
@@ -68,12 +68,28 @@ impl ApiVersion {
     }
 }
 
+/// Capacity of the bounded per-connection response channel carrying
+/// [`HostCallbackResult`]s from the node event loop to a client handler.
+///
+/// Sized at 1024 to absorb legitimate client startup bursts (for example,
+/// `DEFAULT_PER_USER_OP_BURST = 500` where each subscribed/delegate request
+/// enqueues both a `SubscriptionChannel` and a `Result`, totaling up to 1000
+/// messages) while staying bounded below `ClientEventsCombinator`'s 2048-slot
+/// channel. When full, the proxy evicts the stalled client via non-blocking
+/// `try_send` rather than blocking the event loop.
+pub(crate) const CLIENT_RESPONSE_CHANNEL_CAPACITY: usize = 1024;
+
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ClientConnection {
     NewConnection {
-        callbacks: tokio::sync::mpsc::UnboundedSender<HostCallbackResult>,
+        callbacks: tokio::sync::mpsc::Sender<HostCallbackResult>,
         assigned_token: Option<(AuthToken, ContractInstanceId)>,
+        /// Optional cancellation signal cancelled by the proxy if this client
+        /// is evicted (for example, a slow reader whose bounded response queue
+        /// filled), so the connection task terminates immediately rather than
+        /// waiting for buffered callbacks to drain.
+        evict: Option<tokio_util::sync::CancellationToken>,
     },
     Request {
         client_id: ClientId,
@@ -306,10 +322,27 @@ pub async fn serve_client_api_for_test(
     serve_client_api_in_impl(config, None).await
 }
 
+/// [`serve_client_api_in_impl`] on a pre-bound listener, returning the concrete
+/// types, for unit tests that drive the real router composition.
+#[cfg(test)]
+pub(crate) async fn serve_client_api_with_listener_for_unit_test(
+    config: WebsocketApiConfig,
+    listener: std::net::TcpListener,
+) -> std::io::Result<(HttpClientApi, WebSocketProxy)> {
+    serve_client_api_in_impl(config, Some(listener)).await
+}
+
 pub(crate) async fn serve_client_api_in(
     config: WebsocketApiConfig,
 ) -> std::io::Result<(HttpClientApi, WebSocketProxy)> {
     serve_client_api_in_impl(config, None).await
+}
+
+pub(crate) async fn serve_client_api_in_with_listener(
+    config: WebsocketApiConfig,
+    listener: std::net::TcpListener,
+) -> std::io::Result<(HttpClientApi, WebSocketProxy)> {
+    serve_client_api_in_impl(config, Some(listener)).await
 }
 
 /// Hostnames and IPs accepted in the HTTP `Host` header for WebSocket connections.
@@ -411,19 +444,54 @@ pub(crate) fn is_source_allowed(ip: IpAddr, allowed: &AllowedSourceCidrs) -> boo
     allowed.contains_ip(&match_ip)
 }
 
+/// Whether a client could reach this bind address directly at the machine's
+/// own IPs (and so whether the machine hostname is allowed at all; see
+/// `HostAllowlistBuilder::add_hostname`).
+///
+/// A loopback listener cannot be reached at a LAN address, so resolving the
+/// machine's hostname to allow those addresses as `Host` values gains nothing
+/// for a direct client. A forwarder that keeps the original `Host` needs
+/// `--allowed-host` instead. The lookup also costs a blocking `getaddrinfo`
+/// before the API starts listening, which took about 35 s on a macOS 26 CI
+/// runner and left the node unreachable for all of it (see #5956).
+fn hostname_ips_are_reachable(bind_addr: IpAddr) -> bool {
+    // `::ffff:127.0.0.1` is loopback too, though `Ipv6Addr::is_loopback`
+    // says otherwise.
+    let bind_addr = match bind_addr {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(bind_addr),
+        v4 => v4,
+    };
+    !bind_addr.is_loopback()
+}
+
+fn resolve_hostname_ips(hostname: &str, port: u16) -> Vec<IpAddr> {
+    std::net::ToSocketAddrs::to_socket_addrs(&(hostname, port))
+        .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+        .unwrap_or_default()
+}
+
 /// Builds the allowlist of hostnames/IPs for WebSocket `Host` header validation.
 ///
 /// Each entry is stored with and without the port suffix so both
 /// `Host: myhost` and `Host: myhost:7509` are accepted.
-fn build_allowed_hosts(
+pub(crate) fn build_allowed_hosts(
     bind_addr: IpAddr,
     port: u16,
     extra_allowed_hosts: &[String],
 ) -> HashSet<String> {
+    build_allowed_hosts_with(bind_addr, port, extra_allowed_hosts, resolve_hostname_ips)
+}
+
+fn build_allowed_hosts_with(
+    bind_addr: IpAddr,
+    port: u16,
+    extra_allowed_hosts: &[String],
+    resolve: impl FnOnce(&str, u16) -> Vec<IpAddr>,
+) -> HashSet<String> {
     let mut hosts = HostAllowlistBuilder::new(port);
 
     hosts.add_localhost();
-    hosts.add_machine_hostname();
+    hosts.add_machine_hostname(bind_addr, resolve);
 
     if !bind_addr.is_unspecified() {
         // Bracket IPv6 literals. A `Host` header carries `[::1]:7509`, never
@@ -471,22 +539,36 @@ impl HostAllowlistBuilder {
         self.add("[::1]");
     }
 
-    fn add_machine_hostname(&mut self) {
+    fn add_machine_hostname(
+        &mut self,
+        bind_addr: IpAddr,
+        resolve: impl FnOnce(&str, u16) -> Vec<IpAddr>,
+    ) {
         let Ok(name) = hostname::get() else { return };
         let Some(name_str) = name.to_str() else {
             return;
         };
 
-        self.add(name_str);
-        self.resolve_hostname_ips(name_str);
+        self.add_hostname(name_str, bind_addr, resolve);
     }
 
-    fn resolve_hostname_ips(&mut self, hostname: &str) {
-        let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(hostname, self.port)) else {
+    /// Allows the machine's hostname, and the IPs it resolves to, as `Host`
+    /// values, but only for a bind reachable at those IPs.
+    ///
+    /// A loopback bind gets neither; local browsers use `localhost` or
+    /// `127.0.0.1`. Use `--allowed-host` to add the name.
+    fn add_hostname(
+        &mut self,
+        hostname: &str,
+        bind_addr: IpAddr,
+        resolve: impl FnOnce(&str, u16) -> Vec<IpAddr>,
+    ) {
+        if !hostname_ips_are_reachable(bind_addr) {
             return;
-        };
-        for addr in addrs {
-            self.add(&addr.ip().to_string());
+        }
+        self.add(hostname);
+        for ip in resolve(hostname, self.port) {
+            self.add(&ip.to_string());
         }
     }
 
@@ -601,6 +683,12 @@ async fn serve_client_api_in_impl(
     // connection never writes a marker even if a path is present.
     let activity_secrets_dir = ActivitySecretsDir(Arc::new(config.secrets_dir.clone()));
 
+    // Native app grants (#5264): the WebSocket routes need the same state the
+    // HTTP grant routes use, to resolve a grant token on upgrade and to be
+    // closed on revocation. The gw router has it already; this outer layer
+    // covers the WebSocket routes merged on top of it.
+    let ws_router = ws_router.layer(Extension(gw.app_grants()));
+
     let needs_lan_filter = !config.address.is_loopback();
     let router = if needs_lan_filter {
         // Layer ordering matters: axum executes layers bottom-to-top per
@@ -622,7 +710,10 @@ async fn serve_client_api_in_impl(
             .layer(Extension(allowed_hosts))
             .layer(axum::middleware::from_fn(private_network_filter))
             .layer(Extension(allowed_source_cidrs))
-            .layer(TraceLayer::new_for_http())
+            .layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(client_api::app_grants::make_request_span),
+            )
     } else {
         // Loopback binds still inject an (empty) `AllowedSourceCidrs` so
         // `connection_info` always finds the extractor; missing it would
@@ -633,7 +724,10 @@ async fn serve_client_api_in_impl(
             .layer(Extension(activity_secrets_dir))
             .layer(Extension(allowed_hosts))
             .layer(Extension(allowed_source_cidrs))
-            .layer(TraceLayer::new_for_http())
+            .layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(client_api::app_grants::make_request_span),
+            )
     };
 
     serve_dual_stack(ws_socket, router, pre_bound, &mut server_aborts).await?;
@@ -710,6 +804,42 @@ async fn private_network_filter(
     next.run(req).await
 }
 
+/// Removes authentication tokens from `origin_contracts` whose `last_accessed`
+/// age at `now` is at least `token_ttl`. Returns the exact number of removed
+/// entries. Safe under concurrent insertions: uses `saturating_duration_since`
+/// (an entry inserted concurrently after `now` was sampled has elapsed `0`) and
+/// counts removals inside `retain` rather than subtracting map lengths.
+fn cleanup_expired_origin_contracts(
+    origin_contracts: &OriginContractMap,
+    token_ttl: Duration,
+    now: Instant,
+) -> usize {
+    let mut removed_count = 0usize;
+    origin_contracts.retain(|token, origin| {
+        let elapsed = now.saturating_duration_since(origin.last_accessed);
+        let should_keep = elapsed < token_ttl;
+
+        if !should_keep {
+            removed_count += 1;
+            tracing::info!(
+                ?token,
+                contract_id = ?origin.contract_id,
+                client_id = ?origin.client_id,
+                elapsed_hours = elapsed.as_secs() / 3600,
+                "Removing expired authentication token"
+            );
+        }
+
+        should_keep
+    });
+    removed_count
+}
+
+/// Upper bound on `token_cleanup_interval_seconds` (1 year) so an extreme
+/// misconfiguration like `u64::MAX` cannot overflow `Instant + Duration`
+/// inside `tokio::time::interval`.
+const MAX_TOKEN_CLEANUP_INTERVAL_SECS: u64 = 365 * 24 * 3600;
+
 /// Spawns a background task that periodically removes expired authentication tokens.
 ///
 /// Tokens that haven't been used for the specified TTL duration will be removed from the map.
@@ -718,14 +848,27 @@ async fn private_network_filter(
 /// # Arguments
 /// * `origin_contracts` - The shared map of authentication tokens
 /// * `token_ttl_seconds` - How long tokens remain valid without activity (in seconds)
-/// * `cleanup_interval_seconds` - How often to run the cleanup task (in seconds)
+/// * `cleanup_interval_seconds` - How often to run the cleanup task (in seconds; clamped to `1..=1 year`)
 fn spawn_token_cleanup_task(
     origin_contracts: OriginContractMap,
     token_ttl_seconds: u64,
     cleanup_interval_seconds: u64,
 ) -> tokio::task::AbortHandle {
     let token_ttl = Duration::from_secs(token_ttl_seconds);
-    let cleanup_interval = Duration::from_secs(cleanup_interval_seconds);
+    let effective_interval_secs = if cleanup_interval_seconds == 0 {
+        tracing::warn!("token_cleanup_interval_seconds was 0; clamping to 1 second");
+        1
+    } else if cleanup_interval_seconds > MAX_TOKEN_CLEANUP_INTERVAL_SECS {
+        tracing::warn!(
+            configured = cleanup_interval_seconds,
+            clamped = MAX_TOKEN_CLEANUP_INTERVAL_SECS,
+            "token_cleanup_interval_seconds exceeded maximum; clamping to 1 year"
+        );
+        MAX_TOKEN_CLEANUP_INTERVAL_SECS
+    } else {
+        cleanup_interval_seconds
+    };
+    let cleanup_interval = Duration::from_secs(effective_interval_secs);
 
     GlobalExecutor::spawn(async move {
         let mut interval = tokio::time::interval(cleanup_interval);
@@ -734,29 +877,8 @@ fn spawn_token_cleanup_task(
         loop {
             interval.tick().await;
 
-            // Clean up expired tokens
             let now = Instant::now();
-            let initial_count = origin_contracts.len();
-
-            // Remove tokens that haven't been accessed in token_ttl
-            origin_contracts.retain(|token, origin| {
-                let elapsed = now.duration_since(origin.last_accessed);
-                let should_keep = elapsed < token_ttl;
-
-                if !should_keep {
-                    tracing::info!(
-                        ?token,
-                        contract_id = ?origin.contract_id,
-                        client_id = ?origin.client_id,
-                        elapsed_hours = elapsed.as_secs() / 3600,
-                        "Removing expired authentication token"
-                    );
-                }
-
-                should_keep
-            });
-
-            let removed_count = initial_count - origin_contracts.len();
+            let removed_count = cleanup_expired_origin_contracts(&origin_contracts, token_ttl, now);
             if removed_count > 0 {
                 tracing::debug!(
                     removed_count,
@@ -869,6 +991,149 @@ mod tests {
                 assert!(hosts.contains(&name_str.to_lowercase()));
             }
         }
+    }
+
+    #[test]
+    fn hostname_ips_are_only_resolved_for_a_bind_reachable_at_them() {
+        for loopback in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            // IPv4-mapped loopback.
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        ] {
+            assert!(!hostname_ips_are_reachable(loopback), "{loopback}");
+        }
+        for reachable in [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
+            IpAddr::V6(Ipv4Addr::new(192, 168, 1, 2).to_ipv6_mapped()),
+        ] {
+            assert!(hostname_ips_are_reachable(reachable), "{reachable}");
+        }
+    }
+
+    #[test]
+    fn a_mapped_loopback_bind_does_not_allow_the_machine_hostname() {
+        let mut hosts = HostAllowlistBuilder::new(7509);
+        hosts.add_hostname(
+            "myhost",
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            |_, _| panic!("a loopback bind must not resolve the hostname"),
+        );
+        let hosts = hosts.build();
+        assert!(!hosts.contains("myhost"));
+        assert!(!hosts.contains("myhost:7509"));
+    }
+
+    #[test]
+    fn a_loopback_bind_does_not_look_up_the_machine_hostname() {
+        // The guard is what keeps a slow resolver from delaying the API.
+        let mut hosts = HostAllowlistBuilder::new(7509);
+        hosts.add_hostname("myhost", IpAddr::V4(Ipv4Addr::LOCALHOST), |_, _| {
+            panic!("a loopback bind must not resolve the hostname")
+        });
+        let hosts = hosts.build();
+        assert!(!hosts.contains("myhost"));
+        assert!(!hosts.contains("myhost:7509"));
+    }
+
+    #[test]
+    fn the_allowlist_passes_the_real_bind_address_to_the_hostname_check() {
+        // Through the same function production uses, so that passing the wrong
+        // address, or dropping the guard's input, fails here.
+        let hosts = build_allowed_hosts_with(IpAddr::V4(Ipv4Addr::LOCALHOST), 7509, &[], |_, _| {
+            panic!("a loopback bind must not resolve the hostname")
+        });
+        assert!(hosts.contains("localhost"));
+    }
+
+    #[test]
+    fn the_allowlist_resolves_the_hostname_for_a_wildcard_bind() {
+        // The other direction: LAN clients of a wildcard bind need these IPs.
+        if hostname::get().is_err() {
+            return;
+        }
+        let hosts =
+            build_allowed_hosts_with(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7509, &[], |_, _| {
+                vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))]
+            });
+        assert!(hosts.contains("192.168.1.2"));
+    }
+
+    #[test]
+    fn a_wildcard_bind_allows_the_machine_hostnames_ips() {
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2));
+        let mut hosts = HostAllowlistBuilder::new(7509);
+        hosts.add_hostname("myhost", IpAddr::V4(Ipv4Addr::UNSPECIFIED), |name, port| {
+            assert_eq!((name, port), ("myhost", 7509));
+            vec![lan_ip]
+        });
+        let hosts = hosts.build();
+        assert!(hosts.contains("myhost"));
+        assert!(hosts.contains("192.168.1.2"));
+        assert!(hosts.contains("192.168.1.2:7509"));
+    }
+
+    #[test]
+    fn a_loopback_bind_does_not_allow_the_machine_hostname() {
+        // Through the production builder with the real hostname: a loopback
+        // bind allows only the loopback names.
+        let hosts = build_allowed_hosts(IpAddr::V4(Ipv4Addr::LOCALHOST), 7509, &[]);
+        if let Ok(name) = hostname::get() {
+            if let Some(name_str) = name.to_str() {
+                let name = name_str.to_lowercase();
+                if !matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+                    assert!(!hosts.contains(&name), "{name}");
+                    assert!(!hosts.contains(&format!("{name}:7509")), "{name}");
+                }
+            }
+        }
+    }
+
+    /// The allowlist on a loopback bind excludes the hostname for every
+    /// consumer: the shell's Host check and the WebSocket / permission
+    /// Origin check.
+    #[test]
+    fn a_loopback_bind_allowlist_excludes_the_hostname() {
+        let mut builder = HostAllowlistBuilder::new(7509);
+        builder.add_localhost();
+        builder.add_hostname(
+            "foo-macbook.local",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            |_, _| panic!("a loopback bind must not resolve the hostname"),
+        );
+        let hosts = builder.build();
+        let cidrs = AllowedSourceCidrs::default();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            "foo-macbook.local:7509".parse().unwrap(),
+        );
+        assert!(!crate::client_events::websocket::is_host_acceptable(
+            &headers, &hosts, &cidrs
+        ));
+        let hosts: AllowedHosts = Arc::new(hosts);
+        assert!(!crate::server::client_api::is_origin_trusted(
+            &headers,
+            "http://foo-macbook.local:7509",
+            Some(&hosts),
+            Some(&cidrs),
+        ));
+
+        // Control: on a wildcard bind (LAN-reachable by design) the name is
+        // allowed, so the refusal above comes from the bind check.
+        let mut builder = HostAllowlistBuilder::new(7509);
+        builder.add_hostname(
+            "foo-macbook.local",
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            |_, _| vec![],
+        );
+        let hosts = builder.build();
+        assert!(crate::client_events::websocket::is_host_acceptable(
+            &headers, &hosts, &cidrs
+        ));
     }
 
     #[test]
@@ -1373,5 +1638,107 @@ mod tests {
             }
         }
         panic!("unterminated call to {call_prefix}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_expired_origin_contracts_handles_future_timestamps_and_exact_count() {
+        let map: OriginContractMap = Arc::new(DashMap::new());
+        let t0 = Instant::now();
+        let contract = ContractInstanceId::new([7u8; 32]);
+
+        let expired_tok = AuthToken::generate();
+        let mut expired = OriginContract::new(contract, ClientId::next());
+        expired.last_accessed = t0;
+        map.insert(expired_tok.clone(), expired);
+
+        let fresh_tok = AuthToken::generate();
+        let mut fresh = OriginContract::new(contract, ClientId::next());
+        fresh.last_accessed = t0 + Duration::from_secs(50);
+        map.insert(fresh_tok.clone(), fresh);
+
+        // Simulate a concurrent insert whose `last_accessed` is slightly ahead
+        // of the `now` captured at the start of the cleanup sweep.
+        let future_tok = AuthToken::generate();
+        let mut future = OriginContract::new(contract, ClientId::next());
+        future.last_accessed = t0 + Duration::from_secs(120);
+        map.insert(future_tok.clone(), future);
+
+        // Exact boundary `elapsed == token_ttl` must also expire.
+        let boundary_tok = AuthToken::generate();
+        let mut boundary = OriginContract::new(contract, ClientId::next());
+        boundary.last_accessed = t0 + Duration::from_secs(5);
+        map.insert(boundary_tok.clone(), boundary);
+
+        let removed = cleanup_expired_origin_contracts(
+            &map,
+            Duration::from_secs(60),
+            t0 + Duration::from_secs(65),
+        );
+        assert_eq!(removed, 2);
+        assert!(!map.contains_key(&expired_tok));
+        assert!(!map.contains_key(&boundary_tok));
+        assert!(map.contains_key(&fresh_tok));
+        assert!(map.contains_key(&future_tok));
+    }
+
+    /// Concurrent inserts during `cleanup_expired_origin_contracts` must never
+    /// underflow the removed count (the previous `initial_count - map.len()`
+    /// panicked in debug builds whenever concurrent inserts outpaced removals).
+    #[test]
+    fn cleanup_expired_origin_contracts_safe_under_concurrent_inserts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let map: OriginContractMap = Arc::new(DashMap::new());
+        let contract = ContractInstanceId::new([11u8; 32]);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let map = map.clone();
+                let stop = stop.clone();
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        map.insert(
+                            AuthToken::generate(),
+                            OriginContract::new(contract, ClientId::next()),
+                        );
+                    }
+                });
+            }
+
+            // Run many cleanup passes while inserters are actively growing `map`.
+            for _ in 0..200 {
+                let _ =
+                    cleanup_expired_origin_contracts(&map, Duration::from_secs(60), Instant::now());
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_token_cleanup_task_clamps_zero_and_extreme_intervals_without_panicking() {
+        let map: OriginContractMap = Arc::new(DashMap::new());
+        let contract = ContractInstanceId::new([9u8; 32]);
+        let tok = AuthToken::generate();
+        map.insert(tok.clone(), OriginContract::new(contract, ClientId::next()));
+
+        let handle = spawn_token_cleanup_task(map.clone(), 1, 0);
+        // Yield so the spawned task creates its interval and awaits the first tick;
+        // previously `Duration::from_secs(0)` panicked inside `tokio::time::interval`.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        handle.abort();
+
+        assert!(
+            !map.contains_key(&tok),
+            "clamped cleanup task should still run and expire old tokens"
+        );
+
+        // Extreme interval (`u64::MAX`) must also clamp instead of overflowing
+        // `Instant + Duration` inside `tokio::time::interval`.
+        let extreme_handle = spawn_token_cleanup_task(map, 60, u64::MAX);
+        tokio::task::yield_now().await;
+        extreme_handle.abort();
     }
 }

@@ -113,6 +113,16 @@ impl InMemoryContractStore {
         inner.code_by_hash.contains_key(code_hash)
     }
 
+    /// Fetch stored WASM code directly by `CodeHash` (#5707).
+    pub fn fetch_code_by_hash(&self, code_hash: &CodeHash) -> Option<Arc<ContractCode<'static>>> {
+        let inner = self.inner.lock().unwrap();
+        let code = inner.code_by_hash.get(code_hash)?.clone();
+        if CodeHash::from_code(code.data()) != *code_hash || code.hash() != code_hash {
+            return None;
+        }
+        Some(code)
+    }
+
     /// Get the number of stored contracts (for testing).
     pub fn contract_count(&self) -> usize {
         let inner = self.inner.lock().unwrap();

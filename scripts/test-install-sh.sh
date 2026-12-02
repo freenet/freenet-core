@@ -355,6 +355,365 @@ check_eq "refresh: empty existing -> refresh" "refresh" "$(refresh_decision '' b
 src_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; echo SOURCED_OK' 2>&1)
 check_eq "sourcing lib does not run main" "SOURCED_OK" "$src_out"
 
+# ── checksum & signature verification tests ────────────────────────────────
+
+TEST_TMP=$(mktemp -d) || exit 2
+trap 'rm -rf "$TEST_TMP"' EXIT
+
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+UPDATE_RS="${REPO_ROOT}/crates/core/src/bin/commands/update.rs"
+DOCKER_KEY_DER="${REPO_ROOT}/docker/freenet-node/release-signing-key.der"
+INSTALL_PS1="${SCRIPT_DIR}/install.ps1"
+GATEWAY_UPDATE_SH="${SCRIPT_DIR}/gateway-auto-update.sh"
+CROSS_COMPILE_YML="${REPO_ROOT}/.github/workflows/cross-compile.yml"
+
+# Helper: run a snippet with install.sh sourced; returns exit status, prints nothing.
+run_lib_status() {
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+        . "$INSTALL"
+        eval "$1"
+    ' _ "$1" >/dev/null 2>&1
+    printf '%s' "$?"
+}
+
+# Helper: run a snippet with install.sh sourced; prints combined stdout+stderr.
+run_lib_output() {
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '
+        . "$INSTALL"
+        eval "$1"
+    ' _ "$1" 2>&1 || true
+}
+
+# ── get_expected_checksum ──────────────────────────────────────────────────
+
+HASH_A="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+HASH_B="FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
+HASH_B_LOWER="fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+HASH_C="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+SUMS_GOOD="$TEST_TMP/sums-good.txt"
+cat > "$SUMS_GOOD" <<EOF
+${HASH_A}  freenet-x86_64-unknown-linux-musl.tar.gz
+${HASH_C}  freenet-x86_64-unknown-linux-musl.tar.gz.sig
+${HASH_B}  *fdev-x86_64-unknown-linux-musl.tar.gz
+EOF
+
+got_hash=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SUMS="$SUMS_GOOD" sh -c '
+    . "$INSTALL"
+    get_expected_checksum "$SUMS" "freenet-x86_64-unknown-linux-musl.tar.gz"
+')
+check_eq "checksum parse: exact match ignores .sig sibling" "$HASH_A" "$got_hash"
+
+got_star=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SUMS="$SUMS_GOOD" sh -c '
+    . "$INSTALL"
+    get_expected_checksum "$SUMS" "fdev-x86_64-unknown-linux-musl.tar.gz"
+')
+check_eq "checksum parse: strips leading '*' and lowercases hex" "$HASH_B_LOWER" "$got_star"
+
+SUMS_CRLF="$TEST_TMP/sums-crlf.txt"
+printf '%s  freenet-x86_64-unknown-linux-musl.tar.gz\r\n' "$HASH_A" > "$SUMS_CRLF"
+got_crlf=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SUMS="$SUMS_CRLF" sh -c '
+    . "$INSTALL"
+    get_expected_checksum "$SUMS" "freenet-x86_64-unknown-linux-musl.tar.gz"
+')
+check_eq "checksum parse: handles CRLF line endings" "$HASH_A" "$got_crlf"
+
+check_eq "checksum parse: missing entry fails closed" "1" \
+    "$(run_lib_status "get_expected_checksum '$SUMS_GOOD' 'freenet-aarch64-unknown-linux-musl.tar.gz'")"
+
+: > "$TEST_TMP/sums-empty.txt"
+check_eq "checksum parse: empty manifest fails closed" "1" \
+    "$(run_lib_status "get_expected_checksum '$TEST_TMP/sums-empty.txt' 'freenet-x86_64-unknown-linux-musl.tar.gz'")"
+
+check_eq "checksum parse: missing manifest fails closed" "1" \
+    "$(run_lib_status "get_expected_checksum '$TEST_TMP/does-not-exist.txt' 'freenet-x86_64-unknown-linux-musl.tar.gz'")"
+
+SUMS_DUP="$TEST_TMP/sums-dup.txt"
+cat > "$SUMS_DUP" <<EOF
+${HASH_A}  freenet-x86_64-unknown-linux-musl.tar.gz
+${HASH_C}  *freenet-x86_64-unknown-linux-musl.tar.gz
+EOF
+check_eq "checksum parse: duplicate entries fail closed" "1" \
+    "$(run_lib_status "get_expected_checksum '$SUMS_DUP' 'freenet-x86_64-unknown-linux-musl.tar.gz'")"
+
+SUMS_SHORT="$TEST_TMP/sums-short.txt"
+printf 'deadbeef  freenet-x86_64-unknown-linux-musl.tar.gz\n' > "$SUMS_SHORT"
+check_eq "checksum parse: short hash fails closed" "1" \
+    "$(run_lib_status "get_expected_checksum '$SUMS_SHORT' 'freenet-x86_64-unknown-linux-musl.tar.gz'")"
+
+SUMS_BADHEX="$TEST_TMP/sums-badhex.txt"
+printf 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  freenet-x86_64-unknown-linux-musl.tar.gz\n' > "$SUMS_BADHEX"
+check_eq "checksum parse: non-hex hash fails closed" "1" \
+    "$(run_lib_status "get_expected_checksum '$SUMS_BADHEX' 'freenet-x86_64-unknown-linux-musl.tar.gz'")"
+
+check_eq "checksum parse: empty filename fails closed" "1" \
+    "$(run_lib_status "get_expected_checksum '$SUMS_GOOD' ''")"
+
+# ── validate_version & verify_extracted_version ────────────────────────────
+
+got_ver=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; validate_version "0.2.170"')
+check_eq "validate_version: plain semver passes" "0.2.170" "$got_ver"
+
+got_v_ver=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; validate_version "v0.2.170-rc.1"')
+check_eq "validate_version: strips single leading v and accepts prerelease" "0.2.170-rc.1" "$got_v_ver"
+
+check_eq "validate_version: rejects URL path traversal" "1" \
+    "$(run_lib_status "validate_version '0.2.100/../../../attacker/repo/releases/download/v1.0.0'")"
+check_eq "validate_version: rejects double-v prefix" "1" \
+    "$(run_lib_status "validate_version 'vv0.2.170'")"
+check_eq "validate_version: rejects empty version" "1" \
+    "$(run_lib_status "validate_version ''")"
+check_eq "validate_version: rejects whitespace/shell metachars" "1" \
+    "$(run_lib_status "validate_version '0.2.170; id'")"
+check_eq "validate_version: rejects awk octal backslash escapes" "1" \
+    "$(run_lib_status 'validate_version '\''0.2.170\055rc1'\''')"
+check_eq "validate_version: rejects backslash-escaped dots" "1" \
+    "$(run_lib_status 'validate_version '\''0\0562\056170'\''')"
+
+FAKE_BIN="$TEST_TMP/fake-freenet"
+cat > "$FAKE_BIN" <<'EOF'
+#!/bin/sh
+echo "Freenet version: 0.2.170 (abc1234)"
+EOF
+chmod +x "$FAKE_BIN"
+
+check_eq "verify_extracted_version: accepts matching binary version" "0" \
+    "$(run_lib_status "verify_extracted_version '$FAKE_BIN' '0.2.170'")"
+check_eq "verify_extracted_version: accepts build metadata suffix" "0" \
+    "$(run_lib_status "verify_extracted_version '$FAKE_BIN' '0.2.170+build1'")"
+check_eq "verify_extracted_version: rejects replayed older binary" "1" \
+    "$(run_lib_status "verify_extracted_version '$FAKE_BIN' '0.2.171'")"
+
+FAKE_BIN_FAIL="$TEST_TMP/fake-freenet-fail"
+cat > "$FAKE_BIN_FAIL" <<'EOF'
+#!/bin/sh
+echo "Freenet version: 0.2.170 (abc1234)"
+exit 1
+EOF
+chmod +x "$FAKE_BIN_FAIL"
+check_eq "verify_extracted_version: rejects binary exiting non-zero" "1" \
+    "$(run_lib_status "verify_extracted_version '$FAKE_BIN_FAIL' '0.2.170'")"
+
+FAKE_BIN_GARBAGE="$TEST_TMP/fake-freenet-garbage"
+cat > "$FAKE_BIN_GARBAGE" <<'EOF'
+#!/bin/sh
+echo "not a version"
+EOF
+chmod +x "$FAKE_BIN_GARBAGE"
+check_eq "verify_extracted_version: rejects unparseable --version output" "1" \
+    "$(run_lib_status "verify_extracted_version '$FAKE_BIN_GARBAGE' '0.2.170'")"
+
+# ── verify_checksum ────────────────────────────────────────────────────────
+
+SAMPLE_FILE="$TEST_TMP/sample-payload.bin"
+printf 'freenet-install-checksum-test-payload\n' > "$SAMPLE_FILE"
+if command -v sha256sum >/dev/null 2>&1; then
+    SAMPLE_SHA256=$(sha256sum "$SAMPLE_FILE" | LC_ALL=C awk '{print tolower($1)}')
+elif command -v shasum >/dev/null 2>&1; then
+    SAMPLE_SHA256=$(shasum -a 256 "$SAMPLE_FILE" | LC_ALL=C awk '{print tolower($1)}')
+elif command -v openssl >/dev/null 2>&1; then
+    SAMPLE_SHA256=$(openssl dgst -sha256 "$SAMPLE_FILE" | LC_ALL=C awk '{print tolower($NF)}')
+else
+    SAMPLE_SHA256=""
+fi
+check_eq "test fixture: computed 64-char SHA256 portably" "64" "${#SAMPLE_SHA256}"
+SAMPLE_SHA256_UPPER=$(printf '%s' "$SAMPLE_SHA256" | LC_ALL=C tr 'abcdef' 'ABCDEF')
+WRONG_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+
+check_eq "verify_checksum: sha256sum accepts matching hash" "0" \
+    "$(run_lib_status "verify_checksum '$SAMPLE_FILE' '$SAMPLE_SHA256'")"
+
+check_eq "verify_checksum: sha256sum accepts uppercase expected hash" "0" \
+    "$(run_lib_status "verify_checksum '$SAMPLE_FILE' '$SAMPLE_SHA256_UPPER'")"
+
+check_eq "verify_checksum: sha256sum rejects mismatched hash" "1" \
+    "$(run_lib_status "verify_checksum '$SAMPLE_FILE' '$WRONG_SHA256'")"
+
+# Exercise shasum fallback path (sha256sum hidden, shasum stubbed to emit uppercase hex)
+# shellcheck disable=SC2016
+check_eq "verify_checksum: shasum fallback accepts matching hash" "0" \
+    "$(run_lib_status "has_cmd() { [ \"\$1\" = shasum ]; }; shasum() { printf '%s  %s\\n' '$SAMPLE_SHA256_UPPER' \"\$3\"; }; verify_checksum '$SAMPLE_FILE' '$SAMPLE_SHA256'")"
+
+# Exercise real openssl dgst -sha256 fallback path (sha256sum and shasum hidden)
+# shellcheck disable=SC2016
+check_eq "verify_checksum: openssl dgst -sha256 fallback accepts matching hash" "0" \
+    "$(run_lib_status "has_cmd() { [ \"\$1\" = openssl ]; }; verify_checksum '$SAMPLE_FILE' '$SAMPLE_SHA256'")"
+
+# shellcheck disable=SC2016
+check_eq "verify_checksum: openssl dgst -sha256 fallback rejects mismatch" "1" \
+    "$(run_lib_status "has_cmd() { [ \"\$1\" = openssl ]; }; verify_checksum '$SAMPLE_FILE' '$WRONG_SHA256'")"
+
+check_eq "verify_checksum: no hash tool available fails closed" "1" \
+    "$(run_lib_status "has_cmd() { return 1; }; verify_checksum '$SAMPLE_FILE' '$SAMPLE_SHA256'")"
+
+check_eq "verify_checksum: empty expected hash fails closed" "1" \
+    "$(run_lib_status "verify_checksum '$SAMPLE_FILE' ''")"
+
+# ── is_openssl_v3 ──────────────────────────────────────────────────────────
+
+make_fake_openssl() {
+    fake_path=$1
+    fake_ver=$2
+    cat > "$fake_path" <<EOF
+#!/bin/sh
+printf '%s\n' '$fake_ver'
+EOF
+    chmod +x "$fake_path"
+}
+
+make_fake_openssl "$TEST_TMP/ossl30" "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)"
+make_fake_openssl "$TEST_TMP/ossl40" "OpenSSL 4.0.0 1 Jan 2026"
+make_fake_openssl "$TEST_TMP/ossl11" "OpenSSL 1.1.1w  11 Sep 2023"
+make_fake_openssl "$TEST_TMP/libressl" "LibreSSL 3.3.6"
+
+check_eq "is_openssl_v3: accepts OpenSSL 3.0" "0" "$(run_lib_status "is_openssl_v3 '$TEST_TMP/ossl30'")"
+check_eq "is_openssl_v3: accepts OpenSSL 4.0" "0" "$(run_lib_status "is_openssl_v3 '$TEST_TMP/ossl40'")"
+check_eq "is_openssl_v3: rejects OpenSSL 1.1" "1" "$(run_lib_status "is_openssl_v3 '$TEST_TMP/ossl11'")"
+check_eq "is_openssl_v3: rejects LibreSSL 3.x" "1" "$(run_lib_status "is_openssl_v3 '$TEST_TMP/libressl'")"
+
+# ── write_release_pubkey_der matches docker release-signing-key.der ────────
+
+GENERATED_DER="$TEST_TMP/generated-pubkey.der"
+check_eq "write_release_pubkey_der: emits 44-byte SPKI DER" "0" \
+    "$(run_lib_status "write_release_pubkey_der '$GENERATED_DER' \"\$RELEASE_PUBKEY_HEX\"")"
+
+if cmp -s "$GENERATED_DER" "$DOCKER_KEY_DER"; then
+    pass "write_release_pubkey_der: byte-for-byte identical to docker/freenet-node/release-signing-key.der"
+else
+    fail "write_release_pubkey_der" "generated DER differs from $DOCKER_KEY_DER"
+fi
+
+check_eq "write_release_pubkey_der: rejects malformed key" "1" \
+    "$(run_lib_status "write_release_pubkey_der '$TEST_TMP/bad.der' 'not-a-valid-key'")"
+
+# Exercise tricky byte values (0x00 NUL, 0x25 '%', 0x5c '\', 0x0a LF, 0xff)
+# to ensure octal printf escaping handles any future rotated key safely.
+EDGE_KEY_HEX="00255c0aff0102030405060708090a0b0c0d0e0f101112131415161718191a1b"
+EDGE_DER="$TEST_TMP/edge-pubkey.der"
+check_eq "write_release_pubkey_der: encodes NUL/percent/backslash/LF/0xff bytes" "0" \
+    "$(run_lib_status "write_release_pubkey_der '$EDGE_DER' '$EDGE_KEY_HEX'")"
+EDGE_GOT_HEX=$(od -An -v -tx1 "$EDGE_DER" | tr -d ' \n')
+check_eq "write_release_pubkey_der: edge-byte SPKI DER matches expected hex" \
+    "302a300506032b6570032100${EDGE_KEY_HEX}" "$EDGE_GOT_HEX"
+
+# ── verify_manifest_signature (ed25519 end-to-end with OpenSSL >= 3.0) ─────
+
+OSSL=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; find_openssl_v3 || true')
+if [ -n "$OSSL" ] \
+    && "$OSSL" genpkey -algorithm ed25519 -out "$TEST_TMP/key1.pem" 2>/dev/null \
+    && "$OSSL" genpkey -algorithm ed25519 -out "$TEST_TMP/key2.pem" 2>/dev/null; then
+    KEY1_HEX=$("$OSSL" pkey -in "$TEST_TMP/key1.pem" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+    KEY2_HEX=$("$OSSL" pkey -in "$TEST_TMP/key2.pem" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+
+    MANIFEST="$TEST_TMP/SHA256SUMS.txt"
+    MANIFEST_EMPTY="$TEST_TMP/SHA256SUMS-empty.txt"
+    MANIFEST_TAMPERED="$TEST_TMP/SHA256SUMS-tampered.txt"
+    SIG_GOOD="$TEST_TMP/SHA256SUMS.txt.sig"
+    SIG_SHORT="$TEST_TMP/SHA256SUMS-short.sig"
+    SIG_LONG="$TEST_TMP/SHA256SUMS-long.sig"
+
+    printf '%s  freenet-x86_64-unknown-linux-musl.tar.gz\n' "$SAMPLE_SHA256" > "$MANIFEST"
+    : > "$MANIFEST_EMPTY"
+    printf '%s  freenet-x86_64-unknown-linux-musl.tar.gz!\n' "$SAMPLE_SHA256" > "$MANIFEST_TAMPERED"
+    "$OSSL" pkeyutl -sign -inkey "$TEST_TMP/key1.pem" -rawin -in "$MANIFEST" -out "$SIG_GOOD"
+    dd if="$SIG_GOOD" of="$SIG_SHORT" bs=1 count=63 2>/dev/null
+    { cat "$SIG_GOOD"; printf 'x'; } > "$SIG_LONG"
+
+    check_eq "verify_manifest_signature: valid signature passes" "0" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")"
+
+    check_eq "verify_manifest_signature: tampered manifest fails closed" "1" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST_TAMPERED' '$SIG_GOOD'")"
+
+    check_eq "verify_manifest_signature: wrong key fails closed" "1" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY2_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")"
+
+    check_eq "verify_manifest_signature: 63-byte signature fails closed" "1" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_SHORT'")"
+
+    check_eq "verify_manifest_signature: 65-byte signature fails closed" "1" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_LONG'")"
+
+    check_eq "verify_manifest_signature: missing signature fails closed" "1" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$TEST_TMP/no-such.sig'")"
+
+    check_eq "verify_manifest_signature: missing manifest fails closed" "1" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$TEST_TMP/no-such.txt' '$SIG_GOOD'")"
+
+    check_eq "verify_manifest_signature: empty 0-byte manifest fails closed" "1" \
+        "$(run_lib_status "RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST_EMPTY' '$SIG_GOOD'")"
+
+    # Exporting RELEASE_PUBKEY_HEX in the environment must NOT override the baked-in key.
+    env_spoof_rc=0
+    RELEASE_PUBKEY_HEX="$KEY1_HEX" FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" \
+        sh -c '. "$INSTALL"; verify_manifest_signature "$1" "$2"' _ "$MANIFEST" "$SIG_GOOD" >/dev/null 2>&1 \
+        || env_spoof_rc=$?
+    check_eq "verify_manifest_signature: exported RELEASE_PUBKEY_HEX env var is ignored" "1" "$env_spoof_rc"
+
+    # When OpenSSL >= 3.0 is unavailable (e.g. stock macOS LibreSSL), a 64-byte
+    # signature warns clearly and proceeds, while missing/wrong-length sigs still fail.
+    no_ossl_out=$(run_lib_output "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")
+    check_eq "verify_manifest_signature: no OpenSSL 3 warns and succeeds for 64-byte sig" "0" \
+        "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_GOOD'")"
+    case "$no_ossl_out" in
+        *"OpenSSL >= 3.0 not found"*)
+            pass "verify_manifest_signature: no OpenSSL 3 prints clear warning"
+            ;;
+        *)
+            fail "verify_manifest_signature: no OpenSSL 3 prints clear warning" "output was: $no_ossl_out"
+            ;;
+    esac
+    check_eq "verify_manifest_signature: no OpenSSL 3 still rejects wrong-length sig" "1" \
+        "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$SIG_SHORT'")"
+    check_eq "verify_manifest_signature: no OpenSSL 3 still rejects missing sig" "1" \
+        "$(run_lib_status "find_openssl_v3() { return 1; }; RELEASE_PUBKEY_HEX='$KEY1_HEX'; verify_manifest_signature '$MANIFEST' '$TEST_TMP/no-such.sig'")"
+else
+    fail "openssl ed25519 test setup" "OpenSSL >= 3.0 not available to run ed25519 signature tests"
+fi
+
+# ── release public key parity across all copies ────────────────────────────
+
+key_lines=$(grep -cE '^RELEASE_PUBKEY_HEX=' "$INSTALL")
+if [ "$key_lines" -eq 1 ] && grep -qE '^RELEASE_PUBKEY_HEX="[0-9a-f]{64}"$' "$INSTALL"; then
+    pass "install.sh key: one literal assignment, not taken from environment"
+else
+    fail "install.sh key" "expected one literal RELEASE_PUBKEY_HEX=\"<64 hex>\" line, found $key_lines"
+fi
+
+INSTALL_KEY_HEX=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -c '. "$INSTALL"; printf "%s" "$RELEASE_PUBKEY_HEX"')
+
+RS_KEY_HEX=$(awk '/^const FREENET_RELEASE_PUBKEY: \[u8; 32\] = \[/ { f = 1; next } f && /^\];/ { exit } f' "$UPDATE_RS" \
+    | grep -oE '0x[0-9a-fA-F]{2}' | sed 's/^0x//' | tr -d '\n' | tr 'A-F' 'a-f')
+check_eq "key parity: install.sh matches FREENET_RELEASE_PUBKEY in update.rs" "$RS_KEY_HEX" "$INSTALL_KEY_HEX"
+
+DER_KEY_HEX=$(tail -c 32 "$DOCKER_KEY_DER" | od -An -v -tx1 | tr -d ' \n')
+check_eq "key parity: install.sh matches docker/freenet-node/release-signing-key.der" "$DER_KEY_HEX" "$INSTALL_KEY_HEX"
+
+# Literal PowerShell `$releasePubkeyHex` variable sigil, not shell expansion.
+# shellcheck disable=SC2016
+ps1_key_lines=$(grep -cE '^\$releasePubkeyHex = ' "$INSTALL_PS1")
+# shellcheck disable=SC2016
+if [ "$ps1_key_lines" -eq 1 ] && grep -qE '^\$releasePubkeyHex = "[0-9a-f]{64}"$' "$INSTALL_PS1"; then
+    pass "install.ps1 key: one literal assignment, not taken from environment"
+else
+    fail "install.ps1 key" "expected one literal \$releasePubkeyHex = \"<64 hex>\" line, found $ps1_key_lines"
+fi
+# shellcheck disable=SC2016
+PS1_KEY_HEX=$(sed -n 's/^\$releasePubkeyHex = "\([0-9a-f]\{64\}\)"$/\1/p' "$INSTALL_PS1")
+check_eq "key parity: install.ps1 matches install.sh" "$INSTALL_KEY_HEX" "$PS1_KEY_HEX"
+
+WF_KEY_HEX=$(sed -n 's/^[[:space:]]*EXPECTED_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' "$CROSS_COMPILE_YML")
+check_eq "key parity: cross-compile.yml matches install.sh" "$INSTALL_KEY_HEX" "$WF_KEY_HEX"
+
+gw_key_lines=$(grep -cE '^RELEASE_PUBKEY_HEX=' "$GATEWAY_UPDATE_SH")
+if [ "$gw_key_lines" -eq 1 ] && grep -qE '^RELEASE_PUBKEY_HEX="[0-9a-f]{64}"$' "$GATEWAY_UPDATE_SH"; then
+    pass "gateway-auto-update.sh key: one literal assignment, not taken from environment"
+else
+    fail "gateway-auto-update.sh key" "expected one literal RELEASE_PUBKEY_HEX=\"<64 hex>\" line, found $gw_key_lines"
+fi
+GW_KEY_HEX=$(sed -n 's/^RELEASE_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' "$GATEWAY_UPDATE_SH")
+check_eq "key parity: gateway-auto-update.sh matches install.sh" "$INSTALL_KEY_HEX" "$GW_KEY_HEX"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "All install.sh smoke tests passed."

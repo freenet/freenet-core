@@ -29,6 +29,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use either::Either;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Serialize;
@@ -41,6 +43,77 @@ use crate::message::Transaction;
 use crate::transport::TRANSPORT_METRICS;
 
 use super::{EventKind, NetEventLog, NetEventRegister, NetLogMessage};
+
+/// Shared cell holding the external address this node has learned, written by
+/// `ConnectionManager` whenever its own address is set or changed and read by
+/// every [`TelemetryPeerId`] derived from the same `NodeConfig`. Per node, never
+/// a process global: simulations run many nodes in one process.
+pub(crate) type TelemetryAddrCell = Arc<parking_lot::RwLock<Option<std::net::SocketAddr>>>;
+
+/// This node's own peer id as a telemetry attribution string
+/// (`{public key}@{address}`), read at EMIT time.
+///
+/// A non-gateway node does not know its external address at startup, so the
+/// address falls back to the listener address (`0.0.0.0:<port>`) until the
+/// node joins and learns it. A string computed once at startup would tag every
+/// event from such a node with the listener address forever, and
+/// `Location::from_address` of an unspecified IP hashes only the port, so the
+/// location derived from it is meaningless. Cloning is cheap and all clones see
+/// the same updates.
+///
+/// One-shot startup events (`auto_update_state`, `quic_breaker_start`) fire
+/// before the node can have joined, so they carry the listener-address id; that
+/// is the id the node had when they happened.
+#[derive(Clone, Debug)]
+pub struct TelemetryPeerId(PeerIdSource);
+
+#[derive(Clone, Debug)]
+enum PeerIdSource {
+    Live {
+        key: crate::transport::TransportPublicKey,
+        fallback_addr: std::net::SocketAddr,
+        learned_addr: TelemetryAddrCell,
+    },
+    #[cfg(test)]
+    Fixed(Arc<str>),
+}
+
+impl TelemetryPeerId {
+    pub(crate) fn new(
+        key: crate::transport::TransportPublicKey,
+        fallback_addr: std::net::SocketAddr,
+        learned_addr: TelemetryAddrCell,
+    ) -> Self {
+        Self(PeerIdSource::Live {
+            key,
+            fallback_addr,
+            learned_addr,
+        })
+    }
+
+    /// A handle that always returns `id`.
+    #[cfg(test)]
+    pub(crate) fn fixed(id: &str) -> Self {
+        Self(PeerIdSource::Fixed(Arc::from(id)))
+    }
+
+    /// The current id. Same `Display` format as `PeerId`, which the collector
+    /// and dashboard parse.
+    pub fn get(&self) -> String {
+        match &self.0 {
+            PeerIdSource::Live {
+                key,
+                fallback_addr,
+                learned_addr,
+            } => {
+                let addr = (*learned_addr.read()).unwrap_or(*fallback_addr);
+                crate::node::PeerId::new(key.clone(), addr).to_string()
+            }
+            #[cfg(test)]
+            PeerIdSource::Fixed(id) => id.to_string(),
+        }
+    }
+}
 
 /// Global telemetry sender for standalone event emission from contexts
 /// that don't have access to a `NetEventRegister` (e.g., background tasks
@@ -160,7 +233,9 @@ pub(crate) struct TelemetryLocalMetricsSnapshot {
     /// at the per-second rate limiter. Always exactly
     /// `KNOWN_EVENT_TYPES.len()` rows, so the exported cardinality is fixed.
     /// Counts only events that reached the worker; channel-full drops before
-    /// it are in `enqueue_dropped_full_total`, not per type.
+    /// it are in `enqueue_dropped_full_total`, not per type. Collector-
+    /// discarded types (`ignored`, `transfer_started`) are peer-prefiltered
+    /// before enqueue and stay `[0, 0]`.
     pub event_type_admissions: Vec<[u64; 2]>,
 }
 
@@ -453,6 +528,8 @@ pub enum EventPriority {
 ///   `INTEREST_HEARTBEAT_INTERVAL` (2.5 min), from `Ring::interest_heartbeat`.
 /// - `subscription_health_snapshot`: at most one per half
 ///   `INTEREST_SWEEP_INTERVAL` (30 s), from the interest sweep.
+/// - `join_versions`: one per `transport::join_versions::JOIN_VERSIONS_INTERVAL`
+///   (1 h) from one task with `MissedTickBehavior::Delay`.
 ///
 /// The router-snapshot interval and the worker's two intervals use
 /// `MissedTickBehavior::Delay`, so their timer is the bound even after a
@@ -469,7 +546,7 @@ pub enum EventPriority {
 /// peer, per contract or per subscription: only a fixed timer makes bypassing
 /// the cap safe. `interest_expired`, for example, is emitted from the 1-minute
 /// interest sweep but once per expired interest, so it stays operational.
-pub(crate) const PERIODIC_EVENT_TYPES: [&str; 12] = [
+pub(crate) const PERIODIC_EVENT_TYPES: [&str; 13] = [
     "transport_snapshot",
     "resource_utilization",
     "router_snapshot",
@@ -482,6 +559,7 @@ pub(crate) const PERIODIC_EVENT_TYPES: [&str; 12] = [
     "outbound_message_mix",
     "interest_heartbeat_cycle",
     "subscription_health_snapshot",
+    "join_versions",
 ];
 
 /// Rate bound for a periodic event whose producer loop runs on a burst-mode
@@ -538,7 +616,7 @@ fn priority_for_event_type(event_type: &str) -> EventPriority {
 /// final `other` row, so the exported cardinality never depends on what a
 /// producer names its event. A non-zero `other` means an event type is
 /// missing from this list.
-pub(crate) const KNOWN_EVENT_TYPES: [&str; 74] = [
+pub(crate) const KNOWN_EVENT_TYPES: [&str; 78] = [
     // `event_kind_to_string`, in its order.
     "connect_start",
     "connect_connected",
@@ -581,13 +659,13 @@ pub(crate) const KNOWN_EVENT_TYPES: [&str; 74] = [
     "update_broadcast_applied",
     "update_failure",
     "update_broadcast_delivery_summary",
-    "transfer_started",
+    "transfer_started", // peer-prefiltered; kept for append-only `tel_t` index stability
     "transfer_completed",
     "transfer_failed",
     "route_success",
     "route_success_untimed",
     "route_failure",
-    "ignored",
+    "ignored", // peer-prefiltered; kept for append-only `tel_t` index stability
     "timeout",
     "peer_startup",
     "peer_shutdown",
@@ -614,6 +692,10 @@ pub(crate) const KNOWN_EVENT_TYPES: [&str; 74] = [
     "subscription_renewal_outcome",
     "stranded_recovery",
     crate::ring::FLAG_TELEMETRY_EVENT,
+    "join_versions",
+    "auto_update_state",
+    "quic_breaker_start",
+    "native_setup_outcome",
     // Must stay last.
     "other",
 ];
@@ -628,6 +710,39 @@ fn event_type_index(event_type: &str) -> usize {
         .iter()
         .position(|known| *known == event_type)
         .unwrap_or(OTHER_EVENT_TYPE_INDEX)
+}
+
+/// Event types unconditionally discarded by the central collector's ingress
+/// filters (`/etc/otelcol-contrib/config.yaml`: `filter/reduce_noise` drops
+/// `ignored` at ~29% of raw volume and `filter/drop_transfer_started` drops
+/// `transfer_started` at ~9.5%). Dropping them on the peer avoids serializing,
+/// rate-limiting, buffering, and uploading bytes the collector throws away.
+/// Keep this list in sync with the collector's `filter/*` rules when they change.
+fn is_collector_discarded_event_type(event_type: &str) -> bool {
+    matches!(event_type, "ignored" | "transfer_started")
+}
+
+#[derive(Debug, thiserror::Error)]
+enum BatchSendError {
+    #[error("failed to gzip-encode OTLP telemetry batch: {0}")]
+    Encode(#[from] std::io::Error),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+}
+
+/// Serialize `events` into OTLP JSON and gzip-compress through a `BufWriter`
+/// into a `Vec<u8>` without an intermediate uncompressed string buffer. Uses
+/// `Compression::fast()` so repetitive JSON shrinks ~7-10x with minimal time
+/// spent on the async worker thread.
+fn encode_otlp_gzip_payload(events: &[TelemetryEvent]) -> std::io::Result<Vec<u8>> {
+    let otlp_payload = to_otlp_logs(events);
+    let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut writer = std::io::BufWriter::new(encoder);
+    serde_json::to_writer(&mut writer, &otlp_payload).map_err(std::io::Error::other)?;
+    let encoder = writer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
+    encoder.finish()
 }
 
 /// Send a standalone telemetry event from any context.
@@ -679,6 +794,9 @@ pub fn send_standalone_shadow_event_with_peer_id(
 }
 
 fn send_standalone_event_inner(event_type: &str, peer_id: &str, event_data: serde_json::Value) {
+    if is_collector_discarded_event_type(event_type) {
+        return;
+    }
     if let Some(channel) = TELEMETRY_SENDER.get() {
         let event = standalone_event(event_type, peer_id, event_data);
         try_enqueue_event(&channel.sender, &channel.metrics, event);
@@ -767,11 +885,10 @@ pub struct TelemetryReporter {
     /// without a `NetLogMessage` carrying one (timeouts, transfer
     /// events, transport snapshots). Without it those events carry an
     /// empty `peer_id` and cannot be attributed to a sender in the
-    /// collector (#4345 observability gap). The address portion is
-    /// best-effort for non-gateway nodes (listener fallback until
-    /// external-address discovery — same caveat as the shadow-RTT
-    /// events, see `p2p_impl.rs` and #4294).
-    local_peer_id: String,
+    /// collector (#4345 observability gap). Read at emit time, so the
+    /// address portion follows the node's external address once it is
+    /// learned (listener fallback only until then).
+    local_peer_id: TelemetryPeerId,
 }
 
 #[allow(dead_code)]
@@ -961,7 +1078,7 @@ impl TelemetryReporter {
     /// or in a test build/harness (`cfg(test)` / running under a cargo
     /// `deps/` harness — see `running_under_cargo_test` and
     /// `telemetry_suppression_reason`).
-    pub fn new(config: &TelemetryConfig, local_peer_id: String) -> Option<Self> {
+    pub fn new(config: &TelemetryConfig, local_peer_id: TelemetryPeerId) -> Option<Self> {
         // The suppression decision lives in the pure `telemetry_suppression_reason`
         // so it can be unit-tested for both a production release binary (must NOT
         // suppress) and every test/sim path (must suppress). See that function for
@@ -1069,6 +1186,12 @@ impl NetEventRegister for TelemetryReporter {
         async move {
             for log_msg in NetLogMessage::to_log_message(logs) {
                 let event_type = event_kind_to_string(&log_msg.kind);
+                // Drop collector-discarded events before JSON serialization
+                // and channel enqueue so they neither contend for `self.sender`
+                // nor skew `enqueue_succeeded_total` against `admit_event`.
+                if is_collector_discarded_event_type(&event_type) {
+                    continue;
+                }
                 // Aggregate connect-emission counts onto the periodic
                 // RouterSnapshot (`connect_accepts_emitted`/`_rejects_emitted`).
                 // This is the exact point the per-event `connect_connected` /
@@ -1127,7 +1250,7 @@ impl NetEventRegister for TelemetryReporter {
         let sender = self.sender.clone();
         let metrics = self.metrics.clone();
         let op_type = op_type.to_string();
-        let local_peer_id = self.local_peer_id.clone();
+        let local_peer_id = self.local_peer_id.get();
         async move {
             let event = TelemetryEvent {
                 timestamp: current_timestamp_ms(),
@@ -1164,7 +1287,7 @@ struct TelemetryWorker {
     /// Receiver for per-transfer telemetry events from transport layer
     transfer_event_receiver: mpsc::Receiver<super::TransferEvent>,
     /// This node's own peer id — see `TelemetryReporter::local_peer_id`.
-    local_peer_id: String,
+    local_peer_id: TelemetryPeerId,
     /// Batch ticks counted since startup, used to throttle
     /// `resource_utilization` emits to one per
     /// [`RESOURCE_TELEMETRY_BATCH_INTERVAL`] ticks (~60s). Advanced by
@@ -1182,7 +1305,7 @@ impl TelemetryWorker {
         receiver: mpsc::Receiver<TelemetryCommand>,
         transport_snapshot_interval_secs: u64,
         transfer_event_receiver: mpsc::Receiver<super::TransferEvent>,
-        local_peer_id: String,
+        local_peer_id: TelemetryPeerId,
         metrics: Arc<TelemetryLocalMetrics>,
     ) -> Self {
         let (_network_efficiency_sender, network_efficiency_receiver) = mpsc::channel(1);
@@ -1204,7 +1327,7 @@ impl TelemetryWorker {
         network_efficiency_receiver: mpsc::Receiver<TelemetryCommand>,
         transport_snapshot_interval_secs: u64,
         transfer_event_receiver: mpsc::Receiver<super::TransferEvent>,
-        local_peer_id: String,
+        local_peer_id: TelemetryPeerId,
         metrics: Arc<TelemetryLocalMetrics>,
     ) -> Self {
         Self::new_inner(
@@ -1227,7 +1350,7 @@ impl TelemetryWorker {
         network_efficiency_channel_open: bool,
         transport_snapshot_interval_secs: u64,
         transfer_event_receiver: mpsc::Receiver<super::TransferEvent>,
-        local_peer_id: String,
+        local_peer_id: TelemetryPeerId,
         metrics: Arc<TelemetryLocalMetrics>,
     ) -> Self {
         Self {
@@ -1261,7 +1384,7 @@ impl TelemetryWorker {
     ) -> TelemetryEvent {
         TelemetryEvent {
             timestamp: current_timestamp_ms(),
-            peer_id: self.local_peer_id.clone(),
+            peer_id: self.local_peer_id.get(),
             transaction_id: String::new(), // Not tied to a transaction
             event_type: "transport_snapshot".to_string(),
             event_data: snapshot.upload_json().unwrap_or_else(|error| {
@@ -1285,7 +1408,7 @@ impl TelemetryWorker {
     fn resource_utilization_telemetry(&self) -> TelemetryEvent {
         TelemetryEvent {
             timestamp: current_timestamp_ms(),
-            peer_id: self.local_peer_id.clone(),
+            peer_id: self.local_peer_id.get(),
             transaction_id: String::new(), // Node-wide, not tied to a transaction.
             event_type: "resource_utilization".to_string(),
             event_data: crate::node::resource_metrics::sample().to_telemetry_value(),
@@ -1324,11 +1447,27 @@ impl TelemetryWorker {
         };
         TelemetryEvent {
             timestamp: current_timestamp_ms(),
-            peer_id: self.local_peer_id.clone(),
+            peer_id: self.local_peer_id.get(),
             transaction_id: String::new(), // Not available at transport layer
             event_type: event_type.to_string(),
             event_data: event_kind_to_json(&super::EventKind::Transfer(transfer_event)),
             priority: priority_for_event_type(event_type),
+        }
+    }
+
+    /// Handle one transport-layer transfer event, dropping `Started` before
+    /// JSON serialization (`transfer_started` is dropped unconditionally by
+    /// the collector; `Completed` and `Failed` carry the outcome, byte count,
+    /// and duration). Exhaustive match so any future `TransferEvent` variant
+    /// is reviewed explicitly.
+    async fn handle_transfer_event(&mut self, transfer_event: super::TransferEvent) {
+        match transfer_event {
+            super::TransferEvent::Started { .. } => {}
+            other @ (super::TransferEvent::Completed { .. }
+            | super::TransferEvent::Failed { .. }) => {
+                let event = self.transfer_event_to_telemetry(other);
+                self.handle_event(event).await;
+            }
         }
     }
 
@@ -1399,10 +1538,9 @@ impl TelemetryWorker {
                     }
                 },
                 transfer_event = self.transfer_event_receiver.recv() => {
-                    // Handle per-transfer telemetry events from transport layer
+                    // Handle per-transfer telemetry events from transport layer.
                     if let Some(transfer_event) = transfer_event {
-                        let event = self.transfer_event_to_telemetry(transfer_event);
-                        self.handle_event(event).await;
+                        self.handle_transfer_event(transfer_event).await;
                     }
                 },
                 _ = batch_interval.tick() => {
@@ -1505,6 +1643,14 @@ impl TelemetryWorker {
     }
 
     async fn handle_event(&mut self, event: TelemetryEvent) {
+        // Defense-in-depth guard: producer paths (`register_events`,
+        // `emit_transfer_started`, and `send_standalone_event_inner`) already
+        // skip collector-discarded types before enqueue, and any direct caller
+        // hitting `handle_event` is also filtered before consuming operational
+        // rate-limit tokens.
+        if is_collector_discarded_event_type(&event.event_type) {
+            return;
+        }
         let is_efficiency = is_network_efficiency_event(&event);
         // Rate limiting (periodic streams bypass the cap, #6001)
         if !self.admit_event(event.priority, &event.event_type, Instant::now()) {
@@ -1594,7 +1740,16 @@ impl TelemetryWorker {
             .batch_send_attempts_total
             .fetch_add(1, Ordering::Relaxed);
 
-        match self.send_batch(&events).await {
+        let result = self.send_batch(&events).await;
+        self.handle_flush_outcome(events, result);
+    }
+
+    fn handle_flush_outcome(
+        &mut self,
+        events: Vec<TelemetryEvent>,
+        result: Result<(), BatchSendError>,
+    ) {
+        match result {
             Ok(()) => {
                 self.metrics
                     .batch_send_successes_total
@@ -1617,7 +1772,16 @@ impl TelemetryWorker {
                 self.backoff_ms = 0;
                 self.last_send = Instant::now();
             }
-            Err(e) => {
+            Err(BatchSendError::Encode(e)) => {
+                // Local JSON/gzip encoding error is deterministic for this
+                // batch: log and drop rather than requeuing and wedging the
+                // upload buffer indefinitely.
+                tracing::warn!(error = %e, batch_len = events.len(), "Failed to encode telemetry batch; dropping");
+                self.metrics
+                    .batch_send_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(BatchSendError::Http(e)) => {
                 tracing::warn!(error = %e, "Failed to send telemetry batch, will retry with backoff");
 
                 // Exponential backoff with jitter (0-25% of base backoff) to prevent thundering herd
@@ -1670,19 +1834,38 @@ impl TelemetryWorker {
         self.buffer.extend(events.into_iter().take(retained));
     }
 
-    async fn send_batch(&self, events: &[TelemetryEvent]) -> Result<(), reqwest::Error> {
-        // Convert to OTLP JSON format
-        let otlp_payload = to_otlp_logs(events);
-
+    async fn send_batch(&self, events: &[TelemetryEvent]) -> Result<(), BatchSendError> {
+        let compressed = encode_otlp_gzip_payload(events)?;
         let url = format!("{}/v1/logs", self.endpoint);
 
-        self.http_client
+        let mut response = self
+            .http_client
             .post(&url)
             .header("Content-Type", "application/json")
-            .json(&otlp_payload)
+            .header("Content-Encoding", "gzip")
+            .body(compressed)
             .send()
             .await?
             .error_for_status()?;
+        // Drain tiny OTLP 200 OK bodies (`{}` / `{"partialSuccess":{}}`) so
+        // hyper can pool and reuse the HTTP/1.1 keep-alive connection across
+        // periodic batches, while strictly capping drained bytes so an on-path
+        // MITM or captive portal over plaintext HTTP cannot trigger unbounded
+        // heap allocation.
+        const MAX_RESPONSE_DRAIN_BYTES: usize = 64 * 1024;
+        let mut drained = 0usize;
+        while drained < MAX_RESPONSE_DRAIN_BYTES {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    drained = drained.saturating_add(chunk.len());
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::debug!(error = %err, "Failed to drain OTLP 200 OK response body");
+                    break;
+                }
+            }
+        }
 
         Ok(())
     }
@@ -2141,8 +2324,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     target,
                     htl,
                     timestamp,
+                    upstream,
+                    key_location,
                 } => {
-                    serde_json::json!({
+                    let mut json = serde_json::json!({
                         "type": "get_request",
                         "id": id.to_string(),
                         "requester": requester.to_string(),
@@ -2150,7 +2335,16 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "target": target.to_string(),
                         "htl": htl,
                         "timestamp": timestamp,
-                    })
+                    });
+                    // Additive fields: absent when unknown, so consumers that
+                    // predate them keep working.
+                    if let Some(up) = upstream {
+                        json["upstream"] = serde_json::Value::String(up.to_string());
+                    }
+                    if let Some(loc) = key_location {
+                        json["key_location"] = serde_json::json!(loc.as_f64());
+                    }
+                    json
                 }
                 GetEvent::GetSuccess {
                     id,
@@ -2185,8 +2379,11 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     hop_count,
                     elapsed_ms,
                     timestamp,
+                    key_location,
+                    downstream_wait_ms,
+                    downstream_timeout_attempts,
                 } => {
-                    serde_json::json!({
+                    let mut json = serde_json::json!({
                         "type": "get_not_found",
                         "id": id.to_string(),
                         "requester": requester.to_string(),
@@ -2195,7 +2392,17 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "hop_count": hop_count,
                         "elapsed_ms": elapsed_ms,
                         "timestamp": timestamp,
-                    })
+                    });
+                    if let Some(loc) = key_location {
+                        json["key_location"] = serde_json::json!(loc.as_f64());
+                    }
+                    if let Some(ms) = downstream_wait_ms {
+                        json["downstream_wait_ms"] = serde_json::json!(ms);
+                    }
+                    if let Some(n) = downstream_timeout_attempts {
+                        json["downstream_timeout_attempts"] = serde_json::json!(n);
+                    }
+                    json
                 }
                 GetEvent::GetFailure {
                     id,
@@ -2225,6 +2432,8 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     to,
                     key,
                     timestamp,
+                    found,
+                    key_location,
                 } => {
                     let mut json = serde_json::json!({
                         "type": "get_response_sent",
@@ -2235,6 +2444,14 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     });
                     if let Some(k) = key {
                         json["key"] = serde_json::Value::String(k.to_string());
+                    }
+                    if let Some(f) = found {
+                        json["result"] = serde_json::Value::String(
+                            if *f { "found" } else { "not_found" }.to_string(),
+                        );
+                    }
+                    if let Some(loc) = key_location {
+                        json["key_location"] = serde_json::json!(loc.as_f64());
                     }
                     json
                 }
@@ -2683,6 +2900,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     expected_bytes,
                     direction,
                     tx_id,
+                    transport,
                     timestamp,
                 } => {
                     serde_json::json!({
@@ -2692,6 +2910,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "expected_bytes": expected_bytes,
                         "direction": format!("{:?}", direction),
                         "tx_id": tx_id.as_ref().map(|t| t.to_string()),
+                        "transport": transport.label(),
                         "timestamp": timestamp,
                     })
                 }
@@ -2711,6 +2930,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     min_rtt_ms,
                     peak_flightsize_bytes,
                     direction,
+                    transport,
                     timestamp,
                 } => {
                     serde_json::json!({
@@ -2730,6 +2950,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "min_rtt_ms": min_rtt_ms,
                         "peak_flightsize_bytes": peak_flightsize_bytes,
                         "direction": format!("{:?}", direction),
+                        "transport": transport.label(),
                         "timestamp": timestamp,
                     })
                 }
@@ -2740,6 +2961,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     reason,
                     elapsed_ms,
                     direction,
+                    transport,
                     timestamp,
                 } => {
                     serde_json::json!({
@@ -2750,6 +2972,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "reason": reason,
                         "elapsed_ms": elapsed_ms,
                         "direction": format!("{:?}", direction),
+                        "transport": transport.label(),
                         "timestamp": timestamp,
                     })
                 }
@@ -2951,6 +3174,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.packets_retransmitted),
             );
             m.insert(
+                "bytes_retransmitted".into(),
+                serde_json::json!(snapshot.bytes_retransmitted),
+            );
+            m.insert(
                 "packets_abandoned".into(),
                 serde_json::json!(snapshot.packets_abandoned),
             );
@@ -3028,12 +3255,144 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.upgrade_control_received),
             );
             m.insert(
+                "upgrade_decline_suppressed".into(),
+                serde_json::json!(snapshot.upgrade_decline_suppressed),
+            );
+            m.insert(
                 "handshake_unauthenticated_dropped".into(),
                 serde_json::json!(snapshot.handshake_unauthenticated_dropped),
             );
             m.insert(
                 "quic_endpoint_down".into(),
                 serde_json::json!(snapshot.quic_endpoint_down),
+            );
+            m.insert(
+                "quic_adapter_panicked".into(),
+                serde_json::json!(snapshot.quic_adapter_panicked),
+            );
+            m.insert(
+                "quic_breaker_trips".into(),
+                serde_json::json!(snapshot.quic_breaker_trips),
+            );
+            m.insert(
+                "quic_send_refused".into(),
+                serde_json::json!(snapshot.quic_send_refused),
+            );
+            m.insert(
+                "quic_breaker_suppressed".into(),
+                serde_json::json!(snapshot.quic_breaker_suppressed),
+            );
+            m.insert(
+                "quic_endpoint".into(),
+                serde_json::json!(snapshot.quic_endpoint),
+            );
+            m.insert(
+                "connect_native_offered_zero".into(),
+                serde_json::json!(snapshot.connect_native_offered_zero),
+            );
+            m.insert(
+                "connect_native_offered_nonzero".into(),
+                serde_json::json!(snapshot.connect_native_offered_nonzero),
+            );
+            m.insert(
+                "connect_native_decided_native".into(),
+                serde_json::json!(snapshot.connect_native_decided_native),
+            );
+            m.insert(
+                "connect_native_decided_udp".into(),
+                serde_json::json!(snapshot.connect_native_decided_udp),
+            );
+            m.insert(
+                "connect_native_decision_without_offer".into(),
+                serde_json::json!(snapshot.connect_native_decision_without_offer),
+            );
+            m.insert(
+                "connect_native_decision_native_unsupported".into(),
+                serde_json::json!(snapshot.connect_native_decision_native_unsupported),
+            );
+            m.insert(
+                "connect_native_decision_over_cap".into(),
+                serde_json::json!(snapshot.connect_native_decision_over_cap),
+            );
+            m.insert(
+                "connect_native_demotions".into(),
+                serde_json::json!(snapshot.connect_native_demotions),
+            );
+            m.insert(
+                "connect_native_acceptor_demotions".into(),
+                serde_json::json!(snapshot.connect_native_acceptor_demotions),
+            );
+            m.insert(
+                "connect_native_admission_refused".into(),
+                serde_json::json!(snapshot.connect_native_admission_refused),
+            );
+            m.insert(
+                "connect_native_admission_control_dropped".into(),
+                serde_json::json!(snapshot.connect_native_admission_control_dropped),
+            );
+            m.insert(
+                "connect_native_rescued_by_udp_joiner".into(),
+                serde_json::json!(snapshot.connect_native_rescued_by_udp_joiner),
+            );
+            m.insert(
+                "connect_native_rescued_by_udp_acceptor".into(),
+                serde_json::json!(snapshot.connect_native_rescued_by_udp_acceptor),
+            );
+            m.insert(
+                "connect_native_fallback_connected_joiner".into(),
+                serde_json::json!(snapshot.connect_native_fallback_connected_joiner),
+            );
+            m.insert(
+                "connect_native_fallback_connected_acceptor".into(),
+                serde_json::json!(snapshot.connect_native_fallback_connected_acceptor),
+            );
+            m.insert(
+                "connect_native_both_dials_connected_udp_first".into(),
+                serde_json::json!(snapshot.connect_native_both_dials_connected_udp_first),
+            );
+            m.insert(
+                "connect_native_both_dials_connected_native_first".into(),
+                serde_json::json!(snapshot.connect_native_both_dials_connected_native_first),
+            );
+            m.insert(
+                "connect_native_survivor_swapped".into(),
+                serde_json::json!(snapshot.connect_native_survivor_swapped),
+            );
+            m.insert(
+                "connect_native_survivor_udp_dropped".into(),
+                serde_json::json!(snapshot.connect_native_survivor_udp_dropped),
+            );
+            m.insert(
+                "connect_native_punch_allowance_used".into(),
+                serde_json::json!(snapshot.connect_native_punch_allowance_used),
+            );
+            m.insert(
+                "connect_native_punch_allowance_exhausted_peer".into(),
+                serde_json::json!(snapshot.connect_native_punch_allowance_exhausted_peer),
+            );
+            m.insert(
+                "connect_native_punch_allowance_exhausted_node".into(),
+                serde_json::json!(snapshot.connect_native_punch_allowance_exhausted_node),
+            );
+            m.insert(
+                "connect_native_punch_refused_proven".into(),
+                serde_json::json!(snapshot.connect_native_punch_refused_proven),
+            );
+            m.insert(
+                "connect_native_punch_refused_unproven".into(),
+                serde_json::json!(snapshot.connect_native_punch_refused_unproven),
+            );
+            m.insert(
+                "connect_native_offer_level".into(),
+                serde_json::json!(snapshot.connect_native_offer_level),
+            );
+            m.insert(
+                "connect_native_offer_percent".into(),
+                serde_json::json!(snapshot.connect_native_offer_percent),
+            );
+            m.insert(
+                "connect_native_offer_ready".into(),
+                serde_json::json!(snapshot.connect_native_offer_ready),
             );
             m.insert(
                 "quic_close_sent_node_dropped_peer".into(),
@@ -3047,6 +3406,170 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 "quic_close_sent_identity_mismatch".into(),
                 serde_json::json!(snapshot.quic_close_sent_identity_mismatch),
             );
+            m.insert(
+                "quic_close_sent_send_abort_limit".into(),
+                serde_json::json!(snapshot.quic_close_sent_send_abort_limit),
+            );
+            m.insert(
+                "quic_close_sent_peer_not_acknowledging".into(),
+                serde_json::json!(snapshot.quic_close_sent_peer_not_acknowledging),
+            );
+            m.insert(
+                "quic_close_sent_control_refused".into(),
+                serde_json::json!(snapshot.quic_close_sent_control_refused),
+            );
+            m.insert(
+                "quic_close_sent_session_ended".into(),
+                serde_json::json!(snapshot.quic_close_sent_session_ended),
+            );
+            m.insert(
+                "quic_close_sent_recycle_for_data".into(),
+                serde_json::json!(snapshot.quic_close_sent_recycle_for_data),
+            );
+            m.insert(
+                "quic_close_sent_over_budget".into(),
+                serde_json::json!(snapshot.quic_close_sent_over_budget),
+            );
+            m.insert(
+                "quic_close_sent_version_incompatible".into(),
+                serde_json::json!(snapshot.quic_close_sent_version_incompatible),
+            );
+            m.insert(
+                "quic_close_sent_hello_refused".into(),
+                serde_json::json!(snapshot.quic_close_sent_hello_refused),
+            );
+            {
+                use crate::transport::metrics::{
+                    NativeSetupOutcome, QuicCloseCode, QuicFallback, QuicPathAge,
+                    QuicUpgradeOutcome,
+                };
+                for (i, count) in snapshot.quic_close_received.iter().enumerate() {
+                    let label = QuicCloseCode::ALL
+                        .get(i)
+                        .map_or("unknown_code", |code| code.label());
+                    m.insert(format!("quic_close_received_{label}"), (*count).into());
+                }
+                for (outcome, count) in QuicUpgradeOutcome::ALL.iter().zip(snapshot.quic_upgrade) {
+                    m.insert(format!("quic_upgrade_{}", outcome.label()), count.into());
+                }
+                for (cause, count) in QuicFallback::ALL.iter().zip(snapshot.quic_fallback) {
+                    m.insert(format!("quic_fallback_{}", cause.label()), count.into());
+                }
+                for (cause, count) in QuicFallback::ALL.iter().zip(snapshot.quic_carried_fallback) {
+                    m.insert(
+                        format!("quic_carried_fallback_{}", cause.label()),
+                        count.into(),
+                    );
+                }
+                for (cause, count) in QuicFallback::ALL.iter().zip(snapshot.quic_churned_fallback) {
+                    m.insert(
+                        format!("quic_churned_fallback_{}", cause.label()),
+                        count.into(),
+                    );
+                }
+                for (age, count) in QuicPathAge::ALL.iter().zip(snapshot.quic_path_age_at_close) {
+                    m.insert(
+                        format!("quic_path_age_at_close_{}", age.label()),
+                        count.into(),
+                    );
+                }
+                for (outcome, count) in NativeSetupOutcome::ALL
+                    .iter()
+                    .zip(snapshot.connect_native_setup)
+                {
+                    m.insert(
+                        format!("connect_native_setup_{}", outcome.label()),
+                        count.into(),
+                    );
+                }
+                for (side, counts) in [
+                    ("joiner", snapshot.connect_native_setup_joiner),
+                    ("acceptor", snapshot.connect_native_setup_acceptor),
+                ] {
+                    for (outcome, count) in NativeSetupOutcome::ALL.iter().zip(counts) {
+                        m.insert(
+                            format!("connect_native_setup_{side}_{}", outcome.label()),
+                            count.into(),
+                        );
+                    }
+                }
+                for (counter, count) in crate::transport::metrics::ConnectArmCounter::ALL
+                    .iter()
+                    .zip(snapshot.connect_arm)
+                {
+                    m.insert(format!("connect_arm_{}", counter.label()), count.into());
+                }
+                for (outcome, count) in crate::transport::metrics::GatewayAdmission::ALL
+                    .iter()
+                    .zip(snapshot.quic_gateway_admission)
+                {
+                    m.insert(
+                        format!("quic_gateway_admission_{}", outcome.label()),
+                        count.into(),
+                    );
+                }
+                for (event, count) in crate::transport::metrics::EvaluatorEvent::ALL
+                    .iter()
+                    .zip(snapshot.connect_evaluator)
+                {
+                    m.insert(format!("connect_evaluator_{}", event.label()), count.into());
+                }
+                for (outcome, count) in crate::transport::metrics::GatewayNativeJoin::ALL
+                    .iter()
+                    .zip(snapshot.gateway_native_join)
+                {
+                    m.insert(
+                        format!("gateway_native_join_{}", outcome.label()),
+                        count.into(),
+                    );
+                }
+                for (outcome, count) in NativeSetupOutcome::ALL
+                    .iter()
+                    .zip(snapshot.gateway_native_join_failure)
+                {
+                    m.insert(
+                        format!("gateway_native_join_failure_{}", outcome.label()),
+                        count.into(),
+                    );
+                }
+                for (bucket, count) in crate::transport::metrics::GatewayNativeJoinTime::ALL
+                    .iter()
+                    .zip(snapshot.gateway_native_join_time)
+                {
+                    m.insert(
+                        format!("gateway_native_join_time_{}", bucket.label()),
+                        count.into(),
+                    );
+                }
+            }
+            m.insert(
+                "quic_establish_ms_p50".into(),
+                serde_json::json!(snapshot.quic_establish_ms_p50),
+            );
+            m.insert(
+                "quic_establish_ms_p90".into(),
+                serde_json::json!(snapshot.quic_establish_ms_p90),
+            );
+            m.insert(
+                "quic_establish_samples".into(),
+                serde_json::json!(snapshot.quic_establish_samples),
+            );
+            m.insert(
+                "quic_paths_offered_or_dialing".into(),
+                serde_json::json!(snapshot.quic_paths_offered_or_dialing),
+            );
+            m.insert(
+                "quic_paths_active".into(),
+                serde_json::json!(snapshot.quic_paths_active),
+            );
+            m.insert(
+                "quic_flow_control_window_bytes".into(),
+                serde_json::json!(snapshot.quic_flow_control_window_bytes),
+            );
+            // Flat, a key per non-zero count, as the upload carries them.
+            for (key, count) in snapshot.quic_data.upload_keys() {
+                m.insert(key, count.into());
+            }
             m.insert(
                 "nat_fail_samples".into(),
                 serde_json::json!(snapshot.nat_fail_samples),
@@ -3078,6 +3601,14 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
             m.insert(
                 "inbound_stream_evicted_age".into(),
                 serde_json::json!(snapshot.inbound_stream_evicted_age),
+            );
+            m.insert(
+                "inbound_stream_stream_id_on_both_paths".into(),
+                serde_json::json!(snapshot.inbound_stream_stream_id_on_both_paths),
+            );
+            m.insert(
+                "inbound_stream_complete_charge_past_age".into(),
+                serde_json::json!(snapshot.inbound_stream_complete_charge_past_age),
             );
             m.insert(
                 "nat_attempts_connect_joiner".into(),
@@ -3173,6 +3704,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.quic_ingress_no_ingress),
             );
             m.insert(
+                "quic_ingress_reserve_full".into(),
+                serde_json::json!(snapshot.quic_ingress_reserve_full),
+            );
+            m.insert(
                 "egress_immediate".into(),
                 serde_json::json!(snapshot.egress_immediate),
             );
@@ -3243,6 +3778,22 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
             m.insert(
                 "egress_debt_forgiven_bytes".into(),
                 serde_json::json!(snapshot.egress_debt_forgiven_bytes),
+            );
+            m.insert(
+                "egress_retransmits_deferred".into(),
+                serde_json::json!(snapshot.egress_retransmits_deferred),
+            );
+            m.insert(
+                "egress_retransmits_uncapped".into(),
+                serde_json::json!(snapshot.egress_retransmits_uncapped),
+            );
+            m.insert(
+                "egress_retransmits_uncapped_bytes".into(),
+                serde_json::json!(snapshot.egress_retransmits_uncapped_bytes),
+            );
+            m.insert(
+                "egress_probes_skipped".into(),
+                serde_json::json!(snapshot.egress_probes_skipped),
             );
             for (key, count) in snapshot.nonzero_conn_identity() {
                 m.insert(key, serde_json::json!(count));
@@ -3357,6 +3908,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 "delegate_module_cache_total_bytes": snapshot.delegate_module_cache_total_bytes,
                 "delegate_module_cache_budget_bytes": snapshot.delegate_module_cache_budget_bytes,
                 "delegate_module_cache_evictions_total": snapshot.delegate_module_cache_evictions_total,
+                "compile": snapshot.compile,
                 "broadcast_stream_attempts_total": snapshot.broadcast_stream_attempts_total,
                 "broadcast_stream_failures_total": snapshot.broadcast_stream_failures_total,
                 "broadcast_stream_failures_last_snapshot": snapshot.broadcast_stream_failures_last_snapshot,
@@ -3842,6 +4394,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "hosting_cost_evictions_total".to_string(),
                     serde_json::json!(snapshot.hosting_cost_evictions_total),
                 );
+                obj.insert(
+                    "hosting_idle_ttl_evictions_total".to_string(),
+                    serde_json::json!(snapshot.hosting_idle_ttl_evictions_total),
+                );
                 // Local notification-delivery outcomes (#4681). These replace a
                 // diagnostic that #5040 had to remove: the no-local-subscriber
                 // case cannot be logged per occurrence (22k lines/day) and its
@@ -3908,6 +4464,56 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "hosting_retractions_dropped".to_string(),
                     serde_json::json!(snapshot.hosting_retractions_dropped),
                 );
+                // Delegate lane counters. Pinned by
+                // `router_snapshot_json_includes_delegate_lane_counters`.
+                obj.insert(
+                    "delegate_lane_requests_refused".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_requests_refused),
+                );
+                obj.insert(
+                    "delegate_lane_panics".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_panics),
+                );
+                obj.insert(
+                    "delegate_lane_deaths".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_deaths),
+                );
+                obj.insert(
+                    "inter_delegate_messages_dropped".to_string(),
+                    serde_json::json!(snapshot.inter_delegate_messages_dropped),
+                );
+                obj.insert(
+                    "delegate_lane_runs".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_runs),
+                );
+                obj.insert(
+                    "delegate_lane_forwarded_busy".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_forwarded_busy),
+                );
+                obj.insert(
+                    "delegate_lane_forwarded_parked".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_forwarded_parked),
+                );
+                obj.insert(
+                    "delegate_lane_forwarded_loop_owned".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_forwarded_loop_owned),
+                );
+                obj.insert(
+                    "delegate_lane_forwarded_unit_bound".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_forwarded_unit_bound),
+                );
+                obj.insert(
+                    "delegate_lane_forwarded_not_runnable".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_forwarded_not_runnable),
+                );
+                obj.insert(
+                    "delegate_lane_forwarded_forged".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_forwarded_forged),
+                );
+                obj.insert(
+                    "delegate_lane_forwarded_lane_down".to_string(),
+                    serde_json::json!(snapshot.delegate_lane_forwarded_lane_down),
+                );
                 // Streamed-transfer abort counters (Group B), routing/hosting
                 // attribution (Group C), and connect-emit counters — same
                 // hand-mirror footgun: a new `RouterSnapshotInfo` field is
@@ -3958,6 +4564,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     ),
                     ("ring_connections", snapshot.ring_connections),
                     ("transient_connections", snapshot.transient_connections),
+                    (
+                        "transient_largest_source",
+                        snapshot.transient_largest_source,
+                    ),
                     ("connections_to_gateways", snapshot.connections_to_gateways),
                     ("relayed_gets_total", snapshot.relayed_gets_total),
                     ("relayed_puts_total", snapshot.relayed_puts_total),
@@ -3966,6 +4576,30 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         snapshot.relayed_subscribes_total,
                     ),
                     ("relayed_updates_total", snapshot.relayed_updates_total),
+                    (
+                        "contract_lane_refused_client_total",
+                        snapshot.contract_lane_refused_client_total,
+                    ),
+                    (
+                        "contract_lane_refused_relay_total",
+                        snapshot.contract_lane_refused_relay_total,
+                    ),
+                    (
+                        "contract_lane_refused_background_total",
+                        snapshot.contract_lane_refused_background_total,
+                    ),
+                    (
+                        "relay_admission_refused_total",
+                        snapshot.relay_admission_refused_total,
+                    ),
+                    (
+                        "relay_get_overload_not_found_total",
+                        snapshot.relay_get_overload_not_found_total,
+                    ),
+                    (
+                        "put_finalized_local_after_forward_failure_total",
+                        snapshot.put_finalized_local_after_forward_failure_total,
+                    ),
                     ("connect_accepts_emitted", snapshot.connect_accepts_emitted),
                     ("connect_rejects_emitted", snapshot.connect_rejects_emitted),
                     (
@@ -3983,6 +4617,14 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     (
                         "bootstrap_transient_expired",
                         snapshot.bootstrap_transient_expired,
+                    ),
+                    (
+                        "bootstrap_transient_source_refusals",
+                        snapshot.bootstrap_transient_source_refusals,
+                    ),
+                    (
+                        "bootstrap_transient_evictions",
+                        snapshot.bootstrap_transient_evictions,
                     ),
                     (
                         "bootstrap_promoted_to_ring",
@@ -4187,7 +4829,11 @@ mod tests {
     #[test]
     fn telemetry_reporter_suppressed_in_test_build() {
         assert!(
-            TelemetryReporter::new(&prod_like_config(), "peer-under-test".to_string()).is_none(),
+            TelemetryReporter::new(
+                &prod_like_config(),
+                TelemetryPeerId::fixed("peer-under-test")
+            )
+            .is_none(),
             "test builds must not ship telemetry to the production collector (#4366)"
         );
     }
@@ -4382,12 +5028,19 @@ mod tests {
         // `rejected_oversized` population outcome across the 6 sources, and
         // the `over_size_bound` entry in `current`), 7 x 21 bytes at u64::MAX
         // = 147: measured 15342, still within this limit. Raised by #6001 for
-        // the 149 counters of `tel_t` and `tel`: measured 18629.
-        const MAX_WORST_CASE_JSON_BYTES: usize = 18_688;
+        // the 149 counters of `tel_t` and `tel`: measured 18629. Raised for
+        // the 4 `recv_ap` counters (already-applied skips): measured 18725.
+        // Raised by #6151 for the `quic_breaker_start` row of `tel_t` (2
+        // counters, 42 bytes at u64::MAX): measured 18857. At #6151 the busy
+        // JSON block measured 6789, the empty one 2479, and the busy OTLP
+        // marginal 6865, all within their budgets.
+        const MAX_WORST_CASE_JSON_BYTES: usize = 19_072;
         // Raised from 2_048 by #5647 for the same 7 new counters, about 2 bytes
         // each in an all-zero block (a digit and a comma): measured 2057.
         // Raised again by #6001 for `tel_t` and `tel`: measured 2515.
-        const MAX_EMPTY_OTLP_MARGINAL_BYTES: usize = 2_560;
+        // Raised by #6151 for the `quic_breaker_start` row of `tel_t`
+        // (measured 2555 with that row, 5 bytes under the old 2_560).
+        const MAX_EMPTY_OTLP_MARGINAL_BYTES: usize = 2_816;
         // Raised from 5_120 (2026-08-07) to admit `ms_size` + `ms_unt_age`,
         // the two counters added for #5153. The budget exists to force this
         // arithmetic, not to forbid growth, so here it is:
@@ -4418,8 +5071,12 @@ mod tests {
         // digits); no fleet value approaches it, so it constrains schema shape
         // rather than real bytes. Raised by #5647 for the same 7 counters as
         // MAX_WORST_CASE_JSON_BYTES (147 bytes at u64::MAX): measured 15414.
-        // Raised by #6001 for `tel_t` and `tel`: measured 18703.
-        const MAX_WORST_OTLP_MARGINAL_BYTES: usize = 18_816;
+        // Raised by #6001 for `tel_t` and `tel`: measured 18703. Raised for the
+        // `join_versions` row of `tel_t` (2 counters, 44 bytes at u64::MAX):
+        // measured 18845. Raised by #6151 for the `quic_breaker_start` row
+        // (2 counters at u64::MAX): measured 18933, 11 bytes under the old
+        // 18_944.
+        const MAX_WORST_OTLP_MARGINAL_BYTES: usize = 19_200;
         const MAX_NULL_OTLP_MARGINAL_BYTES: usize = 64;
 
         let diagnostic = |value| crate::router::NetworkEfficiencyV1 {
@@ -4443,6 +5100,7 @@ mod tests {
             recv_n: [[value; 9]; 4],
             recv_tn: [[value; 9]; 10],
             recv_tb: [[value; 9]; 10],
+            recv_ap: [value; 4],
             state_n: [value; 9],
             state_b: [value; 9],
             state: [value; 9],
@@ -4475,7 +5133,7 @@ mod tests {
         let object = block
             .as_object()
             .expect("network_efficiency_v1 must remain a JSON object");
-        assert_eq!(object.len(), 39, "schema must remain fixed-cardinality");
+        assert_eq!(object.len(), 40, "schema must remain fixed-cardinality");
         let encoded = serde_json::to_vec(block).expect("serialize diagnostic block");
         assert!(
             encoded.len() <= MAX_BUSY_JSON_BYTES,
@@ -4877,6 +5535,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn router_snapshot_json_includes_idle_ttl_evictions_gauge() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.hosting_idle_ttl_evictions_total = Some(19);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["hosting_idle_ttl_evictions_total"], 19,
+            "hosting_idle_ttl_evictions_total must reach the OTLP body"
+        );
+    }
+
     /// Pin: the notification-delivery gauges (#4681) must reach the
     /// hand-mirrored OTLP body.
     ///
@@ -5010,6 +5682,47 @@ mod tests {
         }
     }
 
+    /// Pin: the delegate lane counters must reach the hand-mirrored OTLP
+    /// body. Each counts a client-visible loss (a refused request, a panicked
+    /// run, a dropped inter-delegate message) that is otherwise only a log
+    /// line.
+    #[test]
+    fn router_snapshot_json_includes_delegate_lane_counters() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.delegate_lane_requests_refused = Some(601);
+        info.delegate_lane_panics = Some(607);
+        info.inter_delegate_messages_dropped = Some(613);
+        info.delegate_lane_runs = Some(617);
+        info.delegate_lane_forwarded_busy = Some(619);
+        info.delegate_lane_forwarded_parked = Some(621);
+        info.delegate_lane_forwarded_loop_owned = Some(623);
+        info.delegate_lane_forwarded_unit_bound = Some(625);
+        info.delegate_lane_forwarded_not_runnable = Some(627);
+        info.delegate_lane_forwarded_forged = Some(629);
+        info.delegate_lane_deaths = Some(631);
+        info.delegate_lane_forwarded_lane_down = Some(641);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        for (key, want) in [
+            ("delegate_lane_requests_refused", 601),
+            ("delegate_lane_panics", 607),
+            ("inter_delegate_messages_dropped", 613),
+            ("delegate_lane_runs", 617),
+            ("delegate_lane_forwarded_busy", 619),
+            ("delegate_lane_forwarded_parked", 621),
+            ("delegate_lane_forwarded_loop_owned", 623),
+            ("delegate_lane_forwarded_unit_bound", 625),
+            ("delegate_lane_forwarded_not_runnable", 627),
+            ("delegate_lane_forwarded_forged", 629),
+            ("delegate_lane_deaths", 631),
+            ("delegate_lane_forwarded_lane_down", 641),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+    }
+
     /// Pin: the streamed-transfer abort counters (Group B) must reach the
     /// hand-mirrored OTLP body — same footgun as the counters above. These are
     /// the large-contract failure-isolation signal; a silent drop re-blinds
@@ -5057,20 +5770,34 @@ mod tests {
             .expect("construct RouterSnapshotInfo for test");
         info.ring_connections = Some(21);
         info.transient_connections = Some(22);
+        info.transient_largest_source = Some(28);
         info.connections_to_gateways = Some(23);
         info.relayed_gets_total = Some(24);
         info.relayed_puts_total = Some(25);
         info.relayed_subscribes_total = Some(26);
         info.relayed_updates_total = Some(27);
+        info.contract_lane_refused_client_total = Some(28);
+        info.contract_lane_refused_relay_total = Some(29);
+        info.contract_lane_refused_background_total = Some(30);
+        info.relay_admission_refused_total = Some(31);
+        info.relay_get_overload_not_found_total = Some(32);
+        info.put_finalized_local_after_forward_failure_total = Some(33);
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         for (key, want) in [
             ("ring_connections", 21),
             ("transient_connections", 22),
+            ("transient_largest_source", 28),
             ("connections_to_gateways", 23),
             ("relayed_gets_total", 24),
             ("relayed_puts_total", 25),
             ("relayed_subscribes_total", 26),
             ("relayed_updates_total", 27),
+            ("contract_lane_refused_client_total", 28),
+            ("contract_lane_refused_relay_total", 29),
+            ("contract_lane_refused_background_total", 30),
+            ("relay_admission_refused_total", 31),
+            ("relay_get_overload_not_found_total", 32),
+            ("put_finalized_local_after_forward_failure_total", 33),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
@@ -5102,6 +5829,8 @@ mod tests {
             .expect("construct RouterSnapshotInfo for test");
         info.bootstrap_transient_registered = Some(10);
         info.bootstrap_transient_expired = Some(9);
+        info.bootstrap_transient_source_refusals = Some(13);
+        info.bootstrap_transient_evictions = Some(14);
         info.bootstrap_promoted_to_ring = Some(1);
         info.bootstrap_time_to_min_connections_secs = Some(12.5);
         info.bootstrap_completed = Some(true);
@@ -5114,6 +5843,8 @@ mod tests {
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         assert_eq!(json["bootstrap_transient_registered"], 10);
         assert_eq!(json["bootstrap_transient_expired"], 9);
+        assert_eq!(json["bootstrap_transient_source_refusals"], 13);
+        assert_eq!(json["bootstrap_transient_evictions"], 14);
         assert_eq!(json["bootstrap_promoted_to_ring"], 1);
         assert_eq!(json["bootstrap_time_to_min_connections_secs"], 12.5);
         assert_eq!(json["bootstrap_completed"], true);
@@ -5557,6 +6288,101 @@ mod tests {
         assert_eq!(event_kind_to_string(&ignored), "ignored");
     }
 
+    /// The GET hop-diagnostic fields must reach the exported JSON, and must be
+    /// ABSENT (not null) when unknown so older consumers see the old shape.
+    #[test]
+    fn get_hop_diagnostic_fields_reach_json_and_round_trip() {
+        use crate::operations::get::GetMsg;
+        use crate::ring::{Location, PeerKeyLocation};
+        use crate::tracing::GetEvent;
+        use freenet_stdlib::prelude::ContractInstanceId;
+
+        let id = Transaction::new::<GetMsg>();
+        let instance_id = ContractInstanceId::new([7u8; 32]);
+        let loc = Location::from(&instance_id);
+        let up = PeerKeyLocation::random();
+        let me = PeerKeyLocation::random();
+
+        let request = EventKind::Get(GetEvent::Request {
+            id,
+            requester: me.clone(),
+            instance_id,
+            target: me.clone(),
+            htl: 5,
+            timestamp: 1,
+            upstream: Some(up.clone()),
+            key_location: Some(loc),
+        });
+        let not_found = EventKind::Get(GetEvent::GetNotFound {
+            id,
+            requester: me.clone(),
+            instance_id,
+            target: me.clone(),
+            hop_count: Some(2),
+            elapsed_ms: 10,
+            timestamp: 1,
+            key_location: Some(loc),
+            downstream_wait_ms: Some(60_000),
+            downstream_timeout_attempts: Some(1),
+        });
+        let sent = |found| {
+            EventKind::Get(GetEvent::ResponseSent {
+                id,
+                from: me.clone(),
+                to: up.clone(),
+                key: None,
+                timestamp: 1,
+                found,
+                key_location: Some(loc),
+            })
+        };
+
+        // Round-trip through a JSON string, as the collector receives it.
+        let rt = |k: &EventKind| -> serde_json::Value {
+            serde_json::from_str(&event_kind_to_json(k).to_string()).expect("json round trip")
+        };
+
+        let j = rt(&request);
+        assert_eq!(j["type"], "get_request");
+        assert_eq!(j["upstream"], up.to_string());
+        assert_eq!(j["key_location"].as_f64(), Some(loc.as_f64()));
+
+        let j = rt(&not_found);
+        assert_eq!(j["downstream_wait_ms"], 60_000);
+        assert_eq!(j["downstream_timeout_attempts"], 1);
+        assert_eq!(j["key_location"].as_f64(), Some(loc.as_f64()));
+
+        assert_eq!(rt(&sent(Some(true)))["result"], "found");
+        assert_eq!(rt(&sent(Some(false)))["result"], "not_found");
+        assert_eq!(
+            rt(&sent(Some(true)))["key_location"].as_f64(),
+            Some(loc.as_f64())
+        );
+
+        // Unknown values are omitted, keeping the pre-existing shape.
+        let bare = EventKind::Get(GetEvent::Request {
+            id,
+            requester: me.clone(),
+            instance_id,
+            target: me.clone(),
+            htl: 5,
+            timestamp: 1,
+            upstream: None,
+            key_location: None,
+        });
+        let j = rt(&bare);
+        assert!(j.get("upstream").is_none() && j.get("key_location").is_none());
+        let j = rt(&sent(None));
+        assert!(j.get("result").is_none() && j.get("key_location").is_some());
+
+        // The AOF path serialises the same enum with bincode.
+        for k in [&request, &not_found, &sent(Some(false))] {
+            let bytes = bincode::serialize(k).expect("bincode");
+            let back: EventKind = bincode::deserialize(&bytes).expect("bincode back");
+            assert_eq!(bincode::serialize(&back).expect("re-encode"), bytes);
+        }
+    }
+
     #[test]
     fn test_event_kind_to_string_interest_sync() {
         use crate::ring::PeerKeyLocation;
@@ -5728,7 +6554,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "snapshot-peer-id".to_string(),
+            TelemetryPeerId::fixed("snapshot-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
         );
         let snapshot = crate::transport::metrics::TransportSnapshot::default();
@@ -5793,6 +6619,82 @@ mod tests {
         );
     }
 
+    /// A non-gateway node starts with the listener address in its id and
+    /// learns its external address after joining. Events emitted afterwards
+    /// must carry the learned address, not the startup snapshot (each such
+    /// node used to appear in telemetry under two ids and locations). Asserts
+    /// on the emitted events, driven through the real `NodeConfig` ->
+    /// `ConnectionManager` wiring.
+    #[tokio::test]
+    async fn test_emitted_peer_id_follows_learned_external_address() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("telemetry-peer-id-refresh".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        // Non-gateway, address not yet known: the id falls back to the listener.
+        node_config.own_addr = None;
+        node_config.network_listener_ip = "0.0.0.0".parse().unwrap();
+        node_config.network_listener_port = 60639;
+        let cm = crate::ring::ConnectionManager::new(&node_config);
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (_transfer_tx, transfer_rx) = mpsc::channel(1);
+        let worker = TelemetryWorker::new(
+            "http://localhost:4318".to_string(),
+            cmd_rx,
+            0,
+            transfer_rx,
+            node_config.local_peer_id(),
+            Arc::new(TelemetryLocalMetrics::default()),
+        );
+        let snapshot = crate::transport::metrics::TransportSnapshot::default();
+
+        let before = worker.snapshot_to_telemetry(&snapshot).peer_id;
+        assert!(
+            before.contains("@0.0.0.0:60639 "),
+            "before joining the id carries the listener address: {before}"
+        );
+
+        let external: std::net::SocketAddr = "203.0.113.7:41000".parse().unwrap();
+        // `try_set_own_addr` writes the process-global external address, which
+        // other tests assert on; hold the shared lock (#4918).
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(external);
+        }
+        let snapshot_id = worker.snapshot_to_telemetry(&snapshot).peer_id;
+        let resource_id = worker.resource_utilization_telemetry().peer_id;
+        for id in [&snapshot_id, &resource_id] {
+            assert!(
+                id.contains("@203.0.113.7:41000 "),
+                "after the external address is learned emitted events must carry it: {id}"
+            );
+        }
+        // Same Display format as `PeerId`; only the address part changes.
+        assert_eq!(
+            before.split('@').next(),
+            snapshot_id.split('@').next(),
+            "the public key part is unchanged"
+        );
+
+        let changed: std::net::SocketAddr = "198.51.100.9:42000".parse().unwrap();
+        cm.set_own_addr_local_for_test(changed);
+        assert!(
+            worker
+                .snapshot_to_telemetry(&snapshot)
+                .peer_id
+                .contains("@198.51.100.9:42000 "),
+            "a later address change must also be followed"
+        );
+    }
+
     #[test]
     fn test_resource_utilization_carries_local_peer_id() {
         // #4642 A1: node self-resource-utilization events must be attributed
@@ -5808,7 +6710,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "resource-peer-id".to_string(),
+            TelemetryPeerId::fixed("resource-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
         );
         let event = worker.resource_utilization_telemetry();
@@ -5834,6 +6736,10 @@ mod tests {
             "cpu_time_seconds",
             "cumulative_bytes_sent",
             "cumulative_bytes_received",
+            "quic_paths_active",
+            "secret_read_auth_failures",
+            "secret_read_io_failures",
+            "secret_delegates_with_failures",
         ] {
             assert!(obj.contains_key(key), "event_data missing key `{key}`");
         }
@@ -5855,7 +6761,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "cadence-peer-id".to_string(),
+            TelemetryPeerId::fixed("cadence-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
         );
 
@@ -5903,7 +6809,7 @@ mod tests {
             sender,
             network_efficiency_sender,
             metrics,
-            local_peer_id: "timeout-peer-id".to_string(),
+            local_peer_id: TelemetryPeerId::fixed("timeout-peer-id"),
         };
         let tx = Transaction::new::<GetMsg>();
         reporter
@@ -5964,7 +6870,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "test-local-peer-id".to_string(),
+            TelemetryPeerId::fixed("test-local-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
         );
         let event = worker.transfer_event_to_telemetry(crate::tracing::TransferEvent::Failed {
@@ -5974,6 +6880,7 @@ mod tests {
             reason: "cwnd wait timeout".to_string(),
             elapsed_ms: 3000,
             direction: crate::tracing::TransferDirection::Send,
+            transport: crate::tracing::TransferTransport::Udp,
             timestamp: 1_700_000_000_000,
         });
         assert_eq!(event.event_type, "transfer_failed");
@@ -5982,6 +6889,59 @@ mod tests {
             "transfer events must be attributed to the emitting node's \
              own peer id (#4345)"
         );
+    }
+
+    /// `transfer_started`, `transfer_failed` and `transfer_completed` say which
+    /// transport carries the transfer, as `transport`: `udp` or `quic`.
+    #[test]
+    fn transfer_events_carry_their_transport() {
+        use crate::tracing::{TransferDirection, TransferEvent, TransferTransport};
+        let addr: std::net::SocketAddr = "127.0.0.1:31337".parse().unwrap();
+        for transport in [TransferTransport::Udp, TransferTransport::Quic] {
+            let failed = event_kind_to_json(&EventKind::Transfer(TransferEvent::Failed {
+                stream_id: 1,
+                peer_addr: addr,
+                bytes_transferred: 0,
+                reason: String::new(),
+                elapsed_ms: 0,
+                direction: TransferDirection::Send,
+                transport,
+                timestamp: 0,
+            }));
+            let completed = event_kind_to_json(&EventKind::Transfer(TransferEvent::Completed {
+                stream_id: 1,
+                peer_addr: addr,
+                bytes_transferred: 0,
+                elapsed_ms: 0,
+                avg_throughput_bps: 0,
+                peak_cwnd_bytes: None,
+                final_cwnd_bytes: None,
+                slowdowns_triggered: None,
+                final_srtt_ms: None,
+                final_ssthresh_bytes: None,
+                min_ssthresh_floor_bytes: None,
+                total_timeouts: None,
+                min_rtt_ms: None,
+                peak_flightsize_bytes: None,
+                direction: TransferDirection::Send,
+                transport,
+                timestamp: 0,
+            }));
+            let started = event_kind_to_json(&EventKind::Transfer(TransferEvent::Started {
+                stream_id: 1,
+                peer_addr: addr,
+                expected_bytes: 0,
+                direction: TransferDirection::Send,
+                tx_id: None,
+                transport,
+                timestamp: 0,
+            }));
+            for json in [started, failed, completed] {
+                assert_eq!(json["transport"], serde_json::json!(transport.label()));
+            }
+        }
+        assert_eq!(TransferTransport::Udp.label(), "udp");
+        assert_eq!(TransferTransport::Quic.label(), "quic");
     }
 
     #[test]
@@ -6393,7 +7353,7 @@ mod tests {
             cmd_rx,
             0,
             transfer_rx,
-            "rate-limit-test-peer".to_string(),
+            TelemetryPeerId::fixed("rate-limit-test-peer"),
             Arc::new(TelemetryLocalMetrics::default()),
         )
     }
@@ -6441,7 +7401,7 @@ mod tests {
     /// fixed-timer shape. Written out here rather than read from
     /// [`PERIODIC_EVENT_TYPES`], so that dropping a stream from that list fails
     /// the saturation test below instead of shrinking what it checks.
-    const EXPECTED_PERIODIC_EVENT_TYPES: [&str; 12] = [
+    const EXPECTED_PERIODIC_EVENT_TYPES: [&str; 13] = [
         "transport_snapshot",
         "resource_utilization",
         "router_snapshot",
@@ -6454,6 +7414,7 @@ mod tests {
         "outbound_message_mix",
         "interest_heartbeat_cycle",
         "subscription_health_snapshot",
+        "join_versions",
     ];
 
     /// Saturate the per-second cap with operational events, as a busy gateway
@@ -6580,7 +7541,7 @@ mod tests {
             sender,
             network_efficiency_sender,
             metrics: Arc::new(TelemetryLocalMetrics::default()),
-            local_peer_id: "test-peer".to_string(),
+            local_peer_id: TelemetryPeerId::fixed("test-peer"),
         };
         reporter
             .register_events(Either::Left(NetEventLog {
@@ -6608,10 +7569,43 @@ mod tests {
         assert_eq!(event.event_type, "router_snapshot");
         assert_eq!(event.priority, EventPriority::Periodic);
 
-        // And an operation event from the same path stays under the cap.
-        let event = queued_by_register_events(EventKind::Ignored).await;
-        assert_eq!(event.event_type, "ignored");
+        // And an operational event from the same path stays under the cap.
+        let event = queued_by_register_events(EventKind::Timeout {
+            id: *Transaction::NULL,
+            timestamp: 1,
+            op_type: "get".to_string(),
+            target_peer: None,
+        })
+        .await;
+        assert_eq!(event.event_type, "timeout");
         assert_eq!(event.priority, EventPriority::Operational);
+
+        // Collector-discarded EventKind::Ignored must be dropped before enqueue.
+        let (sender, mut receiver) = mpsc::channel(8);
+        let (network_efficiency_sender, _ne_rx) = mpsc::channel(1);
+        let metrics = Arc::new(TelemetryLocalMetrics::default());
+        let reporter = TelemetryReporter {
+            sender,
+            network_efficiency_sender,
+            metrics: Arc::clone(&metrics),
+            local_peer_id: TelemetryPeerId::fixed("test-peer"),
+        };
+        reporter
+            .register_events(Either::Left(NetEventLog {
+                tx: Transaction::NULL,
+                peer_id: crate::node::PeerId::random(),
+                kind: EventKind::Ignored,
+            }))
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "EventKind::Ignored must be pre-filtered before channel enqueue"
+        );
+        assert_eq!(
+            metrics.snapshot().enqueue_attempts_total,
+            0,
+            "pre-filtered Ignored events must not inflate enqueue_attempts_total"
+        );
     }
 
     #[test]
@@ -7050,7 +8044,7 @@ mod tests {
         // Exact count of call sites with a literal event type (production and
         // test). A new producer changes it: bump it deliberately after giving
         // the event its own `KNOWN_EVENT_TYPES` row.
-        const EXPECTED_LITERAL_STANDALONE_CALLS: usize = 16;
+        const EXPECTED_LITERAL_STANDALONE_CALLS: usize = 20;
         assert_eq!(
             literal_names.len(),
             EXPECTED_LITERAL_STANDALONE_CALLS,
@@ -7132,7 +8126,7 @@ mod tests {
             sender,
             network_efficiency_sender,
             metrics: metrics.clone(),
-            local_peer_id: "test-peer".to_string(),
+            local_peer_id: TelemetryPeerId::fixed("test-peer"),
         };
 
         let mut event = test_network_efficiency_event(1);
@@ -7509,11 +8503,114 @@ mod tests {
             .unwrap()
             .keys()
             .filter(|key| {
-                !key.starts_with("conn_identity_") && !key.starts_with("inbound_concurrency_")
+                !key.starts_with("conn_identity_")
+                    && !key.starts_with("inbound_concurrency_")
+                    && *key != "quic_data"
             })
             .cloned()
             .collect();
         expected.insert("type".to_string());
+        // The QUIC data gauge goes out in every snapshot, 0 included.
+        expected.insert("quic_live_data_paths".to_string());
+        expected.insert("quic_ramp_share_pct".to_string());
+        // The QUIC families are arrays in the snapshot and one key per label in
+        // the event.
+        use crate::transport::metrics::{
+            NativeSetupOutcome, QuicCloseCode, QuicFallback, QuicPathAge, QuicUpgradeOutcome,
+        };
+        for family in [
+            "quic_close_received",
+            "quic_upgrade",
+            "quic_fallback",
+            "quic_churned_fallback",
+            "quic_carried_fallback",
+            "quic_path_age_at_close",
+            "connect_native_setup",
+            "connect_native_setup_joiner",
+            "connect_native_setup_acceptor",
+            "connect_arm",
+            "quic_gateway_admission",
+            "connect_evaluator",
+            "gateway_native_join",
+            "gateway_native_join_failure",
+            "gateway_native_join_time",
+        ] {
+            assert!(expected.remove(family), "{family} is in the snapshot");
+        }
+        expected.extend(
+            QuicCloseCode::ALL
+                .iter()
+                .map(|code| code.label())
+                .chain(["unknown_code"])
+                .map(|label| format!("quic_close_received_{label}")),
+        );
+        expected.extend(
+            QuicUpgradeOutcome::ALL
+                .iter()
+                .map(|outcome| format!("quic_upgrade_{}", outcome.label())),
+        );
+        expected.extend(
+            QuicFallback::ALL
+                .iter()
+                .map(|cause| format!("quic_fallback_{}", cause.label())),
+        );
+        expected.extend(
+            QuicFallback::ALL
+                .iter()
+                .map(|cause| format!("quic_churned_fallback_{}", cause.label())),
+        );
+        expected.extend(
+            QuicFallback::ALL
+                .iter()
+                .map(|cause| format!("quic_carried_fallback_{}", cause.label())),
+        );
+        expected.extend(
+            QuicPathAge::ALL
+                .iter()
+                .map(|age| format!("quic_path_age_at_close_{}", age.label())),
+        );
+        expected.extend(
+            NativeSetupOutcome::ALL
+                .iter()
+                .map(|outcome| format!("connect_native_setup_{}", outcome.label())),
+        );
+        for side in ["joiner", "acceptor"] {
+            expected.extend(
+                NativeSetupOutcome::ALL
+                    .iter()
+                    .map(|outcome| format!("connect_native_setup_{side}_{}", outcome.label())),
+            );
+        }
+        expected.extend(
+            crate::transport::metrics::ConnectArmCounter::ALL
+                .iter()
+                .map(|counter| format!("connect_arm_{}", counter.label())),
+        );
+        expected.extend(
+            crate::transport::metrics::GatewayAdmission::ALL
+                .iter()
+                .map(|outcome| format!("quic_gateway_admission_{}", outcome.label())),
+        );
+        expected.extend(
+            crate::transport::metrics::EvaluatorEvent::ALL
+                .iter()
+                .map(|event| format!("connect_evaluator_{}", event.label())),
+        );
+        expected.extend(
+            crate::transport::metrics::GatewayNativeJoin::ALL
+                .iter()
+                .map(|outcome| format!("gateway_native_join_{}", outcome.label())),
+        );
+        expected.extend(
+            NativeSetupOutcome::ALL
+                .iter()
+                .map(|outcome| format!("gateway_native_join_failure_{}", outcome.label())),
+        );
+        expected.extend(
+            crate::transport::metrics::GatewayNativeJoinTime::ALL
+                .iter()
+                .map(|bucket| format!("gateway_native_join_time_{}", bucket.label())),
+        );
         let actual: std::collections::BTreeSet<String> = event_kind_to_json(
             &super::super::EventKind::TransportSnapshot(Box::new(snapshot)),
         )
@@ -7523,6 +8620,99 @@ mod tests {
         .cloned()
         .collect();
         assert_eq!(actual, expected);
+    }
+
+    /// The QUIC data counts go out flat, one key per non-zero count with its own
+    /// value, in the event log and in the upload alike, and the nested field
+    /// does not.
+    #[test]
+    fn transport_snapshot_json_carries_quic_data_values() {
+        use crate::transport::metrics::{QuicDataCounters, TransportSnapshot};
+        let mut snapshot = TransportSnapshot {
+            quic_data: QuicDataCounters::new().snapshot(false),
+            ..Default::default()
+        };
+        let mut next = 0u64;
+        let mut fill = |values: &mut Vec<u64>| {
+            for value in values.iter_mut() {
+                next += 1;
+                *value = next;
+            }
+        };
+        let data = &mut snapshot.quic_data;
+        fill(&mut data.sends);
+        fill(&mut data.events);
+        fill(&mut data.stops);
+        fill(&mut data.inbound);
+        fill(&mut data.session_ended_with_data_path);
+        data.data_enabled = 1001;
+        data.data_paths = 1002;
+        data.sends_opened = 1003;
+        data.open_uni_waited = 1004;
+        data.permit_takes = 1005;
+        data.permit_waited = 1006;
+        data.bytes_sent = 1007;
+        data.bytes_received = 1008;
+        data.streams_open_paths_sampled = 1009;
+        data.streams_open_ge = vec![1010, 1011, 1012, 1013];
+        data.streams_open_max = 1014;
+        data.sent_packets = 1015;
+        data.lost_packets = 1016;
+        data.lost_bytes = 1017;
+        data.congestion_events = 1018;
+        data.loss_rate = (1019..1027).collect();
+        data.ended_loss_rate = (1027..1035).collect();
+        data.ended_below_floor = 1035;
+        data.send_resets = 1036;
+        data.path_ms = 1037;
+        data.send_resets_reached = (1038..1042).collect();
+        data.send_resets_path_max = 1042;
+        data.budget_bytes = 1043;
+        data.budget_charged = 1044;
+        data.budget_charged_peak = 1045;
+        data.window_grew = 1046;
+        data.window_grow_refused = 1047;
+        data.window_shrank = 1048;
+        data.staged_peak_pct = 1049;
+        data.gate_loss = (1050..1056).collect();
+        data.gate_ended_queue = (1056..1059).collect();
+        data.carrying_sent_packets = 1059;
+        data.carrying_lost_packets = 1060;
+        data.carrying_loss_rate = (1061..1069).collect();
+        data.carrying_ended_loss_rate = (1069..1077).collect();
+        data.carrying_ended_below_floor = 1077;
+        data.dark_episodes = (1078..1086).collect();
+        data.carried_dark_episodes = (1087..1095).collect();
+        data.ramp_share_pct = 1086;
+        data.ack_wait_expired = (1095..1098).collect();
+        data.stall_closes = (1098..1104).collect();
+        data.stall_would_close = (1115..1121).collect();
+        data.pipe_source = (1108..1112).collect();
+        data.pipe_dropped = (1112..1115).collect();
+        data.late_end = (1121..1124).collect();
+        data.path_srtt = (1124..1131).collect();
+        data.path_tx_bps = (1131..1137).collect();
+        data.late_end_judged = (1137..1140).collect();
+        data.short_dropped = (1140..1152).collect();
+        let want: std::collections::BTreeMap<String, u64> =
+            snapshot.quic_data.keys().into_iter().collect();
+        assert!(want.values().all(|value| *value != 0));
+        let distinct: std::collections::BTreeSet<_> = want.values().collect();
+        assert_eq!(distinct.len(), want.len(), "each value tells its key apart");
+
+        let event = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
+            snapshot.clone(),
+        )));
+        let upload = snapshot.upload_json().expect("serializes");
+        for json in [event, upload] {
+            let map = json.as_object().unwrap();
+            assert!(!map.contains_key("quic_data"));
+            for (key, value) in &want {
+                assert_eq!(map.get(key), Some(&serde_json::json!(value)), "{key}");
+            }
+            let sent = map.keys().filter(|key| want.contains_key(*key)).count();
+            assert_eq!(sent, want.len());
+        }
     }
 
     /// As below, for the NAT-origin, stray-intro and dial-queue counts:
@@ -7554,6 +8744,7 @@ mod tests {
             quic_ingress_queue_full: 48,
             quic_ingress_source_full: 50,
             quic_ingress_no_ingress: 49,
+            quic_ingress_reserve_full: 51,
             egress_immediate: 22,
             egress_waited: 23,
             egress_unpaced: 25,
@@ -7572,6 +8763,10 @@ mod tests {
             egress_streams_refused_other: 119,
             egress_debt_hwm_bytes: 30,
             egress_debt_forgiven_bytes: 31,
+            egress_retransmits_deferred: 32,
+            egress_probes_skipped: 33,
+            egress_retransmits_uncapped: 34,
+            egress_retransmits_uncapped_bytes: 35,
             ..Default::default()
         };
         let reference = serde_json::to_value(&snapshot).unwrap();
@@ -7603,6 +8798,7 @@ mod tests {
             ("quic_ingress_queue_full", 48),
             ("quic_ingress_source_full", 50),
             ("quic_ingress_no_ingress", 49),
+            ("quic_ingress_reserve_full", 51),
             ("egress_immediate", 22),
             ("egress_waited", 23),
             ("egress_unpaced", 25),
@@ -7621,6 +8817,10 @@ mod tests {
             ("egress_streams_refused_other", 119),
             ("egress_debt_hwm_bytes", 30),
             ("egress_debt_forgiven_bytes", 31),
+            ("egress_retransmits_deferred", 32),
+            ("egress_probes_skipped", 33),
+            ("egress_retransmits_uncapped", 34),
+            ("egress_retransmits_uncapped_bytes", 35),
         ] {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(json[key], reference[key], "serde value for {key}");
@@ -7639,6 +8839,8 @@ mod tests {
             inbound_stream_closed_too_many_refusals: 4,
             inbound_stream_evicted_idle: 5,
             inbound_stream_evicted_age: 6,
+            inbound_stream_stream_id_on_both_paths: 61,
+            inbound_stream_complete_charge_past_age: 62,
             ..Default::default()
         };
         let reference = serde_json::to_value(&snapshot).unwrap();
@@ -7652,9 +8854,30 @@ mod tests {
             ("inbound_stream_closed_too_many_refusals", 4),
             ("inbound_stream_evicted_idle", 5),
             ("inbound_stream_evicted_age", 6),
+            ("inbound_stream_stream_id_on_both_paths", 61),
+            ("inbound_stream_complete_charge_past_age", 62),
         ] {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(json[key], reference[key], "serde value for {key}");
+        }
+    }
+
+    /// The event-log JSON and `upload_json()` carry distinct values for
+    /// `packets_retransmitted` and `bytes_retransmitted` (#6171).
+    #[test]
+    fn transport_snapshot_json_carries_retransmitted_bytes_values() {
+        let snapshot = crate::transport::metrics::TransportSnapshot {
+            packets_retransmitted: 7,
+            bytes_retransmitted: 8400,
+            ..Default::default()
+        };
+        let uploaded = snapshot.upload_json().unwrap();
+        let json = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
+            snapshot,
+        )));
+        for (key, expected) in [("packets_retransmitted", 7), ("bytes_retransmitted", 8400)] {
+            assert_eq!(json[key], expected, "event-log value for {key}");
+            assert_eq!(uploaded[key], expected, "upload_json value for {key}");
         }
     }
 
@@ -7677,6 +8900,7 @@ mod tests {
     fn transport_snapshot_json_carries_conn_identity_values() {
         let snapshot = crate::transport::metrics::TransportSnapshot {
             conn_identity_set_dialed: 61,
+            conn_identity_set_proven: 761,
             conn_identity_expected_inbound_bound: 62,
             conn_identity_expected_inbound_unbound: 80,
             conn_identity_set_connect_request: 63,
@@ -7686,12 +8910,22 @@ mod tests {
             conn_identity_set_connect_peer: 67,
             conn_identity_same_connect_peer: 68,
             conn_identity_changed_connect_peer: 69,
-            conn_identity_changed_ring_promotion: 70,
+            conn_identity_changed_ring_promotion: 196,
+            conn_identity_claim_held: 70,
+            conn_identity_pending_claim_bound: 199,
+            conn_identity_quiet_holder_replaced: 198,
+            conn_identity_claim_held_long: 197,
             conn_identity_own_key: 71,
             conn_identity_duplicate_key: 72,
             conn_identity_teardown_key_elsewhere: 73,
             conn_identity_teardown_unidentified: 74,
             conn_identity_teardown_key_unmapped: 79,
+            conn_identity_promotion_key_mismatch: 181,
+            conn_identity_transport_key_set: 182,
+            conn_identity_transport_key_same: 183,
+            conn_identity_transport_key_refused: 184,
+            conn_identity_transport_key_sent: 185,
+            conn_identity_transport_key_undelivered: 186,
             ..Default::default()
         };
         let reference = serde_json::to_value(&snapshot).unwrap();
@@ -7700,6 +8934,7 @@ mod tests {
         )));
         for (key, expected) in [
             ("conn_identity_set_dialed", 61),
+            ("conn_identity_set_proven", 761),
             ("conn_identity_expected_inbound_bound", 62),
             ("conn_identity_expected_inbound_unbound", 80),
             ("conn_identity_set_connect_request", 63),
@@ -7709,27 +8944,49 @@ mod tests {
             ("conn_identity_set_connect_peer", 67),
             ("conn_identity_same_connect_peer", 68),
             ("conn_identity_changed_connect_peer", 69),
-            ("conn_identity_changed_ring_promotion", 70),
+            ("conn_identity_changed_ring_promotion", 196),
+            ("conn_identity_claim_held", 70),
+            ("conn_identity_pending_claim_bound", 199),
+            ("conn_identity_quiet_holder_replaced", 198),
+            ("conn_identity_claim_held_long", 197),
             ("conn_identity_own_key", 71),
             ("conn_identity_duplicate_key", 72),
             ("conn_identity_teardown_key_elsewhere", 73),
             ("conn_identity_teardown_unidentified", 74),
             ("conn_identity_teardown_key_unmapped", 79),
+            ("conn_identity_promotion_key_mismatch", 181),
+            ("conn_identity_transport_key_set", 182),
+            ("conn_identity_transport_key_same", 183),
+            ("conn_identity_transport_key_refused", 184),
+            ("conn_identity_transport_key_sent", 185),
+            ("conn_identity_transport_key_undelivered", 186),
         ] {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(json[key], reference[key], "serde value for {key}");
         }
     }
 
-    /// The event-log JSON carries the QUIC endpoint-down and close-code
-    /// counts, with the same values serde gives.
+    /// The event-log JSON carries the QUIC endpoint-down, adapter-panic and
+    /// close-code counts, with the same values serde gives.
     #[test]
     fn transport_snapshot_json_carries_quic_endpoint_and_close_counts() {
         let snapshot = crate::transport::metrics::TransportSnapshot {
             quic_endpoint_down: 1,
+            quic_adapter_panicked: 5,
             quic_close_sent_node_dropped_peer: 2,
             quic_close_sent_downgrade: 3,
             quic_close_sent_identity_mismatch: 4,
+            quic_close_sent_send_abort_limit: 5,
+            quic_close_sent_peer_not_acknowledging: 6,
+            quic_close_sent_control_refused: 8,
+            quic_close_sent_session_ended: 10,
+            quic_close_sent_over_budget: 11,
+            quic_close_sent_version_incompatible: 12,
+            quic_close_sent_hello_refused: 13,
+            quic_close_sent_recycle_for_data: 14,
+            quic_breaker_trips: 7,
+            quic_send_refused: 9,
+            quic_breaker_suppressed: true,
             ..Default::default()
         };
         let reference = serde_json::to_value(&snapshot).unwrap();
@@ -7738,12 +8995,180 @@ mod tests {
         )));
         for (key, expected) in [
             ("quic_endpoint_down", 1),
+            ("quic_adapter_panicked", 5),
             ("quic_close_sent_node_dropped_peer", 2),
             ("quic_close_sent_downgrade", 3),
             ("quic_close_sent_identity_mismatch", 4),
+            ("quic_close_sent_send_abort_limit", 5),
+            ("quic_close_sent_peer_not_acknowledging", 6),
+            ("quic_close_sent_control_refused", 8),
+            ("quic_close_sent_session_ended", 10),
+            ("quic_close_sent_over_budget", 11),
+            ("quic_close_sent_version_incompatible", 12),
+            ("quic_close_sent_hello_refused", 13),
+            ("quic_close_sent_recycle_for_data", 14),
+            ("quic_breaker_trips", 7),
+            ("quic_send_refused", 9),
         ] {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(json[key], reference[key], "serde value for {key}");
+        }
+        assert_eq!(json["quic_breaker_suppressed"], true);
+        assert_eq!(
+            json["quic_breaker_suppressed"],
+            reference["quic_breaker_suppressed"]
+        );
+    }
+
+    /// Every QUIC upgrade family reaches the event-log JSON under its flat
+    /// `<prefix>_<label>` key with the value the snapshot holds.
+    #[test]
+    fn transport_snapshot_json_carries_quic_upgrade_telemetry() {
+        use crate::transport::metrics::{
+            NativeSetupOutcome, QuicCloseCode, QuicFallback, QuicPathAge, QuicUpgradeOutcome,
+        };
+        let mut snapshot = crate::transport::metrics::TransportSnapshot::default();
+        let mut next = 0u64;
+        let mut fill = |slots: &mut [u64]| {
+            for slot in slots {
+                next += 1;
+                *slot = next;
+            }
+        };
+        fill(&mut snapshot.quic_close_received);
+        fill(&mut snapshot.quic_upgrade);
+        fill(&mut snapshot.quic_fallback);
+        fill(&mut snapshot.quic_churned_fallback);
+        fill(&mut snapshot.quic_carried_fallback);
+        fill(&mut snapshot.quic_path_age_at_close);
+        fill(&mut snapshot.connect_native_setup);
+        fill(&mut snapshot.connect_native_setup_joiner);
+        fill(&mut snapshot.connect_native_setup_acceptor);
+        fill(&mut snapshot.connect_arm);
+        fill(&mut snapshot.quic_gateway_admission);
+        fill(&mut snapshot.connect_evaluator);
+        fill(&mut snapshot.gateway_native_join);
+        fill(&mut snapshot.gateway_native_join_failure);
+        fill(&mut snapshot.gateway_native_join_time);
+        snapshot.quic_establish_ms_p50 = Some(901);
+        snapshot.quic_establish_ms_p90 = Some(902);
+        snapshot.quic_establish_samples = 903;
+        snapshot.quic_paths_offered_or_dialing = 904;
+        snapshot.quic_paths_active = 905;
+        snapshot.quic_flow_control_window_bytes = 906;
+        let json = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
+            snapshot.clone(),
+        )));
+        let mut expected = Vec::new();
+        for (i, count) in snapshot.quic_close_received.iter().enumerate() {
+            let label = QuicCloseCode::ALL
+                .get(i)
+                .map_or("unknown_code", |code| code.label());
+            expected.push((format!("quic_close_received_{label}"), *count));
+        }
+        for (outcome, count) in QuicUpgradeOutcome::ALL.iter().zip(snapshot.quic_upgrade) {
+            expected.push((format!("quic_upgrade_{}", outcome.label()), count));
+        }
+        for (cause, count) in QuicFallback::ALL.iter().zip(snapshot.quic_fallback) {
+            expected.push((format!("quic_fallback_{}", cause.label()), count));
+        }
+        for (cause, count) in QuicFallback::ALL.iter().zip(snapshot.quic_carried_fallback) {
+            expected.push((format!("quic_carried_fallback_{}", cause.label()), count));
+        }
+        for (cause, count) in QuicFallback::ALL.iter().zip(snapshot.quic_churned_fallback) {
+            expected.push((format!("quic_churned_fallback_{}", cause.label()), count));
+        }
+        for (age, count) in QuicPathAge::ALL.iter().zip(snapshot.quic_path_age_at_close) {
+            expected.push((format!("quic_path_age_at_close_{}", age.label()), count));
+        }
+        for (outcome, count) in NativeSetupOutcome::ALL
+            .iter()
+            .zip(snapshot.connect_native_setup)
+        {
+            expected.push((format!("connect_native_setup_{}", outcome.label()), count));
+        }
+        for (side, counts) in [
+            ("joiner", snapshot.connect_native_setup_joiner),
+            ("acceptor", snapshot.connect_native_setup_acceptor),
+        ] {
+            for (outcome, count) in NativeSetupOutcome::ALL.iter().zip(counts) {
+                expected.push((
+                    format!("connect_native_setup_{side}_{}", outcome.label()),
+                    count,
+                ));
+            }
+        }
+        for (counter, count) in crate::transport::metrics::ConnectArmCounter::ALL
+            .iter()
+            .zip(snapshot.connect_arm)
+        {
+            expected.push((format!("connect_arm_{}", counter.label()), count));
+        }
+        for (outcome, count) in crate::transport::metrics::GatewayAdmission::ALL
+            .iter()
+            .zip(snapshot.quic_gateway_admission)
+        {
+            expected.push((format!("quic_gateway_admission_{}", outcome.label()), count));
+        }
+        for (event, count) in crate::transport::metrics::EvaluatorEvent::ALL
+            .iter()
+            .zip(snapshot.connect_evaluator)
+        {
+            expected.push((format!("connect_evaluator_{}", event.label()), count));
+        }
+        for (outcome, count) in crate::transport::metrics::GatewayNativeJoin::ALL
+            .iter()
+            .zip(snapshot.gateway_native_join)
+        {
+            expected.push((format!("gateway_native_join_{}", outcome.label()), count));
+        }
+        for (outcome, count) in NativeSetupOutcome::ALL
+            .iter()
+            .zip(snapshot.gateway_native_join_failure)
+        {
+            expected.push((
+                format!("gateway_native_join_failure_{}", outcome.label()),
+                count,
+            ));
+        }
+        for (bucket, count) in crate::transport::metrics::GatewayNativeJoinTime::ALL
+            .iter()
+            .zip(snapshot.gateway_native_join_time)
+        {
+            expected.push((
+                format!("gateway_native_join_time_{}", bucket.label()),
+                count,
+            ));
+        }
+        for (key, value) in [
+            ("quic_establish_ms_p50", 901),
+            ("quic_establish_ms_p90", 902),
+            ("quic_establish_samples", 903),
+            ("quic_paths_offered_or_dialing", 904),
+            ("quic_paths_active", 905),
+            ("quic_flow_control_window_bytes", 906),
+        ] {
+            expected.push((key.to_string(), value));
+        }
+        assert_eq!(
+            expected.len(),
+            QuicCloseCode::COUNT
+                + 1
+                + QuicUpgradeOutcome::COUNT
+                + 3 * QuicFallback::COUNT
+                + QuicPathAge::COUNT
+                + NativeSetupOutcome::COUNT
+                + 2 * NativeSetupOutcome::COUNT
+                + crate::transport::metrics::ConnectArmCounter::COUNT
+                + crate::transport::metrics::GatewayAdmission::COUNT
+                + crate::transport::metrics::EvaluatorEvent::COUNT
+                + crate::transport::metrics::GatewayNativeJoin::COUNT
+                + NativeSetupOutcome::COUNT
+                + crate::transport::metrics::GatewayNativeJoinTime::COUNT
+                + 6
+        );
+        for (key, value) in expected {
+            assert_eq!(json[&key], value, "event-log value for {key}");
         }
     }
 
@@ -7859,6 +9284,485 @@ mod tests {
                 "only {key} is sent"
             );
             assert_eq!(json[key.as_str()], 5, "value for {key}");
+        }
+    }
+
+    #[test]
+    fn test_otlp_gzip_encoding_round_trip_and_compression_ratio() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let events: Vec<TelemetryEvent> = (0..50)
+            .map(|i| TelemetryEvent {
+                timestamp: 1_700_000_000_000 + i,
+                peer_id: "peer-1234567890abcdef".to_string(),
+                transaction_id: format!("01ARZ3NDEKTSV4RRFFQ69G5FA{i:02}"),
+                event_type: "update_broadcast_applied".to_string(),
+                event_data: serde_json::json!({
+                    "type": "update_broadcast_applied",
+                    "contract": "ABCDEF1234567890",
+                    "changed": false,
+                    "bytes": 4096,
+                }),
+                priority: EventPriority::Operational,
+            })
+            .collect();
+
+        let expected = to_otlp_logs(&events);
+        let raw_bytes = serde_json::to_vec(&expected).expect("serialize raw OTLP JSON");
+        let gz_bytes = encode_otlp_gzip_payload(&events).expect("gzip-encode OTLP JSON");
+
+        // Must carry valid gzip magic header and achieve meaningful compression.
+        assert!(gz_bytes.len() >= 2 && gz_bytes[0] == 0x1f && gz_bytes[1] == 0x8b);
+        assert!(
+            gz_bytes.len() * 4 < raw_bytes.len(),
+            "expected >4x gzip compression on repetitive OTLP JSON, got {} vs {} bytes",
+            gz_bytes.len(),
+            raw_bytes.len()
+        );
+
+        let mut decoded_str = String::new();
+        GzDecoder::new(gz_bytes.as_slice())
+            .read_to_string(&mut decoded_str)
+            .expect("gunzip OTLP payload");
+        let decoded: serde_json::Value =
+            serde_json::from_str(&decoded_str).expect("parse gunzipped OTLP JSON");
+        assert_eq!(decoded, expected);
+
+        // Empty batch boundary also produces a valid gzip OTLP envelope.
+        let empty_gz = encode_otlp_gzip_payload(&[]).expect("gzip-encode empty batch");
+        assert!(empty_gz.len() >= 2 && empty_gz[0] == 0x1f && empty_gz[1] == 0x8b);
+        let mut empty_str = String::new();
+        GzDecoder::new(empty_gz.as_slice())
+            .read_to_string(&mut empty_str)
+            .expect("gunzip empty OTLP payload");
+        let empty_val: serde_json::Value =
+            serde_json::from_str(&empty_str).expect("parse empty OTLP JSON");
+        assert_eq!(empty_val, to_otlp_logs(&[]));
+    }
+
+    async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut buf).await.expect("read headers");
+            assert!(n > 0, "unexpected EOF before HTTP headers completed");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let content_len: usize = header_text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .expect("reqwest body(Vec<u8>) must send Content-Length");
+        while raw.len() - header_end < content_len {
+            let n = stream.read(&mut buf).await.expect("read body");
+            assert!(n > 0, "unexpected EOF reading body");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let body = raw[header_end..header_end + content_len].to_vec();
+        (header_text, body)
+    }
+
+    #[tokio::test]
+    async fn test_send_batch_sends_gzip_content_encoding_and_valid_otlp_json() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP test listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let (header_text, body) = read_full_http_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .expect("write 200 OK");
+            drop(stream.shutdown().await);
+            (header_text, body)
+        });
+
+        let mut worker = rate_limit_test_worker();
+        worker.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build loopback reqwest client");
+        worker.endpoint = format!("http://{addr}");
+        let events = vec![
+            test_telemetry_event("update_broadcast_applied", EventPriority::Operational),
+            test_telemetry_event("transfer_completed", EventPriority::Operational),
+        ];
+        worker
+            .send_batch(&events)
+            .await
+            .expect("send_batch must succeed against 200 OK");
+
+        let (headers, body) = server.await.expect("server join");
+        assert!(
+            headers.starts_with("POST /v1/logs HTTP/1.1\r\n"),
+            "unexpected request line: {headers}"
+        );
+        let parsed_headers: Vec<(String, String)> = headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                Some((k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
+            })
+            .collect();
+        assert!(
+            parsed_headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "application/json"),
+            "missing exact Content-Type: application/json header: {headers}"
+        );
+        assert!(
+            parsed_headers
+                .iter()
+                .any(|(k, v)| k == "content-encoding" && v == "gzip"),
+            "missing exact Content-Encoding: gzip header: {headers}"
+        );
+
+        let mut gunzipped = String::new();
+        GzDecoder::new(body.as_slice())
+            .read_to_string(&mut gunzipped)
+            .expect("HTTP body must be valid gzip");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&gunzipped).expect("gunzipped body must be valid OTLP JSON");
+        assert_eq!(parsed, to_otlp_logs(&events));
+    }
+
+    #[tokio::test]
+    async fn test_flush_backs_off_and_requeues_on_http_error() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP error listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let (_headers, _body) = read_full_http_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write 500");
+            drop(stream.shutdown().await);
+        });
+
+        let mut worker = rate_limit_test_worker();
+        worker.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build loopback reqwest client");
+        worker.endpoint = format!("http://{addr}");
+        worker.buffer.push(test_telemetry_event(
+            "transfer_completed",
+            EventPriority::Operational,
+        ));
+
+        worker.flush().await;
+        server.await.expect("server join");
+
+        assert!(
+            worker.backoff_ms >= INITIAL_BACKOFF_MS,
+            "HTTP 500 must arm exponential backoff"
+        );
+        assert_eq!(
+            worker.buffer.len(),
+            1,
+            "HTTP 500 must requeue the failed batch"
+        );
+        assert_eq!(worker.metrics.snapshot().batch_send_failures_total, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_prefilter_drops_collector_discarded_events_without_consuming_rate_limit() {
+        use crate::tracing::{TransferDirection, TransferEvent, TransferTransport};
+
+        let mut worker = rate_limit_test_worker();
+        // Prevent flush on buffer full during this test.
+        worker.backoff_ms = MAX_BACKOFF_MS;
+        worker.last_send = Instant::now();
+
+        let peer_addr: std::net::SocketAddr = "127.0.0.1:31337".parse().unwrap();
+        for i in 0..20u64 {
+            worker
+                .handle_event(test_telemetry_event("ignored", EventPriority::Operational))
+                .await;
+            worker
+                .handle_event(test_telemetry_event(
+                    "transfer_started",
+                    EventPriority::Operational,
+                ))
+                .await;
+            worker
+                .handle_transfer_event(TransferEvent::Started {
+                    stream_id: i,
+                    peer_addr,
+                    expected_bytes: 1024,
+                    direction: TransferDirection::Send,
+                    tx_id: None,
+                    transport: TransferTransport::Udp,
+                    timestamp: i,
+                })
+                .await;
+        }
+
+        assert!(
+            worker.buffer.is_empty(),
+            "collector-discarded events must never enter the upload buffer"
+        );
+        assert_eq!(
+            worker.events_this_second, 0,
+            "collector-discarded events must not consume operational rate-limit tokens"
+        );
+        let snap = worker.metrics.snapshot();
+        assert_eq!(
+            snap.event_type_admissions[event_type_index("ignored")],
+            [0, 0]
+        );
+        assert_eq!(
+            snap.event_type_admissions[event_type_index("transfer_started")],
+            [0, 0]
+        );
+
+        // TransferEvent::Completed and TransferEvent::Failed through
+        // handle_transfer_event must still be buffered and admitted.
+        worker
+            .handle_transfer_event(TransferEvent::Completed {
+                stream_id: 1,
+                peer_addr,
+                bytes_transferred: 2048,
+                elapsed_ms: 10,
+                avg_throughput_bps: 204_800,
+                peak_cwnd_bytes: None,
+                final_cwnd_bytes: None,
+                slowdowns_triggered: None,
+                final_srtt_ms: None,
+                final_ssthresh_bytes: None,
+                min_ssthresh_floor_bytes: None,
+                total_timeouts: None,
+                min_rtt_ms: None,
+                peak_flightsize_bytes: None,
+                direction: TransferDirection::Send,
+                transport: TransferTransport::Quic,
+                timestamp: 100,
+            })
+            .await;
+        worker
+            .handle_transfer_event(TransferEvent::Failed {
+                stream_id: 2,
+                peer_addr,
+                bytes_transferred: 512,
+                reason: "timeout".to_string(),
+                elapsed_ms: 50,
+                direction: TransferDirection::Receive,
+                transport: TransferTransport::Udp,
+                timestamp: 101,
+            })
+            .await;
+        assert_eq!(worker.buffer.len(), 2);
+
+        // Remaining operational budget up to MAX_EVENTS_PER_SECOND is admitted,
+        // and the next event beyond the cap is rate-limited.
+        for _ in 2..MAX_EVENTS_PER_SECOND {
+            worker
+                .handle_event(test_telemetry_event(
+                    "update_broadcast_applied",
+                    EventPriority::Operational,
+                ))
+                .await;
+        }
+        assert_eq!(worker.buffer.len(), MAX_EVENTS_PER_SECOND);
+        assert_eq!(worker.events_this_second, MAX_EVENTS_PER_SECOND);
+
+        worker
+            .handle_event(test_telemetry_event(
+                "update_broadcast_applied",
+                EventPriority::Operational,
+            ))
+            .await;
+        assert_eq!(
+            worker.buffer.len(),
+            MAX_EVENTS_PER_SECOND,
+            "operational event past MAX_EVENTS_PER_SECOND must be rate-limited"
+        );
+    }
+
+    #[test]
+    fn test_flush_drops_batch_without_backoff_on_encode_error() {
+        let mut worker = rate_limit_test_worker();
+        let events = vec![
+            test_telemetry_event("transfer_completed", EventPriority::Operational),
+            test_telemetry_event("update_broadcast_applied", EventPriority::Operational),
+        ];
+
+        worker.handle_flush_outcome(
+            events,
+            Err(BatchSendError::Encode(std::io::Error::other(
+                "simulated gzip encode failure",
+            ))),
+        );
+
+        assert!(
+            worker.buffer.is_empty(),
+            "encode error must drop the batch instead of requeuing and wedging the buffer"
+        );
+        assert_eq!(
+            worker.backoff_ms, 0,
+            "local encode error must not arm HTTP retry backoff"
+        );
+        let snap = worker.metrics.snapshot();
+        assert_eq!(snap.batch_send_failures_total, 1);
+        assert_eq!(snap.batch_send_successes_total, 0);
+        assert_eq!(snap.batch_events_sent_total, 0);
+    }
+
+    #[tokio::test]
+    async fn test_send_batch_response_drain_is_capped_and_tolerates_truncation() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let build_worker = |addr: std::net::SocketAddr| {
+            let mut worker = rate_limit_test_worker();
+            worker.http_client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("build loopback reqwest client");
+            worker.endpoint = format!("http://{addr}");
+            worker
+        };
+        let events = [test_telemetry_event(
+            "transfer_completed",
+            EventPriority::Operational,
+        )];
+
+        // 1. Oversized body (> 64 KiB): server advertises 256 KiB, writes
+        //    exactly 64 KiB, and then stalls on a notification until the
+        //    client returns. Because the client must read all 64 KiB before
+        //    exiting the loop, the server's write_all completes cleanly with
+        //    no reset race; if the cap were removed, raised by even 1 byte, or
+        //    changed to <=, send_batch would block waiting for byte 65537 and
+        //    fail the outer 1.5s timeout well before reqwest's 10s timeout.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind oversized-body listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let release_server = Arc::new(tokio::sync::Notify::new());
+            let release_clone = Arc::clone(&release_server);
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let _ = read_full_http_request(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 262144\r\n\r\n",
+                    )
+                    .await
+                    .expect("write oversized headers");
+                let first_chunk = vec![b' '; 64 * 1024];
+                stream
+                    .write_all(&first_chunk)
+                    .await
+                    .expect("write initial 64 KiB");
+                stream.flush().await.expect("flush initial bytes");
+                // Hold the rest of the 256 KiB body back until send_batch
+                // finishes draining at the cap.
+                release_clone.notified().await;
+            });
+
+            let worker = build_worker(addr);
+            let res = tokio::time::timeout(Duration::from_millis(1500), worker.send_batch(&events))
+                .await
+                .expect("send_batch must stop draining at the 64 KiB cap instead of waiting for 256 KiB");
+            res.expect("capped drain on 200 OK must still return Ok");
+            release_server.notify_one();
+            server.await.expect("server join");
+        }
+
+        // 2. Exact boundary body (64 KiB): drains completely and returns Ok.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind exact-cap listener");
+            let addr = listener.local_addr().expect("listener addr");
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let _ = read_full_http_request(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .expect("write exact-cap headers");
+                let body = vec![b' '; 64 * 1024];
+                stream.write_all(&body).await.expect("write 64 KiB body");
+                drop(stream.shutdown().await);
+            });
+
+            let worker = build_worker(addr);
+            worker
+                .send_batch(&events)
+                .await
+                .expect("exact 64 KiB 200 OK body must succeed");
+            server.await.expect("server join");
+        }
+
+        // 3. Truncated body after 200 OK (Content-Length: 4096, server writes
+        //    16 bytes and closes): chunk() returns Err, and send_batch still
+        //    returns Ok because the collector already acknowledged 200 OK.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind truncated-body listener");
+            let addr = listener.local_addr().expect("listener addr");
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let _ = read_full_http_request(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"partial\":true}",
+                    )
+                    .await
+                    .expect("write truncated 200 OK");
+                drop(stream.shutdown().await);
+            });
+
+            let worker = build_worker(addr);
+            worker
+                .send_batch(&events)
+                .await
+                .expect("truncated 200 OK body must not fail an already-acknowledged batch");
+            server.await.expect("server join");
         }
     }
 }

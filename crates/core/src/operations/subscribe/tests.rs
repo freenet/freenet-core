@@ -360,7 +360,7 @@ fn drive_client_subscribe_inner_calls_finalize_helper_on_subscribed() {
         .expect("ReplyClass::Subscribed branch not found in drive_client_subscribe_inner")
         + fn_start;
     let branch_end = SOURCE[branch_start..]
-        .find("ReplyClass::NotFound =>")
+        .find("ReplyClass::NotFound | ReplyClass::WrongKey =>")
         .expect("end of Subscribed branch not found")
         + branch_start;
     let raw_branch = &SOURCE[branch_start..branch_end];
@@ -669,5 +669,10 @@ fn finalize_host_subscribe_fetches_before_register() {
         body.contains("flush_pending_broadcast_on_interest"),
         "finalize_host_subscribe must flush deferred broadcasts on a newly-viable upstream \
          (#4359), mirroring finalize_originator_subscribe (review Fix D)"
+    );
+    assert!(
+        body.contains("originator_loopback: bool") && !body.contains("get_own_addr()"),
+        "finalize_host_subscribe must take explicit originator_loopback rather than \
+         inferring loopback via get_own_addr()"
     );
 }

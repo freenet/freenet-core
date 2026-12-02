@@ -44,6 +44,8 @@ pub struct NetworkStats {
     pub messages_dropped_partition: u64,
     /// Messages dropped due to crashed nodes
     pub messages_dropped_crash: u64,
+    /// QUIC-class datagrams dropped by a `QuicDatagramDrop` rule
+    pub messages_dropped_quic_datagram: u64,
     /// Messages queued for delayed delivery (VirtualTime mode)
     pub messages_queued: u64,
     /// Messages delivered after delay
@@ -55,7 +57,10 @@ pub struct NetworkStats {
 impl NetworkStats {
     /// Returns the total number of dropped messages.
     pub fn total_dropped(&self) -> u64 {
-        self.messages_dropped_loss + self.messages_dropped_partition + self.messages_dropped_crash
+        self.messages_dropped_loss
+            + self.messages_dropped_partition
+            + self.messages_dropped_crash
+            + self.messages_dropped_quic_datagram
     }
 
     /// Returns the message loss ratio (0.0 to 1.0).
@@ -69,11 +74,9 @@ impl NetworkStats {
 
     /// Returns the average latency added per delayed message.
     pub fn average_latency(&self) -> Duration {
-        if self.messages_delayed_delivered == 0 {
-            Duration::ZERO
-        } else {
-            Duration::from_nanos(self.total_latency_nanos / self.messages_delayed_delivered)
-        }
+        self.total_latency_nanos
+            .checked_div(self.messages_delayed_delivered)
+            .map_or(Duration::ZERO, Duration::from_nanos)
     }
 }
 
@@ -106,6 +109,16 @@ pub struct FaultInjectorState {
     /// and `SimNetwork::run_simulation_direct` (churn driver crashes, #4694) set it
     /// so their injected faults are real packet drops rather than silent no-ops.
     pub enforce_fault_drops: bool,
+    /// QUIC datagram cuts (`SimNetwork::drop_quic_datagrams_between_after`),
+    /// each with the bytes it has let through so far. Kept here rather than in
+    /// [`FaultConfig`], whose rules are values.
+    pub quic_datagram_cuts: Vec<(crate::simulation::QuicDatagramCut, u64)>,
+    /// One-way delay added to every QUIC-class datagram
+    /// (`SimNetwork::delay_quic_datagrams`), if any.
+    pub quic_datagram_delay: Option<std::time::Duration>,
+    /// One-way delay added to every legacy UDP intro datagram, the packets
+    /// that open a UDP connection (`SimNetwork::delay_udp_intros`), if any.
+    pub udp_intro_delay: Option<std::time::Duration>,
 }
 
 impl FaultInjectorState {
@@ -119,6 +132,9 @@ impl FaultInjectorState {
             stats: NetworkStats::default(),
             network_name: None,
             enforce_fault_drops: false,
+            quic_datagram_cuts: Vec::new(),
+            quic_datagram_delay: None,
+            udp_intro_delay: None,
         }
     }
 
@@ -296,6 +312,7 @@ mod tests {
             messages_dropped_loss: 10,
             messages_dropped_partition: 5,
             messages_dropped_crash: 5,
+            messages_dropped_quic_datagram: 0,
             messages_queued: 0,
             messages_delayed_delivered: 20,
             total_latency_nanos: 200_000_000, // 200ms total

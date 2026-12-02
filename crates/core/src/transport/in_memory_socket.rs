@@ -23,7 +23,8 @@ use crate::config::GlobalExecutor;
 
 use dashmap::DashMap;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     net::SocketAddr,
     sync::{Arc, LazyLock, RwLock},
@@ -36,14 +37,41 @@ use crate::simulation::{RealTime, TimeSource, VirtualTime};
 /// Maximum packet size for in-memory transport (matches typical UDP MTU)
 const MAX_PACKET_SIZE: usize = 65535;
 
-/// Global registry mapping socket addresses to their network names.
+/// Global registry mapping each socket address to the networks that registered it.
 /// This is used during `InMemorySocket::bind()` to determine which network
-/// a socket belongs to. The mapping is thread-safe and works across async tasks.
+/// a socket belongs to.
+///
+/// An address can have several owners. Simulations derive node addresses from
+/// their seed and node locations, so two simulations running concurrently in
+/// one process (plain `cargo test`) often register the same address. When this
+/// held one network per address, the last registration won, so a socket could
+/// bind into the OTHER simulation's network and exchange packets with its
+/// nodes, and one network's socket teardown removed the other's registration
+/// (#5676). [`resolve_address_network`] picks the owner.
 ///
 /// Uses DashMap instead of RwLock<HashMap> for lock-free concurrent access.
 /// This eliminates coarse-grained lock contention when multiple sockets
 /// are being registered/looked up simultaneously during test startup.
-static ADDRESS_NETWORKS: LazyLock<DashMap<SocketAddr, String>> = LazyLock::new(DashMap::new);
+static ADDRESS_NETWORKS: LazyLock<DashMap<SocketAddr, Vec<String>>> = LazyLock::new(DashMap::new);
+
+thread_local! {
+    /// The network each address was last registered for by THIS thread.
+    ///
+    /// A simulation registers its node addresses and binds their sockets on
+    /// the thread that runs it (the direct and Turmoil runners both drive
+    /// every node from one thread), so when an address has several owners in
+    /// [`ADDRESS_NETWORKS`], the one this thread registered is the binding
+    /// node's network.
+    ///
+    /// This separates simulations on DIFFERENT threads only. One slot per
+    /// address per thread means two simulations driven by the same thread
+    /// that register the same address resolve to whichever registered last,
+    /// as before #5676. A node therefore resolves correctly only if no other
+    /// network on its thread re-registers its address between its own
+    /// registration and its bind (or a bind retried after `AddrInUse`).
+    static THREAD_ADDRESS_NETWORKS: RefCell<HashMap<SocketAddr, String>> =
+        RefCell::new(HashMap::new());
+}
 
 /// Global registry mapping network names to their VirtualTime instances.
 /// This enables SimulationSocket to use network-scoped VirtualTime for
@@ -67,17 +95,97 @@ static NETWORK_TIME_SOURCES: LazyLock<DashMap<String, VirtualTime>> = LazyLock::
 /// let socket = InMemorySocket::bind(addr).await?;
 /// ```
 pub fn register_address_network(addr: SocketAddr, network_name: &str) {
-    ADDRESS_NETWORKS.insert(addr, network_name.to_string());
+    {
+        let mut owners = ADDRESS_NETWORKS.entry(addr).or_default();
+        if !owners.iter().any(|n| n == network_name) {
+            owners.push(network_name.to_string());
+        }
+    }
+    THREAD_ADDRESS_NETWORKS.with(|m| {
+        m.borrow_mut().insert(addr, network_name.to_string());
+    });
 }
 
-/// Unregisters a socket address from the network mapping.
-pub(crate) fn unregister_address_network(addr: &SocketAddr) {
-    ADDRESS_NETWORKS.remove(addr);
+/// Removes `network_name`'s registration of `addr`, leaving any other
+/// network's registration of the same address in place.
+pub(crate) fn unregister_address_network(addr: &SocketAddr, network_name: &str) {
+    if let dashmap::Entry::Occupied(mut entry) = ADDRESS_NETWORKS.entry(*addr) {
+        entry.get_mut().retain(|n| n != network_name);
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+    }
+    // `try_with`: this runs from socket `Drop`, which can happen while the
+    // thread's locals are being destroyed. An `Err` means the record is
+    // already gone with the thread, so there is nothing to remove.
+    if let Err(_destroyed) = THREAD_ADDRESS_NETWORKS.try_with(|m| {
+        let mut m = m.borrow_mut();
+        if m.get(addr).is_some_and(|n| n == network_name) {
+            m.remove(addr);
+        }
+    }) {}
 }
 
-/// Gets the network name for an address, if registered.
-fn get_address_network(addr: &SocketAddr) -> Option<String> {
-    ADDRESS_NETWORKS.get(addr).map(|r| r.value().clone())
+/// Why an address could not be resolved to one network.
+#[derive(Debug, PartialEq, Eq)]
+enum ResolveError {
+    /// No network has registered the address.
+    Unregistered,
+    /// Several networks registered it, and none of them from this thread.
+    Ambiguous(Vec<String>),
+}
+
+/// Resolves the network a socket binding `addr` on this thread belongs to.
+///
+/// With one owner, that owner. With several (concurrent simulations that
+/// picked the same address, #5676), the one this thread registered. Several
+/// owners and no registration from this thread is an error rather than a
+/// guess, since a wrong guess silently connects the node to another
+/// simulation.
+///
+/// A registration made on one thread and bound on another (a multi-thread
+/// runtime) is resolved correctly only while no other network has
+/// registered the same address.
+fn resolve_address_network(addr: &SocketAddr) -> Result<String, ResolveError> {
+    let owners = match ADDRESS_NETWORKS.get(addr) {
+        Some(owners) if !owners.is_empty() => owners.value().clone(),
+        _ => return Err(ResolveError::Unregistered),
+    };
+    let registered_here = THREAD_ADDRESS_NETWORKS.with(|m| m.borrow().get(addr).cloned());
+    if let Some(name) = registered_here.filter(|n| owners.contains(n)) {
+        return Ok(name);
+    }
+    match <[String; 1]>::try_from(owners) {
+        Ok([only]) => Ok(only),
+        Err(owners) => Err(ResolveError::Ambiguous(owners)),
+    }
+}
+
+/// The simulated network `addr` belongs to, if it resolves to one.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn network_of(addr: &SocketAddr) -> Option<String> {
+    resolve_address_network(addr).ok()
+}
+
+/// The `io::Error` a bind returns when `addr` cannot be resolved.
+fn resolve_error(addr: &SocketAddr, kind: io::ErrorKind, err: ResolveError) -> io::Error {
+    match err {
+        ResolveError::Unregistered => io::Error::new(
+            kind,
+            format!(
+                "No network registered for address {addr}. \
+                 Call register_address_network() before binding."
+            ),
+        ),
+        ResolveError::Ambiguous(owners) => io::Error::new(
+            kind,
+            format!(
+                "Address {addr} is registered by several networks ({owners:?}) and by none \
+                 of them from this thread, so the socket's network is ambiguous. \
+                 Call register_address_network() on the thread that binds."
+            ),
+        ),
+    }
 }
 
 /// Clears all address-network mappings, for EVERY network in the process.
@@ -87,12 +195,308 @@ fn get_address_network(addr: &SocketAddr) -> Option<String> {
 )]
 pub fn clear_all_address_networks() {
     ADDRESS_NETWORKS.clear();
+    THREAD_ADDRESS_NETWORKS.with(|m| m.borrow_mut().clear());
 }
 
 /// Clears address-network mappings for a specific network.
-/// Retains mappings for other networks.
+/// Retains mappings for other networks, including other networks'
+/// registrations of the same addresses.
 pub fn clear_network_address_mappings(network_name: &str) {
-    ADDRESS_NETWORKS.retain(|_, v| v != network_name);
+    ADDRESS_NETWORKS.retain(|_, owners| {
+        owners.retain(|n| n != network_name);
+        !owners.is_empty()
+    });
+    // `try_with`: this runs from `SimNetwork::drop`, see
+    // `unregister_address_network`.
+    if let Err(_destroyed) =
+        THREAD_ADDRESS_NETWORKS.try_with(|m| m.borrow_mut().retain(|_, n| n != network_name))
+    {}
+}
+
+/// Every in-memory socket bind in this test process: the binding thread, the
+/// network the socket was bound into, and its address. Lets a test check
+/// which network each of its threads' sockets joined without trusting the
+/// resolution it is testing.
+#[cfg(test)]
+pub(crate) static BIND_LOG: std::sync::Mutex<Vec<(std::thread::ThreadId, String, SocketAddr)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The clock type each simulated node's QUIC endpoint was built on, keyed by
+/// `(network, address)`. Written by `bind_udp_listener` for an address that
+/// belongs to a simulation network; read by tests to check the endpoint
+/// really runs on the network's `VirtualTime`.
+#[cfg(any(test, feature = "testing"))]
+static QUIC_ENDPOINT_CLOCKS: LazyLock<DashMap<(String, SocketAddr), &'static str>> =
+    LazyLock::new(DashMap::new);
+
+/// Records that the QUIC endpoint at `addr` runs on a clock of type `clock`,
+/// if `addr` belongs to a simulation network.
+///
+/// The network is resolved as the socket bind resolves it
+/// ([`resolve_address_network`]), on the same thread, so when several
+/// simulations share `addr` the record is keyed by the network this node's
+/// socket joined, not by whichever registered `addr` last (#5676).
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn record_quic_endpoint_clock(addr: SocketAddr, clock: &'static str) {
+    if let Ok(network) = resolve_address_network(&addr) {
+        QUIC_ENDPOINT_CLOCKS.insert((network, addr), clock);
+    }
+}
+
+/// The clock type the QUIC endpoint at `addr` in `network` was built on, or
+/// `None` if no endpoint was built there.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn quic_endpoint_clock(network: &str, addr: SocketAddr) -> Option<&'static str> {
+    QUIC_ENDPOINT_CLOCKS
+        .get(&(network.to_string(), addr))
+        .map(|clock| *clock)
+}
+
+/// Gateways whose QUIC listener admits native joins in a simulation
+/// (`SimNetwork::with_gateway_native_admission`), keyed by `(network,
+/// address)` so that simulations sharing an address cannot turn it on for
+/// each other.
+#[cfg(any(test, feature = "testing"))]
+static GATEWAY_NATIVE_ADMISSION: LazyLock<dashmap::DashSet<(String, SocketAddr)>> =
+    LazyLock::new(dashmap::DashSet::new);
+
+/// Turns native-join admission on for the gateway at `addr` in `network`.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn force_gateway_native_admission(network: &str, addr: SocketAddr) {
+    GATEWAY_NATIVE_ADMISSION.insert((network.to_string(), addr));
+}
+
+/// Whether a simulation turned native-join admission on for the listener
+/// bound at `addr`, resolving the network as the socket bind does
+/// ([`resolve_address_network`]), on the binding thread.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn gateway_native_admission_forced(addr: SocketAddr) -> bool {
+    resolve_address_network(&addr)
+        .is_ok_and(|network| GATEWAY_NATIVE_ADMISSION.contains(&(network, addr)))
+}
+
+/// Gateways whose QUIC listener does NOT admit native joins in a simulation
+/// (`SimNetwork::with_gateway_native_admission_off`), as a gateway on a
+/// release before admission was switched on. Keyed like
+/// [`GATEWAY_NATIVE_ADMISSION`].
+#[cfg(any(test, feature = "testing"))]
+static GATEWAY_NATIVE_ADMISSION_OFF: LazyLock<dashmap::DashSet<(String, SocketAddr)>> =
+    LazyLock::new(dashmap::DashSet::new);
+
+/// Turns native-join admission off for the gateway at `addr` in `network`.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn force_gateway_native_admission_off(network: &str, addr: SocketAddr) {
+    GATEWAY_NATIVE_ADMISSION_OFF.insert((network.to_string(), addr));
+}
+
+/// Whether a simulation turned native-join admission off for the listener
+/// bound at `addr` (resolved as [`gateway_native_admission_forced`] does).
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn gateway_native_admission_forced_off(addr: SocketAddr) -> bool {
+    resolve_address_network(&addr)
+        .is_ok_and(|network| GATEWAY_NATIVE_ADMISSION_OFF.contains(&(network, addr)))
+}
+
+/// Gateways that close every completed native join after its Hello in a
+/// simulation, as a release before the hand-off to the node did
+/// (`SimNetwork::with_gateway_closing_native_joins`), keyed by `(network,
+/// address)`.
+#[cfg(any(test, feature = "testing"))]
+static GATEWAY_CLOSES_NATIVE_JOINS: LazyLock<dashmap::DashSet<(String, SocketAddr)>> =
+    LazyLock::new(dashmap::DashSet::new);
+
+/// Makes the gateway at `addr` in `network` close its completed native joins.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn force_gateway_closing_native_joins(network: &str, addr: SocketAddr) {
+    GATEWAY_CLOSES_NATIVE_JOINS.insert((network.to_string(), addr));
+}
+
+/// Whether a simulation made the listener bound at `addr` close its
+/// completed native joins, resolving the network as the socket bind does.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn gateway_closes_native_joins(addr: SocketAddr) -> bool {
+    resolve_address_network(&addr)
+        .is_ok_and(|network| GATEWAY_CLOSES_NATIVE_JOINS.contains(&(network, addr)))
+}
+
+/// What a simulated node's egress cap reads, for a test.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EgressCapReading {
+    pub(crate) rate_bytes_per_sec: u64,
+    pub(crate) burst_bytes: u64,
+    /// The cap's own clock, nanoseconds.
+    pub(crate) now_nanos: u64,
+    /// Bytes charged to the cap since it was built.
+    pub(crate) charged_bytes: u64,
+}
+
+/// What a test asks of a node's cap: read it, or take `bytes` from its bucket
+/// as a sender would (charged on success).
+#[cfg(test)]
+enum EgressCapAsk {
+    Read,
+    Take(usize),
+}
+
+#[cfg(test)]
+enum EgressCapAnswer {
+    Reading(EgressCapReading),
+    Taken(Result<(), Duration>),
+}
+
+#[cfg(test)]
+type EgressCapProbe = Box<dyn Fn(EgressCapAsk) -> Option<Option<EgressCapAnswer>> + Send + Sync>;
+
+/// A reader of the egress cap of the node at each `(network, address)`.
+/// `None` once the node's socket is gone; `Some(None)` for a node with no cap.
+#[cfg(test)]
+static EGRESS_CAP_PROBES: LazyLock<DashMap<(String, SocketAddr), EgressCapProbe>> =
+    LazyLock::new(DashMap::new);
+
+/// Records a reader of the egress cap of the socket bound at `addr`, if
+/// `addr` belongs to a simulation network (keyed as
+/// [`record_quic_endpoint_clock`] is).
+#[cfg(test)]
+pub(crate) fn record_egress_cap_probe<S: crate::transport::Socket>(
+    addr: SocketAddr,
+    socket: std::sync::Weak<S>,
+) {
+    if let Ok(network) = resolve_address_network(&addr) {
+        EGRESS_CAP_PROBES.insert(
+            (network, addr),
+            Box::new(move |ask| {
+                let socket = socket.upgrade()?;
+                Some(socket.egress_cap().map(|cap| {
+                    match ask {
+                        EgressCapAsk::Read => EgressCapAnswer::Reading(EgressCapReading {
+                            rate_bytes_per_sec: cap.rate_bytes_per_sec(),
+                            burst_bytes: cap.burst_bytes(),
+                            now_nanos: cap.now_nanos(),
+                            charged_bytes: cap.stats().bytes,
+                        }),
+                        EgressCapAsk::Take(bytes) => EgressCapAnswer::Taken(
+                            cap.try_take(bytes, Duration::ZERO)
+                                .map(|take| take.sent(bytes)),
+                        ),
+                    }
+                }))
+            }),
+        );
+    }
+}
+
+/// The reading of the egress cap of the node at `addr` in `network`: `None`
+/// if no socket is bound there, `Some(None)` if it has no cap.
+#[cfg(test)]
+pub(crate) fn egress_cap_reading(
+    network: &str,
+    addr: SocketAddr,
+) -> Option<Option<EgressCapReading>> {
+    let probe = EGRESS_CAP_PROBES.get(&(network.to_string(), addr))?;
+    Some(match probe(EgressCapAsk::Read)? {
+        Some(EgressCapAnswer::Reading(reading)) => Some(reading),
+        _ => None,
+    })
+}
+
+/// Takes `bytes` from the egress cap of the node at `addr` in `network`, as
+/// one datagram's send would: `Ok(())` if the bucket held them (they are
+/// charged), else the wait the bucket asks for, in the cap's time. `None` if
+/// no socket is bound there or it has no cap.
+#[cfg(test)]
+pub(crate) fn egress_cap_take(
+    network: &str,
+    addr: SocketAddr,
+    bytes: usize,
+) -> Option<Result<(), Duration>> {
+    let probe = EGRESS_CAP_PROBES.get(&(network.to_string(), addr))?;
+    match probe(EgressCapAsk::Take(bytes))?? {
+        EgressCapAnswer::Taken(taken) => Some(taken),
+        EgressCapAnswer::Reading(_) => None,
+    }
+}
+
+/// The simulated nodes whose transport started its QUIC endpoint's accept
+/// loop, keyed like [`QUIC_ENDPOINT_CLOCKS`]. Written by the transport when
+/// it starts the loop; read by tests to check the node passes its task
+/// registrar to the transport.
+#[cfg(any(test, feature = "testing"))]
+static QUIC_ACCEPT_LOOPS: LazyLock<dashmap::DashSet<(String, SocketAddr)>> =
+    LazyLock::new(dashmap::DashSet::new);
+
+/// Records that the transport at `addr` started its QUIC accept loop
+/// (resolved to its network as in [`record_quic_endpoint_clock`]).
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn record_quic_accept_loop(addr: SocketAddr) {
+    if let Ok(network) = resolve_address_network(&addr) {
+        QUIC_ACCEPT_LOOPS.insert((network, addr));
+    }
+}
+
+/// Whether the transport at `addr` in `network` started its QUIC accept
+/// loop.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn quic_accept_loop_started(network: &str, addr: SocketAddr) -> bool {
+    QUIC_ACCEPT_LOOPS.contains(&(network.to_string(), addr))
+}
+
+/// The QUIC upgrade trace a test asked for, per network
+/// (`SimNetwork::quic_upgrade_trace`).
+#[cfg(any(test, feature = "testing"))]
+static QUIC_UPGRADE_TRACES: LazyLock<
+    dashmap::DashMap<String, super::quic::upgrade::sim_trace::QuicUpgradeTrace>,
+> = LazyLock::new(dashmap::DashMap::new);
+
+/// The trace of `network`, created at the first call.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn quic_upgrade_trace(
+    network: &str,
+) -> super::quic::upgrade::sim_trace::QuicUpgradeTrace {
+    QUIC_UPGRADE_TRACES
+        .entry(network.to_string())
+        .or_default()
+        .clone()
+}
+
+/// The trace of the network the node at `addr` joined (resolved as in
+/// [`record_quic_endpoint_clock`]), if a test asked for one.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn quic_upgrade_trace_at(
+    addr: SocketAddr,
+) -> Option<super::quic::upgrade::sim_trace::NodeTrace> {
+    let network = resolve_address_network(&addr).ok()?;
+    QUIC_UPGRADE_TRACES
+        .get(&network)
+        .map(|trace| trace.node(addr))
+}
+
+/// Delivers `data` to the node at `addr`, in the network it joined (resolved as
+/// in [`quic_upgrade_trace_at`]), as sent from `from`.
+///
+/// Returns whether the node's network was found; with none the datagram is
+/// not delivered.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn deliver_packet_at(addr: SocketAddr, data: Vec<u8>, from: SocketAddr) -> bool {
+    let Ok(network) = resolve_address_network(&addr) else {
+        return false;
+    };
+    deliver_packet_to_network(&network, addr, data, from);
+    true
+}
+
+/// Forgets every recorded QUIC endpoint clock and accept loop of `network`.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn clear_quic_endpoint_clocks(network: &str) {
+    QUIC_UPGRADE_TRACES.remove(network);
+    crate::operations::connect::native_wire_trace::remove(network);
+    QUIC_ACCEPT_LOOPS.retain(|(owner, _)| owner != network);
+    QUIC_ENDPOINT_CLOCKS.retain(|(owner, _), _| owner != network);
+    GATEWAY_NATIVE_ADMISSION.retain(|(owner, _)| owner != network);
+    GATEWAY_NATIVE_ADMISSION_OFF.retain(|(owner, _)| owner != network);
+    GATEWAY_CLOSES_NATIVE_JOINS.retain(|(owner, _)| owner != network);
+    #[cfg(test)]
+    EGRESS_CAP_PROBES.retain(|(owner, _), _| owner != network);
 }
 
 /// Clears all network time sources, for EVERY network in the process.
@@ -136,7 +540,7 @@ fn get_network_time_source(network_name: &str) -> Option<VirtualTime> {
 /// otherwise built with a `RealTime` source). Returns `None` outside simulation
 /// (no address/network registered), where real time is the correct clock.
 pub(crate) fn get_socket_virtual_time(addr: &SocketAddr) -> Option<VirtualTime> {
-    let network_name = get_address_network(addr)?;
+    let network_name = resolve_address_network(addr).ok()?;
     get_network_time_source(&network_name)
 }
 
@@ -159,9 +563,11 @@ pub enum PacketDeliveryDecision {
 /// Callback type for packet delivery decisions.
 ///
 /// This allows the fault injection logic to be injected from outside
-/// without creating circular dependencies.
+/// without creating circular dependencies. Arguments: network name, source,
+/// destination, and the datagram itself (so a fault can act on one class of
+/// datagram, e.g. QUIC by its first byte).
 pub type PacketDeliveryCallback =
-    Arc<dyn Fn(&str, SocketAddr, SocketAddr) -> PacketDeliveryDecision + Send + Sync>;
+    Arc<dyn Fn(&str, SocketAddr, SocketAddr, &[u8]) -> PacketDeliveryDecision + Send + Sync>;
 
 /// Callback for queuing a packet for delayed delivery.
 pub type QueuePacketCallback =
@@ -220,6 +626,7 @@ pub(crate) fn check_packet_delivery(
     network_name: &str,
     from: SocketAddr,
     to: SocketAddr,
+    datagram: &[u8],
 ) -> PacketDeliveryDecision {
     // Clone the Arc out so no map shard guard is held while the callback runs
     // (it locks the network's fault injector).
@@ -227,7 +634,7 @@ pub(crate) fn check_packet_delivery(
         .get(network_name)
         .map(|r| r.value().clone());
     match callback {
-        Some(cb) => cb(network_name, from, to),
+        Some(cb) => cb(network_name, from, to, datagram),
         None => PacketDeliveryDecision::Deliver,
     }
 }
@@ -366,16 +773,189 @@ fn get_registry(network_name: &str) -> Option<Arc<RwLock<SocketRegistry>>> {
         .map(|r| r.value().clone())
 }
 
+/// The NATs of one network: one per host IP behind a NAT, on the network's
+/// clock. See [`set_network_nat`].
+#[cfg(any(test, feature = "testing"))]
+struct NatNetwork {
+    time: VirtualTime,
+    nats: HashMap<std::net::IpAddr, super::nat_model::NatModel>,
+    /// Inbound datagrams a NAT dropped, by the receiver's filtering. Shared
+    /// with [`nat_filtered_handle`], so a test can read it after the network
+    /// is gone.
+    filtered: NatFilteredCounts,
+    /// Of those, the ones dropped because a binding had EXPIRED (it was
+    /// opened, then not refreshed within its lifetime).
+    expired: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Inbound datagrams a network's NATs dropped, by the receiver's filtering
+/// class.
+#[cfg(any(test, feature = "testing"))]
+pub type NatFilteredCounts = Arc<std::sync::Mutex<HashMap<super::nat_model::NatFiltering, u64>>>;
+
+/// NATs, keyed by the network that installed them (as the other harness
+/// registries are, so concurrent simulations do not share them).
+#[cfg(any(test, feature = "testing"))]
+static NAT_NETWORKS: LazyLock<DashMap<String, Arc<std::sync::Mutex<NatNetwork>>>> =
+    LazyLock::new(DashMap::new);
+
+/// Puts each host IP in `nats` behind a NAT of its filtering class, on
+/// `time` (the network's clock), replacing any NATs the network had. Hosts
+/// not listed (gateways, public peers) are reachable from anywhere.
+///
+/// A node's outbound datagrams open its bindings when it sends them; an
+/// inbound datagram is checked when it is DELIVERED, so one in flight while
+/// the receiver punches back is admitted, as a real NAT admits it.
+#[cfg(any(test, feature = "testing"))]
+pub fn set_network_nat(
+    network_name: &str,
+    time: VirtualTime,
+    nats: impl IntoIterator<Item = (std::net::IpAddr, super::nat_model::NatFiltering)>,
+    lifetime: Duration,
+) {
+    let nats = nats
+        .into_iter()
+        .map(|(ip, filtering)| (ip, super::nat_model::NatModel::new(filtering, lifetime)))
+        .collect();
+    NAT_NETWORKS.insert(
+        network_name.to_string(),
+        Arc::new(std::sync::Mutex::new(NatNetwork {
+            time,
+            nats,
+            filtered: NatFilteredCounts::default(),
+            expired: Default::default(),
+        })),
+    );
+}
+
+/// Removes the network's NATs.
+#[cfg(any(test, feature = "testing"))]
+pub fn clear_network_nat(network_name: &str) {
+    NAT_NETWORKS.remove(network_name);
+}
+
+/// Inbound datagrams the network's NATs dropped, by the receiver's
+/// filtering class.
+#[cfg(any(test, feature = "testing"))]
+pub fn nat_filtered(network_name: &str) -> HashMap<super::nat_model::NatFiltering, u64> {
+    nat_filtered_handle(network_name)
+        .map(|counts| counts.lock().unwrap().clone())
+        .unwrap_or_default()
+}
+
+/// Inbound datagrams the network's NATs dropped because a binding had
+/// expired.
+#[cfg(any(test, feature = "testing"))]
+pub fn nat_expired(network_name: &str) -> u64 {
+    NAT_NETWORKS
+        .get(network_name)
+        .map(|n| {
+            n.lock()
+                .unwrap()
+                .expired
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .unwrap_or(0)
+}
+
+/// The network's NAT drop counts, readable after the network is gone.
+#[cfg(any(test, feature = "testing"))]
+pub fn nat_filtered_handle(network_name: &str) -> Option<NatFilteredCounts> {
+    NAT_NETWORKS
+        .get(network_name)
+        .map(|n| n.lock().unwrap().filtered.clone())
+}
+
+/// The sender's NAT, if it has one, opens or refreshes its binding to `to`.
+/// Returns the source address the datagram leaves with: `from`, or the port
+/// a symmetric NAT opened toward `to`; `None` if a symmetric NAT has no port
+/// left, and the datagram is lost.
+#[cfg(any(test, feature = "testing"))]
+fn nat_on_send(network_name: &str, from: SocketAddr, to: SocketAddr) -> Option<SocketAddr> {
+    let Some(network) = NAT_NETWORKS.get(network_name).map(|n| n.value().clone()) else {
+        return Some(from);
+    };
+    let mut network = network.lock().unwrap();
+    let now = network.time.now_nanos();
+    match network.nats.get_mut(&from.ip()) {
+        Some(nat) => {
+            let external = nat.map_outbound(from, to, now)?;
+            nat.on_outbound(to, now);
+            if external != from {
+                // So a peer's harness hooks can find the network by the
+                // address it sees.
+                register_address_network(external, network_name);
+            }
+            Some(external)
+        }
+        None => Some(from),
+    }
+}
+
+/// The node an address belongs to, for matching fault rules (crashes,
+/// partitions, drop rules), which name nodes by their own address: the node
+/// behind a symmetric NAT for a port that NAT mapped, else `addr` itself.
+#[cfg(any(test, feature = "testing"))]
+fn nat_owner(network_name: &str, addr: SocketAddr) -> SocketAddr {
+    NAT_NETWORKS
+        .get(network_name)
+        .and_then(|network| {
+            let network = network.lock().unwrap();
+            network.nats.get(&addr.ip())?.owner_of(addr)
+        })
+        .unwrap_or(addr)
+}
+
+/// Where the receiver's NAT, if it has one, delivers a datagram from `from`
+/// arriving now at `target`: `target` itself, the node behind a symmetric
+/// NAT's port, or nowhere (`None`, counted).
+#[cfg(any(test, feature = "testing"))]
+fn nat_inbound(network_name: &str, target: SocketAddr, from: SocketAddr) -> Option<SocketAddr> {
+    let Some(network) = NAT_NETWORKS.get(network_name).map(|n| n.value().clone()) else {
+        return Some(target);
+    };
+    let network = network.lock().unwrap();
+    let now = network.time.now_nanos();
+    let Some(nat) = network.nats.get(&target.ip()) else {
+        return Some(target);
+    };
+    if let Some(to) = nat.map_inbound(target, from, now) {
+        return Some(to);
+    }
+    if nat.expired_for(from, now) {
+        network
+            .expired
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let filtering = nat.filtering();
+    *network
+        .filtered
+        .lock()
+        .unwrap()
+        .entry(filtering)
+        .or_default() += 1;
+    None
+}
+
 /// Delivers a packet to a target socket within a network.
 ///
 /// This is called by `FaultInjectorState::advance_time()` to deliver
-/// delayed packets when their deadline is reached.
+/// delayed packets when their deadline is reached. A NAT in front of the
+/// target ([`set_network_nat`]) may drop it here, at arrival.
 pub fn deliver_packet_to_network(
     network_name: &str,
     target: SocketAddr,
     data: Vec<u8>,
     from: SocketAddr,
 ) -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    let target = match nat_inbound(network_name, target, from) {
+        Some(target) => target,
+        None => {
+            tracing::trace!(%target, %from, "NAT dropped an inbound datagram");
+            return false;
+        }
+    };
     if let Some(registry) = get_registry(network_name) {
         registry.read().unwrap().deliver_packet(target, data, from)
     } else {
@@ -463,12 +1043,15 @@ impl<T: TimeSource> InMemorySocket<T> {
     ///
     /// This is the generic constructor for testing with virtual time.
     pub async fn bind_with_time_source(addr: SocketAddr, time_source: T) -> io::Result<Self> {
-        let network_name = get_address_network(&addr).ok_or_else(|| {
-            io::Error::other(format!(
-                "No network registered for address {}. Call register_address_network() before binding InMemorySocket.",
-                addr
-            ))
-        })?;
+        let network_name = resolve_address_network(&addr)
+            .map_err(|e| resolve_error(&addr, io::ErrorKind::Other, e))?;
+
+        #[cfg(test)]
+        BIND_LOG.lock().unwrap_or_else(|e| e.into_inner()).push((
+            std::thread::current().id(),
+            network_name.clone(),
+            addr,
+        ));
 
         let registry = get_or_create_registry(&network_name);
         let inbox = registry.write().unwrap().register(addr);
@@ -526,7 +1109,22 @@ impl<T: TimeSource> InMemorySocket<T> {
 
         let data = buf.to_vec();
 
-        match check_packet_delivery(&self.network_name, self.addr, target) {
+        // The datagram left this host, so its NAT opens the binding whether
+        // or not the network then loses it.
+        #[cfg(any(test, feature = "testing"))]
+        let Some(from) = nat_on_send(&self.network_name, self.addr, target) else {
+            return Ok(buf.len());
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let from = self.addr;
+        // Fault rules name nodes by their own addresses, so a target behind a
+        // symmetric NAT is matched as its node; delivery uses `target`.
+        #[cfg(any(test, feature = "testing"))]
+        let fault_target = nat_owner(&self.network_name, target);
+        #[cfg(not(any(test, feature = "testing")))]
+        let fault_target = target;
+
+        match check_packet_delivery(&self.network_name, self.addr, fault_target, buf) {
             PacketDeliveryDecision::Drop => {
                 // Silently drop - from sender's perspective, packet was sent
                 Ok(buf.len())
@@ -534,7 +1132,6 @@ impl<T: TimeSource> InMemorySocket<T> {
             PacketDeliveryDecision::DelayedDelivery(delay) => {
                 // Spawn task to deliver after delay using time source
                 let network_name = self.network_name.clone();
-                let from = self.addr;
                 let time_source = self.time_source.clone();
                 GlobalExecutor::spawn(async move {
                     time_source.sleep(delay).await;
@@ -544,12 +1141,12 @@ impl<T: TimeSource> InMemorySocket<T> {
             }
             PacketDeliveryDecision::QueuedDelivery { deadline } => {
                 // Queue for virtual time delivery
-                queue_packet_for_delivery(&self.network_name, deadline, data, self.addr, target);
+                queue_packet_for_delivery(&self.network_name, deadline, data, from, target);
                 Ok(buf.len())
             }
             PacketDeliveryDecision::Deliver => {
                 // Immediate delivery
-                deliver_packet_to_network(&self.network_name, target, data, self.addr);
+                deliver_packet_to_network(&self.network_name, target, data, from);
                 Ok(buf.len())
             }
         }
@@ -566,23 +1163,38 @@ impl<T: TimeSource> InMemorySocket<T> {
 
         let data = buf.to_vec();
 
-        match check_packet_delivery(&self.network_name, self.addr, target) {
+        // The datagram left this host, so its NAT opens the binding whether
+        // or not the network then loses it.
+        #[cfg(any(test, feature = "testing"))]
+        let Some(from) = nat_on_send(&self.network_name, self.addr, target) else {
+            return Ok(buf.len());
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let from = self.addr;
+        // Fault rules name nodes by their own addresses, so a target behind a
+        // symmetric NAT is matched as its node; delivery uses `target`.
+        #[cfg(any(test, feature = "testing"))]
+        let fault_target = nat_owner(&self.network_name, target);
+        #[cfg(not(any(test, feature = "testing")))]
+        let fault_target = target;
+
+        match check_packet_delivery(&self.network_name, self.addr, fault_target, buf) {
             PacketDeliveryDecision::Drop => Ok(buf.len()),
             PacketDeliveryDecision::DelayedDelivery(delay) => {
                 // For blocking context, just sleep and deliver
                 // Note: For VirtualTime, this uses wall-clock sleep; consider using
                 // blocking simulation methods if deterministic tests require it.
                 std::thread::sleep(delay);
-                deliver_packet_to_network(&self.network_name, target, data, self.addr);
+                deliver_packet_to_network(&self.network_name, target, data, from);
                 Ok(buf.len())
             }
             PacketDeliveryDecision::QueuedDelivery { deadline } => {
                 // Queue for virtual time
-                queue_packet_for_delivery(&self.network_name, deadline, data, self.addr, target);
+                queue_packet_for_delivery(&self.network_name, deadline, data, from, target);
                 Ok(buf.len())
             }
             PacketDeliveryDecision::Deliver => {
-                deliver_packet_to_network(&self.network_name, target, data, self.addr);
+                deliver_packet_to_network(&self.network_name, target, data, from);
                 Ok(buf.len())
             }
         }
@@ -614,7 +1226,7 @@ impl Socket for InMemorySocket<RealTime> {
 impl<T: TimeSource> Drop for InMemorySocket<T> {
     fn drop(&mut self) {
         unregister_socket(&self.network_name, &self.addr);
-        unregister_address_network(&self.addr);
+        unregister_address_network(&self.addr, &self.network_name);
         tracing::debug!(
             network = %self.network_name,
             addr = %self.addr,
@@ -674,16 +1286,8 @@ impl std::fmt::Debug for SimulationSocket {
 impl Socket for SimulationSocket {
     async fn bind(addr: SocketAddr) -> io::Result<Self> {
         // Look up the network name for this address to verify it's registered
-        let network_name = get_address_network(&addr).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "No network registered for address {}. \
-                     Call register_address_network() before binding SimulationSocket.",
-                    addr
-                ),
-            )
-        })?;
+        let network_name = resolve_address_network(&addr)
+            .map_err(|e| resolve_error(&addr, io::ErrorKind::NotFound, e))?;
 
         // Get the VirtualTime for this network (required for simulation)
         let virtual_time = get_network_time_source(&network_name).ok_or_else(|| {
@@ -730,6 +1334,26 @@ mod tests {
     use super::*;
     use crate::simulation::VirtualTime;
 
+    /// A simulation's forced-admission marks (on and off) are forgotten when
+    /// its network is torn down, so a later simulation of the same name and
+    /// address does not inherit them.
+    #[test]
+    fn admission_marks_do_not_outlive_their_network() {
+        let network = "admission-marks-teardown";
+        let addr: SocketAddr = "127.0.0.1:10201".parse().unwrap();
+        force_gateway_native_admission(network, addr);
+        force_gateway_native_admission_off(network, addr);
+        let key = (network.to_string(), addr);
+        assert!(GATEWAY_NATIVE_ADMISSION.contains(&key), "premise");
+        assert!(GATEWAY_NATIVE_ADMISSION_OFF.contains(&key), "premise");
+        clear_quic_endpoint_clocks(network);
+        assert!(!GATEWAY_NATIVE_ADMISSION.contains(&key));
+        assert!(
+            !GATEWAY_NATIVE_ADMISSION_OFF.contains(&key),
+            "a recreated simulation of the same name inherited the off mark"
+        );
+    }
+
     /// Delivery callbacks are scoped per network (#5673): installing one
     /// network's callback does not replace another's, and removing one (as
     /// `SimNetwork::Drop` does) leaves every other network's in force.
@@ -742,27 +1366,31 @@ mod tests {
         let is_drop = |d: PacketDeliveryDecision| matches!(d, PacketDeliveryDecision::Drop);
 
         let drop_all: PacketDeliveryCallback =
-            Arc::new(|_: &str, _: SocketAddr, _: SocketAddr| PacketDeliveryDecision::Drop);
+            Arc::new(|_: &str, _: SocketAddr, _: SocketAddr, _: &[u8]| {
+                PacketDeliveryDecision::Drop
+            });
         let deliver_all: PacketDeliveryCallback =
-            Arc::new(|_: &str, _: SocketAddr, _: SocketAddr| PacketDeliveryDecision::Deliver);
+            Arc::new(|_: &str, _: SocketAddr, _: SocketAddr, _: &[u8]| {
+                PacketDeliveryDecision::Deliver
+            });
 
         set_packet_delivery_callback(net_a, Some(drop_all));
         set_packet_delivery_callback(net_b, Some(deliver_all));
         assert!(
-            is_drop(check_packet_delivery(net_a, from, to)),
+            is_drop(check_packet_delivery(net_a, from, to, &[])),
             "installing network B's callback must not replace network A's"
         );
-        assert!(!is_drop(check_packet_delivery(net_b, from, to)));
+        assert!(!is_drop(check_packet_delivery(net_b, from, to, &[])));
 
         set_packet_delivery_callback(net_b, None);
         assert!(
-            is_drop(check_packet_delivery(net_a, from, to)),
+            is_drop(check_packet_delivery(net_a, from, to, &[])),
             "removing network B's callback must leave network A's in force"
         );
 
         set_packet_delivery_callback(net_a, None);
         assert!(
-            !is_drop(check_packet_delivery(net_a, from, to)),
+            !is_drop(check_packet_delivery(net_a, from, to, &[])),
             "a network with no callback delivers everything"
         );
 
@@ -811,6 +1439,114 @@ mod tests {
         assert_eq!(from, addr1);
     }
 
+    /// A node behind a port-restricted NAT receives nothing until it sends,
+    /// then only from the address it sent to, until the binding expires.
+    /// The decision is taken at delivery, so a datagram that left its sender
+    /// before the node punched back is admitted if it arrives after.
+    #[tokio::test]
+    async fn a_nat_admits_only_through_a_live_binding_checked_at_arrival() {
+        use crate::transport::nat_model::NatFiltering;
+        let network = "test-nat-port-restricted";
+        clear_network_sockets(network);
+        let natted: SocketAddr = "[fd00:6031::a]:5000".parse().unwrap();
+        let peer: SocketAddr = "[fd00:6031::b]:5000".parse().unwrap();
+        let other_port: SocketAddr = "[fd00:6031::b]:5001".parse().unwrap();
+        let time = VirtualTime::new();
+        for addr in [natted, peer, other_port] {
+            register_address_network(addr, network);
+        }
+        let socket = InMemorySocket::bind_with_time_source(natted, time.clone())
+            .await
+            .unwrap();
+        let _peer_socket = InMemorySocket::bind_with_time_source(peer, time.clone())
+            .await
+            .unwrap();
+        let _other_socket = InMemorySocket::bind_with_time_source(other_port, time.clone())
+            .await
+            .unwrap();
+        set_network_nat(
+            network,
+            time.clone(),
+            [(natted.ip(), NatFiltering::PortRestricted)],
+            Duration::from_secs(30),
+        );
+        let deliver = |from: SocketAddr| deliver_packet_to_network(network, natted, vec![1], from);
+
+        assert!(!deliver(peer), "closed before the node sends");
+        assert_eq!(nat_expired(network), 0, "never opened is not expired");
+        socket.send_to(b"punch", peer).await.unwrap();
+        assert!(deliver(peer), "open to the address it sent to");
+        assert!(!deliver(other_port), "not to another port of that host");
+        // The NAT does not touch what the node sends.
+        assert!(deliver_packet_to_network(network, peer, vec![2], natted));
+        time.advance(Duration::from_secs(31));
+        assert!(!deliver(peer), "the binding expired");
+        assert_eq!(nat_expired(network), 1, "the lapsed binding is counted");
+        assert_eq!(
+            nat_filtered(network).get(&NatFiltering::PortRestricted),
+            Some(&3)
+        );
+        clear_network_nat(network);
+        assert!(deliver(peer), "no NAT once cleared");
+    }
+
+    /// Behind a symmetric NAT: the node's datagrams leave from a port mapped
+    /// for their destination, a reply to that port reaches the node, and a
+    /// datagram to that port is matched against fault rules as sent to the
+    /// node itself (rules name nodes by their own addresses).
+    #[tokio::test]
+    async fn a_symmetric_nat_translates_and_faults_match_the_owning_node() {
+        use crate::transport::nat_model::NatFiltering;
+        let network = "test-nat-symmetric";
+        clear_network_sockets(network);
+        let natted: SocketAddr = "[fd00:6032::a]:5000".parse().unwrap();
+        let peer: SocketAddr = "[fd00:6032::b]:5000".parse().unwrap();
+        let time = VirtualTime::new();
+        for addr in [natted, peer] {
+            register_address_network(addr, network);
+        }
+        let socket = InMemorySocket::bind_with_time_source(natted, time.clone())
+            .await
+            .unwrap();
+        let peer_socket = InMemorySocket::bind_with_time_source(peer, time.clone())
+            .await
+            .unwrap();
+        set_network_nat(
+            network,
+            time.clone(),
+            [(natted.ip(), NatFiltering::Symmetric)],
+            Duration::from_secs(30),
+        );
+        socket.send_to(b"out", peer).await.unwrap();
+        let mut buf = [0u8; 16];
+        let (_, seen) = peer_socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(seen.ip(), natted.ip());
+        assert_ne!(seen, natted, "the source is translated");
+        assert_eq!(nat_owner(network, seen), natted, "owned by the node");
+        // A reply to the mapped port reaches the node.
+        peer_socket.send_to(b"back", seen).await.unwrap();
+        let (_, from) = socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from, peer);
+        // A rule against the node matches a datagram to its mapped port.
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = dropped.clone();
+        set_packet_delivery_callback(
+            network,
+            Some(Arc::new(move |_, _, to, _: &[u8]| {
+                if to == natted {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    PacketDeliveryDecision::Drop
+                } else {
+                    PacketDeliveryDecision::Deliver
+                }
+            })),
+        );
+        peer_socket.send_to(b"dropped", seen).await.unwrap();
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+        set_packet_delivery_callback(network, None);
+        clear_network_nat(network);
+    }
+
     #[tokio::test]
     async fn test_network_isolation() {
         let network1 = "test-isolation-1";
@@ -843,9 +1579,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_bind_without_registration_fails() {
-        // Use a fresh address that's not registered
+        // No test registers this address.
         let addr: SocketAddr = "127.0.0.1:30001".parse().unwrap();
-        unregister_address_network(&addr); // Ensure it's not registered
 
         let result = InMemorySocket::bind(addr).await;
 
@@ -917,7 +1652,7 @@ mod tests {
         const DELAY: Duration = Duration::from_millis(30);
         set_packet_delivery_callback(
             network,
-            Some(Arc::new(move |_, _, to| match to {
+            Some(Arc::new(move |_, _, to, _| match to {
                 t if t == drop_to => PacketDeliveryDecision::Drop,
                 t if t == queue_to => PacketDeliveryDecision::QueuedDelivery { deadline: DEADLINE },
                 t if t == delay_to => PacketDeliveryDecision::DelayedDelivery(DELAY),
@@ -989,5 +1724,198 @@ mod tests {
         set_packet_delivery_callback(network, None);
         set_queue_packet_callback(network, None);
         unregister_network_time_source(network);
+    }
+
+    /// Two simulations that register the SAME address, each on its own
+    /// thread, each bind a socket in their own network (#5676).
+    ///
+    /// Simulations derive node addresses from their seed and node locations,
+    /// so concurrent simulations in one `cargo test` process collide on
+    /// addresses. With one network per address, the last registration won:
+    /// network A's node bound into network B, exchanged packets with B's
+    /// nodes, read B's clock for its gateway rate limiter, and B's socket
+    /// teardown removed A's registration.
+    ///
+    /// The interleaving that loses is forced with barriers rather than left
+    /// to the scheduler: A registers, then B registers, then both bind. Both
+    /// simulations are built by this test, so it fails the same way under
+    /// nextest and plain `cargo test`.
+    #[test]
+    fn concurrent_networks_sharing_an_address_each_bind_their_own() {
+        use futures::FutureExt;
+        use std::sync::Barrier;
+
+        const NET_A: &str = "addr-collision-5676-a";
+        const NET_B: &str = "addr-collision-5676-b";
+        // The address both networks register, and a second node in A only.
+        let shared: SocketAddr = "[fd00::5676]:1".parse().unwrap();
+        let a_sender: SocketAddr = "[fd00::5676]:2".parse().unwrap();
+        // A's clock is set ahead of B's, so a lookup of the wrong network's
+        // clock is visible.
+        const A_CLOCK_AHEAD: Duration = Duration::from_secs(5);
+
+        #[derive(Debug, PartialEq)]
+        struct Seen {
+            /// Network the shared address's socket was bound into.
+            bound_into: Result<String, String>,
+            /// Clock reading of the VirtualTime resolved for the shared address.
+            clock_nanos: Option<u64>,
+            /// Packets the shared socket received from A's other node.
+            received: Vec<Vec<u8>>,
+            /// Whether the shared address still resolves for this thread after
+            /// the OTHER network's socket at the same address was dropped.
+            resolves_after_other_dropped: Option<u64>,
+        }
+
+        let after_register_a = Arc::new(Barrier::new(2));
+        let after_register_b = Arc::new(Barrier::new(2));
+        let after_send = Arc::new(Barrier::new(2));
+        let after_b_dropped = Arc::new(Barrier::new(2));
+
+        let run = |name: &'static str,
+                   is_a: bool,
+                   barriers: [Arc<Barrier>; 4]|
+         -> std::thread::JoinHandle<Seen> {
+            std::thread::spawn(move || {
+                let [
+                    after_register_a,
+                    after_register_b,
+                    after_send,
+                    after_b_dropped,
+                ] = barriers;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let time = VirtualTime::new();
+                    if is_a {
+                        time.advance(A_CLOCK_AHEAD);
+                    }
+                    register_network_time_source(name, time);
+
+                    if is_a {
+                        register_address_network(shared, name);
+                        register_address_network(a_sender, name);
+                    }
+                    after_register_a.wait();
+                    if !is_a {
+                        register_address_network(shared, name);
+                    }
+                    after_register_b.wait();
+
+                    let socket = SimulationSocket::bind(shared).await;
+                    let bound_into = socket
+                        .as_ref()
+                        .map(|s| s.0.network_name.clone())
+                        .map_err(|e| e.to_string());
+                    let clock_nanos = get_socket_virtual_time(&shared).map(|t| t.now_nanos());
+
+                    if is_a {
+                        let sender = SimulationSocket::bind(a_sender).await.unwrap();
+                        sender.send_to(b"to-a", shared).await.unwrap();
+                    }
+                    after_send.wait();
+
+                    let mut received = Vec::new();
+                    if let Ok(socket) = &socket {
+                        let mut buf = [0u8; 64];
+                        while let Some(Ok((len, _))) = socket.recv_from(&mut buf).now_or_never() {
+                            received.push(buf[..len].to_vec());
+                        }
+                    }
+
+                    // B tears its socket down first; A then checks its own
+                    // registration survived.
+                    if !is_a {
+                        drop(socket);
+                        after_b_dropped.wait();
+                        clear_network_address_mappings(name);
+                        unregister_network_time_source(name);
+                        return Seen {
+                            bound_into,
+                            clock_nanos,
+                            received,
+                            resolves_after_other_dropped: None,
+                        };
+                    }
+                    after_b_dropped.wait();
+                    let resolves_after_other_dropped =
+                        get_socket_virtual_time(&shared).map(|t| t.now_nanos());
+                    drop(socket);
+                    clear_network_address_mappings(name);
+                    unregister_network_time_source(name);
+                    Seen {
+                        bound_into,
+                        clock_nanos,
+                        received,
+                        resolves_after_other_dropped,
+                    }
+                })
+            })
+        };
+        let barriers = || {
+            [
+                after_register_a.clone(),
+                after_register_b.clone(),
+                after_send.clone(),
+                after_b_dropped.clone(),
+            ]
+        };
+        let a = run(NET_A, true, barriers());
+        let b = run(NET_B, false, barriers());
+        let a = a.join().expect("network A's thread panicked");
+        let b = b.join().expect("network B's thread panicked");
+
+        let a_clock = A_CLOCK_AHEAD.as_nanos() as u64;
+        assert_eq!(
+            a,
+            Seen {
+                bound_into: Ok(NET_A.to_string()),
+                clock_nanos: Some(a_clock),
+                received: vec![b"to-a".to_vec()],
+                resolves_after_other_dropped: Some(a_clock),
+            },
+            "network A's node must bind into A, read A's clock, receive A's \
+             packet, and keep its registration when B's socket is dropped"
+        );
+        assert_eq!(
+            b,
+            Seen {
+                bound_into: Ok(NET_B.to_string()),
+                clock_nanos: Some(0),
+                received: vec![],
+                resolves_after_other_dropped: None,
+            },
+            "network B's node must bind into B, read B's clock, and see none \
+             of A's packets"
+        );
+    }
+
+    /// An address registered by two networks, neither from the binding
+    /// thread, is refused rather than bound into either (#5676).
+    #[tokio::test]
+    async fn bind_refuses_an_address_ambiguous_to_this_thread() {
+        let addr: SocketAddr = "[fd00::5676]:3".parse().unwrap();
+        let (net_a, net_b) = ("ambiguous-5676-a", "ambiguous-5676-b");
+        std::thread::spawn(move || {
+            register_address_network(addr, net_a);
+            register_address_network(addr, net_b);
+        })
+        .join()
+        .unwrap();
+
+        let err = InMemorySocket::bind(addr).await.unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous"),
+            "unexpected error: {err}"
+        );
+
+        // With one owner left, a bind from any thread resolves to it.
+        clear_network_address_mappings(net_a);
+        let socket = InMemorySocket::bind(addr).await.unwrap();
+        assert_eq!(socket.network_name, net_b);
+        drop(socket);
+        clear_network_address_mappings(net_b);
     }
 }

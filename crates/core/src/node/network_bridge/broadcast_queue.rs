@@ -42,6 +42,9 @@ use std::time::Duration;
 use freenet_stdlib::prelude::{ContractKey, WrappedState};
 
 use crate::node::OpManager;
+use crate::operations::update::propagation_stats::{
+    PropagationEvent, record_propagation_event, record_propagation_stream_fate,
+};
 use crate::ring::PeerKeyLocation;
 use crate::transport::StreamSendOutcome;
 
@@ -61,12 +64,100 @@ pub(super) fn no_fanout() -> FanoutTargets {
     Arc::new(Vec::new())
 }
 
-/// Timeout for awaiting stream completion signal before releasing the permit
-/// anyway. Prevents permanent permit leak if a stream task panics or hangs.
-/// Used by `broadcast_to_single_peer` under both `simulation_tests` and
-/// production, hence kept at module scope rather than inside the cfg-gated
-/// `queue` submodule.
-const STREAM_COMPLETION_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a streamed broadcast of `stream_bytes` waits for its completion.
+///
+/// `stream_bytes` is the stream's declared length (`total_size`, the serialized
+/// `BroadcastStreamingPayload`: state plus sender summary plus framing), the
+/// same number the receiver sizes its age limit from. The wait is that limit
+/// (`streaming::max_inbound_stream_age`: the stream at 32 KiB/s, and at least
+/// 5 minutes) minus a margin of a tenth of it, and at least
+/// [`STREAM_WAIT_MIN_MARGIN`]. A flat 120 s missed large broadcasts on slow or
+/// lossy uplinks on any transport: a 31 MiB broadcast needs about 271 KB/s to
+/// finish in 120 s.
+///
+/// On UDP that limit is the receiver's whole age limit. On a QUIC path it is
+/// the stream's first age, which the receiver extends while the connection
+/// reads at 32 KiB/s or more (up to 2 h), so a stream it keeps past this wait
+/// can still complete after the wait counted it undelivered; that costs one
+/// full-state resend, as any timed-out wait does. Either way the wait is no
+/// longer than the receiver's limit, which is what the margin is for.
+///
+/// The margin keeps the sender from recording a delivery the receiver may
+/// already have dropped. On UDP the completion fires when the last fragment is
+/// first handed to the socket, and lost fragments are resent after that; and
+/// the sender's clock starts at dispatch, before any queueing behind other
+/// streams to the peer, while the receiver's starts at the first fragment. A
+/// stream reported delivered right at the limit could cross it on the receiver,
+/// be evicted there, and still be recorded here as delivered, with no repair.
+/// The margin is a judgment, not a measurement: retransmit tails are seconds,
+/// and a tenth of the limit (30 s at the 5 minute floor) leaves room for them
+/// and for queueing behind one other stream.
+///
+/// A timed-out wait does not stop the stream. It makes the send count as not
+/// delivered: the peer's summary is not cached and its interest is not
+/// refreshed, so the next update or repair sends the whole state again. The
+/// wait ends early on any completion signal, so its length matters only for a
+/// stream still in progress or one whose task never reports. The lane permit is
+/// held for at most [`STREAM_PERMIT_HOLD`] of it (see
+/// [`await_stream_completion_releasing_permit`]).
+///
+/// The interest refresh after a late completion can find the peer's interest
+/// already expired: `INTEREST_TTL` is 20 minutes, below the longest wait. That
+/// costs one full-state resend on the next update, which is what a timed-out
+/// wait would have cost anyway.
+pub(super) fn stream_completion_timeout(stream_bytes: u64) -> Duration {
+    let limit = crate::transport::peer_connection::streaming::max_inbound_stream_age(stream_bytes);
+    limit.saturating_sub((limit / 10).max(STREAM_WAIT_MIN_MARGIN))
+}
+
+/// The smallest margin [`stream_completion_timeout`] leaves below the
+/// receiver's age limit.
+const STREAM_WAIT_MIN_MARGIN: Duration = Duration::from_secs(30);
+
+/// How long a streamed broadcast holds its lane permit while it waits for the
+/// stream to complete. After that the permit goes back to the queue and the
+/// send keeps waiting without it, up to [`stream_completion_timeout`].
+///
+/// 120 s is the flat wait this replaced: before, a stream still running at
+/// 120 s also released its permit (by timing out) and kept sending. So the
+/// permit bounds how many large streams START at once, not how many are on the
+/// uplink: on a slow uplink with large states, streams past their hold still
+/// share it, before this change and after. The large lane has 2 permits per
+/// node; holding them
+/// for the full scaled wait (about 15 minutes for 31 MiB, over 24 for the
+/// largest stream) would stall every other full-state broadcast on the node
+/// behind two slow subscribers, and the mispredicted small sends that upgrade
+/// to it.
+pub(super) const STREAM_PERMIT_HOLD: Duration = Duration::from_secs(120);
+
+/// Wait up to `timeout` for a stream's completion signal.
+async fn await_stream_completion<T>(
+    completion_rx: tokio::sync::oneshot::Receiver<T>,
+    timeout: Duration,
+) -> Result<Result<T, tokio::sync::oneshot::error::RecvError>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(timeout, completion_rx).await
+}
+
+/// [`await_stream_completion`] holding `lane_permit` for at most
+/// [`STREAM_PERMIT_HOLD`] of the wait, then dropping it and waiting out the
+/// rest without it.
+///
+/// The caller keeps running for the whole wait, so whatever it holds besides
+/// the permit (in the queue, the `ActiveSendGuard` claim on the
+/// `(contract, peer)` pair, #5842) stays held until the delivery bookkeeping is
+/// done. Only the lane's concurrency slot comes back early.
+pub(super) async fn await_stream_completion_releasing_permit<T>(
+    mut completion_rx: tokio::sync::oneshot::Receiver<T>,
+    lane_permit: Option<SendLanePermit>,
+    timeout: Duration,
+) -> Result<Result<T, tokio::sync::oneshot::error::RecvError>, tokio::time::error::Elapsed> {
+    let hold = STREAM_PERMIT_HOLD.min(timeout);
+    if let Ok(done) = tokio::time::timeout(hold, &mut completion_rx).await {
+        return Ok(done);
+    }
+    drop(lane_permit);
+    await_stream_completion(completion_rx, timeout - hold).await
+}
 
 /// Payload size, in bytes, at or above which a send is rate-limited by the
 /// narrow large-payload pool instead of the wide small-payload pool.
@@ -83,6 +174,25 @@ const STREAM_COMPLETION_TIMEOUT: Duration = Duration::from_secs(120);
 /// a large summary is under-counted here. That blind spot is pre-existing (the
 /// old state-size classification had it too) and is not what #4961 was about.
 const BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD: usize = 64 * 1024;
+
+/// State size, in bytes, at or above which a broadcast is queued in the large
+/// lane even when a delta is expected.
+///
+/// The delta prediction only says that a summary is cached for the target, not
+/// how big the delta will be, and a contract's delta against a peer that holds
+/// little of its state is about the size of the state. For a small state a
+/// wrong prediction costs one large payload, corrected by
+/// [`SendLanePermit::ensure_capacity_for`]. For a multi-megabyte state it does
+/// not: every leg of the fan-out runs the summarize and delta work and builds
+/// its payload under one of the 12 small-lane permits before the correction
+/// applies, so a whole fan-out builds state-sized payloads at once. Queueing
+/// these legs in the large lane from the start means a leg does no work at all
+/// until it holds one of the large lane's permits.
+///
+/// The cost is that the small deltas of a state this large share the large
+/// lane's two permits. That is the pre-#4961 behaviour, kept only for states
+/// this size.
+pub(super) const LARGE_STATE_LANE_THRESHOLD: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // The simulation feature replaces the production queue, but keeps the shared
@@ -125,6 +235,9 @@ pub(super) struct SendLanePermit {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Which pool `permit` came from.
     lane: QueuedPayloadClass,
+    /// The small-payload pool, for restoring a small-lane permit after an
+    /// offer negotiation downgrades a large-queued leg to an inline delta.
+    small_pool: Arc<tokio::sync::Semaphore>,
     /// The large-payload pool, for the upgrade path.
     large_pool: Arc<tokio::sync::Semaphore>,
     /// Parking permits for sends waiting out a congested large lane. Bounds
@@ -188,12 +301,14 @@ impl SendLanePermit {
     fn new(
         lane: QueuedPayloadClass,
         permit: tokio::sync::OwnedSemaphorePermit,
+        small_pool: Arc<tokio::sync::Semaphore>,
         large_pool: Arc<tokio::sync::Semaphore>,
         upgrade_slots: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         Self {
             permit: Some(permit),
             lane,
+            small_pool,
             large_pool,
             upgrade_slots,
         }
@@ -304,6 +419,55 @@ impl SendLanePermit {
         self.lane = QueuedPayloadClass::Large;
     }
 
+    /// Reserve a bounded `upgrade_slots` parking permit BEFORE releasing the
+    /// held lane permit (large or small) across a hash-before-stream RTT wait.
+    ///
+    /// Returns `None` without releasing the held permit when parking is full,
+    /// preserving `#5118` backpressure so `drain_lane` cannot accumulate
+    /// unbounded parked sends retaining state snapshots.
+    fn try_park_for_offer(&mut self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let park_slot = self.upgrade_slots.clone().try_acquire_owned().ok()?;
+        self.permit = None;
+        self.lane = QueuedPayloadClass::Small;
+        Some(park_slot)
+    }
+
+    /// Re-acquire a lane permit matching `payload_size` after a parked offer
+    /// negotiation decides to send (either a downgraded inline delta or the
+    /// original full-state stream).
+    ///
+    /// Lock ordering & `#5118` bound:
+    /// - `park_slot` is NEVER dropped before a real lane permit is acquired, so
+    ///   tasks cannot accumulate in an unbounded zero-permit wait state.
+    /// - Large payload (`>= BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD`): holds
+    ///   `park_slot` while awaiting `large_pool`, matching `ensure_capacity_for`
+    ///   Phase 2 (`upgrade_slots` -> `large_pool`).
+    /// - Small payload (`< BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD`): tries a
+    ///   non-blocking `small_pool.try_acquire_owned()` first while holding
+    ///   `park_slot` (cannot deadlock because it never blocks on `small_pool`).
+    ///   If `small_pool` is currently saturated, falls back to awaiting
+    ///   `large_pool` while still holding `park_slot` (`upgrade_slots` ->
+    ///   `large_pool`, matching Phase 2).
+    async fn restore_after_offer(
+        &mut self,
+        payload_size: usize,
+        park_slot: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        if payload_size < BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD
+            && let Ok(small) = self.small_pool.clone().try_acquire_owned()
+        {
+            self.permit = Some(small);
+            self.lane = QueuedPayloadClass::Small;
+            drop(park_slot);
+            return;
+        }
+        match self.large_pool.clone().acquire_owned().await {
+            Ok(large) => self.take_large(large),
+            Err(_) => self.large_pool_closed(payload_size),
+        }
+        drop(park_slot);
+    }
+
     /// The large pool is closed. Let the send proceed under whatever it still
     /// holds — possibly nothing, if it had already parked — rather than
     /// stalling forever.
@@ -341,6 +505,9 @@ pub(super) struct QueueScheduling {
     queued_class: QueuedPayloadClass,
     /// The concurrency permit gating this send's bytes onto the wire.
     permit: SendLanePermit,
+    /// Per-contract outbound byte budget claim (#5057). Debited when bytes
+    /// commit to the transport, or released undebited on early skip/error.
+    budget_claim: super::broadcast_budget::BudgetClaim,
 }
 
 /// Process-global UPDATE-broadcast stream-assembly telemetry (#4440).
@@ -352,7 +519,7 @@ pub(super) struct QueueScheduling {
 /// never landed), `send_stream_with_completion` returning `Err` (dispatch
 /// failed before any fragment), or a post-dispatch non-`Delivered`
 /// `StreamSendOutcome` (explicit `Dropped`, a dropped completion oneshot,
-/// or a `STREAM_COMPLETION_TIMEOUT`). All three are stream-assembly / transfer
+/// or a timed-out `stream_completion_timeout` wait). All three are stream-assembly / transfer
 /// failures — the exact signal that flagged the v0.2.73 incident, where
 /// nova/vega saw ~1500-2300 broadcast stream-assembly failures/hr against a ~0
 /// baseline and central telemetry had no gauge for it. (The two early-send
@@ -631,10 +798,20 @@ pub(super) fn plan_fanout_send<T: crate::util::time_source::TimeSource + Sync>(
     }
 }
 
+/// Outcome of [`fanout_send_needed`]: send, or skip and why (#6143).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FanoutDecision {
+    Send,
+    /// Skip. The event names which check decided the peer is converged:
+    /// byte-equal summaries, a cached empty delta, or the WASM probe.
+    Skip(PropagationEvent),
+}
+
 /// Full semantic staleness decision for one (contract, peer) fan-out send:
 /// [`plan_fanout_send`] plus the bounded WASM `get_state_delta` probe on a
-/// cache miss. Returns `true` when the peer needs our state (send), `false`
-/// when it is converged (skip).
+/// cache miss. Returns [`FanoutDecision::Send`] when the peer needs our state,
+/// and [`FanoutDecision::Skip`] naming the deciding check when it is
+/// converged.
 ///
 /// `probes_used` is the per-fan-out-invocation probe budget counter (mirrors
 /// the `Summaries` handler's per-message `MAX_STALENESS_PROBES_PER_SUMMARIES`
@@ -659,9 +836,9 @@ pub(super) async fn fanout_send_needed(
     key: &ContractKey,
     summaries: SummaryPair<'_>,
     probes_used: &mut usize,
-) -> bool {
+) -> FanoutDecision {
     match plan_fanout_send(&op_manager.interest_manager, key, summaries, *probes_used) {
-        FanoutSendPlan::Send => true,
+        FanoutSendPlan::Send => FanoutDecision::Send,
         FanoutSendPlan::Skip => {
             // #5147 diagnostic: the pre-existing summary-match skip is the
             // OTHER mechanism suppressing fan-out legs, and it is fed by the
@@ -670,7 +847,13 @@ pub(super) async fn fanout_send_needed(
             // the two visible instead of showing up as an unexplained rise in
             // total sends.
             crate::config::GlobalTestMetrics::record_fanout_summary_skip();
-            false
+            // `plan_fanout_send` skips on byte-equal summaries first and on a
+            // cached empty delta otherwise; re-deriving which is one memcmp.
+            if summaries.ours.as_ref() == summaries.theirs.as_ref() {
+                FanoutDecision::Skip(PropagationEvent::SkipSummaryEqual)
+            } else {
+                FanoutDecision::Skip(PropagationEvent::SkipCachedConverged)
+            }
         }
         FanoutSendPlan::Probe => {
             *probes_used += 1;
@@ -683,9 +866,31 @@ pub(super) async fn fanout_send_needed(
                 .interest_manager
                 .peer_summary_has_pending_state(op_manager, key, theirs, ours)
                 .await;
-            crate::ring::interest::summary_indicates_stale_peer(ours, theirs, verdict)
+            if crate::ring::interest::summary_indicates_stale_peer(ours, theirs, verdict) {
+                FanoutDecision::Send
+            } else {
+                FanoutDecision::Skip(PropagationEvent::SkipProbeConverged)
+            }
         }
     }
+}
+
+/// The connected peer a targeted heal (`SyncStateToPeer`) for `key` goes
+/// to, `None` when no connection has `target_addr`. A resolved heal counts
+/// its leg (`HealTarget`, #6143), as a fan-out counts its resolved targets,
+/// so a heal's skip or send can be read against the heal legs that produced
+/// it rather than against a fan-out's targets.
+pub(super) fn resolve_heal_target(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    target_addr: std::net::SocketAddr,
+) -> Option<PeerKeyLocation> {
+    let target = op_manager
+        .ring
+        .connection_manager
+        .get_peer_by_addr(target_addr)?;
+    record_propagation_event(op_manager, key.id(), PropagationEvent::HealTarget);
+    Some(target)
 }
 
 // The `BroadcastQueue` struct (constants, types, impl) is only used in the
@@ -701,12 +906,14 @@ mod queue {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use freenet_stdlib::prelude::{ContractKey, WrappedState};
+    use freenet_stdlib::prelude::{ContractInstanceId, ContractKey, WrappedState};
     use tokio::sync::{Mutex, Notify, Semaphore};
 
     use crate::node::OpManager;
+    use crate::operations::update::propagation_stats::{PropagationEvent, PropagationSink};
     use crate::ring::{PeerKey, PeerKeyLocation};
 
+    use super::super::broadcast_budget::{BroadcastBudget, BudgetCheck, BudgetDecision};
     use super::super::broadcast_spacing::BroadcastSpacing;
     use super::super::p2p_protoc::P2pBridge;
     use super::FanoutTargets;
@@ -719,7 +926,7 @@ mod queue {
 
     /// Maximum concurrent outbound broadcast streams for large payloads (>= 64KB).
     /// Large payloads (full state) are rate-limited to avoid uplink saturation.
-    const DEFAULT_LARGE_PAYLOAD_CONCURRENCY: usize = 2;
+    pub(super) const DEFAULT_LARGE_PAYLOAD_CONCURRENCY: usize = 2;
 
     /// Maximum entries in the queue before oldest are dropped.
     const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
@@ -743,11 +950,16 @@ mod queue {
     /// send full state anyway — so it decides SCHEDULING only. The uplink bound
     /// is enforced against the real payload by
     /// [`SendLanePermit::ensure_capacity_for`].
+    ///
+    /// A state at or above [`super::LARGE_STATE_LANE_THRESHOLD`] is queued
+    /// large whatever the prediction; see that constant.
     pub(super) fn classify_payload_lane(
         state_size: usize,
         delta_expected: bool,
     ) -> QueuedPayloadClass {
-        if state_size < super::BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD || delta_expected {
+        if state_size < super::BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD
+            || (delta_expected && state_size < super::LARGE_STATE_LANE_THRESHOLD)
+        {
             QueuedPayloadClass::Small
         } else {
             QueuedPayloadClass::Large
@@ -809,12 +1021,17 @@ mod queue {
 
     /// What [`QueueState::pop_ready`] found for a lane.
     enum PopReady {
-        Ready(BroadcastEntry),
+        Ready {
+            entry: Box<BroadcastEntry>,
+            newly_paced: Vec<ContractInstanceId>,
+        },
         /// Entries are queued but none may be sent yet. `wake_in` is the
-        /// shortest remaining spacing among them; `None` means every blocked
-        /// entry waits on an in-flight send, whose completion wakes the lane.
+        /// shortest remaining spacing or budget wait among them; `None` means
+        /// every blocked entry waits on an in-flight send, whose completion
+        /// wakes the lane.
         Blocked {
             wake_in: Option<std::time::Duration>,
+            newly_paced: Vec<ContractInstanceId>,
         },
         Empty,
     }
@@ -1035,26 +1252,44 @@ mod queue {
             Some(entry)
         }
 
-        /// Pop the oldest entry queued for `lane` that may be SENT now (#5842):
-        /// no send for its `(contract, peer)` is in flight, and the previous one
-        /// finished at least `BROADCAST_PEER_SPACING` ago. An entry that is not
-        /// ready stays queued, so a newer state for the pair still replaces it.
+        /// Pop the oldest entry queued for `lane` that may be SENT now (#5842,
+        /// #5057): no send for its `(contract, peer)` is in flight, the
+        /// previous one finished at least `BROADCAST_PEER_SPACING` ago, and
+        /// its contract's outbound byte budget admits another leg. An entry
+        /// that is not ready stays queued, so a newer state for the pair still
+        /// replaces it (`SkipSuperseded`).
         fn pop_ready(
             &mut self,
             lane: QueuedPayloadClass,
             now: Instant,
             spacing: &BroadcastSpacing,
+            budget: &BroadcastBudget,
         ) -> PopReady {
             let order = match lane {
                 QueuedPayloadClass::Small => &self.small_order,
                 QueuedPayloadClass::Large => &self.large_order,
             };
+            let (budget_now, budget_rate, budget_burst) = budget.snapshot();
             let mut blocked = false;
             let mut wake_in: Option<std::time::Duration> = None;
-            let mut ready = None;
+            let mut ready: Option<u64> = None;
+            let mut newly_paced = Vec::new();
+            // Maps a budget-blocked contract to the minimum `state_size` known
+            // to be blocked during this scan (`0` for `Deferred`, so every
+            // entry for that contract is skipped without re-hitting DashMap).
+            let mut skipped_contracts: Option<HashMap<ContractInstanceId, usize>> = None;
             for (seq, key) in order {
                 if self.active.contains_key(key) {
                     // Woken when that send finishes; see `ActiveSendGuard`.
+                    blocked = true;
+                    continue;
+                }
+                let estimated_bytes = self.entries.get(key).map_or(0, |e| e.state_size);
+                if skipped_contracts
+                    .as_ref()
+                    .and_then(|map| map.get(key.0.id()))
+                    .is_some_and(|&min_blocked| estimated_bytes >= min_blocked)
+                {
                     blocked = true;
                     continue;
                 }
@@ -1064,12 +1299,49 @@ mod queue {
                     wake_in = Some(wake_in.map_or(wait, |w| w.min(wait)));
                     continue;
                 }
-                ready = Some(*seq);
-                break;
+                match budget.check_ready_at(
+                    key.0.id(),
+                    estimated_bytes,
+                    budget_now,
+                    budget_rate,
+                    budget_burst,
+                ) {
+                    BudgetCheck::Ready => {
+                        ready = Some(*seq);
+                        break;
+                    }
+                    BudgetCheck::Deferred {
+                        wake_in: wait,
+                        newly_paced: first_in_episode,
+                    } => {
+                        blocked = true;
+                        wake_in = Some(wake_in.map_or(wait, |w| w.min(wait)));
+                        if first_in_episode {
+                            newly_paced.push(*key.0.id());
+                        }
+                        skipped_contracts
+                            .get_or_insert_with(HashMap::new)
+                            .insert(*key.0.id(), 0);
+                        continue;
+                    }
+                    BudgetCheck::InFlightSerialized => {
+                        // Woken when the probing leg's BudgetClaim commits or drops.
+                        blocked = true;
+                        let entry_min = skipped_contracts
+                            .get_or_insert_with(HashMap::new)
+                            .entry(*key.0.id())
+                            .or_insert(estimated_bytes);
+                        *entry_min = (*entry_min).min(estimated_bytes);
+                        continue;
+                    }
+                }
             }
             let Some(seq) = ready else {
                 return if blocked {
-                    PopReady::Blocked { wake_in }
+                    PopReady::Blocked {
+                        wake_in,
+                        newly_paced,
+                    }
                 } else {
                     PopReady::Empty
                 };
@@ -1086,39 +1358,92 @@ mod queue {
             if matches!(lane, QueuedPayloadClass::Small) {
                 self.set_small_queued(self.small_queued.saturating_sub(1), now);
             }
-            PopReady::Ready(entry)
+            PopReady::Ready {
+                entry: Box::new(entry),
+                newly_paced,
+            }
+        }
+
+        /// Re-insert an entry whose post-permit `try_acquire` found that its
+        /// contract entered debt or serialized while waiting for the lane
+        /// permit. Drops the entry if a newer state for `(key, target)` was
+        /// already enqueued (free coalescing) or if the queue is already at
+        /// capacity.
+        fn reinsert_unsent(
+            &mut self,
+            entry: BroadcastEntry,
+            max_depth: usize,
+            now: Instant,
+        ) -> ReinsertOutcome {
+            let key = (entry.key, entry.target.clone());
+            if self.entries.contains_key(&key) {
+                return ReinsertOutcome::Superseded;
+            }
+            if self.entries.len() >= max_depth {
+                return ReinsertOutcome::Evicted;
+            }
+            let lane = entry.lane;
+            self.push_new(key, entry);
+            if matches!(lane, QueuedPayloadClass::Small) {
+                self.set_small_queued(self.small_queued + 1, now);
+            }
+            ReinsertOutcome::Reinserted
         }
 
         /// Drop the globally oldest entry across both lanes (capacity eviction).
         ///
-        /// An entry held back by #5842's spacing (its pair is in flight, or was
-        /// sent to inside the interval) is evicted only when every entry is
-        /// held. Holding keeps such an entry queued longer and at its original
-        /// sequence, so without this it would be the preferred victim and the
-        /// spacing would turn a receiver-side drop into a sender-side one.
+        /// Eviction priority:
+        /// 1. Oldest entry belonging to a contract currently paced by its #5057
+        ///    byte budget (not in flight), so a runaway contract's deferred
+        ///    backlog is shed before crowding out healthy contracts.
+        /// 2. Oldest unheld entry (neither in flight nor held by #5842
+        ///    spacing), so 150ms spacing does not turn a receiver-side drop
+        ///    into a sender-side one.
+        /// 3. Globally oldest entry across both lanes (fallback when every
+        ///    queued entry is held).
         fn evict_oldest(
             &mut self,
             now: Instant,
             spacing: &BroadcastSpacing,
+            budget: &BroadcastBudget,
         ) -> Option<BroadcastEntry> {
-            let mut unheld: Option<(u64, QueuedPayloadClass)> = None;
+            let (budget_now, budget_rate, budget_burst) = budget.snapshot();
+            let mut budget_paced: Option<(u64, QueuedPayloadClass)> = None;
             for (lane, order) in [
                 (QueuedPayloadClass::Small, &self.small_order),
                 (QueuedPayloadClass::Large, &self.large_order),
             ] {
-                let first_unheld = order.iter().find(|(_, key)| {
+                let first_paced = order.iter().find(|(_, key)| {
                     !self.active.contains_key(key)
-                        && spacing
-                            .remaining(key.0.id(), &PeerKey::from(key.1.pub_key().clone()))
-                            .is_none()
+                        && budget.is_deferred_at(key.0.id(), budget_now, budget_rate, budget_burst)
                 });
-                if let Some((seq, _)) = first_unheld
-                    && unheld.is_none_or(|(best, _)| *seq < best)
+                if let Some((seq, _)) = first_paced
+                    && budget_paced.is_none_or(|(best, _)| *seq < best)
                 {
-                    unheld = Some((*seq, lane));
+                    budget_paced = Some((*seq, lane));
                 }
             }
-            if let Some((seq, lane)) = unheld {
+            let chosen = budget_paced.or_else(|| {
+                let mut unheld: Option<(u64, QueuedPayloadClass)> = None;
+                for (lane, order) in [
+                    (QueuedPayloadClass::Small, &self.small_order),
+                    (QueuedPayloadClass::Large, &self.large_order),
+                ] {
+                    let first_unheld = order.iter().find(|(_, key)| {
+                        !self.active.contains_key(key)
+                            && spacing
+                                .remaining(key.0.id(), &PeerKey::from(key.1.pub_key().clone()))
+                                .is_none()
+                    });
+                    if let Some((seq, _)) = first_unheld
+                        && unheld.is_none_or(|(best, _)| *seq < best)
+                    {
+                        unheld = Some((*seq, lane));
+                    }
+                }
+                unheld
+            });
+            if let Some((seq, lane)) = chosen {
                 let key = self
                     .order_mut(lane)
                     .remove(&seq)
@@ -1211,6 +1536,12 @@ mod queue {
         }
     }
 
+    enum ReinsertOutcome {
+        Reinserted,
+        Superseded,
+        Evicted,
+    }
+
     struct ActiveSendGuard {
         queue: Arc<Mutex<QueueState>>,
         key: DedupeKey,
@@ -1259,6 +1590,42 @@ mod queue {
             }
             Self::wake(&self.group);
         }
+
+        /// Re-queue an entry that was deferred by `#5057` after its lane
+        /// permit was acquired. Untracks `active` and reinserts atomically
+        /// without stamping `#5842` spacing since nothing was sent, then wakes
+        /// the sibling lane so a newer update queued in the sibling lane while
+        /// this pair was in `active` cannot stay stranded.
+        async fn cancel_unsent_and_reinsert(
+            mut self,
+            entry: BroadcastEntry,
+            max_depth: usize,
+        ) -> ReinsertOutcome {
+            let entry_lane = entry.lane;
+            // Disarm `Drop` before awaiting the lock: even if cancelled, we
+            // must not stamp `#5842` spacing for a send that never happened.
+            self.spaced = true;
+            let outcome = {
+                let mut q = self.queue.lock().await;
+                let now = Instant::now();
+                if self.tracked {
+                    q.untrack_active(&self.key);
+                    self.tracked = false;
+                }
+                let outcome = q.reinsert_unsent(entry, max_depth, now);
+                crate::transport::shadow_demand::record_broadcast_queue_depth(q.len());
+                outcome
+            };
+            // Wake the sibling lane after dropping the queue lock: if a newer
+            // entry for the same `(contract, peer)` arrived in the sibling lane
+            // while this entry was in `active`, the sibling lane parked on
+            // `active.contains_key` with `wake_in: None` and needs this notify.
+            match entry_lane {
+                QueuedPayloadClass::Small => self.group.large_notify.notify_one(),
+                QueuedPayloadClass::Large => self.group.small_notify.notify_one(),
+            }
+            outcome
+        }
     }
 
     impl Drop for ActiveSendGuard {
@@ -1300,6 +1667,18 @@ mod queue {
         }
     }
 
+    /// What [`BroadcastQueue::enqueue_in_lane`] did beside queuing the
+    /// entry, for [`BroadcastQueue::enqueue`] to count (#6143).
+    #[derive(Debug, Default)]
+    struct EnqueueOutcome {
+        /// The entry replaced a queued one for the same (contract, peer)
+        /// pair.
+        superseded: bool,
+        /// The contracts of the entries evicted at capacity to make room,
+        /// one per evicted leg.
+        evicted: Vec<ContractKey>,
+    }
+
     /// Global broadcast queue that serializes outbound broadcast streams
     /// with bounded concurrency and deduplication.
     ///
@@ -1324,22 +1703,60 @@ mod queue {
         large_payload_concurrency: usize,
         max_queue_depth: usize,
         /// Per-`(contract, peer)` send spacing (#5842). The node's instance
-        /// (`OpManager::broadcast_spacing`) in production; see `with_spacing`.
+        /// (`OpManager::broadcast_spacing`) in production; see `with_spacing_and_budget`.
         spacing: Arc<BroadcastSpacing>,
+        /// Per-contract outbound broadcast byte budget (#5057). The node's
+        /// instance (`OpManager::broadcast_budget`) in production.
+        budget: Arc<BroadcastBudget>,
     }
 
     impl BroadcastQueue {
-        /// A queue with its own spacing state, for tests. A node must use
-        /// [`Self::with_spacing`] so the queue and the rest of the node share
-        /// one record of when each pair was last sent to.
+        /// A queue with its own spacing and budget state, for tests. A node
+        /// must use [`Self::with_spacing_and_budget`] so the queue and the
+        /// rest of the node share one record.
         #[cfg(test)]
         pub(crate) fn new() -> Self {
-            Self::with_spacing(Arc::new(BroadcastSpacing::new(Arc::new(
-                crate::util::time_source::InstantTimeSrc::new(),
-            ))))
+            let clock: crate::util::time_source::DynTimeSource =
+                Arc::new(crate::util::time_source::InstantTimeSrc::new());
+            Self::with_spacing_and_budget(
+                Arc::new(BroadcastSpacing::new(Arc::clone(&clock))),
+                Arc::new(BroadcastBudget::new(clock)),
+            )
         }
 
-        pub(crate) fn with_spacing(spacing: Arc<BroadcastSpacing>) -> Self {
+        /// The same queue holding at most `depth` entries, for tests that
+        /// need capacity eviction without filling the default depth.
+        #[cfg(test)]
+        pub(crate) fn with_max_queue_depth(self, depth: usize) -> Self {
+            Self {
+                max_queue_depth: depth,
+                ..self
+            }
+        }
+
+        /// Whether a leg for (`key`, `peer`) is queued, waiting for a permit or
+        /// sending (#6143 verify-soon: such a pair is not lost, its leg is
+        /// waiting). A contended queue lock answers `true`, the conservative
+        /// side: the caller then does not force a resend.
+        pub(crate) fn has_pending_for(
+            &self,
+            key: &ContractKey,
+            peer: &crate::ring::PeerKey,
+        ) -> bool {
+            let Ok(state) = self.queue.try_lock() else {
+                return true;
+            };
+            state
+                .entries
+                .keys()
+                .chain(state.active.keys())
+                .any(|(k, p)| k == key && p.pub_key() == &peer.0)
+        }
+
+        pub(crate) fn with_spacing_and_budget(
+            spacing: Arc<BroadcastSpacing>,
+            budget: Arc<BroadcastBudget>,
+        ) -> Self {
             Self {
                 queue: Arc::new(Mutex::new(QueueState::new())),
                 small_notify: Arc::new(Notify::new()),
@@ -1348,6 +1765,7 @@ mod queue {
                 large_payload_concurrency: DEFAULT_LARGE_PAYLOAD_CONCURRENCY,
                 max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
                 spacing,
+                budget,
             }
         }
 
@@ -1382,12 +1800,32 @@ mod queue {
                 &target,
                 new_state.size(),
             );
-            self.enqueue_in_lane(lane, key, target, new_state, fanout)
+            use crate::operations::update::propagation_stats::{
+                PropagationEvent, record_propagation_event,
+            };
+            let outcome = self
+                .enqueue_in_lane(lane, key, target, new_state, fanout)
                 .await;
+            if outcome.superseded {
+                // #6143: the replaced leg ends here without a send of its own.
+                // Its update rides on this newer leg, whose outcome decides
+                // whether anything was sent. Each fan-out or heal registered
+                // its own target, so without this the legs never add up.
+                record_propagation_event(op_manager, key.id(), PropagationEvent::SkipSuperseded);
+            }
+            // #6143: a leg dropped to make room ends without a send, possibly
+            // for another contract.
+            for evicted in &outcome.evicted {
+                record_propagation_event(op_manager, evicted.id(), PropagationEvent::SkipEvicted);
+            }
         }
 
         /// The lane-agnostic half of [`Self::enqueue`], split out so tests can
         /// drive the real queue without standing up an `OpManager`.
+        ///
+        /// Returns whether the entry replaced a queued one for the same
+        /// (contract, peer) pair, and the contracts of the entries evicted to
+        /// make room for it, which [`Self::enqueue`] counts.
         async fn enqueue_in_lane(
             &self,
             lane: QueuedPayloadClass,
@@ -1395,7 +1833,8 @@ mod queue {
             target: PeerKeyLocation,
             new_state: WrappedState,
             fanout: FanoutTargets,
-        ) {
+        ) -> EnqueueOutcome {
+            let mut outcome = EnqueueOutcome::default();
             let dedup_key = (key, target.clone());
             let state_size = new_state.size();
             let mut queue = self.queue.lock().await;
@@ -1441,8 +1880,11 @@ mod queue {
             } else {
                 // Evict oldest if at capacity
                 while queue.len() >= self.max_queue_depth {
-                    if let Some(entry) = queue.evict_oldest(Instant::now(), &self.spacing) {
+                    if let Some(entry) =
+                        queue.evict_oldest(Instant::now(), &self.spacing, &self.budget)
+                    {
                         crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS.record_capacity_eviction();
+                        outcome.evicted.push(entry.key);
                         tracing::warn!(
                             contract = %entry.key,
                             peer = ?entry.target.socket_addr(),
@@ -1481,6 +1923,8 @@ mod queue {
 
             drop(queue);
             self.notify_for(lane).notify_one();
+            outcome.superseded = previous_lane.is_some();
+            outcome
         }
 
         /// Start the background workers that drain the queue with bounded
@@ -1521,6 +1965,9 @@ mod queue {
                 small_notify: self.small_notify.clone(),
                 large_notify: self.large_notify.clone(),
                 spacing: self.spacing.clone(),
+                budget: self.budget.clone(),
+                propagation_sink: Some(PropagationSink::of(&op_manager)),
+                max_queue_depth: self.max_queue_depth,
             };
 
             let spawn_lane = |lane| {
@@ -1579,6 +2026,12 @@ mod queue {
         /// Per-`(contract, peer)` send spacing (#5842), shared with the
         /// simulation fan-out through `OpManager::broadcast_spacing`.
         spacing: Arc<BroadcastSpacing>,
+        /// Per-contract outbound broadcast byte budget (#5057).
+        budget: Arc<BroadcastBudget>,
+        /// Per-contract and node-wide propagation telemetry sink (`Some` in production).
+        propagation_sink: Option<PropagationSink>,
+        /// Queue capacity bound used when re-inserting post-permit deferred entries.
+        max_queue_depth: usize,
     }
 
     impl LaneGroup {
@@ -1654,6 +2107,7 @@ mod queue {
         let _stop_sibling_on_exit = LaneDrainGuard(group.clone());
         let notify = group.notify(lane).clone();
         let semaphore = group.pool(lane).clone();
+        let small_pool = group.small_pool.clone();
         let large_pool = group.large_pool.clone();
         let upgrade_slots = group.upgrade_slots.clone();
         let lane_is_large = matches!(lane, QueuedPayloadClass::Large);
@@ -1669,17 +2123,24 @@ mod queue {
             // how long until the nearest one may (#5842).
             let mut wake_in: Option<std::time::Duration> = None;
             loop {
-                let (entry, active_tracked) = {
+                let (popped, active_tracked, newly_paced) = {
                     let mut q = queue.lock().await;
-                    let entry = match q.pop_ready(lane, Instant::now(), &group.spacing) {
-                        PopReady::Ready(entry) => Some(entry),
-                        PopReady::Blocked { wake_in: next } => {
-                            wake_in = next;
-                            None
-                        }
-                        PopReady::Empty => None,
-                    };
-                    let active_tracked = entry.as_ref().is_none_or(|entry| {
+                    let (popped, newly_paced) =
+                        match q.pop_ready(lane, Instant::now(), &group.spacing, &group.budget) {
+                            PopReady::Ready { entry, newly_paced } => (Some(*entry), newly_paced),
+                            PopReady::Blocked {
+                                wake_in: next,
+                                newly_paced,
+                            } => {
+                                wake_in = next;
+                                (None, newly_paced)
+                            }
+                            PopReady::Empty => {
+                                wake_in = None;
+                                (None, Vec::new())
+                            }
+                        };
+                    let active_tracked = popped.as_ref().is_none_or(|entry| {
                         let tracked = q.track_active((entry.key, entry.target.clone()));
                         if !tracked {
                             crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
@@ -1690,23 +2151,25 @@ mod queue {
                     // Phase 1.6 (#4074): publish post-drain depth
                     // under the lock for the shadow demand gauge.
                     crate::transport::shadow_demand::record_broadcast_queue_depth(q.len());
-                    (entry, active_tracked)
+                    (popped, active_tracked, newly_paced)
                 };
 
-                let Some(entry) = entry else {
+                if let Some(sink) = &group.propagation_sink {
+                    for cid in newly_paced {
+                        sink.record(&cid, PropagationEvent::BudgetDeferred);
+                    }
+                }
+
+                let Some(entry) = popped else {
                     break; // This lane is empty
                 };
-                drained_any = true;
-
-                // The lane IS the concurrency pool: this worker only ever
-                // drains entries classified for it, so no per-entry pool
-                // selection happens here any more.
-                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
-                    .record_scheduled(lane_is_large, entry.state_size);
 
                 // Acquire semaphore permit to limit concurrent streams.
                 // This blocks until a slot is available — but only this lane's
-                // entries wait behind it.
+                // entries wait behind it. We deliberately do NOT reserve
+                // `BroadcastBudget` `in_flight` until AFTER the permit is held,
+                // so a Large-lane permit wait cannot serialize Small-lane deltas
+                // for the same contract (#5057).
                 let blocked = lane_is_large && semaphore.available_permits() == 0;
                 let hol_block = if blocked {
                     Some(queue.lock().await.start_hol(Instant::now()))
@@ -1738,14 +2201,93 @@ mod queue {
                     return;
                 };
 
+                let budget_claim = match group.budget.try_acquire(
+                    entry.key.id(),
+                    entry.state_size,
+                    &group.small_notify,
+                    &group.large_notify,
+                ) {
+                    BudgetDecision::Ready(claim) => claim,
+                    BudgetDecision::Deferred { newly_paced, .. } => {
+                        drop(permit);
+                        let entry_cid = *entry.key.id();
+                        if newly_paced && let Some(sink) = &group.propagation_sink {
+                            sink.record(&entry_cid, PropagationEvent::BudgetDeferred);
+                        }
+                        if let Some((blocked_millis, small_entry_millis)) = hol_metrics {
+                            crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                .record_large_head_block(blocked_millis, small_entry_millis);
+                        }
+                        match active_guard
+                            .cancel_unsent_and_reinsert(entry, group.max_queue_depth)
+                            .await
+                        {
+                            ReinsertOutcome::Reinserted => {}
+                            ReinsertOutcome::Superseded => {
+                                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                    .record_dedup_replacement();
+                                if let Some(sink) = &group.propagation_sink {
+                                    sink.record(&entry_cid, PropagationEvent::SkipSuperseded);
+                                }
+                            }
+                            ReinsertOutcome::Evicted => {
+                                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                    .record_capacity_eviction();
+                                if let Some(sink) = &group.propagation_sink {
+                                    sink.record(&entry_cid, PropagationEvent::SkipEvicted);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    BudgetDecision::InFlightSerialized => {
+                        drop(permit);
+                        let entry_cid = *entry.key.id();
+                        if let Some((blocked_millis, small_entry_millis)) = hol_metrics {
+                            crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                .record_large_head_block(blocked_millis, small_entry_millis);
+                        }
+                        match active_guard
+                            .cancel_unsent_and_reinsert(entry, group.max_queue_depth)
+                            .await
+                        {
+                            ReinsertOutcome::Reinserted => {}
+                            ReinsertOutcome::Superseded => {
+                                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                    .record_dedup_replacement();
+                                if let Some(sink) = &group.propagation_sink {
+                                    sink.record(&entry_cid, PropagationEvent::SkipSuperseded);
+                                }
+                            }
+                            ReinsertOutcome::Evicted => {
+                                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                                    .record_capacity_eviction();
+                                if let Some(sink) = &group.propagation_sink {
+                                    sink.record(&entry_cid, PropagationEvent::SkipEvicted);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
+
+                drained_any = true;
+                // The lane IS the concurrency pool: this worker only ever
+                // drains entries classified for it, so no per-entry pool
+                // selection happens here any more.
+                crate::node::BROADCAST_QUEUE_EFFICIENCY_METRICS
+                    .record_scheduled(lane_is_large, entry.state_size);
+
                 let scheduling = QueueScheduling {
                     queued_class: lane,
                     permit: SendLanePermit::new(
                         lane,
                         permit,
+                        small_pool.clone(),
                         large_pool.clone(),
                         upgrade_slots.clone(),
                     ),
+                    budget_claim,
                 };
                 let send = dispatch(entry, scheduling);
 
@@ -1810,6 +2352,12 @@ mod queue {
             )))
         }
 
+        fn test_budget() -> Arc<BroadcastBudget> {
+            Arc::new(BroadcastBudget::new(Arc::new(
+                crate::util::time_source::InstantTimeSrc::new(),
+            )))
+        }
+
         #[test]
         fn hol_integral_includes_small_entries_arriving_during_wait() {
             let start = Instant::now();
@@ -1830,6 +2378,35 @@ mod queue {
                 "first later mutation clears the handle"
             );
             assert_eq!(hol.finish_at(start + Duration::from_millis(40)), None);
+        }
+
+        /// The verify-soon pending-leg probe (#6143): a pair with a leg sending
+        /// is busy, another pair is not, and a contended lock reads as busy.
+        #[tokio::test]
+        async fn has_pending_for_sees_sending_pairs_and_reads_contention_as_busy() {
+            let queue = BroadcastQueue::new();
+            let code = freenet_stdlib::prelude::ContractCode::from(vec![7]);
+            let params = freenet_stdlib::prelude::Parameters::from(vec![9]);
+            let key = ContractKey::from_params_and_code(&params, &code);
+            let sending = PeerKeyLocation::random();
+            let peer = crate::ring::PeerKey::from(sending.pub_key().clone());
+            // Not `PeerKeyLocation::random()`: it reuses one key per thread.
+            let other = crate::ring::PeerKey::from(
+                crate::transport::TransportKeypair::new().public().clone(),
+            );
+            assert!(!queue.has_pending_for(&key, &peer));
+            {
+                let mut state = queue.queue.lock().await;
+                assert!(state.track_active((key, sending)));
+            }
+            assert!(queue.has_pending_for(&key, &peer));
+            assert!(!queue.has_pending_for(&key, &other));
+            let held = queue.queue.lock().await;
+            assert!(
+                queue.has_pending_for(&key, &other),
+                "a contended lock reads as busy"
+            );
+            drop(held);
         }
 
         #[test]
@@ -1947,6 +2524,7 @@ mod queue {
                 "large_pool: large_semaphore",
                 "small_notify: self.small_notify",
                 "large_notify: self.large_notify",
+                "propagation_sink: Some(PropagationSink::of(&op_manager))",
             ] {
                 assert!(
                     body.contains(wiring),
@@ -1991,7 +2569,7 @@ mod queue {
                 "enqueue must derive its lane from lane_for — not merely mention it"
             );
             assert!(
-                enq_body.contains("self.enqueue_in_lane(lane,"),
+                enq_body.contains(".enqueue_in_lane(lane,"),
                 "...and must enqueue with THAT lane; deriving it and then passing a \
                  different one would pass the check above"
             );
@@ -2061,6 +2639,9 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
             let workers = [QueuedPayloadClass::Small, QueuedPayloadClass::Large]
                 .into_iter()
@@ -2099,6 +2680,217 @@ mod queue {
                 large_permits,
                 dispatched: rx,
                 workers,
+            }
+        }
+
+        /// Review of #6127: a streamed broadcast waits up to its size-scaled
+        /// timeout (about 15 minutes for 31 MiB), but holds its lane permit for
+        /// at most `STREAM_PERMIT_HOLD` of that. Two slow full-state streams
+        /// fill the 2-permit large lane. A small send keeps going out; after
+        /// the hold, a third large send and a mispredicted small send that
+        /// upgrades get large capacity. The slow sends keep their claim on
+        /// their pairs (#5842) for the whole wait: a newer state for one of
+        /// them, enqueued after the hold, goes out only once that wait ends,
+        /// although large capacity is free long before.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn slow_large_streams_return_their_permits_after_the_hold() {
+            use super::super::{
+                STREAM_PERMIT_HOLD, await_stream_completion_releasing_permit,
+                stream_completion_timeout,
+            };
+            const MIB: u64 = 1024 * 1024;
+            let slow_wait = stream_completion_timeout(31 * MIB);
+
+            let queue = BroadcastQueue::new();
+            let large_permits = Arc::new(Semaphore::new(2));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(12)),
+                large_pool: large_permits.clone(),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(&'static str, ContractKey)>();
+            let workers: Vec<_> = [QueuedPayloadClass::Small, QueuedPayloadClass::Large]
+                .into_iter()
+                .map(|lane| {
+                    let tx = tx.clone();
+                    tokio::spawn(drain_lane(
+                        lane,
+                        queue.queue.clone(),
+                        group.clone(),
+                        move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                            let tx = tx.clone();
+                            async move {
+                                let mut permit = scheduling.permit;
+                                if entry.state_size >= BIG {
+                                    // Puts the payload on the wire only once it
+                                    // holds large-lane capacity, as production
+                                    // does for a mispredicted small send.
+                                    permit.ensure_capacity_for(entry.state_size).await;
+                                }
+                                tx.send(("sending", entry.key)).ok();
+                                if entry.state_size < BIG {
+                                    return;
+                                }
+                                // A stream that never reports: the sender of the
+                                // completion stays alive, so only the timeout
+                                // ends the wait.
+                                let (_completion_tx, completion_rx) =
+                                    tokio::sync::oneshot::channel::<()>();
+                                let completion = await_stream_completion_releasing_permit(
+                                    completion_rx,
+                                    Some(permit),
+                                    slow_wait,
+                                )
+                                .await;
+                                let end = if completion.is_err() {
+                                    "timed out"
+                                } else {
+                                    "completed"
+                                };
+                                tx.send((end, entry.key)).ok();
+                            }
+                        },
+                    ))
+                })
+                .collect();
+            async fn next(
+                rx: &mut tokio::sync::mpsc::UnboundedReceiver<(&'static str, ContractKey)>,
+            ) -> Option<(&'static str, ContractKey)> {
+                tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            fn sorted(
+                mut events: Vec<(&'static str, ContractKey)>,
+            ) -> Vec<(&'static str, ContractKey)> {
+                events.sort_by_key(|(what, key)| (*what, key.id().as_bytes().to_vec()));
+                events
+            }
+            let start = tokio::time::Instant::now();
+
+            let (first, second) = (contract(1), contract(2));
+            let (first_target, second_target) =
+                (PeerKeyLocation::random(), PeerKeyLocation::random());
+            for (key, target) in [(first, &first_target), (second, &second_target)] {
+                queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Large,
+                        key,
+                        target.clone(),
+                        state(BIG),
+                        super::super::no_fanout(),
+                    )
+                    .await;
+                assert_eq!(next(&mut rx).await, Some(("sending", key)));
+            }
+            assert_eq!(
+                large_permits.available_permits(),
+                0,
+                "both slow streams hold one"
+            );
+
+            let third = contract(3);
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    third,
+                    PeerKeyLocation::random(),
+                    state(BIG),
+                    super::super::no_fanout(),
+                )
+                .await;
+            let upgrading = contract(4);
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    upgrading,
+                    PeerKeyLocation::random(),
+                    state(BIG),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert_eq!(next(&mut rx).await, None, "the large lane is full");
+
+            let small = contract(5);
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    small,
+                    PeerKeyLocation::random(),
+                    state(16),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert_eq!(
+                next(&mut rx).await,
+                Some(("sending", small)),
+                "a small send goes out while the large lane is full"
+            );
+
+            tokio::time::sleep_until(start + STREAM_PERMIT_HOLD).await;
+            let after_hold = sorted(vec![
+                next(&mut rx).await.expect("a large send after the hold"),
+                next(&mut rx).await.expect("a second one"),
+            ]);
+            assert_eq!(
+                after_hold,
+                sorted(vec![("sending", third), ("sending", upgrading)]),
+                "the two slow streams returned their permits at the hold"
+            );
+
+            // A newer state for the first slow pair. Large capacity comes free
+            // at twice the hold, when the two sends above release theirs, but
+            // the pair stays claimed until the first send's wait ends.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    first,
+                    first_target.clone(),
+                    state(BIG + 1),
+                    super::super::no_fanout(),
+                )
+                .await;
+            tokio::time::sleep_until(start + slow_wait - Duration::from_secs(2)).await;
+            assert!(
+                large_permits.available_permits() > 0,
+                "premise: large capacity is free well before the wait ends"
+            );
+            assert_eq!(
+                next(&mut rx).await,
+                None,
+                "a newer state for a claimed pair must wait for the send ahead of it"
+            );
+
+            // All three happen at the same instant; their order is the run
+            // queue's, so compare them as a set.
+            tokio::time::sleep_until(start + slow_wait).await;
+            let at_wait_end = sorted(vec![
+                next(&mut rx).await.expect("a slow send ends"),
+                next(&mut rx).await.expect("the other slow send ends"),
+                next(&mut rx).await.expect("the newer state goes"),
+            ]);
+            assert_eq!(
+                at_wait_end,
+                sorted(vec![
+                    ("timed out", first),
+                    ("timed out", second),
+                    ("sending", first),
+                ]),
+                "both slow sends end at the scaled wait, not at the hold, and \
+                 the newer state goes once the first one's claim is released"
+            );
+
+            for worker in workers {
+                worker.abort();
             }
         }
 
@@ -2172,6 +2964,32 @@ mod queue {
                  peer that receives one cannot decode it and the connection is \
                  CLOSED"
             );
+
+            // Version-gate pin for `BroadcastToDeltaStreaming` on BOTH the
+            // production send site and the simulation inline fan-out copy.
+            let delta_gate = body
+                .find("supports_stream_delta(")
+                .expect("production send site must consult supports_stream_delta");
+            let delta_variant = body
+                .find("UpdateMsg::BroadcastToDeltaStreaming {")
+                .expect("production send site must be able to emit BroadcastToDeltaStreaming");
+            assert!(
+                delta_gate < delta_variant,
+                "supports_stream_delta (offset {delta_gate}) must precede \
+                 BroadcastToDeltaStreaming (offset {delta_variant})"
+            );
+            let sim_src = include_str!("p2p_protoc/broadcast.rs");
+            let sim_gate = sim_src
+                .find("supports_stream_delta(")
+                .expect("simulation fan-out must consult supports_stream_delta");
+            let sim_variant = sim_src
+                .find("UpdateMsg::BroadcastToDeltaStreaming {")
+                .expect("simulation fan-out must be able to emit BroadcastToDeltaStreaming");
+            assert!(
+                sim_gate < sim_variant,
+                "sim supports_stream_delta (offset {sim_gate}) must precede \
+                 BroadcastToDeltaStreaming (offset {sim_variant})"
+            );
         }
 
         /// #5147: the target list must survive the queue, and a dedup
@@ -2203,6 +3021,9 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let worker = tokio::spawn(drain_lane(
@@ -2280,6 +3101,9 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
             let release = Arc::new(Notify::new());
             let first = Arc::new(AtomicBool::new(true));
@@ -2383,12 +3207,13 @@ mod queue {
             }
             spacing.record_sent(key.id(), &PeerKey::from(held_peer.pub_key().clone()));
 
+            let budget = test_budget();
             let evicted = queue
-                .evict_oldest(Instant::now(), &spacing)
+                .evict_oldest(Instant::now(), &spacing, &budget)
                 .expect("an entry is evicted");
             assert_eq!(evicted.target, free_peer, "the unheld entry goes first");
             let evicted = queue
-                .evict_oldest(Instant::now(), &spacing)
+                .evict_oldest(Instant::now(), &spacing, &budget)
                 .expect("with only held entries left, the oldest still goes");
             assert_eq!(evicted.target, held_peer);
 
@@ -2410,9 +3235,900 @@ mod queue {
             }
             assert!(queue.track_active((key, busy_peer.clone())));
             let evicted = queue
-                .evict_oldest(Instant::now(), &spacing)
+                .evict_oldest(Instant::now(), &spacing, &budget)
                 .expect("an entry is evicted");
             assert_eq!(evicted.target, idle_peer, "an in-flight pair is held");
+        }
+
+        /// #5057: when a contract exhausts its per-contract byte budget, its
+        /// pending legs stay deferred in the queue and coalesce newer updates
+        /// in place (`SkipSuperseded`) while a healthy contract in the same
+        /// lane drains immediately without head-of-line blocking. Once tokens
+        /// refill, the paced contract wakes via timer and sends the latest
+        /// state, recording `BudgetDeferred` once for the pacing episode.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn budget_paced_contract_coalesces_without_blocking_healthy_contract() {
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                4096.0,
+                8192.0,
+            ));
+            let (sink, stats, mix) = PropagationSink::for_test();
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget,
+                propagation_sink: Some(sink),
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let heavy = contract(0xA1);
+            let healthy = contract(0xB2);
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let p1 = distinct(47501);
+            let p2 = distinct(47502);
+
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(ContractKey, PeerKeyLocation, usize)>();
+            let worker = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    async move {
+                        let wire_bytes = entry.state_size;
+                        scheduling.budget_claim.commit_wire_bytes(wire_bytes);
+                        drop(tx.send((entry.key, entry.target, wire_bytes)));
+                    }
+                },
+            ));
+
+            // 1. Heavy contract sends a 20 KiB payload (> 8 KiB burst),
+            //    putting it 12 KiB in debt (3s at 4 KiB/s).
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    heavy,
+                    p1.clone(),
+                    WrappedState::new(vec![1u8; 20 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("first heavy send fires")
+                .expect("channel open");
+            assert_eq!(first, (heavy, p1.clone(), 20 * 1024));
+
+            // 2. While heavy is in debt, enqueue o1 for (heavy, p2) and advance
+            //    500ms so drain_lane actually wakes, scans o1, defers it (armed
+            //    on refill timer), and leaves it queued; THEN enqueue o2 so
+            //    `o2.superseded` proves genuine deferral-induced coalescing.
+            let o1 = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    heavy,
+                    p2.clone(),
+                    WrappedState::new(vec![2u8; 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(!o1.superseded);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), rx.recv())
+                    .await
+                    .is_err(),
+                "o1 must stay deferred while heavy is in debt"
+            );
+            let o2 = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    heavy,
+                    p2.clone(),
+                    WrappedState::new(vec![3u8; 2048]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(
+                o2.superseded,
+                "second update for deferred (heavy, p2) must coalesce in place"
+            );
+
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    healthy,
+                    p1.clone(),
+                    WrappedState::new(vec![9u8; 512]),
+                    super::super::no_fanout(),
+                )
+                .await;
+
+            // Healthy drains immediately without waiting 3s for heavy.
+            let second = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .expect("healthy contract must not be HOL-blocked by paced heavy contract")
+                .expect("channel open");
+            assert_eq!(second, (healthy, p1.clone(), 512));
+
+            // Heavy is still deferred at t = 1.5s.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .is_err(),
+                "heavy contract must remain deferred before its 3s refill elapses"
+            );
+
+            // At t >= 3s, heavy wakes via timer and sends ONLY the coalesced
+            // latest state (2048 B), not the superseded 1024 B state.
+            let third = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("heavy contract must wake and deliver coalesced state on refill")
+                .expect("channel open");
+            assert_eq!(third, (heavy, p2.clone(), 2048));
+            assert_eq!(
+                stats
+                    .events_for_test(heavy.id())
+                    .get(PropagationEvent::BudgetDeferred),
+                1,
+                "BudgetDeferred must count the pacing episode once in UpdatePropagationStats"
+            );
+            assert_eq!(
+                mix.propagation_event_for_test(PropagationEvent::BudgetDeferred),
+                1,
+                "BudgetDeferred must also be recorded in PayloadMix via PropagationSink"
+            );
+
+            group.shutdown();
+            worker.await.expect("worker stopped cleanly");
+        }
+
+        /// #5057 regression: when leg 1 is probing (leg 2 parked on
+        /// `InFlightSerialized` with `wake_in: None`) and leg 1 commits wire
+        /// bytes pushing `tokens < 0.0` BEFORE finishing its stream completion
+        /// wait, `finish_claim` must wake the lane so leg 2 arms its refill
+        /// timer and delivers on refill even while leg 1 is still open.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn in_flight_serialized_wakes_and_arms_refill_timer_when_probe_commits_into_debt() {
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                4096.0,
+                8192.0,
+            ));
+            let (sink, stats, mix) = PropagationSink::for_test();
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget,
+                propagation_sink: Some(sink),
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let heavy = contract(0xE1);
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let p1 = distinct(47521);
+            let p2 = distinct(47522);
+
+            let commit_probe = Arc::new(Notify::new());
+            let release_probe = Arc::new(Notify::new());
+            let probe_started = Arc::new(Notify::new());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(PeerKeyLocation, usize)>();
+
+            let commit_probe_c = Arc::clone(&commit_probe);
+            let release_probe_c = Arc::clone(&release_probe);
+            let probe_started_c = Arc::clone(&probe_started);
+            let p1_c = p1.clone();
+            let worker = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    let commit_probe = Arc::clone(&commit_probe_c);
+                    let release_probe = Arc::clone(&release_probe_c);
+                    let probe_started = Arc::clone(&probe_started_c);
+                    let is_p1 = entry.target == p1_c;
+                    async move {
+                        if is_p1 {
+                            probe_started.notify_one();
+                            // Wait until leg 2 is parked on InFlightSerialized.
+                            commit_probe.notified().await;
+                            // Commit 16 KiB (> 8 KiB burst -> -8 KiB debt = 2s),
+                            // then stay open simulating slow stream completion!
+                            scheduling.budget_claim.commit_wire_bytes(16 * 1024);
+                            drop(tx.send((entry.target, 16 * 1024)));
+                            release_probe.notified().await;
+                        } else {
+                            scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                            drop(tx.send((entry.target, entry.state_size)));
+                        }
+                    }
+                },
+            ));
+
+            // Enqueue 16 KiB leg 1 (estimated_bytes > burst -> serializes leg 2).
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    heavy,
+                    p1.clone(),
+                    WrappedState::new(vec![1u8; 16 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            tokio::time::timeout(Duration::from_secs(1), probe_started.notified())
+                .await
+                .expect("probe leg 1 started");
+
+            // Enqueue leg 2 for different peer p2 while leg 1 is un-debited.
+            // Leg 2 parks on InFlightSerialized (wake_in: None).
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    heavy,
+                    p2.clone(),
+                    WrappedState::new(vec![2u8; 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "leg 2 must be serialized behind leg 1"
+            );
+
+            // Now leg 1 commits 16 KiB into debt (-8 KiB = 2s) and stays open!
+            commit_probe.notify_one();
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("leg 1 committed")
+                .expect("channel open");
+            assert_eq!(first, (p1, 16 * 1024));
+
+            // Leg 2 MUST wake on its 2s refill timer and deliver WHILE leg 1
+            // is still held open on `release_probe`.
+            let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("leg 2 must wake on refill timer even while leg 1 stays open")
+                .expect("channel open");
+            assert_eq!(second, (p2, 1024));
+            assert_eq!(
+                stats
+                    .events_for_test(heavy.id())
+                    .get(PropagationEvent::BudgetDeferred),
+                1
+            );
+            assert_eq!(
+                mix.propagation_event_for_test(PropagationEvent::BudgetDeferred),
+                1
+            );
+
+            release_probe.notify_one();
+            group.shutdown();
+            worker.await.expect("worker stopped cleanly");
+        }
+
+        /// #5057 regression: a Large-lane entry blocked waiting for `large_pool`
+        /// must NOT hold `BroadcastBudget::in_flight` across the permit wait
+        /// and cross-lane stall Small-lane deltas for the same contract.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn large_lane_permit_wait_does_not_cross_lane_stall_small_delta() {
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                4096.0,
+                8192.0,
+            ));
+            let (sink, stats, mix) = PropagationSink::for_test();
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let large_pool = Arc::new(Semaphore::new(1));
+            // Hold the single large_pool permit so Large lane blocks at acquire_owned.
+            let held_large_permit = large_pool.clone().acquire_owned().await.expect("open");
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool,
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget,
+                propagation_sink: Some(sink),
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let cid_key = contract(0xF1);
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let p_large = distinct(47531);
+            let p_small = distinct(47532);
+
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(QueuedPayloadClass, usize)>();
+            let spawn_worker = |lane: QueuedPayloadClass| {
+                let tx = tx.clone();
+                tokio::spawn(drain_lane(
+                    lane,
+                    queue.queue.clone(),
+                    group.clone(),
+                    move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                        let tx = tx.clone();
+                        async move {
+                            scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                            let _ignored = tx.send((lane, entry.state_size));
+                        }
+                    },
+                ))
+            };
+            let w_large = spawn_worker(QueuedPayloadClass::Large);
+            let w_small = spawn_worker(QueuedPayloadClass::Small);
+
+            // Queue a 16 KiB Large-lane entry (> burst -> would serialize Small
+            // lane if in_flight were acquired before large_pool.acquire_owned).
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    cid_key,
+                    p_large,
+                    WrappedState::new(vec![1u8; 16 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            // Let Large worker pop it and block on held_large_permit.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // Now enqueue a 12 KiB Small-lane entry for the SAME contract (pushes
+            // contract into 4 KiB debt = 1s after committing).
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    p_small,
+                    WrappedState::new(vec![2u8; 12 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+
+            // Small lane MUST deliver immediately while Large lane is still waiting on large_pool!
+            let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .expect("Small lane must not be stalled by Large lane waiting on large_pool")
+                .expect("channel open");
+            assert_eq!(first, (QueuedPayloadClass::Small, 12 * 1024));
+
+            // Release large_pool while contract is now in 1s debt: Large lane
+            // acquires permit, sees Deferred in post-permit try_acquire, drops
+            // permit & reinserts without sending prematurely, then sends after 1s refill.
+            drop(held_large_permit);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), rx.recv())
+                    .await
+                    .is_err(),
+                "Large entry must re-defer after Small pushed contract into 1s debt"
+            );
+            let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("Large entry must deliver once 1s debt refills")
+                .expect("channel open");
+            assert_eq!(second, (QueuedPayloadClass::Large, 16 * 1024));
+            assert_eq!(
+                stats
+                    .events_for_test(cid_key.id())
+                    .get(PropagationEvent::BudgetDeferred),
+                1,
+                "post-permit try_acquire deferral must record BudgetDeferred in UpdatePropagationStats"
+            );
+            assert_eq!(
+                mix.propagation_event_for_test(PropagationEvent::BudgetDeferred),
+                1,
+                "post-permit try_acquire deferral must record BudgetDeferred in PayloadMix"
+            );
+
+            group.shutdown();
+            w_large.await.expect("large worker stopped");
+            w_small.await.expect("small worker stopped");
+        }
+
+        /// #5057 regression: when Large lane is waiting on `large_pool` for
+        /// `(C, P)` while a superseding update for `(C, P)` arrives in Small
+        /// lane (so Small lane parks on `active.contains_key` with `wake_in: None`),
+        /// and another leg pushes `C` into debt before `large_pool` frees up,
+        /// `cancel_unsent_and_reinsert` removes `(C, P)` from `active` and
+        /// discards the stale Large entry. It MUST wake Small lane so the
+        /// superseding Small entry arms its refill timer and delivers instead
+        /// of staying stranded forever.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn cancel_unsent_wakes_sibling_lane_holding_superseding_update() {
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                4096.0,
+                8192.0,
+            ));
+            let (sink, stats, mix) = PropagationSink::for_test();
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let large_pool = Arc::new(Semaphore::new(1));
+            let held_large_permit = large_pool.clone().acquire_owned().await.expect("open");
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool,
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget,
+                propagation_sink: Some(sink),
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let cid_key = contract(0xF2);
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let p_same = distinct(47541);
+            let p_other = distinct(47542);
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                QueuedPayloadClass,
+                PeerKeyLocation,
+                usize,
+            )>();
+            let spawn_worker = |lane: QueuedPayloadClass| {
+                let tx = tx.clone();
+                tokio::spawn(drain_lane(
+                    lane,
+                    queue.queue.clone(),
+                    group.clone(),
+                    move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                        let tx = tx.clone();
+                        async move {
+                            scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                            drop(tx.send((lane, entry.target, entry.state_size)));
+                        }
+                    },
+                ))
+            };
+            let w_large = spawn_worker(QueuedPayloadClass::Large);
+            let w_small = spawn_worker(QueuedPayloadClass::Small);
+
+            // 1. Large lane pops (C, p_same), marks it `active`, and blocks on large_pool.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    cid_key,
+                    p_same.clone(),
+                    WrappedState::new(vec![1u8; 16 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // 2. Newer update for the SAME (C, p_same) arrives in Small lane.
+            //    Small lane sees `active.contains_key(&(C, p_same))` and parks
+            //    with `wake_in: None`!
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    p_same.clone(),
+                    WrappedState::new(vec![2u8; 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(rx.try_recv().is_err());
+
+            // 3. Another leg for (C, p_other) in Small lane sends 12 KiB, pushing
+            //    C into 4 KiB debt (1s). Small lane re-scans (C, p_same), STILL
+            //    sees it in `active`, and parks with `wake_in: None`.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    p_other.clone(),
+                    WrappedState::new(vec![3u8; 12 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .expect("p_other leg sends immediately")
+                .expect("channel open");
+            assert_eq!(first, (QueuedPayloadClass::Small, p_other, 12 * 1024));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // 4. Release large_pool: Large lane sees Deferred, calls
+            //    `cancel_unsent_and_reinsert` (untracking `active` and dropping
+            //    stale Large entry because Small's newer entry is queued), and
+            //    MUST wake Small lane so Small arms its 1s refill timer and
+            //    delivers the 1024 B superseding state!
+            drop(held_large_permit);
+            let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("Small lane must wake and deliver superseding update after Large cancel")
+                .expect("channel open");
+            assert_eq!(second, (QueuedPayloadClass::Small, p_same, 1024));
+            assert_eq!(
+                stats
+                    .events_for_test(cid_key.id())
+                    .get(PropagationEvent::SkipSuperseded),
+                1
+            );
+            assert_eq!(
+                mix.propagation_event_for_test(PropagationEvent::SkipSuperseded),
+                1
+            );
+
+            group.shutdown();
+            w_large.await.expect("large worker stopped");
+            w_small.await.expect("small worker stopped");
+        }
+
+        /// #5057 edge cases in post-permit `drain_lane`:
+        /// 1. When a Large-lane entry waits on `large_pool` while a sibling leg
+        ///    is un-debited in flight, post-permit `try_acquire` hits
+        ///    `BudgetDecision::InFlightSerialized`, reinserts the entry, and
+        ///    delivers it once the sibling commits/drops.
+        /// 2. When the queue is already at `max_queue_depth` when a post-permit
+        ///    deferred entry tries to reinsert, `ReinsertOutcome::Evicted`
+        ///    drops it and records `SkipEvicted` in both `UpdatePropagationStats`
+        ///    and `PayloadMix`.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn post_permit_in_flight_serialized_and_evicted_reinsert_paths() {
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+
+            // Part 1: post-permit `BudgetDecision::InFlightSerialized` in `drain_lane`.
+            {
+                let spacing = test_spacing();
+                let budget = Arc::new(BroadcastBudget::with_limits(
+                    Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                    4096.0,
+                    8192.0,
+                ));
+                let queue = BroadcastQueue::with_spacing_and_budget(
+                    Arc::clone(&spacing),
+                    Arc::clone(&budget),
+                );
+                let large_pool = Arc::new(Semaphore::new(1));
+                let held_large_permit = large_pool.clone().acquire_owned().await.expect("open");
+                let group = LaneGroup {
+                    small_pool: Arc::new(Semaphore::new(4)),
+                    large_pool,
+                    upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                    small_notify: queue.small_notify.clone(),
+                    large_notify: queue.large_notify.clone(),
+                    spacing,
+                    budget: Arc::clone(&budget),
+                    propagation_sink: None,
+                    max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+                };
+
+                let cid_key = contract(0xF3);
+                let p1 = distinct(47551);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+                let w_large = tokio::spawn(drain_lane(
+                    QueuedPayloadClass::Large,
+                    queue.queue.clone(),
+                    group.clone(),
+                    move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                        let tx = tx.clone();
+                        async move {
+                            scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                            let _ignored = tx.send(entry.state_size);
+                        }
+                    },
+                ));
+
+                // Large lane pops a 16 KiB entry and blocks on `held_large_permit`.
+                queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Large,
+                        cid_key,
+                        p1,
+                        WrappedState::new(vec![1u8; 16 * 1024]),
+                        super::super::no_fanout(),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                // Hold an active un-debited probe claim for `cid_key`, then release
+                // `held_large_permit`: Large lane's post-permit `try_acquire` MUST
+                // hit `BudgetDecision::InFlightSerialized`, drop the permit, and
+                // reinsert without sending until `probe_claim` drops.
+                let probe_claim = match budget.try_acquire(
+                    cid_key.id(),
+                    16 * 1024,
+                    &group.small_notify,
+                    &group.large_notify,
+                ) {
+                    BudgetDecision::Ready(c) => c,
+                    BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                        panic!("probe claim must be ready")
+                    }
+                };
+                drop(held_large_permit);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                        .await
+                        .is_err(),
+                    "Large entry must serialize behind active probe after permit acquire"
+                );
+
+                // Drop probe undebited: Large lane wakes and delivers the reinserted entry.
+                drop(probe_claim);
+                let sent = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .expect("Large entry delivers once probe finishes")
+                    .expect("channel open");
+                assert_eq!(sent, 16 * 1024);
+
+                group.shutdown();
+                w_large.await.expect("large worker stopped");
+            }
+
+            // Part 2: `ReinsertOutcome::Evicted` when queue reaches `max_queue_depth`.
+            {
+                let spacing = test_spacing();
+                let budget = Arc::new(BroadcastBudget::with_limits(
+                    Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                    4096.0,
+                    8192.0,
+                ));
+                let (sink, stats, mix) = PropagationSink::for_test();
+                let queue = BroadcastQueue::with_spacing_and_budget(
+                    Arc::clone(&spacing),
+                    Arc::clone(&budget),
+                );
+                let large_pool = Arc::new(Semaphore::new(1));
+                let held_large_permit = large_pool.clone().acquire_owned().await.expect("open");
+                let group = LaneGroup {
+                    small_pool: Arc::new(Semaphore::new(4)),
+                    large_pool,
+                    upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                    small_notify: queue.small_notify.clone(),
+                    large_notify: queue.large_notify.clone(),
+                    spacing,
+                    budget: Arc::clone(&budget),
+                    propagation_sink: Some(sink),
+                    // Tiny capacity so 1 other queued entry fills the queue during permit wait.
+                    max_queue_depth: 1,
+                };
+
+                let cid_key = contract(0xF4);
+                let other_key = contract(0xF5);
+                let p_evict = distinct(47561);
+                let p_fill = distinct(47562);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ContractKey>();
+                let w_large = tokio::spawn(drain_lane(
+                    QueuedPayloadClass::Large,
+                    queue.queue.clone(),
+                    group.clone(),
+                    move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                        let tx = tx.clone();
+                        async move {
+                            scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                            let _ignored = tx.send(entry.key);
+                        }
+                    },
+                ));
+
+                // Large lane pops `(cid_key, p_evict)` and blocks on `held_large_permit`.
+                queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Large,
+                        cid_key,
+                        p_evict,
+                        WrappedState::new(vec![1u8; 16 * 1024]),
+                        super::super::no_fanout(),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                // Put `cid_key` in debt and occupy the single queue slot (`max_queue_depth = 1`)
+                // with `other_key` in the Small lane (no Small worker running).
+                if let BudgetDecision::Ready(c) = budget.try_acquire(
+                    cid_key.id(),
+                    20 * 1024,
+                    &group.small_notify,
+                    &group.large_notify,
+                ) {
+                    c.commit_wire_bytes(20 * 1024);
+                }
+                queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Small,
+                        other_key,
+                        p_fill,
+                        WrappedState::new(vec![2u8; 128]),
+                        super::super::no_fanout(),
+                    )
+                    .await;
+
+                // Release `held_large_permit`: Large lane hits `Deferred`, calls
+                // `cancel_unsent_and_reinsert`, finds `q.entries.len() == max_queue_depth (1)`,
+                // takes `ReinsertOutcome::Evicted`, and records `SkipEvicted`!
+                drop(held_large_permit);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(rx.try_recv().is_err(), "evicted deferred leg must not send");
+                assert_eq!(
+                    stats
+                        .events_for_test(cid_key.id())
+                        .get(PropagationEvent::SkipEvicted),
+                    1,
+                    "ReinsertOutcome::Evicted must record SkipEvicted in UpdatePropagationStats"
+                );
+                assert_eq!(
+                    mix.propagation_event_for_test(PropagationEvent::SkipEvicted),
+                    1,
+                    "ReinsertOutcome::Evicted must record SkipEvicted in PayloadMix"
+                );
+
+                group.shutdown();
+                w_large.await.expect("large worker stopped");
+            }
+        }
+
+        /// #5057: under queue capacity pressure, non-active entries belonging to
+        /// a budget-paced contract are evicted before both unheld and `#5842`
+        /// spacing-held healthy entries, across both Small and Large lanes, while
+        /// active in-flight budget-paced entries are skipped by tier 1.
+        #[test]
+        fn capacity_eviction_sheds_budget_paced_contract_before_healthy() {
+            let spacing = test_spacing();
+            let clock = crate::util::time_source::SharedMockTimeSource::new();
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(clock),
+                4096.0,
+                4096.0,
+            ));
+            let (ns, nl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+
+            let paced = contract(0xC1);
+            let healthy_unheld = contract(0xD2);
+            let healthy_spaced = contract(0xD3);
+            // Put `paced` in debt.
+            if let BudgetDecision::Ready(claim) =
+                budget.try_acquire(paced.id(), 20 * 1024, &ns, &nl)
+            {
+                claim.commit_wire_bytes(20 * 1024);
+            }
+            assert!(budget.is_deferred(paced.id()));
+
+            let distinct = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let p_unheld = distinct(47510);
+            let p_spaced = distinct(47511);
+            let p_paced_active = distinct(47512);
+            let p_paced_large = distinct(47513);
+
+            // Stamp `#5842` spacing on `healthy_spaced`.
+            spacing.record_sent(
+                healthy_spaced.id(),
+                &PeerKey::from(p_spaced.pub_key().clone()),
+            );
+
+            let mut q = QueueState::new();
+            // seq 0: healthy unheld (Small)
+            q.push_new(
+                (healthy_unheld, p_unheld.clone()),
+                BroadcastEntry {
+                    key: healthy_unheld,
+                    target: p_unheld,
+                    new_state: state(1),
+                    fanout: super::super::no_fanout(),
+                    state_size: 1,
+                    lane: QueuedPayloadClass::Small,
+                    seq: 0,
+                },
+            );
+            // seq 1: healthy `#5842` spacing-held (Small)
+            q.push_new(
+                (healthy_spaced, p_spaced.clone()),
+                BroadcastEntry {
+                    key: healthy_spaced,
+                    target: p_spaced,
+                    new_state: state(1),
+                    fanout: super::super::no_fanout(),
+                    state_size: 1,
+                    lane: QueuedPayloadClass::Small,
+                    seq: 1,
+                },
+            );
+            // seq 2: paced contract, marked ACTIVE (in-flight -> must be skipped by tier 1!)
+            q.push_new(
+                (paced, p_paced_active.clone()),
+                BroadcastEntry {
+                    key: paced,
+                    target: p_paced_active.clone(),
+                    new_state: state(1),
+                    fanout: super::super::no_fanout(),
+                    state_size: 1,
+                    lane: QueuedPayloadClass::Small,
+                    seq: 2,
+                },
+            );
+            assert!(q.track_active((paced, p_paced_active.clone())));
+            // seq 3: paced contract in LARGE lane, not active -> tier 1 must pick this!
+            q.push_new(
+                (paced, p_paced_large.clone()),
+                BroadcastEntry {
+                    key: paced,
+                    target: p_paced_large.clone(),
+                    new_state: state(1),
+                    fanout: super::super::no_fanout(),
+                    state_size: 1,
+                    lane: QueuedPayloadClass::Large,
+                    seq: 3,
+                },
+            );
+
+            let evicted1 = q
+                .evict_oldest(Instant::now(), &spacing, &budget)
+                .expect("queue not empty");
+            assert_eq!(
+                (evicted1.key, evicted1.target),
+                (paced, p_paced_large),
+                "tier 1 must evict non-active paced Large-lane entry before older healthy and active paced entries"
+            );
+
+            // Next eviction: only remaining paced entry is active, so tier 2
+            // must evict `healthy_unheld` (skipping `#5842` spacing-held `healthy_spaced`).
+            let evicted2 = q
+                .evict_oldest(Instant::now(), &spacing, &budget)
+                .expect("queue not empty");
+            assert_eq!(
+                evicted2.key, healthy_unheld,
+                "tier 2 must evict unheld healthy entry when no non-active paced entry remains"
+            );
+            assert_eq!(q.len(), 2);
+            q.untrack_active(&(paced, p_paced_active));
         }
 
         /// #5842: the queue never runs two sends for one `(contract, peer)` at
@@ -2436,6 +4152,9 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
             // The first dispatch holds its send open until released; the rest
             // complete at once.
@@ -2641,6 +4360,9 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
             let (tx, mut ran) = tokio::sync::mpsc::unbounded_channel();
             let workers: Vec<_> = [QueuedPayloadClass::Small, QueuedPayloadClass::Large]
@@ -2751,6 +4473,9 @@ mod queue {
                 small_notify: queue.small_notify.clone(),
                 large_notify: queue.large_notify.clone(),
                 spacing: test_spacing(),
+                budget: test_budget(),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
             // Large-lane sends HOLD their permit until the test releases them,
             // so the large pool stays saturated and every small send mispredicts
@@ -3029,6 +4754,18 @@ mod queue {
                 QueuedPayloadClass::Small,
                 "a state below the threshold is small whatever the payload shape"
             );
+            const HUGE: usize = super::super::LARGE_STATE_LANE_THRESHOLD;
+            assert_eq!(
+                classify_payload_lane(HUGE - 1, true),
+                QueuedPayloadClass::Small,
+                "an expected delta stays small up to the large-state threshold"
+            );
+            assert_eq!(
+                classify_payload_lane(HUGE, true),
+                QueuedPayloadClass::Large,
+                "a state at the large-state threshold is queued large even when \
+                 a delta is expected: its delta may be as large as the state"
+            );
 
             let queue = BroadcastQueue::new();
             let mut lanes = spawn_lanes(&queue, 12, 2);
@@ -3279,6 +5016,7 @@ mod queue {
                     .clone()
                     .try_acquire_owned()
                     .expect("small pool has capacity"),
+                small.clone(),
                 large.clone(),
                 parking.clone(),
             )
@@ -3383,6 +5121,7 @@ mod queue {
         /// — the whole pool — would wedge full-state broadcasting permanently.
         #[tokio::test(start_paused = true)]
         async fn large_lane_send_does_not_upgrade_against_itself() {
+            let small = Arc::new(Semaphore::new(DEFAULT_SMALL_PAYLOAD_CONCURRENCY));
             let large = Arc::new(Semaphore::new(1));
             let mut permit = SendLanePermit::new(
                 QueuedPayloadClass::Large,
@@ -3390,6 +5129,7 @@ mod queue {
                     .clone()
                     .try_acquire_owned()
                     .expect("large pool has capacity"),
+                small,
                 large.clone(),
                 Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
             );
@@ -3414,6 +5154,86 @@ mod queue {
             );
             drop(permit);
             assert_eq!(large.available_permits(), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn send_lane_permit_parks_for_offer_and_restores_small_or_large_permit() {
+            let small = Arc::new(Semaphore::new(2));
+            let large = Arc::new(Semaphore::new(1));
+            let parking = Arc::new(Semaphore::new(1));
+
+            let mut permit = SendLanePermit::new(
+                QueuedPayloadClass::Large,
+                large
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("large pool has capacity"),
+                small.clone(),
+                large.clone(),
+                parking.clone(),
+            );
+            assert_eq!(large.available_permits(), 0);
+            assert_eq!(parking.available_permits(), 1);
+
+            // Parking reserves upgrade_slots FIRST and releases the large permit.
+            let park_slot = permit.try_park_for_offer().expect("parking slot available");
+            assert_eq!(large.available_permits(), 1);
+            assert_eq!(parking.available_permits(), 0);
+            assert_eq!(small.available_permits(), 2);
+
+            // Restoring for a downgraded inline delta (< 64 KiB) releases the
+            // parking slot and acquires a real small-lane permit.
+            permit.restore_after_offer(1024, park_slot).await;
+            assert_eq!(parking.available_permits(), 1);
+            assert_eq!(small.available_permits(), 1);
+            assert_eq!(large.available_permits(), 1);
+
+            // Parking again from small lane and restoring for a full-state stream
+            // (>= 64 KiB) acquires a real large-lane permit and frees parking.
+            let park_slot2 = permit.try_park_for_offer().expect("parking slot available");
+            assert_eq!(small.available_permits(), 2);
+            assert_eq!(parking.available_permits(), 0);
+            permit.restore_after_offer(BIG, park_slot2).await;
+            assert_eq!(parking.available_permits(), 1);
+            assert_eq!(large.available_permits(), 0);
+            assert_eq!(small.available_permits(), 2);
+
+            // When small_pool is saturated, restoring a small downgraded delta
+            // keeps park_slot held until large_pool grants capacity (preserving
+            // #5118 bounded parked tasks and upgrade_slots -> large_pool order).
+            let s_hold1 = small.clone().try_acquire_owned().expect("fill small 1");
+            let s_hold2 = small.clone().try_acquire_owned().expect("fill small 2");
+            let park_slot3 = permit.try_park_for_offer().expect("parking slot available");
+            assert_eq!(large.available_permits(), 1);
+            let l_hold = large.clone().try_acquire_owned().expect("fill large");
+            assert_eq!(parking.available_permits(), 0);
+
+            let restore_task = tokio::spawn(async move {
+                permit.restore_after_offer(1024, park_slot3).await;
+                permit
+            });
+            tokio::task::yield_now().await;
+            assert!(
+                !restore_task.is_finished(),
+                "restore must wait for large_pool while small_pool is full"
+            );
+            assert_eq!(
+                parking.available_permits(),
+                0,
+                "park_slot must remain held while waiting for a real lane permit"
+            );
+            drop(l_hold);
+            let mut permit = restore_task.await.expect("restore task completed");
+            assert_eq!(parking.available_permits(), 1);
+            assert_eq!(large.available_permits(), 0);
+            drop(s_hold1);
+            drop(s_hold2);
+
+            // When parking is full, try_park_for_offer returns None and retains
+            // the held large permit (backpressure preserved).
+            let _full = parking.clone().try_acquire_owned().expect("fill parking");
+            assert!(permit.try_park_for_offer().is_none());
+            assert_eq!(large.available_permits(), 0);
         }
 
         /// The parking bound, driven through a SHARED pool the way production
@@ -3764,6 +5584,11 @@ mod queue {
                 "THE #4961 CASE: a >64 KiB contract sending a delta to a peer whose \
                  summary we hold must not spend one of the 2 large-lane permits"
             );
+            assert_eq!(
+                lane(super::super::LARGE_STATE_LANE_THRESHOLD),
+                QueuedPayloadClass::Large,
+                "a multi-megabyte state is queued large even with a cached summary"
+            );
 
             let addr = |port: u16| -> std::net::SocketAddr {
                 format!("127.0.0.1:{port}").parse().unwrap()
@@ -3784,6 +5609,11 @@ mod queue {
 
 #[cfg(not(feature = "simulation_tests"))]
 pub(crate) use queue::BroadcastQueue;
+
+/// The large lane's permit count, for the fan-out memory test in
+/// `p2p_protoc`, which derives its bound from it.
+#[cfg(all(test, not(feature = "simulation_tests")))]
+pub(super) const LARGE_LANE_PERMITS: usize = queue::DEFAULT_LARGE_PAYLOAD_CONCURRENCY;
 
 /// Classify the result of awaiting the streaming completion oneshot into
 /// "the message was actually delivered" vs "the permit can be released but the
@@ -3807,6 +5637,15 @@ pub(crate) use queue::BroadcastQueue;
 /// - `Err(_)`            → dropped (we timed out waiting for completion).
 fn streaming_completion_delivered(completion: StreamCompletionResult) -> bool {
     matches!(completion, Ok(Ok(StreamSendOutcome::Delivered)))
+}
+
+/// The outcome a streaming completion reported, or `None` when it reported
+/// none (the oneshot was dropped unsignalled, or the wait timed out).
+fn stream_outcome_of(completion: &StreamCompletionResult) -> Option<StreamSendOutcome> {
+    match completion {
+        Ok(Ok(outcome)) => Some(*outcome),
+        Ok(Err(_)) | Err(_) => None,
+    }
 }
 
 /// Result of awaiting the streaming completion oneshot under a timeout:
@@ -4016,6 +5855,81 @@ pub(crate) fn target_list_for(
     ))
 }
 
+/// Whether a computed delta of `delta_len` bytes requires streaming rather
+/// than an inline message for a stored state of `state_len` bytes.
+///
+/// An inline message is handed to the bridge and the leg returns, releasing
+/// its lane permit while the message waits in the transport's queue, so the
+/// lanes limit how many inline payloads are built at once, not how many are
+/// resident. A stream holds its lane permit while it is sent, for up to
+/// [`STREAM_PERMIT_HOLD`]. For a state of at least [`LARGE_STATE_LANE_THRESHOLD`],
+/// every delta over the streaming threshold (the same comparison as
+/// `should_use_streaming`) must stream: post-`STREAM_DELTA_MIN_VERSION` peers
+/// receive the delta via `UpdateMsg::BroadcastToDeltaStreaming` when
+/// `delta_len < state_len / 2`, while pre-floor peers or deltas `>= state_len / 2`
+/// fall back to streaming the shared full state (`FullLargeDeltaStreamed`, or
+/// `FullNotEfficient` when `delta_len >= state_len`). A large-state fan-out
+/// then sends inline only payloads of at most the threshold.
+fn delta_sent_as_full_state(
+    delta_len: usize,
+    state_len: usize,
+    streaming_threshold: usize,
+) -> bool {
+    state_len >= LARGE_STATE_LANE_THRESHOLD
+        && crate::operations::should_use_streaming(streaming_threshold, state_len)
+        && crate::operations::should_use_streaming(streaming_threshold, delta_len)
+}
+
+/// The size of the state the contract handler will summarize and diff for
+/// this leg: the larger of the queued state and the last state committed to
+/// the store for `key`.
+///
+/// The queued state can be stale: a write committed after this leg was
+/// queued replaces the stored state, and the handler works on the stored
+/// one. The committed size comes from the disk tracker's per-contract index
+/// (`Ring::committed_state_size`), which every state write updates; it is
+/// absent until the tracker is installed, which is why the queued size is
+/// the floor.
+fn leg_state_size(op_manager: &OpManager, key: &ContractKey, new_state: &WrappedState) -> usize {
+    let committed = op_manager
+        .ring
+        .committed_state_size(key)
+        .map_or(0, |size| usize::try_from(size).unwrap_or(usize::MAX));
+    new_state.size().max(committed)
+}
+
+/// The payload one broadcast leg selected, held until the leg has lane
+/// capacity to send it.
+///
+/// The full state is held as the `WrappedState` itself, a reference count
+/// shared by every leg of the fan-out, so a leg waiting for capacity holds no
+/// copy of the state. A leg makes its own wire copy only once it may send:
+/// the stream buffer, or the inline message (see [`Self::into_wire`]).
+enum LegPayload {
+    Delta(Vec<u8>),
+    FullState(WrappedState),
+}
+
+impl LegPayload {
+    fn size(&self) -> usize {
+        match self {
+            Self::Delta(delta) => delta.len(),
+            Self::FullState(state) => state.size(),
+        }
+    }
+
+    /// The wire form, for an inline message. Copies a full state, so it is
+    /// called only after the leg holds lane capacity.
+    fn into_wire(self) -> crate::message::DeltaOrFullState {
+        match self {
+            Self::Delta(delta) => crate::message::DeltaOrFullState::Delta(delta),
+            Self::FullState(state) => {
+                crate::message::DeltaOrFullState::FullState(state.as_ref().to_vec())
+            }
+        }
+    }
+}
+
 /// Send a state change broadcast to a single peer.
 ///
 /// This is the per-target body extracted from `broadcast_state_to_peers`.
@@ -4041,25 +5955,32 @@ pub(super) async fn broadcast_to_single_peer(
     // originator target list attached to this leg, minus the recipient itself.
     fanout: FanoutTargets,
 ) {
-    use crate::message::{DeltaOrFullState, NetMessage};
+    use crate::message::NetMessage;
     use crate::node::network_bridge::NetworkBridge;
-    use crate::operations::update::{BroadcastStreamingPayload, UpdateMsg};
+    use crate::operations::update::{BroadcastStreamingPayloadRef, UpdateMsg};
     use crate::ring::PeerKey;
     use crate::transport::StreamId;
 
+    // #6143: every exit below that sends nothing logs at debug/trace only,
+    // which release builds compile out. Each one is counted instead, per
+    // contract, in the `update_propagation_summary` INFO line and the
+    // `broadcast_payload_mix` telemetry (see `propagation_stats`).
     let Some(peer_addr) = target.socket_addr() else {
+        record_propagation_event(op_manager, key.id(), PropagationEvent::SkipNoAddress);
         return;
     };
 
     // Split the bundle: the class is a fixed property of how this send was
     // SCHEDULED (the mismatch counters compare it against the real payload), the
-    // permit is live state that may be upgraded once the payload is known.
-    let (queued_class, mut lane_permit) = match scheduling {
+    // permit is live state that may be upgraded once the payload is known, and
+    // the budget claim debits actual wire bytes on commit (or releases on skip).
+    let (queued_class, mut lane_permit, mut budget_claim) = match scheduling {
         Some(QueueScheduling {
             queued_class,
             permit,
-        }) => (Some(queued_class), Some(permit)),
-        None => (None, None),
+            budget_claim,
+        }) => (Some(queued_class), Some(permit), Some(budget_claim)),
+        None => (None, None, None),
     };
 
     // Skip the summary/delta computation (and the per-peer send) entirely when
@@ -4072,10 +5993,47 @@ pub(super) async fn broadcast_to_single_peer(
             peer = %peer_addr,
             "Skipping broadcast - contract not hosted or in use"
         );
+        record_propagation_event(op_manager, key.id(), PropagationEvent::SkipNotHosted);
         return;
     }
 
     let peer_key = PeerKey::from(target.pub_key().clone());
+
+    // #6143 verify-soon: this peer was still stale in the confirm round and
+    // passed every force condition, so neither the original legs nor a delta
+    // heal reached it. Send
+    // full state on the caller-named stream whatever its size (the path that
+    // kept working in #6143), and skip the converged check: the belief it reads
+    // is what the escalation distrusts.
+    let forced_slot =
+        op_manager
+            .verify_soon
+            .take_forced(&key, &peer_key, op_manager.ring.time_source.now());
+    let forced_full = forced_slot.is_some();
+    // Reports the forced stream's outcome: `delivered()` below records a
+    // delivery, and dropping it on any other exit records a failure. Either
+    // frees the node's forced slot.
+    let mut forced_leg = forced_slot.map(|taken_at| {
+        crate::operations::update::verify_soon::ForcedLeg::new(
+            op_manager.verify_soon.clone(),
+            op_manager.ring.time_source.clone(),
+            taken_at,
+        )
+    });
+
+    // A leg queued in the small lane may find the stored state has since grown
+    // past `LARGE_STATE_LANE_THRESHOLD` (a later write replaced it). The
+    // summary and delta below run against the stored state, so take a
+    // large-lane permit BEFORE them, as the queue would have for a state this
+    // size, rather than building a state-sized delta under one of the small
+    // lane's 12 permits. Above the CPU clock start, so the wait is not billed
+    // as contract CPU (see the `report_send_cpu` comment below).
+    let leg_state_size = leg_state_size(op_manager, &key, &new_state);
+    if leg_state_size >= LARGE_STATE_LANE_THRESHOLD {
+        if let Some(permit) = lane_permit.as_mut() {
+            permit.ensure_capacity_for(leg_state_size).await;
+        }
+    }
 
     // Cost telemetry (cost-aware eviction, #4861): attribute this per-peer
     // send's two costs to the contract:
@@ -4118,7 +6076,7 @@ pub(super) async fn broadcast_to_single_peer(
     };
 
     // Get our summary for delta computation
-    let our_summary = op_manager
+    let mut our_summary = op_manager
         .interest_manager
         .get_contract_summary(op_manager, &key)
         .await;
@@ -4155,11 +6113,11 @@ pub(super) async fn broadcast_to_single_peer(
     // fan-out is the nondeterministic-summary heal storm. `fanout_send_needed`
     // asks the shared delta cache / the contract itself (bounded probe)
     // whether the peer actually lacks state we hold.
-    if let (Some(ours), Some(theirs)) = (&our_summary, &their_summary) {
+    if let (false, Some(ours), Some(theirs)) = (forced_full, &our_summary, &their_summary) {
         // Per-invocation probe budget: one (contract, peer) pair per call, so
         // at most one WASM probe per queue entry (see `fanout_send_needed`).
         let mut staleness_probes_used = 0usize;
-        if !fanout_send_needed(
+        if let FanoutDecision::Skip(skip) = fanout_send_needed(
             op_manager,
             &key,
             SummaryPair { ours, theirs },
@@ -4167,6 +6125,7 @@ pub(super) async fn broadcast_to_single_peer(
         )
         .await
         {
+            record_propagation_event(op_manager, key.id(), skip);
             tracing::trace!(
                 contract = %key,
                 peer = %peer_addr,
@@ -4244,9 +6203,20 @@ pub(super) async fn broadcast_to_single_peer(
     // smaller than the state), so the ratio of these two inputs field-checks
     // the old pre-compute proxy rather than restating the trigger. See #3335.
     let mut not_efficient_gate_inputs: Option<(usize, usize)> = None;
+    let peer_supports_stream_delta = op_manager
+        .ring
+        .connection_manager
+        .supports_stream_delta(peer_addr);
     // #4961: WHY a tracked peer has no cached summary. Set only on the
     // `FullNoTheirSummaryTracked` arm below, where the entry exists to be read.
     let (payload, sent_delta, payload_arm) = match (&our_summary, &their_summary) {
+        // #6143 verify-soon escalation: full state whatever the summaries say.
+        // Checked first so it is attributed to its own arm.
+        _ if forced_full => (
+            LegPayload::FullState(new_state.clone()),
+            false,
+            PayloadArm::FullVerifyForced,
+        ),
         // Scoped to the both-summaries-present case ON PURPOSE. When a summary
         // is missing a delta was impossible regardless of the memo, so letting
         // the suppression guard win there would credit the memo for a full
@@ -4257,18 +6227,60 @@ pub(super) async fn broadcast_to_single_peer(
         // send full state and also never reach `compute_delta`), so this is
         // purely about attributing the bytes to the right cause.
         (Some(_), Some(_)) if deltas_suppressed => (
-            DeltaOrFullState::FullState(new_state.as_ref().to_vec()),
+            LegPayload::FullState(new_state.clone()),
             false,
             PayloadArm::FullDeltaSuppressed,
         ),
         (Some(ours), Some(theirs)) => {
             match op_manager
                 .interest_manager
-                .compute_delta(op_manager, &key, theirs, ours, new_state.size())
+                .compute_delta(op_manager, &key, theirs, ours, leg_state_size)
                 .await
             {
+                // For post-floor peers that would otherwise stream the delta,
+                // a delta not strictly smaller than the full state is not
+                // efficient to stream; send shared full state instead.
+                // Pre-floor peers keep the unchanged `FullLargeDeltaStreamed`
+                // arm below so pre-floor telemetry is unaffected.
+                Ok(Some(delta))
+                    if peer_supports_stream_delta
+                        && crate::operations::should_use_streaming(
+                            op_manager.streaming_threshold,
+                            delta.as_ref().len(),
+                        )
+                        && delta.as_ref().len() >= leg_state_size =>
+                {
+                    drop(delta);
+                    not_efficient_gate_inputs = Some((theirs.as_ref().len(), leg_state_size));
+                    (
+                        LegPayload::FullState(new_state.clone()),
+                        false,
+                        PayloadArm::FullNotEfficient,
+                    )
+                }
+                // A delta too large to go inline for a >= 4 MiB state falls back
+                // to a full-state stream when the peer cannot decode
+                // `BroadcastToDeltaStreaming` (pre-0.2.171) OR when
+                // `delta.len() >= leg_state_size / 2` (so the transient
+                // `delta + serialized` double-buffer during `bincode::serialize`
+                // stays strictly below `leg_state_size` and inside `lane_bound()`).
+                Ok(Some(delta))
+                    if delta_sent_as_full_state(
+                        delta.as_ref().len(),
+                        leg_state_size,
+                        op_manager.streaming_threshold,
+                    ) && (!peer_supports_stream_delta
+                        || delta.as_ref().len() >= leg_state_size / 2) =>
+                {
+                    drop(delta);
+                    (
+                        LegPayload::FullState(new_state.clone()),
+                        false,
+                        PayloadArm::FullLargeDeltaStreamed,
+                    )
+                }
                 Ok(Some(delta)) => (
-                    DeltaOrFullState::Delta(delta.as_ref().to_vec()),
+                    LegPayload::Delta(delta.into_bytes()),
                     true,
                     PayloadArm::Delta,
                 ),
@@ -4300,6 +6312,11 @@ pub(super) async fn broadcast_to_single_peer(
                     // sent (no bytes). Previously this exit returned without
                     // reporting, undercounting the send-CPU axis.
                     report_send_cpu(op_manager);
+                    record_propagation_event(
+                        op_manager,
+                        key.id(),
+                        PropagationEvent::SkipEmptyDelta,
+                    );
                     return;
                 }
                 Err(err) => {
@@ -4325,11 +6342,7 @@ pub(super) async fn broadcast_to_single_peer(
                             PayloadArm::FullComputeFailed
                         }
                     };
-                    (
-                        DeltaOrFullState::FullState(new_state.as_ref().to_vec()),
-                        false,
-                        arm,
-                    )
+                    (LegPayload::FullState(new_state.clone()), false, arm)
                 }
             }
         }
@@ -4365,7 +6378,7 @@ pub(super) async fn broadcast_to_single_peer(
         // handler round-trip — so this classification costs nothing on a path
         // that has already decided to put a whole state on the wire.
         (None, _) => (
-            DeltaOrFullState::FullState(new_state.as_ref().to_vec()),
+            LegPayload::FullState(new_state.clone()),
             false,
             PayloadArm::FullNoOurSummary,
         ),
@@ -4375,11 +6388,7 @@ pub(super) async fn broadcast_to_single_peer(
             } else {
                 PayloadArm::FullNoTheirSummaryUntracked
             };
-            (
-                DeltaOrFullState::FullState(new_state.as_ref().to_vec()),
-                false,
-                arm,
-            )
+            (LegPayload::FullState(new_state.clone()), false, arm)
         }
     };
     // #5842: a FULL-STATE payload and the summary we send and record with it
@@ -4396,35 +6405,54 @@ pub(super) async fn broadcast_to_single_peer(
     // from, so the summary recorded for the peer can only be OLDER than what it
     // received. An older recorded summary costs at most a redundant send; a
     // newer one loses an update.
-    let (payload, sent_summary, sent_state_size) = match payload {
+    let token_before = (matches!(&payload, LegPayload::FullState(_)) && our_summary.is_some())
+        .then(|| op_manager.ring.state_hash_token(&key));
+    let (payload, sent_summary, sent_state_size, snapshot_token) = match payload {
         // `our_summary` is `None` when the summary query already failed,
         // usually a handler timeout. Asking the same handler again would only
         // hold this leg's permit for a second timeout; there is no summary to
         // record either way.
-        DeltaOrFullState::FullState(_) if our_summary.is_none() => (
-            DeltaOrFullState::FullState(new_state.as_ref().to_vec()),
-            None,
-            new_state.size(),
-        ),
-        DeltaOrFullState::FullState(_) => match get_contract_snapshot(op_manager, &key).await {
-            Some((state, summary)) => (
-                DeltaOrFullState::FullState(state.as_ref().to_vec()),
-                Some(summary),
-                state.size(),
-            ),
-            // Without a snapshot we cannot say which state a summary describes,
-            // so send the queued state and record no summary for the peer. If
-            // the handler is too loaded to answer, the peer stays on full state
-            // until it is not; the previous fallback, recording a summary we
-            // could not vouch for, is the loss this replaces.
-            None => (
-                DeltaOrFullState::FullState(new_state.as_ref().to_vec()),
-                None,
-                new_state.size(),
-            ),
-        },
-        delta @ DeltaOrFullState::Delta(_) => (delta, our_summary, new_state.size()),
+        //
+        // A full-state arm holds the state as a `WrappedState`, a reference
+        // count shared with every other leg of the fan-out, not a copy. Every
+        // arm still binds it (`queued`) and either sends it or drops it, so a
+        // state the snapshot replaces is released at once rather than after
+        // the completion wait below.
+        LegPayload::FullState(queued) if our_summary.is_none() => {
+            (LegPayload::FullState(queued), None, new_state.size(), None)
+        }
+        LegPayload::FullState(queued) => {
+            match get_contract_snapshot(op_manager, &key).await {
+                Some((state, summary)) => {
+                    drop(queued);
+                    let size = state.size();
+                    // Only bind `snapshot_token` when the monotonic token did not
+                    // move during the snapshot read, so a concurrent write or
+                    // eviction/re-PUT can never be paired with an earlier digest.
+                    let snapshot_token = token_before
+                        .filter(|&before| op_manager.ring.state_hash_token(&key) == before);
+                    (
+                        LegPayload::FullState(state),
+                        Some(summary),
+                        size,
+                        snapshot_token,
+                    )
+                }
+                // Without a snapshot we cannot say which state a summary describes,
+                // so send the queued state and record no summary for the peer. If
+                // the handler is too loaded to answer, the peer stays on full state
+                // until it is not; the previous fallback, recording a summary we
+                // could not vouch for, is the loss this replaces.
+                None => (LegPayload::FullState(queued), None, new_state.size(), None),
+            }
+        }
+        delta @ LegPayload::Delta(_) => (delta, our_summary.take(), new_state.size(), None),
     };
+    // Neither summary is needed past this point (`sent_summary` is what the
+    // bookkeeping records), and the peer's has no size bound. Free both before
+    // the completion wait below.
+    drop(our_summary);
+    drop(their_summary);
     let payload_size = payload.size();
     match (
         queued_class,
@@ -4458,6 +6486,108 @@ pub(super) async fn broadcast_to_single_peer(
     // `broadcast_to_single_peer_gates_wire_payload_on_lane_capacity_pin`.
     report_send_cpu(op_manager);
 
+    let update_tx = crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
+
+    // Hash-before-send (`IHAVE`) for non-forced full-state broadcasts at or
+    // above `OFFER_STATE_MIN_SIZE` (8 KiB) or above `streaming_threshold` to
+    // capable peers (`>= 0.2.168`).
+    //
+    // Large legs (currently holding a scarce `large_pool` permit or `>= 64 KiB`)
+    // park on a bounded `upgrade_slots` permit so a slow peer cannot starve the
+    // 2-slot large lane. Small-lane legs (`8 KiB..64 KiB`, holding a 12-slot
+    // `small_pool` permit) keep their held `small_pool` permit across the offer
+    // RTT instead of parking on `upgrade_slots` so they cannot starve multi-MB
+    // stream offers or fall back into `large_pool` via `restore_after_offer`.
+    // Small full states (< 8 KiB) and deltas (for example River chat) never
+    // enter this branch and keep zero extra RTTs.
+    let (payload, payload_size, sent_delta, payload_arm) =
+        if matches!(&payload, LegPayload::FullState(_))
+            && !forced_full
+            && crate::operations::update::stream_offer::should_offer_state(
+                op_manager.streaming_threshold,
+                payload_size,
+            )
+            && op_manager
+                .ring
+                .connection_manager
+                .supports_hash_before_stream(peer_addr)
+        {
+            let needs_park = lane_permit.as_ref().is_some_and(|permit| {
+                permit.lane == QueuedPayloadClass::Large
+                    || payload_size >= BROADCAST_QUEUE_PAYLOAD_SIZE_THRESHOLD
+            });
+            let (can_offer, park_slot) = match (needs_park, lane_permit.as_mut()) {
+                (true, Some(permit)) => match permit.try_park_for_offer() {
+                    Some(slot) => (true, Some(slot)),
+                    None => (false, None),
+                },
+                _ => (true, None),
+            };
+            if !can_offer {
+                (payload, payload_size, sent_delta, payload_arm)
+            } else {
+                let offered_state = match &payload {
+                    LegPayload::FullState(state) => state,
+                    LegPayload::Delta(_) => unreachable!("checked above"),
+                };
+                let outcome =
+                    crate::operations::update::stream_offer::negotiate_large_stream_offer(
+                        bridge,
+                        op_manager,
+                        update_tx,
+                        key,
+                        peer_addr,
+                        &peer_key,
+                        offered_state,
+                        snapshot_token,
+                        sent_summary.as_ref(),
+                        sent_state_size,
+                        deltas_suppressed,
+                    )
+                    .await;
+                use crate::operations::update::stream_offer::StreamOfferOutcome;
+                let next = match outcome {
+                    StreamOfferOutcome::SkipAlreadyHave => {
+                        drop(park_slot);
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::SkipSummaryEqual,
+                        );
+                        return;
+                    }
+                    StreamOfferOutcome::SkipLogicallyConverged => {
+                        drop(park_slot);
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::SkipEmptyDelta,
+                        );
+                        return;
+                    }
+                    StreamOfferOutcome::SendInlineDelta(delta_bytes) => {
+                        drop(payload);
+                        let delta_len = delta_bytes.len();
+                        (
+                            LegPayload::Delta(delta_bytes),
+                            delta_len,
+                            true,
+                            PayloadArm::Delta,
+                        )
+                    }
+                    StreamOfferOutcome::ProceedStreaming => {
+                        (payload, payload_size, sent_delta, payload_arm)
+                    }
+                };
+                if let (Some(permit), Some(slot)) = (lane_permit.as_mut(), park_slot) {
+                    permit.restore_after_offer(next.1, slot).await;
+                }
+                next
+            }
+        } else {
+            (payload, payload_size, sent_delta, payload_arm)
+        };
+
     // The lane was picked from a PREDICTION of this payload. Now that the real
     // size is known, make the permit match it before any bytes go out: a
     // mispredicted full state must wait for large-lane capacity exactly as if
@@ -4469,11 +6599,57 @@ pub(super) async fn broadcast_to_single_peer(
         permit.ensure_capacity_for(payload_size).await;
     }
 
-    let update_tx = crate::message::Transaction::new::<crate::operations::update::UpdateMsg>();
+    // Re-check `supports_stream_delta` fresh AFTER all `.await`s (delta WASM,
+    // OfferState RTT, lane permit upgrade) so a peer that downgraded or
+    // reconnected at a reused address below `STREAM_DELTA_MIN_VERSION` never
+    // receives wire index 10 (`BroadcastToDeltaStreaming`) or an oversized
+    // inline delta.
+    let peer_supports_stream_delta_now = op_manager
+        .ring
+        .connection_manager
+        .supports_stream_delta(peer_addr);
+    if !matches!(&payload, LegPayload::FullState(_))
+        && crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_size)
+        && !peer_supports_stream_delta_now
+        && (peer_supports_stream_delta
+            || delta_sent_as_full_state(
+                payload_size,
+                leg_state_size,
+                op_manager.streaming_threshold,
+            ))
+    {
+        tracing::debug!(
+            tx = %update_tx,
+            contract = %key,
+            peer = %peer_addr,
+            payload_size,
+            "Skipping large delta broadcast: peer downgraded below STREAM_DELTA_MIN_VERSION mid-leg"
+        );
+        record_propagation_event(op_manager, key.id(), PropagationEvent::SendFailed);
+        return;
+    }
 
-    // Check if we should use streaming for full state broadcasts
-    let use_streaming = matches!(&payload, DeltaOrFullState::FullState(_))
-        && crate::operations::should_use_streaming(op_manager.streaming_threshold, payload_size);
+    // Check if we should use streaming for this broadcast leg.
+    // A verify-soon escalation always streams full state, whatever its size.
+    // Large deltas (`> streaming_threshold`) stream via `BroadcastToDeltaStreaming`
+    // only to peers at or above `STREAM_DELTA_MIN_VERSION`.
+    let use_streaming = (matches!(&payload, LegPayload::FullState(_))
+        && (forced_full
+            || crate::operations::should_use_streaming(
+                op_manager.streaming_threshold,
+                payload_size,
+            )))
+        || (!matches!(&payload, LegPayload::FullState(_))
+            && peer_supports_stream_delta_now
+            && crate::operations::should_use_streaming(
+                op_manager.streaming_threshold,
+                payload_size,
+            ));
+    if forced_full {
+        record_propagation_event(op_manager, key.id(), PropagationEvent::VerifyForcedFullSent);
+        #[cfg(any(test, feature = "testing"))]
+        crate::node::stale_peer_heal_observations::record_forced_leg(&key);
+    }
 
     // Each branch below tracks whether the message was *actually delivered* to
     // the peer, as distinct from merely being enqueued for dispatch, and applies
@@ -4487,29 +6663,65 @@ pub(super) async fn broadcast_to_single_peer(
     // summary — treating a drop as a delivery defeats the next summary-mismatch
     // round that would re-send the state.
     let send_result = if use_streaming {
-        let sender_summary_bytes = sent_summary
-            .as_ref()
-            .map(|s| s.as_ref().to_vec())
-            .unwrap_or_default();
-        let state_bytes = match payload {
-            DeltaOrFullState::FullState(data) => data,
-            _ => unreachable!("checked above"),
-        };
-        let streaming_payload = BroadcastStreamingPayload {
-            state_bytes,
-            sender_summary_bytes,
-        };
-        let payload_bytes = match bincode::serialize(&streaming_payload) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    tx = %update_tx,
-                    error = %e,
-                    "Failed to serialize BroadcastStreamingPayload, skipping"
-                );
-                return;
+        let sender_summary_slice = sent_summary.as_ref().map_or(&[][..], |s| s.as_ref());
+        let (payload_bytes, is_delta_stream) = match payload {
+            LegPayload::FullState(state) => {
+                // Serialized straight from the shared state: the stream buffer is the
+                // only copy of the state this leg makes, and it is made only now that
+                // the leg holds lane capacity for it.
+                let streaming_payload = BroadcastStreamingPayloadRef {
+                    state_bytes: state.as_ref(),
+                    sender_summary_bytes: sender_summary_slice,
+                };
+                let bytes = match bincode::serialize(&streaming_payload) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(
+                            tx = %update_tx,
+                            error = %e,
+                            "Failed to serialize BroadcastStreamingPayload, skipping"
+                        );
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::SendFailed,
+                        );
+                        return;
+                    }
+                };
+                // The serialized bytes are all the stream needs. Release this send's
+                // references to the state now: the completion wait below can last up
+                // to `stream_completion_timeout` (over 24 minutes for the largest
+                // state), and the state is freed only once the last leg lets go of it.
+                drop(state);
+                (bytes, false)
+            }
+            LegPayload::Delta(delta) => {
+                let streaming_payload = BroadcastStreamingPayloadRef {
+                    state_bytes: delta.as_slice(),
+                    sender_summary_bytes: sender_summary_slice,
+                };
+                let bytes = match bincode::serialize(&streaming_payload) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(
+                            tx = %update_tx,
+                            error = %e,
+                            "Failed to serialize BroadcastToDeltaStreaming payload, skipping"
+                        );
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::SendFailed,
+                        );
+                        return;
+                    }
+                };
+                drop(delta);
+                (bytes, true)
             }
         };
+        drop(new_state);
         let sid = StreamId::next();
         tracing::debug!(
             tx = %update_tx,
@@ -4517,27 +6729,40 @@ pub(super) async fn broadcast_to_single_peer(
             peer = %peer_addr,
             stream_id = %sid,
             payload_size,
+            is_delta_stream,
             "Using streaming for BroadcastTo (via queue)"
         );
-        let msg = match target_list_for(op_manager, &update_tx, peer_addr, &peer_key, &fanout) {
-            Some(covered) => UpdateMsg::BroadcastToStreamingV2 {
+        let covered = target_list_for(op_manager, &update_tx, peer_addr, &peer_key, &fanout);
+        let msg = if is_delta_stream {
+            UpdateMsg::BroadcastToDeltaStreaming {
                 id: update_tx,
                 stream_id: sid,
                 key,
                 total_size: payload_bytes.len() as u64,
-                covered,
-            },
-            // Pre-floor peer: build the message through the SAME unchanged
-            // expression it has always been built with, rather than a shared
-            // constructor parameterised on an `Option`. Calling identical code
-            // is a stronger guarantee that a pre-floor peer's bytes are
-            // untouched than any amount of branch review (#5167's rationale).
-            None => UpdateMsg::BroadcastToStreaming {
-                id: update_tx,
-                stream_id: sid,
-                key,
-                total_size: payload_bytes.len() as u64,
-            },
+                covered: covered
+                    .unwrap_or_else(crate::ring::broadcast_coverage::CoveredPeers::empty),
+            }
+        } else {
+            match covered {
+                Some(covered) => UpdateMsg::BroadcastToStreamingV2 {
+                    id: update_tx,
+                    stream_id: sid,
+                    key,
+                    total_size: payload_bytes.len() as u64,
+                    covered,
+                },
+                // Pre-floor peer: build the message through the SAME unchanged
+                // expression it has always been built with, rather than a shared
+                // constructor parameterised on an `Option`. Calling identical code
+                // is a stronger guarantee that a pre-floor peer's bytes are
+                // untouched than any amount of branch review (#5167's rationale).
+                None => UpdateMsg::BroadcastToStreaming {
+                    id: update_tx,
+                    stream_id: sid,
+                    key,
+                    total_size: payload_bytes.len() as u64,
+                },
+            }
         };
         let net_msg: NetMessage = msg.into();
         // Serialize metadata for embedding in fragment #1 (fix #2757)
@@ -4553,7 +6778,18 @@ pub(super) async fn broadcast_to_single_peer(
             }
         };
 
-        let send_res = bridge.send(peer_addr, net_msg).await;
+        // Test seam: refuse this stream as a failed metadata send would.
+        let send_res =
+            if crate::operations::update::inline_leg_fault_injection::broadcast_stream_refused(
+                op_manager, &key,
+            ) {
+                Err(crate::node::network_bridge::ConnectionError::SendNotCompleted(peer_addr))
+            } else {
+                // channel-safety: ok — unchanged send, on the detached
+                // broadcast-queue task (not the event loop); only the seam
+                // branch above is new.
+                bridge.send(peer_addr, net_msg).await
+            };
         if send_res.is_err() {
             // Telemetry gauge (#4440): the initial metadata send failed, so the
             // streaming broadcast never landed. This is a real streaming-
@@ -4565,7 +6801,10 @@ pub(super) async fn broadcast_to_single_peer(
             // when the actual stream transfer finishes.
             let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
 
-            // channel-safety: ok — broadcast_to_single_peer runs on the detached
+            // The stream's declared length, which the receiver sizes its age
+            // limit from: the state plus the sender summary plus framing.
+            let stream_bytes = payload_bytes.len() as u64;
+            // channel-safety: ok - broadcast_to_single_peer runs on the detached
             // broadcast-queue task, not the event loop; the StreamSend this
             // enqueues is drained by the loop, so it cannot self-stall it. The
             // #4001 `None` progress arg that brought this statement into the diff
@@ -4578,6 +6817,7 @@ pub(super) async fn broadcast_to_single_peer(
                     metadata,
                     Some(completion_tx),
                     None,
+                    super::outbound_message_mix::OutboundStreamKind::Update,
                 )
                 .await
             {
@@ -4585,6 +6825,9 @@ pub(super) async fn broadcast_to_single_peer(
                 // fragment was handed to the transport — also a streaming-
                 // broadcast failure.
                 BROADCAST_STREAM_METRICS.record_attempt(false);
+                // `send_res` (the metadata send) was Ok, so the generic
+                // failure count after this branch does not see this one.
+                record_propagation_event(op_manager, key.id(), PropagationEvent::SendFailed);
                 tracing::warn!(
                     tx = %update_tx,
                     peer = %peer_addr,
@@ -4592,14 +6835,51 @@ pub(super) async fn broadcast_to_single_peer(
                     "Failed to send broadcast stream data"
                 );
             } else {
+                // Handed to the transport, as a stream. Debit the per-contract
+                // byte budget (#5057) immediately on wire commit so concurrent
+                // legs cannot overshoot while this stream transfers.
+                if let Some(claim) = budget_claim.take() {
+                    claim.commit_wire_bytes(usize::try_from(stream_bytes).unwrap_or(usize::MAX));
+                }
+                let completion_timeout = stream_completion_timeout(stream_bytes);
+                // Record delta attribution at stream dispatch (bounded by
+                // `completion_timeout`) so both fast receivers rejecting before
+                // FIN ACK and slow (> 60s) transfers surviving periodic cleanup
+                // are attributed.
+                if sent_delta {
+                    op_manager
+                        .ring
+                        .delta_incompat
+                        .record_delta_stream_dispatched(*key.id(), peer_addr, completion_timeout);
+                }
+                record_propagation_event(
+                    op_manager,
+                    key.id(),
+                    if sent_delta {
+                        PropagationEvent::SentDelta
+                    } else {
+                        PropagationEvent::SentFull
+                    },
+                );
+                record_propagation_event(op_manager, key.id(), PropagationEvent::WireStream);
                 // Wait for the stream transfer to actually complete before
-                // releasing back to the queue worker (semaphore permit is held
-                // by our caller). Timeout prevents permanent stall. The
+                // doing the delivery bookkeeping. The lane permit is held for
+                // at most `STREAM_PERMIT_HOLD` of the wait; the queue's claim on
+                // the pair (#5842) is held by our caller until we return. The
                 // completion signal carries a `StreamSendOutcome` so we
-                // distinguish a real delivery from a drop (#4235); a drop still
-                // releases the permit but must NOT be recorded as a send.
-                let completion =
-                    tokio::time::timeout(STREAM_COMPLETION_TIMEOUT, completion_rx).await;
+                // distinguish a real delivery from a drop (#4235); a drop must
+                // NOT be recorded as a send.
+                let completion = await_stream_completion_releasing_permit(
+                    completion_rx,
+                    lane_permit.take(),
+                    completion_timeout,
+                )
+                .await;
+                record_propagation_stream_fate(
+                    op_manager,
+                    key.id(),
+                    stream_outcome_of(&completion),
+                );
                 // Classify AND apply the delivery gate in one production call
                 // (#4235): only a real `Delivered` refreshes interest / caches
                 // the summary. See `record_streaming_delivery`.
@@ -4613,18 +6893,35 @@ pub(super) async fn broadcast_to_single_peer(
                     sent_state_size,
                     payload_size,
                 );
-                // Telemetry gauge (#4440): post-dispatch outcome — a drop,
+                // Finalize in-flight streamed delta attribution: on delivery,
+                // stamp a fresh 60s window for unconsumed entries; on drop,
+                // clear `pending_until` so periodic cleanup reaps it normally.
+                if sent_delta {
+                    op_manager.ring.delta_incompat.finish_delta_stream(
+                        *key.id(),
+                        peer_addr,
+                        delivered,
+                    );
+                }
+                // Telemetry gauge (#4440): post-dispatch outcome: a drop,
                 // dropped completion oneshot, or completion timeout is the
                 // stream-assembly / transfer failure (`!delivered`). Together
                 // with the two earlier exits above, exactly one
                 // `record_attempt` fires per streaming broadcast invocation,
                 // covering initial-send failure, stream-dispatch failure, and
                 // post-dispatch drop/timeout/dropped-oneshot. Process-global
-                // counter, read on the router_snapshot cadence — NOT a
-                // per-failure event. This is the exact signal that flagged the
+                // counter, read on the router_snapshot cadence (NOT a
+                // per-failure event). This is the exact signal that flagged the
                 // v0.2.73 incident.
                 BROADCAST_STREAM_METRICS.record_attempt(delivered);
                 if delivered {
+                    if forced_leg.take().is_some_and(|leg| leg.delivered()) {
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::VerifyForcedDelivered,
+                        );
+                    }
                     if let Some(guard) = missing_attempt_guard.as_mut() {
                         guard.mark_delivered(payload_size);
                     }
@@ -4655,7 +6952,7 @@ pub(super) async fn broadcast_to_single_peer(
                     tracing::debug!(
                         tx = %update_tx,
                         peer = %peer_addr,
-                        timeout_secs = STREAM_COMPLETION_TIMEOUT.as_secs(),
+                        timeout_secs = completion_timeout.as_secs(),
                         "Broadcast stream dropped or timed out before delivery \
                          (permit released, interest NOT refreshed)"
                     );
@@ -4668,7 +6965,7 @@ pub(super) async fn broadcast_to_single_peer(
             Some(covered) => UpdateMsg::BroadcastToV2 {
                 id: update_tx,
                 key,
-                payload,
+                payload: payload.into_wire(),
                 sender_summary_bytes: sent_summary
                     .as_ref()
                     .map(|s| s.as_ref().to_vec())
@@ -4680,18 +6977,65 @@ pub(super) async fn broadcast_to_single_peer(
             None => UpdateMsg::BroadcastTo {
                 id: update_tx,
                 key,
-                payload,
+                payload: payload.into_wire(),
                 sender_summary_bytes: sent_summary
                     .as_ref()
                     .map(|s| s.as_ref().to_vec())
                     .unwrap_or_default(),
             },
         };
-        let res = bridge.send(peer_addr, msg.into()).await;
+        // Measure full inline wire size (payload + sender_summary_bytes +
+        // covered peer list + framing) before moving the message into the
+        // transport send so contracts with large summaries cannot bypass #5057.
+        // `bincode::serialized_size` walks fields without heap allocation, so
+        // the accounting cost is negligible compared to transport encryption.
+        let net_msg: NetMessage = msg.into();
+        let inline_wire_bytes = bincode::serialized_size(&net_msg)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .unwrap_or_else(|_| {
+                payload_size.saturating_add(sent_summary.as_ref().map_or(0, |s| s.as_ref().len()))
+            });
+        // Test seam for the #6143 failure class: the bridge "accepts" the
+        // leg and it never arrives, or arrives late. Always `Send` outside
+        // test builds.
+        use crate::operations::update::inline_leg_fault_injection::{LegFate, inline_leg_fate};
+        let res = match inline_leg_fate(op_manager, &key) {
+            // channel-safety: ok — the same send as before the test seam
+            // wrapped it: broadcast_to_single_peer runs on the detached
+            // broadcast-queue task, not the event loop (see above).
+            LegFate::Send => bridge.send(peer_addr, net_msg).await,
+            LegFate::Swallow => Ok(()),
+            LegFate::Delay(delay) => {
+                let bridge = bridge.clone();
+                // Fire-and-forget on purpose: a test-only late delivery that
+                // ends after one send; nothing needs its handle.
+                drop(crate::config::GlobalExecutor::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    // channel-safety: ok — test-only delayed leg on its own
+                    // detached task; nothing waits on it.
+                    if let Err(e) = bridge.send(peer_addr, net_msg).await {
+                        tracing::debug!(error = %e, "delayed test leg not sent");
+                    }
+                }));
+                Ok(())
+            }
+        };
         // Non-streaming inline broadcasts have no separate transfer phase: a
         // successful enqueue is the terminal state we can observe, so delivery
         // tracks the send result (unchanged pre-#4235 behavior for this path).
         if res.is_ok() {
+            if let Some(claim) = budget_claim.take() {
+                claim.commit_wire_bytes(inline_wire_bytes);
+            }
+            record_propagation_event(
+                op_manager,
+                key.id(),
+                if sent_delta {
+                    PropagationEvent::SentDelta
+                } else {
+                    PropagationEvent::SentFull
+                },
+            );
             if let Some(guard) = missing_attempt_guard.as_mut() {
                 guard.mark_delivered(payload_size);
             }
@@ -4714,9 +7058,10 @@ pub(super) async fn broadcast_to_single_peer(
                 tracked_missing_reason,
             );
             // Delta-incompat attribution (HQk7 resync loop): remember that we
-            // just delivered a DELTA to this peer so a prompt `ResyncRequest`
-            // from it can be attributed to the delta failing to apply (deltas
-            // only ever take this inline path — streaming is full-state-only).
+            // just delivered an inline DELTA to this peer so a prompt
+            // `ResyncRequest` from it can be attributed to the delta failing
+            // to apply (streamed deltas record at dispatch and refresh on
+            // delivery in the streaming branch above).
             // See `crate::ring::delta_incompat`.
             if sent_delta {
                 op_manager
@@ -4742,6 +7087,7 @@ pub(super) async fn broadcast_to_single_peer(
     };
 
     if let Err(err) = &send_result {
+        record_propagation_event(op_manager, key.id(), PropagationEvent::SendFailed);
         tracing::warn!(
             tx = %update_tx,
             peer = %peer_addr,
@@ -4757,6 +7103,289 @@ pub(super) async fn broadcast_to_single_peer(
     // branch via `record_delivery_to_interest` (gated on the send succeeding). A
     // dropped stream still released the permit but must not refresh interest or
     // cache the summary.
+}
+
+#[cfg(test)]
+mod stream_completion_timeout_tests {
+    use super::{
+        STREAM_PERMIT_HOLD, STREAM_WAIT_MIN_MARGIN, SendLanePermit,
+        await_stream_completion_releasing_permit, stream_completion_timeout,
+    };
+    use crate::transport::peer_connection::streaming::{
+        MAX_STREAM_TOTAL_BYTES, max_inbound_stream_age,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// The flat wait this replaced, for every payload size.
+    const FLAT_WAIT: Duration = Duration::from_secs(120);
+
+    /// The wait is the receiver's age limit for the size (5 minutes for small
+    /// streams, the stream at 32 KiB/s above that) less a tenth of it, and at
+    /// least 30 s.
+    #[test]
+    fn the_wait_stops_short_of_the_receivers_age_limit() {
+        assert_eq!(stream_completion_timeout(0), Duration::from_secs(270));
+        assert_eq!(stream_completion_timeout(MIB), Duration::from_secs(270));
+        assert_eq!(
+            stream_completion_timeout(16 * MIB),
+            Duration::from_millis(460_800)
+        );
+        assert_eq!(
+            stream_completion_timeout(31 * MIB),
+            Duration::from_millis(892_800)
+        );
+        let mut size = 1u64;
+        while size <= MAX_STREAM_TOTAL_BYTES {
+            let limit = max_inbound_stream_age(size);
+            let wait = stream_completion_timeout(size);
+            let margin = limit - wait;
+            assert!(margin >= STREAM_WAIT_MIN_MARGIN, "{size} B: {margin:?}");
+            assert!(margin >= limit / 10, "{size} B: {margin:?} of {limit:?}");
+            size = size * 3 / 2 + 1;
+        }
+    }
+
+    /// A 16 MiB stream arriving between the flat 120 s and the scaled wait:
+    /// the flat wait gave up on it, so the send counted as not delivered (no
+    /// summary cached, interest not refreshed, the next update resending the
+    /// whole state); the size-scaled wait sees it delivered. The arrival time
+    /// is derived from the formula, so it tracks a change to the rate.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_large_stream_completes_inside_the_wait() {
+        const SIZE: u64 = 16 * MIB;
+        let scaled = stream_completion_timeout(SIZE);
+        let arrives = (FLAT_WAIT + scaled) / 2;
+        assert!(arrives > FLAT_WAIT && arrives < scaled, "premise");
+
+        let wait = |timeout: Duration| async move {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let sender = tokio::spawn(async move {
+                tokio::time::sleep(arrives).await;
+                // The flat wait drops `rx` before this fires, so the send
+                // can fail; only the receiving side matters here.
+                tx.send(()).ok();
+            });
+            let completion = super::await_stream_completion(rx, timeout).await;
+            sender.abort();
+            completion.is_ok_and(|received| received.is_ok())
+        };
+        assert!(
+            !wait(FLAT_WAIT).await,
+            "the flat 120 s gives up before the stream ends"
+        );
+        assert!(wait(scaled).await, "the scaled wait sees the stream end");
+    }
+
+    fn large_permit(pool: &Arc<Semaphore>) -> SendLanePermit {
+        SendLanePermit::new(
+            super::QueuedPayloadClass::Large,
+            pool.clone()
+                .try_acquire_owned()
+                .expect("large pool has capacity"),
+            Arc::new(Semaphore::new(1)),
+            pool.clone(),
+            Arc::new(Semaphore::new(1)),
+        )
+    }
+
+    /// The lane permit comes back after `STREAM_PERMIT_HOLD`, while the wait
+    /// for the stream goes on and still sees a late completion.
+    #[tokio::test(start_paused = true)]
+    async fn the_permit_returns_at_the_hold_and_the_wait_goes_on() {
+        let pool = Arc::new(Semaphore::new(1));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let timeout = stream_completion_timeout(31 * MIB);
+        let arrives = STREAM_PERMIT_HOLD + (timeout - STREAM_PERMIT_HOLD) / 2;
+        let waiter = tokio::spawn(await_stream_completion_releasing_permit(
+            rx,
+            Some(large_permit(&pool)),
+            timeout,
+        ));
+
+        tokio::time::sleep(STREAM_PERMIT_HOLD - Duration::from_secs(1)).await;
+        assert_eq!(pool.available_permits(), 0, "held during the hold");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(pool.available_permits(), 1, "returned after the hold");
+        assert!(!waiter.is_finished(), "the wait goes on without it");
+
+        tokio::time::sleep(arrives - STREAM_PERMIT_HOLD - Duration::from_secs(1)).await;
+        tx.send(()).expect("the waiter is still listening");
+        let completion = waiter.await.expect("waiter task");
+        assert!(
+            completion.is_ok_and(|received| received.is_ok()),
+            "a completion after the hold is still seen"
+        );
+    }
+
+    /// A completion inside the hold returns at once, with the permit.
+    #[tokio::test(start_paused = true)]
+    async fn an_early_completion_returns_the_permit_with_it() {
+        let pool = Arc::new(Semaphore::new(1));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let waiter = tokio::spawn(await_stream_completion_releasing_permit(
+            rx,
+            Some(large_permit(&pool)),
+            stream_completion_timeout(31 * MIB),
+        ));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        tx.send(()).expect("listening");
+        let completion = waiter.await.expect("waiter task");
+        assert!(completion.is_ok_and(|received| received.is_ok()));
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    /// No completion at all: the wait ends at exactly the scaled timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_never_reports_times_out_at_the_scaled_wait() {
+        let pool = Arc::new(Semaphore::new(1));
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let timeout = stream_completion_timeout(31 * MIB);
+        let started = tokio::time::Instant::now();
+        let completion =
+            await_stream_completion_releasing_permit(rx, Some(large_permit(&pool)), timeout).await;
+        assert!(completion.is_err());
+        assert_eq!(started.elapsed(), timeout);
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    /// A wait shorter than the hold ends at the wait, not at the hold, and
+    /// returns the permit.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_shorter_than_the_hold_ends_at_the_wait() {
+        let pool = Arc::new(Semaphore::new(1));
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let timeout = STREAM_PERMIT_HOLD / 2;
+        let started = tokio::time::Instant::now();
+        let completion =
+            await_stream_completion_releasing_permit(rx, Some(large_permit(&pool)), timeout).await;
+        assert!(completion.is_err());
+        assert_eq!(started.elapsed(), timeout);
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    /// The hold is what bounds a slow stream's use of the 2-permit large lane.
+    /// The tests above derive their timing from it, so a raised value would
+    /// pass them all: at `stream_completion_timeout(0)` or above, the hold
+    /// covers the whole wait and two slow subscribers stall the lane again.
+    #[test]
+    fn the_permit_hold_is_120_s_and_shorter_than_any_wait() {
+        assert_eq!(STREAM_PERMIT_HOLD, Duration::from_secs(120));
+        assert!(STREAM_PERMIT_HOLD < stream_completion_timeout(0));
+    }
+
+    /// `broadcast_to_single_peer` sizes the wait from the stream's declared
+    /// length and waits through the permit-releasing helper.
+    #[test]
+    fn the_broadcast_waits_with_the_scaled_timeout() {
+        const SOURCE: &str = include_str!("broadcast_queue.rs");
+        let production = SOURCE
+            .split("\n#[cfg(test)]\nmod ")
+            .next()
+            .expect("split yields a part");
+        let signature = "pub(super) async fn broadcast_to_single_peer(";
+        assert_eq!(production.matches(signature).count(), 1);
+        let start = production.find(signature).expect("counted above");
+        let open = start + production[start..].find('{').expect("has a body");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, byte) in production.bytes().enumerate().skip(open) {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = crate::contract::source_pin_util::strip_comments(
+            &production[open..end.expect("balanced braces")],
+        );
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("letstream_bytes=payload_bytes.len()asu64;"),
+            "the wait is sized from the stream's declared length"
+        );
+        assert_eq!(
+            compact.matches("stream_completion_timeout(").count(),
+            1,
+            "one scaled wait"
+        );
+        assert!(
+            compact.contains("stream_completion_timeout(stream_bytes)"),
+            "the scaled wait takes the declared length, not the state size"
+        );
+        let wait = "await_stream_completion_releasing_permit(completion_rx,lane_permit.take(),completion_timeout,)";
+        assert_eq!(
+            compact.matches(wait).count(),
+            1,
+            "the wait hands the lane permit to the helper that returns it early"
+        );
+        let wait_at = compact.find(wait).expect("counted above");
+        // The queued state reference taken while choosing the payload must be
+        // moved in every arm: a `FullState(_)` pattern binds nothing, so the
+        // reference would live until the function returns, after the wait,
+        // and keep a state the snapshot replaced alive with it.
+        for arm in ["LegPayload::FullState(_)=>", "LegPayload::FullState(_)if"] {
+            assert!(
+                !compact.contains(arm),
+                "a FullState(_) match arm leaves the queued state alive across the wait"
+            );
+        }
+        assert!(
+            compact.contains("LegPayload::FullState(queued)ifour_summary.is_none()=>")
+                && compact.contains("LegPayload::FullState(queued)=>{matchget_contract_snapshot("),
+            "both full-state arms bind the queued state"
+        );
+        for drop_call in [
+            "drop(state);",
+            "drop(new_state);",
+            "drop(our_summary);",
+            "drop(their_summary);",
+        ] {
+            let at = compact
+                .find(drop_call)
+                .unwrap_or_else(|| panic!("{drop_call} is missing"));
+            assert!(
+                at < wait_at,
+                "{drop_call} must come before the wait, or every slow send keeps \
+                 a private copy of the state for the whole wait"
+            );
+        }
+        // Pin `drop(delta);` specifically inside the streaming serialization arm
+        // (`LegPayload::Delta(delta)=>`), not an earlier fallback arm.
+        let delta_stream_arm = compact
+            .find("LegPayload::Delta(delta)=>{")
+            .expect("streaming LegPayload::Delta(delta) arm is missing");
+        let delta_drop_rel = compact[delta_stream_arm..]
+            .find("drop(delta);")
+            .expect("drop(delta); is missing inside streaming LegPayload::Delta arm");
+        let delta_drop_at = delta_stream_arm + delta_drop_rel;
+        assert!(
+            delta_drop_at < wait_at,
+            "streaming arm drop(delta); must come before the completion wait"
+        );
+    }
+
+    /// Never shorter than the flat 120 s it replaced, and never shorter for a
+    /// larger payload.
+    #[test]
+    fn the_wait_is_monotone_and_never_below_the_old_timeout() {
+        let mut last = Duration::ZERO;
+        for mib in 0..=50u64 {
+            let wait = stream_completion_timeout(mib * MIB);
+            assert!(wait >= FLAT_WAIT, "{mib} MiB: {wait:?}");
+            assert!(wait >= last, "{mib} MiB: {wait:?} below {last:?}");
+            last = wait;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4776,6 +7405,42 @@ mod tests {
         BroadcastStreamMetrics, FanoutSendPlan, SummaryPair, plan_fanout_send,
         record_streaming_delivery, streaming_completion_delivered,
     };
+
+    /// For a state of at least `LARGE_STATE_LANE_THRESHOLD`, any delta that
+    /// would have to stream goes out as the full state by stream, whatever its
+    /// ratio to the state; smaller states and inline-sized deltas are never
+    /// swapped.
+    #[test]
+    fn a_large_state_streams_every_delta_over_the_streaming_threshold() {
+        use super::{LARGE_STATE_LANE_THRESHOLD as LARGE, delta_sent_as_full_state as swap};
+        const T: usize = 64 * 1024;
+        const STATE: usize = 30 * 1024 * 1024;
+        assert!(
+            swap(STATE, STATE, T),
+            "a state-sized delta streams the state"
+        );
+        assert!(
+            swap(STATE / 2 - 1, STATE, T),
+            "about half the state streams too"
+        );
+        assert!(swap(T + 1, STATE, T), "just over the threshold streams");
+        assert!(
+            !swap(T, STATE, T),
+            "at the threshold it goes inline, as should_use_streaming does"
+        );
+        assert!(
+            swap(T + 1, LARGE, T),
+            "the large-state boundary is inclusive"
+        );
+        assert!(
+            !swap(LARGE - 1, LARGE - 1, T),
+            "below the large-state threshold nothing is swapped"
+        );
+        assert!(
+            !swap(STATE, STATE, STATE),
+            "a state that would itself go inline is not swapped"
+        );
+    }
 
     /// `BroadcastStreamMetrics` counts every attempt and, separately, only the
     /// non-`delivered` attempts (#4440). Tests a LOCAL instance so it stays
@@ -5362,21 +8027,34 @@ mod tests {
              must never reach compute_delta"
         );
 
-        // 2. Delivered delta sends must be recorded for ResyncRequest
-        //    attribution, gated on sent_delta (full-state sends must NOT
-        //    create attributions — a resync after a full-state send says
-        //    nothing about delta compatibility).
-        let record_pos = body
-            .find(".record_delta_sent(")
-            .expect("broadcast_to_single_peer must record delivered delta sends");
-        let sent_delta_gate = body
-            .find("if sent_delta {")
-            .expect("record_delta_sent must be gated on sent_delta");
-        assert!(
-            sent_delta_gate < record_pos,
-            "record_delta_sent must sit inside the `if sent_delta` gate \
-             (gate {sent_delta_gate} < record {record_pos})"
-        );
+        // 2. Delta sends on BOTH streaming and inline paths must be recorded
+        //    for ResyncRequest attribution, each gated on `if sent_delta {`
+        //    (full-state sends must NOT create attributions).
+        for (method, desc) in [
+            (
+                ".record_delta_stream_dispatched(",
+                "streaming dispatch delta attribution",
+            ),
+            (
+                ".finish_delta_stream(",
+                "streaming completion delta attribution finalization",
+            ),
+            (".record_delta_sent(", "inline delta attribution"),
+        ] {
+            assert_eq!(
+                body.matches(method).count(),
+                1,
+                "broadcast_to_single_peer must call {method} exactly once ({desc})"
+            );
+            let call_pos = body.find(method).expect("counted above");
+            let gate_pos = body[..call_pos]
+                .rfind("if sent_delta {")
+                .unwrap_or_else(|| panic!("{method} must be preceded by `if sent_delta {{`"));
+            assert!(
+                call_pos - gate_pos < 200 && !body[gate_pos..call_pos].contains('}'),
+                "{method} must sit directly inside an unclosed `if sent_delta {{` guard"
+            );
+        }
     }
 
     /// Source-scrape pin: the streaming branch of `broadcast_to_single_peer`
@@ -5967,10 +8645,12 @@ mod tests {
             "PayloadArm::Delta",
             "PayloadArm::FullDeltaSuppressed",
             "PayloadArm::FullNotEfficient",
+            "PayloadArm::FullLargeDeltaStreamed",
             "PayloadArm::FullComputeFailed",
             "PayloadArm::FullNoOurSummary",
             "PayloadArm::FullNoTheirSummaryUntracked",
             "PayloadArm::FullNoTheirSummaryTracked",
+            "PayloadArm::FullVerifyForced",
         ] {
             assert!(
                 body.contains(arm),
@@ -6060,46 +8740,79 @@ mod tests {
         );
     }
 
-    /// One full-state leg for S1 then one for S2 to a peer whose summary was
-    /// never seen, with S2 already stored throughout. Returns every full state
-    /// put on the wire with the summary sent alongside it, the summary cached
-    /// for the peer after each leg, and S1/S2.
-    async fn run_two_full_state_legs(
+    /// A real `OpManager` hosting one contract, connected to one peer, with a
+    /// stand-in contract handler whose stored state is `stored` throughout.
+    /// Shared by the tests below that drive the real `broadcast_to_single_peer`.
+    /// A peer summary for which `one_peer_node`'s stand-in fails the first
+    /// delta query (see the handler).
+    const PROBE_FAILS_ONCE: &[u8] = &[0xBB];
+    /// A peer summary for which `one_peer_node`'s stand-in returns a small,
+    /// non-empty delta, so the leg sends a delta.
+    const DELTA_PEER: &[u8] = &[0xCC];
+    /// A peer summary for which `one_peer_node`'s stand-in returns a delta as
+    /// large as the stored state.
+    const STATE_SIZED_DELTA_PEER: &[u8] = &[0xF1];
+    /// A peer summary for which `one_peer_node`'s stand-in returns a 128 KiB
+    /// delta (> 64 KiB streaming threshold, strictly smaller than a 4 MiB state).
+    const LARGE_STREAMABLE_DELTA_PEER: &[u8] = &[0xF2];
+    /// A peer summary for which `one_peer_node`'s stand-in returns a delta of
+    /// `stored.size() / 2` (>= state/2 and < state, triggering the memory-bound
+    /// fallback to `FullLargeDeltaStreamed` on >= 4 MiB states).
+    const OVER_HALF_STATE_DELTA_PEER: &[u8] = &[0xF3];
+
+    struct OnePeerNode {
+        op_manager: std::sync::Arc<crate::node::OpManager>,
+        key: ContractKey,
+        target: crate::ring::PeerKeyLocation,
+        peer_key: PeerKey,
+        handler: tokio::task::JoinHandle<()>,
+        /// How many queries the stand-in contract handler has received.
+        // Read only by a test that needs the production queue, which the
+        // `simulation_tests` feature compiles out.
+        #[cfg_attr(feature = "simulation_tests", allow(dead_code))]
+        queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Receivers and monitors whose drop would close a channel the node
+        /// still writes to; held for the test's lifetime.
+        _keep_alive: Box<dyn std::any::Any>,
+    }
+
+    async fn one_peer_node(
+        id: &str,
+        stored: freenet_stdlib::prelude::WrappedState,
         snapshot_ok: bool,
-    ) -> (
-        Vec<(Vec<u8>, Vec<u8>)>,
-        Vec<Option<StateSummary<'static>>>,
-        freenet_stdlib::prelude::WrappedState,
-        freenet_stdlib::prelude::WrappedState,
-    ) {
+    ) -> OnePeerNode {
+        one_peer_node_with(id, stored, snapshot_ok, None).await
+    }
+
+    /// [`one_peer_node`] with the node's streaming threshold set, so a small
+    /// full state goes out as a stream.
+    async fn one_peer_node_with(
+        id: &str,
+        stored: freenet_stdlib::prelude::WrappedState,
+        snapshot_ok: bool,
+        streaming_threshold: Option<usize>,
+    ) -> OnePeerNode {
         use std::net::SocketAddr;
         use std::sync::Arc;
 
-        use freenet_stdlib::prelude::WrappedState;
-
         use crate::contract::{ContractHandlerEvent, StoreResponse};
-        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
-        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
-        use crate::operations::update::UpdateMsg;
         use crate::ring::PeerKeyLocation;
 
-        let s1 = WrappedState::new(vec![1u8; 32]);
-        let s2 = WrappedState::new(vec![2u8; 32]);
-
-        let config_args = crate::config::ConfigArgs {
-            id: Some(format!("bq-5842-snapshot-{snapshot_ok}")),
+        let mut config_args = crate::config::ConfigArgs {
+            id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
             ..Default::default()
         };
+        config_args.network_api.streaming_threshold = streaming_threshold;
         let node_config =
             crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
                 .await
                 .expect("build NodeConfig");
-        let (_notifications, notification_tx) = crate::node::event_loop_notification_channel();
+        let (notifications, notification_tx) = crate::node::event_loop_notification_channel();
         let (ops_ch_channel, mut ch_channel, wait_for_event) =
             crate::contract::contract_handler_channel();
         let connection_manager = crate::ring::ConnectionManager::new(&node_config);
-        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
         let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
         let op_manager = Arc::new(
             crate::node::OpManager::new(
@@ -6142,11 +8855,12 @@ mod tests {
         let target = PeerKeyLocation::new(peer_pub.clone(), peer_addr);
         let peer_key = PeerKey::from(peer_pub);
 
-        // The stand-in executor. The stored state is S2 throughout: the second
-        // write has already committed when the S1 leg runs.
-        let stored = s2.clone();
+        let probe_failed = std::sync::atomic::AtomicBool::new(false);
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = queries.clone();
         let handler = tokio::spawn(async move {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[allow(
                     clippy::wildcard_enum_match_arm,
                     reason = "stand-in executor serving only the queries a \
@@ -6166,6 +8880,42 @@ mod tests {
                             contract: None,
                         }),
                     },
+                    // Every peer summary this stand-in is asked about is
+                    // converged with the stored state: an empty delta. The
+                    // one exception, `PROBE_FAILS_ONCE`, fails its first query,
+                    // so the staleness probe cannot decide and the leg goes on
+                    // to `compute_delta`, which then gets the empty delta.
+                    // `DELTA_PEER` gets a two-byte delta.
+                    ContractHandlerEvent::GetDeltaQuery { key, their_summary } => {
+                        let delta = if their_summary.as_ref() == DELTA_PEER {
+                            Ok(freenet_stdlib::prelude::StateDelta::from(vec![0xD1, 0xD2]))
+                        } else if their_summary.as_ref() == STATE_SIZED_DELTA_PEER {
+                            Ok(freenet_stdlib::prelude::StateDelta::from(vec![
+                                0xD3;
+                                stored.size()
+                            ]))
+                        } else if their_summary.as_ref() == LARGE_STREAMABLE_DELTA_PEER {
+                            Ok(freenet_stdlib::prelude::StateDelta::from(vec![
+                                0xD2;
+                                128 * 1024
+                            ]))
+                        } else if their_summary.as_ref() == OVER_HALF_STATE_DELTA_PEER {
+                            Ok(freenet_stdlib::prelude::StateDelta::from(vec![
+                                0xD4;
+                                stored.size()
+                                    / 2
+                            ]))
+                        } else if their_summary.as_ref() == PROBE_FAILS_ONCE
+                            && !probe_failed.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            Err(crate::contract::ExecutorError::other(
+                                crate::contract::ContractQueueFull,
+                            ))
+                        } else {
+                            Ok(freenet_stdlib::prelude::StateDelta::from(Vec::<u8>::new()))
+                        };
+                        ContractHandlerEvent::GetDeltaResponse { key, delta }
+                    }
                     ContractHandlerEvent::GetStateAndSummaryQuery { key } => {
                         ContractHandlerEvent::GetStateAndSummaryResponse {
                             key,
@@ -6185,6 +8935,62 @@ mod tests {
                 }
             }
         });
+
+        OnePeerNode {
+            op_manager,
+            key,
+            target,
+            peer_key,
+            handler,
+            queries,
+            _keep_alive: Box::new((
+                notifications,
+                result_router_rx,
+                wait_for_event,
+                task_monitor,
+            )),
+        }
+    }
+
+    /// One full-state leg for S1 then one for S2 to a peer whose summary was
+    /// never seen, with S2 already stored throughout. Returns every full state
+    /// put on the wire with the summary sent alongside it, the summary cached
+    /// for the peer after each leg, and S1/S2.
+    async fn run_two_full_state_legs(
+        snapshot_ok: bool,
+    ) -> (
+        Vec<(Vec<u8>, Vec<u8>)>,
+        Vec<Option<StateSummary<'static>>>,
+        freenet_stdlib::prelude::WrappedState,
+        freenet_stdlib::prelude::WrappedState,
+    ) {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::UpdateMsg;
+
+        let s1 = WrappedState::new(vec![1u8; 32]);
+        let s2 = WrappedState::new(vec![2u8; 32]);
+
+        // The stored state is S2 throughout: the second write has already
+        // committed when the S1 leg runs.
+        let OnePeerNode {
+            op_manager,
+            key,
+            target,
+            peer_key,
+            handler,
+            _keep_alive,
+            ..
+        } = one_peer_node(
+            &format!("bq-5842-snapshot-{snapshot_ok}"),
+            s2.clone(),
+            snapshot_ok,
+        )
+        .await;
 
         let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
         let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
@@ -6238,7 +9044,7 @@ mod tests {
         }
 
         handler.abort();
-        drop((wait_for_event, task_monitor));
+        drop(_keep_alive);
         (sent, recorded, s1, s2)
     }
 
@@ -6316,5 +9122,2722 @@ mod tests {
             );
         }
         assert_eq!(recorded, vec![None, None], "nothing recorded for the peer");
+    }
+
+    /// #6143 review round 6: a newer leg for a (contract, peer) pair still
+    /// queued replaces the queued one, and the real `enqueue` counts the
+    /// replaced leg as `skip_superseded`, in the per-contract summary and in
+    /// telemetry. Before this the replaced leg recorded nothing, so a burst
+    /// of client updates resolved more legs than could ever end.
+    #[cfg(not(feature = "simulation_tests"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_superseded_queued_leg_is_counted() {
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let node =
+            one_peer_node("bq-6143-superseded", WrappedState::new(vec![3u8; 32]), true).await;
+        let op_manager = &node.op_manager;
+        // No workers started, so every entry stays queued.
+        let queue = super::BroadcastQueue::new();
+        let enqueue = |byte: u8| {
+            queue.enqueue(
+                op_manager,
+                node.key,
+                node.target.clone(),
+                WrappedState::new(vec![byte; 32]),
+                super::no_fanout(),
+            )
+        };
+        let superseded = || {
+            op_manager
+                .update_propagation_stats
+                .events_for_test(node.key.id())
+                .get(Ev::SkipSuperseded)
+        };
+
+        enqueue(4).await;
+        assert_eq!(superseded(), 0, "a first leg replaces nothing");
+        enqueue(5).await;
+        assert_eq!(superseded(), 1, "the queued leg was replaced");
+        enqueue(6).await;
+        assert_eq!(superseded(), 2);
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::SkipSuperseded),
+            2,
+            "telemetry counts what the summary counts"
+        );
+    }
+
+    /// #6143 review round 7: a leg the full queue drops to make room
+    /// (`evict_oldest`) is counted by the real `enqueue` as `skip_evicted`
+    /// against the EVICTED leg's contract, in the per-contract summary and in
+    /// telemetry. A replacement for a queued pair evicts nothing.
+    #[cfg(not(feature = "simulation_tests"))]
+    #[tokio::test(flavor = "current_thread")]
+    // Publishes the process-global broadcast-queue depth gauge; serialized
+    // against `shadow_demand::tests::broadcast_queue_depth_gauge_round_trips`,
+    // which asserts an exact value of it.
+    #[serial_test::serial(broadcast_queue_depth_gauge)]
+    async fn an_evicted_queued_leg_is_counted_against_its_contract() {
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let node = one_peer_node("bq-6143-evicted", WrappedState::new(vec![3u8; 32]), true).await;
+        let op_manager = &node.op_manager;
+        // No workers started, so every entry stays queued; room for one.
+        let queue = super::BroadcastQueue::new().with_max_queue_depth(1);
+        let other = make_contract_key(0x61);
+        let enqueue = |key: ContractKey, byte: u8| {
+            queue.enqueue(
+                op_manager,
+                key,
+                node.target.clone(),
+                WrappedState::new(vec![byte; 32]),
+                super::no_fanout(),
+            )
+        };
+        let evicted = |key: &ContractKey| {
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipEvicted)
+        };
+
+        enqueue(node.key, 4).await;
+        enqueue(node.key, 5).await;
+        assert_eq!(evicted(&node.key), 0, "a replacement evicts nothing");
+        enqueue(other, 6).await;
+        assert_eq!(evicted(&node.key), 1, "the queued leg made room");
+        assert_eq!(evicted(&other), 0, "the newcomer was not evicted");
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::SkipEvicted),
+            1,
+            "telemetry counts what the summary counts"
+        );
+    }
+
+    /// #6143 review round 6: a targeted heal registers its leg
+    /// (`heal_target`) once its peer resolves, so a heal's skip accounts for
+    /// that leg and not for a fan-out's. An unknown peer starts no leg. And
+    /// `handle_sync_state_to_peer` resolves its peer through this, before
+    /// either send path.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resolved_heal_registers_its_leg() {
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let node = one_peer_node("bq-6143-heal-leg", WrappedState::new(vec![3u8; 32]), true).await;
+        let op_manager = &node.op_manager;
+        let heal_legs = || {
+            op_manager
+                .update_propagation_stats
+                .events_for_test(node.key.id())
+                .get(Ev::HealTarget)
+        };
+        let addr = node
+            .target
+            .socket_addr()
+            .expect("premise: the connected peer has an address");
+
+        let resolved = super::resolve_heal_target(op_manager, &node.key, addr);
+        assert_eq!(
+            resolved.map(|t| t.pub_key().clone()),
+            Some(node.target.pub_key().clone()),
+            "the heal goes to the connected peer"
+        );
+        assert_eq!(heal_legs(), 1);
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::HealTarget),
+            1,
+            "telemetry counts what the summary counts"
+        );
+
+        let unknown: std::net::SocketAddr = "203.0.113.9:4000".parse().unwrap();
+        assert!(super::resolve_heal_target(op_manager, &node.key, unknown).is_none());
+        assert_eq!(heal_legs(), 1, "an unresolved heal starts no leg");
+
+        // The heal handler lives on the event loop's state, which no test
+        // builds, so its use of this is pinned by source: comments and
+        // whitespace removed, inside the handler, before the sends.
+        let src = include_str!("p2p_protoc/broadcast.rs");
+        let signature = "\n    pub(super) async fn handle_sync_state_to_peer(";
+        assert_eq!(src.matches(signature).count(), 1, "heal handler signature");
+        let start = src.find(signature).unwrap() + 1;
+        let len = src[start..]
+            .find("\n    }\n")
+            .expect("end of the heal handler");
+        let body: String = src[start..start + len]
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let call = "letSome(target)=super::super::broadcast_queue::resolve_heal_target(\
+                    op_manager,&key,target_addr)else{";
+        let at = body
+            .find(call)
+            .expect("the heal handler resolves its peer here");
+        let first_send = [".enqueue(", "Self::spawn_leg(", "broadcast_to_single_peer("]
+            .iter()
+            .filter_map(|send| body.find(send))
+            .min()
+            .expect("the heal's sends");
+        assert!(at < first_send, "resolve, then send");
+        // At the handler's top level, not inside a block that may never run
+        // (`if false { ... }`): the braces before it leave only the handler's
+        // own open. The body's format strings hold balanced braces only.
+        let depth = body[..at].matches('{').count() - body[..at].matches('}').count();
+        assert_eq!(
+            depth, 1,
+            "the heal handler resolves its peer unconditionally"
+        );
+        assert_eq!(
+            body.matches("get_peer_by_addr(").count(),
+            0,
+            "one resolution"
+        );
+    }
+
+    /// #6143: driving the REAL `broadcast_to_single_peer`, each exit counts
+    /// its own outcome against the contract. A source pin cannot establish
+    /// this: it stays green over a recording call moved into a dead branch.
+    ///
+    /// Sequence against one peer, stored state S throughout:
+    /// 1. no cached summary for the peer: full state sent (`SentFull`), and
+    ///    the delivery caches S's summary for the peer;
+    /// 2. same state again: cached summary byte-equal to ours, so the leg is
+    ///    skipped (`SkipSummaryEqual`) and nothing reaches the bridge;
+    /// 3. a target with no socket address (`SkipNoAddress`);
+    /// 4. the bridge's receiver gone: the send fails (`SendFailed`);
+    /// 5. the contract no longer hosted (`SkipNotHosted`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_broadcast_leg_exit_is_counted_against_its_contract() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let state = WrappedState::new(vec![3u8; 32]);
+        let node = one_peer_node("bq-6143-leg-outcomes", state.clone(), true).await;
+        let op_manager = &node.op_manager;
+        let key = node.key;
+        let fanout: super::FanoutTargets = Arc::new(vec![node.target.pub_key().clone()]);
+        let events = || {
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+        };
+
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+        let leg = |target: crate::ring::PeerKeyLocation| {
+            super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                state.clone(),
+                target,
+                None,
+                fanout.clone(),
+            )
+        };
+
+        // 1. first send: full state.
+        leg(node.target.clone()).await;
+        assert!(bridge_rx.try_recv().is_ok(), "the first leg must send");
+        assert_eq!(events().get(Ev::SentFull), 1, "{:?}", events());
+        assert_eq!(
+            op_manager
+                .interest_manager
+                .get_peer_summary(&key, &node.peer_key),
+            Some(summary_of(state.as_ref())),
+            "precondition for step 2: the delivery cached our summary"
+        );
+
+        // 2. converged by cached summary: skipped, nothing on the bridge.
+        leg(node.target.clone()).await;
+        assert!(
+            bridge_rx.try_recv().is_err(),
+            "a converged peer gets nothing"
+        );
+        assert_eq!(events().get(Ev::SkipSummaryEqual), 1, "{:?}", events());
+        assert_eq!(events().sent(), 1, "the skip must not count as a send");
+
+        // 3. no socket address.
+        leg(crate::ring::PeerKeyLocation::with_unknown_addr(
+            node.target.pub_key().clone(),
+        ))
+        .await;
+        assert_eq!(events().get(Ev::SkipNoAddress), 1, "{:?}", events());
+
+        // 4. bridge closed: a second peer, with no cached summary, gets as
+        //    far as the send, which then fails.
+        drop(bridge_rx);
+        let other_addr: std::net::SocketAddr = "127.0.0.1:47102".parse().unwrap();
+        let other_pub = crate::transport::TransportPublicKey::from_bytes([8u8; 32]);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.6),
+            other_addr,
+            other_pub.clone(),
+            false,
+        ));
+        leg(crate::ring::PeerKeyLocation::new(other_pub, other_addr)).await;
+        assert_eq!(events().get(Ev::SendFailed), 1, "{:?}", events());
+        assert_eq!(events().sent(), 1, "a failed send is not a send");
+
+        // 5. a contract this node does not host: counted against THAT
+        //    contract, not the hosted one.
+        let unhosted = ContractKey::from_id_and_code(
+            ContractInstanceId::new([59u8; 32]),
+            CodeHash::new([42u8; 32]),
+        );
+        super::broadcast_to_single_peer(
+            &bridge,
+            op_manager,
+            unhosted,
+            state.clone(),
+            node.target.clone(),
+            None,
+            fanout.clone(),
+        )
+        .await;
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(unhosted.id())
+                .get(Ev::SkipNotHosted),
+            1
+        );
+        assert_eq!(events().get(Ev::SkipNotHosted), 0);
+
+        // The telemetry window got exactly what the per-contract summary got,
+        // through the same recording call.
+        let unhosted_events = op_manager
+            .update_propagation_stats
+            .events_for_test(unhosted.id());
+        for ev in Ev::ALL {
+            assert_eq!(
+                op_manager.payload_mix.propagation_event_for_test(ev),
+                events().get(ev) + unhosted_events.get(ev),
+                "telemetry disagrees with the summary on {ev:?}"
+            );
+        }
+
+        node.handler.abort();
+    }
+
+    /// Connect one more peer to a `one_peer_node`, with no summary cached for
+    /// it, and return it as a broadcast target.
+    fn add_peer(op_manager: &crate::node::OpManager, n: u8) -> crate::ring::PeerKeyLocation {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 47_200 + u16::from(n)));
+        let public = crate::transport::TransportPublicKey::from_bytes([n; 32]);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(f64::from(n) / 256.0),
+            addr,
+            public.clone(),
+            false,
+        ));
+        crate::ring::PeerKeyLocation::new(public, addr)
+    }
+
+    /// #6143: a leg that sends a delta through the real
+    /// `broadcast_to_single_peer` is counted as `SentDelta`, not `SentFull`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delta_leg_is_counted_as_sent_delta() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::UpdateMsg;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::interest::SummaryPopulationSource;
+
+        let state = WrappedState::new(vec![6u8; 32]);
+        let node = one_peer_node("bq-6143-sent-delta", state.clone(), true).await;
+        let op_manager = &node.op_manager;
+        let key = node.key;
+        op_manager.interest_manager.upsert_peer_summary_from(
+            &key,
+            &node.peer_key,
+            StateSummary::from(DELTA_PEER.to_vec()),
+            SummaryPopulationSource::Delivery,
+        );
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+        super::broadcast_to_single_peer(
+            &bridge,
+            op_manager,
+            key,
+            state.clone(),
+            node.target.clone(),
+            None,
+            Arc::new(vec![node.target.pub_key().clone()]),
+        )
+        .await;
+
+        let Ok(P2pBridgeEvent::Message(_, msg)) = bridge_rx.try_recv() else {
+            panic!("the leg must send a message");
+        };
+        assert!(
+            matches!(
+                *msg,
+                NetMessage::V1(NetMessageV1::Update(
+                    UpdateMsg::BroadcastTo {
+                        payload: DeltaOrFullState::Delta(_),
+                        ..
+                    } | UpdateMsg::BroadcastToV2 {
+                        payload: DeltaOrFullState::Delta(_),
+                        ..
+                    }
+                ))
+            ),
+            "premise: the leg sent a delta: {msg:?}"
+        );
+        let events = op_manager
+            .update_propagation_stats
+            .events_for_test(key.id());
+        assert_eq!(events.get(Ev::SentDelta), 1, "{events:?}");
+        assert_eq!(events.get(Ev::SentFull), 0, "{events:?}");
+        node.handler.abort();
+    }
+
+    /// #6143: a full-state leg sent as a stream, through the real
+    /// `broadcast_to_single_peer`, counts `SentFull` and `WireStream` when
+    /// the stream is dispatched and then its fate from the completion signal;
+    /// a failure of either send counts `SendFailed` and nothing sent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_full_state_stream_leg_counts_its_fate() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Fate {
+            Signal(StreamSendOutcome),
+            /// The completion sender is dropped unsignalled.
+            Unsignalled,
+            /// The metadata message cannot be sent: the bridge is closed.
+            MetadataSendFails,
+            /// The metadata message is accepted and the stream dispatch is
+            /// refused.
+            DispatchFails,
+        }
+
+        let state = WrappedState::new(vec![7u8; 32]);
+        let node = one_peer_node_with("bq-6143-stream-fates", state.clone(), true, Some(8)).await;
+        let op_manager = &node.op_manager;
+        let key = node.key;
+        let events = || {
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+        };
+
+        let cases = [
+            (
+                Fate::Signal(StreamSendOutcome::Delivered),
+                &[
+                    (Ev::SentFull, 1),
+                    (Ev::WireStream, 1),
+                    (Ev::WireStreamDelivered, 1),
+                ][..],
+            ),
+            (
+                Fate::Signal(StreamSendOutcome::Dropped),
+                &[
+                    (Ev::SentFull, 1),
+                    (Ev::WireStream, 1),
+                    (Ev::WireStreamFailed, 1),
+                ][..],
+            ),
+            (
+                Fate::Signal(StreamSendOutcome::EgressAbandoned),
+                &[
+                    (Ev::SentFull, 1),
+                    (Ev::WireStream, 1),
+                    (Ev::WireStreamEgressAbandoned, 1),
+                ][..],
+            ),
+            (
+                Fate::Unsignalled,
+                &[
+                    (Ev::SentFull, 1),
+                    (Ev::WireStream, 1),
+                    (Ev::WireStreamFailed, 1),
+                ][..],
+            ),
+            (Fate::MetadataSendFails, &[(Ev::SendFailed, 1)][..]),
+            (Fate::DispatchFails, &[(Ev::SendFailed, 1)][..]),
+        ];
+        for (n, (fate, want)) in cases.into_iter().enumerate() {
+            let target = add_peer(op_manager, 20 + n as u8);
+            let fanout: super::FanoutTargets = Arc::new(vec![target.pub_key().clone()]);
+            // Capacity 1: the stream dispatch waits behind the metadata
+            // message, so the responder can act between the two.
+            let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(1);
+            let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+            if matches!(fate, Fate::MetadataSendFails) {
+                bridge_rx.close();
+            }
+            let before = events();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                state.clone(),
+                target,
+                None,
+                fanout,
+            );
+            let responder = async {
+                match fate {
+                    Fate::MetadataSendFails => {}
+                    Fate::DispatchFails => {
+                        while bridge_rx.is_empty() {
+                            tokio::task::yield_now().await;
+                        }
+                        // The metadata message is buffered; refuse the rest.
+                        bridge_rx.close();
+                    }
+                    Fate::Signal(_) | Fate::Unsignalled => {
+                        let Some(P2pBridgeEvent::Message(..)) = bridge_rx.recv().await else {
+                            panic!("the metadata message comes first");
+                        };
+                        let Some(P2pBridgeEvent::StreamSend { completion_tx, .. }) =
+                            bridge_rx.recv().await
+                        else {
+                            panic!("then the stream");
+                        };
+                        let completion_tx = completion_tx.expect("the leg waits on its fate");
+                        if let Fate::Signal(outcome) = fate {
+                            let _ignored = completion_tx.send(outcome);
+                        }
+                    }
+                }
+            };
+            tokio::join!(leg, responder);
+            let after = events();
+            for ev in Ev::ALL {
+                let expected = want.iter().find(|(e, _)| *e == ev).map_or(0, |(_, n)| *n);
+                assert_eq!(
+                    after.get(ev) - before.get(ev),
+                    expected,
+                    "{fate:?}: {ev:?} (after {after:?})"
+                );
+            }
+        }
+        node.handler.abort();
+    }
+
+    /// #6143: a fan-out or heal dropped because the event-loop channel is full
+    /// is a whole UPDATE that never leaves this node, and the drop itself logs
+    /// at debug. Driving the real `OpManager::try_notify_node_event` into a
+    /// full channel must count each drop against the contract.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_fanout_or_heal_event_is_counted() {
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::message::NodeEvent;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let state = WrappedState::new(vec![4u8; 32]);
+        let node = one_peer_node("bq-6143-notify-drops", state.clone(), true).await;
+        let op_manager = &node.op_manager;
+        let key = node.key;
+        let peer_addr = node.target.socket_addr().expect("test peer has an address");
+
+        // Nothing drains the channel, so it fills and then refuses.
+        let mut fanout_drops = 0u64;
+        for _ in 0..100_000 {
+            let ev = NodeEvent::BroadcastStateChange {
+                key,
+                new_state: state.clone(),
+                is_retry: false,
+                is_reemit: false,
+            };
+            if op_manager.try_notify_node_event(ev).is_err() {
+                fanout_drops += 1;
+                if fanout_drops == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(fanout_drops, 3, "the channel never filled");
+        let heal = NodeEvent::SyncStateToPeer {
+            key,
+            new_state: state.clone(),
+            target: peer_addr,
+        };
+        assert!(op_manager.try_notify_node_event(heal).is_err());
+
+        let events = op_manager
+            .update_propagation_stats
+            .events_for_test(key.id());
+        assert_eq!(events.get(Ev::FanoutEventDropped), 3, "{events:?}");
+        assert_eq!(events.get(Ev::HealEventDropped), 1, "{events:?}");
+
+        node.handler.abort();
+    }
+
+    /// #6143: the three converged-skips past the byte compare, through the real
+    /// `broadcast_to_single_peer`. A peer whose cached summary differs from
+    /// ours byte-wise is skipped as `SkipCachedConverged` when the shared delta
+    /// cache already holds an empty delta for the pair, and as
+    /// `SkipProbeConverged` when the bounded WASM probe (the stand-in answers
+    /// an empty delta) says so, and as `SkipEmptyDelta` when the probe cannot
+    /// decide and `compute_delta` then returns an empty delta.
+    #[tokio::test(flavor = "current_thread")]
+    async fn semantic_converged_skips_are_counted_by_the_check_that_decided() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::{StateDelta, WrappedState};
+
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::interest::SummaryPopulationSource;
+
+        let state = WrappedState::new(vec![5u8; 32]);
+        let ours = summary_of(state.as_ref());
+        let node = one_peer_node("bq-6143-semantic-skips", state.clone(), true).await;
+        let op_manager = &node.op_manager;
+        let key = node.key;
+        let fanout: super::FanoutTargets = Arc::new(vec![node.target.pub_key().clone()]);
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+        let events = || {
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+        };
+
+        // Cached verdict.
+        let theirs = StateSummary::from(vec![0xEEu8]);
+        assert_ne!(theirs.as_ref(), ours.as_ref());
+        op_manager.interest_manager.upsert_peer_summary_from(
+            &key,
+            &node.peer_key,
+            theirs.clone(),
+            SummaryPopulationSource::Delivery,
+        );
+        op_manager.interest_manager.cache_delta(
+            &key,
+            theirs.as_ref(),
+            ours.as_ref(),
+            StateDelta::from(Vec::<u8>::new()),
+        );
+        super::broadcast_to_single_peer(
+            &bridge,
+            op_manager,
+            key,
+            state.clone(),
+            node.target.clone(),
+            None,
+            fanout.clone(),
+        )
+        .await;
+        assert_eq!(events().get(Ev::SkipCachedConverged), 1, "{:?}", events());
+
+        // Probe verdict: a different summary, nothing cached for it.
+        let other_addr: std::net::SocketAddr = "127.0.0.1:47103".parse().unwrap();
+        let other_pub = crate::transport::TransportPublicKey::from_bytes([9u8; 32]);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.7),
+            other_addr,
+            other_pub.clone(),
+            false,
+        ));
+        op_manager.interest_manager.upsert_peer_summary_from(
+            &key,
+            &PeerKey::from(other_pub.clone()),
+            StateSummary::from(vec![0xDDu8]),
+            SummaryPopulationSource::Delivery,
+        );
+        super::broadcast_to_single_peer(
+            &bridge,
+            op_manager,
+            key,
+            state.clone(),
+            crate::ring::PeerKeyLocation::new(other_pub, other_addr),
+            None,
+            fanout.clone(),
+        )
+        .await;
+        assert_eq!(events().get(Ev::SkipProbeConverged), 1, "{:?}", events());
+
+        // Empty delta from `compute_delta`: the probe failed, so the leg went
+        // on to compute a delta, and the contract said there is nothing to send.
+        let third_addr: std::net::SocketAddr = "127.0.0.1:47104".parse().unwrap();
+        let third_pub = crate::transport::TransportPublicKey::from_bytes([10u8; 32]);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.8),
+            third_addr,
+            third_pub.clone(),
+            false,
+        ));
+        op_manager.interest_manager.upsert_peer_summary_from(
+            &key,
+            &PeerKey::from(third_pub.clone()),
+            StateSummary::from(PROBE_FAILS_ONCE.to_vec()),
+            SummaryPopulationSource::Delivery,
+        );
+        super::broadcast_to_single_peer(
+            &bridge,
+            op_manager,
+            key,
+            state.clone(),
+            crate::ring::PeerKeyLocation::new(third_pub, third_addr),
+            None,
+            fanout.clone(),
+        )
+        .await;
+        assert_eq!(events().get(Ev::SkipEmptyDelta), 1, "{:?}", events());
+
+        assert!(bridge_rx.try_recv().is_err(), "no peer was sent anything");
+        assert_eq!(events().sent(), 0);
+        node.handler.abort();
+    }
+
+    /// A leg the queue put in the small lane, whose stored state has since
+    /// grown past `LARGE_STATE_LANE_THRESHOLD`, must take a large-lane permit
+    /// BEFORE it asks the contract for anything. The summary and delta run
+    /// against the stored state, so a leg that queried first would build a
+    /// state-sized delta under one of the small lane's 12 permits.
+    ///
+    /// Decisive: the large lane is held full, and the stand-in contract counts
+    /// queries. Without the upgrade the leg's first act is a summary query,
+    /// answered at once, so the count is non-zero while the lane is still full.
+    #[cfg(not(feature = "simulation_tests"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_small_lane_leg_waits_for_a_large_permit_before_touching_a_grown_state() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use freenet_stdlib::prelude::WrappedState;
+        use tokio::sync::Semaphore;
+
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+
+        let grown = super::LARGE_STATE_LANE_THRESHOLD;
+        let stored = WrappedState::new(vec![4u8; grown]);
+        let node = one_peer_node("bq-grown-state-lane", stored, true).await;
+        let op_manager = &node.op_manager;
+        // The store's record of the contract: the grown size, as the disk
+        // tracker holds it after the later write.
+        op_manager
+            .ring
+            .seed_disk_tracker_for_test([(node.key, grown as u64)]);
+        assert_eq!(
+            op_manager.ring.committed_state_size(&node.key),
+            Some(grown as u64),
+            "premise: the committed size is visible to the leg"
+        );
+
+        let large_pool = Arc::new(Semaphore::new(1));
+        let lane_full = large_pool.clone().acquire_owned().await.expect("open");
+        let small_pool = Arc::new(Semaphore::new(1));
+        let scheduling = super::QueueScheduling {
+            queued_class: super::QueuedPayloadClass::Small,
+            permit: super::SendLanePermit::new(
+                super::QueuedPayloadClass::Small,
+                small_pool.clone().acquire_owned().await.expect("open"),
+                small_pool.clone(),
+                large_pool.clone(),
+                Arc::new(Semaphore::new(super::MAX_PARKED_LANE_UPGRADES)),
+            ),
+            budget_claim: super::super::broadcast_budget::BudgetClaim::noop_for_test(),
+        };
+
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+        // The state the leg was queued with: small, from before the write.
+        let queued = WrappedState::new(vec![4u8; 1024]);
+        let leg = super::broadcast_to_single_peer(
+            &bridge,
+            op_manager,
+            node.key,
+            queued,
+            node.target.clone(),
+            Some(scheduling),
+            Arc::new(vec![node.target.pub_key().clone()]),
+        );
+        tokio::pin!(leg);
+        tokio::select! {
+            () = &mut leg => panic!("the leg finished while the large lane was full"),
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        assert_eq!(
+            node.queries.load(Ordering::Relaxed),
+            0,
+            "the leg queried the contract before it held a large-lane permit"
+        );
+
+        drop(lane_full);
+        let transport = async {
+            while let Some(event) = bridge_rx.recv().await {
+                if let P2pBridgeEvent::StreamSend { completion_tx, .. } = event {
+                    if let Some(done) = completion_tx {
+                        let _ignored = done.send(StreamSendOutcome::Delivered);
+                    }
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(leg, transport)
+        })
+        .await
+        .expect("the leg completes once the large lane has room");
+        assert!(
+            node.queries.load(Ordering::Relaxed) > 0,
+            "the leg did its work after the wait"
+        );
+        node.handler.abort();
+    }
+
+    /// A leg of a large state whose delta is too large to go inline sends the
+    /// full state by stream, is counted under its own payload arm (not
+    /// `FullNotEfficient`, which means the delta was not smaller than the
+    /// state), and records for the peer the summary of the state it sent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_streamed_large_delta_leg_is_counted_and_records_its_summary() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+
+        use crate::node::network_bridge::broadcast_payload_mix::PayloadArm;
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::BroadcastStreamingPayload;
+        use crate::ring::interest::SummaryPopulationSource;
+
+        let stored = WrappedState::new(vec![8u8; super::LARGE_STATE_LANE_THRESHOLD]);
+        let node = one_peer_node("bq-large-delta-arm", stored.clone(), true).await;
+        let op_manager = &node.op_manager;
+        op_manager.interest_manager.upsert_peer_summary_from(
+            &node.key,
+            &node.peer_key,
+            StateSummary::from(STATE_SIZED_DELTA_PEER.to_vec()),
+            SummaryPopulationSource::Delivery,
+        );
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+        let leg = super::broadcast_to_single_peer(
+            &bridge,
+            op_manager,
+            node.key,
+            stored.clone(),
+            node.target.clone(),
+            None,
+            Arc::new(vec![node.target.pub_key().clone()]),
+        );
+        let transport = async {
+            loop {
+                let Some(event) = bridge_rx.recv().await else {
+                    panic!("the leg never streamed");
+                };
+                if let P2pBridgeEvent::StreamSend {
+                    data,
+                    completion_tx,
+                    ..
+                } = event
+                {
+                    let sent: BroadcastStreamingPayload =
+                        bincode::deserialize(&data).expect("a broadcast stream payload");
+                    if let Some(done) = completion_tx {
+                        let _ignored = done.send(StreamSendOutcome::Delivered);
+                    }
+                    return sent;
+                }
+            }
+        };
+        let ((), sent) = tokio::join!(leg, transport);
+
+        assert!(
+            sent.state_bytes == stored.as_ref(),
+            "the stream carries the stored state"
+        );
+        assert_eq!(
+            sent.sender_summary_bytes,
+            summary_of(stored.as_ref()).as_ref()
+        );
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+            (1, stored.size() as u64),
+            "counted under its own arm"
+        );
+        for arm in [PayloadArm::FullNotEfficient, PayloadArm::Delta] {
+            assert_eq!(op_manager.payload_mix.arm_for_test(arm), (0, 0), "{arm:?}");
+        }
+        assert_eq!(
+            op_manager
+                .interest_manager
+                .get_peer_summary(&node.key, &node.peer_key),
+            Some(summary_of(stored.as_ref())),
+            "the peer is recorded as holding the state it was sent"
+        );
+        node.handler.abort();
+    }
+
+    /// End-to-end wiring of hash-before-stream (`IHAVE`) inside
+    /// `broadcast_to_single_peer` across all four production paths:
+    /// 1. `SkipAlreadyHave`: parks on `upgrade_slots` releasing `large_pool`
+    ///    across the RTT wait, drops `park_slot` on early return, sends nothing,
+    ///    records `PropagationEvent::SkipSummaryEqual`.
+    /// 2. `SkipLogicallyConverged`: drops `park_slot` on early return, sends
+    ///    nothing, records `PropagationEvent::SkipEmptyDelta`.
+    /// 3. `SendInlineDelta`: swaps `LegPayload::FullState` -> `LegPayload::Delta`,
+    ///    sends inline `UpdateMsg::BroadcastTo` (not `StreamSend`), restores a
+    ///    real lane permit and frees `upgrade_slots`, records `PayloadArm::Delta`.
+    /// 4. `try_park_for_offer` returning `None` when `upgrade_slots` is full:
+    ///    skips `OfferState` and falls straight through to `StreamSend`.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "test asserts specific P2pBridgeEvent and UpdateMsg variants"
+    )]
+    async fn broadcast_to_single_peer_hash_before_stream_covers_skip_downgrade_and_park_full() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+        use tokio::sync::Semaphore;
+
+        use crate::message::{NetMessage, NetMessageV1};
+        use crate::node::network_bridge::broadcast_payload_mix::PayloadArm;
+        use crate::node::network_bridge::p2p_protoc::{
+            HASH_BEFORE_STREAM_MIN_VERSION, P2pBridge, P2pBridgeEvent,
+        };
+        use crate::operations::update::UpdateMsg;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::operations::update::stream_offer::OfferDecision;
+        use crate::ring::interest::SummaryMissingReason;
+
+        let stored = WrappedState::new(vec![0x55u8; 80_000]);
+        let node = one_peer_node("bq-ihave-e2e", stored.clone(), true).await;
+        let op_manager = &node.op_manager;
+        let key = node.key;
+        let peer_addr = node.target.socket_addr().expect("peer has socket_addr");
+        let fanout: super::FanoutTargets = Arc::new(vec![node.target.pub_key().clone()]);
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(HASH_BEFORE_STREAM_MIN_VERSION));
+
+        let small_pool = Arc::new(Semaphore::new(2));
+        let large_pool = Arc::new(Semaphore::new(1));
+        let upgrade_slots = Arc::new(Semaphore::new(1));
+        let make_sched = || super::QueueScheduling {
+            queued_class: super::QueuedPayloadClass::Large,
+            permit: super::SendLanePermit::new(
+                super::QueuedPayloadClass::Large,
+                large_pool
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("large permit available"),
+                small_pool.clone(),
+                large_pool.clone(),
+                upgrade_slots.clone(),
+            ),
+            budget_claim: super::super::broadcast_budget::BudgetClaim::noop_for_test(),
+        };
+        let events = || {
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+        };
+
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+
+        // 1. SkipAlreadyHave: OfferState sent while large_pool is released and
+        //    upgrade_slots is held; early return drops park_slot with 0 streams.
+        {
+            let sched = make_sched();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                stored.clone(),
+                node.target.clone(),
+                Some(sched),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev = bridge_rx.recv().await.expect("OfferState event");
+                match ev {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert_eq!(offered_key, key);
+                            assert_eq!(
+                                large_pool.available_permits(),
+                                1,
+                                "large_pool must be released while awaiting OfferResponse"
+                            );
+                            assert_eq!(
+                                upgrade_slots.available_permits(),
+                                0,
+                                "upgrade_slots must be held while awaiting OfferResponse"
+                            );
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::AlreadyHave,
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("SkipAlreadyHave leg completed within timeout");
+            assert!(
+                bridge_rx.try_recv().is_err(),
+                "SkipAlreadyHave must emit no stream or broadcast"
+            );
+            assert_eq!(large_pool.available_permits(), 1);
+            assert_eq!(upgrade_slots.available_permits(), 1);
+            assert_eq!(events().get(Ev::SkipSummaryEqual), 1);
+        }
+
+        // 2. SkipLogicallyConverged: clear cached summary so the leg reaches
+        //    IHAVE, reply WantState with a summary that yields an empty delta.
+        op_manager.interest_manager.clear_peer_summary(
+            &key,
+            &node.peer_key,
+            SummaryMissingReason::ClearedByNoneReport,
+        );
+        {
+            let sched = make_sched();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                stored.clone(),
+                node.target.clone(),
+                Some(sched),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev = bridge_rx.recv().await.expect("OfferState event");
+                match ev {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::WantState {
+                                    receiver_summary: Some(vec![0xCCu8; 32]),
+                                },
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("SkipLogicallyConverged leg completed within timeout");
+            assert!(
+                bridge_rx.try_recv().is_err(),
+                "SkipLogicallyConverged must emit no stream or broadcast"
+            );
+            assert_eq!(large_pool.available_permits(), 1);
+            assert_eq!(upgrade_slots.available_permits(), 1);
+            assert_eq!(events().get(Ev::SkipEmptyDelta), 1);
+        }
+
+        // 3. SendInlineDelta: reply WantState(DELTA_PEER) -> downgrades to
+        //    inline BroadcastTo delta (no StreamSend) and records PayloadArm::Delta.
+        op_manager.interest_manager.clear_peer_summary(
+            &key,
+            &node.peer_key,
+            SummaryMissingReason::ClearedByNoneReport,
+        );
+        {
+            let sched = make_sched();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                stored.clone(),
+                node.target.clone(),
+                Some(sched),
+                fanout.clone(),
+            );
+            let responder = async {
+                // First message: OfferState -> reply WantState(DELTA_PEER).
+                let ev1 = bridge_rx.recv().await.expect("OfferState event");
+                match ev1 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::WantState {
+                                    receiver_summary: Some(DELTA_PEER.to_vec()),
+                                },
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+                // Second message: downgraded inline BroadcastTo / BroadcastToV2
+                // carrying the 2-byte delta [0xD1, 0xD2].
+                let ev2 = bridge_rx.recv().await.expect("inline delta broadcast");
+                match ev2 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastTo {
+                                payload: crate::message::DeltaOrFullState::Delta(delta_bytes),
+                                ..
+                            }
+                            | UpdateMsg::BroadcastToV2 {
+                                payload: crate::message::DeltaOrFullState::Delta(delta_bytes),
+                                ..
+                            },
+                        )) => {
+                            assert_eq!(
+                                delta_bytes.as_slice(),
+                                &[0xD1, 0xD2],
+                                "downgraded inline broadcast must carry the computed delta bytes"
+                            );
+                        }
+                        other => panic!("expected inline BroadcastTo delta, got {other:?}"),
+                    },
+                    other => panic!("expected inline Message, not StreamSend: {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("SendInlineDelta leg completed within timeout");
+            assert!(
+                bridge_rx.try_recv().is_err(),
+                "SendInlineDelta must emit no extra StreamSend after inline delta"
+            );
+            assert_eq!(large_pool.available_permits(), 1);
+            assert_eq!(small_pool.available_permits(), 2);
+            assert_eq!(upgrade_slots.available_permits(), 1);
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta).0,
+                1,
+                "downgraded inline delta must be accounted under PayloadArm::Delta"
+            );
+        }
+
+        // 4. Parking pool saturated (`try_park_for_offer` returns `None`):
+        //    skips OfferState completely and falls straight through to
+        //    BroadcastToStreaming(V2) + StreamSend while keeping large_pool held.
+        op_manager.interest_manager.clear_peer_summary(
+            &key,
+            &node.peer_key,
+            SummaryMissingReason::ClearedByNoneReport,
+        );
+        {
+            let _park_full = upgrade_slots
+                .clone()
+                .try_acquire_owned()
+                .expect("saturate upgrade_slots");
+            let sched = make_sched();
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                stored.clone(),
+                node.target.clone(),
+                Some(sched),
+                fanout.clone(),
+            );
+            let responder = async {
+                // First event must be the streaming announcement (NOT OfferState).
+                let ev1 = bridge_rx
+                    .recv()
+                    .await
+                    .expect("streaming announcement when parking is full");
+                match ev1 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastToStreaming { .. }
+                            | UpdateMsg::BroadcastToStreamingV2 { .. },
+                        )) => {}
+                        other => panic!(
+                            "expected BroadcastToStreaming(V2) without OfferState, got {other:?}"
+                        ),
+                    },
+                    other => panic!("expected Message(BroadcastToStreaming), got {other:?}"),
+                }
+                // Second event must be the StreamSend carrying the full state.
+                let ev2 = bridge_rx
+                    .recv()
+                    .await
+                    .expect("direct StreamSend when parking is full");
+                match ev2 {
+                    P2pBridgeEvent::StreamSend { completion_tx, .. } => {
+                        assert_eq!(
+                            large_pool.available_permits(),
+                            0,
+                            "large_pool must stay held across fallback stream"
+                        );
+                        if let Some(done) = completion_tx {
+                            let _ignored = done.send(StreamSendOutcome::Delivered);
+                        }
+                    }
+                    other => panic!("expected StreamSend after announcement, got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("park-full fallback leg completed within timeout");
+            assert!(
+                bridge_rx.try_recv().is_err(),
+                "no unexpected extra events after fallback stream"
+            );
+            assert_eq!(large_pool.available_permits(), 1);
+        }
+
+        node.handler.abort();
+    }
+
+    /// 8-64 KiB full-state broadcasts to `>= 0.2.168` peers run `OfferState`
+    /// (`IHAVE`) and fall back to **inline** `BroadcastTo`/`BroadcastToV2`
+    /// (never `BroadcastToStreaming`) on `WantState(None)`, while `< 8 KiB`
+    /// full states and pre-`0.2.168` peers skip `OfferState` completely.
+    #[tokio::test]
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "test asserts specific P2pBridgeEvent and UpdateMsg variants"
+    )]
+    async fn broadcast_to_single_peer_offers_8kib_to_64kib_and_skips_below_8kib() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+        use tokio::sync::Semaphore;
+
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::node::network_bridge::p2p_protoc::{
+            HASH_BEFORE_STREAM_MIN_VERSION, P2pBridge, P2pBridgeEvent,
+        };
+        use crate::operations::update::UpdateMsg;
+        use crate::operations::update::stream_offer::OfferDecision;
+        use crate::ring::interest::SummaryMissingReason;
+
+        let medium_state = WrappedState::new(vec![0x66u8; 16_384]);
+        let node = one_peer_node("bq-ihave-medium", medium_state.clone(), true).await;
+        let op_manager = &node.op_manager;
+        let key = node.key;
+        let peer_addr = node.target.socket_addr().expect("peer has socket_addr");
+        let fanout: super::FanoutTargets = Arc::new(vec![node.target.pub_key().clone()]);
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(peer_addr, Some(HASH_BEFORE_STREAM_MIN_VERSION));
+
+        let small_pool = Arc::new(Semaphore::new(2));
+        let large_pool = Arc::new(Semaphore::new(1));
+        let upgrade_slots = Arc::new(Semaphore::new(1));
+        let make_small_sched = || super::QueueScheduling {
+            queued_class: super::QueuedPayloadClass::Small,
+            permit: super::SendLanePermit::new(
+                super::QueuedPayloadClass::Small,
+                small_pool
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("small permit available"),
+                small_pool.clone(),
+                large_pool.clone(),
+                upgrade_slots.clone(),
+            ),
+            budget_claim: super::super::broadcast_budget::BudgetClaim::noop_for_test(),
+        };
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge = P2pBridge::new_for_test(bridge_tx, op_manager.clone());
+
+        // 1. 16 KiB full state to 0.2.168 peer -> sends OfferState while
+        //    retaining its small_pool permit (without touching upgrade_slots or
+        //    large_pool, even when both are saturated); AlreadyHave skips send.
+        {
+            let _upgrade_full = upgrade_slots
+                .clone()
+                .try_acquire_owned()
+                .expect("saturate upgrade_slots");
+            let _large_full = large_pool
+                .clone()
+                .try_acquire_owned()
+                .expect("saturate large_pool");
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(make_small_sched()),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev = bridge_rx.recv().await.expect("OfferState for 16 KiB state");
+                match ev {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            total_size,
+                            ..
+                        })) => {
+                            assert_eq!(offered_key, key);
+                            assert_eq!(total_size, 16_384);
+                            assert_eq!(
+                                small_pool.available_permits(),
+                                1,
+                                "small-lane 16 KiB offer must retain its small_pool permit"
+                            );
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::AlreadyHave,
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("16 KiB AlreadyHave completed without touching upgrade_slots or large_pool");
+            assert!(bridge_rx.try_recv().is_err());
+            assert_eq!(small_pool.available_permits(), 2);
+        }
+
+        // 2. 16 KiB full state with WantState(None) -> falls back to INLINE BroadcastTo(V2),
+        //    NOT BroadcastToStreaming, and never touches upgrade_slots or large_pool.
+        op_manager.interest_manager.clear_peer_summary(
+            &key,
+            &node.peer_key,
+            SummaryMissingReason::ClearedByNoneReport,
+        );
+        {
+            let _large_full = large_pool
+                .clone()
+                .try_acquire_owned()
+                .expect("saturate large_pool to prove 16 KiB fallback never blocks on it");
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(make_small_sched()),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev1 = bridge_rx.recv().await.expect("OfferState");
+                match ev1 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert_eq!(
+                                upgrade_slots.available_permits(),
+                                1,
+                                "16 KiB small-lane offer must not consume upgrade_slots"
+                            );
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::WantState {
+                                    receiver_summary: None,
+                                },
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+                let ev2 = bridge_rx.recv().await.expect("inline fallback BroadcastTo");
+                match ev2 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastTo {
+                                payload: DeltaOrFullState::FullState(bytes),
+                                ..
+                            }
+                            | UpdateMsg::BroadcastToV2 {
+                                payload: DeltaOrFullState::FullState(bytes),
+                                ..
+                            },
+                        )) => {
+                            assert_eq!(bytes.len(), 16_384);
+                        }
+                        other => panic!("expected inline FullState BroadcastTo(V2), got {other:?}"),
+                    },
+                    other => panic!("expected inline Message, not StreamSend: {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("16 KiB WantState(None) inline fallback completed");
+            assert!(bridge_rx.try_recv().is_err());
+        }
+
+        // 2b. 16 KiB full state with WantState(Some(summary)) -> downgrades to inline delta.
+        op_manager.interest_manager.clear_peer_summary(
+            &key,
+            &node.peer_key,
+            SummaryMissingReason::ClearedByNoneReport,
+        );
+        {
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(make_small_sched()),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev1 = bridge_rx.recv().await.expect("OfferState");
+                match ev1 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                            id,
+                            key: offered_key,
+                            ..
+                        })) => {
+                            assert!(op_manager.stream_offers.resolve_ref(
+                                id,
+                                peer_addr,
+                                offered_key,
+                                &OfferDecision::WantState {
+                                    receiver_summary: Some(DELTA_PEER.to_vec()),
+                                },
+                            ));
+                        }
+                        other => panic!("expected OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected Message(OfferState), got {other:?}"),
+                }
+                let ev2 = bridge_rx.recv().await.expect("downgraded inline delta");
+                match ev2 {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastTo {
+                                payload: DeltaOrFullState::Delta(delta_bytes),
+                                ..
+                            }
+                            | UpdateMsg::BroadcastToV2 {
+                                payload: DeltaOrFullState::Delta(delta_bytes),
+                                ..
+                            },
+                        )) => {
+                            assert_eq!(
+                                delta_bytes.as_slice(),
+                                &[0xD1, 0xD2],
+                                "16 KiB WantState(DELTA_PEER) must downgrade to inline delta"
+                            );
+                        }
+                        other => panic!("expected inline Delta BroadcastTo(V2), got {other:?}"),
+                    },
+                    other => panic!("expected inline delta Message, got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("16 KiB WantState(summary) inline delta downgrade completed");
+            assert!(bridge_rx.try_recv().is_err());
+        }
+
+        // 3. Pre-0.2.168 and unknown-version (None) peers skip OfferState for
+        //    16 KiB full state and send inline directly (fail-closed).
+        for version in [Some((0, 2, 167)), None] {
+            op_manager.interest_manager.clear_peer_summary(
+                &key,
+                &node.peer_key,
+                SummaryMissingReason::ClearedByNoneReport,
+            );
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, version);
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(make_small_sched()),
+                fanout.clone(),
+            );
+            let responder = async {
+                let ev = bridge_rx.recv().await.expect("direct inline BroadcastTo");
+                match ev {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastTo {
+                                payload: DeltaOrFullState::FullState(bytes),
+                                ..
+                            }
+                            | UpdateMsg::BroadcastToV2 {
+                                payload: DeltaOrFullState::FullState(bytes),
+                                ..
+                            },
+                        )) => {
+                            assert_eq!(bytes.len(), 16_384);
+                        }
+                        other => panic!("version {version:?} must skip OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected inline Message, got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("fail-closed direct inline send completed");
+        }
+        node.handler.abort();
+
+        // 4. < 8 KiB full state (4 KiB) to 0.2.168 peer skips OfferState and sends inline.
+        let small_state = WrappedState::new(vec![0x77u8; 4_096]);
+        let small_node = one_peer_node("bq-ihave-small", small_state.clone(), true).await;
+        let sm_peer_addr = small_node
+            .target
+            .socket_addr()
+            .expect("peer has socket_addr");
+        let sm_fanout: super::FanoutTargets = Arc::new(vec![small_node.target.pub_key().clone()]);
+        small_node
+            .op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(sm_peer_addr, Some(HASH_BEFORE_STREAM_MIN_VERSION));
+        let (sm_tx, mut sm_rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let sm_bridge = P2pBridge::new_for_test(sm_tx, small_node.op_manager.clone());
+        {
+            let leg = super::broadcast_to_single_peer(
+                &sm_bridge,
+                &small_node.op_manager,
+                small_node.key,
+                small_state.clone(),
+                small_node.target.clone(),
+                None,
+                sm_fanout,
+            );
+            let responder = async {
+                let ev = sm_rx.recv().await.expect("direct inline BroadcastTo");
+                match ev {
+                    P2pBridgeEvent::Message(_, msg) => match *msg {
+                        NetMessage::V1(NetMessageV1::Update(
+                            UpdateMsg::BroadcastTo {
+                                payload: DeltaOrFullState::FullState(bytes),
+                                ..
+                            }
+                            | UpdateMsg::BroadcastToV2 {
+                                payload: DeltaOrFullState::FullState(bytes),
+                                ..
+                            },
+                        )) => {
+                            assert_eq!(bytes.len(), 4_096);
+                        }
+                        other => panic!("< 8 KiB full state must skip OfferState, got {other:?}"),
+                    },
+                    other => panic!("expected inline Message, got {other:?}"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("< 8 KiB direct inline send completed");
+        }
+        small_node.handler.abort();
+    }
+
+    /// #5057 production wiring test: drive `broadcast_to_single_peer` directly
+    /// with real `BroadcastBudget` claims and verify:
+    /// 1. Inline send debits full wire size (payload + sender_summary_bytes + framing).
+    /// 2. Streaming send debits `stream_bytes` on transport handoff BEFORE completion resolves.
+    /// 3. Send failure drops the claim undebited and releases `in_flight`.
+    #[cfg(not(feature = "simulation_tests"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn broadcast_to_single_peer_budget_claim_wiring() {
+        use std::sync::Arc;
+
+        use freenet_stdlib::prelude::WrappedState;
+        use tokio::sync::{Notify, Semaphore};
+
+        use super::super::broadcast_budget::{BroadcastBudget, BudgetDecision};
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+
+        let make_scheduling =
+            |lane: super::QueuedPayloadClass,
+             claim: super::super::broadcast_budget::BudgetClaim| {
+                let small_pool = Arc::new(Semaphore::new(4));
+                let large_pool = Arc::new(Semaphore::new(2));
+                let permit = match lane {
+                    super::QueuedPayloadClass::Small => {
+                        small_pool.clone().try_acquire_owned().unwrap()
+                    }
+                    super::QueuedPayloadClass::Large => {
+                        large_pool.clone().try_acquire_owned().unwrap()
+                    }
+                };
+                super::QueueScheduling {
+                    queued_class: lane,
+                    permit: super::SendLanePermit::new(
+                        lane,
+                        permit,
+                        small_pool,
+                        large_pool,
+                        Arc::new(Semaphore::new(super::MAX_PARKED_LANE_UPGRADES)),
+                    ),
+                    budget_claim: claim,
+                }
+            };
+
+        // 1. Inline path: debits full serialized wire size (> payload_size because
+        //    it includes sender_summary_bytes + framing).
+        let inline_state = WrappedState::new(vec![0x33u8; 2_048]);
+        let inline_node = one_peer_node("bq-5057-inline", inline_state.clone(), true).await;
+        let clock1 = crate::util::time_source::SharedMockTimeSource::new();
+        let budget1 = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock1),
+            4096.0,
+            100_000.0,
+        ));
+        let (ns, nl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let claim1 = match budget1.try_acquire(inline_node.key.id(), 2_048, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("inline claim must be ready")
+            }
+        };
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge1 = P2pBridge::new_for_test(tx1, inline_node.op_manager.clone());
+        let fanout1: super::FanoutTargets = Arc::new(vec![inline_node.target.pub_key().clone()]);
+        let leg1 = super::broadcast_to_single_peer(
+            &bridge1,
+            &inline_node.op_manager,
+            inline_node.key,
+            inline_state.clone(),
+            inline_node.target.clone(),
+            Some(make_scheduling(super::QueuedPayloadClass::Small, claim1)),
+            fanout1,
+        );
+        let wire_len_rx = async {
+            match rx1.recv().await.expect("inline message") {
+                P2pBridgeEvent::Message(_, msg) => {
+                    bincode::serialized_size(&*msg).unwrap() as usize
+                }
+                other @ P2pBridgeEvent::NodeAction(_)
+                | other @ P2pBridgeEvent::StreamSend { .. }
+                | other @ P2pBridgeEvent::PipeStream { .. } => {
+                    panic!("expected inline Message, got {other:?}")
+                }
+            }
+        };
+        let ((), expected_wire_bytes) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(leg1, wire_len_rx)
+        })
+        .await
+        .expect("inline leg completed");
+        assert!(
+            expected_wire_bytes > 2_048,
+            "inline wire message must include summary + framing beyond raw 2048 B payload"
+        );
+        let rem1 = budget1.tokens_for_test(inline_node.key.id()).unwrap();
+        assert_eq!(
+            rem1,
+            100_000.0 - expected_wire_bytes as f64,
+            "inline send must debit exact serialized wire size including summary"
+        );
+        inline_node.handler.abort();
+
+        // 2. Streaming path: debits `stream_bytes` on transport handoff BEFORE
+        //    stream completion resolves.
+        let large_size = super::LARGE_STATE_LANE_THRESHOLD;
+        let stream_state = WrappedState::new(vec![0x44u8; large_size]);
+        let stream_node = one_peer_node("bq-5057-stream", stream_state.clone(), true).await;
+        let clock2 = crate::util::time_source::SharedMockTimeSource::new();
+        let budget2 = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock2),
+            4096.0,
+            1_000_000.0,
+        ));
+        let claim2 = match budget2.try_acquire(stream_node.key.id(), large_size, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("stream claim must be ready")
+            }
+        };
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+        let bridge2 = P2pBridge::new_for_test(tx2, stream_node.op_manager.clone());
+        let fanout2: super::FanoutTargets = Arc::new(vec![stream_node.target.pub_key().clone()]);
+        let leg2 = super::broadcast_to_single_peer(
+            &bridge2,
+            &stream_node.op_manager,
+            stream_node.key,
+            stream_state.clone(),
+            stream_node.target.clone(),
+            Some(make_scheduling(super::QueuedPayloadClass::Large, claim2)),
+            fanout2,
+        );
+        let budget2_check = Arc::clone(&budget2);
+        let stream_key_id = *stream_node.key.id();
+        let responder2 = async {
+            let mut stream_payload_len = 0usize;
+            while let Some(ev) = rx2.recv().await {
+                if let P2pBridgeEvent::StreamSend {
+                    data,
+                    completion_tx,
+                    ..
+                } = ev
+                {
+                    stream_payload_len = data.len();
+                    // Yield so `broadcast_to_single_peer` reaches `commit_wire_bytes`
+                    // while paused on `completion_rx`!
+                    tokio::task::yield_now().await;
+                    let tokens_before_delivery =
+                        budget2_check.tokens_for_test(&stream_key_id).unwrap();
+                    assert_eq!(
+                        tokens_before_delivery,
+                        1_000_000.0 - stream_payload_len as f64,
+                        "streaming send must commit wire bytes at handoff before delivery resolves"
+                    );
+                    if let Some(done) = completion_tx {
+                        let _ignored = done.send(StreamSendOutcome::Delivered);
+                    }
+                    break;
+                }
+            }
+            assert!(stream_payload_len >= large_size);
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(leg2, responder2)
+        })
+        .await
+        .expect("streaming leg completed");
+        stream_node.handler.abort();
+
+        // 3. Send error path (dropped bridge receiver): claim drops undebited
+        //    (0 bytes charged) and releases `in_flight`.
+        let err_state = WrappedState::new(vec![0x55u8; 1_024]);
+        let err_node = one_peer_node("bq-5057-err", err_state.clone(), true).await;
+        let clock3 = crate::util::time_source::SharedMockTimeSource::new();
+        let budget3 = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock3),
+            4096.0,
+            10_000.0,
+        ));
+        let claim3 = match budget3.try_acquire(err_node.key.id(), 1_024, &ns, &nl) {
+            BudgetDecision::Ready(c) => c,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("error-path claim must be ready")
+            }
+        };
+        let (tx3, rx3) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(1);
+        drop(rx3); // Force bridge.send to fail!
+        let bridge3 = P2pBridge::new_for_test(tx3, err_node.op_manager.clone());
+        let fanout3: super::FanoutTargets = Arc::new(vec![err_node.target.pub_key().clone()]);
+        super::broadcast_to_single_peer(
+            &bridge3,
+            &err_node.op_manager,
+            err_node.key,
+            err_state,
+            err_node.target.clone(),
+            Some(make_scheduling(super::QueuedPayloadClass::Small, claim3)),
+            fanout3,
+        )
+        .await;
+        assert_eq!(
+            budget3.tokens_for_test(err_node.key.id()),
+            Some(10_000.0),
+            "failed send must drop BudgetClaim undebited (0 bytes charged)"
+        );
+        // Verify in_flight was released (even a large-estimated next leg is Ready, not Serialized).
+        assert!(matches!(
+            budget3.try_acquire(err_node.key.id(), 20_000, &ns, &nl),
+            BudgetDecision::Ready(_)
+        ));
+        err_node.handler.abort();
+    }
+
+    /// Version-gated streamed large broadcast deltas (`BroadcastToDeltaStreaming`):
+    /// 1. Post-floor (`STREAM_DELTA_MIN_VERSION`) peer with a 128 KiB delta on
+    ///    a 4 MiB state streams the 128 KiB delta via `BroadcastToDeltaStreaming`
+    ///    with a non-empty `covered` target list, counts `PayloadArm::Delta` +
+    ///    `SentDelta` + `WireStream`, caches the sender summary on delivery,
+    ///    and records `delta_incompat`.
+    /// 2. Pre-floor (`0.2.170`) peer with the same 128 KiB delta falls back to
+    ///    `BroadcastToStreamingV2` carrying the full 4 MiB state
+    ///    (`PayloadArm::FullLargeDeltaStreamed` + `SentFull`).
+    /// 3. Post-floor peer whose delta is `>= state.len()` falls back to
+    ///    `BroadcastToStreamingV2` (`PayloadArm::FullNotEfficient`).
+    /// 4. Post-floor peer whose delta on a 4 MiB state is `>= state.len() / 2`
+    ///    (2 MiB < 4 MiB) falls back to `BroadcastToStreamingV2`
+    ///    (`PayloadArm::FullLargeDeltaStreamed`) to preserve `lane_bound()`.
+    /// 5. Smaller state (`512 KiB < 4 MiB`) with 128 KiB delta:
+    ///    (a) post-floor with real `QueueScheduling` upgrades Small -> Large
+    ///        permit, streams `BroadcastToDeltaStreaming`, and debits
+    ///        `BroadcastBudget` by `stream_bytes`;
+    ///    (b) pre-floor (`0.2.170`) stays inline `BroadcastToV2`;
+    ///    (c) post-floor with `delta >= state` falls back to
+    ///        `BroadcastToStreamingV2` (`PayloadArm::FullNotEfficient`).
+    /// 6. Dropped streamed delta (`StreamSendOutcome::Dropped`) does NOT cache
+    ///    the sender summary or credit `PayloadArm::Delta`, while keeping
+    ///    dispatch-time `delta_incompat` attribution.
+    /// 7. Mid-leg version downgrade while waiting on a lane permit fails closed
+    ///    with zero wire messages and zero budget debit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn broadcast_to_single_peer_streams_large_delta_to_capable_peer_and_falls_back_pre_floor()
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use freenet_stdlib::prelude::WrappedState;
+        use tokio::sync::{Notify, Semaphore};
+
+        use crate::message::{DeltaOrFullState, NetMessage, NetMessageV1};
+        use crate::node::STREAM_DELTA_MIN_VERSION;
+        use crate::node::network_bridge::broadcast_budget::BudgetDecision;
+        use crate::node::network_bridge::broadcast_payload_mix::PayloadArm;
+        use crate::node::network_bridge::p2p_protoc::{P2pBridge, P2pBridgeEvent};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::operations::update::stream_offer::OfferDecision;
+        use crate::operations::update::{BroadcastStreamingPayload, UpdateMsg};
+        use crate::ring::interest::SummaryPopulationSource;
+
+        let stored = WrappedState::new(vec![0x5Au8; super::LARGE_STATE_LANE_THRESHOLD]);
+
+        // 1. Post-floor peer: 128 KiB delta on 4 MiB state -> BroadcastToDeltaStreaming
+        //    with non-empty `covered`, summary cached on delivery, and delta_incompat.
+        {
+            let node = one_peer_node("bq-stream-delta-post", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            let other_peer_pub = crate::transport::TransportPublicKey::from_bytes([8u8; 32]);
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone(), other_peer_pub.clone()]),
+            );
+            let responder = async {
+                let mut saw_delta_header = false;
+                let mut stream_bytes = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToDeltaStreaming {
+                                    id, key, covered, ..
+                                },
+                            )) => {
+                                assert_eq!(key, node.key);
+                                assert!(
+                                    !covered.is_empty(),
+                                    "multi-peer fanout must attach non-empty covered list"
+                                );
+                                let resolved = covered.resolve(&id, [&other_peer_pub].into_iter());
+                                assert!(
+                                    resolved.contains(&PeerKey::from(other_peer_pub.clone())),
+                                    "covered list must resolve sibling fanout peer"
+                                );
+                                saw_delta_header = true;
+                            }
+                            other => {
+                                panic!("expected BroadcastToDeltaStreaming header, got {other:?}")
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend {
+                            data,
+                            completion_tx,
+                            ..
+                        } => {
+                            stream_bytes = data.to_vec();
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_delta_header, "must emit BroadcastToDeltaStreaming");
+                let decoded: BroadcastStreamingPayload =
+                    bincode::deserialize(&stream_bytes).expect("decode streamed delta payload");
+                assert_eq!(decoded.state_bytes.len(), 128 * 1024);
+                assert!(decoded.state_bytes.iter().all(|&b| b == 0xD2));
+                assert_eq!(
+                    decoded.sender_summary_bytes,
+                    summary_of(stored.as_ref()).as_ref()
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("post-floor streamed delta completed");
+
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta),
+                (1, (128 * 1024) as u64)
+            );
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+                (0, 0)
+            );
+            assert_eq!(
+                op_manager
+                    .interest_manager
+                    .get_peer_summary(&node.key, &node.peer_key),
+                Some(summary_of(stored.as_ref())),
+                "delivered streamed delta must cache sender summary for the peer"
+            );
+            let evs = op_manager
+                .update_propagation_stats
+                .events_for_test(node.key.id());
+            assert_eq!(evs.get(Ev::SentDelta), 1);
+            assert_eq!(evs.get(Ev::SentFull), 0);
+            assert_eq!(evs.get(Ev::WireStream), 1);
+            assert!(
+                op_manager
+                    .ring
+                    .delta_incompat
+                    .note_resync_request(*node.key.id(), peer_addr),
+                "delivered streamed delta must record delta_incompat attribution"
+            );
+            node.handler.abort();
+        }
+
+        // 2. Pre-floor (0.2.170) peer: same 128 KiB delta falls back to BroadcastToStreamingV2.
+        {
+            let node = one_peer_node("bq-stream-delta-pre", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some((0, 2, 170)));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                let mut saw_full_stream_header = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                id,
+                                key,
+                                ..
+                            })) => {
+                                op_manager.stream_offers.resolve_ref(
+                                    id,
+                                    peer_addr,
+                                    key,
+                                    &OfferDecision::WantState {
+                                        receiver_summary: None,
+                                    },
+                                );
+                            }
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToStreamingV2 { .. },
+                            )) => {
+                                saw_full_stream_header = true;
+                            }
+                            other => {
+                                panic!(
+                                    "pre-floor peer must not receive BroadcastToDeltaStreaming, got {other:?}"
+                                )
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend {
+                            data,
+                            completion_tx,
+                            ..
+                        } => {
+                            let decoded: BroadcastStreamingPayload =
+                                bincode::deserialize(&data).expect("decode full state payload");
+                            assert_eq!(decoded.state_bytes.len(), stored.size());
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_full_stream_header);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("pre-floor fallback completed");
+
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+                (1, stored.size() as u64)
+            );
+            node.handler.abort();
+        }
+
+        // 3. Post-floor peer with oversized delta (delta.len() == state.len()):
+        //    must fall back to FullNotEfficient (never stream a delta >= full state).
+        {
+            let node = one_peer_node("bq-stream-delta-oversized", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(STATE_SIZED_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                let mut saw_full_stream_header = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                id,
+                                key,
+                                ..
+                            })) => {
+                                op_manager.stream_offers.resolve_ref(
+                                    id,
+                                    peer_addr,
+                                    key,
+                                    &OfferDecision::WantState {
+                                        receiver_summary: None,
+                                    },
+                                );
+                            }
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToStreamingV2 { .. },
+                            )) => {
+                                saw_full_stream_header = true;
+                            }
+                            other => {
+                                panic!(
+                                    "oversized delta must fall back to full stream, got {other:?}"
+                                )
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend { completion_tx, .. } => {
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_full_stream_header);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("oversized delta fallback completed");
+
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullNotEfficient),
+                (1, stored.size() as u64)
+            );
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+                (0, 0)
+            );
+            node.handler.abort();
+        }
+
+        // 4. Post-floor peer with delta >= state/2 (< state) on 4 MiB state:
+        //    must fall back to FullLargeDeltaStreamed so 2*delta stays inside lane_bound().
+        {
+            let node = one_peer_node("bq-stream-delta-over-half", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(OVER_HALF_STATE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                let mut saw_full_stream_header = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                id,
+                                key,
+                                ..
+                            })) => {
+                                op_manager.stream_offers.resolve_ref(
+                                    id,
+                                    peer_addr,
+                                    key,
+                                    &OfferDecision::WantState {
+                                        receiver_summary: None,
+                                    },
+                                );
+                            }
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToStreamingV2 { .. },
+                            )) => {
+                                saw_full_stream_header = true;
+                            }
+                            other => {
+                                panic!(
+                                    ">= state/2 delta must fall back to full stream, got {other:?}"
+                                )
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend {
+                            data,
+                            completion_tx,
+                            ..
+                        } => {
+                            let decoded: BroadcastStreamingPayload =
+                                bincode::deserialize(&data).expect("decode full state payload");
+                            assert_eq!(decoded.state_bytes.len(), stored.size());
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_full_stream_header);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("over-half delta fallback completed");
+
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullLargeDeltaStreamed),
+                (1, stored.size() as u64)
+            );
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullNotEfficient),
+                (0, 0)
+            );
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta),
+                (0, 0)
+            );
+            node.handler.abort();
+        }
+
+        // 5. Smaller state (512 KiB < 4 MiB) + 128 KiB delta:
+        //    (a) post-floor with real QueueScheduling upgrades Small -> Large
+        //        permit, streams BroadcastToDeltaStreaming, and debits BroadcastBudget.
+        let medium_state = WrappedState::new(vec![0x5Bu8; 512 * 1024]);
+        {
+            let node = one_peer_node("bq-stream-delta-med-post", medium_state.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let large_pool = Arc::new(Semaphore::new(1));
+            let lane_full = large_pool.clone().acquire_owned().await.expect("open");
+            let small_pool = Arc::new(Semaphore::new(1));
+            let notify_small = Arc::new(Notify::new());
+            let notify_large = Arc::new(Notify::new());
+            let budget_claim = match op_manager.broadcast_budget.try_acquire(
+                node.key.id(),
+                1024,
+                &notify_small,
+                &notify_large,
+            ) {
+                BudgetDecision::Ready(claim) => claim,
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("fresh contract budget must admit first leg")
+                }
+            };
+            let tokens_before = op_manager
+                .broadcast_budget
+                .tokens_for_test(node.key.id())
+                .expect("bucket allocated");
+            let scheduling = super::QueueScheduling {
+                queued_class: super::QueuedPayloadClass::Small,
+                permit: super::SendLanePermit::new(
+                    super::QueuedPayloadClass::Small,
+                    small_pool.clone().acquire_owned().await.expect("open"),
+                    small_pool.clone(),
+                    large_pool.clone(),
+                    Arc::new(Semaphore::new(super::MAX_PARKED_LANE_UPGRADES)),
+                ),
+                budget_claim,
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(scheduling),
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            tokio::pin!(leg);
+            // Leg computes the 128 KiB delta under Small permit, then must park
+            // in `ensure_capacity_for(128 KiB)` until `large_pool` is released.
+            let wait_until_parked_5a = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while node.queries.load(Ordering::Relaxed) < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "leg did not reach summary + delta queries before parking"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            tokio::select! {
+                () = &mut leg => panic!("leg must park while large_pool is held"),
+                _ = rx.recv() => panic!("leg must not emit wire bytes before acquiring large_pool"),
+                () = wait_until_parked_5a => {}
+            }
+            assert!(
+                node.queries.load(Ordering::Relaxed) >= 2,
+                "leg should have run summary + delta queries before parking on large_pool"
+            );
+
+            drop(lane_full);
+            let mut stream_len = 0usize;
+            let responder = async {
+                let mut saw_delta_header = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToDeltaStreaming { .. },
+                            )) => {
+                                saw_delta_header = true;
+                            }
+                            other => {
+                                panic!("expected BroadcastToDeltaStreaming, got {other:?}")
+                            }
+                        },
+                        P2pBridgeEvent::StreamSend {
+                            data,
+                            completion_tx,
+                            ..
+                        } => {
+                            stream_len = data.len();
+                            let decoded: BroadcastStreamingPayload =
+                                bincode::deserialize(&data).expect("decode streamed delta");
+                            assert_eq!(decoded.state_bytes.len(), 128 * 1024);
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_delta_header);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("medium-state post-floor streamed delta completed");
+
+            assert!(stream_len > 128 * 1024);
+            let tokens_after = op_manager
+                .broadcast_budget
+                .tokens_for_test(node.key.id())
+                .expect("bucket exists");
+            let debited = tokens_before - tokens_after;
+            assert!(
+                debited >= (128 * 1024) as f64 * 0.9 && debited <= stream_len as f64 + 1024.0,
+                "BroadcastBudget must debit streamed delta wire bytes: before={tokens_before}, after={tokens_after}, stream_len={stream_len}"
+            );
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta),
+                (1, (128 * 1024) as u64)
+            );
+            node.handler.abort();
+        }
+
+        //    (b) Pre-floor (0.2.170) on 512 KiB state + 128 KiB delta stays inline BroadcastToV2.
+        {
+            let node = one_peer_node("bq-stream-delta-med-pre", medium_state.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some((0, 2, 170)));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                medium_state.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            )
+            .await;
+
+            match rx.try_recv().expect("inline delta message sent") {
+                P2pBridgeEvent::Message(_, msg) => match *msg {
+                    NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
+                        payload: DeltaOrFullState::Delta(bytes),
+                        ..
+                    })) => {
+                        assert_eq!(bytes.len(), 128 * 1024);
+                    }
+                    other => panic!(
+                        "pre-floor <4 MiB state must send inline BroadcastToV2 delta, got {other:?}"
+                    ),
+                },
+                other @ P2pBridgeEvent::NodeAction(_)
+                | other @ P2pBridgeEvent::StreamSend { .. }
+                | other @ P2pBridgeEvent::PipeStream { .. } => {
+                    panic!("expected inline BroadcastToV2, got {other:?}")
+                }
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "inline delta must not open a follow-up stream"
+            );
+            node.handler.abort();
+        }
+
+        //    (c) Post-floor on 512 KiB state + 512 KiB delta (delta >= state) falls back
+        //        to BroadcastToStreamingV2 (`PayloadArm::FullNotEfficient`).
+        {
+            let node = one_peer_node("bq-stream-delta-med-ineff", medium_state.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(STATE_SIZED_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                medium_state.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                let mut saw_full = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        P2pBridgeEvent::Message(_, msg) => match *msg {
+                            NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+                                id,
+                                key,
+                                ..
+                            })) => {
+                                op_manager.stream_offers.resolve_ref(
+                                    id,
+                                    peer_addr,
+                                    key,
+                                    &OfferDecision::WantState {
+                                        receiver_summary: None,
+                                    },
+                                );
+                            }
+                            NetMessage::V1(NetMessageV1::Update(
+                                UpdateMsg::BroadcastToStreamingV2 { .. },
+                            )) => {
+                                saw_full = true;
+                            }
+                            other => panic!("expected BroadcastToStreamingV2, got {other:?}"),
+                        },
+                        P2pBridgeEvent::StreamSend { completion_tx, .. } => {
+                            if let Some(done) = completion_tx {
+                                let _ignored = done.send(StreamSendOutcome::Delivered);
+                            }
+                            break;
+                        }
+                        other @ P2pBridgeEvent::NodeAction(_)
+                        | other @ P2pBridgeEvent::PipeStream { .. } => {
+                            panic!("unexpected bridge event: {other:?}")
+                        }
+                    }
+                }
+                assert!(saw_full);
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("512 KiB state-sized delta fallback completed");
+
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .arm_for_test(PayloadArm::FullNotEfficient),
+                (1, medium_state.size() as u64)
+            );
+            node.handler.abort();
+        }
+
+        // 6. Dropped streamed delta (`StreamSendOutcome::Dropped`):
+        //    must NOT cache sender summary or record PayloadArm::Delta, while
+        //    retaining dispatch-time `delta_incompat` attribution.
+        {
+            let node = one_peer_node("bq-stream-delta-dropped", stored.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                stored.clone(),
+                node.target.clone(),
+                None,
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            let responder = async {
+                while let Some(ev) = rx.recv().await {
+                    if let P2pBridgeEvent::StreamSend { completion_tx, .. } = ev {
+                        if let Some(done) = completion_tx {
+                            let _ignored = done.send(StreamSendOutcome::Dropped);
+                        }
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(leg, responder)
+            })
+            .await
+            .expect("dropped streamed delta completed");
+
+            assert_eq!(
+                op_manager
+                    .interest_manager
+                    .get_peer_summary(&node.key, &node.peer_key),
+                Some(StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec())),
+                "dropped delta stream must NOT overwrite the peer's cached summary"
+            );
+            assert_eq!(
+                op_manager.payload_mix.arm_for_test(PayloadArm::Delta),
+                (0, 0),
+                "dropped delta stream must NOT count as delivered in payload_mix"
+            );
+            assert!(
+                op_manager
+                    .ring
+                    .delta_incompat
+                    .note_resync_request(*node.key.id(), peer_addr),
+                "dispatch-time delta_incompat attribution must still be present"
+            );
+            node.handler.abort();
+        }
+
+        // 7. Mid-leg version downgrade while waiting on large_pool:
+        //    must fail closed with zero wire sends and zero BroadcastBudget debit.
+        {
+            let node = one_peer_node("bq-stream-delta-downgrade", medium_state.clone(), true).await;
+            let op_manager = &node.op_manager;
+            let peer_addr = node.target.socket_addr().expect("peer addr");
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some(STREAM_DELTA_MIN_VERSION));
+            op_manager.interest_manager.upsert_peer_summary_from(
+                &node.key,
+                &node.peer_key,
+                StateSummary::from(LARGE_STREAMABLE_DELTA_PEER.to_vec()),
+                SummaryPopulationSource::Delivery,
+            );
+
+            let large_pool = Arc::new(Semaphore::new(1));
+            let lane_full = large_pool.clone().acquire_owned().await.expect("open");
+            let small_pool = Arc::new(Semaphore::new(1));
+            let notify_small = Arc::new(Notify::new());
+            let notify_large = Arc::new(Notify::new());
+            let budget_claim = match op_manager.broadcast_budget.try_acquire(
+                node.key.id(),
+                1024,
+                &notify_small,
+                &notify_large,
+            ) {
+                BudgetDecision::Ready(claim) => claim,
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("fresh contract budget must admit first leg")
+                }
+            };
+            let tokens_before = op_manager
+                .broadcast_budget
+                .tokens_for_test(node.key.id())
+                .expect("bucket allocated");
+            let scheduling = super::QueueScheduling {
+                queued_class: super::QueuedPayloadClass::Small,
+                permit: super::SendLanePermit::new(
+                    super::QueuedPayloadClass::Small,
+                    small_pool.clone().acquire_owned().await.expect("open"),
+                    small_pool.clone(),
+                    large_pool.clone(),
+                    Arc::new(Semaphore::new(super::MAX_PARKED_LANE_UPGRADES)),
+                ),
+                budget_claim,
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<P2pBridgeEvent>(16);
+            let bridge = P2pBridge::new_for_test(tx, op_manager.clone());
+            let leg = super::broadcast_to_single_peer(
+                &bridge,
+                op_manager,
+                node.key,
+                medium_state.clone(),
+                node.target.clone(),
+                Some(scheduling),
+                Arc::new(vec![node.target.pub_key().clone()]),
+            );
+            tokio::pin!(leg);
+            // Poll deterministically until the leg has sampled the initial
+            // version, run summary + delta queries, and parked on `large_pool`.
+            let wait_until_parked = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while node.queries.load(Ordering::Relaxed) < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "leg did not reach summary + delta queries before parking"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Let the leg advance from delta return into `ensure_capacity_for`.
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            tokio::select! {
+                () = &mut leg => panic!("leg must park while large_pool is held"),
+                () = wait_until_parked => {}
+            }
+
+            // Peer reconnects/downgrades below STREAM_DELTA_MIN_VERSION before
+            // the leg acquires its large-lane permit.
+            op_manager
+                .ring
+                .connection_manager
+                .record_remote_version(peer_addr, Some((0, 2, 170)));
+            drop(lane_full);
+            tokio::time::timeout(Duration::from_secs(10), leg)
+                .await
+                .expect("downgraded leg exits cleanly");
+
+            assert!(
+                rx.try_recv().is_err(),
+                "mid-leg downgrade must fail closed without emitting index 10 or inline delta"
+            );
+            let tokens_after = op_manager
+                .broadcast_budget
+                .tokens_for_test(node.key.id())
+                .expect("bucket exists");
+            assert!(
+                tokens_after >= tokens_before,
+                "fail-closed mid-leg downgrade must not debit BroadcastBudget"
+            );
+            let evs = op_manager
+                .update_propagation_stats
+                .events_for_test(node.key.id());
+            assert_eq!(
+                evs.get(Ev::SendFailed),
+                1,
+                "fail-closed mid-leg downgrade must record PropagationEvent::SendFailed"
+            );
+            node.handler.abort();
+        }
     }
 }

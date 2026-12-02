@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Regenerates the fixtures for crates/core/tests/tls_native_roots.rs:
+# Regenerates the TLS native-root test fixtures (used by
+# crates/core/tests/tls_native_roots.rs, auto_update TLS tests, and
+# playwright/hosted-tls-proxy.mjs):
 #   ca.pem        throwaway CA, installed in the test via SSL_CERT_FILE
 #   leaf.der      server cert for localhost / 127.0.0.1, signed by the CA
 #   leaf.key.der  the server cert's PKCS#8 private key (test-only, not a secret)

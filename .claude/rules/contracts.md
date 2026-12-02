@@ -21,6 +21,69 @@ Engine type alias    → engine.rs          (selected by feature flag)
 **All `wasmtime::` imports MUST stay in `engine/wasmtime_engine.rs`.**
 Other wasm_runtime files use the `Engine` type alias and `WasmEngine` trait.
 
+### Compiling code (`engine/compile_limits.rs`, `engine/compile_verdicts.rs`)
+
+An acceptance rule applies before any compile of contract code, and of delegate
+code on hosted nodes only (`Isolation::coarse_check_applies`; other delegates are
+installed by the node's own client and are not checked). `compile_coalesced` takes binary
+input only (text format is refused as not binary before any conversion), then
+`compile_limits::check_module` validates the module with a `wasmparser` walk that
+also counts size, functions, locals, control frames and their nesting (an
+operator that splits code-generation blocks, such as `table.get` or
+`call_indirect`, counts as a frame), branch edges, `br_table` targets,
+block-type arity, operand stack height, types, element entries, table entries,
+data segments, and operators, and refuses the module as soon as one counter
+passes its limit.
+
+Operators are weighted by class: a short list of simple operators (constants,
+locals, integer and float arithmetic, comparisons, conversions that cannot trap)
+weighs 1; loads, stores, calls, globals, division, trapping float-to-integer
+conversion and every SIMD operator weigh 96; every other operator, including any
+a later `wasmparser` adds, weighs 2048. The default is the heavy weight, so do
+not "fix" a refusal by adding an operator to a lighter list without measuring it
+(see `operators_have_the_weight_of_their_class`, and `OPERATOR_MODEL_VERSION`,
+which is part of the limits fingerprint). The weighted count is bounded per
+function and per module, and so are its products with frames and with locals.
+
+The scan's `wasmparser` is pinned to the version wasmtime compiles with
+(`scan_and_engine_use_one_wasmparser`). Compiles run on a pool of at most 4
+threads (`compile_threads`), and at most `compile_concurrency()` compiles (a
+quarter of the cores, 1 to 4) run at once.
+
+The limits are a network-wide acceptance rule, not a tuning knob: each sits at
+least 2x above the largest value over deployed modules
+(`engine/reference_shapes.json`, checked by
+`reference_module_shapes_stay_inside_every_limit`), and most at 4x. The numeric
+value of every limit is pinned by `every_limit_has_its_recorded_value`, so a
+node on a build with other limits accepts other code, and a contract already
+hosted can become refused after an upgrade. Raising or lowering one is a
+rolling-upgrade event.
+
+A refusal is remembered per shared backend engine by `CompileVerdictCache` (keyed
+by the code hash, 24 h, time from the node's `TimeSource`, text cut to
+`MAX_DIAGNOSTIC_BYTES`), so repeated requests for the same bytes are answered
+without scanning. Only refusals are remembered: a compile failure that is not a
+property of the bytes is reported (`WasmError::Compile`), never cached, and never
+classified as a bad module. Compile sites call `classify_compile_result`, which
+maps a refusal to the permanent `ContractExecError::InvalidModule`. Nothing yet
+acts on that class: a hosted contract that is refused after an upgrade keeps
+failing its operations (answered from the cache) until demand-ordered eviction
+drops it; a code-validity eviction trigger would be a new hosting mechanism and
+needs its own design against `hosting-invariants.md`.
+
+Compilation is a separate path from the guest calls below: it runs on the
+contract-handling path (a cache miss in `prepare_contract_call` or
+`prepare_delegate_call`; the offload to a blocking thread does not free that
+path, which waits for the result) and is not covered by the guest wall-clock
+backstop. The limits above apply to contract code on every node and to delegate
+code on hosted nodes only (other delegates are not checked). They are a coarse pre-filter and not a cost bound. With
+`compile-isolation` on, a hard-capped worker process (CPU time, memory and wall
+time limits) judges each module before the node compiles it, and that is what
+bounds a module the pre-filter lets through (`compile_worker/caps.rs`).
+
+Adding a limit means adding its field to `ModuleShape`, a case to `limit_cases()`
+and a new entry in `engine/reference_shapes.json` for each reference module.
+
 ### Delegate contract access (`wasm_runtime/native_api.rs`, `delegate_api.rs`)
 
 ```
@@ -61,14 +124,73 @@ delivered only when the manifest lists the kind AND a bound app holds the
 user's Background grant; both are re-checked at delivery
 (contract::delegate_capabilities::delivery_params).
 
-A client may not send host-only inbound messages (Lifecycle, WakeupFired):
-dispatch_delegate_request refuses them before exclusion or queueing.
+A client may send a delegate ONLY InboundDelegateMsg::ApplicationMessage.
+Every other variant (contract notifications and responses, UserResponse,
+DelegateMessage, Lifecycle, WakeupFired) reports something only the node can
+know and carries no origin, so a forged one is indistinguishable from a real
+one. contract::node_only_inbound is an allowlist (a new variant is refused
+until someone decides otherwise), applied at EVERY client entry point:
+dispatch_delegate_request (before exclusion or queueing), and
+Executor::client_delegate_request for local mode (run_local_node,
+Executor::handle_request). Node deliveries build their requests internally and
+never pass those entry points; a new client entry point must call it too. The
+unchecked Executor::delegate_request / delegate_request_as are
+pub(in crate::contract), so code outside `contract` cannot call them directly
+(ContractExecutor::execute_delegate_request is also unchecked and must stay
+reachable only from the loop's chokepoint). Consequence in local mode: there is
+no contract loop, so a delegate's GetContractRequest / RequestUserInput goes
+back to the client, which cannot answer it; such a delegate does not continue.
 
 Grants are per app (the web app's ContractInstanceId, attested only for LOCAL
 connections) and remembered; the prompt is node-authored (PromptAuthor::Node,
 "Freenet asks:") and raised off the contract loop. Unprompted runs
-(InterDelegateDispatch::Suppressed) of delegates that opted in are budgeted;
+(RunTrigger::Unprompted) of delegates that opted in are budgeted;
 delegates without a manifest are untouched.
+
+Inter-delegate messages (SendDelegateMessage) are delivered from EVERY run
+kind, including node-started ones (notifications, lifecycle, wake-ups); Ian,
+2026-11-20. The receiver sees MessageOrigin::Delegate(caller), which the
+runtime attests. The core also sets the delivered DelegateMessage's `sender`
+to the caller. Each receiver decides whom to trust; the core does not
+protect delegates from each other. Background consent is therefore transitive: a
+delegate allowed to run in the background can run any delegate by messaging
+it. A client-driven hop carries the originating connection scope, so an
+off-host client gets no attested origin through it. Hosted nodes start no
+background runs. A hop runs the target's process() (after the target's
+pending lane round-trip, if the lane handed one to the loop); the target's
+own contract requests are not executed. One reply per hop (per message), no
+further chaining: the target's first SendDelegateMessage addressed back to
+the caller is queued and delivered to the caller as an inbound DelegateMessage
+in a later iteration of its own (carried across a park), with `sender` set by
+the core to the target (split_hop_output), so the caller sees
+MessageOrigin::Delegate(target) while handling it (next_call), never the
+run's WebApp or inherited origin. The target's key travels BESIDE the reply
+(PendingReply), never read from the message. A prompt the caller raises
+while handling a reply is shown under the run's own app identity. Every
+other SendDelegateMessage from the target is dropped, counted and logged
+once per iteration, and so is a reply over MAX_HOP_REPLY_BYTES (64 KiB),
+past MAX_HOP_REPLY_BYTES_PER_RUN, beyond what the run's remaining iterations
+can deliver (checked at enqueue, so the queue never outgrows them), still
+waiting when the run ends early, or one the caller fails on (that call's
+context is not persisted; secrets it wrote before failing stay written).
+Every iteration makes ONE executor call (a batch or one reply) and processes
+its output before the next, so a run still makes at most
+MAX_CONTRACT_REQUEST_ITERATIONS calls into the caller and holds at most one
+call's output at a time. The batch goes first, so replies wait while the
+caller's own request chain keeps its batch non-empty; a caller that never
+stops issuing requests never receives them, and they are counted as dropped
+at the cap. The reply never runs the target again; hops the
+caller makes while handling it count against its own cap. From a background run the target's other output is dropped
+(counted, one info! per hop), never merged into the caller's output, which
+would fan it out to the caller's apps under the caller's name. A background run
+attempts at most MAX_UNPROMPTED_HOPS_PER_RUN (16) hops, manifest or not;
+refusals are counted and logged once per iteration. Hop time (including a
+target lane round-trip the hop runs first) is charged to the caller's duty
+budget only for a budgeted (manifest) caller; a manifest-less caller is
+bounded by the cap alone, and the target is never charged. Self-hops are
+refused for every run kind, counted and logged once per iteration.
+Do not reintroduce suppression for background runs (it was the
+GHSA-824h-7x5x-wfmf "scope-laundering guard").
 
 Wake-ups (#3972): WakeupFired (tag 9) goes only to a delegate whose manifest
 declares `wakeups = [tag = secs]`, under the same two conditions, re-checked at
@@ -133,17 +255,29 @@ migration is done.
 
 ### WASM Call Modes
 
-All three guest entry points share ONE body, `call_typed_blocking` in
-`engine/wasmtime_engine.rs`. Delegates ran "sync, on the calling thread" until
-#5480; they no longer do, and nothing should reintroduce a per-entry-point copy.
+All guest entry points, including the allocator export and instance setup
+(module start function and `__frnt_set_id`), run under the wall-clock backstop
+and panic capture: on a blocking-pool thread (a plain thread on a
+`current_thread` runtime), with a host-side panic returned as an `Err`. The
+typed calls share ONE body, `call_typed_blocking` in
+`engine/wasmtime_engine.rs`; instance setup runs as one job of its own, whose
+wall-clock bound allows each of its two entries its own budget. Nothing should
+reintroduce a per-entry-point copy or an inline guest call.
 
 ```
 call_3i64()               — delegates
 call_2i64_blocking()      — contracts
 call_3i64_blocking()      — contracts
-        ↓ all three
-call_typed_blocking()     — spawn_blocking + wall-clock backstop + panic capture
+initiate_buffer()         — allocator export, contracts and delegates
+        ↓ all four
+call_typed_blocking()     — execute_wasm_blocking
+
+create_instance()         — module start function + __frnt_set_id
+        ↓ one job
+execute_wasm_blocking_within() — wall-clock backstop + panic capture
 ```
+
+`call_void` is the one inline entry left, and only a test calls it.
 
 Two consequences for anything touching the delegate path:
 
@@ -154,16 +288,10 @@ Two consequences for anything touching the delegate path:
   different facts (`native_api::LIVE_DELEGATE_GUESTS`).
 - **During `process()`, delegate host functions run on a blocking-pool thread**,
   so they find their env through a thread-local installed on THAT thread by
-  `GuestDelegateInstance`, not on the caller's.
-
-  Scope that to `process()` and no further. Buffer setup and instantiation —
-  `initiate_buffer`, `call_void`, `instantiate_and_init` — still enter the guest
-  with `block_on_async(func.call_async(...))` INLINE on the calling thread, with
-  no `execute_wasm_blocking` and no `GuestDelegateInstance`. That is why
-  `exec_inbound_with_env` still sets `CURRENT_DELEGATE_INSTANCE` on the calling
-  thread at all, as `DelegateEnvGuard`'s rustdoc explains. "Nothing
-  delegate-related runs on the calling thread" is false and would produce a wrong
-  call about exactly those paths.
+  `GuestDelegateInstance`, not on the caller's. The allocator export gets no
+  `GuestDelegateInstance` (it is called with `delegate_instance: None`), so a
+  delegate's allocator cannot reach the delegate host functions. It has no use
+  for them.
 
 The pins `every_guest_entry_is_preceded_by_arm_epoch_deadline` and
 `blocking_paths_arm_epoch_inside_the_closure` enforce the single-body structure.
@@ -200,19 +328,25 @@ Host functions (callable from WASM):
 
 CRITICAL — Memory pointer refresh (#3248):
   Every func_wrap / func_wrap_async registration in wasmtime_engine.rs
-  MUST call refresh_mem_addr_from_caller(&mut caller, id) BEFORE
+  MUST call refresh_mem_addr_from_caller(&mut caller) BEFORE
   delegating to native_api. WASM memory.grow can relocate linear memory,
   invalidating the cached base pointer in MEM_ADDR. Without the refresh,
   host functions use a stale pointer and read/write garbage data.
 
-  For functions that take an explicit `id` parameter, pass it directly.
-  For delegate functions that use thread-local state, read the instance
-  ID from CURRENT_DELEGATE_INSTANCE.
+CRITICAL — The instance is the CALLER, never a guest argument:
+  MEM_ADDR, CONTRACT_IO and DELEGATE_ENV are process-global maps keyed by
+  instance id. A host function resolves its instance from
+  HostState::calling_instance, which arm_epoch_deadline records at every
+  guest entry; refresh_mem_addr_from_caller returns it. The id parameter
+  that some host functions still take is part of the guest ABI and is
+  IGNORED (`_guest_id`). Never key a lookup by a guest-supplied id.
+  Delegate functions go through delegate_caller(&mut caller), which also
+  refuses a CURRENT_DELEGATE_INSTANCE that is not the calling instance.
 
 Pattern (registration in wasmtime_engine.rs):
   linker.func_wrap("namespace", "name",
-      |mut caller: Caller<'_, HostState>, id: i64, ptr: i64, len: i32| {
-          refresh_mem_addr_from_caller(&mut caller, id);
+      |mut caller: Caller<'_, HostState>, _guest_id: i64, ptr: i64, len: i32| {
+          let id = refresh_mem_addr_from_caller(&mut caller);
           native_api::module::host_function(id, ptr, len)
       },
   )
@@ -261,6 +395,38 @@ If validation fails:
   → Do NOT store invalid state
 ```
 
+### WHEN a contract declares `__frnt__update_validates`
+
+```
+Contract exports may include the optional function
+`__frnt__update_validates` with type `() -> i32`. The node never calls it;
+the export (name and type) is the declaration, read from the compiled
+module's export table. A missing export, or one of another type, means the
+contract does not opt in and the rules above apply unchanged.
+
+The contract promises: update_state returns Err unless its output would pass
+its own validate_state, and it treats every UpdateData variant, including a
+full State, as untrusted input.
+
+For an opting-in contract, and only for a key that already has a stored state:
+  - the incoming full state is not validated before update_state
+  - the result of update_state is not validated again
+  - incoming bytes equal to the stored bytes are NoChange without validation
+  - an update_state error on a full state is returned as is (no
+    validate_state of the stored state, no replacement with the incoming state)
+
+Before honouring the declaration for a key, the node validates that key's
+stored state once per (key, stored-state hash) per process
+(StoredStateVerified, shared by the pool). The check runs with no related
+contracts. If it does not return Valid, the full validation path applies for
+that call, including the corrupted-state replacement. The check assumes the
+contract's validate_state depends only on the state and parameters. The state
+that update_state merges into must hash to the verified hash; otherwise the
+full path applies.
+
+A fresh store (no stored state for the key) is always validated in full.
+```
+
 ### WHEN merging states
 
 ```
@@ -303,14 +469,32 @@ State merging rules:
     bytes, as the verifier does, so a contract whose encoding depends on
     argument order and that also fails strict associativity can be flagged
     for byte order alone. Violators get flagged in
-    `Ring::broken_invariants`; while flagged, this node suppresses commit,
-    outbound `BroadcastStateChange` (including the retry/stash/flush
-    re-emissions through `handle_broadcast_state_change`), AND full-state
-    egress (`ResyncResponse`, `SyncStateToPeer` heal). The flag is
-    TTL-bounded (`BROKEN_INVARIANT_TTL`, swept by the Ring reaper) so a
-    false positive self-heals instead of bricking the contract forever; a
+    `Ring::broken_invariants`. Since #6190 the flag is DIAGNOSTIC ONLY (INFO
+    log, `freenet.contract.broken_invariant.detections` counter,
+    `broken_invariant_flagged` telemetry event): it must not gate a commit,
+    a broadcast or an egress path, and a source pin
+    (`broken_flag_gates_no_commit_broadcast_or_egress`) fails if one comes
+    back. The load a non-settling merge causes is bounded instead, for every
+    contract alike, by the per-contract merge budget on the broadcast receive
+    path (`ring::contract_merge_budget`). The flag is TTL-bounded
+    (`BROKEN_INVARIANT_TTL`, swept by the Ring reaper), which now bounds how
+    often a contract is re-probed and re-reported; a
     genuine violation is re-detected after expiry (deterministically by the
-    identical-input probe when the echo re-pushes). There is deliberately NO
+    identical-input probe when the echo re-pushes a payload this node has not
+    already recorded as merged). A re-push of a payload the node already
+    merged is skipped before the executor by the applied-payload record
+    (`ring::applied_payloads`, for up to 15 minutes after it was recorded),
+    so it no longer reaches either probe. In the common case the stored state
+    came from a changing merge of the same full-state payload, which recorded
+    it, so the next identical re-push is skipped before the probe. The
+    identical-input probe still runs only when the stored state arrived by a
+    path that does not record (initial install, corrupted-state recovery) or
+    by a different payload with the same bytes; otherwise, for 15 minutes the
+    skip replaces it. When the record's precondition holds and when it does
+    not is in that module's "Precondition" section. For a
+    contract that replays a fixed set of payloads, that skip is a defence
+    alongside the merge budget: such contracts are flagged less often, and a lower
+    broken-flag count does NOT mean fewer broken contracts. There is deliberately NO
     automatic escalation to the contract ban list: a durable ban needs an
     aging/recovery story first (see PR #4902 review). Residual
     false-negative: a content change that coincidentally preserves the
@@ -321,19 +505,29 @@ State merging rules:
     (CmRDT-style "increment by X" deltas legitimately violate it) or
     `UpdateData::RelatedState` (a cross-contract hint, not a CRDT op).
 
-    **Contested as of RFC #5320.** That delta exemption is a live
-    disagreement, not settled fact. The RFC requires delta idempotence on
-    the grounds that Freenet delivery is at-least-once with no dedup for
-    delta redelivery, so an "increment by X" delta silently double-applies
-    when redelivered — which makes it unsafe under this transport whatever
-    its standing as a CRDT in the abstract. Issue #4320 §1 makes the same
-    argument independently. The offline verifier
-    (`crate::conformance::ConformanceProperty::DeltaIdempotence`) therefore
-    checks deltas, but reports them at `Severity::Diagnostic` so the check
-    can never justify removing a contract while the question is open.
-    Whether any deployed contract actually relies on the unsafe pattern is
-    empirical and unanswered; `fdev verify-merge` against deployed WASM is
-    how it gets answered. Do not treat either side as decided until it is.
+    **Settled: deltas must be idempotent.** Ian ruled on 2026-11-06
+    (recorded in https://github.com/freenet/freenet-core/issues/5906#issuecomment-6677346389).
+    Freenet delivery is at-least-once, so an "increment by X" delta that
+    double-applies when redelivered is a contract bug under this transport,
+    whatever its standing as a CRDT in the abstract (the RFC #5320 position;
+    issue #4320 §1 makes the same argument). The runtime probe above still
+    exempts deltas: it is a storm detector for full-state merges, not the
+    statement of the law. The offline verifier
+    (`crate::conformance::ConformanceProperty::DeltaIdempotence`) checks
+    deltas and reports them at `Severity::Diagnostic`. That severity is not
+    a judgment that non-idempotent deltas are acceptable; it stays because
+    nodes act on no conformance verdict (next paragraph).
+
+    **Nodes do not remove contracts for breaking a merge law.** Removal was
+    the RFC #5320 plan and is superseded:
+    https://github.com/freenet/freenet-core/issues/5906#issuecomment-6677346389.
+    Verifier, `fdev verify-merge` and shadow-mode results are diagnostics
+    recorded locally. Instead, nodes decline work a contract with a lawful
+    merge never needs: a payload already merged into the node's current
+    state is not merged again (`ring::applied_payloads`). The removal
+    code was deleted. `conformance::policy::FindingClass` still separates
+    persistent findings from report-only ones for the shadow counts and
+    `fdev`'s evidence files; it decides nothing on the network.
   - Invalid merges should return error, not panic
 ```
 
@@ -463,6 +657,28 @@ MUST:
     parked by `deferral_id`), and the resume re-reads CURRENT state, so
     concurrent same-key deferrals reconcile via the contract's CRDT merge
     exactly as two concurrent same-key UPDATEs would — no lost update.
+
+  * RELAYED PUT vs RELAYED UPDATE needing related state. Both fetch only
+    what THIS node resolves (its store, or its own sub-op GET) and neither
+    applies a peer-supplied related map to validation. They differ in
+    shape: a relayed UPDATE defers on the node's own fetch and applies the
+    result in place (`refuse_related_deferral == false`), because it has no
+    downstream forward to protect and a contract already hosted here. A
+    relayed PUT refuses the deferral (`PutOrigin::RelayedPutStore`): the
+    hop skips its first store and forwards at once, keeping only the key;
+    after the downstream reports success it starts one ordinary GET of the
+    contract (`RelayPutTerminusStore::get_after_success`). At the chain's
+    end, and wherever such a hop would answer as the storer (a lost
+    forward, an overloaded or wrong-key next hop), it fetches and stores
+    synchronously before answering, and answers a retryable cause if it
+    cannot. Every
+    related-contract fetch for other work, deferral or hop, draws on one
+    node-wide cap (`contract/related_fetch.rs`): a per-source share
+    (IPv4 address / IPv6 /64) for fetches caused by a peer's PUT, a
+    reserve (`LOCAL_RESERVE`) only the node's own client's PUT/UPDATE may
+    use, one GET per related id shared by concurrent callers, and a slot
+    held until its GET ends. A deferral does not know which peer caused it,
+    so it counts as unattributed unless the event ran on the client lane.
 ```
 
 ### WHEN a contract's validate_state returns RequestRelated
@@ -471,17 +687,31 @@ MUST:
 The fetch_related_for_validation helper handles this:
   1. Reject empty request, self-reference, >10 contracts
   2. Dedup requested IDs
-  3. Try local lookup first (lookup_key + state_store.get); on
+  3. Try the local store first (lookup_key + state_store.get); on
      miss, escalate via fetch_related_via_network → start_sub_op_get
      when op_manager is wired (production Executor<Runtime>).
      op_manager == None paths (mock executors, local-only test
      harnesses) surface MissingRelated synchronously as before.
+     In network mode, caller-supplied related states are never used
+     for validation, whether they came from a peer or from this node's
+     own client: the first validate_state call sees an empty map, and
+     the states for the second call come only from the local store or
+     this node's own fetch (`resolve_related_verified`). A fetched
+     state is a store re-read: the sub-op GET stores the contract
+     before it answers, and an id absent from the store after a
+     successful fetch is MissingRelated. (OperationMode::Local, the
+     `fetch_related_for_validation_network` helper in contract_ops.rs,
+     has no peers and still validates with the map its caller passes.)
   4. Re-call validate_state with populated RelatedContracts
   5. If second call returns RequestRelated → error (depth>1)
 
-This helper is used in:
+The network-mode helper is used in:
   - bridged_upsert_contract_state (new PUT validation)
   - bridged_upsert_contract_state (post-merge validation)
+  - replay_queued_ops (queued UPDATEs replayed after initialization;
+    deferring mode, so related state not held locally drops the
+    operation with a warning)
+and the Local-mode helper (`fetch_related_for_validation_network`) in:
   - perform_contract_put (existing contract merge validation)
   - get_updated_state (post-update validation)
   - verify_and_store_contract (depth=1 simplified)
@@ -494,6 +724,14 @@ appends RelatedState entries to the update slice, and re-attempts
 the merge. Depth-1 limit applies to both branches (a second
 RequestRelated/requires after the retry is rejected). See
 PR #4006 / #4008 / freenet/mail#80.
+
+Corrupted-state recovery (a failed merge of a full incoming state) replaces
+the stored state only on a definite verdict from `classify_local_for_recovery`:
+`Invalid` (including a guest-side `validate_state` error on the stored bytes).
+Related state for that check is resolved from the local store only and never
+fetched. An unresolved `RequestRelated`, a malformed request, a depth>1 request,
+or a host timeout / scheduler overload is `Unknown`, and the merge error is
+returned without replacing anything.
 ```
 
 ### Abuse prevention

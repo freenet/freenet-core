@@ -6,6 +6,7 @@ use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use crate::util::tests::get_temp_dir;
@@ -42,11 +43,24 @@ mod delegate2_messages {
         IncrementCounter,
         HasSecret(Vec<u8>),
         GetNonExistentSecret(Vec<u8>),
-        StoreSecret { key: Vec<u8>, value: Vec<u8> },
+        StoreSecret {
+            key: Vec<u8>,
+            value: Vec<u8>,
+        },
         RemoveSecret(Vec<u8>),
         WriteLargeContext(usize),
-        StoreLargeSecret { key: Vec<u8>, size: usize },
-        ReadWriteRead { key: Vec<u8>, value: Vec<u8> },
+        StoreLargeSecret {
+            key: Vec<u8>,
+            size: usize,
+        },
+        ReadWriteRead {
+            key: Vec<u8>,
+            value: Vec<u8>,
+        },
+        ReadThenRemove {
+            read_key: Vec<u8>,
+            remove_key: Vec<u8>,
+        },
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -1372,9 +1386,8 @@ async fn test_context_oversize_is_dropped_not_crashed() -> Result<(), Box<dyn st
     let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
     let _app = ContractInstanceId::try_from(contract.key.to_string()).unwrap();
 
-    // Write past MAX_SIZE — `ctx.write` host fn has no size cap of its
-    // own, so the WASM call itself succeeds even though the bytes won't
-    // fit in `DelegateContext`.
+    // Write past MAX_SIZE: `ctx.write` rejects lengths >= MAX_SIZE with
+    // `ERR_CONTEXT_TOO_LARGE` without mutating or persisting the context.
     let oversize = freenet_stdlib::prelude::DelegateContext::MAX_SIZE + 1024;
     let payload = bincode::serialize(&InboundAppMessage::WriteLargeContext(oversize))?;
     let outbound = runtime.inbound_app_message(
@@ -1429,6 +1442,100 @@ async fn test_context_oversize_is_dropped_not_crashed() -> Result<(), Box<dyn st
             );
         }
         other => panic!("Expected ContextData, got {other:?}"),
+    }
+
+    std::mem::drop(temp_dir);
+    Ok(())
+}
+
+/// A delegate that writes an oversize context in message 1 of a multi-message
+/// batch must not panic `DelegateContext::new` when message 2 runs in the same
+/// `inbound_app_message` call.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_context_oversize_in_multi_message_batch_does_not_panic()
+-> Result<(), Box<dyn std::error::Error>> {
+    use delegate2_messages::{InboundAppMessage, OutboundAppMessage};
+
+    let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
+
+    // Boundary check: MAX_SIZE - 1 must persist from message 1 into message 2.
+    let max_valid = freenet_stdlib::prelude::DelegateContext::MAX_SIZE - 1;
+    let write_ok = bincode::serialize(&InboundAppMessage::WriteLargeContext(max_valid))?;
+    let read_ok = bincode::serialize(&InboundAppMessage::ReadContext)?;
+    let outbound = runtime.inbound_app_message(
+        delegate.key(),
+        &vec![].into(),
+        None,
+        None,
+        vec![
+            InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(write_ok)),
+            InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(read_ok)),
+        ],
+    )?;
+    assert_eq!(outbound.len(), 2);
+    #[allow(clippy::wildcard_enum_match_arm)]
+    let response: OutboundAppMessage = match &outbound[1] {
+        OutboundDelegateMsg::ApplicationMessage(m) => bincode::deserialize(&m.payload)?,
+        other => panic!("Expected ApplicationMessage, got {other:?}"),
+    };
+    #[allow(clippy::wildcard_enum_match_arm)]
+    match response {
+        OutboundAppMessage::ContextData(data) => {
+            assert_eq!(
+                data.len(),
+                max_valid,
+                "MAX_SIZE - 1 write must persist into message 2"
+            );
+        }
+        other => panic!("Expected ContextData, got {other:?}"),
+    }
+
+    // Clear context before testing oversize rejections.
+    let clear_payload = bincode::serialize(&InboundAppMessage::ClearContext)?;
+    runtime.inbound_app_message(
+        delegate.key(),
+        &vec![].into(),
+        None,
+        None,
+        vec![InboundDelegateMsg::ApplicationMessage(
+            ApplicationMessage::new(clear_payload),
+        )],
+    )?;
+
+    for oversize in [
+        freenet_stdlib::prelude::DelegateContext::MAX_SIZE,
+        freenet_stdlib::prelude::DelegateContext::MAX_SIZE + 1,
+        freenet_stdlib::prelude::DelegateContext::MAX_SIZE + 1024,
+    ] {
+        let write_payload = bincode::serialize(&InboundAppMessage::WriteLargeContext(oversize))?;
+        let read_payload = bincode::serialize(&InboundAppMessage::ReadContext)?;
+        let outbound = runtime.inbound_app_message(
+            delegate.key(),
+            &vec![].into(),
+            None,
+            None,
+            vec![
+                InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(write_payload)),
+                InboundDelegateMsg::ApplicationMessage(ApplicationMessage::new(read_payload)),
+            ],
+        )?;
+        assert_eq!(outbound.len(), 2);
+        #[allow(clippy::wildcard_enum_match_arm)]
+        let response: OutboundAppMessage = match &outbound[1] {
+            OutboundDelegateMsg::ApplicationMessage(m) => bincode::deserialize(&m.payload)?,
+            other => panic!("Expected ApplicationMessage, got {other:?}"),
+        };
+        #[allow(clippy::wildcard_enum_match_arm)]
+        match response {
+            OutboundAppMessage::ContextData(data) => {
+                assert!(
+                    data.is_empty(),
+                    "oversize write of {oversize} bytes must not persist into message 2; got {} bytes",
+                    data.len()
+                );
+            }
+            other => panic!("Expected ContextData, got {other:?}"),
+        }
     }
 
     std::mem::drop(temp_dir);
@@ -1758,6 +1865,10 @@ async fn test_store_and_retrieve_secret() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+// Unix only: it makes the secrets directory unwritable through its mode bits.
+// Windows ignores the read-only attribute on a directory, so the store would
+// still succeed there.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_secret_failure_returns_secret_store_failed()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -2424,6 +2535,244 @@ async fn a_write_invalidates_the_secret_memo_within_one_process_call()
         ),
     }
 
+    Ok(())
+}
+
+/// #5857: a secret read that FAILS (as opposed to finding nothing) must not
+/// reach the guest as absence, because every stdlib guest to date maps any
+/// negative return of `get_secret` to `None` and a delegate acting on `None`
+/// can initialise over real data.
+///
+/// The failure is injected by replacing the secret's blob with a symlink to a
+/// directory, so `fs::read` fails with `EISDIR` (not `NotFound`)
+/// deterministically, including when the suite runs as root, where a
+/// `chmod 000` would not fail. Unix only (symlink creation).
+///
+/// Checked through a real guest, in three parts: the whole call fails (so a
+/// frozen delegate is loud), the write the guest tries after the failed read is
+/// refused (the planted directory survives), and a genuinely absent secret
+/// still reads as absent.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_secret_read_fails_the_call_and_blocks_writes_not_reads_as_absent()
+-> Result<(), Box<dyn std::error::Error>> {
+    use delegate2_messages::{InboundAppMessage, OutboundAppMessage};
+
+    let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
+    let key = b"unreadable".to_vec();
+
+    let send = |runtime: &mut Runtime, msg: &InboundAppMessage| {
+        let payload = bincode::serialize(msg).expect("serialize");
+        runtime.inbound_app_message(
+            delegate.key(),
+            &vec![].into(),
+            None,
+            None,
+            vec![InboundDelegateMsg::ApplicationMessage(
+                ApplicationMessage::new(payload),
+            )],
+        )
+    };
+
+    // Control: a secret that was never written is genuinely absent.
+    let absent = send(
+        &mut runtime,
+        &InboundAppMessage::HasSecret(b"never-written".to_vec()),
+    )?;
+    let payloads = app_payloads(&absent);
+    assert!(
+        matches!(
+            bincode::deserialize::<OutboundAppMessage>(&payloads[0])?,
+            OutboundAppMessage::SecretExists(false)
+        ),
+        "a never-written secret must still read as absent"
+    );
+
+    // Seed it, then make its blob unreadable (but present).
+    send(
+        &mut runtime,
+        &InboundAppMessage::StoreSecret {
+            key: key.clone(),
+            value: b"real data".to_vec(),
+        },
+    )?;
+    let blob = temp_dir
+        .path()
+        .join("secrets")
+        .join(delegate.key().encode())
+        .join(freenet_stdlib::prelude::SecretsId::new(key.clone()).encode());
+    assert!(blob.is_file(), "seeded blob must exist at {blob:?}");
+    // A symlink to a directory: `fs::read` follows it and fails with EISDIR,
+    // but a write would REPLACE the symlink (rename over a plain directory
+    // fails by itself, which would make the write-refusal assertion below
+    // vacuous).
+    let unreadable_target = temp_dir.path().join("unreadable-target");
+    std::fs::create_dir(&unreadable_target)?;
+    std::fs::remove_file(&blob)?;
+    std::os::unix::fs::symlink(&unreadable_target, &blob)?;
+
+    // Read-then-write in one call: the read fails, so the call fails...
+    let res = send(
+        &mut runtime,
+        &InboundAppMessage::ReadWriteRead {
+            key: key.clone(),
+            value: b"overwrite".to_vec(),
+        },
+    );
+    let err = res.expect_err("a failed secret read must fail the whole delegate call");
+    assert!(
+        format!("{err}").contains("secret storage read failed"),
+        "error must say the storage read failed, got: {err}"
+    );
+    // ...and the write the guest attempted afterwards was refused.
+    assert!(
+        blob.symlink_metadata()?.file_type().is_symlink(),
+        "the write after a failed read must be refused, not replace the blob"
+    );
+
+    // has_secret must not answer "no" for a read that failed.
+    let res = send(&mut runtime, &InboundAppMessage::HasSecret(key.clone()));
+    let err = res.expect_err("has_secret on an unreadable secret must fail the call");
+    assert!(
+        format!("{err}").contains("secret storage read failed"),
+        "has_secret must fail via the poisoned-read error, not return false: {err}"
+    );
+
+    // Poisoning is per invocation: once the blob is readable again the very
+    // next call works normally, and sees the real data, not a stale failure.
+    std::fs::remove_file(&blob)?;
+    send(
+        &mut runtime,
+        &InboundAppMessage::StoreSecret {
+            key: key.clone(),
+            value: b"real data".to_vec(),
+        },
+    )?;
+    let ok = send(&mut runtime, &InboundAppMessage::HasSecret(key.clone()))?;
+    let payloads = app_payloads(&ok);
+    assert!(
+        matches!(
+            bincode::deserialize::<OutboundAppMessage>(&payloads[0])?,
+            OutboundAppMessage::SecretExists(true)
+        ),
+        "the call after a transient failure must work normally"
+    );
+
+    Ok(())
+}
+
+/// #5857: a removal after a failed read in the same call is refused, so a
+/// delegate that took the failed read for absence cannot delete a different
+/// secret on that belief. Guest-driven: the guest reads an unreadable secret,
+/// then removes a healthy one. Fails if the `remove_secret` gate is deleted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_secret_read_blocks_a_later_remove_in_the_same_call()
+-> Result<(), Box<dyn std::error::Error>> {
+    use delegate2_messages::InboundAppMessage;
+
+    let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
+    let send = |runtime: &mut Runtime, msg: &InboundAppMessage| {
+        let payload = bincode::serialize(msg).expect("serialize");
+        runtime.inbound_app_message(
+            delegate.key(),
+            &vec![].into(),
+            None,
+            None,
+            vec![InboundDelegateMsg::ApplicationMessage(
+                ApplicationMessage::new(payload),
+            )],
+        )
+    };
+    let blob_of = |key: &[u8]| {
+        temp_dir
+            .path()
+            .join("secrets")
+            .join(delegate.key().encode())
+            .join(freenet_stdlib::prelude::SecretsId::new(key.to_vec()).encode())
+    };
+
+    let unreadable = b"unreadable".to_vec();
+    let healthy = b"healthy".to_vec();
+    for key in [&unreadable, &healthy] {
+        send(
+            &mut runtime,
+            &InboundAppMessage::StoreSecret {
+                key: key.clone(),
+                value: b"real data".to_vec(),
+            },
+        )?;
+    }
+    let target = temp_dir.path().join("unreadable-target");
+    std::fs::create_dir(&target)?;
+    std::fs::remove_file(blob_of(&unreadable))?;
+    std::os::unix::fs::symlink(&target, blob_of(&unreadable))?;
+
+    let res = send(
+        &mut runtime,
+        &InboundAppMessage::ReadThenRemove {
+            read_key: unreadable,
+            remove_key: healthy.clone(),
+        },
+    );
+    assert!(res.is_err(), "the call with a failed read must fail");
+    assert!(
+        blob_of(&healthy).is_file(),
+        "a remove after a failed read must be refused, not delete the secret"
+    );
+    Ok(())
+}
+
+/// #5857 scope boundary, pinned: a blob that reads but does not authenticate
+/// is deterministic corruption or a key mismatch, not a transient I/O failure.
+/// It keeps its historical answer (absent, call succeeds) rather than failing
+/// every call that touches it. Follow-up for refusing writes over it is tracked
+/// in #6323.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_secret_blob_keeps_its_old_answer_and_does_not_poison_the_call()
+-> Result<(), Box<dyn std::error::Error>> {
+    use delegate2_messages::{InboundAppMessage, OutboundAppMessage};
+
+    let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
+    let key = b"corrupt".to_vec();
+    let send = |runtime: &mut Runtime, msg: &InboundAppMessage| {
+        let payload = bincode::serialize(msg).expect("serialize");
+        runtime.inbound_app_message(
+            delegate.key(),
+            &vec![].into(),
+            None,
+            None,
+            vec![InboundDelegateMsg::ApplicationMessage(
+                ApplicationMessage::new(payload),
+            )],
+        )
+    };
+    send(
+        &mut runtime,
+        &InboundAppMessage::StoreSecret {
+            key: key.clone(),
+            value: b"real data".to_vec(),
+        },
+    )?;
+    let blob = temp_dir
+        .path()
+        .join("secrets")
+        .join(delegate.key().encode())
+        .join(freenet_stdlib::prelude::SecretsId::new(key.clone()).encode());
+    let mut bytes = std::fs::read(&blob)?;
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&blob, bytes)?;
+
+    let out = send(&mut runtime, &InboundAppMessage::HasSecret(key))?;
+    let payloads = app_payloads(&out);
+    assert!(
+        matches!(
+            bincode::deserialize::<OutboundAppMessage>(&payloads[0])?,
+            OutboundAppMessage::SecretExists(false)
+        ),
+        "a corrupt blob keeps its historical answer and does not fail the call"
+    );
     Ok(())
 }
 
@@ -4946,12 +5295,16 @@ async fn reentering_an_id_with_a_live_guest_fails_closed_even_with_no_env()
 ///
 /// This pins the fact that makes the #5554 interaction safe, and which nothing
 /// else states. #5554 parks delegates off the serial `contract_handling` loop,
-/// so a delegate's round trip can now span two loop iterations; its own comment
-/// notes that the serial loop was the ONLY thing guaranteeing one `process()`
-/// per delegate. What keeps that sound is ordering: `_guard` is a local of
-/// `exec_inbound_with_env`, so `DELEGATE_ENV` is cleared strictly before the
-/// `Err` reaches `inbound_app_message`, before `DelegateRunOutcome::Failed`, and
-/// therefore before a park can release a queued run for the same delegate.
+/// so a delegate's round trip can now span two loop iterations. When #5554
+/// merged, the serial loop was the only thing guaranteeing one `process()` per
+/// delegate; since the delegate lane (`contract::delegate_lane`) that is held
+/// by the delegate executor's lock (`PooledDelegateRunner`) and `DelegateGate`
+/// between the lane and the loop. What keeps it sound here is ordering:
+/// `_guard` is a local of `exec_inbound_with_env`, so `DELEGATE_ENV` is cleared
+/// strictly before the `Err` reaches `inbound_app_message`, before
+/// `DelegateRunOutcome::Failed`, and therefore before a park can release a
+/// queued run for the same delegate, and before the delegate executor's lock
+/// passes to the next caller (lane or loop).
 ///
 /// That is the placement of one local variable, load-bearing across two merged
 /// changes, and until this test nothing checked it. A `std::mem::forget(_guard)`
@@ -5246,5 +5599,128 @@ async fn runtime_refuses_params_that_do_not_derive_the_key()
             .inbound_app_message(&unknown, &Vec::new().into(), None, None, vec![])?
             .is_empty()
     );
+    Ok(())
+}
+
+/// Drive `Runtime::process_outbound` directly across all six context-mutating
+/// outbound arms (`ContextUpdated` plus the five `processed == true` request
+/// and inter-delegate arms) to pin that every call site enforces
+/// `< DelegateContext::MAX_SIZE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_process_outbound_bounds_context_across_all_six_mutating_arms()
+-> Result<(), Box<dyn std::error::Error>> {
+    use freenet_stdlib::prelude::{
+        ContractCode, ContractContainer, ContractInstanceId, ContractWasmAPIVersion,
+        GetContractRequest, PutContractRequest, RelatedContracts, SubscribeContractRequest,
+        UpdateContractRequest, UpdateData, WrappedContract, WrappedState,
+    };
+    use std::collections::VecDeque;
+
+    let (mut runtime, _temp_dir) = bare_runtime().await;
+    let delegate_key = DelegateKey::new([3u8; 32], CodeHash::new([4u8; 32]));
+    let target = DelegateKey::new([5u8; 32], CodeHash::new([6u8; 32]));
+    let contract_id = ContractInstanceId::new([7u8; 32]);
+    let contract = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+        std::sync::Arc::new(ContractCode::from(b"wasm".to_vec())),
+        Parameters::from(Vec::new()),
+    )));
+    let handle = InstanceHandle { id: 0 };
+    let params: Parameters = Vec::new().into();
+
+    let forge_ctx = |len: usize| -> DelegateContext {
+        let raw = bincode::serialize(&vec![0x77u8; len]).expect("serialize raw vec");
+        bincode::deserialize(&raw).expect("deserialize forged DelegateContext")
+    };
+
+    let build_six = |len: usize| -> Vec<(&'static str, OutboundDelegateMsg)> {
+        let ctx = || forge_ctx(len);
+        let mut dm = DelegateMessage::new(target.clone(), delegate_key.clone(), b"m".to_vec());
+        dm.processed = true;
+        dm.context = ctx();
+        vec![
+            ("ContextUpdated", OutboundDelegateMsg::ContextUpdated(ctx())),
+            (
+                "GetContractRequest(processed)",
+                OutboundDelegateMsg::GetContractRequest(GetContractRequest {
+                    contract_id,
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "PutContractRequest(processed)",
+                OutboundDelegateMsg::PutContractRequest(PutContractRequest {
+                    contract: contract.clone(),
+                    state: WrappedState::new(b"s".to_vec()),
+                    related_contracts: RelatedContracts::default(),
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "UpdateContractRequest(processed)",
+                OutboundDelegateMsg::UpdateContractRequest(UpdateContractRequest {
+                    contract_id,
+                    update: UpdateData::State(freenet_stdlib::prelude::State::from(b"u".to_vec())),
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "SubscribeContractRequest(processed)",
+                OutboundDelegateMsg::SubscribeContractRequest(SubscribeContractRequest {
+                    contract_id,
+                    context: ctx(),
+                    processed: true,
+                }),
+            ),
+            (
+                "SendDelegateMessage(processed)",
+                OutboundDelegateMsg::SendDelegateMessage(dm),
+            ),
+        ]
+    };
+
+    for (name, msg) in build_six(DelegateContext::MAX_SIZE - 1) {
+        let mut outbound = VecDeque::from(vec![msg]);
+        let mut context = b"prior".to_vec();
+        let mut results = Vec::new();
+        runtime.process_outbound(
+            &delegate_key,
+            &handle,
+            0,
+            &params,
+            None,
+            &mut outbound,
+            &mut context,
+            &mut results,
+        )?;
+        assert_eq!(
+            context.len(),
+            DelegateContext::MAX_SIZE - 1,
+            "{name} at MAX_SIZE - 1 must update context"
+        );
+    }
+
+    for (name, msg) in build_six(DelegateContext::MAX_SIZE) {
+        let mut outbound = VecDeque::from(vec![msg]);
+        let mut context = b"prior".to_vec();
+        let mut results = Vec::new();
+        runtime.process_outbound(
+            &delegate_key,
+            &handle,
+            0,
+            &params,
+            None,
+            &mut outbound,
+            &mut context,
+            &mut results,
+        )?;
+        assert!(
+            context.is_empty(),
+            "{name} at MAX_SIZE must clear context instead of storing oversize bytes"
+        );
+    }
+
     Ok(())
 }

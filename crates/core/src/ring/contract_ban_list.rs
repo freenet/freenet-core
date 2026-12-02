@@ -8,9 +8,13 @@
 //!
 //! ## What this rejects
 //!
-//! - `PutMsg::Request` / `PutMsg::RequestStreaming` — refuse to store.
-//! - `GetMsg::Request` — refuse to serve. (No `RequestStreaming`
-//!   variant exists for GET; only responses stream.)
+//! - `PutMsg::Request` / `PutMsg::RequestStreaming` / `PutMsg::RequestCodeHash` /
+//!   `PutMsg::ProbeRequest` / `PutMsg::ProbeReconcile` - refuse to store.
+//! - `GetMsg::Request` - refuse to serve. (No `RequestStreaming`
+//!   variant exists for GET; only responses stream. `GetMsg::FetchCode` carries
+//!   only a `CodeHash` that may be shared across non-banned instances with
+//!   different parameters, so it is not instance-gated and exposes no contract
+//!   state or parameters.)
 //! - `UpdateMsg::*` Request / Broadcast variants — refuse to apply or
 //!   fan out.
 //! - `SubscribeMsg::Request` — refuse to register interest.
@@ -71,7 +75,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use dashmap::DashMap;
 use freenet_stdlib::prelude::ContractInstanceId;
 use tokio::time::Instant;
 
@@ -147,7 +150,7 @@ pub(crate) enum BanOutcome {
 /// dispatch site to drop inbound requests; written by the governance
 /// reaper loop on `BanTriggered` / `BanLifted` transitions.
 pub(crate) struct ContractBanList {
-    entries: DashMap<ContractInstanceId, BanEntry>,
+    entries: crate::util::DecisionDashMap<ContractInstanceId, BanEntry>,
     /// Authoritative size counter for capacity enforcement. Held in
     /// sync with `entries.len()` at every stable point: incremented by
     /// successful new-key inserts in [`Self::ban`], decremented by
@@ -183,7 +186,7 @@ impl ContractBanList {
     /// [`Self::new`] (cap = [`MAX_BANNED_CONTRACTS`]).
     pub fn with_max(time_source: Arc<dyn TimeSource + Send + Sync>, max_banned: usize) -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: Default::default(),
             size: AtomicUsize::new(0),
             max_banned,
             capacity_rejected_total: AtomicU64::new(0),
@@ -1053,13 +1056,18 @@ mod tests {
              start_relay_put (offset {spawn_pos}) so banned requests \
              don't pay the spawn cost"
         );
-        // Both inbound request variants must be matched so a flooder
-        // can't bypass by switching to streaming (mirrors the Phase 2
-        // four-variant pin).
-        for variant in ["PutMsg::Request {", "PutMsg::RequestStreaming {"] {
+        // All inbound PUT request variants must be matched BEFORE the
+        // `contract_ban_list.is_banned` gate so a flooder cannot bypass the
+        // ban list by switching to streaming or code-hash-first PUT.
+        let pre_gate = &block[..gate_pos];
+        for variant in [
+            "PutMsg::Request {",
+            "PutMsg::RequestStreaming {",
+            "PutMsg::RequestCodeHash {",
+        ] {
             assert!(
-                block.contains(variant),
-                "PUT dispatch block is missing wire variant `{variant}`"
+                pre_gate.contains(variant),
+                "PUT ban-list key extraction before is_banned is missing wire variant `{variant}`"
             );
         }
     }
@@ -1101,6 +1109,22 @@ mod tests {
              the rate limiter (offset {rate_limit_pos}) so banned \
              traffic doesn't consume the rate-limit budget"
         );
+        for early_handler in [
+            "handle_inbound_offer_state(",
+            "handle_inbound_lazy_offer_response(",
+            "handle_inbound_broadcast_prune(",
+            "handle_inbound_broadcast_graft(",
+        ] {
+            let pos = block.find(early_handler).unwrap_or_else(|| {
+                panic!("UPDATE dispatch missing early handler `{early_handler}`")
+            });
+            assert!(
+                gate_pos < pos && pos < rate_limit_pos,
+                "early control handler `{early_handler}` (offset {pos}) must run AFTER \
+                 contract_ban_list.is_banned (offset {gate_pos}) and BEFORE \
+                 update_rate_limiter (offset {rate_limit_pos})"
+            );
+        }
         // EVERY UPDATE wire variant must remain matched; if a new one is
         // added it must be gated through both the ban list and the rate
         // limiter, and named here. The list was left at four when #5147
@@ -1121,6 +1145,11 @@ mod tests {
             // but the guard had stopped guarding.
             "UpdateMsg::BroadcastToV2 {",
             "UpdateMsg::BroadcastToStreamingV2 {",
+            "UpdateMsg::OfferState {",
+            "UpdateMsg::OfferResponse {",
+            "UpdateMsg::BroadcastPrune {",
+            "UpdateMsg::BroadcastGraft {",
+            "UpdateMsg::BroadcastToDeltaStreaming {",
         ] {
             assert!(
                 block.contains(variant),

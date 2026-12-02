@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,72 @@ use crate::router::Router;
 use crate::transport::metrics::{TRANSPORT_METRICS, TransportSnapshot};
 
 static NETWORK_STATUS: OnceLock<Arc<RwLock<NetworkStatus>>> = OnceLock::new();
+
+/// The tracker this thread should use: the process-global one, or, in a test
+/// that opened a [`ScopedStatus`], that test's own.
+#[cfg(not(test))]
+fn status_cell() -> Option<Arc<RwLock<NetworkStatus>>> {
+    NETWORK_STATUS.get().cloned()
+}
+
+#[cfg(test)]
+fn status_cell() -> Option<Arc<RwLock<NetworkStatus>>> {
+    match TEST_SCOPE.with(|c| c.borrow().clone()) {
+        Some(scoped) => scoped,
+        None => NETWORK_STATUS.get().cloned(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `None`: no scope, use the global. `Some(None)`: a scope with no `init()`
+    /// yet. `Some(Some(_))`: the scope's own tracker.
+    static TEST_SCOPE: std::cell::RefCell<Option<Option<Arc<RwLock<NetworkStatus>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Gives the calling test thread a private `NetworkStatus`: every function in
+/// this module called on this thread reads and writes it instead of the
+/// process-global tracker, until the guard drops (#6365).
+///
+/// The global is written by any test that drives code reaching
+/// `record_peer_connected`, `init` and the like (ring, connection lifecycle,
+/// node start), and most of those do not hold [`TEST_GLOBAL_STATE_LOCK`], so a
+/// test that needs exact state cannot get it from the lock alone. Only for
+/// tests that stay on one thread: work done on another thread still reaches
+/// the global.
+#[cfg(test)]
+pub(crate) struct ScopedStatus {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl ScopedStatus {
+    pub(crate) fn new() -> Self {
+        TEST_SCOPE.with(|c| *c.borrow_mut() = Some(None));
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedStatus {
+    fn drop(&mut self) {
+        TEST_SCOPE.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// Takes [`TEST_GLOBAL_STATE_LOCK`], recovering from poison. A test that
+/// panics while holding it must fail alone: with `.unwrap()` every later test
+/// failed on the `PoisonError` and one failure read as 25 (#6365).
+#[cfg(test)]
+pub(crate) fn lock_global_state_for_test() -> std::sync::MutexGuard<'static, ()> {
+    TEST_GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 static ROUTER: OnceLock<Arc<parking_lot::RwLock<Router>>> = OnceLock::new();
 
 /// Provider returning the current dashboard view of subscribed contracts.
@@ -102,6 +169,20 @@ pub struct RingStatsSnapshot {
     /// undersized for this node's peer churn, so those senders are not
     /// actually being bounded — the safety valve is firing.
     pub updates_sender_budget_unmetered: u64,
+    /// Total co-host broadcasts dropped because their contract was over this
+    /// node's per-contract merge budget (#6190,
+    /// `ring::contract_merge_budget`). Non-zero means some contract is
+    /// changing faster than any healthy contract measured, typically one whose
+    /// merge never settles.
+    pub updates_merge_budget_dropped: u64,
+    /// Broadcasts admitted WITHOUT a merge-budget check because the budget's
+    /// map was full. Should be zero; non-zero means the map is undersized for
+    /// the number of contracts this node holds.
+    pub updates_merge_budget_unmetered: u64,
+    /// Broken-invariant detections that started, restarted or escalated a
+    /// flag (`ring::broken_invariants`). Diagnostic only since #6190: a flag
+    /// no longer changes how the contract is handled.
+    pub broken_invariant_detections: u64,
     /// Nearest-neighbor ring lattice completeness (the "is greedy routing's base
     /// lattice present" signal). `lattice_has_successor` / `_predecessor` are
     /// whether this peer currently HOLDS (a side is FILLED with) its
@@ -148,6 +229,8 @@ pub(crate) struct OtelStatusScalars {
     /// scalar source rather than a new provider.
     pub bootstrap_transient_registered: u64,
     pub bootstrap_transient_expired: u64,
+    pub bootstrap_transient_source_refusals: u64,
+    pub bootstrap_transient_evictions: u64,
     pub bootstrap_promoted_to_ring: u64,
     pub bootstrap_time_to_min_connections: Option<Duration>,
     /// Time from process start to this node's FIRST ring connection (#5858).
@@ -170,7 +253,7 @@ pub(crate) struct OtelStatusScalars {
 /// into one snapshot, so an unregistered ring provider silently zeroed the
 /// queue metrics too, which do not depend on it at all.
 pub(crate) fn otel_status_scalars() -> Option<OtelStatusScalars> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     // Poison tolerance matches the writers in this module, which already keep
     // going field-by-field. Propagating it instead would make every metric
     // sourced here vanish permanently, silently, for the process's life.
@@ -189,6 +272,8 @@ pub(crate) fn otel_status_scalars() -> Option<OtelStatusScalars> {
         op_stats: status.op_stats.clone(),
         bootstrap_transient_registered: b.transient_registered,
         bootstrap_transient_expired: b.transient_expired,
+        bootstrap_transient_source_refusals: b.transient_source_refusals,
+        bootstrap_transient_evictions: b.transient_evictions,
         bootstrap_promoted_to_ring: b.promoted_to_ring,
         bootstrap_time_to_min_connections: b.time_to_min_connections,
         bootstrap_time_to_first_ring_connection: b.time_to_first_ring_connection,
@@ -250,6 +335,55 @@ pub fn set_governance_provider(provider: GovernanceProvider) {
     *GOVERNANCE_PROVIDER.write() = Some(provider);
 }
 
+/// The auto-update summary the `freenet` binary reads from its state
+/// directory at startup (#5975), sent once to the telemetry collector as the
+/// `auto_update_state` event. The library does not read the updater's files
+/// itself: they belong to the binary.
+static AUTO_UPDATE_STATE: parking_lot::RwLock<Option<serde_json::Value>> =
+    parking_lot::RwLock::new(None);
+
+/// Record this node's auto-update summary for the `auto_update_state`
+/// telemetry event. Call before the node is built; replaces any earlier value.
+/// The state is read once at startup, so a hold set during this run shows in
+/// telemetry only after the next restart.
+pub fn set_auto_update_state(state: serde_json::Value) {
+    *AUTO_UPDATE_STATE.write() = Some(state);
+}
+
+pub(crate) fn auto_update_state() -> Option<serde_json::Value> {
+    AUTO_UPDATE_STATE.read().clone()
+}
+
+/// Set when the node was asked to bound contract compiles with a worker process
+/// but cannot (the startup probe failed): it compiles unchecked, and the status
+/// page and telemetry say so.
+static COMPILE_ISOLATION_DEGRADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_compile_isolation_degraded(degraded: bool) {
+    COMPILE_ISOLATION_DEGRADED.store(degraded, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn compile_isolation_degraded() -> bool {
+    COMPILE_ISOLATION_DEGRADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set while compile isolation is running but compiles are being refused
+/// transiently for want of memory headroom under the service limit. Distinct from
+/// [`COMPILE_ISOLATION_DEGRADED`]: nothing is compiled unchecked.
+static COMPILE_ISOLATION_REFUSING_FOR_MEMORY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_compile_isolation_refusing_for_memory(refusing: bool) {
+    COMPILE_ISOLATION_REFUSING_FOR_MEMORY.store(refusing, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn compile_isolation_refusing_for_memory() -> bool {
+    COMPILE_ISOLATION_REFUSING_FOR_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static RING_STATS_PROVIDER: parking_lot::RwLock<Option<RingStatsProvider>> =
     parking_lot::RwLock::new(None);
 
@@ -279,6 +413,42 @@ static BAN_LIST_PROVIDER: parking_lot::RwLock<Option<BanListProvider>> =
 /// harnesses can re-wire to the current node.
 pub fn set_ban_list_provider(provider: BanListProvider) {
     *BAN_LIST_PROVIDER.write() = Some(provider);
+}
+
+/// Snapshot of the live upload cap configuration for the local dashboard (#6375).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BandwidthControlSnapshot {
+    /// Active upload cap in bytes/sec, or `None` when unlimited.
+    pub upload_cap_bytes_per_sec: Option<u64>,
+    /// Recommended minimum cap in bytes/sec for this node's `max_connections`.
+    pub recommended_min_bytes_per_sec: usize,
+    /// True when the node has a live bandwidth controller wired.
+    pub configurable: bool,
+}
+
+/// Closure returning the live upload cap state for the dashboard.
+pub type BandwidthControlProvider =
+    std::sync::Arc<dyn Fn() -> BandwidthControlSnapshot + Send + Sync>;
+
+static BANDWIDTH_CONTROL_PROVIDER: parking_lot::RwLock<Option<BandwidthControlProvider>> =
+    parking_lot::RwLock::new(None);
+
+/// Register the dashboard's live upload cap data source (#6375).
+pub fn set_bandwidth_control_provider(provider: BandwidthControlProvider) {
+    *BANDWIDTH_CONTROL_PROVIDER.write() = Some(provider);
+}
+
+/// Closure returning the persisted daily/monthly transfer totals for the dashboard.
+pub type TransferTotalsProvider = std::sync::Arc<
+    dyn Fn() -> crate::transport::transfer_totals::TransferTotalsSnapshot + Send + Sync,
+>;
+
+static TRANSFER_TOTALS_PROVIDER: parking_lot::RwLock<Option<TransferTotalsProvider>> =
+    parking_lot::RwLock::new(None);
+
+/// Register the dashboard's daily/monthly transfer totals data source (#6375).
+pub fn set_transfer_totals_provider(provider: TransferTotalsProvider) {
+    *TRANSFER_TOTALS_PROVIDER.write() = Some(provider);
 }
 
 static HOSTING_PROVIDER: parking_lot::RwLock<Option<HostingProvider>> =
@@ -407,7 +577,7 @@ pub struct NetworkStatus {
 }
 
 /// Bootstrap-acceptance-churn counters (issue #4787): a restarted node's
-/// connection to a gateway lingers as transient, its tracking entry expires,
+/// connection to a gateway lingers as transient, its TTL elapses,
 /// and (if the onward CONNECT never promotes it) the underlying transport is
 /// later reaped as a zombie by a separate, uninstrumented sweep — cycling the
 /// joiner through repeated reconnects before it acquires real peers. These
@@ -422,9 +592,9 @@ pub struct NetworkStatus {
 /// signature reported in the issue.
 ///
 /// They are still not a clean partition of `transient_registered`: the #3113
-/// recovery path (a slow CONNECT that completes after the tracking entry's
-/// TTL already expired, `handle_connect_peer`) increments BOTH
-/// `transient_expired` (the tracking entry lapsed) AND `promoted_to_ring` (it
+/// recovery path (a slow CONNECT that completes after the transient TTL
+/// elapsed, `handle_connect_peer`) increments BOTH
+/// `transient_expired` (the TTL elapsed unpromoted) AND `promoted_to_ring` (it
 /// promoted anyway) for the SAME connection. So `transient_expired +
 /// promoted_to_ring` can exceed `transient_registered`, and a connection that
 /// recovers this way is indistinguishable in these counters from one that is
@@ -508,7 +678,15 @@ pub struct BootstrapChurnStats {
     /// and a re-registration of an already-tracked address (nothing new
     /// inserted) do not inflate it.
     pub transient_registered: u64,
+    /// Transient registrations whose TTL elapsed before the connection was
+    /// promoted, whether it was still open then or had already closed.
     pub transient_expired: u64,
+    /// Transient registrations refused because the address's source (IPv4
+    /// address or IPv6 /64) already held its share of the budget.
+    pub transient_source_refusals: u64,
+    /// Unpromoted connections closed to admit a newcomer at the transient
+    /// budget.
+    pub transient_evictions: u64,
     /// Counts promotions the ring actually accepted — both promotion call
     /// sites gate on `Ring::add_connection`'s reported `added`, so a
     /// cap-rejected promotion attempt is not counted as a promotion.
@@ -743,6 +921,23 @@ pub struct HostingRetractionStats {
     /// means evicted contracts stay advertised for up to one heartbeat interval.
     pub dropped: u64,
 }
+
+/// Delegate lane (`contract::delegate_lane`) and inter-delegate delivery
+/// counters. Each is a client-visible loss that is otherwise only a log line:
+/// a request the lane refused (its intake was full), a delegate run that
+/// panicked on the lane (caught; the lane carries on), the lane task itself
+/// dying (every later request falls back to the loop for the rest of the
+/// process), and an inter-delegate message the hop dropped because its
+/// target was mid-round-trip. Monotonic
+/// lifetime totals; the collector differences them. Plain atomics rather
+/// than fields under the `NETWORK_STATUS` lock: they are bumped once per
+/// refused request, i.e. at flood rate, and must not take a global write lock
+/// each time. Process-global, so in-process multi-node simulations share them
+/// (they are telemetry only).
+static DELEGATE_LANE_REFUSED: AtomicU64 = AtomicU64::new(0);
+static DELEGATE_LANE_PANICS: AtomicU64 = AtomicU64::new(0);
+static DELEGATE_LANE_DEATHS: AtomicU64 = AtomicU64::new(0);
+static INTER_DELEGATE_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Streamed-transfer (> 64 KB `streaming_threshold`) abort counters, aggregated
 /// per-node so the large-contract failure class (~50% of large fetches were
@@ -1009,6 +1204,11 @@ pub fn init(listening_port: u16, gateway_addrs: HashSet<SocketAddr>, version: St
         reconcile_shadow_host_formation: ReconcileShadowStats::default(),
         bootstrap_churn_stats: BootstrapChurnStats::default(),
     };
+    #[cfg(test)]
+    if TEST_SCOPE.with(|c| c.borrow().is_some()) {
+        TEST_SCOPE.with(|c| *c.borrow_mut() = Some(Some(Arc::new(RwLock::new(status)))));
+        return;
+    }
     match NETWORK_STATUS.get() {
         // Already initialized: overwrite the existing tracker in place so
         // repeated `init()` calls are idempotent-overwrite rather than no-ops.
@@ -1035,15 +1235,15 @@ pub fn init(listening_port: u16, gateway_addrs: HashSet<SocketAddr>, version: St
 
 /// Check if an address is a known gateway.
 pub fn is_known_gateway(addr: &SocketAddr) -> bool {
-    NETWORK_STATUS
-        .get()
-        .and_then(|s| s.read().ok())
-        .is_some_and(|s| s.gateway_addresses.contains(addr))
+    status_cell().is_some_and(|s| {
+        s.read()
+            .is_ok_and(|status| status.gateway_addresses.contains(addr))
+    })
 }
 
 /// Record a gateway connection failure with a classified reason.
 pub fn record_gateway_failure(address: SocketAddr, reason: FailureReason) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.connection_attempts = s.connection_attempts.saturating_add(1);
             // Track NAT failures
@@ -1092,7 +1292,7 @@ pub fn record_peer_connected(
     location: Option<f64>,
     peer_key_location: Option<PeerKeyLocation>,
 ) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             // Remove any existing entry for this address
             s.connected_peers.retain(|p| p.address != addr);
@@ -1112,7 +1312,7 @@ pub fn record_peer_connected(
 
 /// Record a peer disconnection.
 pub fn record_peer_disconnected(addr: SocketAddr) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.connected_peers.retain(|p| p.address != addr);
             s.refresh_gateway_only_since(Instant::now());
@@ -1187,7 +1387,7 @@ pub fn record_peer_disconnected(addr: SocketAddr) {
 /// Audit: `grep -rn "record_op_result" crates/core/src/operations/`
 /// must show coverage for every op type with a driver.
 pub fn record_op_result(op_type: OpType, success: bool) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             let counter = match op_type {
                 OpType::Get => &mut s.op_stats.gets,
@@ -1229,7 +1429,7 @@ pub fn record_op_result(op_type: OpType, success: bool) {
 /// *requests* toward the key (`relayed_op_stats`) and deliberately does
 /// NOT count broadcast fan-out.
 pub fn record_update_received() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.op_stats.updates_received = s.op_stats.updates_received.saturating_add(1);
         }
@@ -1245,7 +1445,7 @@ pub fn record_update_received() {
 /// call so the two can never drift relative to each other (see
 /// `.claude/rules/bug-prevention-patterns.md`: manually-mirrored counters).
 pub fn record_put_bytes(case: PutProbeCase, bytes: u64) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             let counter = match case {
                 PutProbeCase::NewContract => &mut s.op_stats.put_probe_new_contract,
@@ -1261,7 +1461,7 @@ pub fn record_put_bytes(case: PutProbeCase, bytes: u64) {
 /// (hosting redesign piece C). One increment per terminus, regardless of
 /// how many advertised hosts it then tries.
 pub fn record_terminal_consult_attempt() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.terminal_consult_stats.attempts = s.terminal_consult_stats.attempts.saturating_add(1);
         }
@@ -1270,7 +1470,7 @@ pub fn record_terminal_consult_attempt() {
 
 /// Record that a consult found at least one advertised host to forward to.
 pub fn record_terminal_consult_hit() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.terminal_consult_stats.hits = s.terminal_consult_stats.hits.saturating_add(1);
         }
@@ -1279,7 +1479,7 @@ pub fn record_terminal_consult_hit() {
 
 /// Record that a consult forward resolved the request to Found/Subscribed.
 pub fn record_terminal_consult_resolved_found() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.terminal_consult_stats.resolved_found =
                 s.terminal_consult_stats.resolved_found.saturating_add(1);
@@ -1289,7 +1489,7 @@ pub fn record_terminal_consult_resolved_found() {
 
 /// Record that a consult ran but the request still ended NotFound.
 pub fn record_terminal_consult_still_not_found() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.terminal_consult_stats.still_not_found =
                 s.terminal_consult_stats.still_not_found.saturating_add(1);
@@ -1307,7 +1507,7 @@ pub fn record_terminal_consult_still_not_found() {
 /// production findability baseline (dead-end decomposition) is legible in
 /// central telemetry, not just the internal singleton / sim-only metrics.
 pub fn terminal_consult_counts() -> Option<(u64, u64, u64, u64)> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     let c = &s.terminal_consult_stats;
     Some((c.attempts, c.hits, c.resolved_found, c.still_not_found))
@@ -1315,7 +1515,7 @@ pub fn terminal_consult_counts() -> Option<(u64, u64, u64, u64)> {
 
 /// Record one eviction retraction accepted by the node-event channel (#5059).
 pub fn record_hosting_retraction_emitted() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.hosting_retraction_stats.emitted =
                 s.hosting_retraction_stats.emitted.saturating_add(1);
@@ -1327,7 +1527,7 @@ pub fn record_hosting_retraction_emitted() {
 /// interest-heartbeat full-set re-request heals it within one interval; a
 /// sustained rate here means evicted contracts stay advertised that long.
 pub fn record_hosting_retraction_dropped() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.hosting_retraction_stats.dropped =
                 s.hosting_retraction_stats.dropped.saturating_add(1);
@@ -1335,9 +1535,51 @@ pub fn record_hosting_retraction_dropped() {
     }
 }
 
+/// Record one client delegate request the delegate lane refused; returns the
+/// running total.
+pub fn record_delegate_lane_refusal() -> u64 {
+    DELEGATE_LANE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Record one delegate run that panicked on the delegate lane (caught).
+pub fn record_delegate_lane_panic() {
+    DELEGATE_LANE_PANICS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Record the delegate lane task exiting on a panic outside a run.
+pub fn record_delegate_lane_death() {
+    DELEGATE_LANE_DEATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The lane-death total, readable before the singleton is initialized.
+#[cfg(test)]
+pub(crate) fn delegate_lane_deaths_total() -> u64 {
+    DELEGATE_LANE_DEATHS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Record one inter-delegate message dropped because its target was
+/// mid-round-trip.
+pub fn record_inter_delegate_dropped() {
+    INTER_DELEGATE_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `(requests_refused, lane_panics, lane_deaths, inter_delegate_dropped)`
+/// for the snapshot cadence; `None` before the singleton is initialized,
+/// like its siblings.
+pub fn delegate_lane_counts() -> Option<(u64, u64, u64, u64)> {
+    status_cell()?;
+    let load = |c: &AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    Some((
+        load(&DELEGATE_LANE_REFUSED),
+        load(&DELEGATE_LANE_PANICS),
+        load(&DELEGATE_LANE_DEATHS),
+        load(&INTER_DELEGATE_DROPPED),
+    ))
+}
+
 /// `(emitted, dropped)` eviction-retraction totals for the snapshot cadence.
 pub fn hosting_retraction_counts() -> Option<(u64, u64)> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     let c = &s.hosting_retraction_stats;
     Some((c.emitted, c.dropped))
@@ -1375,7 +1617,7 @@ fn bump_stream_frac(stats: &mut StreamAbortStats, received: Option<u32>, total: 
 /// inactivity window. Called from the transport `StreamHandle::assemble` site
 /// (covers both the GET originator and relay receive paths).
 pub fn record_stream_recv_abort_inactivity(received: Option<u32>, total: Option<u32>) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.stream_abort_stats.recv_inactivity =
                 s.stream_abort_stats.recv_inactivity.saturating_add(1);
@@ -1387,7 +1629,7 @@ pub fn record_stream_recv_abort_inactivity(received: Option<u32>, total: Option<
 /// Record a receiver stream-assembly abort: the stream was cancelled or the
 /// connection closed mid-transfer.
 pub fn record_stream_recv_abort_cancelled(received: Option<u32>, total: Option<u32>) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.stream_abort_stats.recv_cancelled =
                 s.stream_abort_stats.recv_cancelled.saturating_add(1);
@@ -1399,7 +1641,7 @@ pub fn record_stream_recv_abort_cancelled(received: Option<u32>, total: Option<u
 /// Record a receiver stream abort: no inbound stream was ever claimed (the
 /// claim timed out); zero fragments observed.
 pub fn record_stream_recv_abort_claim_timeout() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.stream_abort_stats.recv_claim_timeout =
                 s.stream_abort_stats.recv_claim_timeout.saturating_add(1);
@@ -1411,7 +1653,7 @@ pub fn record_stream_recv_abort_claim_timeout() {
 /// Record a receiver stream abort: all bytes arrived but the payload failed to
 /// deserialize or was structurally invalid (key mismatch / missing state).
 pub fn record_stream_recv_abort_deserialize(received: Option<u32>, total: Option<u32>) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.stream_abort_stats.recv_deserialize =
                 s.stream_abort_stats.recv_deserialize.saturating_add(1);
@@ -1423,7 +1665,7 @@ pub fn record_stream_recv_abort_deserialize(received: Option<u32>, total: Option
 /// Record a sender stream abort: cwnd-wait timed out (ACKs stopped arriving) and
 /// the stream was failed rather than blocking the connection.
 pub fn record_stream_send_abort_cwnd() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.stream_abort_stats.send_cwnd = s.stream_abort_stats.send_cwnd.saturating_add(1);
         }
@@ -1434,7 +1676,7 @@ pub fn record_stream_send_abort_cwnd() {
 /// `router_snapshot` telemetry event. `None` before the singleton is
 /// initialized (i.e. always populated in production snapshots).
 pub fn stream_abort_counts() -> Option<StreamAbortSnapshot> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     let a = &s.stream_abort_stats;
     Some(StreamAbortSnapshot {
@@ -1453,7 +1695,7 @@ pub fn stream_abort_counts() -> Option<StreamAbortSnapshot> {
 
 /// Record that this node relayed (forwarded one hop) a GET request.
 pub fn record_relayed_get() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.relayed_op_stats.gets = s.relayed_op_stats.gets.saturating_add(1);
         }
@@ -1462,7 +1704,7 @@ pub fn record_relayed_get() {
 
 /// Record that this node relayed (forwarded one hop) a PUT request.
 pub fn record_relayed_put() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.relayed_op_stats.puts = s.relayed_op_stats.puts.saturating_add(1);
         }
@@ -1471,7 +1713,7 @@ pub fn record_relayed_put() {
 
 /// Record that this node relayed (forwarded one hop) a SUBSCRIBE request.
 pub fn record_relayed_subscribe() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.relayed_op_stats.subscribes = s.relayed_op_stats.subscribes.saturating_add(1);
         }
@@ -1486,7 +1728,7 @@ pub fn record_relayed_subscribe() {
 /// toward the key, and counting them would conflate relay volume with fan-out
 /// volume (one update -> N broadcasts).
 pub fn record_relayed_update() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.relayed_op_stats.updates = s.relayed_op_stats.updates.saturating_add(1);
         }
@@ -1497,7 +1739,7 @@ pub fn record_relayed_update() {
 /// Returns `(gets, puts, subscribes, updates)` or `None` before the singleton
 /// is initialized.
 pub fn relayed_op_counts() -> Option<(u64, u64, u64, u64)> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     let r = &s.relayed_op_stats;
     Some((r.gets, r.puts, r.subscribes, r.updates))
@@ -1506,7 +1748,7 @@ pub fn relayed_op_counts() -> Option<(u64, u64, u64, u64)> {
 /// Record that a `connect_connected` telemetry event was emitted to the
 /// collector (aggregate precursor to retiring the per-event firehose).
 pub fn record_connect_accept_emitted() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.connect_emit_stats.accepts_emitted =
                 s.connect_emit_stats.accepts_emitted.saturating_add(1);
@@ -1517,7 +1759,7 @@ pub fn record_connect_accept_emitted() {
 /// Record that a `connect_rejected` telemetry event was emitted to the
 /// collector (aggregate precursor to retiring the per-event firehose).
 pub fn record_connect_reject_emitted() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.connect_emit_stats.rejects_emitted =
                 s.connect_emit_stats.rejects_emitted.saturating_add(1);
@@ -1529,7 +1771,7 @@ pub fn record_connect_reject_emitted() {
 /// `router_snapshot`. Returns `(accepts_emitted, rejects_emitted)` or `None`
 /// before the singleton is initialized.
 pub fn connect_emit_counts() -> Option<(u64, u64)> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     let c = &s.connect_emit_stats;
     Some((c.accepts_emitted, c.rejects_emitted))
@@ -1540,7 +1782,7 @@ pub fn connect_emit_counts() -> Option<(u64, u64)> {
 /// the "Registered transient connection" site in
 /// `p2p_protoc/connection_lifecycle.rs`.
 pub fn record_bootstrap_transient_registered() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.bootstrap_churn_stats.transient_registered = s
                 .bootstrap_churn_stats
@@ -1550,15 +1792,43 @@ pub fn record_bootstrap_transient_registered() {
     }
 }
 
-/// Record that a transient tracking entry expired (TTL elapsed) before the
-/// onward CONNECT promoted it — issue #4787 instrumentation. Called from the
-/// "Transient connection expired" site in
+/// Record that a transient connection's TTL elapsed before the onward
+/// CONNECT promoted it — issue #4787 instrumentation. Counted whether the
+/// connection is still open (it keeps its budget slot until it is promoted or
+/// closed) or had already closed, as before slots were held. Called from the
+/// "Transient connection past its TTL" site in
 /// `p2p_protoc/connection_lifecycle.rs`.
 pub fn record_bootstrap_transient_expired() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.bootstrap_churn_stats.transient_expired =
                 s.bootstrap_churn_stats.transient_expired.saturating_add(1);
+        }
+    }
+}
+
+/// Record that a transient registration was refused for its source's share
+/// of the budget. Called from `ConnectionManager::register_transient`.
+pub fn record_transient_source_refused() {
+    if let Some(status) = status_cell() {
+        if let Ok(mut s) = status.write() {
+            s.bootstrap_churn_stats.transient_source_refusals = s
+                .bootstrap_churn_stats
+                .transient_source_refusals
+                .saturating_add(1);
+        }
+    }
+}
+
+/// Record that an unpromoted connection was closed to admit a newcomer at the
+/// transient budget. Called from `ConnectionManager::record_transient_eviction`.
+pub fn record_transient_evicted() {
+    if let Some(status) = status_cell() {
+        if let Ok(mut s) = status.write() {
+            s.bootstrap_churn_stats.transient_evictions = s
+                .bootstrap_churn_stats
+                .transient_evictions
+                .saturating_add(1);
         }
     }
 }
@@ -1567,7 +1837,7 @@ pub fn record_bootstrap_transient_expired() {
 /// issue #4787 instrumentation. Called from the "connect_peer: promoted to
 /// ring" site in `p2p_protoc/connection_lifecycle.rs`.
 pub fn record_bootstrap_promoted_to_ring() {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.bootstrap_churn_stats.promoted_to_ring =
                 s.bootstrap_churn_stats.promoted_to_ring.saturating_add(1);
@@ -1614,7 +1884,7 @@ pub fn record_bootstrap_min_connections_reached() {
         return;
     }
     let elapsed = since_process_start();
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             if s.bootstrap_churn_stats.time_to_min_connections.is_none() {
                 s.bootstrap_churn_stats.time_to_min_connections = Some(elapsed);
@@ -1638,7 +1908,7 @@ pub fn record_bootstrap_first_ring_connection() {
     if simulated_node() {
         return;
     }
-    let Some(status) = NETWORK_STATUS.get() else {
+    let Some(status) = status_cell() else {
         return;
     };
     if status.read().is_ok_and(|s| {
@@ -1668,7 +1938,7 @@ pub fn record_bootstrap_connect_attempt() {
     if simulated_node() {
         return;
     }
-    let Some(status) = NETWORK_STATUS.get() else {
+    let Some(status) = status_cell() else {
         return;
     };
     if status.read().is_ok_and(|s| {
@@ -1708,7 +1978,7 @@ pub fn record_bootstrap_startup_round(outcome: StartupRoundOutcome) {
     if simulated_node() {
         return;
     }
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             let b = &mut s.bootstrap_churn_stats;
             let slot = match outcome {
@@ -1731,7 +2001,7 @@ pub fn record_bootstrap_startup_round(outcome: StartupRoundOutcome) {
 /// distinguishes "no data" from a node that has simply never bootstrapped
 /// (present, with `time_to_min_connections: None`).
 pub fn bootstrap_churn_counts() -> Option<BootstrapChurnStats> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     Some(s.bootstrap_churn_stats)
 }
@@ -1741,7 +2011,7 @@ pub fn bootstrap_churn_counts() -> Option<BootstrapChurnStats> {
 /// authoritative tracked `connected_peers` list. `None` before the singleton is
 /// initialized.
 pub fn connections_to_gateways() -> Option<u64> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     Some(s.connected_peers.iter().filter(|p| p.is_gateway).count() as u64)
 }
@@ -1757,7 +2027,7 @@ pub fn connections_to_gateways() -> Option<u64> {
 /// measures the flag's drift so it is legible in production telemetry before the
 /// reconcile-core keystone deletes the flag.
 pub fn record_upstream_divergence_comparison(diverged: bool) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.upstream_divergence_stats.comparisons =
                 s.upstream_divergence_stats.comparisons.saturating_add(1);
@@ -1778,7 +2048,7 @@ pub fn record_upstream_divergence_comparison(diverged: bool) {
 /// stored-flag drift rate is visible in central telemetry, not just the internal
 /// singleton, giving field evidence for the flag's removal.
 pub fn upstream_divergence_counts() -> Option<(u64, u64)> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     let d = &s.upstream_divergence_stats;
     Some((d.comparisons, d.divergences))
@@ -1797,7 +2067,7 @@ pub fn record_reconcile_shadow_comparison(
     site: ReconcileShadowSite,
     divergence: ReconcileActionDivergence,
 ) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             let r = match site {
                 ReconcileShadowSite::Collapse => &mut s.reconcile_shadow_collapse,
@@ -1854,7 +2124,7 @@ pub struct ReconcileShadowSnapshot {
 /// `NETWORK_STATUS` singleton is initialized. `Ring` polls this on the snapshot
 /// cadence and copies the values onto `RouterSnapshotInfo`.
 pub fn reconcile_shadow_counts() -> Option<ReconcileShadowSnapshot> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
     let s = status.read().ok()?;
     Some(ReconcileShadowSnapshot {
         collapse: s.reconcile_shadow_collapse,
@@ -1867,7 +2137,7 @@ pub fn reconcile_shadow_counts() -> Option<ReconcileShadowSnapshot> {
 
 /// Record a NAT traversal attempt.
 pub fn record_nat_attempt(success: bool) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.nat_stats.record(success);
         }
@@ -1876,7 +2146,7 @@ pub fn record_nat_attempt(success: bool) {
 
 /// Set this node's ring location.
 pub fn set_own_location(location: f64) {
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.own_location = Some(location);
         }
@@ -1891,7 +2161,7 @@ pub fn set_external_address(addr: SocketAddr) {
     if simulated_node() {
         return;
     }
-    if let Some(status) = NETWORK_STATUS.get() {
+    if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.external_address = Some(addr);
         }
@@ -1906,9 +2176,7 @@ pub fn set_external_address(addr: SocketAddr) {
 /// consistent under concurrent writers (issue #4172).
 #[cfg(test)]
 pub(crate) fn external_address() -> Option<SocketAddr> {
-    NETWORK_STATUS
-        .get()
-        .and_then(|status| status.read().ok().and_then(|s| s.external_address))
+    status_cell().and_then(|status| status.read().ok().and_then(|s| s.external_address))
 }
 
 /// Process-wide serialization lock for tests that read or write the shared
@@ -1959,6 +2227,10 @@ pub struct NetworkStatusSnapshot {
     pub bytes_uploaded: u64,
     /// Cumulative bytes downloaded (lifetime, never reset).
     pub bytes_downloaded: u64,
+    /// Persisted calendar-day and calendar-month transfer totals (#6375).
+    pub transfer_totals: crate::transport::transfer_totals::TransferTotalsSnapshot,
+    /// Live upload bandwidth cap state for the local dashboard (#6375).
+    pub bandwidth_control: BandwidthControlSnapshot,
     /// Upload and download rates over the last minute, oldest first, from
     /// the 1 Hz sampler of the two counters above. At most
     /// `bandwidth_history::MAX_SAMPLES` entries.
@@ -1996,6 +2268,12 @@ pub struct NetworkStatusSnapshot {
     /// orders. Drives the "Demand-driven eviction" card. Read from the
     /// canonical hosting cache via the provider closure — no mirrored counter.
     pub hosting: HostingSnapshot,
+    /// Contract-compile isolation was requested but is not running (the startup
+    /// probe failed); contract code is compiled without the worker's limits.
+    pub compile_isolation_degraded: bool,
+    /// Compile isolation is running, but compiles are being refused transiently
+    /// because too little memory is left under the service limit.
+    pub compile_isolation_refusing_for_memory: bool,
 }
 
 /// Snapshot of the contract ban list for the dashboard (#4302).
@@ -2436,7 +2714,71 @@ pub fn get_snapshot() -> Option<NetworkStatusSnapshot> {
 /// dashboard shows some time from now without sleeping or constructing an
 /// `Instant` in the past (which can underflow on a freshly booted machine).
 fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
-    let status = NETWORK_STATUS.get()?;
+    let status = status_cell()?;
+    // Call every registered provider BEFORE taking the NETWORK_STATUS read
+    // guard. Providers lock ring/connection state (e.g. the ring-stats provider
+    // takes `ConnectionManager::own_addr`), while `set_own_addr` holds that
+    // lock and then takes the NETWORK_STATUS write lock. Calling them under
+    // the guard is a lock-order inversion that deadlocks the node.
+    // Read subscribed contracts from the registered provider, which in
+    // production points at the canonical lease map in `HostingManager`.
+    // Sort order is set inside the provider (most recently updated first;
+    // never-updated entries fall to the end with a deterministic key
+    // tie-break).
+    let contracts: Vec<ContractSnapshot> = SUBSCRIPTION_PROVIDER
+        .read()
+        .as_ref()
+        .map(|provider| {
+            provider()
+                .into_iter()
+                .map(|c| {
+                    let key_full = c.key.to_string();
+                    let instance_id = c.key.id().to_string();
+                    // Use char boundary for safe truncation (contract keys
+                    // are base58/ASCII, but be defensive against future
+                    // encoding changes).
+                    let key_short = if key_full.chars().count() > 12 {
+                        let trunc: String = key_full.chars().take(12).collect();
+                        format!("{trunc}...")
+                    } else {
+                        key_full.clone()
+                    };
+                    ContractSnapshot {
+                        key_short,
+                        key_full,
+                        instance_id,
+                        subscribed_secs: c.subscribed_secs,
+                        last_updated_secs: c.last_updated_secs,
+                        is_receiving_updates: c.is_receiving_updates,
+                        in_use: c.in_use,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let ring_stats = RING_STATS_PROVIDER
+        .read()
+        .as_ref()
+        .map(|provider| provider())
+        .unwrap_or_default();
+
+    let governance = GOVERNANCE_PROVIDER
+        .read()
+        .as_ref()
+        .map(|provider| provider())
+        .unwrap_or_default();
+    let ban_list = BAN_LIST_PROVIDER
+        .read()
+        .as_ref()
+        .map(|provider| provider())
+        .unwrap_or_default();
+    let hosting = HOSTING_PROVIDER
+        .read()
+        .as_ref()
+        .map(|provider| provider())
+        .unwrap_or_default();
+
     let s = status.read().ok()?;
 
     let failures = s
@@ -2446,13 +2788,7 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
             address: f.address,
             reason_html: match &f.reason {
                 FailureReason::VersionMismatch { local, gateway } => {
-                    let local = html_escape(local);
-                    let gateway = html_escape(gateway);
-                    format!(
-                        "<strong>Version mismatch</strong>: Your version: <code>{local}</code> \
-                         — Gateway requires: <code>{gateway}</code><br>\
-                         Run: <code>cargo install --force freenet --version {gateway}</code>"
-                    )
+                    version_mismatch_html(local, gateway)
                 }
                 FailureReason::NatTraversalFailed => {
                     let has_peer_connections = s.connected_peers.iter().any(|p| !p.is_gateway);
@@ -2517,43 +2853,6 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let gateway_only_persisting =
         gateway_only && gateway_only_is_persisting(s.gateway_only_since, now);
 
-    // Read subscribed contracts from the registered provider, which in
-    // production points at the canonical lease map in `HostingManager`.
-    // Sort order is set inside the provider (most recently updated first;
-    // never-updated entries fall to the end with a deterministic key
-    // tie-break).
-    let contracts: Vec<ContractSnapshot> = SUBSCRIPTION_PROVIDER
-        .read()
-        .as_ref()
-        .map(|provider| {
-            provider()
-                .into_iter()
-                .map(|c| {
-                    let key_full = c.key.to_string();
-                    let instance_id = c.key.id().to_string();
-                    // Use char boundary for safe truncation (contract keys
-                    // are base58/ASCII, but be defensive against future
-                    // encoding changes).
-                    let key_short = if key_full.chars().count() > 12 {
-                        let trunc: String = key_full.chars().take(12).collect();
-                        format!("{trunc}...")
-                    } else {
-                        key_full.clone()
-                    };
-                    ContractSnapshot {
-                        key_short,
-                        key_full,
-                        instance_id,
-                        subscribed_secs: c.subscribed_secs,
-                        last_updated_secs: c.last_updated_secs,
-                        is_receiving_updates: c.is_receiving_updates,
-                        in_use: c.in_use,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     let elapsed_secs = now.saturating_duration_since(s.started_at).as_secs();
     let has_version_mismatch = s
         .gateway_failures
@@ -2584,12 +2883,6 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let bytes_uploaded = TRANSPORT_METRICS.cumulative_bytes_sent();
     let bytes_downloaded = TRANSPORT_METRICS.cumulative_bytes_received();
 
-    let ring_stats = RING_STATS_PROVIDER
-        .read()
-        .as_ref()
-        .map(|provider| provider())
-        .unwrap_or_default();
-
     let transport_snapshot = TRANSPORT_METRICS.read_snapshot();
 
     Some(NetworkStatusSnapshot {
@@ -2614,6 +2907,16 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         gateway_only_persisting,
         bytes_uploaded,
         bytes_downloaded,
+        transfer_totals: TRANSFER_TOTALS_PROVIDER
+            .read()
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or_default(),
+        bandwidth_control: BANDWIDTH_CONTROL_PROVIDER
+            .read()
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or_default(),
         // Aged against the sampler's own clock, not `now`: the history is
         // timestamped by that clock, so a test passing a future `now` still
         // sees ages as of the present.
@@ -2621,25 +2924,42 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         health,
         ring_stats,
         transport_snapshot,
-        governance: GOVERNANCE_PROVIDER
-            .read()
-            .as_ref()
-            .map(|provider| provider())
-            .unwrap_or_default(),
-        ban_list: BAN_LIST_PROVIDER
-            .read()
-            .as_ref()
-            .map(|provider| provider())
-            .unwrap_or_default(),
-        hosting: HOSTING_PROVIDER
-            .read()
-            .as_ref()
-            .map(|provider| provider())
-            .unwrap_or_default(),
+        governance,
+        ban_list,
+        hosting,
+        compile_isolation_degraded: compile_isolation_degraded(),
+        compile_isolation_refusing_for_memory: compile_isolation_refusing_for_memory(),
         // Read straight from the queue's gauge — no provider registration and
         // no mirrored counter to keep in sync (#4917).
         fair_queue: crate::contract::fair_queue_stats(),
     })
+}
+
+/// Longest peer-supplied version text that is logged or displayed.
+const MAX_PEER_VERSION_TEXT_LEN: usize = 64;
+
+/// True when `s` is a well-formed version string (pre-release and build
+/// suffixes allowed) of bounded length, the only kind that may be placed into
+/// a suggested install command.
+fn is_well_formed_version(s: &str) -> bool {
+    s.len() <= MAX_PEER_VERSION_TEXT_LEN && semver::Version::parse(s).is_ok()
+}
+
+/// Dashboard text for a version mismatch. The install command is only offered
+/// when both versions are well-formed.
+fn version_mismatch_html(local: &str, gateway: &str) -> String {
+    if !(is_well_formed_version(local) && is_well_formed_version(gateway)) {
+        return "<strong>Version mismatch</strong>: the gateway reported a version \
+                this node could not read. Update Freenet to the latest release."
+            .to_string();
+    }
+    let local = html_escape(local);
+    let gateway = html_escape(gateway);
+    format!(
+        "<strong>Version mismatch</strong>: Your version: <code>{local}</code> \
+         — Gateway requires: <code>{gateway}</code><br>\
+         Run: <code>cargo install --force freenet --version {gateway}</code>"
+    )
 }
 
 /// Classify a ConnectionError::TransportError string into a FailureReason.
@@ -2659,7 +2979,28 @@ pub fn classify_transport_error(error_msg: &str) -> FailureReason {
             .and_then(|s| s.split('\n').next())
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        FailureReason::VersionMismatch { local, gateway }
+        if is_well_formed_version(&local) && is_well_formed_version(&gateway) {
+            // "Update required" is only true when the remote is NEWER. The
+            // transport layer already sends an older peer's refusal as a
+            // different error, so this is a second guard: the banner must
+            // never tell the user to install a version older than their own.
+            let remote_is_newer = match (
+                semver::Version::parse(&local),
+                semver::Version::parse(&gateway),
+            ) {
+                (Ok(l), Ok(g)) => g > l,
+                _ => false,
+            };
+            if remote_is_newer {
+                FailureReason::VersionMismatch { local, gateway }
+            } else {
+                FailureReason::Other(format!(
+                    "peer runs an incompatible version {gateway} (this node runs {local})"
+                ))
+            }
+        } else {
+            FailureReason::Other("version mismatch (version text not recognised)".to_string())
+        }
     } else if error_msg.contains("max connection attempts reached") {
         FailureReason::NatTraversalFailed
     } else {
@@ -2712,15 +3053,12 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
-    /// Tests that touch the shared NETWORK_STATUS global must hold this lock
-    /// to prevent interleaving with other tests running in parallel.
-    ///
-    /// This is the crate-wide [`TEST_GLOBAL_STATE_LOCK`] — shared with the
-    /// `set_own_addr` TOCTOU regression test in `connection_manager.rs`, which
-    /// also mutates this global. A poisoned lock here would mean some test
-    /// panicked while holding it; `.lock()` would then return `Err`, which is
-    /// itself a useful signal, so the `.unwrap()` is intentional.
-    use super::TEST_GLOBAL_STATE_LOCK as TEST_MUTEX;
+    // Tests that touch the shared NETWORK_STATUS global must hold the
+    // crate-wide [`TEST_GLOBAL_STATE_LOCK`] (via `lock_global_state_for_test`,
+    // which survives poison) to prevent interleaving with other tests running
+    // in parallel. Tests that need exact state and stay on one thread also
+    // open a `ScopedStatus`, because plenty of tests write the global without
+    // holding the lock (#6365).
 
     #[test]
     fn test_classify_version_mismatch() {
@@ -2755,6 +3093,50 @@ mod tests {
             | FailureReason::Timeout
             | FailureReason::Other(_) => panic!("expected VersionMismatch from {message:?}"),
         }
+    }
+
+    #[test]
+    fn test_classify_version_mismatch_rejects_unrecognised_text() {
+        let msg = "Version incompatibility with gateway\n  Your client version: 0.1.133\n  Gateway version: 0.1.135 --git https://example.invalid/x\n  \n";
+        assert!(matches!(
+            classify_transport_error(msg),
+            FailureReason::Other(_)
+        ));
+        let msg = "Version incompatibility with gateway\n  Your client version: 0.1.133\n  Gateway version: \n";
+        assert!(matches!(
+            classify_transport_error(msg),
+            FailureReason::Other(_)
+        ));
+    }
+
+    #[test]
+    fn test_version_mismatch_html_omits_command_for_unrecognised_text() {
+        let html = version_mismatch_html("0.1.133", "1.0.0 --git https://example.invalid/x");
+        assert!(!html.contains("cargo install"));
+        assert!(!html.contains("example.invalid"));
+    }
+
+    #[test]
+    fn test_classify_version_mismatch_accepts_prerelease_and_rejects_overlong() {
+        let msg = "Version incompatibility with gateway\n  Your client version: 0.1.133\n  Gateway version: 1.2.3-rc.1+b5\n  \n";
+        match classify_transport_error(msg) {
+            FailureReason::VersionMismatch { gateway, .. } => assert_eq!(gateway, "1.2.3-rc.1+b5"),
+            FailureReason::NatTraversalFailed
+            | FailureReason::Timeout
+            | FailureReason::Other(_) => panic!("expected VersionMismatch"),
+        }
+        let html = version_mismatch_html("0.1.133", "1.2.3-rc.1+b5");
+        assert!(html.contains("cargo install --force freenet --version 1.2.3-rc.1+b5"));
+
+        let long = format!("1.2.3-{}", "a".repeat(100));
+        let msg = format!(
+            "Version incompatibility with gateway\n  Your client version: 0.1.133\n  Gateway version: {long}\n  \n"
+        );
+        assert!(matches!(
+            classify_transport_error(&msg),
+            FailureReason::Other(_)
+        ));
+        assert!(!version_mismatch_html("0.1.133", &long).contains("cargo install"));
     }
 
     #[test]
@@ -2793,7 +3175,8 @@ mod tests {
     /// here rather than silently emitting zeros in production.
     #[test]
     fn terminal_consult_counts_reflect_recorded_events() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         // Fresh singleton state for a deterministic baseline (init overwrites
         // the process-global tracker in place, zeroing the consult counters).
         init(31337, HashSet::new(), "test".to_string());
@@ -2831,7 +3214,8 @@ mod tests {
     /// tuple fails here rather than silently emitting zeros in production.
     #[test]
     fn upstream_divergence_counts_reflect_recorded_events() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         // Fresh singleton state for a deterministic baseline (init overwrites
         // the process-global tracker in place, zeroing the counters).
         init(31337, HashSet::new(), "test".to_string());
@@ -2861,7 +3245,8 @@ mod tests {
     /// which describes this process's one real node.
     #[test]
     fn simulated_node_external_address_is_not_recorded() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31339, HashSet::new(), "test".to_string());
         let real: SocketAddr = "127.0.0.1:31339".parse().unwrap();
         set_external_address(real);
@@ -2875,7 +3260,8 @@ mod tests {
     /// min_connections stay out of the process singleton too.
     #[test]
     fn simulated_node_join_latency_is_not_recorded() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31341, HashSet::new(), "test".to_string());
         crate::ring::topology_registry::set_current_network_name("status-isolation-join");
         record_bootstrap_connect_attempt();
@@ -2893,7 +3279,8 @@ mod tests {
     /// `startup_rounds_*` tests' counts.
     #[test]
     fn simulated_node_startup_rounds_are_not_recorded() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31338, HashSet::new(), "test".to_string());
         crate::ring::topology_registry::set_current_network_name("status-isolation");
         record_bootstrap_startup_round(StartupRoundOutcome::ConnectIssuedRouted);
@@ -2912,7 +3299,8 @@ mod tests {
     /// asserted idempotent (only the FIRST call has effect).
     #[test]
     fn bootstrap_churn_counts_reflect_recorded_events() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         // Fresh singleton state for a deterministic baseline (init overwrites
         // the process-global tracker in place, zeroing the counters).
         init(31337, HashSet::new(), "test".to_string());
@@ -2928,6 +3316,9 @@ mod tests {
         record_bootstrap_transient_registered();
         record_bootstrap_transient_expired();
         record_bootstrap_transient_expired();
+        record_transient_source_refused();
+        record_transient_evicted();
+        record_transient_evicted();
         record_bootstrap_promoted_to_ring();
         record_bootstrap_startup_round(StartupRoundOutcome::ConnectIssuedGateway);
         record_bootstrap_startup_round(StartupRoundOutcome::ConnectIssuedGateway);
@@ -2964,6 +3355,8 @@ mod tests {
             Some(BootstrapChurnStats {
                 transient_registered: 3,
                 transient_expired: 2,
+                transient_source_refusals: 1,
+                transient_evictions: 2,
                 promoted_to_ring: 1,
                 time_to_min_connections: Some(first),
                 time_to_first_ring_connection: None,
@@ -2985,7 +3378,8 @@ mod tests {
     /// [`since_process_start`] rather than starting a fresh clock.
     #[test]
     fn bootstrap_latency_measures_from_process_start_anchor() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31338, HashSet::new(), "test".to_string());
         // The anchor is process-global and was forced no later than the first
         // `init()` in this test binary, so real elapsed time has accrued.
@@ -3010,7 +3404,8 @@ mod tests {
     /// reach the OTEL scalar source that feeds the gauges.
     #[test]
     fn first_ring_connection_is_recorded_once_from_process_start() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31339, HashSet::new(), "test".to_string());
 
         let b = bootstrap_churn_counts().expect("singleton is initialized");
@@ -3080,7 +3475,8 @@ mod tests {
     #[test]
     fn reconcile_shadow_counts_reflect_recorded_events() {
         use ReconcileShadowSite::*;
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31337, HashSet::new(), "test".to_string());
 
         let z = reconcile_shadow_counts().expect("counters present after init");
@@ -3154,7 +3550,8 @@ mod tests {
 
     #[test]
     fn test_failure_snapshot_rendering() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 31337);
 
         // Test version mismatch rendering
@@ -3168,6 +3565,85 @@ mod tests {
         assert_eq!(snap.failures.len(), 1);
         assert!(snap.failures[0].reason_html.contains("Version mismatch"));
         assert!(snap.failures[0].reason_html.contains("0.1.1"));
+    }
+
+    fn status_addr(last: u8) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 8, last)), 31337)
+    }
+
+    fn connect_peer(addr: SocketAddr) {
+        record_peer_connected(addr, None, None);
+    }
+
+    /// Regression: an older peer refusing a node on the latest release was
+    /// recorded as a version mismatch, so the dashboard said "update
+    /// required" and offered a downgrade command.
+    #[test]
+    fn older_peer_refusal_is_not_a_version_mismatch() {
+        let error = crate::transport::TransportError::PeerVersionOutdated {
+            peer_version: "0.2.117".into(),
+        };
+        let message = crate::node::network_bridge::ConnectionError::from(error).to_string();
+        assert!(!matches!(
+            classify_transport_error(&message),
+            FailureReason::VersionMismatch { .. }
+        ));
+        // Second guard: even the legacy mismatch text is not a mismatch when
+        // the remote is older than us.
+        let legacy = "Version incompatibility with gateway\n  Your client version: 0.2.164\n  Gateway version: 0.2.117\n  \n";
+        match classify_transport_error(legacy) {
+            FailureReason::Other(m) => assert!(m.contains("0.2.117")),
+            FailureReason::VersionMismatch { .. }
+            | FailureReason::NatTraversalFailed
+            | FailureReason::Timeout => panic!("older peer must not be a VersionMismatch"),
+        }
+    }
+
+    #[test]
+    fn newer_peer_requiring_update_is_still_a_version_mismatch() {
+        let error = crate::transport::TransportError::ProtocolVersionMismatch {
+            expected: "0.2.170".into(),
+            actual: "0.2.164".into(),
+        };
+        let message = crate::node::network_bridge::ConnectionError::from(error).to_string();
+        match classify_transport_error(&message) {
+            FailureReason::VersionMismatch { local, gateway } => {
+                assert_eq!(local, "0.2.164");
+                assert_eq!(gateway, "0.2.170");
+            }
+            FailureReason::NatTraversalFailed
+            | FailureReason::Timeout
+            | FailureReason::Other(_) => panic!("expected VersionMismatch from {message:?}"),
+        }
+    }
+
+    #[test]
+    fn older_peer_refusal_does_not_make_connected_node_trouble() {
+        let _lock = lock_global_state_for_test();
+        init(31340, HashSet::new(), "0.2.164".to_string());
+        connect_peer(status_addr(1));
+        // The real Display text of both errors an older peer's refusal can
+        // arrive as: the dedicated variant, and the legacy mismatch text with
+        // the remote older than us (the classifier guard).
+        let refusals = [
+            crate::transport::TransportError::PeerVersionOutdated {
+                peer_version: "0.2.117".into(),
+            },
+            crate::transport::TransportError::ProtocolVersionMismatch {
+                expected: "0.2.117".into(),
+                actual: "0.2.164".into(),
+            },
+        ];
+        for refusal in refusals {
+            record_gateway_failure(
+                status_addr(2),
+                classify_transport_error(&refusal.to_string()),
+            );
+            let snap = get_snapshot().unwrap();
+            assert_ne!(snap.health, HealthLevel::Trouble);
+            assert!(!snap.failures[0].reason_html.contains("Version mismatch"));
+            assert!(!snap.failures[0].reason_html.contains("cargo install"));
+        }
     }
 
     #[test]
@@ -3190,12 +3666,13 @@ mod tests {
 
     #[test]
     fn test_gateway_only_detection() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let gw_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 9, 111, 215)), 31337);
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 12345);
         init(31339, HashSet::new(), "0.1.148".to_string());
 
-        let status = NETWORK_STATUS.get().unwrap();
+        let status = status_cell().unwrap();
 
         // Gateway-only: one gateway peer connected
         {
@@ -3255,11 +3732,12 @@ mod tests {
 
     #[test]
     fn test_op_stats_recording() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31340, HashSet::new(), "0.1.148".to_string());
 
         // Reset op stats to avoid interference from other tests
-        if let Some(status) = NETWORK_STATUS.get() {
+        if let Some(status) = status_cell() {
             let mut s = status.write().unwrap();
             s.op_stats = OperationStats::default();
         }
@@ -3292,7 +3770,8 @@ mod tests {
     fn test_subscription_tracking_no_provider_wired() {
         // With no provider registered, `get_snapshot()` reports zero
         // subscribed contracts (rather than panicking).
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31341, HashSet::new(), "0.1.148".to_string());
         clear_subscription_provider();
         let snap = get_snapshot().unwrap();
@@ -3314,7 +3793,8 @@ mod tests {
     fn test_subscription_provider_wired_renders_contracts() {
         use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, ContractKey};
 
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31350, HashSet::new(), "0.1.148".to_string());
 
         // Two contracts with deterministic keys; the base58 encoding is
@@ -3366,12 +3846,14 @@ mod tests {
     /// reachability problem.
     #[test]
     fn gateway_only_is_degraded_only_after_the_joining_grace() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let gw_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 9, 111, 215)), 31337);
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9)), 12345);
         init(31346, HashSet::new(), "0.1.148".to_string());
         {
-            let mut s = NETWORK_STATUS.get().unwrap().write().unwrap();
+            let cell = status_cell().unwrap();
+            let mut s = cell.write().unwrap();
             s.gateway_addresses.insert(gw_addr);
             s.connected_peers.clear();
             s.gateway_only_since = None;
@@ -3449,10 +3931,11 @@ mod tests {
     /// at once.
     #[test]
     fn gateway_only_grace_survives_a_reconnect_but_not_a_long_outage() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let gw_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 9, 111, 215)), 31337);
         init(31348, HashSet::new(), "0.1.148".to_string());
-        let status = NETWORK_STATUS.get().unwrap();
+        let status = status_cell().unwrap();
         let secs = Duration::from_secs;
         let t0 = Instant::now();
         // Drive the state machine at chosen instants. `record_peer_*` stamp
@@ -3585,10 +4068,11 @@ mod tests {
         assert!(blocked(NAT_MIN_ATTEMPTS_FOR_VERDICT, 0));
         assert!(!blocked(NAT_MIN_ATTEMPTS_FOR_VERDICT * 10, 1));
 
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7)), 12345);
         init(31347, HashSet::new(), "0.1.148".to_string());
-        let status = NETWORK_STATUS.get().unwrap();
+        let status = status_cell().unwrap();
         {
             let mut s = status.write().unwrap();
             s.connected_peers.clear();
@@ -3618,11 +4102,12 @@ mod tests {
 
     #[test]
     fn test_nat_stats() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31342, HashSet::new(), "0.1.148".to_string());
 
         // Reset NAT stats to avoid interference from other tests
-        if let Some(status) = NETWORK_STATUS.get() {
+        if let Some(status) = status_cell() {
             let mut s = status.write().unwrap();
             s.nat_stats = NatStats::default();
         }
@@ -3638,12 +4123,13 @@ mod tests {
 
     #[test]
     fn test_nat_failure_no_peers_shows_firewall_message() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 31337);
         init(31343, HashSet::new(), "0.1.148".to_string());
 
         // Ensure clean state: no peers, no failures
-        if let Some(status) = NETWORK_STATUS.get() {
+        if let Some(status) = status_cell() {
             let mut s = status.write().unwrap();
             s.connected_peers.clear();
             s.gateway_failures.clear();
@@ -3660,13 +4146,14 @@ mod tests {
 
     #[test]
     fn test_nat_failure_with_peer_connections_shows_benign_message() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 12345);
         let fail_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 31337);
         init(31344, HashSet::new(), "0.1.148".to_string());
 
         // Ensure clean state
-        if let Some(status) = NETWORK_STATUS.get() {
+        if let Some(status) = status_cell() {
             let mut s = status.write().unwrap();
             s.connected_peers.clear();
             s.gateway_failures.clear();
@@ -3688,13 +4175,14 @@ mod tests {
 
     #[test]
     fn test_nat_failure_with_only_gateway_connections_shows_firewall_message() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let gw_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 9, 111, 215)), 31337);
         let fail_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 31337);
         init(31345, HashSet::new(), "0.1.148".to_string());
 
         // Register gateway and ensure clean state
-        if let Some(status) = NETWORK_STATUS.get() {
+        if let Some(status) = status_cell() {
             let mut s = status.write().unwrap();
             s.gateway_addresses.insert(gw_addr);
             s.connected_peers.clear();
@@ -3745,7 +4233,8 @@ mod tests {
 
     #[test]
     fn test_record_peer_connected_updates_location() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 9999);
         init(31339, HashSet::new(), "0.1.148".to_string());
 
@@ -3780,7 +4269,8 @@ mod tests {
     /// shows "Starting up…" forever in local mode (#3507 / PR #4297).
     #[test]
     fn init_populates_snapshot() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         init(31337, HashSet::new(), "0.1.0-test".to_string());
         let snap = get_snapshot();
         assert!(snap.is_some(), "snapshot should be Some after init");
@@ -3788,6 +4278,33 @@ mod tests {
         assert_eq!(s.version, "0.1.0-test");
         assert_eq!(s.listening_port, 31337);
         assert_eq!(s.open_connections, 0);
+    }
+
+    /// #6365: a test inside a `ScopedStatus` must not see writes that other
+    /// threads make to the process-global tracker without holding the test
+    /// lock (as ring, connection-lifecycle and node-start tests do).
+    #[test]
+    fn scoped_status_ignores_unlocked_writers_on_other_threads() {
+        // The lock keeps this test's own global writes away from the locked
+        // tests that read the global.
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
+        init(31350, HashSet::new(), "scoped".to_string());
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 7, 7)), 7777);
+        // Another thread has no scope, so these go to the global tracker (a
+        // no-op if nothing has initialised it yet).
+        std::thread::spawn(move || {
+            init(31351, HashSet::new(), "global-intruder".to_string());
+            record_peer_connected(peer, None, None);
+            record_peer_disconnected(peer);
+            record_peer_connected(peer, None, None);
+        })
+        .join()
+        .unwrap();
+        let snap = get_snapshot().unwrap();
+        assert_eq!(snap.version, "scoped");
+        assert_eq!(snap.listening_port, 31350);
+        assert!(snap.peers.is_empty());
     }
 
     /// Regression: a second `init()` must overwrite the global tracker in
@@ -3803,7 +4320,41 @@ mod tests {
     /// asserts the second call's values fully replace the first's.
     #[test]
     fn init_overwrites_existing_global() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        const CHILD_ENV: &str = "FREENET_INIT_OVERWRITE_CHILD";
+        const CHILD_TEST: &str = "node::network_status::tests::init_overwrites_existing_global";
+
+        // The subject is the process-global tracker itself, so a scoped
+        // tracker would test the wrong thing, and the lock does not exclude
+        // the node-start tests that call `init` without it (#6365). Run the
+        // body in a child process of its own, where nothing else runs.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Re-exec the running image: after a concurrent rebuild replaces
+            // the test binary, Linux current_exe() reports "<path> (deleted)".
+            let exe = if cfg!(target_os = "linux") {
+                std::path::PathBuf::from("/proc/self/exe")
+            } else {
+                std::env::current_exe().expect("test binary path")
+            };
+            let output = std::process::Command::new(exe)
+                .args(["--exact", "--test-threads=1", "--nocapture", CHILD_TEST])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "child run of {CHILD_TEST} failed.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            );
+            // libtest exits 0 when its filter matches nothing; fail closed on
+            // a rename.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child must actually have run {CHILD_TEST}; if this test was \
+                 renamed, update CHILD_TEST.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            );
+            return;
+        }
 
         // First initialization, then dirty the state so we can prove the
         // second init() resets it (not just changes scalar fields).
@@ -3841,7 +4392,8 @@ mod tests {
     /// no-provider default is all-zeros.
     #[test]
     fn ring_stats_provider_round_trip() {
-        let _lock = TEST_MUTEX.lock().unwrap();
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
         // Use the same init as other tests in this module.
         init(31337, HashSet::new(), "0.1.0-test".to_string());
 
@@ -3884,5 +4436,44 @@ mod tests {
 
         // 4. Clean up.
         clear_ring_stats_provider();
+    }
+
+    /// The ring-stats provider locks `ConnectionManager::own_addr`, while
+    /// `set_own_addr` holds `own_addr` and then takes the NETWORK_STATUS write
+    /// lock. A snapshot that calls providers while holding the NETWORK_STATUS
+    /// read guard therefore deadlocks against it. `own` stands in for
+    /// `own_addr`; under the old ordering this test hangs.
+    #[test]
+    fn snapshot_does_not_call_providers_under_status_lock() {
+        let _lock = lock_global_state_for_test();
+        init(31340, HashSet::new(), "test".to_string());
+
+        let own = Arc::new(parking_lot::Mutex::new(()));
+        let provider_own = own.clone();
+        set_ring_stats_provider(Arc::new(move || {
+            let _g = provider_own.lock();
+            RingStatsSnapshot::default()
+        }));
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let writer_own = own.clone();
+        let writer = std::thread::spawn(move || {
+            let _g = writer_own.lock();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            set_external_address("127.0.0.1:31340".parse().unwrap());
+        });
+        held_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = get_snapshot();
+            done_tx.send(()).unwrap();
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        clear_ring_stats_provider();
+        assert!(finished, "snapshot deadlocked against set_external_address");
+        reader.join().unwrap();
+        writer.join().unwrap();
     }
 }

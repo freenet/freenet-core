@@ -108,6 +108,7 @@ UDP networking with security and performance features:
 | FixedRate | Stable networks | ✅ |
 | LEDBAT++ | Background traffic | |
 | BBRv3 | Lossy/high-latency paths | |
+| Cubic in `CappedCubic` (QUIC path) | QUIC connections; initial window 32 x 1200 bytes, paced by quinn after its first 10 datagrams | ✅ on QUIC |
 
 **Features:**
 - Token bucket rate limiting
@@ -205,7 +206,7 @@ congestion-control = "fixedrate"  # or "ledbat" or "bbr"
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| Per-connection bandwidth | 10 MB/s | Token bucket limit |
+| Per-connection bandwidth | 1.25 MB/s | Token bucket limit (FixedRate rate; no node-wide cap unless `total-bandwidth-limit` is set) |
 | Initial window | 38 KB | LEDBAT IW26 |
 | Target delay | 60ms | LEDBAT congestion threshold |
 | Keep-alive interval | 25s | Connection maintenance |

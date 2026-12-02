@@ -32,11 +32,35 @@ use ulid::Ulid;
 ///
 /// A transaction may span different messages sent across the network.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Hash, Clone, Copy)]
+#[serde(try_from = "TransactionWire")]
 pub struct Transaction {
     id: Ulid,
     /// Parent transaction ID for child operations spawned by this transaction.
     /// Enables atomicity tracking for composite operations (e.g., PUT with SUBSCRIBE).
     parent: Option<Ulid>,
+}
+
+/// Wire shape of [`Transaction`]. Identical field layout, so the encoding is
+/// unchanged; exists so decoding can validate the type byte, which a peer
+/// otherwise controls entirely.
+#[derive(Deserialize)]
+struct TransactionWire {
+    id: Ulid,
+    parent: Option<Ulid>,
+}
+
+impl TryFrom<TransactionWire> for Transaction {
+    type Error = String;
+
+    fn try_from(w: TransactionWire) -> Result<Self, Self::Error> {
+        let id_byte = (w.id.0 & 0xFFu128) as u8;
+        TransactionType::try_from(id_byte)
+            .map_err(|_| format!("invalid transaction type byte {id_byte}"))?;
+        Ok(Transaction {
+            id: w.id,
+            parent: w.parent,
+        })
+    }
 }
 
 impl Transaction {
@@ -71,9 +95,15 @@ impl Transaction {
 
     pub(crate) fn transaction_type(&self) -> TransactionType {
         let id_byte = (self.id.0 & 0xFFu128) as u8;
-        TransactionType::try_from(id_byte).expect(
-            "Transaction ID contains invalid type byte; this is a bug in Transaction construction",
-        )
+        // Deserialization rejects unknown type bytes and every constructor
+        // (including `ttl_transaction_with_multiplier`) sets a valid one, so
+        // the fallback is unreachable. It exists so that a value built some
+        // other way can never panic the network event loop; the debug_assert
+        // makes such a value visible in tests instead of silently
+        // misclassifying it.
+        let ty = TransactionType::try_from(id_byte);
+        debug_assert!(ty.is_ok(), "Transaction with invalid type byte {id_byte}");
+        ty.unwrap_or(TransactionType::Connect)
     }
 
     pub fn timed_out(&self) -> bool {
@@ -148,7 +178,10 @@ impl Transaction {
 
         // Clear the timestamp bits and replace with the cutoff timestamp.
         const TIMESTAMP_MASK: u128 = 0x00000000000000000000FFFFFFFFFFFFFFFF;
-        let new_ulid = (id.0 & TIMESTAMP_MASK) | ((ttl_epoch as u128) << 80);
+        // Keep the low byte a valid type byte (Connect = 0): the cutoff id is
+        // only compared against, but it must still satisfy the invariant that
+        // every Transaction carries a valid type.
+        let new_ulid = (id.0 & TIMESTAMP_MASK & !0xFFu128) | ((ttl_epoch as u128) << 80);
         Self {
             id: Ulid(new_ulid),
             parent: None,
@@ -407,7 +440,7 @@ pub struct SubscribeHintMsg {
 ///
 /// This protocol allows neighbors to inform each other which contracts they are hosting,
 /// enabling UPDATE forwarding to hosts who may not be explicitly subscribed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
 pub enum NeighborHostingMessage {
     /// Announce changes to our hosted contracts.
@@ -425,6 +458,22 @@ pub enum NeighborHostingMessage {
     HostingStateRequest,
     /// Response with the neighbor's full hosting state.
     HostingStateResponse { contracts: Vec<ContractInstanceId> },
+    // ---------------------------------------------------------------------
+    // Digest-first NeighborHosting anti-entropy (#5157).
+    //
+    // APPENDED at the end: bincode encodes enum variants by positional index,
+    // so inserting anywhere above would renumber existing variants and break
+    // wire compatibility with older peers. Pinned by
+    // `neighbor_hosting_message_wire_variant_indices_are_frozen`.
+    // ---------------------------------------------------------------------
+    /// Digest-first anti-entropy check: carries the requester's XOR digest and
+    /// count of its cached view of the responder's hosted set. Responder
+    /// replies `HostingStateUnchanged` on match or full `HostingStateResponse`
+    /// on mismatch. Gated by `ANTI_ENTROPY_DIGEST_MIN_VERSION`.
+    HostingStateDigestRequest { digest: u64, count: u32 },
+    /// Confirms the requester's cached view of our hosted set matches our
+    /// current `my_contracts` digest and count (no full snapshot needed).
+    HostingStateUnchanged,
 }
 
 /// Messages for the delta-based interest synchronization protocol.
@@ -548,6 +597,27 @@ pub enum InterestMessage {
         /// [`InterestMessage::Interests`]) whose summary bytes we need.
         hashes: Vec<u32>,
     },
+
+    // ---------------------------------------------------------------------
+    // Digest-first Interests heartbeat (#5157).
+    //
+    // APPENDED at the end; pinned by
+    // `interest_message_wire_variant_indices_are_frozen`. Gated by
+    // `ANTI_ENTROPY_DIGEST_MIN_VERSION`.
+    // ---------------------------------------------------------------------
+    /// Digest-first replacement for the periodic [`InterestMessage::Interests`]
+    /// heartbeat. Carries an order-independent XOR digest and count of the
+    /// sender's current interest hash set. When it matches the receiver's
+    /// cached hash view for this peer, the receiver refreshes TTLs and sends
+    /// its normal rotating `SummaryDigests` reply without transferring the
+    /// hash list; on mismatch or cold cache, the receiver replies with
+    /// [`InterestMessage::InterestsRequest`].
+    InterestsDigest { digest: u64, count: u32 },
+
+    /// Ask a peer for its full [`InterestMessage::Interests`] hash list after
+    /// an [`InterestMessage::InterestsDigest`] missed or did not match our
+    /// cached view of that peer.
+    InterestsRequest,
 }
 
 /// Which code path built an [`InterestMessage::Summaries`] — a NON-WIRE
@@ -853,7 +923,14 @@ pub trait InnerMessage: Into<NetMessage> {
 }
 
 type RemainingChecks = Option<usize>;
-pub(crate) type ConnectResult = Result<(SocketAddr, RemainingChecks), ()>;
+/// A ConnectPeer's outcome. A failure carries how the native setup ended
+/// when the dial was a QUIC-native one that the setup itself ended
+/// (`NativeSetupOutcome`), and `None` for every other failure: a UDP dial,
+/// or one refused or failed locally before any setup ran. The connect op
+/// reads it to tell a native path failure from a local refusal (design note
+/// 10.2 item 16, the rescue definition).
+pub(crate) type ConnectResult =
+    Result<(SocketAddr, RemainingChecks), Option<crate::transport::NativeSetupOutcome>>;
 
 /// Internal node events emitted to the event loop.
 #[derive(Debug, Clone)]
@@ -881,6 +958,9 @@ pub(crate) enum NodeEvent {
         /// Why this dial is made (telemetry only; a configured gateway is
         /// tagged `Gateway` whatever is passed here).
         origin: crate::transport::NatAttemptOrigin,
+        /// Which transport to dial. `Native` only from the connect op, for a
+        /// pair whose acceptor decided native (#5940).
+        transport: crate::operations::connect::native::DialTransport,
     },
     Disconnect {
         cause: Option<Cow<'static, str>>,
@@ -1129,6 +1209,10 @@ impl Display for NodeEvent {
                     InterestMessage::SummaryRequest { hashes } => {
                         format!("SummaryRequest({} hashes)", hashes.len())
                     }
+                    InterestMessage::InterestsDigest { digest, count } => {
+                        format!("InterestsDigest(count={count}, digest={digest:#018x})")
+                    }
+                    InterestMessage::InterestsRequest => "InterestsRequest".to_string(),
                 };
                 write!(f, "SendInterestMessage (to: {target}, {msg_summary})")
             }
@@ -1344,6 +1428,122 @@ mod tests {
             6,
             "SummaryRequest must stay variant 6 (appended, #4965)"
         );
+        assert_eq!(
+            variant_index(&InterestMessage::InterestsDigest {
+                digest: 0x0123_4567_89ab_cdef,
+                count: 42,
+            }),
+            7,
+            "InterestsDigest must stay variant 7 (appended, #5157)"
+        );
+        assert_eq!(
+            variant_index(&InterestMessage::InterestsRequest),
+            8,
+            "InterestsRequest must stay variant 8 (appended, #5157)"
+        );
+
+        let digest_msg = InterestMessage::InterestsDigest {
+            digest: 0x0123_4567_89ab_cdef,
+            count: 42,
+        };
+        let digest_bytes = bincode::serialize(&digest_msg).expect("serialize InterestsDigest");
+        assert_eq!(
+            digest_bytes.len(),
+            16,
+            "InterestsDigest must encode to 16 wire bytes"
+        );
+        let decoded_digest: InterestMessage =
+            bincode::deserialize(&digest_bytes).expect("deserialize InterestsDigest");
+        assert!(
+            matches!(
+                decoded_digest,
+                InterestMessage::InterestsDigest {
+                    digest: 0x0123_4567_89ab_cdef,
+                    count: 42,
+                }
+            ),
+            "InterestsDigest round-trip mismatch: {decoded_digest:?}"
+        );
+
+        let req_bytes = bincode::serialize(&InterestMessage::InterestsRequest)
+            .expect("serialize InterestsRequest");
+        assert_eq!(
+            req_bytes.len(),
+            4,
+            "InterestsRequest must encode to 4 wire bytes"
+        );
+        let decoded_req: InterestMessage =
+            bincode::deserialize(&req_bytes).expect("deserialize InterestsRequest");
+        assert!(
+            matches!(decoded_req, InterestMessage::InterestsRequest),
+            "InterestsRequest round-trip mismatch: {decoded_req:?}"
+        );
+    }
+
+    #[test]
+    fn neighbor_hosting_message_wire_variant_indices_are_frozen() {
+        fn variant_index(msg: &NeighborHostingMessage) -> u32 {
+            let bytes = bincode::serialize(msg).expect("serialize NeighborHostingMessage");
+            u32::from_le_bytes(bytes[..4].try_into().expect("variant index prefix"))
+        }
+
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingAnnounce {
+                added: vec![],
+                removed: vec![],
+                is_response: false,
+            }),
+            0,
+            "HostingAnnounce must stay variant 0"
+        );
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingStateRequest),
+            1,
+            "HostingStateRequest must stay variant 1"
+        );
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingStateResponse { contracts: vec![] }),
+            2,
+            "HostingStateResponse must stay variant 2"
+        );
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingStateDigestRequest {
+                digest: 0xdead_beef_cafe_babe,
+                count: 100,
+            }),
+            3,
+            "HostingStateDigestRequest must stay variant 3 (appended, #5157)"
+        );
+        assert_eq!(
+            variant_index(&NeighborHostingMessage::HostingStateUnchanged),
+            4,
+            "HostingStateUnchanged must stay variant 4 (appended, #5157)"
+        );
+
+        let req = NeighborHostingMessage::HostingStateDigestRequest {
+            digest: 0x1122_3344_5566_7788,
+            count: 6_446,
+        };
+        let bytes = bincode::serialize(&req).expect("serialize digest request");
+        assert_eq!(
+            bytes.len(),
+            16,
+            "HostingStateDigestRequest is 16 wire bytes"
+        );
+        let decoded: NeighborHostingMessage =
+            bincode::deserialize(&bytes).expect("deserialize digest request");
+        assert_eq!(decoded, req);
+
+        let unchanged = NeighborHostingMessage::HostingStateUnchanged;
+        let unchanged_bytes = bincode::serialize(&unchanged).expect("serialize unchanged");
+        assert_eq!(
+            unchanged_bytes.len(),
+            4,
+            "HostingStateUnchanged is 4 wire bytes"
+        );
+        let decoded_unchanged: NeighborHostingMessage =
+            bincode::deserialize(&unchanged_bytes).expect("deserialize unchanged");
+        assert_eq!(decoded_unchanged, unchanged);
     }
 
     /// The hash-first variants must survive a bincode round trip intact —
@@ -1498,6 +1698,37 @@ mod tests {
         // consumer today; the live wire-compat gate is the negotiated build
         // version vs SUBSCRIBE_HINT_MIN_VERSION.)
         assert_eq!(msg.version(), semver::Version::new(1, 3, 0));
+    }
+
+    /// A peer chooses every bit of a decoded transaction id; an unknown type
+    /// byte must be a decode error, never a later panic.
+    #[test]
+    fn deserialize_rejects_unknown_transaction_type_byte() {
+        for byte in 0u8..=255 {
+            let id = Ulid((Ulid::generate().0 & !0xFFu128) | byte as u128);
+            let wire = bincode::serialize(&(id, None::<Ulid>)).unwrap();
+            let decoded = bincode::deserialize::<Transaction>(&wire);
+            if byte <= 4 {
+                let tx = decoded.expect("valid type byte must decode");
+                assert_eq!(tx.id, id);
+                assert_eq!(tx.transaction_type() as u8, byte);
+                // Encoding is unchanged by validation.
+                assert_eq!(bincode::serialize(&tx).unwrap(), wire);
+            } else {
+                assert!(decoded.is_err(), "type byte {byte} must be rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn ttl_transactions_carry_a_valid_type_byte() {
+        for _ in 0..512 {
+            for m in [1u64, 2, 5] {
+                let tx = Transaction::ttl_transaction_with_multiplier(m);
+                assert!(TransactionType::try_from((tx.id.0 & 0xFF) as u8).is_ok());
+                let _ = tx.transaction_type();
+            }
+        }
     }
 
     #[test]
@@ -1726,6 +1957,27 @@ mod tests {
             display.contains("ChangeInterests(+2 -1 hashes)"),
             "{display}"
         );
+
+        // InterestsDigest and InterestsRequest should render compactly
+        let digest_ev = NodeEvent::SendInterestMessage {
+            target: addr,
+            message: InterestMessage::InterestsDigest {
+                digest: 0x0000_0000_0000_00ff,
+                count: 17,
+            },
+        };
+        let display = format!("{digest_ev}");
+        assert!(
+            display.contains("InterestsDigest(count=17, digest=0x00000000000000ff)"),
+            "{display}"
+        );
+
+        let req_ev = NodeEvent::SendInterestMessage {
+            target: addr,
+            message: InterestMessage::InterestsRequest,
+        };
+        let display = format!("{req_ev}");
+        assert!(display.contains("InterestsRequest"), "{display}");
     }
 
     /// The #5052 emitter tag must cost NOTHING on the wire and must not change

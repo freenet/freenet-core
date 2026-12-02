@@ -7,7 +7,7 @@
 //! See `architecture.md`.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::{borrow::Cow, io, net::SocketAddr};
 
@@ -186,13 +186,38 @@ pub fn get_open_connection_count() -> usize {
     OPEN_CONNECTION_COUNT.load(Ordering::SeqCst)
 }
 
+/// Bootstrap rounds issued in a row with no ring connection in between,
+/// published by `connection_maintenance` for the update check on handshake
+/// failure (#5940 phase D prerequisite). Like [`OPEN_CONNECTION_COUNT`] it is
+/// process-wide.
+static BOOTSTRAP_ROUNDS_WITHOUT_CONNECTION: AtomicU32 = AtomicU32::new(0);
+
+/// Publish the number of consecutive bootstrap rounds with no connection.
+pub fn set_bootstrap_rounds_without_connection(rounds: u32) {
+    BOOTSTRAP_ROUNDS_WITHOUT_CONNECTION.store(rounds, Ordering::SeqCst);
+}
+
+/// Bootstrap rounds issued in a row with no ring connection in between.
+pub fn get_bootstrap_rounds_without_connection() -> u32 {
+    BOOTSTRAP_ROUNDS_WITHOUT_CONNECTION.load(Ordering::SeqCst)
+}
+
 mod boundary;
 pub mod connection_handler;
 mod crypto;
 pub(crate) mod demux;
 pub(crate) mod egress_cap;
 pub mod in_memory_socket;
+pub(crate) mod join_versions;
+/// A NAT for the in-memory network (filtering only), used by NAT simulations.
+pub mod nat_model;
 pub(crate) mod quic;
+pub(crate) mod ramp;
+#[cfg(test)]
+pub(crate) mod test_net;
+
+#[cfg(test)]
+pub(crate) mod native_pair_testing;
 
 /// Mock transport infrastructure for testing and benchmarking.
 /// Provides MockSocket and helper functions to create mock peer connections
@@ -214,12 +239,14 @@ pub mod congestion_control;
 pub(crate) mod fixed_rate;
 pub mod global_bandwidth;
 pub(crate) mod ledbat;
+pub(crate) mod live_bandwidth;
 pub mod metrics;
 pub(crate) mod reference_ping;
 pub(crate) mod rolling_rtt_stats;
 pub(crate) mod shadow_demand;
 pub(crate) mod shadow_iface_tx;
 pub(crate) mod shadow_stats;
+pub(crate) mod transfer_totals;
 
 // Type alias for the in-crate concrete `Socket` impl so callers in
 // this crate can obtain a real UDP socket via a stable alias. The
@@ -233,6 +260,7 @@ pub(crate) type DefaultSocket = UdpSocket;
 mod sent_packet_tracker;
 mod symmetric_message;
 pub(crate) mod token_bucket;
+pub(crate) mod wire_compression;
 
 // Re-export LEDBAT stats for telemetry
 pub use ledbat::LedbatStats;
@@ -242,6 +270,8 @@ pub use congestion_control::{
     CongestionControlStats, CongestionController,
 };
 // Re-export transport metrics for periodic telemetry snapshots
+#[cfg(any(test, feature = "testing"))]
+pub use metrics::conn_identity_totals;
 pub(crate) use metrics::{ConnIdentity, NatAttemptOrigin};
 pub use metrics::{TRANSPORT_METRICS, TransportMetrics, TransportSnapshot};
 // Re-export reset functions for deterministic simulation testing
@@ -266,8 +296,9 @@ pub struct TransferStats {
     /// Note: This is when we finished SENDING, not when all ACKs arrived.
     pub elapsed: Duration,
     /// Peak congestion window during transfer (bytes). `None` when the
-    /// controller has no bounded window (FixedRate outside a loss pause
-    /// reports an effectively infinite cwnd, which is not a measurement).
+    /// controller has no bounded window (an effectively infinite cwnd is not
+    /// a measurement). FixedRate reports its flight-size ceiling, or the
+    /// lower window of a loss pause.
     pub peak_cwnd_bytes: Option<u32>,
     /// Final congestion window at completion (bytes). `None` under the same
     /// condition as `peak_cwnd_bytes`.
@@ -344,11 +375,24 @@ impl From<SocketAddr> for ObservedAddr {
     }
 }
 
+#[cfg(test)]
+pub(crate) use self::boundary::NativeConnectFuture;
 pub(crate) use self::boundary::TransportHandle;
+pub(crate) use self::metrics::{ConnectArm, NativeConnectSide, NativeSetupOutcome};
+pub(crate) use self::quic::native::setup::{
+    MIN_WINDOW_LEFT as NATIVE_MIN_WINDOW_LEFT, NATIVE_FALLBACK_AFTER, NATIVE_SETUPS_MAX,
+    window_of as native_setup_window,
+};
+pub(crate) use self::quic::upgrade::driver::NativeDial;
+pub(crate) use self::quic::{QuicAvailability, QuicAvailabilityWatch};
+// For the node's test that pins each end's disconnect label.
+#[cfg(test)]
+pub(crate) use self::boundary::QuicPathEnd;
 pub(crate) use self::boundary::{
-    CloseReason, InboundAcceptor, InboundExpectations, InboundStreamRegistry, ListenerExit,
-    NextConnection, OutboundConnector, PeerConnectionApi, PendingConnection,
-    StreamProgressObserver, StreamSendOutcome,
+    CloseReason, GatewayQuicRestart, InboundAcceptor, InboundExpectations, InboundStreamRegistry,
+    ListenerExit, NextConnection, ObservedSend, OutboundConnector, PeerConnectionApi,
+    PendingConnection, ReceiptStamp, StreamDeliveryCallback, StreamProgressObserver,
+    StreamSendOutcome,
 };
 pub use self::boundary::{IncomingChunks, IncomingStream, StreamIdentity};
 #[cfg(test)]
@@ -386,6 +430,11 @@ pub enum TransportError {
         "Version incompatibility with gateway\n  Your client version: {actual}\n  Gateway version: {expected}\n  \n  To fix this, update your Freenet client:\n    cargo install --force freenet --version {expected}\n  \n  Or if building from source:\n    git pull && cargo install --path crates/core"
     )]
     ProtocolVersionMismatch { expected: String, actual: String },
+    /// The remote peer runs an OLDER release that refused us. We do not need
+    /// to update, so this must never be shown as "update required". Local
+    /// classification only: never serialized onto the wire.
+    #[error("peer runs an outdated version {peer_version} and refused this connection")]
+    PeerVersionOutdated { peer_version: String },
     #[error("outbound stream to {0} failed (stream-scoped, connection survives)")]
     OutboundStreamFailed(SocketAddr),
     /// An outbound stream was not started because its length is outside
@@ -394,6 +443,12 @@ pub enum TransportError {
     /// the same message fails the same way on every attempt.
     #[error("outbound stream to {0} not sent: length {1} is outside the stream limits")]
     OutboundStreamInvalidLength(SocketAddr, u64),
+    /// A message to the peer was not sent because the connection's queue for
+    /// it is full (a QUIC-native connection's short-message queue, which has
+    /// no UDP session to spill to). Transient: the connection survives, and
+    /// the operation layer retries or gives up as for a lost message.
+    #[error("message to {0} not sent: the connection's send queue is full")]
+    SendQueueFull(SocketAddr),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
     /// An error only the UDP transport produces (a socket send or I/O
@@ -531,6 +586,28 @@ pub(in crate::transport) enum QuicRefusal {
     /// The peer closed with `close_code::DOWNGRADE`: fall back to UDP.
     #[error("the peer asked to fall back to UDP")]
     Downgrade,
+    /// The peer closed with `close_code::SESSION_ENDED`: its UDP session to
+    /// this node ended, so it dropped the path. Fall back to UDP.
+    #[error("the peer's UDP session to this node ended")]
+    SessionEnded,
+    /// The peer closed with `close_code::OVER_BUDGET`: this node held more of
+    /// its QUIC buffer budget than it allows. Fall back to UDP.
+    #[error("the peer closed the path for holding more than its budget")]
+    OverBudget,
+    /// The peer closed a native connection with
+    /// `close_code::VERSION_INCOMPATIBLE`: its version and this node's cannot
+    /// talk to each other.
+    #[error("the peer's version is incompatible with this node's")]
+    VersionIncompatible,
+    /// The peer closed a native connection with `close_code::HELLO_REFUSED`:
+    /// it could not read this node's `Hello`.
+    #[error("the peer refused this node's Hello")]
+    HelloRefused,
+    /// The peer closed with `close_code::RECYCLE_FOR_DATA`: its data bit for
+    /// this pair came on, and it closed a path that carried no data so the next
+    /// attempt carries the bit. No fault.
+    #[error("the peer recycled the path to carry data")]
+    RecycleForData,
     /// The peer closed with `close_code::IDENTITY_MISMATCH`: the key this
     /// node proved is not the one the peer has on record for it.
     #[error("the peer reported an identity mismatch")]
@@ -616,6 +693,7 @@ impl TransportError {
     pub fn scope(&self) -> ErrorScope {
         match self {
             TransportError::OutboundStreamFailed(..)
+            | TransportError::SendQueueFull(..)
             | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) => ErrorScope::Transient,
             TransportError::Quic(QuicError(QuicErrorKind::Stopped { code }))
                 if quic::error::stop_is_retryable(*code) =>
@@ -645,6 +723,7 @@ impl TransportError {
             | TransportError::ConnectionClosed(_)
             | TransportError::ConnectionEstablishmentFailure { .. }
             | TransportError::ProtocolVersionMismatch { .. }
+            | TransportError::PeerVersionOutdated { .. }
             | TransportError::Other(_)
             | TransportError::Udp(UdpError(
                 UdpErrorKind::IO(_)
@@ -720,11 +799,19 @@ pub trait Socket: Sized + Send + Sync + 'static {
     fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize>;
 
     /// The node-wide egress cap this socket charges, if any. Only
-    /// [`DemuxSocket`] can have one (when `total-bandwidth-limit` is set);
+    /// [`DemuxSocket`] can have one (when `total-bandwidth-limit` is active);
     /// every other socket returns `None`. Pacing points take from it through
     /// `egress_cap::try_take`.
     #[doc(hidden)]
     fn egress_cap(&self) -> Option<&EgressCap> {
+        None
+    }
+
+    /// The shared egress cap handle attached to this socket, even when its
+    /// rate is currently 0 (uncapped), so live control and QUIC hold tracking
+    /// can observe or update it.
+    #[doc(hidden)]
+    fn egress_cap_handle(&self) -> Option<std::sync::Arc<EgressCap>> {
         None
     }
 
@@ -1178,10 +1265,12 @@ mod tests {
                 TransportError::ProtocolVersionMismatch { .. } => {
                     (ErrorScope::Connection, false, true)
                 }
+                TransportError::PeerVersionOutdated { .. } => (ErrorScope::Connection, false, true),
                 TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) => {
                     (ErrorScope::Transient, true, false)
                 }
                 TransportError::OutboundStreamFailed(_) => (ErrorScope::Transient, true, false),
+                TransportError::SendQueueFull(_) => (ErrorScope::Transient, true, false),
                 TransportError::OutboundStreamInvalidLength(..) => {
                     (ErrorScope::Stream, false, false)
                 }
@@ -1198,10 +1287,11 @@ mod tests {
                 TransportError::Quic(QuicError(kind)) => match kind {
                     // Codes that refuse the message itself, written out per
                     // namespace: stops 0x11 HEADER_REFUSED, 0x15 OVERLONG,
-                    // 0x18 FRAGMENT_REFUSED; resets 0x22 LENGTH_MISMATCH.
+                    // 0x18 FRAGMENT_REFUSED, 0x19 NOT_ACCEPTING_DATA; resets
+                    // 0x22 LENGTH_MISMATCH.
                     // Every other code in each namespace, known or not, is
                     // retryable.
-                    QuicErrorKind::Stopped { code } if ![0x11, 0x15, 0x18].contains(code) => {
+                    QuicErrorKind::Stopped { code } if ![0x11, 0x15, 0x18, 0x19].contains(code) => {
                         (ErrorScope::Transient, true, false)
                     }
                     QuicErrorKind::Reset { code } if *code != 0x22 => {
@@ -1229,8 +1319,12 @@ mod tests {
                 expected: "1".into(),
                 actual: "2".into(),
             },
+            TransportError::PeerVersionOutdated {
+                peer_version: "1".into(),
+            },
             TransportError::send_failed(addr, io::ErrorKind::NetworkUnreachable),
             TransportError::OutboundStreamFailed(addr),
+            TransportError::SendQueueFull(addr),
             TransportError::OutboundStreamInvalidLength(addr, 0),
             TransportError::from(io::Error::other("x")),
             TransportError::Other(anyhow::anyhow!("x")),
@@ -1246,6 +1340,7 @@ mod tests {
             TransportError::from(QuicErrorKind::Stopped { code: 0x13 }),
             TransportError::from(QuicErrorKind::Stopped { code: 0x17 }),
             TransportError::from(QuicErrorKind::Stopped { code: 0x18 }),
+            TransportError::from(QuicErrorKind::Stopped { code: 0x19 }),
             TransportError::from(QuicErrorKind::Reset { code: 0x22 }),
             TransportError::from(QuicErrorKind::Stopped { code: 0x1f }),
             // Cross-namespace values: a reset carrying a deterministic stop
@@ -1309,7 +1404,8 @@ mod tests {
                     // Simulate resending packet
                     sent_tracker.report_sent_packet(id, packet);
                 }
-                ResendAction::WaitUntil(_)
+                ResendAction::Idle
+                | ResendAction::WaitUntil(_)
                 | ResendAction::TlpProbe(..)
                 | ResendAction::Abandon { .. } => {
                     panic!("Expected resend action for packet {id}")

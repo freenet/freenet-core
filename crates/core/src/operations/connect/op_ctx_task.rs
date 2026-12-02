@@ -36,7 +36,7 @@ use tokio::time::Instant;
 use crate::message::{NetMessage, NetMessageV1, NodeEvent, Transaction};
 use crate::node::{OpManager, WaiterReply};
 use crate::operations::OpError;
-use crate::ring::{ConnectionFailureReason, Location, PeerKeyLocation};
+use crate::ring::{ConnectionFailureReason, Location, ObservedAddrOutcome, PeerKeyLocation};
 use crate::tracing::NetEventLog;
 
 use super::{
@@ -220,8 +220,28 @@ pub(crate) async fn start_client_connect_counted(
     let mut exclude_addrs = failed_addrs;
     exclude_addrs.extend(connected_addrs);
 
-    let request_msg =
-        super::prepare_join_request(tx, &own, &gateway, desired_location, ttl, &exclude_addrs);
+    let request_msg = super::prepare_join_request(
+        tx,
+        &own,
+        &gateway,
+        desired_location,
+        ttl,
+        &exclude_addrs,
+        op_manager
+            .ring
+            .connection_manager
+            .native_connect()
+            .readiness(),
+    );
+    // The offer this request carries, against which a response's QUIC-native
+    // decision is judged.
+    let sent_offer = match &request_msg {
+        ConnectMsg::Request { payload, .. } => payload.native_offer,
+        ConnectMsg::Response { .. }
+        | ConnectMsg::ObservedAddress { .. }
+        | ConnectMsg::Rejected { .. }
+        | ConnectMsg::ConnectFailed { .. } => None,
+    };
 
     if let Some(event) = NetEventLog::connect_request_sent(
         &tx,
@@ -278,6 +298,7 @@ pub(crate) async fn start_client_connect_counted(
         receiver,
         op_manager,
         kind,
+        sent_offer,
         &mut connected,
     );
 
@@ -375,6 +396,7 @@ async fn drive_client_connect(
     mut receiver: mpsc::Receiver<WaiterReply>,
     op_manager: &OpManager,
     kind: ClientConnectKind,
+    sent_offer: Option<super::native::NativeOffer>,
     connected_dials: &mut usize,
 ) -> Result<ClientConnectEnd, OpError> {
     use futures::StreamExt;
@@ -387,6 +409,23 @@ async fn drive_client_connect(
     };
 
     let mut accepted: HashSet<PeerKeyLocation> = HashSet::with_capacity(target_connections);
+    // Acceptors that decided `Native`, which this node cannot dial: each is
+    // counted and handled once (dialled over UDP at its fallback time, or
+    // reported upstream), whatever duplicates arrive. The
+    // acceptor in a response is named by whoever sent it, so this holds at
+    // most `refused_native_cap` (the most acceptors this CONNECT takes);
+    // further `Native` responses are dropped unanswered and counted, so a
+    // misbehaving relay cannot grow it or the `ConnectFailed` traffic.
+    let refused_native_cap = acceptor_limit(target_connections);
+    let mut refused_native: HashSet<PeerKeyLocation> = HashSet::new();
+    // Acceptors that decided `Native` and that this node dials native, taken
+    // out when their dial starts (`start_dials!`). A subset of `accepted`, so it stays
+    // within `acceptor_limit`.
+    let mut native_acceptors: HashSet<PeerKeyLocation> = HashSet::new();
+    // Acceptors that decided UDP for a pair in the control arm
+    // (`native::joiner_in_control`), taken out when their dial ends. A subset
+    // of `accepted`, like `native_acceptors`.
+    let mut control_acceptors: HashSet<PeerKeyLocation> = HashSet::new();
     // `connected_dials`: acceptors actually connected. `accepted` also holds
     // acceptors still queued or being dialled, so it cannot decide that the
     // target is reached.
@@ -405,6 +444,10 @@ async fn drive_client_connect(
     // Standard join at zero connections, but its first hop is no gateway.
     let started = Instant::now();
     let mut heard_gateway = false;
+    // The first relay sends exactly one `ObservedAddress` per CONNECT, so only
+    // the first one is acted on; repeats would otherwise let any sender keep
+    // rewriting this node's own address until the TTL.
+    let mut applied_observed_address = false;
     let through_gateway = op_manager
         .configured_gateways
         .iter()
@@ -435,12 +478,77 @@ async fn drive_client_connect(
         acceptor_limit(target_connections),
     );
     let mut dials = FuturesUnordered::new();
+    // Starts the dial to `$first`, an acceptor a dial slot was just taken for,
+    // as `plan_acceptor_dial` says. A UDP dial planned for later frees the
+    // slot at once (it waits outside the queue), so the next queued acceptor
+    // is started too, and so on.
+    macro_rules! start_dials {
+        ($first:expr) => {{
+            let mut next: Option<(PeerKeyLocation, Instant)> = $first;
+            while let Some((acceptor, answered_at)) = next.take() {
+                let window = if native_acceptors.remove(&acceptor) {
+                    crate::transport::native_setup_window(
+                        acceptor.pub_key(),
+                        &op_manager.ring.connection_manager.pub_key,
+                    )
+                    .or(Some(std::time::Duration::ZERO))
+                } else {
+                    None
+                };
+                match plan_acceptor_dial(answered_at, window, Instant::now()) {
+                    AcceptorDialPlan::Now(transport) => {
+                        // Test-only: a UDP dial beside the native one, at once.
+                        #[cfg(any(test, feature = "testing"))]
+                        if transport.is_native() {
+                            if let Some(addr) = acceptor.socket_addr().filter(|addr| {
+                                super::native_wire_trace::udp_beside_forced(*addr, false)
+                            }) {
+                                dials.push(futures::future::Either::Right(udp_fallback_dial(
+                                    op_manager.clone(),
+                                    tx,
+                                    acceptor.clone(),
+                                    addr,
+                                    Instant::now(),
+                                    None,
+                                )));
+                            }
+                        }
+                        dials.push(futures::future::Either::Left(
+                            begin_acceptor_dial(op_manager, tx, acceptor, answered_at, transport)
+                                .await?,
+                        ));
+                    }
+                    AcceptorDialPlan::UdpAt(at) => {
+                        let acceptor_addr =
+                            acceptor.socket_addr().ok_or(OpError::UnexpectedOpState)?;
+                        tracing::info!(
+                            tx = %tx,
+                            acceptor = %acceptor_addr,
+                            queued_ms = answered_at.elapsed().as_millis(),
+                            "connect driver: too late for this acceptor's QUIC-native setup; \
+                             dialling UDP"
+                        );
+                        dials.push(futures::future::Either::Right(udp_fallback_dial(
+                            op_manager.clone(),
+                            tx,
+                            acceptor,
+                            acceptor_addr,
+                            at,
+                            None,
+                        )));
+                        next = dial_queue.finish();
+                    }
+                }
+            }
+        }};
+    }
 
     loop {
         if collection_end.is_none() && should_exit_for_ttl(&tx) {
             tracing::debug!(
                 %tx,
                 accepted = accepted.len(),
+                refused_native = refused_native.len(),
                 target_connections,
                 "connect driver: transaction timed out; finishing started dials"
             );
@@ -469,7 +577,11 @@ async fn drive_client_connect(
             }
         }
         if let Some((end, since)) = collection_end {
-            if !dial_queue.busy() || Instant::now() >= since + DIAL_DRAIN_LIMIT {
+            // A UDP dial waiting for its fallback time holds no slot, so the
+            // queue alone does not say the dials are done.
+            if (!dial_queue.busy() && dials.is_empty())
+                || Instant::now() >= since + DIAL_DRAIN_LIMIT
+            {
                 // Gateway rotation backoff (2c). A peer with a connection is
                 // always rotated, as before #5858; a bootstrapping one is
                 // spared only if a dial still in flight at the Rejected
@@ -523,9 +635,80 @@ async fn drive_client_connect(
                 acceptor,
                 acceptor_addr,
                 result,
+                transport,
+                answered_at,
+                holds_slot,
+                after_native,
             })) => {
-                if let Some((next, answered_at)) = dial_queue.finish() {
-                    dials.push(begin_acceptor_dial(op_manager, tx, next, answered_at).await?);
+                // The decided UDP dial of a control pair ends here. Only an
+                // acceptor that decided UDP is in `control_acceptors`, so the UDP
+                // dial after a failed native setup (the rescue) is never in an
+                // arm. A dial with no result (it could not start, or its
+                // callback closed) is not counted.
+                if let (true, Some(result)) = (control_acceptors.remove(&acceptor), &result) {
+                    crate::transport::TRANSPORT_METRICS.record_connect_arm(
+                        crate::transport::ConnectArm::Control,
+                        crate::transport::NativeConnectSide::Joiner,
+                        result.is_ok(),
+                    );
+                }
+                // A native dial that failed is followed by a UDP dial to the
+                // same acceptor, before anything counts it as failed: until
+                // UDP is removed a failed native setup must never cost the
+                // join. The UDP dial starts `NATIVE_FALLBACK_AFTER` after the
+                // response arrived, when the acceptor starts its own
+                // (`dispatch_expect_connection_from`), so the two hole punches
+                // overlap. It waits outside the dial queue: the slot goes to
+                // the next acceptor at once, whose own punch window is already
+                // running. So a joiner can have more dials in flight than the
+                // queue allows: the queue's own, plus these fallbacks, plus
+                // the UDP dials to acceptors whose `Native` decision it
+                // refused (at most `refused_native_cap`, also outside the
+                // queue). A rescue is counted when
+                // that UDP dial connects after a path failure (below).
+                if transport.is_native() && !matches!(result, Some(Ok(_))) {
+                    tracing::info!(
+                        tx = %tx,
+                        acceptor = %acceptor_addr,
+                        "connect driver: QUIC-native setup failed; dialling UDP"
+                    );
+                    dials.push(futures::future::Either::Right(udp_fallback_dial(
+                        op_manager.clone(),
+                        tx,
+                        acceptor,
+                        acceptor_addr,
+                        answered_at + crate::transport::NATIVE_FALLBACK_AFTER,
+                        Some(native_path_failed(&result)),
+                    )));
+                    start_dials!(dial_queue.finish());
+                    continue;
+                }
+                if let Some(path_failed) = after_native {
+                    let connected = matches!(result, Some(Ok(_)));
+                    if connected {
+                        crate::transport::TRANSPORT_METRICS
+                            .record_connect_native_fallback_connected(
+                                crate::transport::NativeConnectSide::Joiner,
+                            );
+                    }
+                    if connected && path_failed {
+                        crate::transport::TRANSPORT_METRICS.record_connect_native_rescued_by_udp(
+                            crate::transport::NativeConnectSide::Joiner,
+                        );
+                    }
+                    #[cfg(any(test, feature = "testing"))]
+                    super::native_wire_trace::record_at(
+                        acceptor_addr,
+                        super::native_wire_trace::NativeWireEvent::UdpFallbackEnded {
+                            own: op_manager.ring.connection_manager.get_own_addr(),
+                            peer: acceptor_addr,
+                            connected,
+                            path_failed,
+                        },
+                    );
+                }
+                if holds_slot {
+                    start_dials!(dial_queue.finish());
                 }
                 // The address the connection was made to, which can differ from
                 // the advertised one when an existing transport is reused.
@@ -659,6 +842,7 @@ async fn drive_client_connect(
                     // (e.g. transport prematurely fills the joiner's address).
                     debug_assert!(
                         !started_without_address
+                            || applied_observed_address
                             || op_manager.ring.connection_manager.get_own_addr().is_some(),
                         "BUG: Connect completed but joiner never received ObservedAddress. \
                          This indicates the transport layer may have prematurely filled in \
@@ -676,6 +860,7 @@ async fn drive_client_connect(
                     tracing::info!(
                         tx = %tx,
                         accepted = accepted.len(),
+                        refused_native = refused_native.len(),
                         target_connections,
                         "connect driver: target reached, completing"
                     );
@@ -712,6 +897,7 @@ async fn drive_client_connect(
                     %tx,
                     %peer,
                     accepted = accepted.len(),
+                    refused_native = refused_native.len(),
                     "connect driver: gateway disconnected mid-connect; ending reply collection"
                 );
                 collection_end = Some((CollectionEnd::Ended, Instant::now()));
@@ -721,6 +907,7 @@ async fn drive_client_connect(
                 tracing::debug!(
                     tx = %tx,
                     accepted = accepted.len(),
+                    refused_native = refused_native.len(),
                     target_connections,
                     gateway = %gateway.pub_key(),
                     "connect driver: receiver closed"
@@ -761,22 +948,162 @@ async fn drive_client_connect(
                     continue;
                 }
 
-                if accepted.contains(&payload.acceptor) {
+                // A joiner standing in for a release below the floor sends no
+                // offer, so its responses carry no decision by design; only an
+                // at-floor joiner's missing decision is the fallback the trace
+                // counts.
+                #[cfg(any(test, feature = "testing"))]
+                if let Some(addr) = payload
+                    .acceptor
+                    .socket_addr()
+                    .filter(|_| !op_manager.ring.connection_manager.native_wire().pre_floor)
+                {
+                    super::wire::sim_trace::record_at(
+                        addr,
+                        super::wire::sim_trace::NativeWireEvent::JoinerResponse {
+                            with_decision: payload.native_decision.is_some(),
+                        },
+                    );
+                }
+                if accepted.contains(&payload.acceptor)
+                    || refused_native.contains(&payload.acceptor)
+                {
                     // Duplicate acceptor — ignore.
                     continue;
                 }
 
+                // `None` and `Udp` dial UDP as today; `Native` dials native
+                // when this node offered and can still dial. A `Native` this
+                // node cannot honour is counted by why. When the node offered
+                // and has since lost native (its endpoint went down), it dials
+                // the acceptor over UDP at the time the acceptor's own
+                // fallback starts, so the punches overlap
+                // (`native::refused_decision_plan`). A `Native` that answered
+                // no offer is reported upstream as `ConnectFailed` like a
+                // failed punch, so the relay marks the acceptor visited and
+                // re-routes.
+                let can_dial = op_manager
+                    .ring
+                    .connection_manager
+                    .native_connect()
+                    .joiner_can_dial_now();
+                let transport = match super::native::joiner_response_action(
+                    sent_offer,
+                    payload.native_decision,
+                    can_dial,
+                ) {
+                    Ok(transport) => transport,
+                    Err(failure) => {
+                        if refused_native.len() >= refused_native_cap {
+                            crate::transport::metrics::TRANSPORT_METRICS
+                                .record_connect_native_decision_over_cap();
+                            tracing::debug!(
+                                tx = %tx,
+                                acceptor = %payload.acceptor,
+                                "connect driver: Native response past the refused-acceptor cap; \
+                                 dropped"
+                            );
+                            continue;
+                        }
+                        crate::transport::metrics::TRANSPORT_METRICS
+                            .record_connect_native_decision_failure(failure);
+                        refused_native.insert(payload.acceptor.clone());
+                        let plan = super::native::refused_decision_plan(failure, Instant::now());
+                        if let (
+                            super::native::RefusedDecisionPlan::DialUdpAt(at),
+                            Some(acceptor_addr),
+                        ) = (plan, payload.acceptor.socket_addr())
+                        {
+                            // The acceptor punches UDP alone when its native
+                            // wait ends; dial it at the same time so the two
+                            // punches overlap, as after a native dial that
+                            // failed. Waits outside the dial queue, as that
+                            // fallback does. Not a fallback after a native
+                            // attempt (`after_native` None): this node made
+                            // none, so the dial is not counted as one.
+                            #[cfg(any(test, feature = "testing"))]
+                            super::native_wire_trace::record_at(
+                                acceptor_addr,
+                                super::native_wire_trace::NativeWireEvent::DecisionRefused,
+                            );
+                            tracing::info!(
+                                tx = %tx,
+                                acceptor = %payload.acceptor,
+                                ?failure,
+                                "connect driver: acceptor decided a native connection this node \
+                                 cannot set up; dialling UDP at its fallback time"
+                            );
+                            dials.push(futures::future::Either::Right(udp_fallback_dial(
+                                op_manager.clone(),
+                                tx,
+                                payload.acceptor.clone(),
+                                acceptor_addr,
+                                at,
+                                None,
+                            )));
+                            continue;
+                        }
+                        tracing::warn!(
+                            tx = %tx,
+                            acceptor = %payload.acceptor,
+                            ?failure,
+                            "connect driver: acceptor decided a native connection this node \
+                             cannot set up; reporting it failed"
+                        );
+                        if collection_end.is_none() {
+                            if let Some(failed_acceptor_addr) = payload.acceptor.socket_addr() {
+                                let failed_msg = ConnectMsg::ConnectFailed {
+                                    id: tx,
+                                    failed_acceptor_addr,
+                                };
+                                if let Err(e) = op_manager
+                                    .notify_node_event(NodeEvent::SendNetMessage {
+                                        target: gateway_addr,
+                                        msg: Box::new(NetMessage::V1(NetMessageV1::Connect(
+                                            failed_msg,
+                                        ))),
+                                    })
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        tx = %tx,
+                                        error = %e,
+                                        "connect driver: failed to emit ConnectFailed"
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
+
+                let in_control = super::native::joiner_in_control(
+                    sent_offer,
+                    payload.native_decision,
+                    super::native::native_bucket(
+                        &op_manager.ring.connection_manager.pub_key,
+                        payload.acceptor.pub_key(),
+                    ),
+                );
                 // `accepted` only grows with what the queue takes, so both
                 // stay within `acceptor_limit`.
                 match dial_queue.offer((payload.acceptor.clone(), Instant::now())) {
                     Offer::Dial((acceptor, answered_at)) => {
                         accepted.insert(acceptor.clone());
-                        dials.push(
-                            begin_acceptor_dial(op_manager, tx, acceptor, answered_at).await?,
-                        );
+                        if transport.is_native() {
+                            native_acceptors.insert(acceptor.clone());
+                        } else if in_control {
+                            control_acceptors.insert(acceptor.clone());
+                        }
+                        start_dials!(Some((acceptor, answered_at)));
                     }
                     Offer::Queued => {
                         accepted.insert(payload.acceptor.clone());
+                        if transport.is_native() {
+                            native_acceptors.insert(payload.acceptor.clone());
+                        } else if in_control {
+                            control_acceptors.insert(payload.acceptor.clone());
+                        }
                     }
                     Offer::Refused => {
                         tracing::debug!(
@@ -845,27 +1172,42 @@ async fn drive_client_connect(
                 collection_end = Some((CollectionEnd::Rejected, Instant::now()));
                 continue;
             }
+            ConnectMsg::ObservedAddress { address, .. } if applied_observed_address => {
+                tracing::debug!(
+                    tx = %tx,
+                    observed_address = %address,
+                    "connect driver: ignoring repeated ObservedAddress"
+                );
+            }
             ConnectMsg::ObservedAddress { address, .. } => {
+                applied_observed_address = true;
                 // The joiner doesn't know its external IP behind NAT;
                 // the gateway observes it from the UDP packet source
                 // and ships it back. Update both `own_addr` (for
                 // diagnostics) and `own_location` (for routing).
-                // Idempotent: subsequent observations overwrite.
-                let location = Location::from_address(&address);
+                // Only the first ObservedAddress per transaction is applied
+                // (see the guard arm above); repeats are ignored.
+                let connection_manager = &op_manager.ring.connection_manager;
                 // GLOBAL-ADDR-WRITE-OK: production. A real node learning its
                 // peer-observed address is exactly what the external_address
-                // mirror is for (#4918).
-                op_manager.ring.connection_manager.set_own_addr(address);
-                op_manager
-                    .ring
-                    .connection_manager
-                    .update_location(Some(location));
-                tracing::info!(
-                    tx = %tx,
-                    observed_address = %address,
-                    location = %location,
-                    "connect driver: updated own_addr and location from ObservedAddress"
-                );
+                // mirror is for (#4918). A private observation (a gateway
+                // behind our own NAT) never displaces a fresh public own_addr
+                // (#6378).
+                let outcome = connection_manager.apply_observed_address(address);
+                match outcome {
+                    ObservedAddrOutcome::Applied { location_changed } => tracing::info!(
+                        tx = %tx,
+                        observed_address = %address,
+                        location_changed,
+                        location = ?connection_manager.get_stored_location(),
+                        "connect driver: updated own_addr from ObservedAddress"
+                    ),
+                    ObservedAddrOutcome::Ignored => tracing::info!(
+                        tx = %tx,
+                        observed_address = %address,
+                        "connect driver: ignoring ObservedAddress (invalid, private overwrite, or remote peer/gateway address)"
+                    ),
+                }
             }
             other @ ConnectMsg::Request { .. } | other @ ConnectMsg::ConnectFailed { .. } => {
                 // Bypass at node.rs forwards Response/Rejected/
@@ -905,6 +1247,16 @@ enum CollectionEnd {
 /// How long a CONNECT that has stopped collecting keeps finishing the dials
 /// of acceptors it already took: ten hole-punch deadlines, room for the
 /// queued acceptors of a peer that dials one at a time.
+///
+/// Sized for UDP dials (3 s each). A failed native dial holds its slot until
+/// its UDP fallback ends, up to `NATIVE_FALLBACK_AFTER` plus one punch (15 s),
+/// so a drain that starts behind one leaves room for about five more UDP
+/// dials. Queued native acceptors whose setup is over are dialled over UDP
+/// directly (`plan_acceptor_dial`), so a native failure costs that time once
+/// per acceptor dialled native, not once per queued acceptor. Acceptors still
+/// queued at the limit are not dialled, as for UDP today. Revisit with the
+/// first enable step's joiner CONNECT outcomes (#6317) before native goes
+/// wider.
 pub(crate) const DIAL_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(
     10 * crate::transport::connection_handler::NAT_TRAVERSAL_DEADLINE.as_secs(),
 );
@@ -927,6 +1279,148 @@ struct AcceptorDial {
     acceptor: PeerKeyLocation,
     acceptor_addr: SocketAddr,
     result: Option<crate::message::ConnectResult>,
+    /// The transport dialled; a failed native dial is retried over UDP.
+    transport: super::native::DialTransport,
+    /// When the acceptor's response arrived: the joiner's reference point
+    /// for its UDP fallback. For a UDP dial to a native acceptor, the
+    /// fallback time it was started at.
+    answered_at: Instant,
+    /// Whether this dial holds a slot in the dial queue. A UDP dial to a
+    /// native acceptor waits for the fallback time outside the queue.
+    holds_slot: bool,
+    /// `Some` for the UDP dial after a failed native setup: its success is
+    /// counted as `connect_native_fallback_connected`, and, if the native
+    /// setup failed on the path (`Some(true)`, [`native_path_failed`]), as a
+    /// rescue (`connect_native_rescued_by_udp`).
+    after_native: Option<bool>,
+}
+
+/// Whether a native dial's result says native does not work on the path:
+/// its setup timed out, failed its handshake or lost its Hello
+/// (`NativeSetupOutcome::says_native_failed_on_path`). A UDP dial that connects
+/// after such a failure is a rescue (`connect_native_rescued_by_udp`); one
+/// after a local refusal (punch budget, setups full, too late) or any other
+/// failure is not, on either side (design note 10.2 item 16).
+pub(super) fn native_path_failed(result: &Option<crate::message::ConnectResult>) -> bool {
+    matches!(result, Some(Err(Some(outcome))) if outcome.says_native_failed_on_path())
+}
+
+/// The joiner's UDP dial to an acceptor that decided native, after a failed
+/// native dial or in place of a late one: wait until `at`, the common fallback
+/// time, then dial as [`begin_acceptor_dial`] does. A dial that cannot be
+/// started ends as a failed one. It holds no slot in the dial queue.
+/// `after_native`: `Some` when it follows a failed native setup, carrying
+/// whether that failure was on the path ([`native_path_failed`]).
+///
+/// The acceptor starts its own UDP punch at `at` (measured from its decision),
+/// so the dial-queue wait is recorded from `at`: how late this dial is
+/// against that punch.
+async fn udp_fallback_dial(
+    op_manager: OpManager,
+    tx: Transaction,
+    acceptor: PeerKeyLocation,
+    acceptor_addr: SocketAddr,
+    at: Instant,
+    after_native: Option<bool>,
+) -> AcceptorDial {
+    tokio::time::sleep_until(at).await;
+    let dial = match begin_acceptor_dial(
+        &op_manager,
+        tx,
+        acceptor.clone(),
+        at,
+        super::native::DialTransport::Udp,
+    )
+    .await
+    {
+        Ok(dial) => dial.await,
+        Err(error) => {
+            tracing::warn!(tx = %tx, %error, "connect driver: UDP fallback dial could not start");
+            AcceptorDial {
+                acceptor,
+                acceptor_addr,
+                result: None,
+                transport: super::native::DialTransport::Udp,
+                answered_at: at,
+                holds_slot: false,
+                // Set below; a dial that never started has no result, so it is
+                // never counted.
+                after_native: None,
+            }
+        }
+    };
+    AcceptorDial {
+        holds_slot: false,
+        after_native,
+        ..dial
+    }
+}
+
+/// How the joiner dials an acceptor whose response arrived at `answered_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptorDialPlan {
+    /// Dial now over this transport.
+    Now(super::native::DialTransport),
+    /// Dial over UDP at this time (now, if it has passed), with no native
+    /// attempt.
+    UdpAt(Instant),
+}
+
+/// Plans the dial to an acceptor whose response arrived at `answered_at`:
+/// UDP now if it decided UDP (`acceptor_window` is `None`), or else native
+/// unless the acceptor's own setup has ended or is about to.
+///
+/// `acceptor_window` is the acceptor's setup window, by its role
+/// (`native_setup_window`: 8 s as client, 12 s as server). The acceptor
+/// started it when it decided, a little before `answered_at`, so
+/// `answered_at + acceptor_window` is a late estimate of its end, which errs
+/// toward trying native. With less than `NATIVE_MIN_WINDOW_LEFT` of it left,
+/// a native attempt could only time out and
+/// push its UDP dial past the acceptor's, so the acceptor is dialled over UDP
+/// at the common fallback time instead (`answered_at + NATIVE_FALLBACK_AFTER`,
+/// now if it has passed). A native attempt's deadline is that fallback time,
+/// so this node's own fallback is never later than the acceptor's.
+fn plan_acceptor_dial(
+    answered_at: Instant,
+    acceptor_window: Option<std::time::Duration>,
+    now: Instant,
+) -> AcceptorDialPlan {
+    use super::native::DialTransport;
+    let Some(acceptor_window) = acceptor_window else {
+        return AcceptorDialPlan::Now(DialTransport::Udp);
+    };
+    let fallback_at = answered_at + crate::transport::NATIVE_FALLBACK_AFTER;
+    let acceptor_left = (answered_at + acceptor_window).saturating_duration_since(now);
+    if acceptor_left >= crate::transport::NATIVE_MIN_WINDOW_LEFT {
+        AcceptorDialPlan::Now(DialTransport::Native {
+            deadline: fallback_at,
+        })
+    } else {
+        AcceptorDialPlan::UdpAt(fallback_at)
+    }
+}
+
+/// Records an accept in the simulation's native-wire trace: whether the
+/// request carried an offer (the response carries a decision exactly then),
+/// and whether it was accepted after a `Rejected` or `ConnectFailed` re-route.
+/// Called once the accept is dispatched, so a failed dispatch is not traced.
+fn trace_accept(
+    upstream: SocketAddr,
+    response: &super::ConnectResponse,
+    joiner: Option<SocketAddr>,
+    retry: bool,
+) {
+    #[cfg(any(test, feature = "testing"))]
+    super::native_wire_trace::record_at(
+        upstream,
+        super::native_wire_trace::NativeWireEvent::Accepted {
+            with_offer: response.native_decision.is_some(),
+            retry,
+            joiner,
+        },
+    );
+    #[cfg(not(any(test, feature = "testing")))]
+    let _ = (upstream, response, joiner, retry);
 }
 
 /// Starts the hole punch to `acceptor`, whose Response arrived at
@@ -937,15 +1431,20 @@ async fn begin_acceptor_dial(
     tx: Transaction,
     acceptor: PeerKeyLocation,
     answered_at: Instant,
+    transport: super::native::DialTransport,
 ) -> Result<impl std::future::Future<Output = AcceptorDial> + Send + 'static, OpError> {
     // The Response arm only queues acceptors that have a socket address.
     let acceptor_addr = acceptor.socket_addr().ok_or(OpError::UnexpectedOpState)?;
-    op_manager
-        .notify_node_event(NodeEvent::ExpectPeerConnection {
-            addr: acceptor_addr,
-            peer_key: acceptor.pub_key().clone(),
-        })
-        .await?;
+    // A native dial expects no UDP handshake; its UDP fallback, if it fails,
+    // registers its own expectation then.
+    if transport == super::native::DialTransport::Udp {
+        op_manager
+            .notify_node_event(NodeEvent::ExpectPeerConnection {
+                addr: acceptor_addr,
+                peer_key: acceptor.pub_key().clone(),
+            })
+            .await?;
+    }
 
     let (callback, mut rx) = mpsc::channel(1);
     op_manager
@@ -955,6 +1454,7 @@ async fn begin_acceptor_dial(
             callback,
             is_gw: false,
             origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+            transport,
         })
         .await?;
     // The acceptor started punching when it accepted, before its Response
@@ -970,6 +1470,10 @@ async fn begin_acceptor_dial(
             acceptor,
             acceptor_addr,
             result,
+            transport,
+            answered_at,
+            holds_slot: true,
+            after_native: None,
         }
     })
 }
@@ -1152,7 +1656,7 @@ async fn drive_relay_connect(
     // across the decision (handle_request + initial outbound emits) so
     // the slot count tracks "concurrent admissions" not "in-flight
     // relay drivers" — the receive loop below runs without the guard.
-    let initial_actions = {
+    let mut initial_actions = {
         let _admission = match op_manager.ring.connection_manager.try_admit_connect() {
             Some(g) => g,
             None => {
@@ -1226,8 +1730,16 @@ async fn drive_relay_connect(
 
     // Local accept (promote joiner BEFORE sending Response upstream;
     // legacy connect.rs:1636).
-    if let Some(ref accept) = initial_actions.accept {
-        dispatch_expect_connection_from(op_manager, incoming_tx, accept.joiner.clone()).await?;
+    if let Some(accept) = initial_actions.accept.as_mut() {
+        dispatch_expect_connection_from(
+            op_manager,
+            incoming_tx,
+            accept.joiner.clone(),
+            accept.response.native_decision,
+            accept.native_arm,
+            accept.native_admission.take(),
+        )
+        .await?;
     }
 
     // Forward downstream (legacy connect.rs:1641). The forward decision
@@ -1289,6 +1801,12 @@ async fn drive_relay_connect(
         ) {
             op_manager.ring.register_events(Either::Left(event)).await;
         }
+        trace_accept(
+            upstream_addr,
+            &accept.response,
+            accept.joiner.socket_addr(),
+            false,
+        );
         let mut ctx = op_manager.op_ctx(incoming_tx);
         ctx.send_fire_and_forget(
             upstream_addr,
@@ -1463,7 +1981,17 @@ async fn drive_relay_connect(
                     ) {
                         op_manager.ring.register_events(Either::Left(event)).await;
                     }
-                    dispatch_expect_connection_from(op_manager, incoming_tx, accept.joiner).await?;
+                    let joiner_addr = accept.joiner.socket_addr();
+                    dispatch_expect_connection_from(
+                        op_manager,
+                        incoming_tx,
+                        accept.joiner,
+                        accept.response.native_decision,
+                        accept.native_arm,
+                        accept.native_admission,
+                    )
+                    .await?;
+                    trace_accept(upstream_addr, &accept.response, joiner_addr, true);
                     let mut ctx = op_manager.op_ctx(incoming_tx);
                     ctx.send_fire_and_forget(
                         upstream_addr,
@@ -1634,7 +2162,17 @@ async fn drive_relay_connect(
                     ) {
                         op_manager.ring.register_events(Either::Left(event)).await;
                     }
-                    dispatch_expect_connection_from(op_manager, incoming_tx, accept.joiner).await?;
+                    let joiner_addr = accept.joiner.socket_addr();
+                    dispatch_expect_connection_from(
+                        op_manager,
+                        incoming_tx,
+                        accept.joiner,
+                        accept.response.native_decision,
+                        accept.native_arm,
+                        accept.native_admission,
+                    )
+                    .await?;
+                    trace_accept(upstream_addr, &accept.response, joiner_addr, true);
                     let mut ctx = op_manager.op_ctx(incoming_tx);
                     ctx.send_fire_and_forget(
                         upstream_addr,
@@ -1836,6 +2374,43 @@ mod tests {
         );
     }
 
+    /// Source-literal guard: the joiner driver applies only the first
+    /// `ObservedAddress` per CONNECT transaction. Repeats must hit the
+    /// ignoring arm BEFORE the applying arm, and the applying arm must set the
+    /// flag, so a peer cannot keep rewriting this node's own address.
+    #[test]
+    fn joiner_driver_applies_only_first_observed_address() {
+        const SOURCE: &str = include_str!("op_ctx_task.rs");
+        let guard = SOURCE
+            .find("ConnectMsg::ObservedAddress { address, .. } if applied_observed_address =>")
+            .expect("repeat-ignoring ObservedAddress arm removed");
+        let apply = SOURCE
+            .find("ConnectMsg::ObservedAddress { address, .. } => {\n                applied_observed_address = true;")
+            .expect("applying arm must set applied_observed_address first");
+        assert!(
+            guard < apply,
+            "the ignoring arm must precede the applying arm"
+        );
+        let body_end = SOURCE[apply..]
+            .find("apply_observed_address(address)")
+            .expect("apply_observed_address call");
+        assert!(
+            body_end < 2000,
+            "apply_observed_address must stay in the applying arm"
+        );
+        // The outcome must be consumed, not dropped: the log says whether the
+        // address and location were really applied.
+        let after_call = &SOURCE[apply + body_end..];
+        let arm_end = after_call
+            .find("other @ ConnectMsg::Request")
+            .expect("arm after the ObservedAddress arm");
+        assert!(
+            after_call[..arm_end].contains("match outcome")
+                && after_call[..arm_end].contains("ObservedAddrOutcome::Ignored"),
+            "the apply outcome must be matched in the applying arm"
+        );
+    }
+
     /// Source-literal guard: the relay driver runs the full re-entry
     /// state machine (Response/Rejected/ObservedAddress/ConnectFailed)
     /// on its inbox receiver. Removing any of these branches would
@@ -1960,9 +2535,7 @@ mod tests {
         //    promotion dispatch. The count is load-bearing: an added accept
         //    branch without a matching dispatch would NOT raise this above 3,
         //    so the per-branch checks below are also required.
-        let dispatch_sites = prod
-            .matches("dispatch_expect_connection_from(op_manager, incoming_tx,")
-            .count();
+        let dispatch_sites = prod.matches("dispatch_expect_connection_from(").count();
         assert_eq!(
             dispatch_sites, 3,
             "expected exactly 3 `dispatch_expect_connection_from` call sites in \
@@ -2011,8 +2584,7 @@ mod tests {
                          branch still promotes the joiner before replying (#3838)."
                     )
                 });
-            let dispatch_offset =
-                window.find("dispatch_expect_connection_from(op_manager, incoming_tx,");
+            let dispatch_offset = window.find("dispatch_expect_connection_from(");
             assert!(
                 dispatch_offset.is_some_and(|d| d < response_send_offset),
                 "{branch} branch (anchored at {anchor:?}) forwards the ConnectResponse \
@@ -2026,21 +2598,54 @@ mod tests {
         // 3. The happy-path accept branch must dispatch too, so the pin is
         //    not satisfied solely by the retry branches.
         let happy_pos = prod
-            .find("if let Some(ref accept) = initial_actions.accept {")
+            .find("if let Some(accept) = initial_actions.accept.as_mut() {")
             .expect(
-                "happy-path accept branch `if let Some(ref accept) = initial_actions.accept` \
+                "happy-path accept branch `if let Some(accept) = initial_actions.accept.as_mut()` \
                  not found — renamed or removed; update this pin and verify it still \
                  promotes the joiner.",
             );
         let happy_window = &prod[happy_pos..];
-        let happy_dispatch =
-            happy_window.find("dispatch_expect_connection_from(op_manager, incoming_tx,");
+        let happy_dispatch = happy_window.find("dispatch_expect_connection_from(");
         let happy_block_end = happy_window.find("\n    }").unwrap_or(happy_window.len());
         assert!(
             happy_dispatch.is_some_and(|d| d < happy_block_end),
             "happy-path accept branch (`initial_actions.accept`) must call \
              `dispatch_expect_connection_from` to promote the joiner to a ring \
              connection before forwarding the response upstream (#3838 / PR #3893)."
+        );
+
+        // 4. Every site passes the response's QUIC-native decision, so an
+        //    acceptor that decided native sets up the connection it promised
+        //    (#5940). Passing `None` would dial UDP and leave the joiner's
+        //    native dial with nobody waiting.
+        for (at, _) in prod.match_indices("dispatch_expect_connection_from(") {
+            let call = &prod[at..];
+            let call = &call[..call.find(".await").expect("each call is awaited")];
+            assert!(
+                call.contains("accept.response.native_decision"),
+                "a `dispatch_expect_connection_from` call does not pass \
+                 `accept.response.native_decision`: {call}"
+            );
+            // 5. ... and the decision's native setup admission (#6345). A
+            //    site passing `None` leaves the ticket in the accept, which
+            //    drops when the response block ends: the admission would be
+            //    held for milliseconds, not to the dial deadline, and the
+            //    acceptor's cap would bound nothing.
+            let flat: String = call.split_whitespace().collect();
+            assert!(
+                flat.contains(",accept.native_admission") && !flat.contains(",None,)"),
+                "a `dispatch_expect_connection_from` call does not hand over \
+                 `accept.native_admission`: {call}"
+            );
+        }
+        // The happy path borrows the accept (it is read after the dispatch),
+        // so it must take the ticket out of it.
+        let happy_call = &happy_window[happy_dispatch.expect("checked above")..];
+        let happy_call = &happy_call[..happy_call.find(".await").expect("awaited")];
+        let happy_flat: String = happy_call.split_whitespace().collect();
+        assert!(
+            happy_flat.contains(",accept.native_admission.take(),"),
+            "the happy-path dispatch must pass `accept.native_admission.take()`: {happy_call}"
         );
     }
 
@@ -2165,7 +2770,7 @@ mod tests {
         );
         assert!(
             counted.contains("kind:ClientConnectKind,")
-                && counted.contains("op_manager,kind,&mutconnected,);"),
+                && counted.contains("op_manager,kind,sent_offer,&mutconnected,);"),
             "start_client_connect_counted must forward its kind to the driver"
         );
         let body = item(&driver, "async fn drive_client_connect(", "\n}\n");
@@ -2245,6 +2850,7 @@ mod driver_timing_tests {
             receiver,
             op_manager,
             kind,
+            Some(super::super::native::NativeOffer::capable(0)),
             &mut connected,
         )
         .await
@@ -2268,7 +2874,7 @@ mod driver_timing_tests {
         mpsc::Receiver<Either<NetMessage, NodeEvent>>,
         mpsc::Receiver<(mpsc::Sender<WaiterReply>, NetMessage, Option<SocketAddr>)>,
     ) {
-        op_manager_at(id, true).await
+        op_manager_at(id, true, None).await
     }
 
     /// A fresh joiner: it does not know its own address yet, so its gateway
@@ -2280,7 +2886,7 @@ mod driver_timing_tests {
         mpsc::Receiver<Either<NetMessage, NodeEvent>>,
         mpsc::Receiver<(mpsc::Sender<WaiterReply>, NetMessage, Option<SocketAddr>)>,
     ) {
-        op_manager_at(id, false).await
+        op_manager_at(id, false, None).await
     }
 
     const GATEWAY_PORTS: [u16; 7] = [24862, 24864, 24867, 24868, 24869, 24882, 24883];
@@ -2288,6 +2894,7 @@ mod driver_timing_tests {
     async fn op_manager_at(
         id: &str,
         addressed: bool,
+        native_override: Option<u8>,
     ) -> (
         Arc<OpManager>,
         mpsc::Receiver<Either<NetMessage, NodeEvent>>,
@@ -2302,6 +2909,7 @@ mod driver_timing_tests {
             crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
                 .await
                 .expect("build NodeConfig");
+        node_config.native_connect_override = native_override;
         // The ports the liveness tests use as gateways; anything else is a
         // non-gateway first hop.
         for port in GATEWAY_PORTS {
@@ -2361,6 +2969,7 @@ mod driver_timing_tests {
                 id: tx,
                 payload: ConnectResponse {
                     acceptor: acceptor.clone(),
+                    native_decision: None,
                 },
             },
         )))
@@ -2390,7 +2999,7 @@ mod driver_timing_tests {
                     let result = if addr != unreachable && in_window {
                         Ok((addr, None))
                     } else {
-                        Err(())
+                        Err(None)
                     };
                     // The driver may already have ended; nothing to do then.
                     callback.send(result).await.ok();
@@ -2526,6 +3135,68 @@ mod driver_timing_tests {
         );
     }
 
+    /// The relay's "holds a transport to the joiner" input, read from the
+    /// ring when it decides: a ring connection under the joiner's key (at any
+    /// address), a ring connection at the joiner's address (under any key),
+    /// or a transient transport at its address. Each is read live, so one
+    /// made after the request arrived counts.
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_reads_held_transports_from_the_ring_when_it_decides() {
+        use crate::operations::connect::{RelayContext, RelayEnv};
+        let (op_manager, events) = op_manager_with_events("relay-holds-transport").await;
+        std::mem::forget(events);
+        let connections = &op_manager.ring.connection_manager;
+        let env = RelayEnv::new(&op_manager);
+
+        let by_key = peer(24901);
+        assert!(!env.holds_transport_to(&by_key), "nothing held yet");
+        let other_addr = peer(24902).socket_addr().unwrap();
+        assert!(connections.add_connection(
+            Location::from_address(&other_addr),
+            other_addr,
+            by_key.pub_key().clone(),
+            false,
+        ));
+        assert!(env.holds_transport_to(&by_key), "same key, other address");
+
+        let by_addr = peer(24903);
+        let addr = by_addr.socket_addr().unwrap();
+        assert!(!env.holds_transport_to(&by_addr));
+        assert!(connections.add_connection(
+            Location::from_address(&addr),
+            addr,
+            TransportKeypair::new().public().clone(),
+            false,
+        ));
+        assert!(env.holds_transport_to(&by_addr), "same address, other key");
+
+        let transient = peer(24904);
+        assert!(!env.holds_transport_to(&transient));
+        assert!(connections.try_register_transient(transient.socket_addr().unwrap(), None));
+        assert!(env.holds_transport_to(&transient), "a transient transport");
+
+        // A gateway's joiner that has not been promoted: its transient entry
+        // expires after the TTL while the bridge keeps the transport open.
+        let unpromoted = peer(24906);
+        let addr = unpromoted.socket_addr().unwrap();
+        connections.note_transport_open(addr);
+        assert!(connections.try_register_transient(addr, None));
+        tokio::time::advance(connections.transient_ttl() + Duration::from_secs(1)).await;
+        connections.cleanup_expired_transients();
+        assert!(
+            !connections.is_transient(addr),
+            "premise: the entry expired"
+        );
+        assert!(
+            env.holds_transport_to(&unpromoted),
+            "the transport is still open past the transient TTL"
+        );
+        connections.note_transport_closed(addr);
+        assert!(!env.holds_transport_to(&unpromoted), "closed");
+
+        assert!(!env.holds_transport_to(&peer(24905)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_connected_peers_connect_keeps_collecting_acceptors() {
         let (op_manager, events) = op_manager_with_events("driver-connected-peer").await;
@@ -2632,7 +3303,7 @@ mod driver_timing_tests {
         answer: fn(Transaction) -> Option<WaiterReply>,
     ) -> (bool, bool) {
         let _marker = NoGlobalAddress::new();
-        let (op_manager, mut events, op_execution) = op_manager_at(id, addressed).await;
+        let (op_manager, mut events, op_execution) = op_manager_at(id, addressed, None).await;
         let gateway = peer(port);
         let gateway_addr = gateway.socket_addr().unwrap();
         let script = scripted_gateway(op_execution, answer);
@@ -2878,7 +3549,7 @@ mod driver_timing_tests {
                         tokio::spawn(async move {
                             tokio::time::sleep(NAT_TRAVERSAL_DEADLINE).await;
                             in_flight.fetch_sub(1, SeqCst);
-                            let result = if ok { Ok((addr, None)) } else { Err(()) };
+                            let result = if ok { Ok((addr, None)) } else { Err(None) };
                             callback.send(result).await.ok();
                         });
                     }
@@ -2974,9 +3645,15 @@ mod driver_timing_tests {
         drop(events);
         let unsent = peer(24920);
         assert!(
-            super::begin_acceptor_dial(&op_manager, tx, unsent.clone(), Instant::now())
-                .await
-                .is_err(),
+            super::begin_acceptor_dial(
+                &op_manager,
+                tx,
+                unsent.clone(),
+                Instant::now(),
+                super::super::native::DialTransport::Udp
+            )
+            .await
+            .is_err(),
             "premise: the dial cannot be sent"
         );
         assert!(waits(&unsent).is_empty(), "an unsent dial records no wait");
@@ -3010,9 +3687,15 @@ mod driver_timing_tests {
             expected
         });
         assert!(
-            super::begin_acceptor_dial(&op_manager, tx, half.clone(), Instant::now())
-                .await
-                .is_err(),
+            super::begin_acceptor_dial(
+                &op_manager,
+                tx,
+                half.clone(),
+                Instant::now(),
+                super::super::native::DialTransport::Udp
+            )
+            .await
+            .is_err(),
             "premise: ConnectPeer cannot be sent"
         );
         assert!(
@@ -3046,9 +3729,15 @@ mod driver_timing_tests {
             }
             panic!("no ConnectPeer");
         });
-        let dial = super::begin_acceptor_dial(&op_manager, tx, held.clone(), answered_at)
-            .await
-            .expect("sent");
+        let dial = super::begin_acceptor_dial(
+            &op_manager,
+            tx,
+            held.clone(),
+            answered_at,
+            super::super::native::DialTransport::Udp,
+        )
+        .await
+        .expect("sent");
         assert_eq!(waits(&held), vec![DialQueueWait::Ge3S]);
         drop(slow_loop.await.expect("event loop"));
         drop(dial);
@@ -3061,9 +3750,16 @@ mod driver_timing_tests {
         let (op_manager, mut events) = op_manager_with_events("acceptor-origin").await;
         let joiner = peer(24880);
         let tx = Transaction::new::<ConnectMsg>();
-        super::super::dispatch_expect_connection_from(&op_manager, tx, joiner.clone())
-            .await
-            .expect("dispatch");
+        super::super::dispatch_expect_connection_from(
+            &op_manager,
+            tx,
+            joiner.clone(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("dispatch");
         loop {
             let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
                 .await
@@ -3075,6 +3771,971 @@ mod driver_timing_tests {
                 break;
             }
         }
+    }
+
+    /// The next `NodeEvent` sent, skipping other events.
+    async fn next_node_event<T>(
+        events: &mut tokio::sync::mpsc::Receiver<Either<T, NodeEvent>>,
+    ) -> NodeEvent {
+        loop {
+            if let Either::Right(event) = events.recv().await.expect("events open") {
+                return event;
+            }
+        }
+    }
+
+    /// An acceptor whose native setup fails at once still waits until
+    /// `NATIVE_FALLBACK_AFTER` after its decision before its UDP fallback
+    /// (expectation, then dial), so its hole punch overlaps the joiner's.
+    #[tokio::test(start_paused = true)]
+    async fn an_acceptors_udp_fallback_waits_for_the_common_fallback_time() {
+        use super::super::native::{DialTransport, NativeDecision};
+        let (op_manager, mut events) = op_manager_with_events("acceptor-fallback-time").await;
+        let joiner = peer(24890);
+        let tx = Transaction::new::<ConnectMsg>();
+        let decided_at = Instant::now();
+        super::super::dispatch_expect_connection_from(
+            &op_manager,
+            tx,
+            joiner.clone(),
+            Some(NativeDecision::Native),
+            None,
+            None,
+        )
+        .await
+        .expect("dispatch");
+        let NodeEvent::ConnectPeer {
+            callback,
+            transport: DialTransport::Native { .. },
+            ..
+        } = next_node_event(&mut events).await
+        else {
+            panic!("the native dial comes first");
+        };
+        callback.send(Err(None)).await.expect("callback open");
+        let NodeEvent::ExpectPeerConnection { addr, .. } = next_node_event(&mut events).await
+        else {
+            panic!("the fallback registers the expectation first");
+        };
+        assert_eq!(Some(addr), joiner.socket_addr());
+        assert!(
+            Instant::now() >= decided_at + crate::transport::NATIVE_FALLBACK_AFTER,
+            "fell back {:?} after the decision",
+            Instant::now() - decided_at
+        );
+        let NodeEvent::ConnectPeer {
+            transport: DialTransport::Udp,
+            ..
+        } = next_node_event(&mut events).await
+        else {
+            panic!("then dials UDP");
+        };
+    }
+
+    /// The joiner's UDP fallback starts at its `at`, not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_joiners_udp_fallback_starts_at_its_time() {
+        let (op_manager, mut events) = op_manager_with_events("joiner-fallback-time").await;
+        let acceptor = peer(24891);
+        let addr = acceptor.socket_addr().unwrap();
+        let answered_at = Instant::now();
+        let at = answered_at + crate::transport::NATIVE_FALLBACK_AFTER;
+        let dial = tokio::spawn(super::udp_fallback_dial(
+            (*op_manager).clone(),
+            Transaction::new::<ConnectMsg>(),
+            acceptor,
+            addr,
+            at,
+            Some(true),
+        ));
+        let NodeEvent::ExpectPeerConnection { addr: expected, .. } =
+            next_node_event(&mut events).await
+        else {
+            panic!("the fallback registers the expectation first");
+        };
+        assert_eq!(expected, addr);
+        assert!(Instant::now() >= at);
+        dial.abort();
+    }
+
+    /// Gate 16: a UDP connect after a native dial counts as a rescue only
+    /// when the native setup failed on the path (timed out, failed its
+    /// handshake, lost its Hello). A local refusal, a UDP or local failure
+    /// (no outcome), a closed channel or a success is not one.
+    #[test]
+    fn only_a_native_path_failure_makes_the_fallback_a_rescue() {
+        use crate::transport::NativeSetupOutcome as O;
+        for outcome in O::ALL {
+            assert_eq!(
+                super::native_path_failed(&Some(Err(Some(outcome)))),
+                outcome.says_native_failed_on_path(),
+                "{outcome:?}"
+            );
+        }
+        assert!(super::native_path_failed(&Some(Err(Some(O::TimedOut)))));
+        assert!(!super::native_path_failed(&Some(Err(Some(
+            O::OverBudgetDestination
+        )))));
+        assert!(!super::native_path_failed(&Some(Err(None))));
+        assert!(!super::native_path_failed(&None));
+        assert!(!super::native_path_failed(&Some(Ok((
+            "127.0.0.1:1".parse().unwrap(),
+            None
+        )))));
+    }
+
+    /// Gate 16, both sides: the acceptor counts a rescue under the same
+    /// definition as the joiner (`native_path_failed`).
+    #[test]
+    fn the_acceptor_counts_a_rescue_only_after_a_path_failure() {
+        const CONNECT: &str = include_str!("../connect.rs");
+        // Bounded to the acceptor's function, so a copy elsewhere in the
+        // file cannot satisfy it.
+        let start = CONNECT
+            .find("pub(super) async fn dispatch_expect_connection_from(")
+            .expect("the acceptor's function");
+        let end = start + CONNECT[start..].find("\n}\n").expect("its end");
+        let flat: String = CONNECT[start..end].split_whitespace().collect();
+        assert!(flat.contains("letpath_failed=op_ctx_task::native_path_failed(&failed);"));
+        assert!(flat.contains(
+            "ifconnected&&path_failed{crate::transport::TRANSPORT_METRICS.record_connect_native_rescued_by_udp("
+        ));
+        // Every connected fallback is counted for the phase-D gate, whatever
+        // the native failure.
+        assert!(flat.contains(
+            "ifconnected{crate::transport::TRANSPORT_METRICS.record_connect_native_fallback_connected("
+        ));
+    }
+
+    /// The driver measures the joiner's fallback from the response's arrival,
+    /// as the acceptor measures its own from the decision.
+    #[test]
+    fn the_joiners_fallback_is_timed_from_the_response() {
+        const SOURCE: &str = include_str!("op_ctx_task.rs");
+        let prod = &SOURCE[..SOURCE.find("\n#[cfg(test)]\n").expect("test module")];
+        let flat: String = prod.split_whitespace().collect();
+        assert!(flat.contains(
+            "dials.push(futures::future::Either::Right(udp_fallback_dial(op_manager.clone(),tx,acceptor,acceptor_addr,answered_at+crate::transport::NATIVE_FALLBACK_AFTER,Some(native_path_failed(&result)),)));"
+        ));
+        const CONNECT: &str = include_str!("../connect.rs");
+        let flat: String = CONNECT.split_whitespace().collect();
+        assert!(flat.contains(
+            "tokio::time::sleep_until(decided_at+crate::transport::NATIVE_FALLBACK_AFTER).await;"
+        ));
+    }
+
+    /// A joiner that cannot use an acceptor's `Native` decision because it lost
+    /// native after offering (its endpoint went down) dials that acceptor over
+    /// UDP at the fallback time instead of reporting it failed: otherwise the
+    /// acceptor's UDP fallback punches alone and cannot pass a restricted NAT
+    /// (`test_quic_native_blocked_pairs_connect_over_udp_behind_nats` failed
+    /// that way). Code lines only, so a commented-out dial does not satisfy it.
+    #[test]
+    fn a_refused_native_decision_is_dialled_over_udp_at_the_fallback_time() {
+        const SOURCE: &str = include_str!("op_ctx_task.rs");
+        let prod = &SOURCE[..SOURCE.find("\n#[cfg(test)]\n").expect("test module")];
+        let start = prod
+            .find("record_connect_native_decision_failure(failure);")
+            .expect("the refusal arm");
+        let end = start
+            + prod[start..]
+                .find("\"connect driver: failed to emit ConnectFailed\"")
+                .expect("the end of the refusal arm");
+        let flat: String = prod[start..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .concat()
+            .split_whitespace()
+            .collect();
+        let plan = flat
+            .find("letplan=super::native::refused_decision_plan(failure,Instant::now());")
+            .expect("the arm asks for the plan");
+        let dial = flat
+            .find(
+                "dials.push(futures::future::Either::Right(udp_fallback_dial(op_manager.clone(),tx,payload.acceptor.clone(),acceptor_addr,at,None,)));",
+            )
+            .expect("the arm dials UDP at the planned time");
+        let report = flat
+            .find("ConnectMsg::ConnectFailed{")
+            .expect("the arm still reports a decision without an offer");
+        assert!(
+            plan < dial && dial < report,
+            "plan, then dial, then the report for the other case"
+        );
+    }
+
+    /// The joiner plans a native acceptor's dial against the acceptor's own
+    /// window, by its role: native, bounded by the common fallback time, while
+    /// at least `NATIVE_MIN_WINDOW_LEFT` of the acceptor's window is left;
+    /// after that, UDP at the fallback time with no native attempt.
+    #[test]
+    fn a_native_acceptors_dial_is_planned_against_the_acceptors_window() {
+        use super::super::native::DialTransport;
+        use super::{AcceptorDialPlan, plan_acceptor_dial};
+        let answered_at = Instant::now();
+        let fallback_at = answered_at + crate::transport::NATIVE_FALLBACK_AFTER;
+        let at = |secs: f64| answered_at + Duration::from_secs_f64(secs);
+        let native = AcceptorDialPlan::Now(DialTransport::Native {
+            deadline: fallback_at,
+        });
+        let late = AcceptorDialPlan::UdpAt(fallback_at);
+        let (client, server) = (Some(Duration::from_secs(8)), Some(Duration::from_secs(12)));
+        // The acceptor as client: its window ends 8 s after the response.
+        assert_eq!(plan_acceptor_dial(answered_at, client, at(0.0)), native);
+        assert_eq!(plan_acceptor_dial(answered_at, client, at(4.0)), native);
+        assert_eq!(plan_acceptor_dial(answered_at, client, at(4.001)), late);
+        // The acceptor as server: 12 s.
+        assert_eq!(plan_acceptor_dial(answered_at, server, at(8.0)), native);
+        assert_eq!(plan_acceptor_dial(answered_at, server, at(8.001)), late);
+        assert_eq!(plan_acceptor_dial(answered_at, server, at(15.0)), late);
+        // A UDP acceptor.
+        assert_eq!(
+            plan_acceptor_dial(answered_at, None, at(15.0)),
+            AcceptorDialPlan::Now(DialTransport::Udp)
+        );
+    }
+
+    /// The window a node runs as each role in a native setup.
+    #[test]
+    fn the_native_setup_window_follows_the_role() {
+        let (low, high) = ordered_keys();
+        assert_eq!(
+            crate::transport::native_setup_window(&low, &high),
+            Some(Duration::from_secs(8))
+        );
+        assert_eq!(
+            crate::transport::native_setup_window(&high, &low),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(crate::transport::native_setup_window(&low, &low), None);
+    }
+
+    /// Two distinct public keys, lower first.
+    fn ordered_keys() -> (
+        crate::transport::TransportPublicKey,
+        crate::transport::TransportPublicKey,
+    ) {
+        let (a, b) = (
+            TransportKeypair::new().public().clone(),
+            TransportKeypair::new().public().clone(),
+        );
+        if a < b { (a, b) } else { (b, a) }
+    }
+
+    /// A peer at `port` whose key is above `than` (a native server against
+    /// it) or below (a client).
+    fn peer_as(
+        port: u16,
+        than: &crate::transport::TransportPublicKey,
+        server: bool,
+    ) -> PeerKeyLocation {
+        loop {
+            let candidate = peer(port);
+            if (candidate.pub_key() > than) == server && candidate.pub_key() != than {
+                return candidate;
+            }
+        }
+    }
+
+    /// A joiner that can dial native, at percent 100.
+    async fn native_joiner(
+        id: &str,
+    ) -> (
+        Arc<OpManager>,
+        mpsc::Receiver<Either<NetMessage, NodeEvent>>,
+        tokio::sync::watch::Sender<crate::transport::QuicAvailability>,
+    ) {
+        let (op_manager, events, op_execution) = op_manager_at(id, true, Some(100)).await;
+        std::mem::forget(op_execution);
+        let (endpoint, watch) = crate::transport::QuicAvailabilityWatch::for_test(
+            crate::transport::QuicAvailability::Up,
+        );
+        let connect = op_manager.ring.connection_manager.native_connect();
+        connect.set_endpoint(watch, true);
+        assert!(
+            connect.readiness().ready,
+            "premise: the joiner can dial native"
+        );
+        (op_manager, events, endpoint)
+    }
+
+    /// Each `ConnectPeer` a scripted node saw: the peer, the transport, and
+    /// when (from the start of the test).
+    type TransportLog =
+        Arc<parking_lot::Mutex<Vec<(SocketAddr, super::super::native::DialTransport, Duration)>>>;
+
+    /// UDP hole punches each of two scripted nodes started, by side.
+    type Punches = Arc<parking_lot::Mutex<[Vec<Instant>; 2]>>;
+
+    /// Plays one node's event loop for native dials. A native dial fails
+    /// after `native_takes` (cut to the dial's `within`), as a setup on a
+    /// path that blocks native does at the end of its window. A UDP dial
+    /// takes the NAT traversal deadline; with `punches`, it connects only if
+    /// the other side started a punch to this one within that deadline of
+    /// its own, as two peers behind NATs must punch at the same time;
+    /// without, it always connects.
+    fn native_event_loop(
+        mut events: mpsc::Receiver<Either<NetMessage, NodeEvent>>,
+        native_takes: Duration,
+        punches: Option<(Punches, usize)>,
+        log: TransportLog,
+    ) {
+        use super::super::native::DialTransport;
+        let t0 = Instant::now();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let Either::Right(NodeEvent::ConnectPeer {
+                    peer,
+                    callback,
+                    transport,
+                    ..
+                }) = event
+                else {
+                    continue;
+                };
+                let addr = peer.socket_addr().expect("peer address");
+                log.lock().push((addr, transport, t0.elapsed()));
+                let punches = punches.clone();
+                tokio::spawn(async move {
+                    let result = match transport {
+                        DialTransport::Native { deadline } => {
+                            let within = deadline.saturating_duration_since(Instant::now());
+                            tokio::time::sleep(native_takes.min(within)).await;
+                            Err(Some(MOCK_NATIVE_OUTCOME.with(|o| o.get())))
+                        }
+                        DialTransport::Udp => {
+                            let started = Instant::now();
+                            if let Some((punches, side)) = &punches {
+                                punches.lock()[*side].push(started);
+                            }
+                            tokio::time::sleep(NAT_TRAVERSAL_DEADLINE).await;
+                            let overlapped = punches.as_ref().is_none_or(|(punches, side)| {
+                                punches.lock()[1 - *side].iter().any(|other| {
+                                    other.max(&started).duration_since(*other.min(&started))
+                                        <= NAT_TRAVERSAL_DEADLINE
+                                })
+                            });
+                            if overlapped {
+                                Ok((addr, None))
+                            } else {
+                                Err(None)
+                            }
+                        }
+                    };
+                    callback.send(result).await.ok();
+                });
+            }
+        });
+    }
+
+    /// Runs a joiner with a connection (it dials one acceptor at a time)
+    /// against `acceptors`, all answering at once, each as (port, decided
+    /// native, its role is server); native dials fail after 8 s, UDP dials
+    /// connect after 3 s. Returns what it dialled, and when.
+    async fn queued_dials(
+        name: &str,
+        acceptors: &[(u16, bool, bool)],
+    ) -> (
+        Instant,
+        Vec<SocketAddr>,
+        Vec<(SocketAddr, super::super::native::DialTransport, Duration)>,
+    ) {
+        use super::super::native::{NativeDecision, NativeOffer};
+        let (op_manager, events, _endpoint) = native_joiner(name).await;
+        connect_existing_peer(&op_manager, acceptors[0].0 - 1);
+        let log = TransportLog::default();
+        // The log's times and the responses are both from here.
+        let t0 = Instant::now();
+        native_event_loop(events, Duration::from_secs(8), None, log.clone());
+        let tx = Transaction::new::<ConnectMsg>();
+        let gateway = peer(acceptors[0].0 - 2);
+        let own = op_manager.ring.connection_manager.pub_key.clone();
+        let (replies_tx, replies_rx) = mpsc::channel(acceptors.len());
+        let mut addrs = Vec::new();
+        for &(port, native, server) in acceptors {
+            let acceptor = peer_as(port, &own, server);
+            addrs.push(acceptor.socket_addr().unwrap());
+            let decision = if native {
+                NativeDecision::Native
+            } else {
+                NativeDecision::Udp
+            };
+            replies_tx
+                .send(response_deciding(tx, &acceptor, Some(decision)))
+                .await
+                .unwrap();
+        }
+        let mut connected = 0;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            super::drive_client_connect(
+                tx,
+                gateway.clone(),
+                gateway.socket_addr().unwrap(),
+                Location::new(0.5),
+                acceptors.len(),
+                false,
+                replies_rx,
+                &op_manager,
+                ClientConnectKind::Standard,
+                Some(NativeOffer::capable(100)),
+                &mut connected,
+            ),
+        )
+        .await
+        .expect("bounded")
+        .expect("driver result");
+        assert_eq!(connected, acceptors.len(), "every acceptor connects");
+        drop(replies_tx);
+        let mut log = log.lock().clone();
+        log.sort_by_key(|(addr, _, at)| (*at, *addr));
+        (t0, addrs, log)
+    }
+
+    thread_local! {
+        /// How the mock's native dials fail (`queued_dials`).
+        static MOCK_NATIVE_OUTCOME: std::cell::Cell<crate::transport::NativeSetupOutcome> =
+            const { std::cell::Cell::new(crate::transport::NativeSetupOutcome::TimedOut) };
+    }
+
+    /// UDP dials that connected after any failed native setup on this thread:
+    /// (as joiner, as acceptor).
+    fn fallbacks_here() -> (u64, u64) {
+        let [joiner, acceptor] =
+            crate::transport::metrics::NATIVE_FALLBACKS_CONNECTED_ON_THIS_THREAD.with(|c| c.get());
+        (joiner, acceptor)
+    }
+
+    /// #6264 review item 1: a UDP dial that connects after a native setup
+    /// refused LOCALLY (here its punch budget) is not a rescue, but it is a
+    /// join a node without UDP would lose, so the phase-D figure counts it.
+    #[tokio::test(start_paused = true)]
+    async fn a_fallback_after_a_local_refusal_counts_for_phase_d_but_is_no_rescue() {
+        MOCK_NATIVE_OUTCOME
+            .with(|o| o.set(crate::transport::NativeSetupOutcome::OverBudgetDestination));
+        let (rescues, fallbacks) = (rescues_here(), fallbacks_here());
+        queued_dials("fallback-local-refusal", &[(24990, true, false)]).await;
+        MOCK_NATIVE_OUTCOME.with(|o| o.set(crate::transport::NativeSetupOutcome::TimedOut));
+        assert_eq!(rescues_here(), rescues, "no rescue");
+        assert_eq!(fallbacks_here(), (fallbacks.0 + 1, fallbacks.1), "counted");
+    }
+
+    /// CONNECT dials counted per arm and side on this thread.
+    fn arm_counts_here() -> [u64; crate::transport::metrics::ConnectArmCounter::COUNT] {
+        crate::transport::metrics::CONNECT_ARM_ON_THIS_THREAD.with(|c| c.get())
+    }
+
+    /// What moved between two readings of [`arm_counts_here`], by label.
+    fn arm_moved(
+        before: [u64; crate::transport::metrics::ConnectArmCounter::COUNT],
+    ) -> Vec<(&'static str, u64)> {
+        let after = arm_counts_here();
+        crate::transport::metrics::ConnectArmCounter::ALL
+            .iter()
+            .zip(before.into_iter().zip(after))
+            .filter(|(_, (b, a))| a != b)
+            .map(|(counter, (b, a))| (counter.label(), a - b))
+            .collect()
+    }
+
+    /// The joiner counts its decided UDP dials to acceptors that answered a
+    /// `Udp` decision to its offer as control, when the pair's bucket is at or
+    /// above its offered percent. At 0 every pair is: the two answered UDP
+    /// dials are control attempts that connected, as joiner, and nothing else
+    /// moves (an acceptor with no decision is not both-offered, an unknown
+    /// decision is not a `Udp` one).
+    #[tokio::test(start_paused = true)]
+    async fn a_joiner_counts_decided_udp_dials_at_percent_zero_as_control() {
+        use crate::operations::connect::native::{NativeDecision, NativeOffer};
+        let before = arm_counts_here();
+        let run = dials_for_decisions(
+            "arm-joiner-zero",
+            Some(NativeOffer::capable(0)),
+            vec![
+                (0, Some(NativeDecision::Udp)),
+                (1, Some(NativeDecision::Udp)),
+                (2, None),
+                (3, Some(NativeDecision::Unknown(9))),
+            ],
+        )
+        .await;
+        assert_eq!(run.dialled.len(), 4, "all four are dialled over UDP");
+        assert_eq!(
+            arm_moved(before),
+            vec![
+                ("control_attempts_joiner", 2),
+                ("control_established_joiner", 2)
+            ]
+        );
+    }
+
+    /// At 100 every bucket is below the offered percent, so the joiner cannot
+    /// tell a control pair from one the acceptor sent to UDP for another
+    /// reason, and counts none, however the acceptors answer; a `Native` one
+    /// is dialled native (treated is counted by the dial, not here) and its
+    /// UDP fallback is in no arm.
+    #[tokio::test(start_paused = true)]
+    async fn a_joiner_counts_nothing_for_pairs_it_cannot_place_in_control() {
+        use crate::operations::connect::native::{NativeDecision, NativeOffer};
+        let before = arm_counts_here();
+        let _ = dials_for_decisions(
+            "arm-joiner-hundred",
+            Some(NativeOffer::capable(100)),
+            vec![
+                (0, Some(NativeDecision::Udp)),
+                (1, Some(NativeDecision::Native)),
+                (2, None),
+            ],
+        )
+        .await;
+        assert_eq!(arm_moved(before), vec![]);
+    }
+
+    /// The node sizes its acceptor setup cap from its connection limit
+    /// (`ConnectionManager::new` passes `max_connections`), so a node with a
+    /// low limit refuses past half its real setup slots.
+    #[tokio::test]
+    async fn the_connection_manager_sizes_the_acceptor_setup_cap() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("admission-cap-wiring".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        node_config.max_number_conn = Some(4);
+        let cm = crate::ring::ConnectionManager::new(&node_config);
+        let cap = super::super::native::acceptor_pending_setups_max(cm.max_connections);
+        assert!(
+            cap < crate::transport::NATIVE_SETUPS_MAX / 2,
+            "premise: the limit lowers the cap ({cap})"
+        );
+        let native = cm.native_connect();
+        let tickets: Vec<_> = (0..cap as u8)
+            .map(|i| {
+                native
+                    .admit_acceptor_setup(Some(SocketAddr::from(([198, 51, 7, i], 1))))
+                    .expect("within the cap")
+            })
+            .collect();
+        assert_eq!(
+            native.acceptor_setup_room(Some(SocketAddr::from(([198, 51, 8, 1], 1)))),
+            Err(super::super::native::SetupAdmissionRefusal::Full)
+        );
+        drop(tickets);
+    }
+
+    /// The node's relay context admits a native setup by the joiner's
+    /// address into the node's own admission state, and an accept that is
+    /// never dispatched (dropped, as the retry branches drop an accept when
+    /// they forward instead) releases it with its ticket.
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_env_admits_by_address_and_a_dropped_accept_releases_it() {
+        use super::super::RelayContext;
+        let (op_manager, _events, _endpoint) = native_joiner("admission-relay-env").await;
+        let native = op_manager.ring.connection_manager.native_connect();
+        let joiner = peer(24873);
+        let env = super::super::RelayEnv::new(&op_manager);
+        let ticket = env.admit_native_setup(&joiner).expect("admitted");
+        assert_eq!(native.pending_acceptor_setups(), 1);
+        assert_eq!(env.native_setup_room(&joiner), Ok(()), "its own address");
+        let accept = super::super::AcceptOutcome {
+            response: super::super::ConnectResponse {
+                acceptor: peer(24874),
+                native_decision: Some(super::super::native::NativeDecision::Native),
+            },
+            joiner: joiner.clone(),
+            native_arm: None,
+            native_admission: Some(ticket),
+        };
+        drop(accept);
+        assert_eq!(
+            native.pending_acceptor_setups(),
+            0,
+            "released with the accept"
+        );
+        let unaddressed = PeerKeyLocation::with_unknown_addr(joiner.pub_key().clone());
+        assert_eq!(
+            env.admit_native_setup(&unaddressed).map(|_| ()),
+            Err(super::super::native::SetupAdmissionRefusal::NoAddress)
+        );
+    }
+
+    /// The acceptor's native setup admission is released at the native
+    /// dial's deadline (`NATIVE_CONNECT_WITHIN` after the dispatch), when the
+    /// setup can no longer hold a setup slot: not at the dial's answer, which
+    /// can come before the setup ends or never. Answered connected, failed,
+    /// callback dropped, or not answered at all.
+    #[tokio::test(start_paused = true)]
+    async fn an_acceptors_native_setup_admission_is_released_at_the_dial_deadline() {
+        use super::super::native::NativeDecision;
+        let (op_manager, mut events) = op_manager_with_events("admission-release").await;
+        // (port, how the dial is answered: Some(Some(connected)), Some(None)
+        // for a callback dropped unanswered, None for one kept and never
+        // answered)
+        let mut unanswered = Vec::new();
+        for (port, connects) in [
+            (24870u16, Some(Some(true))),
+            (24871, Some(Some(false))),
+            (24872, Some(None)),
+            (24875, None),
+        ] {
+            let joiner = peer(port);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            let native = op_manager.ring.connection_manager.native_connect();
+            let ticket = native
+                .admit_acceptor_setup(joiner.socket_addr())
+                .expect("admitted");
+            assert_eq!(native.pending_acceptor_setups(), 1);
+            let start = tokio::time::Instant::now();
+            super::super::dispatch_expect_connection_from(
+                &op_manager,
+                Transaction::new::<ConnectMsg>(),
+                joiner,
+                Some(NativeDecision::Native),
+                None,
+                Some(ticket),
+            )
+            .await
+            .expect("dispatch");
+            loop {
+                if let NodeEvent::ConnectPeer {
+                    callback,
+                    transport,
+                    ..
+                } = next_node_event(&mut events).await
+                {
+                    // The previous case's UDP fallback dial can come first.
+                    if !transport.is_native() {
+                        continue;
+                    }
+                    assert_eq!(
+                        native.pending_acceptor_setups(),
+                        1,
+                        "held while the setup runs"
+                    );
+                    match connects {
+                        Some(Some(true)) => callback
+                            .send(Ok((joiner_addr, None)))
+                            .await
+                            .expect("the dial waits"),
+                        Some(Some(false)) => callback
+                            .send(Err(Some(crate::transport::NativeSetupOutcome::TimedOut)))
+                            .await
+                            .expect("the dial waits"),
+                        Some(None) => drop(callback),
+                        None => unanswered.push(callback),
+                    }
+                    break;
+                }
+            }
+            // The deadline is set at the dispatch, which on the paused clock
+            // is `start`.
+            let deadline = start + super::super::native::NATIVE_CONNECT_WITHIN;
+            tokio::time::sleep_until(deadline - Duration::from_millis(10)).await;
+            assert_eq!(
+                native.pending_acceptor_setups(),
+                1,
+                "still held just before the deadline: a late setup may run ({connects:?})"
+            );
+            tokio::time::sleep_until(deadline + Duration::from_millis(10)).await;
+            assert_eq!(
+                native.pending_acceptor_setups(),
+                0,
+                "released at the dial's deadline ({connects:?})"
+            );
+        }
+    }
+
+    /// The acceptor counts the result of its own UDP dial for a pair its
+    /// decision put in the control arm, and nothing for a decision outside
+    /// every arm. A dial that connected moves attempts and established, one
+    /// that failed only attempts.
+    #[tokio::test(start_paused = true)]
+    async fn an_acceptor_counts_its_decided_udp_dial_by_arm() {
+        use super::super::native::NativeDecision;
+        use crate::transport::ConnectArm;
+        let (op_manager, mut events) = op_manager_with_events("arm-acceptor").await;
+        let mut dispatch = async |port, decision, arm, reply: Option<bool>| {
+            let joiner = peer(port);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            let before = arm_counts_here();
+            super::super::dispatch_expect_connection_from(
+                &op_manager,
+                Transaction::new::<ConnectMsg>(),
+                joiner,
+                decision,
+                arm,
+                None,
+            )
+            .await
+            .expect("dispatch");
+            loop {
+                if let NodeEvent::ConnectPeer { callback, .. } = next_node_event(&mut events).await
+                {
+                    let result = match reply {
+                        Some(true) => Some(Ok((joiner_addr, None))),
+                        Some(false) => Some(Err(None)),
+                        None => None,
+                    };
+                    if let Some(result) = result {
+                        callback.send(result).await.expect("the dial waits");
+                    }
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            arm_moved(before)
+        };
+        assert_eq!(
+            dispatch(
+                24860,
+                Some(NativeDecision::Udp),
+                Some(ConnectArm::Control),
+                Some(true)
+            )
+            .await,
+            vec![
+                ("control_attempts_acceptor", 1),
+                ("control_established_acceptor", 1)
+            ],
+            "a control dial that connected"
+        );
+        assert_eq!(
+            dispatch(
+                24861,
+                Some(NativeDecision::Udp),
+                Some(ConnectArm::Control),
+                Some(false)
+            )
+            .await,
+            vec![("control_attempts_acceptor", 1)],
+            "a control dial that failed"
+        );
+        assert_eq!(
+            dispatch(
+                24864,
+                Some(NativeDecision::Udp),
+                Some(ConnectArm::Control),
+                None
+            )
+            .await,
+            vec![("control_attempts_acceptor", 1)],
+            "a control dial whose callback closed unanswered is still an attempt"
+        );
+        assert_eq!(
+            dispatch(24862, Some(NativeDecision::Udp), None, Some(true)).await,
+            vec![],
+            "a UDP decision in no arm (a transport already held)"
+        );
+        assert_eq!(
+            dispatch(24863, None, None, Some(true)).await,
+            vec![],
+            "a request with no offer"
+        );
+    }
+
+    /// Native setups rescued by UDP on this thread: (as joiner, as acceptor).
+    fn rescues_here() -> (u64, u64) {
+        let [joiner, acceptor] =
+            crate::transport::metrics::NATIVE_RESCUES_ON_THIS_THREAD.with(|c| c.get());
+        (joiner, acceptor)
+    }
+
+    /// 10.2 items 9 and 10, the acceptors as clients: a joiner with a
+    /// connection dials one acceptor at a time. The first native dial fails at
+    /// 8 s, and its UDP fallback waits for the fallback time (12 s) outside
+    /// the dial queue, so the queue moves on at once. The second native
+    /// acceptor, a client whose window ended at 8 s, gets no native attempt (it
+    /// could only time out): it waits for its own fallback
+    /// time too, also outside the queue. So the UDP acceptor queued behind
+    /// them is dialled at 8 s, inside its punch window, not after the
+    /// fallbacks.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_behind_a_failed_native_dial_moves_on_at_once() {
+        use super::super::native::DialTransport;
+        let before = rescues_here();
+        let fallbacks = fallbacks_here();
+        let (t0, addrs, log) = queued_dials(
+            "queued-native-clients",
+            &[
+                (24970, true, false),
+                (24971, true, false),
+                (24972, false, false),
+            ],
+        )
+        .await;
+        let fallback = crate::transport::NATIVE_FALLBACK_AFTER;
+        let s = Duration::from_secs;
+        let mut expected = vec![
+            (
+                addrs[0],
+                DialTransport::Native {
+                    deadline: t0 + fallback,
+                },
+                s(0),
+            ),
+            (addrs[2], DialTransport::Udp, s(8)),
+            (addrs[0], DialTransport::Udp, fallback),
+            (addrs[1], DialTransport::Udp, fallback),
+        ];
+        expected.sort_by_key(|(addr, _, at)| (*at, *addr));
+        assert_eq!(log, expected);
+        // Only the first had a native setup for UDP to rescue (R5), and it
+        // counts for phase D too.
+        assert_eq!(rescues_here(), (before.0 + 1, before.1));
+        assert_eq!(fallbacks_here(), (fallbacks.0 + 1, fallbacks.1));
+    }
+
+    /// 10.2 item 10, the acceptors as servers: a server's window runs 12 s,
+    /// so the second native acceptor, reached at 8 s, still has 4 s of it
+    /// left and is dialled native, bounded by its fallback time; it fails at
+    /// 12 s and falls back at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_server_acceptor_with_its_window_left_is_dialled_native() {
+        use super::super::native::DialTransport;
+        let before = rescues_here();
+        let (t0, addrs, log) = queued_dials(
+            "queued-native-servers",
+            &[(24975, true, true), (24976, true, true)],
+        )
+        .await;
+        let fallback = crate::transport::NATIVE_FALLBACK_AFTER;
+        let s = Duration::from_secs;
+        let native = DialTransport::Native {
+            deadline: t0 + fallback,
+        };
+        let mut expected = vec![
+            (addrs[0], native, s(0)),
+            (addrs[1], native, s(8)),
+            (addrs[0], DialTransport::Udp, fallback),
+            (addrs[1], DialTransport::Udp, fallback),
+        ];
+        expected.sort_by_key(|(addr, _, at)| (*at, *addr));
+        assert_eq!(log, expected);
+        assert_eq!(rescues_here(), (before.0 + 2, before.1));
+    }
+
+    /// Review round 2, must-fix 2: the two sides of one CONNECT, joiner as
+    /// client and acceptor as server, on a path that blocks native, where a
+    /// UDP dial connects only if both sides punch together. The acceptor's
+    /// setup ends at 12 s and the joiner's at 8 s; this pair connects only
+    /// because both start their UDP fallback at the common fallback time.
+    /// (Falling back as each setup ends, the joiner punches at 8 s and the
+    /// acceptor at 12 s, and neither punch is answered.)
+    #[tokio::test(start_paused = true)]
+    async fn a_pair_whose_native_path_is_blocked_connects_over_udp() {
+        use super::super::native::{DialTransport, NativeDecision, NativeOffer};
+        let punches = Punches::default();
+        let (joiner_om, joiner_events, _endpoint) = native_joiner("pair-joiner").await;
+        connect_existing_peer(&joiner_om, 24974);
+        let joiner_log = TransportLog::default();
+        native_event_loop(
+            joiner_events,
+            crate::transport::NATIVE_FALLBACK_AFTER - Duration::from_secs(4),
+            Some((punches.clone(), 0)),
+            joiner_log.clone(),
+        );
+        let (acceptor_om, acceptor_events) = op_manager_with_events("pair-acceptor").await;
+        let acceptor_log = TransportLog::default();
+        native_event_loop(
+            acceptor_events,
+            crate::transport::NATIVE_FALLBACK_AFTER,
+            Some((punches.clone(), 1)),
+            acceptor_log.clone(),
+        );
+        let before = rescues_here();
+        let joiner = peer(24977);
+        let acceptor = peer_as(24978, &joiner_om.ring.connection_manager.pub_key, true);
+        let gateway = peer(24979);
+        let t0 = Instant::now();
+        let tx = Transaction::new::<ConnectMsg>();
+
+        // The acceptor decides native and starts its setup; its response
+        // reaches the joiner half a second later.
+        super::super::dispatch_expect_connection_from(
+            &acceptor_om,
+            tx,
+            joiner.clone(),
+            Some(NativeDecision::Native),
+            None,
+            None,
+        )
+        .await
+        .expect("dispatch");
+        let travel = Duration::from_millis(500);
+        let (replies_tx, replies_rx) = mpsc::channel(1);
+        tokio::spawn({
+            let acceptor = acceptor.clone();
+            async move {
+                tokio::time::sleep(travel).await;
+                replies_tx
+                    .send(response_deciding(
+                        tx,
+                        &acceptor,
+                        Some(NativeDecision::Native),
+                    ))
+                    .await
+                    .unwrap();
+                // Held open so the CONNECT ends at its target, not here.
+                std::future::pending::<()>().await;
+            }
+        });
+        let mut connected = 0;
+        let ended = tokio::time::timeout(
+            Duration::from_secs(40),
+            super::drive_client_connect(
+                tx,
+                gateway.clone(),
+                gateway.socket_addr().unwrap(),
+                Location::new(0.5),
+                1,
+                false,
+                replies_rx,
+                &joiner_om,
+                ClientConnectKind::Standard,
+                Some(NativeOffer::capable(100)),
+                &mut connected,
+            ),
+        )
+        .await;
+        // The outcome first: with the old timing the CONNECT never reaches its
+        // target and runs until this timeout.
+        assert_eq!(connected, 1, "the pair connects over UDP");
+        ended.expect("bounded").expect("driver result");
+
+        let transports = |log: &TransportLog| -> Vec<(DialTransport, Duration)> {
+            log.lock().iter().map(|(_, t, at)| (*t, *at)).collect()
+        };
+        let fallback = crate::transport::NATIVE_FALLBACK_AFTER;
+        let acceptor_dials = transports(&acceptor_log);
+        assert!(
+            matches!(
+                acceptor_dials.as_slice(),
+                [(DialTransport::Native { .. }, start), (DialTransport::Udp, at)]
+                    if *start == Duration::ZERO && *at == fallback
+            ),
+            "the acceptor punches at the fallback time after its decision: {acceptor_dials:?}"
+        );
+        assert_eq!(
+            transports(&joiner_log),
+            vec![
+                (
+                    DialTransport::Native {
+                        deadline: t0 + travel + fallback
+                    },
+                    travel
+                ),
+                (DialTransport::Udp, travel + fallback),
+            ],
+            "the joiner punches at the fallback time after the response"
+        );
+        // Each side counts the rescue once (R5).
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(rescues_here(), (before.0 + 1, before.1 + 1));
     }
 
     /// A peer that already has a connection (#5858 leaves it unchanged):
@@ -3210,6 +4871,234 @@ mod driver_timing_tests {
         log
     }
 
+    fn response_deciding(
+        tx: Transaction,
+        acceptor: &PeerKeyLocation,
+        decision: Option<crate::operations::connect::native::NativeDecision>,
+    ) -> WaiterReply {
+        WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+            ConnectMsg::Response {
+                id: tx,
+                payload: ConnectResponse {
+                    acceptor: acceptor.clone(),
+                    native_decision: decision,
+                },
+            },
+        )))
+    }
+
+    /// What a joiner did with the responses it got.
+    struct DecisionRun {
+        /// The acceptors it dialled.
+        dialled: Vec<SocketAddr>,
+        /// Every acceptor's address, by index.
+        all: Vec<SocketAddr>,
+        /// The acceptors it reported to the gateway as failed.
+        connect_failed: Vec<SocketAddr>,
+        /// Each dial and when it started (from the start of the test).
+        dial_times: Vec<(SocketAddr, Duration)>,
+        /// The CONNECT's acceptor limit.
+        acceptor_limit: usize,
+    }
+
+    /// Runs a joiner that sent `sent_offer` against `responses`, each an
+    /// acceptor's index and its decision (an index may repeat, for a
+    /// duplicate response).
+    async fn dials_for_decisions(
+        name: &str,
+        sent_offer: Option<crate::operations::connect::native::NativeOffer>,
+        responses: Vec<(
+            usize,
+            Option<crate::operations::connect::native::NativeDecision>,
+        )>,
+    ) -> DecisionRun {
+        let (op_manager, events) = op_manager_with_events(name).await;
+        connect_existing_peer(&op_manager, 24949);
+        let log = scripted_event_loop(events, vec![]);
+        let tx = Transaction::new::<ConnectMsg>();
+        let gateway = peer(24950);
+        let count = responses.iter().map(|(i, _)| i + 1).max().unwrap_or(0);
+        let acceptors: Vec<_> = (0..count as u16).map(|i| peer(24951 + i)).collect();
+        let (replies_tx, replies_rx) = mpsc::channel(responses.len().max(1));
+        for (index, decision) in responses {
+            replies_tx
+                .send(response_deciding(tx, &acceptors[index], decision))
+                .await
+                .unwrap();
+        }
+        drop(replies_tx);
+        let mut connected = 0;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            super::drive_client_connect(
+                tx,
+                gateway.clone(),
+                gateway.socket_addr().unwrap(),
+                Location::new(0.5),
+                op_manager.ring.connection_manager.min_connections,
+                false,
+                replies_rx,
+                &op_manager,
+                ClientConnectKind::Standard,
+                sent_offer,
+                &mut connected,
+            ),
+        )
+        .await
+        .expect("bounded")
+        .expect("driver result");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let log = log.lock();
+        DecisionRun {
+            dialled: log.dials.iter().map(|(addr, _)| *addr).collect(),
+            dial_times: log.dials.clone(),
+            all: acceptors.iter().map(|a| a.socket_addr().unwrap()).collect(),
+            connect_failed: log.connect_failed.clone(),
+            acceptor_limit: crate::operations::connect::bootstrap::acceptor_limit(
+                op_manager.ring.connection_manager.min_connections,
+            ),
+        }
+    }
+
+    fn decision_failures_here() -> (u64, u64) {
+        let [without_offer, unsupported] =
+            crate::transport::metrics::NATIVE_DECISION_FAILURES_ON_THIS_THREAD.with(|c| c.get());
+        (without_offer, unsupported)
+    }
+
+    /// A response deciding `Native` to a joiner that offered 0 cannot be
+    /// honoured: that acceptor is not dialled, it is reported to the gateway
+    /// as failed (so the relay re-routes), and it counts as a decision without
+    /// an offer. `Udp`, no decision and an unknown decision are dialled as
+    /// today. (One run per test: an `OpManager` per test runtime.)
+    #[tokio::test(start_paused = true)]
+    async fn a_native_decision_to_a_zero_offer_fails_the_attempt() {
+        use crate::operations::connect::native::{NativeDecision, NativeOffer};
+        let before = decision_failures_here();
+        let run = dials_for_decisions(
+            "native-decision-zero-offer",
+            Some(NativeOffer::capable(0)),
+            vec![
+                (0, None),
+                (1, Some(NativeDecision::Udp)),
+                (2, Some(NativeDecision::Native)),
+                (3, Some(NativeDecision::Unknown(9))),
+            ],
+        )
+        .await;
+        assert_eq!(
+            run.dialled,
+            vec![run.all[0], run.all[1], run.all[3]],
+            "only the Native one is skipped"
+        );
+        assert_eq!(run.connect_failed, vec![run.all[2]]);
+        assert_eq!(decision_failures_here(), (before.0 + 1, before.1));
+    }
+
+    /// `Native` responses from more distinct acceptors than the CONNECT's
+    /// acceptor limit: the first `limit` are counted and dialled over UDP at
+    /// the fallback time, the rest are dropped with no message and counted as
+    /// over the cap. A `Udp` response after them is still dialled.
+    #[tokio::test(start_paused = true)]
+    async fn native_decisions_past_the_acceptor_limit_are_dropped_and_counted() {
+        use crate::operations::connect::native::{NativeDecision, NativeOffer};
+        let over_cap = || {
+            crate::transport::metrics::NATIVE_DECISIONS_OVER_CAP_ON_THIS_THREAD
+                .with(std::cell::Cell::get)
+        };
+        const NATIVE: usize = 200;
+        let before = (decision_failures_here(), over_cap());
+        let mut responses: Vec<_> = (0..NATIVE)
+            .map(|i| (i, Some(NativeDecision::Native)))
+            .collect();
+        responses.push((NATIVE, Some(NativeDecision::Udp)));
+        let run = dials_for_decisions(
+            "native-decision-over-cap",
+            Some(NativeOffer::capable(30)),
+            responses,
+        )
+        .await;
+        let limit = run.acceptor_limit;
+        assert!(
+            limit < NATIVE,
+            "premise: more Native responses than the limit"
+        );
+        assert!(run.connect_failed.is_empty(), "{:?}", run.connect_failed);
+        assert_eq!(
+            decision_failures_here(),
+            (before.0.0, before.0.1 + limit as u64)
+        );
+        assert_eq!(over_cap(), before.1 + (NATIVE - limit) as u64);
+        let mut dialled = run.dialled.clone();
+        dialled.sort();
+        let mut want: Vec<_> = run.all[..limit].to_vec();
+        want.push(run.all[NATIVE]);
+        want.sort();
+        assert_eq!(
+            dialled, want,
+            "the refused ones within the cap, and the Udp one"
+        );
+    }
+
+    /// A duplicate of a `Native` response is ignored: one count, one dial.
+    #[tokio::test(start_paused = true)]
+    async fn a_duplicate_native_decision_counts_once() {
+        use crate::operations::connect::native::{NativeDecision, NativeOffer};
+        let before = decision_failures_here();
+        let run = dials_for_decisions(
+            "native-decision-duplicate",
+            Some(NativeOffer::capable(30)),
+            vec![
+                (0, Some(NativeDecision::Native)),
+                (0, Some(NativeDecision::Native)),
+                (1, Some(NativeDecision::Udp)),
+            ],
+        )
+        .await;
+        assert_eq!(run.dialled, vec![run.all[1], run.all[0]]);
+        assert!(run.connect_failed.is_empty(), "{:?}", run.connect_failed);
+        assert_eq!(decision_failures_here(), (before.0, before.1 + 1));
+    }
+
+    /// A joiner that offered above 0 but cannot dial native when the `Native`
+    /// response comes (this test's node has no native dial, as one whose endpoint is down)
+    /// counts it as unsupported and dials that acceptor over UDP at the
+    /// fallback time, when the acceptor's own UDP fallback starts, instead of
+    /// reporting it failed: a lone punch from the acceptor cannot pass a
+    /// restricted NAT.
+    #[tokio::test(start_paused = true)]
+    async fn a_native_decision_the_joiner_lost_is_dialled_over_udp() {
+        use crate::operations::connect::native::{NativeDecision, NativeOffer};
+        let before = decision_failures_here();
+        let run = dials_for_decisions(
+            "native-decision-real-offer",
+            Some(NativeOffer::capable(30)),
+            vec![
+                (0, Some(NativeDecision::Native)),
+                (1, Some(NativeDecision::Udp)),
+            ],
+        )
+        .await;
+        assert_eq!(run.dialled, vec![run.all[1], run.all[0]]);
+        assert!(run.connect_failed.is_empty(), "{:?}", run.connect_failed);
+        assert_eq!(decision_failures_here(), (before.0, before.1 + 1));
+        let refused_at = run
+            .dial_times
+            .iter()
+            .find(|(addr, _)| *addr == run.all[0])
+            .map(|(_, at)| *at)
+            .expect("the refused acceptor was dialled");
+        assert!(
+            refused_at >= crate::transport::NATIVE_FALLBACK_AFTER,
+            "dialled at {refused_at:?}, before the acceptor's fallback ({:?})",
+            crate::transport::NATIVE_FALLBACK_AFTER
+        );
+        assert!(
+            refused_at < crate::transport::NATIVE_FALLBACK_AFTER + Duration::from_secs(1),
+            "dialled at {refused_at:?}, not at the fallback time"
+        );
+    }
+
     /// When the waiter closes, acceptors already taken are still dialled,
     /// queued ones included (review item 2: a connected peer dials one at a
     /// time, so the second acceptor is queued when the waiter closes), but a
@@ -3292,6 +5181,7 @@ mod driver_timing_tests {
                 replies_rx,
                 &op_manager,
                 ClientConnectKind::Standard,
+                Some(super::super::native::NativeOffer::capable(0)),
                 &mut connected,
             ),
             expire

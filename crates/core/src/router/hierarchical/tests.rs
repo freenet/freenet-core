@@ -989,17 +989,21 @@ fn peer_table_is_bounded_by_lru_eviction() {
 fn batched_eviction_at_production_capacity_keeps_squared_counts_exact() {
     let _guard = GlobalRng::seed_guard(0x4485_ba7c);
     let capacity = peer_capacity(Ring::DEFAULT_MAX_CONNECTIONS);
-    assert_eq!(capacity, 400);
+    assert_eq!(capacity, 128);
     let batch = (capacity / 64).max(1);
     assert!(batch > 1, "the production batch must exceed one");
     let mut stage: Stage<u32> = Stage::with_limits(Target::LogResponseTime, 10_000, capacity);
     let mut scratch = Scratch::default();
     let mut next_new = 0u32;
     let mut evictions_seen = 0;
+    // Keep the stable working set comfortably below `capacity` (at 1/3 stable,
+    // 2/3 fresh, a cycle of `stable_count` touches `3 * stable_count` distinct
+    // peers; 32 * 3 = 96 < 128 so every stable peer survives LRU eviction).
+    let stable_count = 32u32;
     for i in 0..6_000u32 {
         // Two thirds of traffic to fresh peers, the rest to a stable set.
         let peer = if i % 3 == 0 {
-            1_000_000 + (i / 3) % 50
+            1_000_000 + (i / 3) % stable_count
         } else {
             next_new += 1;
             next_new
@@ -1042,7 +1046,7 @@ fn batched_eviction_at_production_capacity_keeps_squared_counts_exact() {
         "evictions {evictions_seen}"
     );
     assert_eq!(stage.diagnostics().peer_capacity, capacity);
-    for key in 1_000_000..1_000_050 {
+    for key in 1_000_000..(1_000_000 + stable_count) {
         assert!(
             stage.peers.lookup(&key).is_some(),
             "stable peer {key} must survive"

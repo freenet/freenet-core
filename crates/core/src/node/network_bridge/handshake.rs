@@ -46,6 +46,12 @@ pub(crate) enum Event {
         peer: PeerKeyLocation,
         connection: Box<dyn PeerConnectionApi>,
         transient: bool,
+        /// The transport dialled: a native connection's key was proven in its
+        /// handshake.
+        transport: crate::operations::connect::native::DialTransport,
+        /// Who asked for the dial. Only a joiner's native successes reset
+        /// its demotion streak, as only its failures count toward it.
+        origin: crate::transport::NatAttemptOrigin,
     },
     /// An outbound connection attempt failed.
     OutboundFailed {
@@ -53,6 +59,14 @@ pub(crate) enum Event {
         peer: PeerKeyLocation,
         error: ConnectionError,
         transient: bool,
+        /// The transport dialled: a native failure is followed by a UDP dial,
+        /// so it records no backoff.
+        transport: crate::operations::connect::native::DialTransport,
+        /// How a native setup ended; `None` for a UDP dial.
+        native_outcome: Option<crate::transport::NativeSetupOutcome>,
+        /// Who asked for the dial. Only a joiner's native failures count
+        /// toward demotion.
+        origin: crate::transport::NatAttemptOrigin,
     },
 }
 
@@ -76,24 +90,34 @@ impl std::fmt::Debug for Event {
                 peer,
                 connection,
                 transient,
+                transport,
+                origin,
             } => f
                 .debug_struct("OutboundEstablished")
                 .field("transaction", transaction)
                 .field("peer", peer)
                 .field("remote_addr", &connection.remote_addr())
                 .field("transient", transient)
+                .field("transport", transport)
+                .field("origin", origin)
                 .finish(),
             Event::OutboundFailed {
                 transaction,
                 peer,
                 error,
                 transient,
+                transport,
+                native_outcome,
+                origin,
             } => f
                 .debug_struct("OutboundFailed")
                 .field("transaction", transaction)
                 .field("peer", peer)
                 .field("error", error)
                 .field("transient", transient)
+                .field("transport", transport)
+                .field("native_outcome", native_outcome)
+                .field("origin", origin)
                 .finish(),
         }
     }
@@ -119,6 +143,15 @@ pub(crate) enum Command {
         transient: bool,
         /// Why this dial is made (telemetry only).
         origin: crate::transport::NatAttemptOrigin,
+        /// Which transport to dial (`Native` from the connect op only).
+        transport: crate::operations::connect::native::DialTransport,
+        /// This is the joiner's OWN join dial to a configured gateway (the
+        /// event loop's dial for a message to a gateway it has no transport
+        /// to). Only such a dial may try a native join first. A CONNECT
+        /// acceptor's hole-punch dial to a gateway, and the UDP dial
+        /// beside a pending native one, are `false`: `origin` says
+        /// `Gateway` for them too (telemetry), so it cannot tell them apart.
+        gateway_join: bool,
     },
     /// Register expectation for an inbound connection from `addr`, which the
     /// connect op is dialling under `peer_key`. A matched connection is
@@ -176,7 +209,7 @@ impl HandshakeHandler {
     pub fn new(
         inbound: Box<dyn InboundAcceptor>,
         outbound: Arc<dyn OutboundConnector>,
-        _connection_manager: ConnectionManager,
+        connection_manager: ConnectionManager,
         _router: Arc<RwLock<Router>>,
         _this_location: Option<Location>,
         _is_gateway: bool,
@@ -185,9 +218,19 @@ impl HandshakeHandler {
     ) -> (Self, CommandSender) {
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (event_tx, event_rx) = mpsc::channel(128);
+        let gateway_join = GatewayJoinPolicy::of(&connection_manager);
 
         GlobalExecutor::spawn(async move {
-            run_driver(inbound, outbound, cmd_rx, event_tx, peer_ready, clock).await;
+            run_driver(
+                inbound,
+                outbound,
+                cmd_rx,
+                event_tx,
+                peer_ready,
+                clock,
+                Some(gateway_join),
+            )
+            .await;
         });
 
         (
@@ -360,6 +403,7 @@ async fn run_driver(
     events_tx: mpsc::Sender<Event>,
     peer_ready: Option<Arc<std::sync::atomic::AtomicBool>>,
     clock: DynTimeSource,
+    gateway_join: Option<GatewayJoinPolicy>,
 ) {
     use tokio::select;
 
@@ -378,8 +422,8 @@ async fn run_driver(
         select! {
             _ = sweep_timer.tick() => expected_inbound.sweep(),
             command = commands_rx.recv() => match command {
-                Some(Command::Connect { peer, transaction, transient, origin }) => {
-                    spawn_outbound(outbound.clone(), events_tx.clone(), peer, transaction, transient, origin, peer_ready.clone());
+                Some(Command::Connect { peer, transaction, transient, origin, transport, gateway_join: join }) => {
+                    spawn_outbound(outbound.clone(), events_tx.clone(), OutboundDial { peer, transaction, transient, origin, transport, join }, peer_ready.clone(), gateway_join.clone());
                 }
                 Some(Command::ExpectInbound { addr, peer_key, transaction, transient }) => {
                     expected_inbound.register(addr, peer_key, transaction, transient);
@@ -403,7 +447,14 @@ async fn run_driver(
                         }
 
                         let remote_addr = conn.remote_addr();
-                        let entry = expected_inbound.consume(remote_addr);
+                        // A gateway's native joiner (#5940, phase B) proved its
+                        // key and was never expected: it leaves any expectation
+                        // for its address to the UDP connection it names.
+                        let entry = if conn.native_joiner_key().is_some() {
+                            None
+                        } else {
+                            expected_inbound.consume(remote_addr)
+                        };
                         let (matched, transaction, transient) = if let Some(entry) = entry {
                             (InboundMatch::Expected(entry.peer_key), entry.transaction, entry.transient)
                         } else {
@@ -492,23 +543,30 @@ async fn run_driver(
     }
 }
 
-fn spawn_outbound(
-    outbound: Arc<dyn OutboundConnector>,
-    events_tx: mpsc::Sender<Event>,
+/// One outbound connect the driver was asked for (`Command::Connect`).
+struct OutboundDial {
     peer: PeerKeyLocation,
     transaction: Transaction,
     transient: bool,
     origin: crate::transport::NatAttemptOrigin,
+    transport: crate::operations::connect::native::DialTransport,
+    /// See `Command::Connect::gateway_join`.
+    join: bool,
+}
+
+fn spawn_outbound(
+    outbound: Arc<dyn OutboundConnector>,
+    events_tx: mpsc::Sender<Event>,
+    dial: OutboundDial,
     peer_ready: Option<Arc<std::sync::atomic::AtomicBool>>,
+    gateway_join: Option<GatewayJoinPolicy>,
 ) {
     GlobalExecutor::spawn(async move {
         let event = connect_outbound(
             &*outbound,
-            peer,
-            transaction,
-            transient,
-            origin,
+            dial,
             peer_ready.as_deref(),
+            gateway_join.as_ref(),
         )
         .await;
 
@@ -528,25 +586,267 @@ fn spawn_outbound(
 /// [`OutboundConnector`]); that unbounded stage is #5947.
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest a native gateway join may run: the native setup's own window
+/// (8 s, `setup::NATIVE_WINDOW`) plus 1 s. The setup ends itself first; this
+/// is the safety net for a setup that never reports.
+const GATEWAY_NATIVE_JOIN_CAP: Duration = Duration::from_secs(9);
+
+/// The longest a gateway join with a native attempt may take in all: the
+/// native attempt, then the UDP fallback with what is left of this. The
+/// fallback gets at most `OUTBOUND_CONNECT_TIMEOUT` (10 s), so after the
+/// worst native attempt (9 s) it has 7 s. The bootstrap's silent-round
+/// clock (`GATEWAY_ANSWER_DEADLINE`, 15 s) starts before the dial, so a join
+/// rescued late in this budget can count as one silent round; that happens
+/// at most once per cooldown per gateway. The event loop's resend waiter for
+/// the message that caused the dial gives up after
+/// `RESEND_WAITER_SECS` (20 s), so a join ends at least 4 s before it.
+const GATEWAY_JOIN_BUDGET: Duration = Duration::from_secs(16);
+
+/// The resend waiter's timeout in `p2p_protoc.rs` (the `Duration::from_secs(20)`
+/// after the ConnectPeer enqueue); a test pins that it is still 20.
+const RESEND_WAITER_SECS: u64 = 20;
+
+const _: () = assert!(
+    GATEWAY_JOIN_BUDGET.as_secs() + 4 <= RESEND_WAITER_SECS
+        && GATEWAY_NATIVE_JOIN_CAP.as_secs() < GATEWAY_JOIN_BUDGET.as_secs()
+);
+
+/// What the driver reads to decide whether a join to a gateway tries a
+/// native connection first (#5940, phase B): the node's native connect state
+/// (readiness, the gateways the index marks native, the slice, the failure
+/// cooldown) and its own key.
+#[derive(Clone)]
+pub(crate) struct GatewayJoinPolicy {
+    native: Arc<crate::operations::connect::native::NativeConnectState>,
+    own: TransportPublicKey,
+}
+
+impl GatewayJoinPolicy {
+    pub(crate) fn of(connection_manager: &ConnectionManager) -> Self {
+        Self {
+            native: connection_manager.native_connect_shared(),
+            own: (*connection_manager.pub_key).clone(),
+        }
+    }
+
+    /// How a dial with `origin` to `peer` at `addr` connects. Only a join to
+    /// a configured gateway can try native first.
+    fn plan(
+        &self,
+        origin: crate::transport::NatAttemptOrigin,
+        addr: SocketAddr,
+        peer: &TransportPublicKey,
+    ) -> crate::operations::connect::native::GatewayJoinPlan {
+        if origin == crate::transport::NatAttemptOrigin::Gateway {
+            self.native.plan_gateway_join(&self.own, addr, peer)
+        } else {
+            crate::operations::connect::native::GatewayJoinPlan::Legacy
+        }
+    }
+}
+
+/// A native join to the gateway `peer` at `addr`, within the native setup's
+/// own window (8 s). Every end is counted as `gateway_native_join_<label>`
+/// (and a failure's cause as `gateway_native_join_failure_<label>`). Cooldown
+/// updates happen in `connect_outbound` once the join (and any UDP fallback)
+/// finishes.
+async fn join_gateway_native(
+    outbound: &dyn OutboundConnector,
+    peer: &PeerKeyLocation,
+    addr: SocketAddr,
+) -> Result<Box<dyn PeerConnectionApi>, crate::transport::NativeSetupOutcome> {
+    use crate::transport::metrics::GatewayNativeJoin;
+    let dial = crate::transport::NativeDial {
+        addr,
+        key: peer.pub_key.clone(),
+        is_gateway: true,
+        within: crate::operations::connect::native::NATIVE_CONNECT_WITHIN,
+        join: true,
+    };
+    let result =
+        match tokio::time::timeout(GATEWAY_NATIVE_JOIN_CAP, outbound.connect_native(dial)).await {
+            Ok(result) => result,
+            Err(_) => Err(crate::transport::NativeSetupOutcome::TimedOut),
+        };
+    #[cfg(any(test, feature = "testing"))]
+    crate::operations::connect::native_wire_trace::record_at(
+        addr,
+        crate::operations::connect::native_wire_trace::NativeWireEvent::GatewayNativeJoin {
+            established: result.is_ok(),
+        },
+    );
+    match &result {
+        Ok(_) => crate::transport::TRANSPORT_METRICS
+            .record_gateway_native_join(GatewayNativeJoin::Established, addr),
+        Err(outcome) => {
+            tracing::debug!(
+                %addr,
+                label = outcome.label(),
+                "native gateway join gave no connection"
+            );
+            crate::transport::TRANSPORT_METRICS
+                .record_gateway_native_join(GatewayNativeJoin::Failed, addr);
+            crate::transport::TRANSPORT_METRICS.record_gateway_native_join_failure(*outcome, addr);
+        }
+    }
+    result
+}
+
 /// Run one outbound connect to `peer` and report it as the event the driver
 /// emits. Sets `peer_ready` only on success.
+///
+/// A UDP dial to a gateway may first try a native join
+/// ([`GatewayJoinPolicy`]). While `breaker::udp_fallback()` is true, a native
+/// failure runs the UDP dial at once and cools the gateway down only if that
+/// UDP fallback succeeds; a failed UDP dial during cooldown clears the stale
+/// cooldown. With `breaker::udp_fallback()` false, a failed native join fails
+/// directly without dialling UDP. The event names the transport that
+/// connected, so a native join reaches the event loop as a native connection.
 async fn connect_outbound(
     outbound: &dyn OutboundConnector,
-    peer: PeerKeyLocation,
-    transaction: Transaction,
-    transient: bool,
-    origin: crate::transport::NatAttemptOrigin,
+    dial: OutboundDial,
     peer_ready: Option<&std::sync::atomic::AtomicBool>,
+    gateway_join: Option<&GatewayJoinPolicy>,
 ) -> Event {
+    let OutboundDial {
+        peer,
+        transaction,
+        transient,
+        origin,
+        mut transport,
+        join,
+    } = dial;
     let addr = peer
         .socket_addr()
         .expect("Connect requires known peer address");
-    let connect_future = outbound.connect(peer.pub_key.clone(), addr, origin).await;
-    let result: Result<Box<dyn PeerConnectionApi>, ConnectionError> =
-        match tokio::time::timeout(OUTBOUND_CONNECT_TIMEOUT, connect_future).await {
-            Ok(res) => res.map_err(|err| err.into()),
-            Err(_) => Err(ConnectionError::Timeout),
+    let mut native_outcome = None;
+    let result: Result<Box<dyn PeerConnectionApi>, ConnectionError> = match transport {
+        crate::operations::connect::native::DialTransport::Udp => {
+            use crate::operations::connect::native::GatewayJoinPlan;
+            let plan = match gateway_join {
+                Some(policy) if join => Some((policy, policy.plan(origin, addr, peer.pub_key()))),
+                _ => None,
+            };
+            let started = tokio::time::Instant::now();
+            let joined = match plan {
+                Some((_, GatewayJoinPlan::NativeFirst)) => {
+                    Some(join_gateway_native(outbound, &peer, addr).await)
+                }
+                Some((_, GatewayJoinPlan::Legacy | GatewayJoinPlan::LegacyCoolingDown)) | None => {
+                    None
+                }
+            };
+            match joined {
+                Some(Ok(connection)) => {
+                    if let Some((policy, _)) = plan {
+                        policy.native.record_gateway_join(addr, true);
+                    }
+                    crate::transport::TRANSPORT_METRICS
+                        .record_gateway_native_join_time(started.elapsed(), addr);
+                    transport = crate::operations::connect::native::DialTransport::native_now();
+                    Ok(connection)
+                }
+                Some(Err(outcome)) if !crate::transport::quic::breaker::udp_fallback() => {
+                    if outcome == crate::transport::NativeSetupOutcome::TimedOut {
+                        Err(ConnectionError::Timeout)
+                    } else {
+                        Err(ConnectionError::FailedConnectOp)
+                    }
+                }
+                joined => {
+                    let connect_future = outbound.connect(peer.pub_key.clone(), addr, origin).await;
+                    // After a native attempt the fallback shares the join's
+                    // budget (`GATEWAY_JOIN_BUDGET`).
+                    let connect_within = match joined {
+                        Some(_) => OUTBOUND_CONNECT_TIMEOUT
+                            .min(GATEWAY_JOIN_BUDGET.saturating_sub(started.elapsed())),
+                        None => OUTBOUND_CONNECT_TIMEOUT,
+                    };
+                    let result = match tokio::time::timeout(connect_within, connect_future).await {
+                        Ok(res) => res.map_err(|err| err.into()),
+                        Err(_) => Err(ConnectionError::Timeout),
+                    };
+                    if joined.is_some() {
+                        use crate::transport::metrics::GatewayNativeJoin;
+                        if result.is_ok() {
+                            if let Some((policy, _)) = plan {
+                                policy.native.record_gateway_join(addr, false);
+                            }
+                            crate::transport::TRANSPORT_METRICS
+                                .record_gateway_native_join_time(started.elapsed(), addr);
+                        } else if let Some((policy, _)) = plan {
+                            policy.native.clear_gateway_cooldown(addr);
+                        }
+                        #[cfg(any(test, feature = "testing"))]
+                        crate::operations::connect::native_wire_trace::record_at(
+                            addr,
+                            crate::operations::connect::native_wire_trace::NativeWireEvent::GatewayJoinFallback {
+                                connected: result.is_ok(),
+                            },
+                        );
+                        crate::transport::TRANSPORT_METRICS.record_gateway_native_join(
+                            if result.is_ok() {
+                                GatewayNativeJoin::FallbackConnected
+                            } else {
+                                GatewayNativeJoin::FallbackFailed
+                            },
+                            addr,
+                        );
+                    } else if let Some((policy, GatewayJoinPlan::LegacyCoolingDown)) = plan
+                        && result.is_err()
+                    {
+                        policy.native.clear_gateway_cooldown(addr);
+                    }
+                    result
+                }
+            }
+        }
+        crate::operations::connect::native::DialTransport::Native { deadline } => {
+            let dial = crate::transport::NativeDial {
+                addr,
+                key: peer.pub_key.clone(),
+                is_gateway: matches!(origin, crate::transport::NatAttemptOrigin::Gateway),
+                // What is left of the dial's deadline now, as the setup starts.
+                within: deadline.saturating_duration_since(tokio::time::Instant::now()),
+                join: false,
+            };
+            // Not a transport failure for the address: the connect op falls
+            // back to a UDP dial at its fallback time, which decides that.
+            outbound.connect_native(dial).await.map_err(|outcome| {
+                tracing::debug!(%addr, label = outcome.label(), "native dial gave no connection");
+                native_outcome = Some(outcome);
+                ConnectionError::FailedConnectOp
+            })
+        }
+    };
+
+    // A native dial ended: the treated arm, and the setup's outcome by the side
+    // the origin names. A dial of another origin (a gateway join) is in the
+    // total only. Counted here, where the dial's own result is known, not
+    // derived from other counters.
+    if transport.is_native() {
+        use crate::transport::{ConnectArm, NativeConnectSide, NativeSetupOutcome};
+        let side = match origin {
+            crate::transport::NatAttemptOrigin::ConnectJoiner => Some(NativeConnectSide::Joiner),
+            crate::transport::NatAttemptOrigin::ConnectAcceptor => {
+                Some(NativeConnectSide::Acceptor)
+            }
+            crate::transport::NatAttemptOrigin::Gateway
+            | crate::transport::NatAttemptOrigin::RingPeerNoTransport => None,
         };
+        let outcome = if result.is_ok() {
+            Some(NativeSetupOutcome::Established)
+        } else {
+            native_outcome
+        };
+        if let Some(side) = side {
+            let metrics = &crate::transport::TRANSPORT_METRICS;
+            metrics.record_connect_arm(ConnectArm::Treated, side, result.is_ok());
+            if let Some(outcome) = outcome {
+                metrics.record_connect_native_setup_by_side(side, outcome);
+            }
+        }
+    }
 
     // Only mark peer as ready after a successful connection
     if result.is_ok() {
@@ -561,12 +861,17 @@ async fn connect_outbound(
             peer,
             connection,
             transient,
+            transport,
+            origin,
         },
         Err(error) => Event::OutboundFailed {
             transaction,
             peer,
             error,
             transient,
+            transport,
+            native_outcome,
+            origin,
         },
     }
 }
@@ -593,6 +898,8 @@ mod tests {
     struct NullConnection(SocketAddr);
 
     impl PeerConnectionApi for NullConnection {
+        fn set_peer_identity(&mut self, _key: crate::transport::TransportPublicKey) {}
+
         fn remote_addr(&self) -> SocketAddr {
             self.0
         }
@@ -648,6 +955,136 @@ mod tests {
         }
     }
 
+    /// A gateway's native joiner (#5940, phase B), as its transport hands
+    /// it over: a [`NullConnection`] with a proven key.
+    struct JoinConnection(NullConnection, crate::transport::TransportPublicKey);
+
+    impl PeerConnectionApi for JoinConnection {
+        fn native_joiner_key(&self) -> Option<crate::transport::TransportPublicKey> {
+            Some(self.1.clone())
+        }
+
+        fn set_peer_identity(&mut self, key: crate::transport::TransportPublicKey) {
+            self.0.set_peer_identity(key)
+        }
+
+        fn remote_addr(&self) -> SocketAddr {
+            self.0.remote_addr()
+        }
+
+        fn remote_version(&self) -> Option<(u8, u8, u16)> {
+            self.0.remote_version()
+        }
+
+        fn send_bytes(
+            &mut self,
+            data: Vec<u8>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
+        {
+            self.0.send_bytes(data)
+        }
+
+        fn recv(
+            &mut self,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, TransportError>> + Send + '_>>
+        {
+            self.0.recv()
+        }
+
+        fn set_inbound_stream_registry(
+            &mut self,
+            registry: Arc<dyn crate::transport::InboundStreamRegistry>,
+        ) {
+            self.0.set_inbound_stream_registry(registry)
+        }
+
+        fn send_stream_data(
+            &mut self,
+            stream_id: crate::transport::StreamId,
+            data: bytes::Bytes,
+            metadata: Option<bytes::Bytes>,
+            completion_tx: Option<
+                tokio::sync::oneshot::Sender<crate::transport::StreamSendOutcome>,
+            >,
+            progress: Option<Arc<dyn crate::transport::StreamProgressObserver>>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
+        {
+            self.0
+                .send_stream_data(stream_id, data, metadata, completion_tx, progress)
+        }
+
+        fn pipe_stream_data(
+            &mut self,
+            outbound_stream_id: crate::transport::StreamId,
+            inbound_handle: crate::transport::IncomingStream,
+            metadata: Option<bytes::Bytes>,
+            progress: Option<Arc<dyn crate::transport::StreamProgressObserver>>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
+        {
+            self.0
+                .pipe_stream_data(outbound_stream_id, inbound_handle, metadata, progress)
+        }
+    }
+
+    /// A native join is reported as unexpected and leaves the expectation
+    /// for its address in place, for the UDP connection the expectation
+    /// names.
+    #[tokio::test(start_paused = true)]
+    async fn a_native_join_leaves_an_expectation_for_its_address() {
+        let (conn_tx, conn_rx) = mpsc::channel(4);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let _driver = GlobalExecutor::spawn(run_driver(
+            Box::new(ChannelAcceptor(conn_rx)),
+            Arc::new(ScriptedConnector {
+                enqueue: Duration::ZERO,
+                handshake: Handshake::Hangs,
+                origins: Default::default(),
+                native_dials: Default::default(),
+            }),
+            cmd_rx,
+            event_tx,
+            None,
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            None,
+        ));
+        let addr: SocketAddr = "127.0.0.1:4310".parse().unwrap();
+        let expected = TransportKeypair::new().public().clone();
+        cmd_tx
+            .send(Command::ExpectInbound {
+                addr,
+                peer_key: Some(expected.clone()),
+                transaction: None,
+                transient: false,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let joiner = TransportKeypair::new().public().clone();
+        conn_tx
+            .send(Box::new(JoinConnection(NullConnection(addr), joiner)))
+            .await
+            .ok()
+            .unwrap();
+        let Some(Event::InboundConnection { matched, .. }) = event_rx.recv().await else {
+            panic!("expected an InboundConnection");
+        };
+        assert_eq!(matched, InboundMatch::Unexpected, "the native join");
+        conn_tx
+            .send(Box::new(NullConnection(addr)))
+            .await
+            .ok()
+            .unwrap();
+        let Some(Event::InboundConnection { matched, .. }) = event_rx.recv().await else {
+            panic!("expected an InboundConnection");
+        };
+        assert_eq!(
+            matched,
+            InboundMatch::Expected(Some(expected)),
+            "the expectation is still there"
+        );
+    }
+
     /// An `InboundAcceptor` that yields whatever the test sends it, and
     /// `None` once the test drops the sender.
     struct ChannelAcceptor(mpsc::Receiver<Box<dyn PeerConnectionApi>>);
@@ -668,6 +1105,7 @@ mod tests {
             enqueue: Duration::ZERO,
             handshake: Handshake::Succeeds,
             origins: Default::default(),
+            native_dials: Default::default(),
         });
         let driver = GlobalExecutor::spawn(run_driver(
             Box::new(ChannelAcceptor(conn_rx)),
@@ -676,6 +1114,7 @@ mod tests {
             event_tx,
             None,
             Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            None,
         ));
         cmd_tx
             .send(Command::Connect {
@@ -683,6 +1122,8 @@ mod tests {
                 transaction: Transaction::new::<ConnectMsg>(),
                 transient: false,
                 origin: crate::transport::NatAttemptOrigin::Gateway,
+                transport: crate::operations::connect::native::DialTransport::Udp,
+                gateway_join: false,
             })
             .await
             .unwrap();
@@ -713,11 +1154,13 @@ mod tests {
                 enqueue: Duration::ZERO,
                 handshake: Handshake::Hangs,
                 origins: Default::default(),
+                native_dials: Default::default(),
             }),
             cmd_rx,
             event_tx,
             Some(ready.clone()),
             Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            None,
         ));
 
         let expected_addr: SocketAddr = "127.0.0.1:4300".parse().unwrap();
@@ -807,6 +1250,8 @@ mod tests {
         handshake: Handshake,
         /// The origin each `connect` was called with.
         origins: parking_lot::Mutex<Vec<crate::transport::NatAttemptOrigin>>,
+        /// Each native dial `connect_native` was called with.
+        native_dials: parking_lot::Mutex<Vec<crate::transport::NativeDial>>,
     }
 
     impl OutboundConnector for ScriptedConnector {
@@ -838,6 +1283,14 @@ mod tests {
                 pending
             })
         }
+
+        fn connect_native(
+            &self,
+            dial: crate::transport::NativeDial,
+        ) -> crate::transport::NativeConnectFuture<'_> {
+            self.native_dials.lock().push(dial);
+            Box::pin(async { Err(crate::transport::NativeSetupOutcome::Unavailable) })
+        }
     }
 
     struct ConnectRun {
@@ -861,6 +1314,7 @@ mod tests {
             enqueue,
             handshake,
             origins: Default::default(),
+            native_dials: Default::default(),
         };
         let ready = std::sync::atomic::AtomicBool::new(false);
         let peer = make_peer(4200);
@@ -868,11 +1322,16 @@ mod tests {
         let start = tokio::time::Instant::now();
         let event = connect_outbound(
             &connector,
-            peer.clone(),
-            transaction,
-            true,
-            RUN_ORIGIN,
+            super::OutboundDial {
+                peer: peer.clone(),
+                transaction,
+                transient: true,
+                origin: RUN_ORIGIN,
+                transport: crate::operations::connect::native::DialTransport::Udp,
+                join: false,
+            },
             Some(&ready),
+            None,
         )
         .await;
         ConnectRun {
@@ -885,6 +1344,167 @@ mod tests {
         }
     }
 
+    /// A connector whose native setup gives a connection or `TimedOut`.
+    struct NativeOnly {
+        succeeds: bool,
+    }
+
+    impl OutboundConnector for NativeOnly {
+        // Two stages by design: see `OutboundConnector::connect`.
+        #[allow(clippy::async_yields_async)]
+        fn connect(
+            &self,
+            _remote_public_key: crate::transport::TransportPublicKey,
+            _remote_addr: SocketAddr,
+            _origin: crate::transport::NatAttemptOrigin,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = crate::transport::PendingConnection> + Send + '_>,
+        > {
+            Box::pin(async {
+                let pending: crate::transport::PendingConnection = Box::pin(std::future::pending());
+                pending
+            })
+        }
+
+        fn connect_native(
+            &self,
+            dial: crate::transport::NativeDial,
+        ) -> crate::transport::NativeConnectFuture<'_> {
+            let succeeds = self.succeeds;
+            Box::pin(async move {
+                if succeeds {
+                    Ok(Box::new(NullConnection(dial.addr)) as Box<dyn PeerConnectionApi>)
+                } else {
+                    Err(crate::transport::NativeSetupOutcome::TimedOut)
+                }
+            })
+        }
+    }
+
+    /// A native dial of a CONNECT counts as the treated arm and under its
+    /// setup outcome, by the side its origin names; a native dial of another
+    /// origin (a gateway join) counts for neither; a UDP dial for neither.
+    #[tokio::test(start_paused = true)]
+    async fn a_native_dial_counts_as_treated_by_the_side_of_its_origin() {
+        use crate::transport::NatAttemptOrigin as Origin;
+        use crate::transport::NativeSetupOutcome as Outcome;
+        use crate::transport::metrics::{
+            CONNECT_ARM_ON_THIS_THREAD, CONNECT_SETUP_BY_SIDE_ON_THIS_THREAD, ConnectArmCounter,
+        };
+        let cases = [
+            (
+                Origin::ConnectJoiner,
+                true,
+                vec![
+                    ConnectArmCounter::TreatedAttemptsJoiner,
+                    ConnectArmCounter::TreatedEstablishedJoiner,
+                ],
+                Some((0, Outcome::Established)),
+            ),
+            (
+                Origin::ConnectJoiner,
+                false,
+                vec![ConnectArmCounter::TreatedAttemptsJoiner],
+                Some((0, Outcome::TimedOut)),
+            ),
+            (
+                Origin::ConnectAcceptor,
+                true,
+                vec![
+                    ConnectArmCounter::TreatedAttemptsAcceptor,
+                    ConnectArmCounter::TreatedEstablishedAcceptor,
+                ],
+                Some((1, Outcome::Established)),
+            ),
+            (
+                Origin::ConnectAcceptor,
+                false,
+                vec![ConnectArmCounter::TreatedAttemptsAcceptor],
+                Some((1, Outcome::TimedOut)),
+            ),
+            (Origin::Gateway, true, vec![], None),
+            (Origin::Gateway, false, vec![], None),
+        ];
+        for (origin, succeeds, arm_moves, setup_moves) in cases {
+            let arm_before = CONNECT_ARM_ON_THIS_THREAD.with(|c| c.get());
+            let setup_before = CONNECT_SETUP_BY_SIDE_ON_THIS_THREAD.with(|c| c.get());
+            let _ = connect_outbound(
+                &NativeOnly { succeeds },
+                super::OutboundDial {
+                    peer: make_peer(4210),
+                    transaction: Transaction::new::<ConnectMsg>(),
+                    transient: false,
+                    origin,
+                    transport: crate::operations::connect::native::DialTransport::Native {
+                        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                    },
+                    join: false,
+                },
+                None,
+                None,
+            )
+            .await;
+            let mut want_arm = arm_before;
+            for counter in &arm_moves {
+                want_arm[*counter as usize] += 1;
+            }
+            assert_eq!(
+                CONNECT_ARM_ON_THIS_THREAD.with(|c| c.get()),
+                want_arm,
+                "{origin:?} succeeds {succeeds}: arm"
+            );
+            let mut want_setup = setup_before;
+            if let Some((side, outcome)) = setup_moves {
+                want_setup[side][outcome as usize] += 1;
+            }
+            assert_eq!(
+                CONNECT_SETUP_BY_SIDE_ON_THIS_THREAD.with(|c| c.get()),
+                want_setup,
+                "{origin:?} succeeds {succeeds}: setup by side"
+            );
+        }
+        // A UDP dial counts for neither.
+        let arm_before = CONNECT_ARM_ON_THIS_THREAD.with(|c| c.get());
+        let _ = run_connect(Duration::ZERO, Handshake::Succeeds).await;
+        assert_eq!(CONNECT_ARM_ON_THIS_THREAD.with(|c| c.get()), arm_before);
+    }
+
+    /// A native dial hands the setup what is left of its deadline when the
+    /// setup starts (10.2 items 11 and 12): the time the dial took to get
+    /// here comes out of the window.
+    #[tokio::test(start_paused = true)]
+    async fn a_native_dial_hands_the_setup_what_is_left_of_its_deadline() {
+        let connector = ScriptedConnector {
+            enqueue: Duration::ZERO,
+            handshake: Handshake::Succeeds,
+            origins: Default::default(),
+            native_dials: Default::default(),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+        // The dial waited 2 s on its way to the transport.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let peer = make_peer(4201);
+        let event = connect_outbound(
+            &connector,
+            super::OutboundDial {
+                peer: peer.clone(),
+                transaction: Transaction::new::<ConnectMsg>(),
+                transient: false,
+                origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+                transport: crate::operations::connect::native::DialTransport::Native { deadline },
+                join: false,
+            },
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        let dials = connector.native_dials.lock();
+        assert_eq!(dials.len(), 1, "one native dial");
+        assert_eq!(dials[0].within, Duration::from_secs(5));
+        assert_eq!(Some(dials[0].addr), peer.socket_addr());
+    }
+
     /// A completed handshake becomes `OutboundEstablished` carrying the peer,
     /// transaction and transient flag, and marks the peer ready.
     #[tokio::test(start_paused = true)]
@@ -895,6 +1515,8 @@ mod tests {
             peer,
             connection,
             transient,
+            transport: _,
+            origin,
         } = run.event
         else {
             panic!("expected OutboundEstablished, got {:?}", run.event);
@@ -904,6 +1526,7 @@ mod tests {
         assert_eq!(connection.remote_addr(), run.peer.socket_addr().unwrap());
         assert!(transient);
         assert!(run.ready, "a successful connect marks the peer ready");
+        assert_eq!(origin, RUN_ORIGIN, "the event carries the dial's origin");
         assert_eq!(
             run.origins,
             vec![RUN_ORIGIN],
@@ -921,6 +1544,9 @@ mod tests {
             peer,
             error,
             transient,
+            transport: _,
+            native_outcome: _,
+            origin: _,
         } = run.event
         else {
             panic!("expected OutboundFailed, got {:?}", run.event);
@@ -1031,11 +1657,13 @@ mod tests {
                 enqueue: Duration::ZERO,
                 handshake: Handshake::Hangs,
                 origins: Default::default(),
+                native_dials: Default::default(),
             }),
             cmd_rx,
             event_tx,
             None,
             Arc::new(clock.clone()),
+            None,
         ));
         let addr: SocketAddr = "127.0.0.1:4140".parse().unwrap();
         cmd_tx
@@ -1267,5 +1895,615 @@ mod tests {
             matches!(res, Err(mpsc::error::SendTimeoutError::Closed(_))),
             "a closed channel (event loop gone) must report Closed (break), got {res:?}"
         );
+    }
+
+    /// A connector for the gateway-join tests: the native setup gives a
+    /// connection or fails as scripted, and every call is recorded.
+    struct GatewayConnector {
+        native_ok: bool,
+        native_err: crate::transport::NativeSetupOutcome,
+        /// How long the native setup takes before it ends.
+        native_takes: Duration,
+        udp: Handshake,
+        native_dials: parking_lot::Mutex<Vec<crate::transport::NativeDial>>,
+        udp_origins: parking_lot::Mutex<Vec<crate::transport::NatAttemptOrigin>>,
+    }
+
+    impl GatewayConnector {
+        fn new(native_ok: bool, udp: Handshake) -> Self {
+            Self {
+                native_ok,
+                native_err: crate::transport::NativeSetupOutcome::TimedOut,
+                native_takes: Duration::ZERO,
+                udp,
+                native_dials: Default::default(),
+                udp_origins: Default::default(),
+            }
+        }
+    }
+
+    impl OutboundConnector for GatewayConnector {
+        #[allow(clippy::async_yields_async)]
+        fn connect(
+            &self,
+            _remote_public_key: crate::transport::TransportPublicKey,
+            remote_addr: SocketAddr,
+            origin: crate::transport::NatAttemptOrigin,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = crate::transport::PendingConnection> + Send + '_>,
+        > {
+            self.udp_origins.lock().push(origin);
+            let udp = self.udp;
+            Box::pin(async move {
+                let pending: crate::transport::PendingConnection = match udp {
+                    Handshake::Succeeds => Box::pin(async move {
+                        Ok(Box::new(NullConnection(remote_addr)) as Box<dyn PeerConnectionApi>)
+                    }),
+                    Handshake::Fails => Box::pin(async {
+                        Err(TransportError::ConnectionEstablishmentFailure {
+                            cause: "refused".into(),
+                        })
+                    }),
+                    Handshake::Hangs => Box::pin(std::future::pending()),
+                };
+                pending
+            })
+        }
+
+        fn connect_native(
+            &self,
+            dial: crate::transport::NativeDial,
+        ) -> crate::transport::NativeConnectFuture<'_> {
+            let addr = dial.addr;
+            self.native_dials.lock().push(dial);
+            let (ok, err, takes) = (self.native_ok, self.native_err, self.native_takes);
+            Box::pin(async move {
+                tokio::time::sleep(takes).await;
+                if ok {
+                    Ok(Box::new(NullConnection(addr)) as Box<dyn PeerConnectionApi>)
+                } else {
+                    Err(err)
+                }
+            })
+        }
+    }
+
+    /// A policy for a node that can dial native, at 100%, with `marked`
+    /// gateways native in the index. Keep the returned sender alive: the
+    /// endpoint reads as down once it is dropped.
+    fn gateway_policy(
+        marked: &[SocketAddr],
+    ) -> (
+        GatewayJoinPolicy,
+        tokio::sync::watch::Sender<crate::transport::QuicAvailability>,
+    ) {
+        use crate::transport::{QuicAvailability, QuicAvailabilityWatch};
+        let (endpoint, watch) = QuicAvailabilityWatch::for_test(QuicAvailability::Up);
+        let native = crate::operations::connect::native::NativeConnectState::new(None)
+            .with_gateway_join_override(Some(100));
+        native.set_endpoint(watch, true);
+        native.set_native_gateways(marked.iter().copied());
+        let own = TransportKeypair::new().public().clone();
+        (
+            GatewayJoinPolicy {
+                native: Arc::new(native),
+                own,
+            },
+            endpoint,
+        )
+    }
+
+    async fn dial_gateway(
+        connector: &GatewayConnector,
+        peer: &PeerKeyLocation,
+        origin: crate::transport::NatAttemptOrigin,
+        policy: Option<&GatewayJoinPolicy>,
+    ) -> Event {
+        dial_gateway_as(connector, peer, origin, policy, true).await
+    }
+
+    /// [`dial_gateway`], `join` saying whether it is the joiner's own join dial.
+    async fn dial_gateway_as(
+        connector: &GatewayConnector,
+        peer: &PeerKeyLocation,
+        origin: crate::transport::NatAttemptOrigin,
+        policy: Option<&GatewayJoinPolicy>,
+        join: bool,
+    ) -> Event {
+        connect_outbound(
+            connector,
+            super::OutboundDial {
+                peer: peer.clone(),
+                transaction: Transaction::new::<ConnectMsg>(),
+                transient: true,
+                origin,
+                transport: crate::operations::connect::native::DialTransport::Udp,
+                join,
+            },
+            None,
+            policy,
+        )
+        .await
+    }
+
+    fn connected_transport(event: &Event) -> crate::operations::connect::native::DialTransport {
+        match event {
+            Event::OutboundEstablished { transport, .. } => *transport,
+            Event::InboundConnection { .. } | Event::OutboundFailed { .. } => {
+                panic!("expected OutboundEstablished")
+            }
+        }
+    }
+
+    /// A join to a marked gateway tries a native join first (the client,
+    /// marked as a gateway join) and, when it connects, never dials UDP; the
+    /// event names the native transport, so the event loop keeps a native
+    /// connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_marked_gateway_is_joined_natively_first() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4301);
+        let (policy, _endpoint) = gateway_policy(&[gateway.socket_addr().unwrap()]);
+        let connector = GatewayConnector::new(true, Handshake::Succeeds);
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(connected_transport(&event).is_native());
+        assert!(connector.udp_origins.lock().is_empty(), "no UDP dial");
+        let dials = connector.native_dials.lock();
+        assert_eq!(dials.len(), 1);
+        assert!(dials[0].join && dials[0].is_gateway);
+        assert_eq!(&dials[0].key, gateway.pub_key());
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Established", "Lt1S"],
+            "counted as a native join, with its time"
+        );
+    }
+
+    /// The gateway-join telemetry recorded for `gateway`, in order.
+    fn gateway_join_events(gateway: &PeerKeyLocation) -> Vec<String> {
+        crate::transport::TRANSPORT_METRICS.quic_events_of(gateway.socket_addr().unwrap())
+    }
+
+    /// A failed native join is followed at once by today's UDP join, with
+    /// the gateway origin, and the event names UDP. The gateway then cools
+    /// down: the next join goes straight to UDP.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_native_join_falls_back_to_udp_then_cools_down() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4302);
+        let (policy, _endpoint) = gateway_policy(&[gateway.socket_addr().unwrap()]);
+        let mut connector = GatewayConnector::new(false, Handshake::Succeeds);
+        // The native attempt runs its whole window before it gives up.
+        connector.native_takes = Duration::from_secs(8);
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(!connected_transport(&event).is_native());
+        assert_eq!(*connector.udp_origins.lock(), vec![Gateway]);
+        assert_eq!(connector.native_dials.lock().len(), 1);
+        // A rescue: the legacy join connected after the native one failed.
+        // Its time counts the failed native attempt (8 s), not only the
+        // legacy join.
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut", "Lt10S", "FallbackConnected"]
+        );
+
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(!connected_transport(&event).is_native());
+        assert_eq!(connector.native_dials.lock().len(), 1, "cooling down");
+        assert_eq!(connector.udp_origins.lock().len(), 2);
+        assert_eq!(
+            gateway_join_events(&gateway)[4..],
+            ["SkippedCooldown"],
+            "a skipped join is counted, and only that"
+        );
+        // A successful UDP dial during cooldown keeps the cooldown intact.
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(!connected_transport(&event).is_native());
+        assert_eq!(
+            connector.native_dials.lock().len(),
+            1,
+            "still cooling down after successful UDP dial"
+        );
+        assert_eq!(connector.udp_origins.lock().len(), 3);
+        assert_eq!(
+            gateway_join_events(&gateway)[4..],
+            ["SkippedCooldown", "SkippedCooldown"]
+        );
+    }
+
+    /// When the fallback fails too, the dial fails as a UDP dial (no native
+    /// outcome), as a plain UDP join would.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_fallback_fails_the_dial_as_udp() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4303);
+        let (policy, _endpoint) = gateway_policy(&[gateway.socket_addr().unwrap()]);
+        let connector = GatewayConnector::new(false, Handshake::Fails);
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        let Event::OutboundFailed {
+            transport,
+            native_outcome,
+            ..
+        } = event
+        else {
+            panic!("expected OutboundFailed");
+        };
+        assert!(!transport.is_native());
+        assert!(native_outcome.is_none());
+        assert_eq!(connector.native_dials.lock().len(), 1);
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut", "FallbackFailed"],
+            "no time for a join that gave no connection"
+        );
+    }
+
+    /// Only a join to a marked gateway tries native: an unmarked gateway, a
+    /// dial with another origin, and a driver with no policy all dial UDP
+    /// only.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_join_to_a_marked_gateway_tries_native() {
+        use crate::transport::NatAttemptOrigin::{ConnectJoiner, Gateway, RingPeerNoTransport};
+        let marked = make_peer(4304);
+        let unmarked = make_peer(4305);
+        let (policy, _endpoint) = gateway_policy(&[marked.socket_addr().unwrap()]);
+        let connector = GatewayConnector::new(true, Handshake::Succeeds);
+        for (peer, origin, policy) in [
+            (&unmarked, Gateway, Some(&policy)),
+            (&marked, ConnectJoiner, Some(&policy)),
+            (&marked, RingPeerNoTransport, Some(&policy)),
+            (&marked, Gateway, None),
+        ] {
+            let event = dial_gateway(&connector, peer, origin, policy).await;
+            assert!(!connected_transport(&event).is_native(), "{origin:?}");
+        }
+        assert!(connector.native_dials.lock().is_empty());
+        assert_eq!(connector.udp_origins.lock().len(), 4);
+        assert!(gateway_join_events(&marked).is_empty());
+        assert!(gateway_join_events(&unmarked).is_empty());
+    }
+
+    /// Only the joiner's OWN join dial may try native first. Every dial to a
+    /// gateway reports the `Gateway` origin (telemetry), including a CONNECT
+    /// acceptor's hole-punch dial and the UDP dial beside a native one, so the
+    /// origin cannot tell them apart; `join` does.
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_dial_that_is_not_the_joiners_own_join_stays_udp() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4306);
+        let (policy, _endpoint) = gateway_policy(&[gateway.socket_addr().unwrap()]);
+        let connector = GatewayConnector::new(true, Handshake::Succeeds);
+        let event = dial_gateway_as(&connector, &gateway, Gateway, Some(&policy), false).await;
+        assert!(!connected_transport(&event).is_native());
+        assert!(
+            connector.native_dials.lock().is_empty(),
+            "no native attempt"
+        );
+        assert_eq!(*connector.udp_origins.lock(), vec![Gateway]);
+        assert!(
+            gateway_join_events(&gateway).is_empty(),
+            "not counted as a native join, nor as skipped"
+        );
+        // The same dial as the joiner's own join does go native.
+        let event = dial_gateway_as(&connector, &gateway, Gateway, Some(&policy), true).await;
+        assert!(connected_transport(&event).is_native());
+    }
+
+    /// A native setup that never reports is cut at `GATEWAY_NATIVE_JOIN_CAP`,
+    /// counted as timed out, and the UDP join follows at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_native_join_that_never_reports_is_cut_at_its_cap() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4307);
+        let (policy, _endpoint) = gateway_policy(&[gateway.socket_addr().unwrap()]);
+        let mut connector = GatewayConnector::new(true, Handshake::Succeeds);
+        connector.native_takes = Duration::from_secs(3600);
+        let start = tokio::time::Instant::now();
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert_eq!(start.elapsed(), GATEWAY_NATIVE_JOIN_CAP);
+        assert!(!connected_transport(&event).is_native());
+        assert_eq!(*connector.udp_origins.lock(), vec![Gateway]);
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut", "Lt10S", "FallbackConnected"]
+        );
+    }
+
+    /// After a native attempt the UDP fallback shares the join's budget, so
+    /// the whole join ends before the event loop's resend waiter gives up.
+    #[tokio::test(start_paused = true)]
+    async fn a_join_with_a_native_attempt_ends_within_its_budget() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4308);
+        let (policy, _endpoint) = gateway_policy(&[gateway.socket_addr().unwrap()]);
+        let mut connector = GatewayConnector::new(false, Handshake::Hangs);
+        connector.native_takes = Duration::from_secs(8);
+        let start = tokio::time::Instant::now();
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(matches!(
+            event,
+            Event::OutboundFailed {
+                error: ConnectionError::Timeout,
+                ..
+            }
+        ));
+        assert_eq!(start.elapsed(), GATEWAY_JOIN_BUDGET);
+        assert!(
+            start.elapsed() + Duration::from_secs(4) <= Duration::from_secs(RESEND_WAITER_SECS)
+        );
+        // A join with no native attempt keeps the full UDP timeout.
+        let unmarked = make_peer(4309);
+        let start = tokio::time::Instant::now();
+        let event = dial_gateway(&connector, &unmarked, Gateway, Some(&policy)).await;
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert_eq!(start.elapsed(), OUTBOUND_CONNECT_TIMEOUT);
+    }
+
+    /// The budget's margin is against the resend waiter in `p2p_protoc.rs`;
+    /// pin that its timeout is still the number the margin assumes.
+    #[test]
+    fn the_resend_waiter_still_waits_what_the_join_budget_assumes() {
+        const SOURCE: &str = include_str!("p2p_protoc.rs");
+        let after = SOURCE
+            .find("origin: unconnected_dial_origin(is_gw),")
+            .expect("the unconnected dial");
+        let waiter = &SOURCE[after..];
+        let at = waiter
+            .find("timeout(")
+            .expect("the resend waiter follows the dial");
+        let waiter: String = waiter[at..at + 120].split_whitespace().collect();
+        assert!(
+            waiter.starts_with(&format!(
+                "timeout(Duration::from_secs({RESEND_WAITER_SECS}),"
+            )),
+            "{waiter}"
+        );
+    }
+
+    /// The node's production wiring, from the index to the dial: a gateway
+    /// the index marks native reaches `InitPeerNode`, then the connection
+    /// manager's native state, then the handshake driver's policy, and a join
+    /// to it dials native first. Each hop has a mutation that only this test
+    /// notices: the mark dropped in `NodeConfig::new`, `native_addr` empty,
+    /// the gateways not set in `ConnectionManager::new`, no policy given to
+    /// `HandshakeHandler::new`.
+    #[tokio::test]
+    async fn a_node_built_from_a_marked_gateway_joins_it_natively_first() {
+        use crate::config::{Address, GatewayConfig};
+        use crate::transport::{QuicAvailability, QuicAvailabilityWatch};
+        use futures::StreamExt;
+        let gateway = make_peer(4311);
+        let addr = gateway.socket_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("gateway.pub");
+        std::fs::write(&key_path, hex::encode(gateway.pub_key().as_bytes())).unwrap();
+        let mut config = crate::config::ConfigArgs {
+            id: Some("handshake-marked-gateway".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .expect("build Config");
+        config.gateways = vec![GatewayConfig {
+            address: Address::HostAddress(addr),
+            public_key_path: key_path,
+            location: None,
+            native: true,
+        }];
+        let mut node_config = crate::node::NodeConfig::new(config)
+            .await
+            .expect("build NodeConfig");
+        assert_eq!(
+            node_config.gateways[0].native_addr(),
+            Some(addr),
+            "the index's mark reaches the node's gateway"
+        );
+        node_config.native_gateway_join_override = Some(100);
+        let connection_manager = ConnectionManager::new(&node_config);
+        let (_endpoint, watch) = QuicAvailabilityWatch::for_test(QuicAvailability::Up);
+        connection_manager
+            .native_connect()
+            .set_endpoint(watch, true);
+
+        let connector = Arc::new(GatewayConnector::new(true, Handshake::Succeeds));
+        let (_conn_tx, conn_rx) = mpsc::channel(1);
+        let (mut handler, commands) = HandshakeHandler::new(
+            Box::new(ChannelAcceptor(conn_rx)),
+            connector.clone(),
+            connection_manager,
+            Arc::new(RwLock::new(Router::new(&[]))),
+            None,
+            false,
+            None,
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        );
+        assert!(commands.try_send(Command::Connect {
+            peer: gateway.clone(),
+            transaction: Transaction::new::<ConnectMsg>(),
+            transient: true,
+            origin: crate::transport::NatAttemptOrigin::Gateway,
+            transport: crate::operations::connect::native::DialTransport::Udp,
+            gateway_join: true,
+        }));
+        let event = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .expect("the driver reports the join")
+            .expect("an event");
+        assert!(
+            connected_transport(&event).is_native(),
+            "a join to a marked gateway dials native first"
+        );
+        assert!(connector.udp_origins.lock().is_empty(), "no UDP dial");
+    }
+
+    /// With no UDP fallback (phase D), a failed native gateway join fails
+    /// directly without dialling UDP or cooling the gateway down: the event
+    /// reports `DialTransport::Udp` and `native_outcome: None` (so lifecycle
+    /// peer backoff still runs without polluting P2P connect metrics), maps
+    /// `TimedOut` to `ConnectionError::Timeout` and other outcomes to
+    /// `ConnectionError::FailedConnectOp`, and the next join retries native
+    /// immediately.
+    #[tokio::test(start_paused = true)]
+    async fn with_no_udp_fallback_a_failed_native_gateway_join_does_not_dial_udp_or_cool_down() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "with_no_udp_fallback_a_failed_native_gateway_join_does_not_dial_udp_or_cool_down",
+        ) {
+            return;
+        }
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4312);
+        let (policy, _endpoint) = gateway_policy(&[gateway.socket_addr().unwrap()]);
+        let mut connector = GatewayConnector::new(false, Handshake::Succeeds);
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        let Event::OutboundFailed {
+            error,
+            transport,
+            native_outcome,
+            ..
+        } = event
+        else {
+            panic!("expected OutboundFailed");
+        };
+        assert!(matches!(error, ConnectionError::Timeout), "{error:?}");
+        assert!(!transport.is_native());
+        assert!(native_outcome.is_none());
+        assert!(
+            connector.udp_origins.lock().is_empty(),
+            "no legacy UDP dial when UDP fallback is off"
+        );
+        assert_eq!(connector.native_dials.lock().len(), 1);
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut"],
+            "no FallbackConnected/FallbackFailed metric"
+        );
+
+        // Non-timeout native failure maps to `FailedConnectOp`, still skips
+        // UDP, and retries native immediately with no cooldown.
+        connector.native_err = crate::transport::NativeSetupOutcome::HandshakeFailed;
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        let Event::OutboundFailed {
+            error,
+            transport,
+            native_outcome,
+            ..
+        } = event
+        else {
+            panic!("expected OutboundFailed");
+        };
+        assert!(
+            matches!(error, ConnectionError::FailedConnectOp),
+            "{error:?}"
+        );
+        assert!(!transport.is_native());
+        assert!(native_outcome.is_none());
+        assert!(connector.udp_origins.lock().is_empty());
+        assert_eq!(
+            connector.native_dials.lock().len(),
+            2,
+            "no cooldown: second join retried native immediately"
+        );
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut", "Failed", "HandshakeFailed"]
+        );
+    }
+
+    /// While UDP fallback is enabled, a failed native gateway join whose UDP
+    /// fallback ALSO fails (gateway restarting, transient outage, or a phase D
+    /// gateway rejecting legacy UDP) must not cool the gateway down: the next
+    /// join retries native immediately.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_udp_fallback_does_not_cool_the_gateway_down() {
+        use crate::operations::connect::native::GatewayJoinPlan;
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4313);
+        let addr = gateway.socket_addr().unwrap();
+        let (policy, _endpoint) = gateway_policy(&[addr]);
+        let connector = GatewayConnector::new(false, Handshake::Fails);
+
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert_eq!(connector.native_dials.lock().len(), 1);
+        assert_eq!(*connector.udp_origins.lock(), vec![Gateway]);
+        assert_eq!(
+            policy.plan(Gateway, addr, gateway.pub_key()),
+            GatewayJoinPlan::NativeFirst,
+            "failed UDP fallback must not enter cooldown"
+        );
+
+        // Next join retries native immediately instead of skipping on cooldown.
+        let event = dial_gateway(&connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert_eq!(connector.native_dials.lock().len(), 2);
+        assert_eq!(
+            gateway_join_events(&gateway),
+            [
+                "Failed",
+                "TimedOut",
+                "FallbackFailed",
+                "Failed",
+                "TimedOut",
+                "FallbackFailed"
+            ]
+        );
+
+        // Even if a concurrent link-close inserted a cooldown while a
+        // `NativeFirst` dial was in flight, failing UDP fallback clears it.
+        let mut slow = GatewayConnector::new(false, Handshake::Fails);
+        slow.native_takes = Duration::from_secs(2);
+        let policy_ref = &policy;
+        let dial_fut = dial_gateway(&slow, &gateway, Gateway, Some(policy_ref));
+        let inject_fut = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            policy_ref.native.gateway_link_closed(addr, true, false);
+        };
+        let (event, ()) = tokio::join!(dial_fut, inject_fut);
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert_eq!(
+            policy.plan(Gateway, addr, gateway.pub_key()),
+            GatewayJoinPlan::NativeFirst,
+            "failed UDP fallback clears a concurrently inserted cooldown"
+        );
+    }
+
+    /// When a gateway is cooling down and a UDP dial during that cooldown
+    /// fails (for example, a gateway upgraded to phase D rejecting legacy
+    /// UDP), the failure clears the stale cooldown so the very next join
+    /// retries QUIC native immediately.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_udp_dial_during_cooldown_clears_cooldown_for_the_next_join() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4314);
+        let addr = gateway.socket_addr().unwrap();
+        let (policy, _endpoint) = gateway_policy(&[addr]);
+
+        // Enter cooldown via a native failure rescued by UDP.
+        let rescue_connector = GatewayConnector::new(false, Handshake::Succeeds);
+        let event = dial_gateway(&rescue_connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(!connected_transport(&event).is_native());
+
+        // Now legacy UDP fails (e.g. phase D legacy responder), while QUIC
+        // native works. The cooling-down dial tries UDP, fails, and clears the
+        // cooldown.
+        let phase_d_connector = GatewayConnector::new(true, Handshake::Fails);
+        let event = dial_gateway(&phase_d_connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(matches!(event, Event::OutboundFailed { .. }));
+        assert!(
+            phase_d_connector.native_dials.lock().is_empty(),
+            "cooldown skipped native on this attempt"
+        );
+        assert_eq!(*phase_d_connector.udp_origins.lock(), vec![Gateway]);
+
+        // The next join retries QUIC native immediately and succeeds.
+        let event = dial_gateway(&phase_d_connector, &gateway, Gateway, Some(&policy)).await;
+        assert!(
+            connected_transport(&event).is_native(),
+            "cleared cooldown lets the next join connect natively"
+        );
+        assert_eq!(phase_d_connector.native_dials.lock().len(), 1);
+        assert_eq!(phase_d_connector.udp_origins.lock().len(), 1);
     }
 }

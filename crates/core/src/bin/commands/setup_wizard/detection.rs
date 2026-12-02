@@ -15,7 +15,7 @@ pub fn is_installed() -> bool {
 }
 
 /// Check if the current exe is in the canonical install directory.
-fn is_in_install_dir() -> bool {
+pub fn is_in_install_dir() -> bool {
     let current_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return false,
@@ -36,6 +36,16 @@ fn is_in_install_dir() -> bool {
     paths_equivalent(exe_dir, &install_dir)
 }
 
+/// Return the executable path registered in `HKCU\...\Run\Freenet`, if present.
+pub fn registered_run_exe() -> Option<std::path::PathBuf> {
+    let raw = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .ok()?
+        .get_value::<String, _>("Freenet")
+        .ok()?;
+    super::parse_run_key_exe_path(&raw)
+}
+
 /// Check if Freenet autostart is registered (registry Run key or legacy scheduled task).
 fn is_service_registered() -> bool {
     // Check registry Run key (new mechanism)
@@ -49,10 +59,14 @@ fn is_service_registered() -> bool {
     }
 
     // Fallback: check legacy scheduled task
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
     std::process::Command::new("schtasks")
         .args(["/query", "/tn", "Freenet"])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -63,9 +77,14 @@ pub fn get_install_dir() -> Option<std::path::PathBuf> {
     dirs::data_local_dir().map(|d| d.join("Freenet").join("bin"))
 }
 
+/// Get the canonical installed executable path: `%LOCALAPPDATA%\Freenet\bin\freenet.exe`
+pub fn get_installed_exe() -> Option<std::path::PathBuf> {
+    get_install_dir().map(|d| d.join("freenet.exe"))
+}
+
 /// Compare two paths case-insensitively (Windows convention).
 /// Attempts to canonicalize both paths first to resolve symlinks and `..\`.
-fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
     let a_canon = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
     let b_canon = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
 

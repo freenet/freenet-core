@@ -18,8 +18,8 @@
 use freenet::config::GlobalTestMetrics;
 use freenet::config::{GlobalRng, GlobalSimulationTime, SimulationTransportOpt};
 use freenet::dev_tool::{
-    RequestId, SimNetwork, StreamId, VirtualTime, check_convergence_from_logs,
-    reset_channel_id_counter, reset_event_id_counter, reset_global_node_index, reset_nonce_counter,
+    RequestId, SimNetwork, StreamId, VirtualTime, reset_channel_id_counter, reset_event_id_counter,
+    reset_global_node_index, reset_nonce_counter,
 };
 use freenet::simulation::TimeSource;
 use freenet::transport::in_memory_socket::{
@@ -67,6 +67,12 @@ struct TestConfig {
     /// recovery). MockRuntime has its own independent implementation that can silently
     /// drift from production behavior. See issue #3141.
     use_mock_wasm: bool,
+    /// Send states larger than this many bytes as streams (`run_direct` only).
+    /// `None` keeps the simulation default (streaming off).
+    streaming_threshold: Option<usize>,
+    /// Run on the legacy UDP transport (`transport-quic = off`) instead of the
+    /// simulation default of QUIC data (`run_direct` only).
+    legacy_udp: bool,
 }
 
 impl TestConfig {
@@ -90,6 +96,8 @@ impl TestConfig {
             latency_range: None,
             message_loss_rate: 0.0,
             use_mock_wasm: false,
+            streaming_threshold: None,
+            legacy_udp: false,
         }
     }
 
@@ -113,6 +121,8 @@ impl TestConfig {
             latency_range: None,
             message_loss_rate: 0.0,
             use_mock_wasm: false,
+            streaming_threshold: None,
+            legacy_udp: false,
         }
     }
 
@@ -136,6 +146,8 @@ impl TestConfig {
             latency_range: None,
             message_loss_rate: 0.0,
             use_mock_wasm: false,
+            streaming_threshold: None,
+            legacy_udp: false,
         }
     }
 
@@ -179,6 +191,8 @@ impl TestConfig {
             latency_range: Some(Duration::from_millis(10)..Duration::from_millis(50)),
             message_loss_rate: 0.0,
             use_mock_wasm: false,
+            streaming_threshold: None,
+            legacy_udp: false,
         }
     }
 
@@ -266,6 +280,20 @@ impl TestConfig {
     /// Use MockWasmRuntime (production ContractExecutor path) instead of MockRuntime.
     fn with_mock_wasm(mut self) -> Self {
         self.use_mock_wasm = true;
+        self
+    }
+
+    /// Stream states larger than `bytes` (`run_direct` only).
+    fn with_streaming_threshold(mut self, bytes: usize) -> Self {
+        self.streaming_threshold = Some(bytes);
+        self
+    }
+
+    /// Keep this test on the legacy UDP transport (`run_direct` only), for a
+    /// test whose subject is not the transport and whose QUIC run exceeds its
+    /// CI time cap.
+    fn with_legacy_udp(mut self) -> Self {
+        self.legacy_udp = true;
         self
     }
 
@@ -388,6 +416,12 @@ impl TestConfig {
             .await;
             sim.use_mock_wasm = use_mock_wasm;
             sim.skip_convergence_wait = skip_convergence_wait;
+            if let Some(bytes) = self.streaming_threshold {
+                sim.with_streaming_threshold(bytes);
+            }
+            if self.legacy_udp {
+                sim.with_transport_quic("off");
+            }
 
             // Apply fault injection if configured (latency and/or message loss)
             let has_latency = self.latency_range.is_some();
@@ -418,6 +452,7 @@ impl TestConfig {
 
         drop(rt);
 
+        let final_states = sim.final_state_handle();
         let direct_result = sim.run_simulation_direct::<rand::rngs::SmallRng>(
             self.seed,
             self.max_contracts,
@@ -432,7 +467,10 @@ impl TestConfig {
         };
 
         let rt = create_runtime();
-        let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+        let convergence = rt.block_on(async {
+            freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states)
+                .await
+        });
         let event_count = rt.block_on(async { logs_handle.lock().await.len() });
 
         TestResult {
@@ -846,6 +884,392 @@ impl TraceFingerprint {
             counts_hash: counts_hasher.finish(),
         }
     }
+}
+
+/// Thread ids of the tokio blocking-pool threads alive now (Linux).
+#[cfg(target_os = "linux")]
+fn blocking_pool_threads() -> std::collections::BTreeSet<u64> {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return Default::default();
+    };
+    tasks
+        .flatten()
+        .filter_map(|task| {
+            let tid = task.file_name().to_str()?.parse::<u64>().ok()?;
+            let name = std::fs::read_to_string(task.path().join("comm")).ok()?;
+            (name.trim_end() == "tokio-rt-worker").then_some(tid)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+const NO_BLOCKING_POOL_CHILD_ENV: &str = "FREENET_NO_BLOCKING_POOL_CHILD";
+#[cfg(target_os = "linux")]
+const NO_BLOCKING_POOL_TEST: &str = "test_simulation_uses_no_blocking_pool_thread";
+
+/// No simulated node may hand work to tokio's blocking pool.
+///
+/// A blocking-pool thread finishes in wall-clock time, so the simulation step
+/// at which the awaiting task resumes follows OS scheduling, and one seed gives
+/// different results from run to run. That was #6123: Ring's disk-usage sweep
+/// awaited `spawn_blocking` (now `offload_blocking`, inline on a simulation
+/// host). The sweep first walks 70-90 s of virtual time into a run, so this run
+/// keeps operations going to about 140 s and watches, every 20 ms, for a
+/// `tokio-rt-worker` thread (tokio's name for its blocking-pool threads) that
+/// was not there before the simulation started. It catches any awaited
+/// `spawn_blocking` or `tokio::fs` call on a simulation path, not only the
+/// sweep's. The polling matters: an idle blocking thread exits after 10 s, so
+/// a check at the end alone could miss one used early.
+///
+/// Runs in a child process (a re-exec of this binary filtered to this test), so
+/// no other test in the same `cargo test` process can create a blocking thread
+/// during the watch.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_simulation_uses_no_blocking_pool_thread() {
+    if std::env::var_os(NO_BLOCKING_POOL_CHILD_ENV).is_none() {
+        let output = std::process::Command::new("/proc/self/exe")
+            .args([
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+                NO_BLOCKING_POOL_TEST,
+            ])
+            .env(NO_BLOCKING_POOL_CHILD_ENV, "1")
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child run of {NO_BLOCKING_POOL_TEST} failed.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+        // libtest exits 0 when its filter matches nothing; fail closed on a
+        // rename instead of passing vacuously.
+        assert!(
+            stdout.contains("1 passed"),
+            "the child must actually have run {NO_BLOCKING_POOL_TEST}; if it was \
+             renamed, update NO_BLOCKING_POOL_TEST.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+        return;
+    }
+
+    const SEED: u64 = 0xD15C_6123;
+    const NAME: &str = "no-blocking-pool";
+    const NODES: usize = 9;
+    const CONTRACTS: u8 = 4;
+    const ROUNDS: usize = 30;
+
+    // Positive control: a deliberate `spawn_blocking` on a runtime of its own
+    // must show up, or the detector is blind (tokio renamed its blocking
+    // threads, or something set a thread name) and an empty result below
+    // would mean nothing.
+    {
+        let control_before = blocking_pool_threads();
+        let control = create_runtime();
+        control
+            .block_on(async {
+                tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(Duration::from_millis(50));
+                })
+                .await
+            })
+            .expect("control blocking task");
+        let seen = blocking_pool_threads();
+        assert!(
+            seen.difference(&control_before).next().is_some(),
+            "the detector did not see a deliberate spawn_blocking; tokio's \
+             blocking-pool thread name is no longer \"tokio-rt-worker\", so this \
+             test would pass without detecting anything"
+        );
+        drop(control);
+    }
+
+    // Taken before the network is built, so a blocking thread created while
+    // building it counts too.
+    let before = blocking_pool_threads();
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(SimNetwork::new(NAME, 1, NODES, 10, 3, 8, 3, SEED));
+
+    let contracts: Vec<_> = (0..CONTRACTS)
+        .map(|i| SimOperation::create_test_contract(0x60 + i))
+        .collect();
+    let mut operations = Vec::new();
+    for (i, contract) in contracts.iter().enumerate() {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::gateway(NAME, 0),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_test_state(i as u8),
+                subscribe: true,
+            },
+        ));
+    }
+    for node in 1..=NODES {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(NAME, node),
+            SimOperation::Subscribe {
+                contract_id: *contracts[node % contracts.len()].key().id(),
+            },
+        ));
+    }
+    for round in 0..ROUNDS {
+        let contract = &contracts[round % contracts.len()];
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(NAME, 1 + round % NODES),
+            SimOperation::Update {
+                key: contract.key(),
+                data: SimOperation::create_test_state(16 + round as u8),
+            },
+        ));
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(NAME, 1 + (round * 5 + 3) % NODES),
+            SimOperation::Get {
+                contract_id: *contracts[(round + 1) % contracts.len()].key().id(),
+                return_contract_code: false,
+                subscribe: false,
+            },
+        ));
+    }
+    let op_interval = Duration::from_secs(2);
+    let op_seconds = operations.len() as u64 * op_interval.as_secs();
+    assert!(
+        op_seconds > 120,
+        "operations must run past the sweep's first disk walk (70-90 s)"
+    );
+    sim.with_controlled_op_interval(op_interval);
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let stop = stop.clone();
+        let before = before.clone();
+        std::thread::spawn(move || {
+            let mut seen = std::collections::BTreeSet::new();
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                seen.extend(blocking_pool_threads().difference(&before).copied());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            seen.extend(blocking_pool_threads().difference(&before).copied());
+            seen
+        })
+    };
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(op_seconds + 30),
+        Duration::from_secs(20),
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let new_threads = watcher.join().expect("watcher thread");
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    assert!(
+        new_threads.is_empty(),
+        "a simulated node handed work to tokio's blocking pool ({} new \
+         tokio-rt-worker threads: {new_threads:?}). Its result then arrives in \
+         wall-clock time and the run stops being a function of its seed \
+         (#6123). Run blocking work inline on a simulation host, e.g. through \
+         crate::util::blocking::offload_blocking.",
+        new_threads.len()
+    );
+}
+
+/// Same seed, same trace, five runs in one process, to about 240 s of
+/// virtual time.
+///
+/// std `RandomState` gives every new map fresh keys (per thread, from the OS,
+/// then incremented per instance), so a map iterated in a capped loop, for a
+/// tie-break, or to send or wake in order visited its entries in a different
+/// order in each run, and the runs diverged a few minutes in: event 7582 of
+/// 9908 (8612 pinned to one CPU), same event kind and peer, different
+/// transaction (#6132). Those maps now use `DecisionHasher`, which has fixed
+/// keys under `simulation_tests`. `test_strict_determinism_exact_event_equality`
+/// runs 30 s and saw none of it.
+///
+/// GETs and UPDATEs keep going every 2 s, so the runs are busy throughout, and
+/// every event's kind, transaction and peer are compared in order. Five runs,
+/// not three: with `DecisionHasher` reverted to `RandomState` a pair of runs
+/// diverged in about half of the tries, so four comparisons are what make a
+/// regression show.
+#[test_log::test]
+fn test_same_seed_same_trace_in_one_process_past_four_minutes() {
+    const SEED: u64 = 0xD15C_6123;
+    const ROUNDS: usize = 36;
+    // Four PUTs, nine SUBSCRIBEs and three operations a round, 2 s apart.
+    let op_seconds = (4 + 9 + 3 * ROUNDS) * 2;
+    assert!(op_seconds > 220, "operations must outlast the third walk");
+    let trace = |name: &str| busy_sim_trace(name, SEED, ROUNDS, |_| {}).0;
+    assert_same_traces(
+        trace,
+        &[
+            "disk-det-run1",
+            "disk-det-run2",
+            "disk-det-run3",
+            "disk-det-run4",
+            "disk-det-run5",
+        ],
+    );
+}
+
+/// The same check with QUIC-native connects on, as production runs them: the
+/// gateway version ack on (the sims pin it off by default, and without it no
+/// pair is native) and this release's native share. Default simulations
+/// connect over UDP, so the test above never reaches the native setup path.
+///
+/// Native setups first made a seed's trace depend on tokio's runtime RNG,
+/// which a simulation does not seed: unbiased selects on the inbound side
+/// picked their first arm from it (see `every_quic_select_is_biased`).
+/// Thirty runs, each compared with the first. Measured with the selects
+/// unbiased: 6 of 131 comparisons diverged (about 1 in 22), and 4 of 6
+/// thirty-run processes of this test failed, so one CI run catches a
+/// regression of that size about three times in four; one that diverges 1
+/// run in 8 (the four-minute workload above with native connects on) is
+/// missed about 2% of the time. With the fix, 180 runs in 6 processes gave
+/// one trace. About 7 s a run; see `.config/nextest.toml` for its cap and why
+/// it is not retried.
+#[test_log::test]
+fn test_same_seed_same_trace_with_native_connects() {
+    const SEED: u64 = 0xD15C_6124;
+    const ROUNDS: usize = 8;
+    const RUNS: usize = 30;
+    let trace = |name: &str| {
+        let (trace, native) = busy_sim_trace(name, SEED, ROUNDS, |sim| {
+            sim.enable_gateway_ack_version();
+            sim.with_quic_native_floor(native_floor_for_tests());
+            sim.with_transport_quic("prefer");
+            sim.with_release_native_share();
+        });
+        assert!(native > 0, "{name}: premise: native connections formed");
+        trace
+    };
+    let names: Vec<String> = (1..=RUNS).map(|i| format!("native-det-run{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_same_traces(trace, &names);
+}
+
+/// Runs `trace` for each of `names` and asserts every trace equals the first.
+fn assert_same_traces(trace: impl Fn(&str) -> Vec<String>, names: &[&str]) {
+    let (first_name, rest) = names.split_first().expect("at least one run");
+    let first = trace(first_name);
+    assert!(
+        first.len() > 100,
+        "the run produced too few events ({}) to compare",
+        first.len()
+    );
+    for name in rest {
+        let other = trace(name);
+        let diverges_at = first.iter().zip(&other).position(|(a, b)| a != b);
+        assert!(
+            diverges_at.is_none() && first.len() == other.len(),
+            "same seed, different trace: {name} has {} events against {}, first \
+             difference at event {:?}: {:?} vs {:?}",
+            other.len(),
+            first.len(),
+            diverges_at,
+            diverges_at.map(|i| &first[i]),
+            diverges_at.map(|i| &other[i]),
+        );
+    }
+}
+
+/// One gateway and 9 nodes on the turmoil runner, `configure` applied: four
+/// contracts PUT and subscribed, then `rounds` rounds of an UPDATE and two
+/// GETs, one operation every 2 s. Returns every event's kind, transaction and
+/// peer in order, and how many native connections formed.
+fn busy_sim_trace(
+    name: &str,
+    seed: u64,
+    rounds: usize,
+    configure: impl FnOnce(&mut SimNetwork),
+) -> (Vec<String>, u64) {
+    const NODES: usize = 9;
+    const CONTRACTS: u8 = 4;
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let (mut sim, logs_handle, native) = rt.block_on(async {
+        let mut sim = SimNetwork::new(name, 1, NODES, 10, 3, 8, 3, seed).await;
+        configure(&mut sim);
+        let logs_handle = sim.event_logs_handle();
+        let native = sim.native_wire_trace();
+        (sim, logs_handle, native)
+    });
+    let contracts: Vec<_> = (0..CONTRACTS)
+        .map(|i| SimOperation::create_test_contract(0x60 + i))
+        .collect();
+    let mut operations = Vec::new();
+    for (i, contract) in contracts.iter().enumerate() {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::gateway(name, 0),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_test_state(i as u8),
+                subscribe: true,
+            },
+        ));
+    }
+    for node in 1..=NODES {
+        let contract = &contracts[node % contracts.len()];
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(name, node),
+            SimOperation::Subscribe {
+                contract_id: *contract.key().id(),
+            },
+        ));
+    }
+    for round in 0..rounds {
+        let contract = &contracts[round % contracts.len()];
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(name, 1 + round % NODES),
+            SimOperation::Update {
+                key: contract.key(),
+                data: SimOperation::create_test_state(16 + round as u8),
+            },
+        ));
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(name, 1 + (round * 5 + 3) % NODES),
+            SimOperation::Get {
+                contract_id: *contract.key().id(),
+                return_contract_code: false,
+                subscribe: false,
+            },
+        ));
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(name, 1 + (round * 7 + 1) % NODES),
+            SimOperation::Get {
+                contract_id: *contracts[(round + 1) % contracts.len()].key().id(),
+                return_contract_code: false,
+                subscribe: false,
+            },
+        ));
+    }
+    let op_interval = Duration::from_secs(2);
+    let op_seconds = operations.len() as u64 * op_interval.as_secs();
+    sim.with_controlled_op_interval(op_interval);
+
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(op_seconds + 60),
+        Duration::from_secs(30),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "{name}: simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let trace = rt.block_on(async {
+        logs_handle
+            .lock()
+            .await
+            .iter()
+            .map(|log| format!("{} {} {}", log.kind.variant_name(), log.tx, log.peer_id))
+            .collect()
+    });
+    (trace, native.native_established())
 }
 
 /// **STRICT** determinism test: verifies that same seed produces EXACTLY identical events.
@@ -1688,6 +2112,8 @@ fn test_high_latency_timeout_regression() {
 
 /// Test: Use actual SimulationSocket inside Turmoil.
 /// This verifies that the real in-memory socket works with Turmoil's deterministic scheduler.
+/// It drives turmoil itself with `sim.run()`, so the VirtualTime it registers stays
+/// at 0: nothing here (no QUIC endpoint, no time-based fault rule) runs on it.
 #[test]
 fn test_turmoil_with_real_simulation_socket() -> turmoil::Result {
     let network_name = "turmoil-test";
@@ -2235,6 +2661,7 @@ fn test_full_state_send_no_incorrect_caching() {
     ];
 
     // Run simulation with enough time for all operations and CRDT merges
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -2251,8 +2678,9 @@ fn test_full_state_send_no_incorrect_caching() {
     // Check convergence - this is the key assertion
     // With the fix, all peers should converge to the same state
     // Without the fix, incorrect caching may cause divergence
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     tracing::info!(
         "Convergence check: {} converged, {} diverged",
@@ -3018,6 +3446,7 @@ fn test_crdt_mode_version_tracking() {
     ];
 
     // Run simulation
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -3032,8 +3461,9 @@ fn test_crdt_mode_version_tracking() {
     );
 
     // Check results
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     let resync_count = GlobalTestMetrics::resync_requests();
     let delta_sends = GlobalTestMetrics::delta_sends();
@@ -3186,6 +3616,7 @@ fn test_pr2763_crdt_convergence_with_resync() {
     ];
 
     // Run simulation
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -3200,8 +3631,9 @@ fn test_pr2763_crdt_convergence_with_resync() {
     );
 
     // Check results
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     let resync_count = GlobalTestMetrics::resync_requests();
     let delta_sends = GlobalTestMetrics::delta_sends();
@@ -3388,6 +3820,7 @@ fn test_sustained_update_fanout_no_full_state_storm() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -3400,8 +3833,9 @@ fn test_sustained_update_fanout_no_full_state_storm() {
         result.turmoil_result.err()
     );
 
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let delta_sends = GlobalTestMetrics::delta_sends();
     let full_state_sends = GlobalTestMetrics::full_state_sends();
     let resync_count = GlobalTestMetrics::resync_requests();
@@ -3654,6 +4088,7 @@ fn test_cohost_mesh_update_fanout_stays_delta_dominated() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -3666,8 +4101,9 @@ fn test_cohost_mesh_update_fanout_stays_delta_dominated() {
         result.turmoil_result.err()
     );
 
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let delta_sends = GlobalTestMetrics::delta_sends();
     let full_state_sends = GlobalTestMetrics::full_state_sends();
     let hosting_updates = GlobalTestMetrics::neighbor_hosting_updates();
@@ -4019,6 +4455,7 @@ fn run_fanout_liveness_scenario_inner(
     // op-phase + post-op settle + a 90s margin for startup + final propagation.
     let sim_duration_secs = op_count * PER_OP_PACING_SECS + POST_OP_WAIT_SECS + 90;
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         seed,
         operations,
@@ -4031,8 +4468,9 @@ fn run_fanout_liveness_scenario_inner(
         result.turmoil_result.err()
     );
 
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let delta_sends = GlobalTestMetrics::delta_sends();
     let full_state_sends = GlobalTestMetrics::full_state_sends();
     let resync_count = GlobalTestMetrics::resync_requests();
@@ -4429,6 +4867,7 @@ fn test_crdt_convergence(
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         seed,
         operations,
@@ -4443,7 +4882,9 @@ fn test_crdt_convergence(
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -4537,6 +4978,7 @@ fn test_concurrent_updates_from_n_sources() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -4550,7 +4992,9 @@ fn test_concurrent_updates_from_n_sources() {
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -4640,6 +5084,7 @@ fn test_stale_summary_cache_multiple_branches() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -4653,7 +5098,9 @@ fn test_stale_summary_cache_multiple_branches() {
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -4741,6 +5188,7 @@ fn test_max_downstream_limit_reached() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -4754,7 +5202,9 @@ fn test_max_downstream_limit_reached() {
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -4844,6 +5294,7 @@ fn test_chain_topology_formation() {
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -4857,7 +5308,9 @@ fn test_chain_topology_formation() {
         result.turmoil_result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     let resync_count = GlobalTestMetrics::resync_requests();
 
     tracing::info!(
@@ -4990,6 +5443,7 @@ fn test_subscription_broadcast_propagation() {
     ];
 
     // Run simulation with enough time for subscription + update propagation
+    let final_states = sim.final_state_handle();
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -5004,7 +5458,9 @@ fn test_subscription_broadcast_propagation() {
     );
 
     // Check convergence - but this alone won't catch the bug (it skips single-peer contracts)
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     tracing::info!(
         "Broadcast propagation test: converged={}, diverged={}",
@@ -5363,6 +5819,7 @@ fn test_partition_heal_convergence() {
 
     // iterations=100 gives enough gen_event budget (100/6 peers ≈ 16 iterations/peer)
     // event_wait=500ms keeps total event time to ~50s, leaving room for test_fn
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         5,                          // contracts
@@ -5408,7 +5865,9 @@ fn test_partition_heal_convergence() {
     );
 
     // Check convergence
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "Partition-heal: {} converged, {} diverged",
         convergence.converged.len(),
@@ -5498,6 +5957,7 @@ fn test_crash_recover_convergence() {
     let crash_addrs_clone = crash_addrs.clone();
 
     // iterations=100 gives enough gen_event budget (100/6 peers ≈ 16 iterations/peer)
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         3,                          // contracts
@@ -5541,7 +6001,9 @@ fn test_crash_recover_convergence() {
         result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "Crash-recover: {} converged, {} diverged",
         convergence.converged.len(),
@@ -5619,6 +6081,7 @@ fn test_multi_step_churn() {
     let network_name = NETWORK_NAME.to_string();
 
     // iterations=100 gives enough gen_event budget (100/5 peers = 20 iterations/peer)
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         3,                          // contracts
@@ -5666,7 +6129,9 @@ fn test_multi_step_churn() {
         result.err()
     );
 
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "Multi-step churn: {} converged, {} diverged",
         convergence.converged.len(),
@@ -6250,6 +6715,8 @@ fn test_subscription_renewal_at_scale() {
         latency_range: None,
         message_loss_rate: 0.0,
         use_mock_wasm: false,
+        streaming_threshold: None,
+        legacy_udp: false,
     };
 
     let max_contracts = config.max_contracts; // Save before config.run() moves it
@@ -7028,6 +7495,345 @@ fn test_late_joiner_receives_current_state() {
     );
 }
 
+/// A contract whose validation needs another contract's state, PUT from a node
+/// that does not hold the related contract: the node's own sub-operation GET
+/// fetches it over the network (stored before it answers), validation uses the
+/// STORED copy, and the PUT stores the contract. Across the other nodes the PUT
+/// reaches, none may hold the contract without also holding the related one:
+/// a hop that lacks it skips its store and forwards.
+///
+/// Uses `MockWasmRuntime` (the production executor path) with the contract's
+/// validation armed through `sim_related_state`.
+#[test_log::test]
+fn test_related_state_put_fetches_related_over_the_network() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, sim_related_state};
+
+    const SEED: u64 = 0x3151_0006_0001;
+    const NETWORK_NAME: &str = "related-fetch";
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new(NETWORK_NAME, 1, 4, 7, 3, 10, 2, SEED).await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+    sim.use_mock_wasm = true;
+
+    let related = SimOperation::create_test_contract(0xE1);
+    let gated = SimOperation::create_test_contract(0xE2);
+    let related_key = related.key();
+    let gated_key = gated.key();
+    sim_related_state::require(*gated_key.id(), *related_key.id());
+
+    let operations = vec![
+        // The related contract is hosted at the gateway only.
+        ScheduledOperation::new(
+            NodeLabel::gateway(NETWORK_NAME, 0),
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(0xE1),
+            },
+        ),
+        // A node that does not hold it PUTs the contract that needs it.
+        ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, 1),
+            SimOperation::Put {
+                contract: gated.clone(),
+                state: SimOperation::create_test_state(0xE2),
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(180),
+        Duration::from_secs(60),
+    );
+    sim_related_state::forget(*gated_key.id());
+
+    assert!(
+        result.turmoil_result.is_ok(),
+        "related-state simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let putter = result
+        .node_storages
+        .get(&NodeLabel::node(NETWORK_NAME, 1))
+        .expect("the putting node has a storage handle");
+    assert!(
+        putter.get_stored_state(&related_key).is_some(),
+        "the sub-operation GET must have stored the related contract at the putter"
+    );
+    assert!(
+        putter.get_stored_state(&gated_key).is_some(),
+        "the putter validated against the stored related state and stored the contract"
+    );
+
+    // The invariant on every node: the gated contract is only ever held with
+    // the related contract's state beside it.
+    for (label, storage) in &result.node_storages {
+        if storage.get_stored_state(&gated_key).is_some() {
+            assert!(
+                storage.get_stored_state(&related_key).is_some(),
+                "{label:?} holds the gated contract without the related contract's state"
+            );
+        }
+    }
+}
+
+/// A related-state PUT succeeds when no hop on its path holds the related
+/// contract.
+///
+/// The related contract is hosted at the putting node ONLY, so the putter
+/// validates from its own store and never runs the sub-operation GET whose
+/// return path would leave copies on other nodes. Nothing else spreads the
+/// related contract before the PUT: every node other than the putter lacks it
+/// when the PUT leaves. Each relay hop therefore skips its store and forwards,
+/// and the hop where the chain ends fetches the related contract itself and
+/// stores both. The test requires that this happened (skips counted, a
+/// terminus fetch counted), that a node other than the putter ends up holding
+/// the gated contract, and that it fetched the related contract (a store
+/// operation on that node) before storing the gated one.
+#[test_log::test]
+fn test_related_state_put_succeeds_when_no_path_hop_holds_it() {
+    related_state_put_when_no_path_hop_holds_it(
+        0x3151_0006_0002,
+        "related-multihop",
+        (0xE3, 0xE4),
+        None,
+    );
+}
+
+/// The same scenario with a state above the streaming threshold, so every hop
+/// runs the streaming relay driver: hops without the related contract pipe the
+/// stream on and wait for the downstream's answer, and the hop where the chain
+/// ends fetches the related contract and stores.
+#[test_log::test]
+fn test_related_state_streamed_put_succeeds_when_no_path_hop_holds_it() {
+    related_state_put_when_no_path_hop_holds_it(
+        0x3151_0006_0003,
+        "related-multihop-streamed",
+        (0xE5, 0xE6),
+        Some(128 * 1024),
+    );
+}
+
+fn related_state_put_when_no_path_hop_holds_it(
+    seed: u64,
+    network_name: &'static str,
+    // The related and gated contracts' seed bytes: distinct per test, because
+    // the related-state requirement is process-global.
+    (related_seed, gated_seed): (u8, u8),
+    large_state: Option<usize>,
+) {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, sim_related_state};
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(seed);
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new(network_name, 1, 8, 7, 3, 10, 2, seed).await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+    sim.use_mock_wasm = true;
+    // `Some(len)`: the gated contract's state is `len` bytes and the sim
+    // streams anything over the production threshold, so the PUT travels as a
+    // streamed PUT.
+    if large_state.is_some() {
+        sim.with_streaming_threshold(64 * 1024);
+    }
+
+    let related = SimOperation::create_test_contract(related_seed);
+    let gated = SimOperation::create_test_contract(gated_seed);
+    let related_key = related.key();
+    let gated_key = gated.key();
+    sim_related_state::require(*gated_key.id(), *related_key.id());
+    let skipped_before = sim_related_state::stores_skipped(*gated_key.id());
+    let fetches_before = sim_related_state::related_fetches(*gated_key.id());
+    let client_before = sim_related_state::client_put_results(*gated_key.id());
+
+    let operations = vec![
+        // Only the putting node holds the related contract.
+        ScheduledOperation::new(
+            NodeLabel::node(network_name, 1),
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(related_seed),
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(network_name, 1),
+            SimOperation::Put {
+                contract: gated.clone(),
+                state: match large_state {
+                    Some(len) => SimOperation::create_large_state(len, gated_seed),
+                    None => SimOperation::create_test_state(gated_seed),
+                },
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(240),
+        Duration::from_secs(90),
+    );
+    sim_related_state::forget(*gated_key.id());
+
+    assert!(
+        result.turmoil_result.is_ok(),
+        "related-state simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let putter_label = NodeLabel::node(network_name, 1);
+    assert!(
+        sim_related_state::stores_skipped(*gated_key.id()) > skipped_before,
+        "a hop without the related contract must have skipped its store"
+    );
+    assert!(
+        sim_related_state::related_fetches(*gated_key.id()) > fetches_before,
+        "a hop without the related contract must have fetched it"
+    );
+    // What the putting node told its own client (the harness discards the
+    // client's response, so the node's result is recorded per contract).
+    let client_after = sim_related_state::client_put_results(*gated_key.id());
+    assert_eq!(
+        (
+            client_after.0 - client_before.0,
+            client_after.1 - client_before.1
+        ),
+        (1, 0),
+        "the client's PUT must succeed (ok, failed), not fail while other nodes stored it"
+    );
+    let stored_elsewhere: Vec<_> = result
+        .node_storages
+        .iter()
+        .filter(|(label, storage)| {
+            **label != putter_label && storage.get_stored_state(&gated_key).is_some()
+        })
+        .map(|(label, _)| label.clone())
+        .collect();
+    assert!(
+        !stored_elsewhere.is_empty(),
+        "no node other than the putter stored the PUT: the chain end must fetch \
+         the related contract and store both"
+    );
+    for (label, storage) in &result.node_storages {
+        if storage.get_stored_state(&gated_key).is_some() {
+            assert!(
+                storage.get_stored_state(&related_key).is_some(),
+                "{label:?} holds the gated contract without the related contract's state"
+            );
+        }
+    }
+}
+
+/// A GET of a related-state contract at a node that lacks the related
+/// contract stores the contract through the GET cache path and hosts it.
+///
+/// The GET cache path validates the state it caches, validation asks for the
+/// related contract, and the deferred own-fetch (`maybe_defer_upsert`) fetches
+/// it; on success the node hosts the contract. This is the path a hop that
+/// skipped its store uses to host the contract after the PUT succeeds
+/// downstream, so it must work on its own.
+///
+/// FALSIFY: refuse the deferral of a GET cache write for missing related state
+/// (the node stores nothing), or skip host formation after the cache write.
+#[test_log::test]
+fn test_related_state_get_hosts_the_contract_at_a_node_without_the_related_one() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, sim_related_state};
+
+    const SEED: u64 = 0x3151_0006_00F1;
+    const NETWORK_NAME: &str = "related-get-hosts";
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new(NETWORK_NAME, 1, 8, 7, 3, 10, 2, SEED).await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+    sim.use_mock_wasm = true;
+
+    let related = SimOperation::create_test_contract(0xF1);
+    let gated = SimOperation::create_test_contract(0xF2);
+    let (related_key, gated_key) = (related.key(), gated.key());
+    sim_related_state::require(*gated_key.id(), *related_key.id());
+
+    let holder = NodeLabel::node(NETWORK_NAME, 1);
+    let second = NodeLabel::node(NETWORK_NAME, 2);
+    let getter = NodeLabel::node(NETWORK_NAME, 6);
+    let seed_related = |l: NodeLabel| {
+        ScheduledOperation::new(
+            l,
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(0xF1),
+            },
+        )
+    };
+    let operations = vec![
+        // Two nodes hold the related contract; only one holds the gated one.
+        seed_related(holder.clone()),
+        seed_related(second),
+        ScheduledOperation::new(
+            holder,
+            SimOperation::SeedHostedContract {
+                contract: gated.clone(),
+                state: SimOperation::create_test_state(0xF2),
+            },
+        ),
+        ScheduledOperation::new(
+            getter.clone(),
+            SimOperation::Get {
+                contract_id: *gated_key.id(),
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(180),
+        Duration::from_secs(90),
+    );
+    sim_related_state::forget(*gated_key.id());
+    assert!(
+        result.turmoil_result.is_ok(),
+        "related-state simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let storage = result
+        .node_storages
+        .get(&getter)
+        .expect("the getter's storage is captured");
+    assert!(
+        storage.get_stored_state(&gated_key).is_some(),
+        "the GET cache path must store the contract at the getter"
+    );
+    assert!(
+        storage.get_stored_state(&related_key).is_some(),
+        "validation at the getter must have fetched the related contract itself"
+    );
+    assert!(
+        result.is_node_hosting(&getter, &gated_key),
+        "the getter must host the contract it cached"
+    );
+}
+
 /// Long-running subscription renewal test — verifies subscriptions survive
 /// multiple TTL renewal cycles.
 ///
@@ -7708,6 +8514,7 @@ fn test_isolated_node_rebootstraps_via_gateway() {
     let network_name = NETWORK_NAME.to_string();
 
     // iterations=80 gives enough gen_event budget (80/5 peers = 16 iterations/peer)
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         3,                          // contracts
@@ -7756,7 +8563,9 @@ fn test_isolated_node_rebootstraps_via_gateway() {
 
     // Check convergence — if the isolated node re-bootstrapped, it should
     // have re-subscribed and received contract state updates.
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "Isolated-rebootstrap: {} converged, {} diverged",
         convergence.converged.len(),
@@ -8349,6 +9158,7 @@ fn test_connect_despite_nat_partition() {
     // to preserve the properly-configured fault injector with VirtualTime.
     // The partition is injected immediately and kept permanent — simulating
     // persistent NAT incompatibility between two specific peers.
+    let final_states = sim.final_state_handle();
     let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
         SEED,
         3,                          // contracts
@@ -8380,7 +9190,9 @@ fn test_connect_despite_nat_partition() {
 
     // Check convergence — with the partition, some divergence is expected
     // between the two partitioned nodes, but the network should still function.
-    let convergence = rt.block_on(async { check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
     tracing::info!(
         "NAT partition: {} converged, {} diverged",
         convergence.converged.len(),
@@ -8640,8 +9452,20 @@ async fn test_connection_growth_stall_regression() {
     use freenet::dev_tool::NodeLabel;
     use freenet::simulation::FaultConfig;
 
+    // The identity totals asserted at the end are process-wide, and under
+    // plain `cargo test` the other simulations in this binary would run in
+    // the same process and add to them. Run this one alone in a child
+    // process, so the totals are its own.
+    if run_alone_in_child_process("test_connection_growth_stall_regression") {
+        return;
+    }
+
     const SEED: u64 = 0x3408_3398_0001;
     const NETWORK_NAME: &str = "connection-growth-stall";
+    let identity_before: std::collections::BTreeMap<_, _> =
+        freenet::dev_tool::conn_identity_totals()
+            .into_iter()
+            .collect();
     const GATEWAYS: usize = 2;
     const NODES: usize = 15;
     const RING_MAX_HTL: usize = 7;
@@ -8837,6 +9661,62 @@ async fn test_connection_growth_stall_regression() {
         nodes_isolated,
         NODES
     );
+
+    // Connection identity tripwire: through formation and 20% message loss,
+    // no connection is closed or refused for naming a key other than the one
+    // it is bound to or waiting for, and none is bound to a node's own key.
+    // The totals are this simulation's alone, since it runs in a child
+    // process (see the top of the test). `claim_held` and the replacement
+    // kinds are not asserted: keepalive is off under virtual time, so idle
+    // connections there look quiet. This guards against a regression in
+    // ordinary formation; it is not evidence that the refusals work, which
+    // the lifecycle unit tests cover.
+    let after: std::collections::BTreeMap<_, _> = freenet::dev_tool::conn_identity_totals()
+        .into_iter()
+        .collect();
+    tracing::info!(?after, "connection identity totals");
+    let delta = |kind: &str| after[kind] - identity_before[kind];
+    assert!(
+        delta("set_dialed") > 0,
+        "premise: identity decisions were counted ({after:?})"
+    );
+    for kind in ["changed_connect_request", "changed_connect_peer", "own_key"] {
+        assert_eq!(
+            delta(kind),
+            0,
+            "{kind}: before {identity_before:?}, after {after:?}"
+        );
+    }
+}
+
+/// Run the test `name` alone in a child process of this test binary, and
+/// return `true` in the parent once the child has passed it. Returns `false`
+/// in the child, which then runs the test body. Fails if the child did not
+/// run exactly that one test, so a rename cannot turn the test into a pass
+/// that runs nothing.
+///
+/// Like any test that re-runs `current_exe()`, it fails with `NotFound` if a
+/// concurrent `cargo` build replaces the test binary while it runs.
+fn run_alone_in_child_process(name: &str) -> bool {
+    const IN_CHILD: &str = "FREENET_SIM_TEST_IN_CHILD";
+    if std::env::var_os(IN_CHILD).is_some() {
+        return false;
+    }
+    let exe = std::env::current_exe().expect("the test binary");
+    let output = std::process::Command::new(exe)
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(IN_CHILD, "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "the child run of {name} failed or did not run it ({}):\n--- stdout\n{stdout}\n--- stderr\n{stderr}",
+        output.status
+    );
+    true
 }
 
 // =============================================================================
@@ -9337,8 +10217,13 @@ fn test_relay_route_events_multihop() {
 ///   a second contract, three nodes are crashed, and the remaining nodes GET
 ///   the second contract. Attempts forwarded into a crashed (or otherwise
 ///   silent) peer time out, and those timeouts must reach the routers as
-///   failures. Observed at this seed: timeouts at several nodes, and one
-///   NotFound label (node 9) from an operation that later found the contract.
+///   failures. A third, single-holder contract is seeded only on node 11 via
+///   `SeedDemandlessCopy` and queried by nodes 4..=10 so dead-end `NotFound`
+///   hops followed by a successful reply occur by construction rather than
+///   relying on RNG luck over replicated PUTs. Observed at `0x4485_0000_0001`:
+///   timeouts and send failures across three eligible nodes (6, 7, 8) and six
+///   `NotFound` labels across four nodes (5, 6, 9, 10) from operations that
+///   later found state.
 ///
 /// Labels are read per node from each Ring's per-cause failure counters and
 /// Router totals, not from a proxy.
@@ -9401,6 +10286,9 @@ fn test_router_receives_failures_for_dead_end_gets() {
     let second = SimOperation::create_test_contract(0x86);
     let second_id = *second.key().id();
     register_crdt_contract(second_id);
+    let sparse = SimOperation::create_test_contract(0x87);
+    let sparse_id = *sparse.key().id();
+    register_crdt_contract(sparse_id);
 
     let get_round = |ops: &mut Vec<ScheduledOperation>,
                      network: &'static str,
@@ -9508,12 +10396,20 @@ fn test_router_receives_failures_for_dead_end_gets() {
                 SimOperation::CrashNode,
             ));
         }
+        ops.push(ScheduledOperation::new(
+            NodeLabel::node(EVIDENCE, 11),
+            SimOperation::SeedDemandlessCopy {
+                contract: sparse.clone(),
+                state: SimOperation::create_crdt_state(1, 0x87),
+            },
+        ));
         get_round(
             ops,
             EVIDENCE,
             second_id,
             &mut ((crashed.end() + 1)..=num_nodes),
         );
+        get_round(ops, EVIDENCE, sparse_id, &mut ((crashed.end() + 1)..=10));
     });
 
     let first_key = first.key();
@@ -9896,6 +10792,211 @@ fn test_get_reaches_sparse_holder_via_relay_forwarding() {
     });
     tracing::info!(
         "test_get_reaches_sparse_holder_via_relay_forwarding PASSED: \
+         requester got contract state from a holder past the decoy, \
+         {} anomalies, {} events",
+        report.anomalies.len(),
+        report.total_events
+    );
+}
+
+/// ANT-2026-K0YQ8CG4: an honest GET succeeds when the requester's first-choice
+/// relay has a full relay lane. Same topology and seeding as
+/// `test_get_reaches_sparse_holder_via_relay_forwarding`, with the decoy's
+/// contract handler refusing every relay query
+/// (`dev_tool::sim_relay_overload`). The decoy answers NotFound without
+/// forwarding, and the GET must still reach a holder.
+#[test_log::test]
+fn test_get_succeeds_past_a_relay_with_a_full_relay_lane() {
+    use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
+
+    // The seed still drives node keys and gateway placement, but no assertion
+    // in this test depends on the topology it produces: peer locations, peer
+    // connections and contract placement are all set explicitly below.
+    const SEED: u64 = 0x3506_000B_0001;
+    const NETWORK_NAME: &str = "get-past-overloaded-relay";
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let contract = SimOperation::create_test_contract(0xBE);
+    let contract_id = *contract.key().id();
+    let contract_key = contract.key();
+    let key_loc = Location::from(&contract_key).as_f64();
+    let wrap = |x: f64| x.rem_euclid(1.0);
+    let ring_dist = |a: f64, b: f64| {
+        let d = (a - b).abs();
+        d.min(1.0 - d)
+    };
+
+    // Regular-node order maps to labels as node_locations[i] -> node(i + 1).
+    const DECOY_OFFSET: f64 = 0.002;
+    const HOLDER_OFFSET: f64 = 0.02;
+    const REQUESTER_OFFSET: f64 = 0.45;
+    let node_locations = vec![
+        wrap(key_loc + DECOY_OFFSET),     // node 1: decoy, closest to the key
+        wrap(key_loc + HOLDER_OFFSET),    // node 2: holder A
+        wrap(key_loc - HOLDER_OFFSET),    // node 3: holder B
+        wrap(key_loc + REQUESTER_OFFSET), // node 4: requester, far from the key
+    ];
+    let num_nodes = node_locations.len();
+
+    let decoy = NodeLabel::node(NETWORK_NAME, 1);
+    let holders = [
+        NodeLabel::node(NETWORK_NAME, 2),
+        NodeLabel::node(NETWORK_NAME, 3),
+    ];
+    let requester = NodeLabel::node(NETWORK_NAME, 4);
+
+    let rt = create_runtime();
+    let (mut sim, logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new_with_node_locations(
+            NETWORK_NAME,
+            1,         // 1 gateway
+            num_nodes, // 4 regular nodes
+            3,         // ring_max_htl — see "Why the mechanics are what they are"
+            3,         // rnd_if_htl_above — INERT, see below; value is arbitrary
+            12,        // max_connections — ample, so no preseeded edge is capped away
+            3,         // min_connections
+            SEED,
+            &node_locations,
+        )
+        .await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+
+    // Wire the whole route explicitly, so it does not depend on CONNECT racing:
+    // the requester reaches the decoy and both holders, and the decoy can
+    // forward onward to a holder.
+    sim.preseed_direct_star(
+        &requester,
+        &[decoy.clone(), holders[0].clone(), holders[1].clone()],
+    );
+    sim.preseed_direct_star(&decoy, &[holders[0].clone(), holders[1].clone()]);
+
+    // Setup sanity. `new_with_node_locations` realises locations approximately
+    // (it picks the loopback port nearest each target), so assert the ordering
+    // the scenario depends on against the ACHIEVED locations rather than the
+    // requested ones. get_peer_locations() is [gateway, node1..node4].
+    let locs = sim.get_peer_locations();
+    let decoy_dist = ring_dist(locs[1], key_loc);
+    let holder_dists = [ring_dist(locs[2], key_loc), ring_dist(locs[3], key_loc)];
+    let requester_dist = ring_dist(locs[4], key_loc);
+    // The gateway's location is NOT chosen by this test — it is derived from the
+    // seed — and preseeding does not suppress organic CONNECT, so the requester
+    // does connect to it. That makes the gateway a live routing candidate whose
+    // distance to the key is a seed-derived quantity, i.e. exactly the kind of
+    // dependency this test exists to remove. Assert it rather than rely on the
+    // margin: HTL has zero slack here (requester 3 -> decoy 2 -> holder 1), so a
+    // gateway hop inserted into the route would exhaust HTL and yield NotFound.
+    let gateway_dist = ring_dist(locs[0], key_loc);
+    for (i, holder_dist) in holder_dists.iter().enumerate() {
+        assert!(
+            *holder_dist < gateway_dist,
+            "scenario setup wrong: the seed-derived gateway landed closer to the key \
+             than holder {i}, so it can win a greedy pick and insert a hop into the \
+             forced route. With no HTL slack that turns the GET into a NotFound. \
+             Re-pick SEED or move the holders. \
+             holder_dist={holder_dist}, gateway_dist={gateway_dist}"
+        );
+        assert!(
+            decoy_dist < *holder_dist,
+            "scenario setup wrong: the decoy must be strictly closer to the key than \
+             holder {i} so that a keyward-routed GET lands on the decoy (which does not \
+             host the contract) before any holder — otherwise the first hop would serve \
+             it and nothing would be exercised. \
+             decoy_dist={decoy_dist}, holder_dist={holder_dist}"
+        );
+        assert!(
+            *holder_dist < requester_dist,
+            "scenario setup wrong: holder {i} must be strictly closer to the key than \
+             the requester, so the requester's candidate list is ordered \
+             [decoy, holders, ...] and the decoy forwards onward to a holder. \
+             holder_dist={holder_dist}, requester_dist={requester_dist}"
+        );
+    }
+
+    // Place the contract at exactly two peers, BY CONSTRUCTION. Seed ops are
+    // applied at node startup, before any scheduled operation runs, so the
+    // sparse-hosting precondition holds without depending on a PUT's incidental
+    // caching. Advertisements stay off (harness default), so these holders are
+    // reachable only by being routed to — which is what keeps the decoy unable
+    // to answer.
+    let mut operations = Vec::new();
+    for holder in &holders {
+        operations.push(ScheduledOperation::new(
+            holder.clone(),
+            SimOperation::SeedDemandlessCopy {
+                contract: contract.clone(),
+                state: vec![10, 20, 30, 40],
+            },
+        ));
+    }
+    operations.push(ScheduledOperation::new(
+        requester.clone(),
+        SimOperation::Get {
+            contract_id,
+            return_contract_code: true,
+            subscribe: false,
+        },
+    ));
+
+    // The decoy, the requester's first-choice candidate, refuses every relay
+    // query as a full relay lane does.
+    let decoy_addr = sim.node_address(&decoy).expect("the decoy has an address");
+    freenet::dev_tool::sim_relay_overload::saturate(decoy_addr);
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(60),
+        Duration::from_millis(500),
+    );
+
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation should complete: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let stored = |label: &NodeLabel| {
+        result
+            .node_storages
+            .get(label)
+            .unwrap_or_else(|| panic!("{label:?} should have a storage handle"))
+            .get_stored_state(&contract_key)
+    };
+
+    freenet::dev_tool::sim_relay_overload::clear();
+
+    // The claim: an honest GET still succeeds when the first-choice relay is
+    // overloaded. The decoy answers NotFound at once, and the requester's
+    // relay moves on to a holder, as in
+    // `test_get_reaches_sparse_holder_via_relay_forwarding` (the baseline,
+    // where the decoy forwards instead).
+    assert!(
+        stored(&requester).is_some(),
+        "the requester did not get the contract state with the decoy's relay lane \
+         full: a relay that refuses for overload must not cost an honest GET its \
+         result while another peer holds the contract"
+    );
+    // The overloaded decoy neither served nor forwarded the GET (it would then
+    // have cached the state on the return path, as in the baseline), so the
+    // state came from a holder by another route.
+    assert!(
+        stored(&decoy).is_none(),
+        "the overloaded decoy holds the state, so the GET went through it: an \
+         overloaded relay must answer NotFound and not forward"
+    );
+
+    // StateVerifier anomaly check
+    let rt = create_runtime();
+    let report = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        let verifier = freenet::tracing::StateVerifier::from_events(logs.clone());
+        verifier.verify()
+    });
+    tracing::info!(
+        "test_get_succeeds_past_a_relay_with_a_full_relay_lane PASSED: \
          requester got contract state from a holder past the decoy, \
          {} anomalies, {} events",
         report.anomalies.len(),
@@ -12289,11 +13390,11 @@ fn test_serve_during_demandless_copy_served_locally_never_dark() {
 /// `a_holder_that_timed_out_once_keeps_its_second_chance_over_an_unasked_peer`
 /// on a small ring where they do.
 ///
-/// Plain `cargo test` runs the sims in one process. The process-global crash
-/// callback that used to make this fail its precondition there (#5673) is
-/// fixed by #5677, but simulated networks that share node addresses still
-/// collide in multi-threaded runs (#5676), so only single-threaded or nextest
-/// results count as evidence.
+/// Plain `cargo test` runs the sims in one process. Two kinds of shared state
+/// once made concurrent sims interfere there: the process-global crash
+/// callback (#5673) and the address-to-network map, which let sims that share
+/// node addresses bind into each other's networks (#5676). Both are now keyed
+/// per network.
 #[test_log::test]
 fn test_get_retry_reaches_single_host_after_one_timeout() {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
@@ -12722,9 +13823,10 @@ struct StrandedRun {
 ///
 /// The six-peer cluster sits on the first contract's key; further contracts
 /// (the storm test) have keys within 0.03 of it. Peer addresses follow peer
-/// locations, which follow that key, so each test passes its own
-/// `contract_seed`: two runs with the same one would share addresses and
-/// cross-wire when they run concurrently in one process (#5676).
+/// locations, which follow that key. Each test passes its own
+/// `contract_seed`. Tests that share one also share addresses, which is safe
+/// for simulations on different threads of one process since #5676, and not
+/// for two simulations driven by the same thread.
 ///
 /// Placement migration is pinned OFF: it is the holding-driven push the
 /// hosting invariants forbid, and it would place the contract on its own.
@@ -13040,8 +14142,7 @@ fn test_stranded_holder_recovers_a_large_streamed_state() {
 }
 
 /// Negative control (#5846): a holder with NO demand does not trigger the
-/// recovery. Same topology as the positive test (its own seed, so the two can
-/// run concurrently in one process without colliding ports, #5676), but the
+/// recovery. Same topology as the positive test (with its own seed), but the
 /// holder's client never subscribes, so nothing sends a subscribe toward the key and
 /// no peer pulls the contract. Holding a copy is not demand
 /// (hosting-invariants, anti-pattern "holding-driven placement push").
@@ -13227,10 +14328,10 @@ fn run_sparse_stranded_holder(
             4,
             4,
             // max_connections: sparse, so the holder is not a neighbour of the
-            // key region, but not so tight that joining is a capacity lottery.
-            // At 4, 16 peers have ~48 endpoint slots for 16 joiners and which
-            // ones fit depends on join timing; late joiners could be refused
-            // by every acceptor (open + reserved + 1 >= max) and never join.
+            // key region. At 4, 16 peers have ~48 endpoint slots for 16
+            // joiners and which ones fit depends on join timing; late joiners
+            // could be refused by every acceptor (open + reserved + 1 >= max)
+            // and never join. The gateway gets more room below.
             6,
             2,
             seed,
@@ -13238,9 +14339,25 @@ fn run_sparse_stranded_holder(
         )
         .await
     });
+    // Even at 6 the peers saturate, and the holder is the joiner most likely
+    // to be left out: the partition below spends its first acceptance on a
+    // key-cluster peer it cannot reach, and by its retry every peer has
+    // 5 or 6 links, so every acceptor refuses it. Whether it then joined
+    // depended on a random topology swap freeing a slot on the gateway
+    // (one draw in ten per minute), so the test passed or failed on a
+    // GlobalRng draw in any transport mode. A gateway with room for every
+    // peer, as production gateways have, always leaves the holder a place
+    // to join; the peers keep the sparse cap that strands it.
+    sim.with_gateway_max_connections(NUM_NODES + 2);
     sim.disable_placement_migration();
     sim.enable_seeded_host_advertisements();
-    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+    // The gateway admits about one candidate per evaluator window (60 s)
+    // while several retry at once, best score first, so the holder can wait
+    // several windows for its turn; measured up to 248 s. The wait ends as
+    // soon as every peer has joined, so the cap costs nothing when joining
+    // is quick. Operations must not start before the holder joins: its
+    // subscribe and the reader's GET are scheduled 150 s apart from then.
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(900));
     // Time for the chain to re-form hop by hop (each new host re-roots after
     // the renewal path's 0-15 s jitter) before the reader asks.
     sim.with_controlled_op_interval(Duration::from_secs(150));
@@ -13268,12 +14385,15 @@ fn run_sparse_stranded_holder(
     let holder = NodeLabel::node(network_name, holder_no);
     let reader = NodeLabel::node(network_name, reader_no);
     let reader_addr = sim.node_address(&reader).expect("reader address");
+    let holder_addr = sim.node_address(&holder).expect("holder address");
+    let gateway_addr = sim
+        .node_address(&NodeLabel::gateway(network_name, 0))
+        .expect("gateway address");
     // Strand the holder: it cannot reach the key cluster, so it never links
     // to it. At six connections it otherwise can, and its subscribe then
     // lands next to the key with no recovery at all.
     {
         use freenet::simulation::{FaultConfig, Partition};
-        let holder_addr = sim.node_address(&holder).expect("holder address");
         let cluster: HashSet<SocketAddr> = nearest_addrs.iter().map(|(_, a)| *a).collect();
         sim.with_fault_injection(
             FaultConfig::builder()
@@ -13305,7 +14425,8 @@ fn run_sparse_stranded_holder(
     let result = sim.run_controlled_simulation(
         seed,
         operations,
-        Duration::from_secs(600),
+        // Room for the full join wait plus three operations 150 s apart.
+        Duration::from_secs(1500),
         Duration::from_secs(30),
     );
     freenet::dev_tool::clear_crdt_contracts();
@@ -13313,6 +14434,57 @@ fn run_sparse_stranded_holder(
         result.turmoil_result.is_ok(),
         "simulation failed: {:?}",
         result.turmoil_result.err()
+    );
+
+    // Precondition: every peer, the holder included, had joined BEFORE the
+    // operations started. The barrier carries on at its cap otherwise, and a
+    // holder that joined after its own subscribe would still pass the
+    // end-of-run checks below.
+    let join = result
+        .join_convergence
+        .expect("the test set a join-convergence barrier");
+    tracing::info!(
+        network_name,
+        waited_secs = join.waited.as_secs(),
+        joined = join.joined,
+        target = join.target,
+        "stranded-holder join convergence"
+    );
+    let gateway_links = result
+        .topology_snapshots
+        .iter()
+        .find(|snap| snap.peer_addr == gateway_addr)
+        .map(|snap| snap.connection_count);
+    tracing::info!(
+        network_name,
+        ?gateway_links,
+        "stranded-holder gateway links"
+    );
+    assert!(
+        join.reached,
+        "precondition: every peer must join before the operations start \
+         ({} of {} after {:?})",
+        join.joined, join.target, join.waited
+    );
+    // The gateway admits about one candidate per 60 s evaluator window, so
+    // the last joiner can wait several windows. Measured over six seeds in
+    // both transport modes (#6347): 0 to 435 s; 245 s (QUIC off) and 85 s
+    // (QUIC on) on this test's seed. The bound leaves about three windows
+    // above the slowest while still failing a join that has slowed toward
+    // the 900 s cap.
+    assert!(
+        join.waited <= Duration::from_secs(600),
+        "joining took {:?}, beyond the 600 s bound",
+        join.waited
+    );
+    // The gateway's acceptance is rate-limited: with room for every peer it
+    // still admits about one candidate per window, best score first. On this
+    // seed it ends the run with 9 links (QUIC off) or 8 (QUIC on); with the
+    // evaluator made to accept every candidate it ends with 14 or 15. An
+    // over-permissive evaluator fails here.
+    assert!(
+        gateway_links.is_some_and(|n| n <= 12),
+        "the gateway holds {gateway_links:?} links: its admission is no longer rate-limited"
     );
 
     // Precondition: the reader is on the ring, so a join-capacity shortfall
@@ -13327,8 +14499,22 @@ fn run_sparse_stranded_holder(
         "precondition: the reader must have joined the ring (ring connections: \
          {reader_links:?}); a capacity shortfall, not the recovery, is then the cause"
     );
+    // Precondition: the holder joined the ring. A holder that never joined is
+    // the capacity failure above, not a stranded holder.
+    let holder_links = result
+        .topology_snapshots
+        .iter()
+        .find(|snap| snap.peer_addr == holder_addr)
+        .map(|snap| snap.connection_count);
+    assert!(
+        holder_links.is_some_and(|n| n > 0),
+        "precondition: the holder must have joined the ring (ring connections: \
+         {holder_links:?})"
+    );
     // Precondition: the holder is stranded. Linked straight to a peer of the
-    // key cluster, its subscribe would land there without any recovery.
+    // key cluster, its subscribe would land there without any recovery. The
+    // partition drops every packet between them from the start, so no such
+    // link can form at any point in the run, not only at the end.
     let holder_near_links: Vec<usize> = nearest_set
         .iter()
         .copied()
@@ -15301,6 +16487,11 @@ fn run_subscription_mesh(
     let sim = rt.block_on(async {
         let mut sim = SimNetwork::new(network, 1, 15, 10, 3, 5, 3, seed).await;
         sim.enable_hosting_time_control();
+        // Kept on the legacy UDP transport: the subscription tree does not
+        // depend on the transport, and the callers (six meshes per test) take
+        // about 1.6x as long under QUIC data (measured alone: 288 s off, 452 s
+        // on, loaded host), past the 240 s CI cap with a 95 s QUIC-off baseline.
+        sim.with_transport_quic("off");
         sim
     });
 
@@ -17206,6 +18397,13 @@ fn run_hash_first_ab(name: &str, seed: u64, hash_first: bool, divergent: bool) -
 
     let contract = SimOperation::create_test_contract(0x49);
     let contract_key = contract.key();
+    // The verify-soon check (#6143) sends its `SummaryRequest` only to peers at
+    // or above the hash-first floor, so it runs in the enabled arm and never in
+    // the pinned-fallback arm. Left on, it adds its own summary exchange to one
+    // side of the A/B, which then no longer measures the encoding. It is off
+    // for this contract, and the premise below checks that it stayed off.
+    freenet::dev_tool::verify_soon_switch::disable_for(contract_key);
+    freenet::dev_tool::stale_peer_heal_observations::clear(&contract_key);
 
     let mut sim = rt.block_on(async { SimNetwork::new(name, 1, 1, 7, 3, 10, 2, seed).await });
     if hash_first {
@@ -17296,6 +18494,12 @@ fn run_hash_first_ab(name: &str, seed: u64, hash_first: bool, divergent: bool) -
         result.turmoil_result.is_ok(),
         "hash-first sim ({name}) failed: {:?}",
         result.turmoil_result.err()
+    );
+    assert_eq!(
+        freenet::dev_tool::stale_peer_heal_observations::get(&contract_key).verify_requests(),
+        0,
+        "premise ({name}): the verify-soon check must send nothing for this \
+         contract, or its summary exchange lands in one arm of the A/B only"
     );
 
     // Strip the per-run network-name prefix. `NodeLabel` renders as
@@ -19158,6 +20362,11 @@ fn run_5147_arm_with(
         } else {
             sim.disable_broadcast_target_list();
         }
+        // Keep Plumtree (#6471) off in both arms so this A/B test isolates
+        // #5147 target-list suppression against a flat-fanout control arm;
+        // otherwise Plumtree prunes redundant clique legs in control and breaks
+        // the 5% leg-accounting conservation check.
+        sim.disable_plumtree();
         // Applied to BOTH arms when set, so it is not a difference between
         // them: the control arm's sender exclusion stays off regardless,
         // because it is gated with the target list.
@@ -19234,6 +20443,7 @@ fn run_5147_arm_with(
         ));
     }
 
+    let final_states = sim.final_state_handle();
     let result =
         sim.run_controlled_simulation(SEED, operations, sim_duration, Duration::from_secs(90));
     assert!(
@@ -19242,8 +20452,9 @@ fn run_5147_arm_with(
         result.turmoil_result.err()
     );
 
-    let convergence =
-        rt.block_on(async { freenet::dev_tool::check_convergence_from_logs(&logs_handle).await });
+    let convergence = rt.block_on(async {
+        freenet::dev_tool::check_convergence_from_logs_and_state(&logs_handle, &final_states).await
+    });
 
     SuppressionArm {
         deliveries: GlobalTestMetrics::broadcast_deliveries(),
@@ -20316,5 +21527,6822 @@ fn test_5842_update_right_after_relaying_another_converges() {
         GlobalTestMetrics::broadcast_legs_spaced() > 0,
         "no fan-out leg was spaced, so this seed no longer reproduces two \
          back-to-back broadcasts of one contract to one peer"
+    );
+}
+
+// =============================================================================
+// QUIC in the simulation harness (#5940 step e5a-1)
+// =============================================================================
+
+/// What a QUIC harness run produced: the mesh (every connection a node
+/// reported, as an unordered address pair) and the event trace.
+#[derive(Debug, PartialEq)]
+struct QuicSimTrace {
+    mesh: std::collections::BTreeSet<(SocketAddr, SocketAddr)>,
+    /// Event variant names in log order.
+    event_sequence: Vec<String>,
+    /// `(tx, peer, variant, contract key, state hash)` per event, sorted.
+    event_keys: Vec<String>,
+    /// Per node, what its socket did with a stranger's QUIC datagram
+    /// (`SimNetwork::probe_quic_endpoints_at`): `["not_allowed"]` when the
+    /// node had a live QUIC endpoint, `["no_ingress"]` when it had none.
+    endpoint_probe: Vec<(SocketAddr, Vec<&'static str>)>,
+    /// The gateways' addresses: with native admission on in production, a
+    /// gateway's endpoint takes a stranger's datagram into the admission
+    /// queue (`"forwarded"`) where every other node refuses it.
+    gateway_addrs: Vec<SocketAddr>,
+}
+
+impl QuicSimTrace {
+    /// Asserts the probe covered all `QUIC_HARNESS_NODES` and every one
+    /// answered it with `expected`; a gateway, which admits native joins
+    /// from unknown sources, answers `"forwarded"` instead when `expected`
+    /// is `"not_allowed"` (a live endpoint).
+    fn assert_probe(&self, expected: &str) {
+        assert_eq!(
+            self.endpoint_probe.len(),
+            QUIC_HARNESS_NODES,
+            "the probe covered every node"
+        );
+        for (node, outcomes) in &self.endpoint_probe {
+            let want = if expected == "not_allowed" && self.gateway_addrs.contains(node) {
+                "forwarded"
+            } else {
+                expected
+            };
+            assert_eq!(outcomes.as_slice(), [want], "probe of {node}");
+        }
+    }
+}
+
+/// Gateways plus regular nodes in `run_quic_harness_sim`.
+const QUIC_HARNESS_NODES: usize = 6;
+
+/// One direct-runner simulation (2 gateways, 4 nodes), with
+/// `transport-quic` set to `quic` on every node when given. Every node is
+/// probed for a QUIC endpoint 2 s into the run, after all have bound.
+fn run_quic_harness_sim(name: &str, seed: u64, quic: Option<&str>) -> QuicSimTrace {
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let (sim, logs_handle, probe, gateway_addrs) = rt.block_on(async {
+        let mut sim = SimNetwork::new(name, 2, 4, 10, 3, 10, 3, seed).await;
+        sim.with_transport_quic(quic.unwrap_or("off"));
+        let probe = sim.probe_quic_endpoints_at(Duration::from_secs(2));
+        let gateway_addrs: Vec<SocketAddr> = sim
+            .all_node_addresses()
+            .iter()
+            .filter(|(label, _)| label.is_gateway())
+            .map(|(_, addr)| *addr)
+            .collect();
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle, probe, gateway_addrs)
+    });
+    drop(rt);
+    sim.run_simulation_direct::<rand::rngs::SmallRng>(seed, 6, 20, Duration::from_millis(200))
+        .expect("direct simulation should succeed");
+    let rt = create_runtime();
+    rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        let mesh = logs
+            .iter()
+            .filter_map(|log| log.kind.connect_connected_addrs())
+            .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+            .collect();
+        let event_sequence = logs
+            .iter()
+            .map(|log| log.kind.variant_name().to_string())
+            .collect();
+        let mut event_keys: Vec<String> = logs
+            .iter()
+            .map(|log| {
+                format!(
+                    "{:?} {} {} {:?} {:?}",
+                    log.tx,
+                    log.peer_id.socket_addr(),
+                    log.kind.variant_name(),
+                    log.kind.contract_key(),
+                    log.kind.state_hash()
+                )
+            })
+            .collect();
+        event_keys.sort();
+        QuicSimTrace {
+            mesh,
+            event_sequence,
+            event_keys,
+            endpoint_probe: probe.outcomes(),
+            gateway_addrs,
+        }
+    })
+}
+
+/// The peers in `mesh`, and whether `mesh` connects all of them.
+fn quic_mesh_peers_and_connected(
+    mesh: &std::collections::BTreeSet<(SocketAddr, SocketAddr)>,
+) -> (std::collections::BTreeSet<SocketAddr>, bool) {
+    let peers: std::collections::BTreeSet<SocketAddr> =
+        mesh.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    let Some(&start) = peers.iter().next() else {
+        return (peers, false);
+    };
+    let mut reached = std::collections::BTreeSet::from([start]);
+    let mut stack = vec![start];
+    while let Some(at) = stack.pop() {
+        for (a, b) in mesh {
+            let next = if *a == at {
+                *b
+            } else if *b == at {
+                *a
+            } else {
+                continue;
+            };
+            if reached.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    let connected = reached == peers;
+    (peers, connected)
+}
+
+/// A simulation with `transport-quic = "prefer"` on every node (an endpoint
+/// on each node's port, on the network's VirtualTime, moving no traffic
+/// before the upgrade negotiation lands) forms a mesh of the same peers as
+/// with QUIC off on the same seed, and that mesh is connected.
+///
+/// Not the identical edge set, which no seed-independent test can promise:
+/// quinn spawns one endpoint driver task per node, and one more task on the
+/// single-threaded scheduler changes the interleaving and with it some
+/// connection choices (measured: QUIC off plus one idle task per node gives
+/// a trace identical to QUIC prefer in order and content, while QUIC off
+/// alone differs). The endpoint's own random draws are kept out of the
+/// run's `GlobalRng` stream (`GlobalRng::with_side_stream`), so scheduling
+/// is the only difference.
+#[test_log::test]
+fn test_quic_prefer_forms_a_mesh_of_the_same_peers_as_quic_off() {
+    // The key counters below are process-wide, so the runs must be alone.
+    if run_alone_in_child_process("test_quic_prefer_forms_a_mesh_of_the_same_peers_as_quic_off") {
+        return;
+    }
+    const SEED: u64 = 0x5940_E5A1_0001;
+    const NODES: usize = QUIC_HARNESS_NODES;
+    let totals = || -> std::collections::BTreeMap<&'static str, u64> {
+        freenet::dev_tool::conn_identity_totals()
+            .into_iter()
+            .collect()
+    };
+    let before = totals();
+    let off = run_quic_harness_sim("quic-mesh-off", SEED, None);
+    let after_off = totals();
+    let prefer = run_quic_harness_sim("quic-mesh-prefer", SEED, Some("prefer"));
+    let after_prefer = totals();
+    // A promoted connection's transport is given its peer key only with a
+    // QUIC endpoint, and never a key other than the one bound.
+    let off_delta = |kind: &str| after_off[kind] - before[kind];
+    let prefer_delta = |kind: &str| after_prefer[kind] - after_off[kind];
+    for kind in [
+        "transport_key_sent",
+        "transport_key_set",
+        "transport_key_same",
+    ] {
+        assert_eq!(off_delta(kind), 0, "QUIC off: {kind}");
+    }
+    assert!(
+        prefer_delta("transport_key_sent") > 0
+            && prefer_delta("transport_key_set") + prefer_delta("transport_key_same") > 0,
+        "premise: with QUIC on, promoted connections' transports were given \
+         their key ({after_off:?} -> {after_prefer:?})"
+    );
+    for kind in [
+        "promotion_key_mismatch",
+        "transport_key_refused",
+        "transport_key_undelivered",
+    ] {
+        assert_eq!(prefer_delta(kind), 0, "QUIC prefer: {kind}");
+    }
+    // A transport counts set / same / refused only on a key the bridge
+    // counted as sent, so at quiescence the transport has taken no more keys
+    // than were sent (a live snapshot on a multi-thread runtime can briefly
+    // see a take before its send is counted).
+    assert!(
+        prefer_delta("transport_key_set")
+            + prefer_delta("transport_key_same")
+            + prefer_delta("transport_key_refused")
+            <= prefer_delta("transport_key_sent"),
+        "QUIC prefer: keys taken without a send ({after_off:?} -> {after_prefer:?})"
+    );
+    off.assert_probe("no_ingress");
+    prefer.assert_probe("not_allowed");
+    let (off_peers, off_connected) = quic_mesh_peers_and_connected(&off.mesh);
+    let (prefer_peers, prefer_connected) = quic_mesh_peers_and_connected(&prefer.mesh);
+    assert_eq!(
+        off_peers.len(),
+        NODES,
+        "premise: every node joined: {:?}",
+        off.mesh
+    );
+    assert!(
+        off_connected,
+        "premise: the mesh is connected: {:?}",
+        off.mesh
+    );
+    assert_eq!(prefer_peers, off_peers, "QUIC prefer: the same peers join");
+    assert!(
+        prefer_connected,
+        "QUIC prefer: the mesh is connected: {:?}",
+        prefer.mesh
+    );
+}
+
+/// Two runs with QUIC on and the same seed produce the same event trace.
+/// Compares events, not bytes: rustls's key exchange uses the OS RNG.
+///
+/// Scope: every endpoint is bound and idle. No connection is upgraded yet,
+/// so no QUIC packet flows and neither quinn's timers nor its
+/// connection-ID draws (from the main `GlobalRng` stream) enter the trace.
+/// A run on another seed is checked to differ, so the comparison is not
+/// blind to the seed.
+#[test_log::test]
+fn test_quic_prefer_is_deterministic() {
+    const SEED: u64 = 0x5940_E5A1_0002;
+    let first = run_quic_harness_sim("quic-det-run1", SEED, Some("prefer"));
+    let second = run_quic_harness_sim("quic-det-run2", SEED, Some("prefer"));
+    let other_seed = run_quic_harness_sim("quic-det-other", SEED + 1, Some("prefer"));
+    first.assert_probe("not_allowed");
+    second.assert_probe("not_allowed");
+    assert_ne!(
+        first.event_keys, other_seed.event_keys,
+        "another seed gives another trace"
+    );
+    assert!(!first.event_sequence.is_empty(), "the run produced events");
+    assert_eq!(first.mesh, second.mesh, "same mesh");
+    assert_eq!(
+        first.event_sequence.len(),
+        second.event_sequence.len(),
+        "same number of events"
+    );
+    for (i, (a, b)) in first
+        .event_sequence
+        .iter()
+        .zip(&second.event_sequence)
+        .enumerate()
+    {
+        assert_eq!(a, b, "event sequence differs at index {i}");
+    }
+    assert_eq!(first.event_keys, second.event_keys, "same event content");
+}
+
+/// A node's advertised-version override is what its peers record for it:
+/// the gateway learns the joiner's version from its intro packet, and the
+/// joiner learns the gateway's from the version-carrying ack. One side at a
+/// time advertises this binary's min-compatible version (the oldest a peer
+/// accepts) while the other keeps the real one, so a side that recorded its
+/// own advertised version instead of its peer's would fail. A control run
+/// without overrides records the real version both ways.
+/// Skipped (with a log line) when min-compatible equals the real version,
+/// as it does at the first release of a new minor version, since an
+/// override could not then be told apart from the real version.
+#[test_log::test]
+fn test_advertised_version_override_reaches_peers() {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x5940_E5A1_0003;
+
+    type Version = Option<(u8, u8, u16)>;
+
+    /// `(what the gateway recorded for the node, what the node recorded
+    /// for the gateway)`.
+    /// `node_version` / `gateway_version`: what each side advertises, when
+    /// overridden.
+    fn run(name: &str, node_version: Version, gateway_version: Version) -> (Version, Version) {
+        setup_deterministic_state(SEED);
+        let rt = create_runtime();
+        let gateway = NodeLabel::gateway(name, 0);
+        let node = NodeLabel::node(name, 1);
+        let mut sim = rt.block_on(async { SimNetwork::new(name, 1, 1, 7, 3, 10, 2, SEED).await });
+        // The joiner records the gateway's version only from the
+        // version-carrying ack, which simulations leave off by default.
+        sim.enable_gateway_ack_version();
+        sim.with_transport_quic("prefer");
+        if let Some(version) = node_version {
+            sim.with_node_advertised_version(&node, version);
+        }
+        if let Some(version) = gateway_version {
+            sim.with_node_advertised_version(&gateway, version);
+        }
+        let addresses = sim.all_node_addresses();
+        let (gateway_addr, node_addr) = (addresses[&gateway], addresses[&node]);
+        let result = sim.run_controlled_simulation(
+            SEED,
+            Vec::new(),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "simulation failed: {:?}",
+            result.turmoil_result.err()
+        );
+        (
+            result.node_recorded_remote_version(&gateway, node_addr),
+            result.node_recorded_remote_version(&node, gateway_addr),
+        )
+    }
+
+    let (min, real) = (
+        SimNetwork::min_compatible_protocol_version(),
+        SimNetwork::real_protocol_version(),
+    );
+    if min == real {
+        tracing::warn!(
+            ?real,
+            "SKIPPED: min-compatible equals the real version, so no older version can be advertised"
+        );
+        return;
+    }
+    assert_eq!(
+        run("advertised-version-control", None, None),
+        (Some(real), Some(real)),
+        "without overrides both sides record the real version"
+    );
+    assert_eq!(
+        run("advertised-version-node", Some(min), None),
+        (Some(min), Some(real)),
+        "the gateway records the node's advertised version (intro packet)"
+    );
+    assert_eq!(
+        run("advertised-version-gateway", None, Some(min)),
+        (Some(real), Some(min)),
+        "the node records the gateway's advertised version (ack)"
+    );
+}
+
+// =============================================================================
+// QUIC upgrades in shadow mode (#5940 step e5a-5b)
+// =============================================================================
+
+/// The release that first ships the negotiation, written out: if
+/// `QUIC_UPGRADE_NEGOTIATES_IN` stays parked above it, or moves, the runs below
+/// that read as this release stop upgrading and these tests go red.
+const QUIC_FIRST_NEGOTIATING_RELEASE: (u8, u8, u16) = (0, 2, 154);
+
+/// A virtual minute's worth of a run's second half, in `QUIC_EVENT_WAIT` steps.
+const QUIC_EVENT_WAIT: Duration = Duration::from_secs(10);
+
+struct QuicShadowRun {
+    trace: freenet::dev_tool::QuicUpgradeTrace,
+    /// Gateways first.
+    nodes: Vec<SocketAddr>,
+    logs_events: usize,
+    /// Each pair of nodes that connected, ordered.
+    mesh: std::collections::BTreeSet<(SocketAddr, SocketAddr)>,
+}
+
+impl QuicShadowRun {
+    fn whats(&self, node: SocketAddr, prefix: &str) -> usize {
+        self.trace.matching(node, prefix).len()
+    }
+
+    fn total(&self, prefix: &str) -> usize {
+        self.nodes.iter().map(|n| self.whats(*n, prefix)).sum()
+    }
+
+    /// The node that offered: the server, the higher key.
+    fn server(&self) -> SocketAddr {
+        *self
+            .nodes
+            .iter()
+            .find(|n| self.whats(**n, "Offered") > 0)
+            .unwrap_or_else(|| panic!("nobody offered: {:#?}", self.trace.records()))
+    }
+
+    fn dump(&self) -> String {
+        format!("{:#?}", self.trace.records())
+    }
+
+    /// Data each node received on UDP after its peer's path took the peer's data,
+    /// by at least a second, so a packet already on the wire is not counted. The
+    /// count is made where UDP data arrives, whichever code sent it.
+    fn udp_data_once_on_the_path(&self) -> usize {
+        let &[first, second] = &self.nodes[..] else {
+            panic!("two nodes: {:?}", self.nodes);
+        };
+        let late = |receiver, sender| {
+            let enabled = self.trace.matching(sender, "DataEnabled")[0].at;
+            self.trace
+                .matching(receiver, "data arrived on UDP")
+                .iter()
+                .filter(|record| record.at > enabled + Duration::from_secs(1))
+                .count()
+        };
+        late(first, second) + late(second, first)
+    }
+}
+
+/// One direct-runner simulation of `gateways` plus `nodes`, in `QUIC_EVENT_WAIT`
+/// steps. `set_up` gets the network, the trace and the labels sorted gateways
+/// first; it picks each node's QUIC mode.
+fn run_quic_shadow_sim(
+    name: &str,
+    seed: u64,
+    nodes: (usize, usize),
+    steps: usize,
+    set_up: impl FnOnce(
+        &mut SimNetwork,
+        &freenet::dev_tool::QuicUpgradeTrace,
+        &[freenet::dev_tool::NodeLabel],
+    ),
+) -> QuicShadowRun {
+    run_quic_shadow_sim_waiting(name, seed, nodes, steps, QUIC_EVENT_WAIT, set_up)
+}
+
+/// [`run_quic_shadow_sim`] with `event_wait` between events.
+fn run_quic_shadow_sim_waiting(
+    name: &str,
+    seed: u64,
+    (gateways, nodes): (usize, usize),
+    steps: usize,
+    event_wait: Duration,
+    set_up: impl FnOnce(
+        &mut SimNetwork,
+        &freenet::dev_tool::QuicUpgradeTrace,
+        &[freenet::dev_tool::NodeLabel],
+    ),
+) -> QuicShadowRun {
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let (sim, logs_handle, trace, addresses) = rt.block_on(async {
+        let mut sim = SimNetwork::new(name, gateways, nodes, 7, 3, 10, 2, seed).await;
+        // A joiner learns its gateway's version only from this ack, and a peer of
+        // unknown version is not offered.
+        sim.enable_gateway_ack_version();
+        // These tests exercise the post-connect UDP-to-QUIC upgrade offers.
+        // Since A+ step 1 production decides some connects native, which
+        // never go through an upgrade offer, so which pairs meet in an offer
+        // would depend on the seed's native draws, and a gateway join made
+        // natively never reaches one either. UDP connects keep the native
+        // wire fields but decide none and join every gateway over UDP,
+        // isolating the upgrade path; native connects and joins are covered
+        // by the `test_quic_native_*` sims.
+        sim.with_udp_connect();
+        // These runs exercise the negotiation itself, so every node starts with
+        // QUIC off and `set_up` turns it on where the test wants it. The harness
+        // default is `prefer` at 100%.
+        sim.with_transport_quic("off")
+            .with_release_quic_data_share();
+        let trace = sim.quic_upgrade_trace();
+        let mut labels: Vec<_> = sim.all_node_addresses().keys().cloned().collect();
+        labels.sort_by_key(|label| (!label.is_gateway(), label.number()));
+        set_up(&mut sim, &trace, &labels);
+        let addresses: Vec<_> = labels
+            .iter()
+            .map(|label| sim.all_node_addresses()[label])
+            .collect();
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle, trace, addresses)
+    });
+    drop(rt);
+    sim.run_simulation_direct::<rand::rngs::SmallRng>(seed, 1, steps, event_wait)
+        .expect("direct simulation should succeed");
+    let rt = create_runtime();
+    let (logs_events, mesh) = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        let mesh = logs
+            .iter()
+            .filter_map(|log| log.kind.connect_connected_addrs())
+            .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+            .collect();
+        (logs.len(), mesh)
+    });
+    QuicShadowRun {
+        trace,
+        nodes: addresses,
+        logs_events,
+        mesh,
+    }
+}
+
+/// Both nodes of a run count as the first negotiating release. See
+/// `QuicUpgradeTrace::run_as_release`.
+fn run_as_first_negotiating_release(trace: &freenet::dev_tool::QuicUpgradeTrace) {
+    let real = SimNetwork::real_protocol_version();
+    trace.run_as_release(real, real.max(QUIC_FIRST_NEGOTIATING_RELEASE));
+}
+
+/// Makes `node` read as `target` in the QUIC upgrade machine.
+///
+/// When `target` is directly advertisable on the wire (`min <= target < real`),
+/// `node` advertises `target` itself. Once the crate's handshake floor passes
+/// `target` (for example `>= 0.2.157` for `1.0.0`), `node` advertises `min` so
+/// the transport handshake still succeeds and `trace` remaps `(node_addr, min)`
+/// to `target` at the upgrade machine's version read.
+fn advertise_quic_peer_as(
+    sim: &mut SimNetwork,
+    trace: &freenet::dev_tool::QuicUpgradeTrace,
+    node: &freenet::dev_tool::NodeLabel,
+    target: (u8, u8, u16),
+) {
+    let (min, real) = (
+        SimNetwork::min_compatible_protocol_version(),
+        SimNetwork::real_protocol_version(),
+    );
+    assert_ne!(
+        min, real,
+        "no older version can be advertised, so this test would check nothing"
+    );
+    assert!(
+        target < real,
+        "target {target:?} must be strictly below real {real:?}"
+    );
+    if min <= target {
+        sim.with_node_advertised_version(node, target);
+    } else {
+        let addr = sim
+            .node_address(node)
+            .unwrap_or_else(|| panic!("unknown node label {node}"));
+        sim.with_node_advertised_version(node, min);
+        trace.remap_peer_version(addr, min, target);
+    }
+}
+
+/// Each node's data bit, end to end over a real QUIC connection: a pair negotiates
+/// data only with both bits, a mismatch stays in shadow, and shadow or a share of 0
+/// sets no bit. A pair without both bits sends nothing on its path.
+#[test_log::test]
+fn test_quic_data_needs_both_bits() {
+    for (name, seed, modes, percents, carries) in [
+        (
+            "quic-data-both",
+            0x5940_E5B3_0001,
+            ["prefer", "prefer"],
+            [Some(100), Some(100)],
+            true,
+        ),
+        (
+            "quic-data-gateway-only",
+            0x5940_E5B3_0002,
+            ["prefer", "prefer"],
+            [Some(100), Some(0)],
+            false,
+        ),
+        (
+            "quic-data-node-only",
+            0x5940_E5B3_0003,
+            ["prefer", "prefer"],
+            [Some(0), Some(100)],
+            false,
+        ),
+        (
+            "quic-data-one-shadow",
+            0x5940_E5B3_0004,
+            ["prefer", "shadow"],
+            [Some(100), Some(100)],
+            false,
+        ),
+        (
+            "quic-data-release-share",
+            0x5940_E5B3_0005,
+            ["prefer", "prefer"],
+            [None, None],
+            false,
+        ),
+    ] {
+        let run = run_quic_shadow_sim(name, seed, (1, 1), 8, |sim, trace, labels| {
+            for (label, (mode, percent)) in labels.iter().zip(modes.iter().zip(percents)) {
+                sim.with_node_transport_quic(label, mode);
+                if let Some(percent) = percent {
+                    sim.with_node_quic_data_percent(label, percent);
+                }
+            }
+            run_as_first_negotiating_release(trace);
+        });
+        for node in &run.nodes {
+            assert_eq!(run.whats(*node, "Established"), 1, "{name}: {}", run.dump());
+            assert_eq!(
+                run.whats(*node, "DataEnabled"),
+                usize::from(carries),
+                "{name}: {}",
+                run.dump()
+            );
+        }
+        if !carries {
+            assert_eq!(
+                run.total("path carried data: refused 0, delivered 0"),
+                2,
+                "{name}: both paths end carrying no data: {}",
+                run.dump()
+            );
+            assert_eq!(
+                run.total("path sent data: sent 0, maybe 0, on udp 0, dropped 0"),
+                2,
+                "{name}: {}",
+                run.dump()
+            );
+        }
+    }
+}
+
+/// Data on a test percentage, end to end: both nodes negotiate it and their
+/// messages go on the path, come out of `recv` and decode as real network messages.
+/// The counts come from each end: what the receiver took off the path, what the
+/// sender heard, and what arrived on UDP once the peer had data on.
+#[test_log::test]
+fn test_quic_data_delivers_a_real_message_through_recv() {
+    let run = run_quic_shadow_sim(
+        "quic-data-delivers",
+        0x5940_E5B4_0001,
+        (1, 1),
+        30,
+        |sim, trace, labels| {
+            for label in labels {
+                sim.with_node_transport_quic(label, "prefer");
+                sim.with_node_quic_data_percent(label, 100);
+            }
+            run_as_first_negotiating_release(trace);
+        },
+    );
+    for node in &run.nodes {
+        assert_eq!(run.whats(*node, "DataEnabled"), 1, "{}", run.dump());
+    }
+    assert_eq!(run.udp_data_once_on_the_path(), 0, "{}", run.dump());
+    assert!(
+        run.total("data arrived on UDP") > 0,
+        "data seen on UDP before the path carried it, so the count works: {}",
+        run.dump()
+    );
+    let received = run.total("received a short on the path");
+    assert!(received > 0, "{}", run.dump());
+    assert_eq!(
+        run.total("sent a short on the path: Sent"),
+        received,
+        "each send arrived once: {}",
+        run.dump()
+    );
+    assert_eq!(
+        run.trace
+            .records()
+            .iter()
+            .filter(|record| record.what.contains("a real message"))
+            .count(),
+        received,
+        "{}",
+        run.dump()
+    );
+    assert_eq!(
+        run.total("path carried data: refused 0, delivered 0"),
+        0,
+        "{}",
+        run.dump()
+    );
+    assert_eq!(run.total("sent a short on UDP"), 0, "{}", run.dump());
+}
+
+/// A stream end to end: a state too large for a message goes on the path as a
+/// Stream, the receiver assembles it through `recv` and the registry, and stores
+/// it. UDP carries no data once the path does.
+#[test_log::test]
+fn test_quic_data_carries_a_stream_end_to_end() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+    const NETWORK: &str = "quic-data-stream";
+    const SEED: u64 = 0x5940_E5B6_0001;
+    const STATE_LEN: usize = 512 * 1024;
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x61);
+    let key = contract.key();
+    let warm_up = SimOperation::create_test_contract(0x62);
+    let state: Vec<u8> = (0..STATE_LEN).map(|i| (i % 251) as u8).collect();
+
+    let rt = create_runtime();
+    let (sim, trace, nodes) = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
+        // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
+        // or native gateway join never reaches.
+        sim.with_udp_connect();
+        sim.enable_gateway_ack_version();
+        sim.with_streaming_threshold(64 * 1024);
+        sim.with_controlled_op_interval(Duration::from_secs(40));
+        sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(60));
+        let trace = sim.quic_upgrade_trace();
+        let labels: Vec<_> = sim.all_node_addresses().keys().cloned().collect();
+        for label in &labels {
+            sim.with_node_transport_quic(label, "prefer");
+            sim.with_node_quic_data_percent(label, 100);
+        }
+        run_as_first_negotiating_release(&trace);
+        let nodes: Vec<_> = sim.all_node_addresses().values().copied().collect();
+        (sim, trace, nodes)
+    });
+    drop(rt);
+    let node = NodeLabel::node(NETWORK, 1);
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let operations = vec![
+        // Gives the path the time to come up: the first offer waits 2-10 s.
+        ScheduledOperation::new(
+            node.clone(),
+            SimOperation::Put {
+                contract: warm_up,
+                state: vec![1; 64],
+                subscribe: false,
+            },
+        ),
+        ScheduledOperation::new(
+            node,
+            SimOperation::Put {
+                contract,
+                state: state.clone(),
+                subscribe: false,
+            },
+        ),
+    ];
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let run = QuicShadowRun {
+        trace,
+        nodes,
+        logs_events: 0,
+        mesh: Default::default(),
+    };
+    for address in &run.nodes {
+        assert_eq!(run.whats(*address, "DataEnabled"), 1, "{}", run.dump());
+    }
+    assert!(
+        run.total("sent a stream on the path: Sent") >= 1,
+        "{}",
+        run.dump()
+    );
+    assert!(
+        run.total("received a stream on the path") >= 1,
+        "{}",
+        run.dump()
+    );
+    assert_eq!(run.udp_data_once_on_the_path(), 0, "{}", run.dump());
+    assert!(
+        run.total("data arrived on UDP") > 0,
+        "data seen on UDP before the path carried it, so the count works: {}",
+        run.dump()
+    );
+    assert_eq!(
+        run.total("path carried data: refused 0"),
+        run.total("path carried data"),
+        "{}",
+        run.dump()
+    );
+    assert_eq!(
+        run.total("sent a stream on the path: Failed"),
+        0,
+        "{}",
+        run.dump()
+    );
+    let stored = result
+        .node_storages
+        .get(&gateway)
+        .and_then(|storage| storage.get_stored_state(&key))
+        .expect("the gateway stored the state");
+    assert_eq!(stored.as_ref(), state.as_slice());
+}
+
+/// The data ramp on the real curve, on paths that stay up: nodes in `prefer`
+/// with no `quic-data-percent` take their share from a ramp that started
+/// `started_before` the run began, for `iterations` events `event_wait` apart.
+/// A path that came up without data is recycled when the share reaches its
+/// pair. Checks what holds over any stretch of the ramp: no node recycles a
+/// pair twice, no pair is recycled before the share covers it (each node notes
+/// its data-share decisions in the trace: the pair's bucket and the percent),
+/// and a recycle is not a fallback. Returns the run and its recycles, at times
+/// on the run's clock.
+fn run_quic_data_ramp(
+    network: &str,
+    seed: u64,
+    started_before: Duration,
+    iterations: usize,
+    event_wait: Duration,
+) -> (QuicShadowRun, Vec<freenet::dev_tool::QuicUpgradeRecord>) {
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let (sim, trace, nodes) = rt.block_on(async {
+        let mut sim = SimNetwork::new(network, 1, 3, 7, 3, 10, 2, seed).await;
+        // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
+        // or native gateway join never reaches.
+        sim.with_udp_connect();
+        sim.enable_gateway_ack_version();
+        let trace = sim.quic_upgrade_trace();
+        sim.with_transport_quic("prefer")
+            .with_release_quic_data_share();
+        trace.ramp_data_started_before(started_before);
+        run_as_first_negotiating_release(&trace);
+        let nodes: Vec<_> = sim.all_node_addresses().values().copied().collect();
+        (sim, trace, nodes)
+    });
+    drop(rt);
+    sim.run_simulation_direct::<rand::rngs::SmallRng>(seed, 1, iterations, event_wait)
+        .expect("direct simulation should succeed");
+    let run = QuicShadowRun {
+        trace,
+        nodes,
+        logs_events: 0,
+        mesh: Default::default(),
+    };
+    let records = run.trace.records();
+    let pair = |r: &freenet::dev_tool::QuicUpgradeRecord| (r.node, r.peer);
+    let recycles: Vec<_> = records
+        .iter()
+        .filter(|r| r.what == "RecycledForData { by_peer: false }")
+        .cloned()
+        .collect();
+    // Negative: a pair is recycled only once the share covers it. The node's
+    // latest data-share decision for the pair at or before the recycle had the
+    // pair's bucket below the percent; a pair above the share is never recycled.
+    for recycle in &recycles {
+        let decided = records
+            .iter()
+            .filter(|r| pair(r) == pair(recycle) && r.at <= recycle.at)
+            .filter_map(|r| ramp_share_of(&r.what))
+            .next_back();
+        let Some((bucket, percent)) = decided else {
+            panic!("a recycle with no share decision before it: {}", run.dump());
+        };
+        assert!(
+            bucket < percent,
+            "{:?} recycled at {:?} with bucket {bucket} at {percent}%: {}",
+            pair(recycle),
+            recycle.at,
+            run.dump()
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .filter_map(|r| ramp_share_of(&r.what))
+            .any(|(bucket, percent)| bucket >= percent),
+        "premise: some decision found a pair above the share: {}",
+        run.dump()
+    );
+    let distinct: std::collections::BTreeSet<_> = recycles.iter().map(pair).collect();
+    assert_eq!(
+        distinct.len(),
+        recycles.len(),
+        "no node recycles a pair twice: {}",
+        run.dump()
+    );
+    // Paths also end with their sessions as the topology changes; none of those
+    // fallbacks comes with a recycle, on either side of the pair.
+    for recycle in &recycles {
+        assert!(
+            !records.iter().any(|r| r.what.starts_with("Fallback(")
+                && ((r.node, r.peer) == pair(recycle) || (r.peer, r.node) == pair(recycle))
+                && r.at.abs_diff(recycle.at) <= Duration::from_secs(1)),
+            "a recycle is not a fallback: {}",
+            run.dump()
+        );
+    }
+    (run, recycles)
+}
+
+/// A data-share decision a node noted in the trace: the pair's bucket and the
+/// percent.
+fn ramp_share_of(what: &str) -> Option<(u8, u8)> {
+    let rest = what.strip_prefix("data share: bucket ")?;
+    let (bucket, rest) = rest.split_once(", percent ")?;
+    let (percent, _) = rest.split_once(", caps ")?;
+    Some((bucket.parse().ok()?, percent.parse().ok()?))
+}
+
+/// Every pair whose path came up by `by_less_margin` carries data by that plus
+/// a recheck (45 s +20%), a first-offer delay (10 s at most) and the set-up.
+/// Run times. A pair first connecting later has had no time to set data up,
+/// and the ramp is not what that would test.
+fn assert_ramp_pairs_carry_data_by(run: &QuicShadowRun, full_at: Duration) {
+    let records = run.trace.records();
+    let margin = Duration::from_secs(3 * 60);
+    let by = full_at + margin;
+    let established: std::collections::BTreeSet<_> = records
+        .iter()
+        .filter(|r| r.what.starts_with("Established(") && r.at <= full_at)
+        .map(|r| (r.node, r.peer))
+        .collect();
+    assert!(established.len() >= 4, "paths came up: {}", run.dump());
+    for (node, peer) in &established {
+        assert!(
+            records.iter().any(|r| r.what == "DataEnabled"
+                && r.node == *node
+                && r.peer == *peer
+                && r.at <= by),
+            "{node} and {peer} carry data by {by:?}: {}",
+            run.dump()
+        );
+    }
+}
+
+/// The emergency stop for the data ramp: a release with no ramp and a data
+/// share of 0 (`QUIC_DATA_RAMP_START = None`, `QUIC_DATA_PERCENT = 0`). The
+/// stopped node runs exactly that: no ramp from the test, no `quic-data-percent`
+/// (`QuicUpgradeTrace::run_without_ramp`). Its peer is still on the ramp, which
+/// started 17 h before a 2 h run, so the ramp node's share grows from 56% to
+/// 69%; with this seed the pair's bucket is 61, so the ramp node's data bit
+/// for the pair is off when the path comes up and comes on during the run
+/// (both asserted as premises from its own share decisions). A pair needs both data
+/// bits, and the stopped node sets neither its data bit nor its recycle bit, so
+/// the ramp node never rechecks the path or recycles it, and the pair keeps a
+/// shadow path that carries no data. Two ramp nodes in the same run shape carry
+/// data (the positive control).
+#[test_log::test]
+fn test_quic_data_ramp_stops_against_a_node_on_the_default_off_release() {
+    for (name, stopped, carries) in [
+        ("quic-ramp-stop-mixed", true, false),
+        ("quic-ramp-stop-control", false, true),
+    ] {
+        let run = run_quic_shadow_sim_waiting(
+            name,
+            0x5940_7A00_0101,
+            (1, 1),
+            4,
+            RAMP_HOUR / 2,
+            |sim, trace, labels| {
+                for label in labels {
+                    sim.with_node_transport_quic(label, "prefer");
+                }
+                trace.ramp_data_started_before(17 * RAMP_HOUR);
+                if stopped {
+                    trace.run_without_ramp(sim.all_node_addresses()[&labels[1]]);
+                }
+                run_as_first_negotiating_release(trace);
+            },
+        );
+        let ramp_node = run.nodes[0];
+        // Premise: the ramp node's bit for the pair was off when the path came
+        // up and came on during the run.
+        let decisions: Vec<_> = run
+            .trace
+            .records()
+            .iter()
+            .filter(|r| r.node == ramp_node)
+            .filter_map(|r| ramp_share_of(&r.what))
+            .collect();
+        assert!(
+            decisions
+                .first()
+                .is_some_and(|(bucket, percent)| bucket >= percent),
+            "{name}: premise: the ramp node's bit was off at first: {}",
+            run.dump()
+        );
+        // The ramp's share reaches the pair's bucket b (25 <= b < 100) at
+        // 12 h + (b - 25) x 12 h / 75 after its start, which must fall inside the
+        // run (the run's clock starts 17 h after the ramp's). The ramp node
+        // notes no new decision then unless something rechecks the path, so the
+        // premise is checked against the curve and the run's end.
+        let (bucket, _) = decisions[0];
+        assert!(
+            (25..100).contains(&bucket),
+            "{name}: premise: bucket {bucket}"
+        );
+        let reaches_at = Duration::from_secs(12 * 3600 + u64::from(bucket - 25) * 12 * 3600 / 75)
+            .saturating_sub(17 * RAMP_HOUR);
+        let ran_to = run
+            .trace
+            .records()
+            .iter()
+            .map(|r| r.at)
+            .max()
+            .unwrap_or_default();
+        assert!(
+            ran_to > reaches_at + Duration::from_secs(10 * 60),
+            "{name}: premise: the share reached the pair at {reaches_at:?}, well inside the run (to {ran_to:?}): {}",
+            run.dump()
+        );
+        // The stopped pair keeps its first path: exactly one. The control's
+        // path is recycled once and comes up again with data: exactly two. A
+        // churn loop fails either.
+        let paths = if stopped { 1 } else { 2 };
+        for node in &run.nodes {
+            assert_eq!(
+                run.whats(*node, "Established"),
+                paths,
+                "{name}: {}",
+                run.dump()
+            );
+            assert_eq!(
+                run.whats(*node, "DataEnabled") > 0,
+                carries,
+                "{name}: {}",
+                run.dump()
+            );
+        }
+        if stopped {
+            assert_eq!(
+                run.total("RecycledForData"),
+                0,
+                "{name}: no path is recycled toward a stopped node: {}",
+                run.dump()
+            );
+            assert_eq!(
+                run.total("sent a short on the path"),
+                0,
+                "{name}: no data on the path: {}",
+                run.dump()
+            );
+        } else {
+            assert!(
+                run.total("RecycledForData") > 0,
+                "{name}: the control recycles the path once the share reaches it: {}",
+                run.dump()
+            );
+            // Positive control for the stopped run's "no data on the path": the
+            // marker is emitted when a pair does carry data.
+            assert!(
+                run.total("sent a short on the path") > 0,
+                "{name}: the control sends data on the path: {}",
+                run.dump()
+            );
+        }
+    }
+}
+
+const RAMP_HOUR: Duration = Duration::from_secs(3600);
+
+/// The end of the data ramp's first stage: it started 5 h before the run, so
+/// the share stays at 5% for the first hour of the run, then grows (to about
+/// 11.7% at 3 h). A path that came up without data is not recycled while the
+/// share is 5% (about 80 rechecks per pair in that hour; the share is the same
+/// over the whole plateau, so the first 5 h would add nothing but run time),
+/// and is recycled once the growing share reaches its pair: with this seed a
+/// pair's bucket is reached during the run, so a recycle after the first hour
+/// is required (the positive control: with recycling disabled this fails). PR
+/// CI's half of the day-long ramp, with
+/// `test_quic_data_ramp_turns_on_every_pair_by_the_end_of_the_day`; the whole
+/// day runs nightly (`test_quic_data_ramp_turns_on_every_pair_within_a_day`).
+#[test_log::test]
+fn test_quic_data_ramp_recycles_nothing_while_the_share_is_five_percent() {
+    let (run, recycles) = run_quic_data_ramp(
+        "quic-data-ramp-start",
+        0x5940_7A00_0002,
+        5 * RAMP_HOUR,
+        3,
+        RAMP_HOUR,
+    );
+    let records = run.trace.records();
+    assert!(
+        records
+            .iter()
+            .filter(|r| r.at < RAMP_HOUR)
+            .filter_map(|r| ramp_share_of(&r.what))
+            .any(|(bucket, percent)| percent == 5 && bucket >= percent),
+        "premise: a path came up without data while the share was 5%: {}",
+        run.dump()
+    );
+    assert!(
+        recycles.iter().all(|r| r.at >= RAMP_HOUR),
+        "nothing is recycled at 5%: {}",
+        run.dump()
+    );
+    assert!(
+        recycles.iter().any(|r| r.at >= RAMP_HOUR),
+        "positive control: a pair is recycled once the growing share reaches it: {}",
+        run.dump()
+    );
+}
+
+/// The end of the data ramp: it started 23 h before the run, so the share
+/// reaches 100% one hour in. By then, plus a recheck and the time to set up
+/// again, every pair whose path came up by then carries data, the pairs the
+/// share had not covered by being recycled, and data arrives on those paths.
+#[test_log::test]
+fn test_quic_data_ramp_turns_on_every_pair_by_the_end_of_the_day() {
+    let (run, recycles) = run_quic_data_ramp(
+        "quic-data-ramp-end",
+        0x5940_7A00_0005,
+        23 * RAMP_HOUR,
+        3,
+        RAMP_HOUR / 2,
+    );
+    assert!(
+        !recycles.is_empty(),
+        "premise: a path came up before the share reached its pair: {}",
+        run.dump()
+    );
+    assert_ramp_pairs_carry_data_by(&run, RAMP_HOUR);
+    // Health: data does arrive on a path after the recycles, so the paths the
+    // share turned on carry the node's traffic, not just the bit.
+    let first_recycle = recycles.iter().map(|r| r.at).min().expect("checked above");
+    assert!(
+        run.trace.records().iter().any(|r| r.at > first_recycle
+            && (r.what.starts_with("received a short on the path")
+                || r.what.starts_with("received a stream on the path"))),
+        "data arrives on a path after the recycles: {}",
+        run.dump()
+    );
+}
+
+/// The whole data ramp over a virtual day, as one run: by 24 h, plus a recheck
+/// and the time to set up again, every pair whose path came up by 24 h carries
+/// data; nothing is recycled during the first 6 h, when the share stays at 5%.
+/// About 13 minutes of wall-clock time, so nightly only; PR CI runs the two
+/// ends of the ramp
+/// (`test_quic_data_ramp_recycles_nothing_while_the_share_is_five_percent`,
+/// `test_quic_data_ramp_turns_on_every_pair_by_the_end_of_the_day`).
+#[cfg(feature = "nightly_tests")]
+#[test_log::test]
+fn test_quic_data_ramp_turns_on_every_pair_within_a_day() {
+    let (run, recycles) = run_quic_data_ramp(
+        "quic-data-ramp",
+        0x5940_7A00_0002,
+        Duration::ZERO,
+        26,
+        RAMP_HOUR,
+    );
+    assert!(
+        !recycles.is_empty(),
+        "premise: a path came up before the share reached its pair: {}",
+        run.dump()
+    );
+    assert!(
+        recycles.iter().all(|r| r.at >= 6 * RAMP_HOUR),
+        "nothing is recycled at 5%: {}",
+        run.dump()
+    );
+    assert_ramp_pairs_carry_data_by(&run, 24 * RAMP_HOUR);
+}
+
+/// `len` deterministic bytes that wire zstd cannot shrink, for tests whose
+/// premise needs the payload to stay large on the wire. A local generator, so
+/// it does not draw from `GlobalRng` and move the rest of the run.
+fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
+    use rand::{RngCore, SeedableRng};
+    let mut bytes = vec![0u8; len];
+    rand::rngs::StdRng::seed_from_u64(seed).fill_bytes(&mut bytes);
+    bytes
+}
+
+/// The path goes dark in the middle of a transfer: after 384 KiB of QUIC
+/// datagrams have moved between the node and the gateway, every later one is
+/// lost, while their UDP session carries on. The path has a UDP session, so
+/// neither end's acknowledgement watch (`recycle::DARK_CLOSES_WITH_UDP`) nor
+/// its stall count closes it while it is dark; each end's sends go suspect,
+/// so new data goes on UDP, and quinn's idle timeout ends the path. It falls
+/// back with the UDP session up, the pair is offered a path again, and the
+/// gateway ends with the whole state.
+#[test_log::test]
+fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+    const NETWORK: &str = "quic-data-cut";
+    const SEED: u64 = 0x5940_E5B6_0004;
+    const STATE_LEN: usize = 1024 * 1024;
+    const CUT_AFTER_BYTES: u64 = 384 * 1024;
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x63);
+    let key = contract.key();
+    let warm_up = SimOperation::create_test_contract(0x64);
+    let late = SimOperation::create_test_contract(0x65);
+    // Incompressible, so more than CUT_AFTER_BYTES of it crosses the path and
+    // the cut lands mid-transfer: a periodic state compresses (0.2.169+) to a
+    // few KB and the path would never go dark.
+    let state = incompressible_bytes(SEED, STATE_LEN);
+
+    let node = NodeLabel::node(NETWORK, 1);
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let rt = create_runtime();
+    let (sim, trace, nodes) = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
+        // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
+        // or native gateway join never reaches.
+        sim.with_udp_connect();
+        sim.enable_gateway_ack_version();
+        sim.with_streaming_threshold(64 * 1024);
+        sim.with_controlled_op_interval(Duration::from_secs(40));
+        sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(60));
+        let trace = sim.quic_upgrade_trace();
+        let labels: Vec<_> = sim.all_node_addresses().keys().cloned().collect();
+        for label in &labels {
+            sim.with_node_transport_quic(label, "prefer");
+            sim.with_node_quic_data_percent(label, 100);
+        }
+        run_as_first_negotiating_release(&trace);
+        // A simulation has no keepalive and a QUIC idle timeout of a day; a
+        // production path that goes dark ends on its 120 s idle timeout.
+        sim.with_quic_idle_timeout(Duration::from_secs(60));
+        sim.drop_quic_datagrams_between_after(&node, &gateway, Duration::ZERO, CUT_AFTER_BYTES);
+        let nodes: Vec<_> = sim.all_node_addresses().values().copied().collect();
+        (sim, trace, nodes)
+    });
+    drop(rt);
+    let operations = vec![
+        // Gives the path the time to come up: the first offer waits 2-10 s.
+        ScheduledOperation::new(
+            node.clone(),
+            SimOperation::Put {
+                contract: warm_up,
+                state: vec![1; 64],
+                subscribe: false,
+            },
+        ),
+        ScheduledOperation::new(
+            node,
+            SimOperation::Put {
+                contract,
+                state: state.clone(),
+                subscribe: false,
+            },
+        ),
+        // The gateway sends on its path after the cut, more than a stall window
+        // after its last acknowledgement, so its path goes suspect by
+        // construction rather than only if some other message of its happens
+        // to time out there.
+        ScheduledOperation::new(
+            gateway.clone(),
+            SimOperation::Put {
+                contract: late,
+                state: vec![2; 64],
+                subscribe: false,
+            },
+        ),
+    ];
+    // Long enough for the PUT's retry and the idle timeout.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(300),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let run = QuicShadowRun {
+        trace,
+        nodes,
+        logs_events: 0,
+        mesh: Default::default(),
+    };
+    // Premise: the path carried data before the cut.
+    for address in &run.nodes {
+        assert!(run.whats(*address, "DataEnabled") >= 1, "{}", run.dump());
+    }
+    let records = run.trace.records();
+    // Each end fell back once, on the idle timeout, and sent no close of its
+    // own on the path (before 0.2.159 the watch's dark rule closed it, which
+    // the machine read as `Reset`).
+    for address in &run.nodes {
+        let of_node = |what: &str| {
+            records
+                .iter()
+                .filter(|r| r.node == *address && r.what.starts_with(what))
+                .collect::<Vec<_>>()
+        };
+        let causes: Vec<&str> = of_node("Fallback(")
+            .iter()
+            .map(|r| r.what.as_str())
+            .collect();
+        let closed_by_none = of_node("path stall-closed: ")
+            .iter()
+            .any(|r| r.what == "path stall-closed: 0, first closed by this node with: None");
+        let went_suspect = !of_node("path was suspect: entered 1").is_empty();
+        assert!(
+            causes == ["Fallback(Idle)"] && closed_by_none && went_suspect,
+            "{address} fell back once, on the idle timeout of the dark path, \
+             suspect before it: {}",
+            run.dump()
+        );
+        // The idle timeout (60 s here) runs from the last packet received, no
+        // earlier than the last data, so the fallback comes at least that long
+        // after it; at most that plus the time the end takes to reach the
+        // machine. New data left the path when it went suspect.
+        let last_on_path = of_node("received a short on the path")
+            .iter()
+            .chain(of_node("received a stream on the path").iter())
+            .map(|r| r.at)
+            .max()
+            .expect("the path carried data before it went dark");
+        let fell_back_at = of_node("Fallback(")[0].at;
+        let dark_for = fell_back_at.saturating_sub(last_on_path);
+        assert!(
+            dark_for >= std::time::Duration::from_secs(60)
+                && dark_for <= std::time::Duration::from_secs(75),
+            "{address} fell back {dark_for:?} after the path last delivered to it: {}",
+            run.dump()
+        );
+    }
+    let fell_back = records
+        .iter()
+        .find(|r| r.what.starts_with("Fallback("))
+        .unwrap_or_else(|| panic!("the dark path fell back: {}", run.dump()));
+    let offered_again = records
+        .iter()
+        .find(|r| r.what == "Offered" && r.at > fell_back.at)
+        .unwrap_or_else(|| {
+            panic!(
+                "the pair was offered again after the fallback: {}",
+                run.dump()
+            )
+        });
+    assert!(
+        records
+            .iter()
+            .all(|r| !(r.what == "session ended" && r.at <= offered_again.at)),
+        "the UDP session stayed up through the fallback: {}",
+        run.dump()
+    );
+    let stored = result
+        .node_storages
+        .get(&gateway)
+        .and_then(|storage| storage.get_stored_state(&key))
+        .expect("the gateway stored the state");
+    assert_eq!(stored.as_ref(), state.as_slice());
+}
+
+/// A gateway with a gating bug: it advertises its data bit but refuses data. The
+/// first data the node sends on the path is refused, the gateway closes the path
+/// with DOWNGRADE, the node falls back to UDP, and the operations still succeed:
+/// the large state reaches the gateway and is stored.
+#[test_log::test]
+fn test_quic_data_refused_by_the_peer_closes_the_path_and_falls_back_to_udp() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+    const NETWORK: &str = "quic-data-refused";
+    const SEED: u64 = 0x5940_E5B6_0002;
+    const STATE_LEN: usize = 512 * 1024;
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x61);
+    let key = contract.key();
+    let warm_up = SimOperation::create_test_contract(0x62);
+    let state: Vec<u8> = (0..STATE_LEN).map(|i| (i % 251) as u8).collect();
+
+    let rt = create_runtime();
+    let (sim, trace, nodes) = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
+        // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
+        // or native gateway join never reaches.
+        sim.with_udp_connect();
+        sim.enable_gateway_ack_version();
+        sim.with_streaming_threshold(64 * 1024);
+        sim.with_controlled_op_interval(Duration::from_secs(40));
+        sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(60));
+        let trace = sim.quic_upgrade_trace();
+        let labels: Vec<_> = sim.all_node_addresses().keys().cloned().collect();
+        for label in &labels {
+            sim.with_node_transport_quic(label, "prefer");
+            sim.with_node_quic_data_percent(label, 100);
+        }
+        run_as_first_negotiating_release(&trace);
+        let gateway_addr = sim.all_node_addresses()[&NodeLabel::gateway(NETWORK, 0)];
+        trace.refuse_data_while_advertising(gateway_addr);
+        let nodes: Vec<_> = sim.all_node_addresses().values().copied().collect();
+        (sim, trace, nodes)
+    });
+    drop(rt);
+    let node = NodeLabel::node(NETWORK, 1);
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let operations = vec![
+        // Gives the path the time to come up: the first offer waits 2-10 s.
+        ScheduledOperation::new(
+            node.clone(),
+            SimOperation::Put {
+                contract: warm_up,
+                state: vec![1; 64],
+                subscribe: false,
+            },
+        ),
+        ScheduledOperation::new(
+            node,
+            SimOperation::Put {
+                contract,
+                state: state.clone(),
+                subscribe: false,
+            },
+        ),
+    ];
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let run = QuicShadowRun {
+        trace,
+        nodes,
+        logs_events: 0,
+        mesh: Default::default(),
+    };
+    // Both set the bit, so the node sent data; the gateway refused it and closed.
+    for address in &run.nodes {
+        assert!(run.whats(*address, "DataEnabled") >= 1, "{}", run.dump());
+    }
+    let refused = run
+        .trace
+        .records()
+        .iter()
+        .filter(|record| {
+            record.what.starts_with("path carried data: refused ")
+                && !record.what.starts_with("path carried data: refused 0")
+        })
+        .count();
+    assert!(refused >= 1, "the gateway refused data: {}", run.dump());
+    assert!(
+        run.total("Fallback(DowngradeReceived)") >= 1,
+        "the node fell back on the gateway's close: {}",
+        run.dump()
+    );
+    assert!(
+        run.total("path closed refusing data: 1") >= 1,
+        "the gateway closed the path on its refusal: {}",
+        run.dump()
+    );
+    // The backoff after each DOWNGRADE (60 s, doubling) bounds the renegotiation
+    // over the run's ~6 minutes: a tight loop of offers and closes fails here.
+    assert!(run.total("Offered") <= 5, "offers: {}", run.dump());
+    assert!(
+        run.total("Fallback(DowngradeReceived)") <= 4,
+        "fallbacks: {}",
+        run.dump()
+    );
+    let stored = result
+        .node_storages
+        .get(&gateway)
+        .and_then(|storage| storage.get_stored_state(&key))
+        .expect("the gateway stored the state");
+    assert_eq!(stored.as_ref(), state.as_slice());
+}
+
+/// Shadow on both ends: the whole negotiation runs over a real QUIC connection,
+/// each side counts it established on its own evidence, and no application
+/// traffic touches the path while the nodes carry on over UDP.
+#[test_log::test]
+fn test_quic_shadow_two_nodes_reach_established_with_traffic_on_udp() {
+    let run = run_quic_shadow_sim(
+        "quic-shadow-established",
+        0x5940_E5B0_0001,
+        (1, 1),
+        8,
+        |sim, trace, _| {
+            sim.with_transport_quic("shadow");
+            run_as_first_negotiating_release(trace);
+        },
+    );
+    let server = run.server();
+    let client = run.nodes.iter().copied().find(|n| *n != server).unwrap();
+    assert_eq!(run.whats(server, "Offered"), 1, "{}", run.dump());
+    assert_eq!(run.whats(server, "Accepted"), 1, "{}", run.dump());
+    assert_eq!(run.whats(client, "AcceptSent"), 1, "{}", run.dump());
+    assert_eq!(run.whats(client, "Offered"), 0, "only the server offers");
+    assert_eq!(run.whats(server, "Established"), 1, "{}", run.dump());
+    assert_eq!(run.whats(client, "Established"), 1, "{}", run.dump());
+    assert_eq!(
+        run.whats(server, QUIC_RETRIED),
+        1,
+        "the client's first Initial is retried once: {}",
+        run.dump()
+    );
+    assert_eq!(run.whats(client, QUIC_RETRIED), 0, "{}", run.dump());
+    for node in &run.nodes {
+        for established in run.trace.matching(*node, "Established") {
+            assert_eq!(established.permits, 1, "an active path holds its permit");
+        }
+    }
+    // The first offer waits 2-10 s after promotion.
+    let offered = &run.trace.matching(server, "Offered")[0];
+    let established = &run.trace.matching(server, "Established")[0];
+    assert!(
+        established.at >= offered.at,
+        "established before offered: {}",
+        run.dump()
+    );
+    // Data would be refused and counted, or delivered to the path's channels.
+    assert_eq!(
+        run.total("path carried data: refused 0, delivered 0"),
+        2,
+        "both paths end carrying no data: {}",
+        run.dump()
+    );
+    assert!(
+        run.logs_events > 0,
+        "the nodes did work over UDP while the path was up"
+    );
+    for node in &run.nodes {
+        assert_eq!(run.trace.permits_in_use(*node), Some(0), "{}", run.dump());
+    }
+}
+
+/// What a node's upgrade trace says when it answers an attempt with a Retry.
+const QUIC_RETRIED: &str = "retried an unvalidated attempt";
+
+/// An Initial with the client's address as its source reaches the server right
+/// after it allows that address, before anything the client sends. It is retried
+/// and leaves the attempt waiting, so the client's real dial establishes on the
+/// first offer, inside the setup deadlines, with one Retry of its own. If the first
+/// Initial for the address took the attempt, the real dial would be ignored until
+/// the attempt timed out.
+#[test_log::test]
+fn test_quic_shadow_initial_the_peer_did_not_send_leaves_the_attempt_open() {
+    let run = run_quic_shadow_sim(
+        "quic-shadow-retry",
+        0x5940_E5B0_0020,
+        (1, 1),
+        8,
+        |sim, trace, _| {
+            sim.with_transport_quic("shadow");
+            run_as_first_negotiating_release(trace);
+            for addr in sim.all_node_addresses().values() {
+                trace.send_initial_on_each_attempt(*addr);
+            }
+        },
+    );
+    let server = run.server();
+    let client = run.nodes.iter().copied().find(|n| *n != server).unwrap();
+    assert_eq!(run.whats(server, "Offered"), 1, "{}", run.dump());
+    assert!(
+        run.whats(server, "injected an Initial") >= 1,
+        "the extra Initial was delivered to the server: {}",
+        run.dump()
+    );
+    assert_eq!(
+        run.whats(server, QUIC_RETRIED),
+        2,
+        "the extra Initial and the client's first: {}",
+        run.dump()
+    );
+    assert_eq!(run.whats(server, "Established"), 1, "{}", run.dump());
+    assert_eq!(run.whats(client, "Established"), 1, "{}", run.dump());
+    assert_eq!(run.total("Timeout"), 0, "{}", run.dump());
+    let offered = run.trace.matching(server, "Offered")[0].at;
+    for node in &run.nodes {
+        let established = run.trace.matching(*node, "Established")[0].at;
+        assert!(
+            established.saturating_sub(offered) < Duration::from_secs(10),
+            "past the 10 s setup deadlines: {}",
+            run.dump()
+        );
+    }
+}
+
+/// With no help the floor applies to this tree's real version: a node never
+/// offers to a peer below the first release that answers, so until the release
+/// bump lifts the crate to that release this tree's nodes do not offer to one
+/// another, and after it they must. That second half is the test with no version
+/// override at all, and it goes red if the floor is left parked past the bump.
+#[test_log::test]
+fn test_quic_shadow_real_version_offers_only_from_the_first_negotiating_release() {
+    let real = SimNetwork::real_protocol_version();
+    let run = run_quic_shadow_sim(
+        "quic-shadow-real-version",
+        0x5940_E5B0_0002,
+        (1, 1),
+        4,
+        |sim, _, _| {
+            sim.with_transport_quic("shadow");
+        },
+    );
+    if real >= QUIC_FIRST_NEGOTIATING_RELEASE {
+        assert_eq!(run.total("Established"), 2, "{}", run.dump());
+    } else {
+        assert_eq!(run.total("Offered"), 0, "{}", run.dump());
+        assert_eq!(run.total("IneligibleVersion"), 1, "{}", run.dump());
+    }
+}
+
+/// A node with QUIC off answers an Offer with `Decline{Disabled}`, with no key
+/// and no machine, and the offering node takes the normal backoff. Which node is
+/// the server depends on the keys, so both assignments run: in exactly one is the
+/// shadow node the server.
+#[test_log::test]
+fn test_quic_off_peer_declines_with_disabled() {
+    let mut offers_seen = 0;
+    for shadow_index in [0, 1] {
+        let run = run_quic_shadow_sim(
+            &format!("quic-off-declines-{shadow_index}"),
+            0x5940_E5B0_0003,
+            (1, 1),
+            8,
+            |sim, trace, labels| {
+                sim.with_node_transport_quic(&labels[shadow_index], "shadow");
+                run_as_first_negotiating_release(trace);
+            },
+        );
+        let shadow = run.nodes[shadow_index];
+        let off = run.nodes[1 - shadow_index];
+        if run.whats(shadow, "Offered") == 0 {
+            // This node is the client: nobody offers, since the node with QUIC
+            // off has no upgrades at all.
+            assert_eq!(run.whats(off, "received Offer"), 0, "{}", run.dump());
+            continue;
+        }
+        offers_seen += 1;
+        assert!(run.whats(off, "received Offer") >= 1, "{}", run.dump());
+        // A reason of 1 is `Disabled` on the wire.
+        assert!(
+            run.whats(shadow, "received Decline { attempt: 1, reason: 1 }") >= 1,
+            "{}",
+            run.dump()
+        );
+        assert!(
+            run.whats(
+                shadow,
+                "Declined { reason: Some(Disabled), uncharged: false }"
+            ) >= 1,
+            "{}",
+            run.dump()
+        );
+        assert_eq!(run.total("Established"), 0, "{}", run.dump());
+        for declined in run.trace.matching(shadow, "Declined") {
+            assert_eq!(declined.permits, 0, "a refused offer returns its permit");
+        }
+    }
+    assert_eq!(
+        offers_seen, 1,
+        "exactly one assignment makes shadow the server"
+    );
+}
+
+/// With QUIC off on both ends, as the harness sets it unless a test asks, no
+/// upgrade message moves at all, even
+/// with both nodes counting as a release that negotiates.
+#[test_log::test]
+fn test_quic_off_nodes_exchange_no_upgrade_messages() {
+    let run = run_quic_shadow_sim(
+        "quic-off-silent",
+        0x5940_E5B0_000A,
+        (1, 1),
+        4,
+        |_, trace, _| run_as_first_negotiating_release(trace),
+    );
+    for node in &run.nodes {
+        assert!(
+            run.trace.connections_opened(*node) > 0,
+            "{node} must have opened a connection, or the silence means nothing"
+        );
+    }
+    assert!(run.trace.records().is_empty(), "{}", run.dump());
+    for node in &run.nodes {
+        assert_eq!(run.trace.permits_in_use(*node), None, "it has no upgrades");
+    }
+}
+
+/// A peer below the decoder floor must not receive a single Upgrade byte, and one
+/// from the decoder floor up to the release that answers is never offered: both
+/// count as ineligible on the node that would have offered.
+#[test_log::test]
+fn test_quic_old_peers_are_never_offered() {
+    for (version, label) in [
+        ((0, 2, 148), "decoder-floor"),
+        ((0, 2, 149), "answer-floor"),
+    ] {
+        let mut ineligible = 0;
+        for old_index in [0, 1] {
+            let run = run_quic_shadow_sim(
+                &format!("quic-old-peer-{label}-{old_index}"),
+                0x5940_E5B0_0004,
+                (1, 1),
+                3,
+                |sim, trace, labels| {
+                    sim.with_node_transport_quic(&labels[1 - old_index], "shadow");
+                    advertise_quic_peer_as(sim, trace, &labels[old_index], version);
+                    run_as_first_negotiating_release(trace);
+                },
+            );
+            let old = run.nodes[old_index];
+            let shadow = run.nodes[1 - old_index];
+            assert_eq!(run.whats(old, "received"), 0, "{version:?}: {}", run.dump());
+            assert_eq!(
+                run.whats(shadow, "Offered"),
+                0,
+                "{version:?}: {}",
+                run.dump()
+            );
+            ineligible += run.whats(shadow, "IneligibleVersion");
+        }
+        assert_eq!(
+            ineligible, 1,
+            "{version:?}: the side with the higher key counts it, once"
+        );
+    }
+
+    // End-to-end non-vacuous check of `QuicUpgradeTrace::remap_peer_version`:
+    // the old peer advertises `real` (which is eligible and would be offered
+    // without the remap), and only that peer's `(addr, real)` is remapped below
+    // the decoder floor. Exercises the driver remap path even when `min <= 0.2.148`.
+    let real = SimNetwork::real_protocol_version();
+    let mut remapped_ineligible = 0;
+    for old_index in [0, 1] {
+        let run = run_quic_shadow_sim(
+            &format!("quic-old-peer-remapped-{old_index}"),
+            0x5940_E5B0_0004,
+            (1, 1),
+            3,
+            |sim, trace, labels| {
+                sim.with_node_transport_quic(&labels[1 - old_index], "shadow");
+                let old_addr = sim
+                    .node_address(&labels[old_index])
+                    .expect("old peer has an address");
+                trace.remap_peer_version(old_addr, real, (0, 2, 148));
+                run_as_first_negotiating_release(trace);
+            },
+        );
+        let old = run.nodes[old_index];
+        let shadow = run.nodes[1 - old_index];
+        assert_eq!(run.whats(old, "received"), 0, "remapped: {}", run.dump());
+        assert_eq!(run.whats(shadow, "Offered"), 0, "remapped: {}", run.dump());
+        remapped_ineligible += run.whats(shadow, "IneligibleVersion");
+    }
+    assert_eq!(
+        remapped_ineligible, 1,
+        "remapped peer must be counted ineligible once by the higher-key shadow node"
+    );
+}
+
+/// QUIC datagrams between the two nodes are dropped from the start: the
+/// negotiation still runs over UDP, both sides time out, nothing is left held,
+/// and the server offers again after its backoff.
+#[test_log::test]
+fn test_quic_blackholed_path_falls_back_and_is_reoffered() {
+    let run = run_quic_shadow_sim(
+        "quic-blackhole",
+        0x5940_E5B0_0005,
+        (1, 1),
+        15,
+        |sim, trace, labels| {
+            sim.with_transport_quic("shadow");
+            run_as_first_negotiating_release(trace);
+            sim.drop_quic_datagrams_between(&labels[0], &labels[1], Duration::ZERO);
+        },
+    );
+    let server = run.server();
+    assert!(run.whats(server, "Offered") >= 2, "{}", run.dump());
+    assert_eq!(run.total("Established"), 0, "{}", run.dump());
+    for node in &run.nodes {
+        let timeouts = run.trace.matching(*node, "Timeout");
+        assert!(!timeouts.is_empty(), "{node}: {}", run.dump());
+        for timeout in timeouts {
+            assert_eq!(timeout.permits, 0, "a timeout returns the permit");
+        }
+    }
+    let offers = run.trace.matching(server, "Offered");
+    let first_timeout = &run.trace.matching(server, "Timeout")[0];
+    assert!(
+        offers[1].at >= first_timeout.at + Duration::from_secs(48),
+        "the second offer waits for the backoff: {}",
+        run.dump()
+    );
+}
+
+/// An established path with nothing on it ends with the idle timeout, the session
+/// stays up, and the server offers again. Simulated time has no keepalive, so the
+/// path idles out with no datagram dropped.
+#[test_log::test]
+fn test_quic_idle_established_path_falls_back_and_is_reoffered() {
+    let run = run_quic_shadow_sim(
+        "quic-idle-out",
+        0x5940_E5B0_0006,
+        (1, 1),
+        15,
+        |sim, trace, _| {
+            sim.with_transport_quic("shadow");
+            run_as_first_negotiating_release(trace);
+            sim.with_quic_idle_timeout(Duration::from_secs(20));
+        },
+    );
+    let server = run.server();
+    assert!(run.total("Established") >= 2, "{}", run.dump());
+    assert!(run.whats(server, "Fallback(Idle)") >= 1, "{}", run.dump());
+    assert!(run.whats(server, "Offered") >= 2, "{}", run.dump());
+}
+
+/// A key on the path that does not match the node's record closes the path with
+/// IDENTITY_MISMATCH. The peer reads that code too, and neither offers again for
+/// an hour.
+#[test_log::test]
+fn test_quic_wrong_key_closes_with_identity_mismatch() {
+    // One end's record is wrong; the other end must read it from the close.
+    for wrong_index in [0, 1] {
+        let run = run_quic_shadow_sim(
+            &format!("quic-wrong-key-{wrong_index}"),
+            0x5940_E5B0_0007,
+            (1, 1),
+            15,
+            |sim, trace, labels| {
+                sim.with_transport_quic("shadow");
+                run_as_first_negotiating_release(trace);
+                trace.make_record_wrong(sim.all_node_addresses()[&labels[wrong_index]]);
+            },
+        );
+        let wrong = run.nodes[wrong_index];
+        let other = run.nodes[1 - wrong_index];
+        assert_eq!(
+            run.whats(wrong, "closed path with IdentityMismatch"),
+            1,
+            "{}",
+            run.dump()
+        );
+        assert_eq!(run.whats(wrong, "IdentityMismatch"), 1, "{}", run.dump());
+        assert_eq!(run.whats(other, "IdentityMismatch"), 1, "{}", run.dump());
+        assert_eq!(run.whats(wrong, "Established"), 0, "{}", run.dump());
+        assert_eq!(
+            run.total("Offered"),
+            1,
+            "no new offer for an hour: {}",
+            run.dump()
+        );
+    }
+}
+
+/// The endpoint's driver dies while a node holds several paths: every one of them
+/// closes, with no offer after it, and the node holds no permit. The other nodes'
+/// sessions and the UDP side carry on.
+#[test_log::test]
+fn test_quic_endpoint_down_closes_every_path() {
+    const DOWN_AT: Duration = Duration::from_secs(40);
+    let run = run_quic_shadow_sim(
+        "quic-endpoint-down",
+        0x5940_E5B0_0008,
+        (1, 3),
+        10,
+        |sim, trace, labels| {
+            sim.with_transport_quic("shadow");
+            run_as_first_negotiating_release(trace);
+            trace.fail_endpoint_at(sim.all_node_addresses()[&labels[0]], DOWN_AT);
+        },
+    );
+    let gateway = run.nodes[0];
+    let established = run.whats(gateway, "Established");
+    assert!(established >= 2, "needs several paths: {}", run.dump());
+    let fallbacks = run.trace.matching(gateway, "Fallback(EndpointDown)");
+    assert_eq!(fallbacks.len(), established, "{}", run.dump());
+    let last = fallbacks.last().unwrap();
+    assert_eq!(last.permits, 0, "{}", run.dump());
+    assert!(
+        run.trace
+            .matching(gateway, "Offered")
+            .iter()
+            .all(|offer| offer.at <= fallbacks[0].at),
+        "no offer after Down: {}",
+        run.dump()
+    );
+}
+
+/// The controlled (turmoil) runner moves the network's VirtualTime with its own
+/// clock, so a timer on that clock fires: the gateway's endpoint failure, set for
+/// 5 s on the path clock, happens at 5 s, and VirtualTime ends near the run's
+/// length. Before the runner moved it, VirtualTime read 0 for the whole run and
+/// the failure never happened.
+#[test_log::test]
+fn test_controlled_simulation_advances_virtual_time() {
+    use freenet::dev_tool::NodeLabel;
+    const NETWORK: &str = "controlled-virtual-time";
+    const SEED: u64 = 0x5940_7117_0001;
+    const FAIL_AT: Duration = Duration::from_secs(5);
+    const WAIT: Duration = Duration::from_secs(20);
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let (sim, trace, time, gateway_addr) = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
+        sim.with_transport_quic("shadow");
+        let trace = sim.quic_upgrade_trace();
+        let gateway_addr = sim.all_node_addresses()[&gateway];
+        trace.fail_endpoint_at(gateway_addr, FAIL_AT);
+        let time = sim.virtual_time().clone();
+        (sim, trace, time, gateway_addr)
+    });
+    drop(rt);
+    let (no_operations, max_duration) = (Vec::new(), Duration::from_secs(60));
+    let result = sim.run_controlled_simulation(SEED, no_operations, max_duration, WAIT);
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    // The client sleeps 3 s, fires no operation and waits `WAIT`, so the run
+    // lasts at least that long, and VirtualTime with it.
+    let now = Duration::from_nanos(time.now_nanos());
+    assert!(
+        now >= WAIT + Duration::from_secs(3),
+        "VirtualTime followed the run: {now:?}"
+    );
+    let failed = trace.matching(gateway_addr, "failed the endpoint at ");
+    assert_eq!(
+        failed.len(),
+        1,
+        "the 5 s timer fired once: {:#?}",
+        trace.records()
+    );
+    // The time the record carries is on the path clock, VirtualTime itself; a
+    // record's `at` is on its host's own clock, which under turmoil does not
+    // start at the run's start.
+    let fired_ms: u64 = failed[0]
+        .what
+        .trim_start_matches("failed the endpoint at ")
+        .trim_end_matches(" ms")
+        .parse()
+        .expect("the record carries its time");
+    let fired = Duration::from_millis(fired_ms);
+    assert!(
+        fired >= FAIL_AT && fired <= FAIL_AT + Duration::from_secs(1),
+        "it fired at 5 s on VirtualTime: {fired:?}"
+    );
+}
+
+/// The same run with the same seed gives the same upgrades at the same times.
+#[test_log::test]
+fn test_quic_shadow_upgrade_is_deterministic() {
+    const SEED: u64 = 0x5940_E5B0_0009;
+    let once = |name: &str| {
+        let run = run_quic_shadow_sim(name, SEED, (1, 2), 6, |sim, trace, _| {
+            sim.with_transport_quic("shadow");
+            run_as_first_negotiating_release(trace);
+        });
+        assert!(run.total("Established") >= 2, "{}", run.dump());
+        run.trace.records()
+    };
+    assert_eq!(once("quic-shadow-det-run1"), once("quic-shadow-det-run2"));
+}
+
+/// The client or server of an established path restarts, with its identity, and
+/// its old path's datagrams no longer arrive. The survivor's session is replaced,
+/// so its live path closes by that alone, with SESSION_ENDED, and the backoff of the
+/// session that ended
+/// carries over to the new one: a survivor that is the server waits for it before
+/// it offers, and one that is the client declines with `Backoff`.
+#[test_log::test]
+fn test_quic_replaced_connection_closes_its_path_and_keeps_the_backoff() {
+    /// When the two nodes stop hearing each other over QUIC, after the path is up.
+    const QUIET_FROM: Duration = Duration::from_secs(30);
+    let mut roles_seen = std::collections::BTreeSet::new();
+    for (index, seed) in (0..16u64).map(|i| 0x5940_E5B0_0100 + i).enumerate() {
+        let (trace, survivor, replaced_at) = run_quic_restart_sim(
+            &format!("quic-replaced-{index}"),
+            seed,
+            Some(QUIET_FROM),
+            Duration::from_secs(120),
+        );
+        let dump = format!("{:#?}", trace.records());
+        let of = |prefix: &str| trace.matching(survivor, prefix);
+        let old = of("Established")[0].session;
+        let ended = of("session ended")
+            .into_iter()
+            .find(|e| e.session == old)
+            .unwrap_or_else(|| panic!("the old session ended: {dump}"));
+        assert!(ended.at >= replaced_at, "{dump}");
+        assert_eq!(ended.permits, 0, "{dump}");
+        assert!(
+            of("closed path with SessionEnded")
+                .iter()
+                .any(|c| c.session == old && c.at >= replaced_at),
+            "the session's end closed the live path with SESSION_ENDED: {dump}"
+        );
+        assert!(
+            of("Fallback").iter().all(|f| f.session != old),
+            "nothing but the replacement ended the path: {dump}"
+        );
+        let survivor_was_server = of("Offered").iter().any(|o| o.at < replaced_at);
+        if survivor_was_server {
+            let next = of("Offered")
+                .into_iter()
+                .find(|o| o.at > replaced_at)
+                .unwrap_or_else(|| panic!("no new offer: {dump}"));
+            assert!(
+                next.at >= ended.at + Duration::from_secs(48),
+                "the first offer of the new session waits for the backoff, \
+                 not its own 2-10 s: {dump}"
+            );
+        } else {
+            assert!(
+                !of("DeclineSent(Backoff)").is_empty(),
+                "the new session is still in the old one's backoff: {dump}"
+            );
+        }
+        roles_seen.insert(survivor_was_server);
+        if roles_seen.len() == 2 {
+            return;
+        }
+    }
+    panic!("the seeds did not cover both roles: {roles_seen:?}");
+}
+
+/// With nothing in the way, a session that replaced one upgrades in the end.
+#[test_log::test]
+fn test_quic_replacement_session_upgrades_after_the_backoff() {
+    let (trace, survivor, replaced_at) = run_quic_restart_sim(
+        "quic-replaced-upgrades",
+        0x5940_E5B0_0200,
+        None,
+        Duration::from_secs(240),
+    );
+    let established = trace.matching(survivor, "Established");
+    let old = established[0].session;
+    assert!(
+        established
+            .iter()
+            .any(|e| e.at > replaced_at && e.session != old),
+        "{:#?}",
+        trace.records()
+    );
+}
+
+/// #6272: the gateway's endpoint dies at 30 s, after its path to the node is up.
+/// A gateway that rebuilds its endpoint (as one with no supervisor does once
+/// rebuilding is on) builds a new one about a second later, and when the node
+/// restarts at 41 s its new session is offered and upgraded over the new
+/// endpoint. Without the rebuild the same run carries no path after the death.
+#[test_log::test]
+fn test_quic_rebuilt_endpoint_carries_a_new_path() {
+    const FAIL_AT: Duration = Duration::from_secs(30);
+    for rebuild in [true, false] {
+        let (trace, gateway, replaced_at) = run_quic_restart_sim_with(
+            &format!("quic-endpoint-rebuilt-{rebuild}"),
+            0x6272_E5B0_0001,
+            None,
+            Duration::from_secs(240),
+            |trace, gateway| {
+                trace.fail_endpoint_at(gateway, FAIL_AT);
+                if rebuild {
+                    trace.rebuild_endpoint(gateway);
+                }
+            },
+        );
+        let dump = format!("{:#?}", trace.records());
+        let established = trace.matching(gateway, "Established");
+        let failed = trace.matching(gateway, "failed the endpoint at ");
+        assert_eq!(failed.len(), 1, "the endpoint failed once: {dump}");
+        assert!(
+            established.iter().any(|e| e.at < failed[0].at),
+            "a path was up before the death: {dump}"
+        );
+        assert!(
+            !trace.matching(gateway, "Fallback(EndpointDown)").is_empty(),
+            "the death closed it: {dump}"
+        );
+        let rebuilt = trace.matching(gateway, "rebuilt the endpoint at ");
+        let after = established.iter().filter(|e| e.at > replaced_at).count();
+        if rebuild {
+            assert_eq!(rebuilt.len(), 1, "one rebuild: {dump}");
+            assert!(rebuilt[0].at < replaced_at, "{dump}");
+            assert!(after >= 1, "a new path over the rebuilt endpoint: {dump}");
+        } else {
+            assert!(rebuilt.is_empty(), "{dump}");
+            assert_eq!(after, 0, "no path once the endpoint is dead: {dump}");
+        }
+    }
+}
+
+/// A gateway whose endpoint dies and is rebuilt (#6272) still hands
+/// completed native joins to its node (#5940, phase B): every stack it
+/// builds, not only the first, carries the hand-off. The endpoint dies at
+/// 30 s and is rebuilt about a second later; the node crashes at 40 s and
+/// restarts at 41 s with a fresh process, so its join goes to the rebuilt
+/// endpoint natively. Fails closed: the rebuild happened, a native join
+/// connected after the restart, and at the end the gateway holds the node
+/// over a native connection in its ring, promoted under its key, which only
+/// the hand-off can give it (peer-to-peer native connects are off).
+#[test_log::test]
+fn test_quic_rebuilt_endpoint_hands_native_joins_to_the_node() {
+    const FAIL_AT: Duration = Duration::from_secs(30);
+    const SEED: u64 = 0x6272_E5B0_0002;
+    setup_deterministic_state(SEED);
+    freenet::config::SimulationIdleTimeout::enable();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut sim = SimNetwork::new("quic-rebuilt-native-join", 1, 1, 7, 3, 10, 2, SEED).await;
+        sim.enable_gateway_ack_version();
+        sim.with_quic_native_floor(native_floor_for_tests());
+        sim.with_transport_quic("prefer");
+        sim.with_native_gateway_join(100);
+        let labels = sim.all_node_addresses().clone();
+        let gateway = labels.keys().find(|l| l.is_gateway()).unwrap().clone();
+        let node = labels.keys().find(|l| !l.is_gateway()).unwrap().clone();
+        sim.with_gateway_native_admission(&gateway);
+        let (gateway_addr, node_addr) = (labels[&gateway], labels[&node]);
+        let trace = sim.quic_upgrade_trace();
+        let wire = sim.native_wire_trace();
+        trace.fail_endpoint_at(gateway_addr, FAIL_AT);
+        trace.rebuild_endpoint(gateway_addr);
+        let time = sim.virtual_time().clone();
+        let driver = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                time.advance_to(start.elapsed().as_nanos() as u64);
+            }
+        });
+        let _handles = sim
+            .start_with_rand_gen::<rand::rngs::SmallRng>(SEED, 1, 1)
+            .await;
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert!(sim.crash_node(&node));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let restarted_at = trace.now();
+        let joined_before = wire.gateway_join_native_established();
+        sim.restart_node::<rand::rngs::SmallRng>(&node, SEED + 1, 1, 1)
+            .await
+            .expect("the node restarts");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        // Read while the network is still up: its teardown closes connections.
+        let (transports, rings, keys_sent) =
+            (wire.transports(), wire.rings(), wire.native_keys_sent());
+        let joined_after = wire.gateway_join_native_established();
+        driver.abort();
+
+        let dump = format!("{:#?}", trace.records());
+        let rebuilt = trace.matching(gateway_addr, "rebuilt the endpoint at ");
+        assert_eq!(rebuilt.len(), 1, "premise: one rebuild: {dump}");
+        assert!(
+            rebuilt[0].at < restarted_at,
+            "premise: rebuilt before the restart: {dump}"
+        );
+        assert!(
+            joined_after > joined_before,
+            "a native join connected after the rebuild ({joined_before} before, \
+             {joined_after} after)"
+        );
+        assert_eq!(
+            transports.get(&(gateway_addr, node_addr)),
+            Some(&true),
+            "the rebuilt gateway holds the node natively: {transports:?}"
+        );
+        assert_eq!(
+            transports.get(&(node_addr, gateway_addr)),
+            Some(&true),
+            "the node holds the rebuilt gateway natively: {transports:?}"
+        );
+        assert!(
+            rings.contains(&(gateway_addr, node_addr)),
+            "the gateway took the node into its ring: {rings:?}"
+        );
+        assert!(
+            keys_sent.contains(&(gateway_addr, node_addr)),
+            "and promoted it under its key: {keys_sent:?}"
+        );
+    });
+}
+
+/// One gateway and one node in shadow, with the path up by 40 s: the node crashes
+/// and restarts with its identity, and the run goes on for `then`. `quiet_from`
+/// stops QUIC datagrams between them. Returns the trace, the gateway's address and
+/// the time of the restart.
+fn run_quic_restart_sim(
+    name: &str,
+    seed: u64,
+    quiet_from: Option<Duration>,
+    then: Duration,
+) -> (freenet::dev_tool::QuicUpgradeTrace, SocketAddr, Duration) {
+    run_quic_restart_sim_with(name, seed, quiet_from, then, |_, _| {})
+}
+
+/// [`run_quic_restart_sim`], with `set_up` given the trace and the gateway's
+/// address before the nodes start.
+fn run_quic_restart_sim_with(
+    name: &str,
+    seed: u64,
+    quiet_from: Option<Duration>,
+    then: Duration,
+    set_up: impl FnOnce(&freenet::dev_tool::QuicUpgradeTrace, SocketAddr),
+) -> (freenet::dev_tool::QuicUpgradeTrace, SocketAddr, Duration) {
+    setup_deterministic_state(seed);
+    freenet::config::SimulationIdleTimeout::enable();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut sim = SimNetwork::new(name, 1, 1, 7, 3, 10, 2, seed).await;
+        sim.enable_gateway_ack_version();
+        sim.with_transport_quic("shadow");
+        // These runs depend on the gateway join going over UDP; say so, so the
+        // shape survives a default that marks gateways native.
+        sim.with_unmarked_gateways();
+        let trace = sim.quic_upgrade_trace();
+        run_as_first_negotiating_release(&trace);
+        let labels = sim.all_node_addresses().clone();
+        let gateway = labels.keys().find(|l| l.is_gateway()).unwrap().clone();
+        let node = labels.keys().find(|l| !l.is_gateway()).unwrap().clone();
+        if let Some(from) = quiet_from {
+            sim.drop_quic_datagrams_between(&gateway, &node, from);
+        }
+        set_up(&trace, labels[&gateway]);
+        let time = sim.virtual_time().clone();
+        let driver = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                time.advance_to(start.elapsed().as_nanos() as u64);
+            }
+        });
+        let _handles = sim
+            .start_with_rand_gen::<rand::rngs::SmallRng>(seed, 1, 1)
+            .await;
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert!(sim.crash_node(&node));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let replaced_at = trace.now();
+        sim.restart_node::<rand::rngs::SmallRng>(&node, seed + 1, 1, 1)
+            .await
+            .expect("the node restarts");
+        tokio::time::sleep(then).await;
+        driver.abort();
+        (trace, labels[&gateway], replaced_at)
+    })
+}
+
+// =============================================================================
+// QUIC shadow scenarios (#5940 step e5a-7)
+// =============================================================================
+
+/// The peers in `mesh`.
+fn quic_mesh_peers(
+    mesh: &std::collections::BTreeSet<(SocketAddr, SocketAddr)>,
+) -> std::collections::BTreeSet<SocketAddr> {
+    quic_mesh_peers_and_connected(mesh).0
+}
+
+/// Six nodes: four in shadow, one with QUIC off and one with QUIC off that
+/// advertises a release below the floor. The mesh joins the same peers as with
+/// QUIC off everywhere, paths exist only between shadow nodes, a node with QUIC
+/// off is offered and declines, and the node below the floor is neither offered
+/// nor sent a single upgrade message.
+#[test_log::test]
+fn test_quic_mixed_modes_form_paths_only_between_shadow_nodes() {
+    const SEED: u64 = 0x5940_E5C0_1003;
+    const ANSWER_FLOOR: (u8, u8, u16) = (0, 2, 149);
+    let baseline = run_quic_shadow_sim("quic-mixed-off", SEED, (2, 4), 8, |_, _, _| {});
+    let mixed = run_quic_shadow_sim("quic-mixed", SEED, (2, 4), 8, |sim, trace, labels| {
+        for label in &labels[..4] {
+            sim.with_node_transport_quic(label, "shadow");
+        }
+        advertise_quic_peer_as(sim, trace, &labels[5], ANSWER_FLOOR);
+        run_as_first_negotiating_release(trace);
+    });
+    let (shadow, off, below) = (&mixed.nodes[..4], mixed.nodes[4], mixed.nodes[5]);
+
+    // Premises: the mesh formed, and offers, answers and paths all happened.
+    let baseline_peers = quic_mesh_peers(&baseline.mesh);
+    assert_eq!(
+        baseline_peers.len(),
+        6,
+        "every node joined: {:?}",
+        baseline.mesh
+    );
+    for node in &mixed.nodes {
+        assert!(
+            mixed.trace.connections_opened(*node) > 0,
+            "{node} connected"
+        );
+    }
+    assert!(mixed.total("Offered") >= 1, "{}", mixed.dump());
+    assert!(
+        mixed.total("Established") >= 2,
+        "a path formed between shadow nodes: {}",
+        mixed.dump()
+    );
+    assert!(
+        mixed.whats(off, "received Offer") >= 1,
+        "a shadow node offered to the node with QUIC off: {}",
+        mixed.dump()
+    );
+    // Who it declined to depends on the keys, so this reads the whole run.
+    assert!(
+        mixed.total("Declined { reason: Some(Disabled)") >= 1,
+        "the node with QUIC off answers Disabled: {}",
+        mixed.dump()
+    );
+    assert!(
+        mixed.total("IneligibleVersion") >= 1,
+        "a shadow node met the node below the floor: {}",
+        mixed.dump()
+    );
+
+    // The mesh joins the same peers, and is connected.
+    let (peers, connected) = quic_mesh_peers_and_connected(&mixed.mesh);
+    assert_eq!(peers, baseline_peers, "the same peers join");
+    assert!(connected, "{:?}", mixed.mesh);
+
+    // Paths exist only between shadow nodes.
+    for record in mixed.trace.records() {
+        if record.what.starts_with("Established") {
+            assert!(
+                shadow.contains(&record.node) && shadow.contains(&record.peer),
+                "{record:?} is not between shadow nodes"
+            );
+        }
+    }
+    for node in [off, below] {
+        assert_eq!(mixed.whats(node, "Established"), 0, "{}", mixed.dump());
+        assert_eq!(mixed.trace.permits_in_use(node), None, "it has no upgrades");
+    }
+    // Nothing is offered to, or sent to, the node below the floor.
+    assert_eq!(mixed.whats(below, "received"), 0, "{}", mixed.dump());
+    assert!(
+        mixed
+            .trace
+            .records()
+            .iter()
+            .all(|r| r.peer != below || !r.what.starts_with("Offered")),
+        "{}",
+        mixed.dump()
+    );
+}
+
+/// With `quic-max-paths` = 1 a node holds one path at a time. An offer that finds
+/// the permit taken is declined `Busy`; the server's decline costs it no backoff
+/// (`uncharged`), it asks again after the short retry, and once idle timeouts free
+/// slots the declined pairs do establish.
+#[test_log::test]
+fn test_quic_max_paths_one_declines_busy_and_retries() {
+    let run = run_quic_shadow_sim(
+        "quic-max-paths-one",
+        0x5940_E5C0_0002,
+        (1, 3),
+        20,
+        |sim, trace, _| {
+            sim.with_transport_quic("shadow");
+            sim.with_quic_max_paths(1);
+            sim.with_quic_idle_timeout(Duration::from_secs(20));
+            run_as_first_negotiating_release(trace);
+        },
+    );
+    // Premises: paths formed, and the limit was the one in force.
+    assert!(run.total("Established") >= 2, "{}", run.dump());
+    for record in run.trace.records() {
+        assert!(record.permits <= 1, "over the limit: {record:?}");
+    }
+    let busy_sent = run.total("DeclineSent(Busy)");
+    assert!(
+        busy_sent >= 1,
+        "no offer found the permit taken: {}",
+        run.dump()
+    );
+    let busy_seen = run.total("Declined { reason: Some(Busy), uncharged: true }");
+    assert!(
+        busy_seen >= 1,
+        "the offerer saw Busy and was not charged: {}",
+        run.dump()
+    );
+    assert_eq!(
+        run.total("Declined { reason: Some(Busy), uncharged: false }"),
+        0,
+        "a Busy decline never costs the peer its backoff: {}",
+        run.dump()
+    );
+    // A pair that was declined Busy later establishes.
+    let declined: Vec<_> = run
+        .nodes
+        .iter()
+        .flat_map(|n| run.trace.matching(*n, "Declined { reason: Some(Busy)"))
+        .collect();
+    assert!(
+        declined.iter().any(|d| {
+            run.trace
+                .of(d.node, d.peer)
+                .iter()
+                .any(|r| r.what.starts_with("Established") && r.at > d.at)
+        }),
+        "a declined pair never upgraded: {}",
+        run.dump()
+    );
+}
+
+/// A node that restarts while its path is up comes back with the same identity.
+/// The survivor's session ends with the replacement and its permit goes with it;
+/// the path returns once the backoff the earlier session had carried passes; and
+/// the survivor then holds exactly the one permit of the new path.
+#[test_log::test]
+fn test_quic_restart_while_shadowed_returns_the_path_and_frees_the_permit() {
+    let mut roles_seen = std::collections::BTreeSet::new();
+    for (index, seed) in (0..16u64).map(|i| 0x5940_E5C0_0100 + i).enumerate() {
+        let (trace, survivor, replaced_at) = run_quic_restart_sim(
+            &format!("quic-restart-shadow-{index}"),
+            seed,
+            None,
+            Duration::from_secs(240),
+        );
+        let dump = format!("{:#?}", trace.records());
+        let of = |prefix: &str| trace.matching(survivor, prefix);
+        let first = &of("Established")[0];
+        assert!(first.at < replaced_at, "premise: the path was up: {dump}");
+        assert_eq!(first.permits, 1, "{dump}");
+        let ended = of("session ended")
+            .into_iter()
+            .find(|e| e.session == first.session)
+            .unwrap_or_else(|| panic!("the old session ended: {dump}"));
+        assert_eq!(ended.permits, 0, "the permit left with the session: {dump}");
+        let back = of("Established")
+            .into_iter()
+            .find(|e| e.at > replaced_at && e.session != first.session)
+            .unwrap_or_else(|| panic!("the path did not return: {dump}"));
+        assert_eq!(back.permits, 1, "{dump}");
+        // The restarted node reports the same path from its side.
+        let peer = back.peer;
+        assert!(
+            !trace.matching(peer, "Established").is_empty(),
+            "the restarted node established too: {dump}"
+        );
+        // The earlier session's backoff seed carries over: a server waits it out
+        // before its first offer, a client declines with `Backoff` until then.
+        let survivor_was_server = of("Offered").iter().any(|o| o.at < replaced_at);
+        if survivor_was_server {
+            let next = of("Offered")
+                .into_iter()
+                .find(|o| o.at > replaced_at)
+                .unwrap_or_else(|| panic!("no new offer: {dump}"));
+            assert!(
+                next.at >= ended.at + Duration::from_secs(48),
+                "the new session's first offer waits for the carried backoff: {dump}"
+            );
+        } else {
+            assert!(
+                !of("DeclineSent(Backoff)").is_empty(),
+                "the client is still in the earlier session's backoff: {dump}"
+            );
+        }
+        roles_seen.insert(survivor_was_server);
+        if roles_seen.len() == 2 {
+            return;
+        }
+    }
+    panic!("the seeds did not cover both roles: {roles_seen:?}");
+}
+
+/// The mixed run is deterministic: the same seed gives the same upgrade records.
+#[test_log::test]
+fn test_quic_mixed_modes_are_deterministic() {
+    const SEED: u64 = 0x5940_E5C0_0003;
+    let once = |name: &str| {
+        let run = run_quic_shadow_sim(name, SEED, (2, 4), 6, |sim, trace, labels| {
+            for label in &labels[..4] {
+                sim.with_node_transport_quic(label, "shadow");
+            }
+            run_as_first_negotiating_release(trace);
+        });
+        assert!(run.total("Established") >= 2, "{}", run.dump());
+        (run.trace.records(), run.mesh)
+    };
+    assert_eq!(once("quic-mixed-det-run1"), once("quic-mixed-det-run2"));
+}
+
+// =============================================================================
+// QUIC-native connect offer and decision on the wire (#5940 A3)
+// =============================================================================
+
+/// One QUIC-native wire run: the mesh of connected pairs and the trace.
+struct NativeWireRun {
+    trace: freenet::dev_tool::NativeWireTrace,
+    mesh: std::collections::BTreeSet<(SocketAddr, SocketAddr)>,
+    nodes: usize,
+}
+
+/// Runs 2 gateways and 8 nodes on the direct runner, after `configure`.
+fn run_native_wire_sim(
+    name: &str,
+    seed: u64,
+    configure: impl FnOnce(&mut SimNetwork),
+) -> NativeWireRun {
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let (sim, logs_handle, trace, nodes) = rt.block_on(async {
+        let mut sim = SimNetwork::new(name, 2, 8, 10, 3, 10, 3, seed).await;
+        configure(&mut sim);
+        let trace = sim.native_wire_trace();
+        let nodes = sim.all_node_addresses().len();
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle, trace, nodes)
+    });
+    drop(rt);
+    sim.run_simulation_direct::<rand::rngs::SmallRng>(seed, 6, 40, Duration::from_millis(200))
+        .expect("direct simulation should succeed");
+    let rt = create_runtime();
+    let mesh = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        logs.iter()
+            .filter_map(|log| log.kind.connect_connected_addrs())
+            .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+            .collect()
+    });
+    NativeWireRun { trace, mesh, nodes }
+}
+
+/// A floor every node of this binary passes, injected so the test does not
+/// depend on the real floor relative to this binary's version.
+fn native_floor_for_tests() -> (u8, u8, u16) {
+    SimNetwork::min_compatible_protocol_version()
+}
+
+/// A floor no binary meets, so every peer is treated as below it and every
+/// message goes out in today's encoding, whatever version this crate has.
+fn native_floor_above_binary() -> (u8, u8, u16) {
+    (u8::MAX, 0, 0)
+}
+
+/// With the floor injected low on every node and versions known on every
+/// link, offers and decisions reach the wire as `RequestNative` /
+/// `ResponseNative`, every accept decides on an offer (including accepts after
+/// a re-route), every joiner receives the decision, and no connection closes
+/// on an undecodable message. Fails closed: each count must be above zero.
+#[test_log::test]
+fn test_quic_native_offer_and_decision_reach_the_wire() {
+    const SEED: u64 = 0x0059_40A3_0001;
+    let run = run_native_wire_sim("native-wire-v2", SEED, |sim| {
+        sim.enable_gateway_ack_version();
+        sim.with_quic_native_floor(native_floor_for_tests());
+    });
+    let t = &run.trace;
+    tracing::info!(
+        requests_native = t.requests_native(),
+        responses_native = t.responses_native(),
+        requests_v1 = t.sent(0),
+        responses_v1 = t.sent(1),
+        accepts_with_offer = t.accepts_with_offer(),
+        accepts_without_offer = t.accepts_without_offer(),
+        retry_accepts_with_offer = t.retry_accepts_with_offer(),
+        joiner_decisions = t.joiner_decisions(),
+        joiner_without = t.joiner_responses_without_decision(),
+        undecodable = t.undecodable_closes(),
+        "native wire trace"
+    );
+    assert!(t.requests_native() > 0, "RequestNative went on the wire");
+    assert!(t.responses_native() > 0, "ResponseNative went on the wire");
+    assert!(t.accepts_with_offer() > 0, "acceptors received offers");
+    assert!(
+        t.retry_accepts_with_offer() > 0,
+        "an accept after a re-route still decided on the offer"
+    );
+    assert!(t.joiner_decisions() > 0, "joiners received decisions");
+    assert_eq!(t.undecodable_closes(), 0);
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.mesh);
+    assert_eq!(peers.len(), run.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// A network where some nodes stand in for a release below the floor: they
+/// advertise an older version and fail to decode the native variants, as that
+/// release does. The at-floor nodes send them to each other and never to the
+/// older ones, so no connection closes on an undecodable message and every
+/// node joins. Fails closed on its premises: an at-floor node did address a
+/// message carrying a native field to an older node (and it went out without
+/// it), an acceptor answered an at-floor joiner's request whose offer was
+/// dropped on the way, and an at-floor joiner received a response with no
+/// decision. Requests and responses between two pre-floor nodes count toward
+/// neither: they carry no native field by design.
+#[test_log::test]
+fn test_quic_native_pre_floor_nodes_never_receive_the_native_variants() {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x0059_40A3_0002;
+    let (min, real) = (
+        SimNetwork::min_compatible_protocol_version(),
+        SimNetwork::real_protocol_version(),
+    );
+    assert_ne!(
+        min, real,
+        "no older version can be advertised, so this test would check nothing"
+    );
+    let run = run_native_wire_sim("native-wire-mixed", SEED, |sim| {
+        sim.enable_gateway_ack_version();
+        // At-floor nodes advertise the real version; the older ones `min`.
+        sim.with_quic_native_floor(real);
+        let mut labels: Vec<NodeLabel> = sim.all_node_addresses().keys().cloned().collect();
+        labels.sort_by_key(|label| (label.is_node(), label.number()));
+        // One of the two gateways and three regular nodes stand in for the
+        // older release.
+        for label in [&labels[1], &labels[3], &labels[6], &labels[9]] {
+            sim.with_node_advertised_version(label, min);
+            sim.with_node_pre_floor_native_decoder(label);
+        }
+    });
+    let t = &run.trace;
+    tracing::info!(
+        requests_native = t.requests_native(),
+        responses_native = t.responses_native(),
+        native_fields_dropped = t.native_fields_dropped(),
+        accepts_without_offer = t.accepts_without_offer(),
+        joiner_without = t.joiner_responses_without_decision(),
+        undecodable = t.undecodable_closes(),
+        "mixed native wire trace"
+    );
+    assert!(
+        t.requests_native() > 0,
+        "premise: the at-floor nodes sent RequestNative"
+    );
+    assert!(
+        t.native_fields_dropped() > 0,
+        "premise: a message carrying a native field went to an older node"
+    );
+    assert!(
+        t.accepts_without_offer() > 0,
+        "an acceptor answered a request whose offer was dropped"
+    );
+    assert!(
+        t.joiner_responses_without_decision() > 0,
+        "a joiner received a response with no decision"
+    );
+    assert_eq!(
+        t.undecodable_closes(),
+        0,
+        "a node below the floor received a native variant"
+    );
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.mesh);
+    assert_eq!(peers.len(), run.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// At 0% the native fields change no connection: the same seed with the
+/// variants on the wire and with them never sent forms the same mesh, edge
+/// for edge. "Off" models every peer treated as below the floor, whatever the
+/// release, by injecting a floor above the binary's version.
+#[test_log::test]
+fn test_quic_native_zero_percent_forms_the_same_mesh() {
+    const SEED: u64 = 0x0059_40A3_0003;
+    let off = run_native_wire_sim("native-wire-off", SEED, |sim| {
+        sim.enable_gateway_ack_version();
+        sim.with_quic_native_floor(native_floor_above_binary());
+        // The test's subject is 0%: with QUIC on (the simulation default) the
+        // production share (100%) would decide native connects in the "on" run.
+        sim.with_native_connect(0);
+    });
+    let on = run_native_wire_sim("native-wire-on", SEED, |sim| {
+        sim.enable_gateway_ack_version();
+        sim.with_quic_native_floor(native_floor_for_tests());
+        sim.with_native_connect(0);
+    });
+    assert_eq!(off.trace.requests_native(), 0, "premise: off sends none");
+    assert!(on.trace.requests_native() > 0, "premise: on sends them");
+    let (off_peers, off_connected) = quic_mesh_peers_and_connected(&off.mesh);
+    let (on_peers, on_connected) = quic_mesh_peers_and_connected(&on.mesh);
+    assert_eq!(off_peers.len(), off.nodes, "premise: every node joined");
+    assert!(off_connected);
+    assert_eq!(on_peers, off_peers, "the same peers join");
+    assert!(on_connected);
+    assert_eq!(on.mesh, off.mesh, "the same connections form");
+    assert_eq!(on.trace.undecodable_closes(), 0);
+}
+
+/// Gateways in the QUIC-native connect sims.
+const NATIVE_SIM_GATEWAYS: usize = 2;
+
+/// One QUIC-native connect run: the wire run plus the upgrade trace, which
+/// records what native paths sent (session 0).
+struct NativeConnectRun {
+    wire: NativeWireRun,
+    upgrades: freenet::dev_tool::QuicUpgradeTrace,
+    gateways: std::collections::BTreeSet<SocketAddr>,
+    /// What the NATs dropped, by class, for a run behind NATs.
+    nat_filtered: std::collections::HashMap<freenet::dev_tool::NatFiltering, u64>,
+}
+
+/// Runs 2 gateways and 8 nodes on the direct runner with QUIC on (`prefer`),
+/// the native floor lowered and `configure` applied, for `iterations` event
+/// steps of 200 ms. A failed native setup ends 8 s (client) or 12 s (server)
+/// after it starts, so a run that must see its fallback runs well past that.
+fn run_native_connect_sim(
+    name: &str,
+    seed: u64,
+    iterations: usize,
+    configure: impl FnOnce(&mut SimNetwork),
+) -> NativeConnectRun {
+    run_native_connect_sim_with(name, seed, iterations, None, configure)
+}
+
+/// [`run_native_connect_sim`], with the regular nodes behind `nat` if given.
+fn run_native_connect_sim_with(
+    name: &str,
+    seed: u64,
+    iterations: usize,
+    nat: Option<freenet::dev_tool::SimNat>,
+    configure: impl FnOnce(&mut SimNetwork),
+) -> NativeConnectRun {
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let (sim, logs_handle, trace, upgrades, nodes, gateways, nat_counts) = rt.block_on(async {
+        let mut sim = match nat {
+            Some(nat) => {
+                SimNetwork::new_with_nat(name, NATIVE_SIM_GATEWAYS, 8, 10, 3, 10, 3, seed, nat)
+                    .await
+            }
+            None => SimNetwork::new(name, NATIVE_SIM_GATEWAYS, 8, 10, 3, 10, 3, seed).await,
+        };
+        let nat_counts = sim.nat_filtered_handle();
+        sim.enable_gateway_ack_version();
+        sim.with_quic_native_floor(native_floor_for_tests());
+        sim.with_transport_quic("prefer");
+        // These sims start from this release's own native shares; a test sets
+        // its own with `with_native_connect` / `with_native_gateway_join`.
+        sim.with_release_native_share();
+        configure(&mut sim);
+        let trace = sim.native_wire_trace();
+        let upgrades = sim.quic_upgrade_trace();
+        let nodes = sim.all_node_addresses().len();
+        let gateways = sim
+            .all_node_addresses()
+            .iter()
+            .filter(|(label, _)| label.is_gateway())
+            .map(|(_, addr)| *addr)
+            .collect();
+        let logs_handle = sim.event_logs_handle();
+        (
+            sim,
+            logs_handle,
+            trace,
+            upgrades,
+            nodes,
+            gateways,
+            nat_counts,
+        )
+    });
+    drop(rt);
+    sim.run_simulation_direct::<rand::rngs::SmallRng>(
+        seed,
+        6,
+        iterations,
+        Duration::from_millis(200),
+    )
+    .expect("direct simulation should succeed");
+    let rt = create_runtime();
+    let mesh = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        logs.iter()
+            .filter_map(|log| log.kind.connect_connected_addrs())
+            .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+            .collect()
+    });
+    NativeConnectRun {
+        wire: NativeWireRun { trace, mesh, nodes },
+        upgrades,
+        gateways,
+        nat_filtered: nat_counts
+            .map(|counts| counts.lock().unwrap().clone())
+            .unwrap_or_default(),
+    }
+}
+
+/// Short messages a node sent on a native path (session 0, the session a
+/// native connection records under) and that the path took.
+fn native_shorts_sent(upgrades: &freenet::dev_tool::QuicUpgradeTrace) -> usize {
+    upgrades
+        .records()
+        .iter()
+        .filter(|r| r.session == 0 && r.what.starts_with("sent a short on the path: Sent"))
+        .count()
+}
+
+/// Every acceptor decision that was UDP although its pair was in the slice
+/// came from a refused setup (the acceptor had no room), and from nothing
+/// else. In particular none is `not_ready` or `outside_slice`: nothing lowers
+/// a node's native offer or decisions after native failures.
+fn assert_in_slice_udp_only_from_refused_setups(
+    t: &freenet::dev_tool::NativeWireTrace,
+    what: &str,
+) {
+    let in_slice_udp = t
+        .decisions()
+        .iter()
+        .filter(|(_, _, native, in_slice)| *in_slice && !*native)
+        .count() as u64;
+    let causes = t.decision_causes();
+    let refused = causes.get("setup_refused").copied().unwrap_or(0);
+    assert_eq!(
+        in_slice_udp, refused,
+        "{what}: in-slice UDP decisions must all be refused setups; causes {causes:?}"
+    );
+}
+
+fn log_native_connect(name: &str, run: &NativeConnectRun) {
+    let t = &run.wire.trace;
+    tracing::info!(
+        name,
+        established = t.native_established(),
+        failed = t.native_failed(),
+        responses_native = t.responses_native(),
+        native_shorts = native_shorts_sent(&run.upgrades),
+        "native connect trace"
+    );
+}
+
+/// With native connects on at 100% on every node, acceptors decide native,
+/// joiners dial it, the connections form and messages go over them, and
+/// every node joins. Every node of a simulation shares one IP, so a joiner
+/// dialling several acceptors at once spends its per-destination punch
+/// budget and some setups fail; each is followed by a UDP dial, which the
+/// "every node joined" check covers. Fails closed: native connections must
+/// have formed and carried messages.
+#[test_log::test]
+fn test_quic_native_connections_form_and_carry_messages() {
+    const SEED: u64 = 0x0059_40A5_0001;
+    let run = run_native_connect_sim("native-connect-on", SEED, 40, |sim| {
+        sim.with_native_connect(100);
+    });
+    log_native_connect("on", &run);
+    let t = &run.wire.trace;
+    assert!(t.native_established() > 0, "native connections formed");
+    assert!(
+        native_shorts_sent(&run.upgrades) > 0,
+        "messages went over native paths"
+    );
+    assert_eq!(
+        t.native_failures_without_fallback(),
+        Vec::<String>::new(),
+        "every failed native setup was followed by a UDP dial"
+    );
+    assert_eq!(t.undecodable_closes(), 0);
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// A gateway the index marks native, on a release before native admission
+/// (forced off here, since it is on in production, so it ignores a joiner it
+/// does not know): each joiner's
+/// native join times out in its window and falls back to the UDP join, which
+/// joins as it does today, and every fallback that connects is counted as a
+/// rescue. Fails closed: native joins must have been tried and failed, and
+/// none may have connected.
+#[test_log::test]
+fn test_quic_native_gateway_join_without_admission_falls_back_to_udp() {
+    const SEED: u64 = 0x0059_40B0_0001;
+    // Longer than the native window (8 s), which every join pays once.
+    let run = run_native_connect_sim("native-gateway-join-off", SEED, 300, |sim| {
+        sim.with_native_gateway_join(100);
+        let gateways: Vec<_> = sim
+            .all_node_addresses()
+            .keys()
+            .filter(|label| label.is_gateway())
+            .cloned()
+            .collect();
+        assert!(!gateways.is_empty(), "premise: the sim has a gateway");
+        for gateway in &gateways {
+            sim.with_gateway_native_admission_off(gateway);
+        }
+    });
+    let t = &run.wire.trace;
+    tracing::info!(
+        native_established = t.gateway_join_native_established(),
+        native_failed = t.gateway_join_native_failed(),
+        rescued = t.gateway_join_fallback_connected(),
+        fallback_failed = t.gateway_join_fallback_failed(),
+        "native gateway join trace"
+    );
+    assert!(
+        t.gateway_join_native_failed() > 0,
+        "premise: joiners tried a native join to a marked gateway"
+    );
+    assert_eq!(
+        t.gateway_join_native_established(),
+        0,
+        "premise: the gateway side does not admit"
+    );
+    assert!(
+        t.gateway_join_fallback_connected() > 0,
+        "the UDP fallback joined, and is counted as a rescue"
+    );
+    assert_eq!(
+        t.gateway_join_fallback_failed(),
+        0,
+        "no join was lost to the native attempt"
+    );
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// The shipped default: no override, so each node runs this release's
+/// `QUIC_NATIVE_PERCENT` (100) with its endpoint up. Native-decided and
+/// UDP-decided connects coexist in one mesh, and every node joins. The treated
+/// share is read from the sim: each native pair is two native dials
+/// (`established + failed`, one per side), against `joiner_decisions` decided
+/// joins, which differs from the decision share: seeded, 33 of 45 decisions
+/// are native and the 12 UDP ones are pairs that already held a transport
+/// (`decision_causes`), while `treated` is half the native dials (each pair is two dials,
+/// established or failed), so the read share is `treated / decided`, not the 33/45 decision share.
+#[test_log::test]
+fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
+    const SEED: u64 = 0x0059_40A5_0010;
+    let run = run_native_connect_sim("native-connect-shipped", SEED, 60, |_| {});
+    log_native_connect("shipped", &run);
+    let t = &run.wire.trace;
+    let decided = t.joiner_decisions();
+    let native_dials = t.native_established() + t.native_failed();
+    let treated = native_dials as f64 / 2.0;
+    println!("SHIPPED decided={decided} native_dials={native_dials} treated={treated}");
+    assert!(decided >= 20, "premise: enough decisions to read a share");
+    assert!(native_dials > 0, "some pairs decided native");
+    // Every acceptor decision has a cause, produced where the arm is chosen
+    // (`native::acceptor_verdict`). At 100 percent the slice is the whole
+    // bucket range, and nothing in this sim refuses a setup
+    // or holds an endpoint down, so each decision is native or a pair that
+    // already held a transport: nothing else is counted.
+    let causes = t.decision_causes();
+    println!("SHIPPED decision causes: {causes:?}");
+    let all = t.decisions();
+    let held = causes.get("held").copied().unwrap_or(0);
+    let native_count = causes.get("native").copied().unwrap_or(0);
+    assert_eq!(
+        native_count + held,
+        all.len() as u64,
+        "every decision is native or held; any other cause is a regression: {causes:?}"
+    );
+    assert_eq!(
+        all.iter().filter(|(_, _, _, in_slice)| !in_slice).count() as u64,
+        held,
+        "the only decisions outside the slice are pairs that held a transport: {causes:?}"
+    );
+    assert_eq!(
+        all.iter().filter(|(_, _, native, _)| *native).count() as u64,
+        causes.get("native").copied().unwrap_or(0)
+    );
+    let share = treated / decided as f64;
+    assert!(
+        (0.5..=1.0).contains(&share),
+        "native share {share:.2} of {decided} decisions: at 100% most decided pairs go native"
+    );
+    assert_eq!(t.undecodable_closes(), 0);
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// Until UDP is removed a failed native setup must never cost the join. Every
+/// QUIC datagram between every pair is dropped, so every native setup times
+/// out; each is followed by today's UDP dial and every node still joins. The
+/// timeouts are with distinct peers, and no node stops trying native for it
+/// (the cause set below is `native` only). Fails closed: native setups must have been tried and failed, and none formed.
+#[test_log::test]
+fn test_quic_native_failed_setups_fall_back_to_udp() {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x0059_40A5_0002;
+    let name = "native-connect-fallback";
+    let run = run_native_connect_sim(name, SEED, 200, |sim| {
+        sim.with_native_connect(100);
+        let mut labels: Vec<NodeLabel> = sim.all_node_addresses().keys().cloned().collect();
+        labels.sort();
+        for (i, a) in labels.iter().enumerate() {
+            for b in &labels[i + 1..] {
+                sim.drop_quic_datagrams_between(a, b, Duration::ZERO);
+            }
+        }
+    });
+    log_native_connect("fallback", &run);
+    let t = &run.wire.trace;
+    assert!(
+        t.responses_native() > 0,
+        "premise: acceptors decided native"
+    );
+    assert!(t.native_failed() > 0, "premise: native setups failed");
+    assert_eq!(t.native_established(), 0, "premise: no native setup worked");
+    // Nothing lowers a node's native offer or decisions, however many setups
+    // failed: every in-slice UDP decision is an admission refusal.
+    assert_in_slice_udp_only_from_refused_setups(t, "failed setups fall back to UDP");
+    // Each side falls back: a joiner and an acceptor whose setup failed each
+    // ask for a UDP dial to the same peer in the same CONNECT. With no NAT in
+    // the simulation one side's dial would connect the pair alone, so the
+    // join counts below cannot show that both sides did.
+    assert_eq!(
+        t.native_failures_without_fallback(),
+        Vec::<String>::new(),
+        "every failed native setup was followed by a UDP dial"
+    );
+    // A failure after the pair connected another way (the server waits
+    // longer than its client) needs no fallback.
+    assert_eq!(
+        t.native_fallbacks_dialled() + t.native_superseded(),
+        t.native_failed()
+    );
+    // The pair itself connects. A non-gateway node takes a UDP handshake
+    // only while it is punching too, so the two sides' fallbacks must
+    // overlap; a node joining through some other peer would hide a pair
+    // that never connected.
+    let peer_pairs: Vec<_> = t
+        .native_failed_pairs()
+        .into_iter()
+        .filter(|(a, b)| !run.gateways.contains(a) && !run.gateways.contains(b))
+        .collect();
+    assert!(
+        !peer_pairs.is_empty(),
+        "premise: two non-gateway peers failed"
+    );
+    let unconnected: Vec<_> = peer_pairs
+        .iter()
+        .filter(|pair| !run.wire.mesh.contains(pair))
+        .collect();
+    assert!(
+        unconnected.is_empty(),
+        "pairs whose native setup failed and never connected: {unconnected:?}"
+    );
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined over UDP");
+    assert!(connected);
+}
+
+/// A gateway the index marks native that admits native joins: joiners join
+/// it over QUIC, the gateway hands each completed join to its node, the
+/// joiner's ConnectRequest arrives on that connection, and the gateway's
+/// connect op promotes it into the ring, so the pair ends the run holding a
+/// native connection at both ends and connected in the ring. Fails closed:
+/// native joins must have connected, and the gateway can hold a native
+/// connection only through the hand-off (peer-to-peer native connects are
+/// off here).
+#[test_log::test]
+fn test_quic_native_gateway_join_with_admission_joins_over_quic() {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x0059_40B0_0002;
+    let run = run_native_connect_sim("native-gateway-join-on", SEED, 200, |sim| {
+        sim.with_native_gateway_join(100);
+        let gateways: Vec<NodeLabel> = sim
+            .all_node_addresses()
+            .keys()
+            .filter(|label| label.is_gateway())
+            .cloned()
+            .collect();
+        for gateway in &gateways {
+            sim.with_gateway_native_admission(gateway);
+        }
+    });
+    let t = &run.wire.trace;
+    tracing::info!(
+        native_established = t.gateway_join_native_established(),
+        native_failed = t.gateway_join_native_failed(),
+        rescued = t.gateway_join_fallback_connected(),
+        fallback_failed = t.gateway_join_fallback_failed(),
+        "native gateway join trace"
+    );
+    assert!(
+        t.gateway_join_native_established() > 0,
+        "native joins to an admitting gateway connected"
+    );
+    assert_eq!(
+        t.gateway_join_fallback_failed(),
+        0,
+        "no join was lost to the native attempt"
+    );
+    // A pair the gateway holds natively at the end of the run: the joiner
+    // holds it natively too, and the two are connected in the ring.
+    let transports = t.transports();
+    let joined_natively: Vec<_> = transports
+        .iter()
+        .filter(|((own, peer), native)| {
+            **native && run.gateways.contains(own) && !run.gateways.contains(peer)
+        })
+        .map(|((gateway, joiner), _)| (*gateway, *joiner))
+        .collect();
+    assert!(
+        !joined_natively.is_empty(),
+        "a gateway holds a joiner over a native connection; gateways {:?}, transports {transports:?}",
+        run.gateways
+    );
+    // A gateway that has a peer nearer the joiner's location forwards the
+    // join instead of accepting it, as for a UDP join: its native connection
+    // to the joiner then stays outside its ring until the transient TTL
+    // (30 s, longer than this run) closes it. So for every pair a gateway
+    // holds natively when the run ends (`rings` is each node's ring then;
+    // the `Connected` events behind `mesh` are logged by the joiner when an
+    // acceptor answers, so they cannot say which node holds whom):
+    // - if the joiner is in the gateway's ring, the gateway gave that
+    //   native connection the key, which promotes the joiner's charge to a
+    //   path's (a ring member must never keep a joiner's charge);
+    // - if not, and the gateway never gave it a key (still a joiner), the
+    //   join was forwarded: the joiner is in some other peer's ring.
+    let keys_sent = t.native_keys_sent();
+    let rings = t.rings();
+    let mut promoted = Vec::new();
+    for (gateway, joiner) in &joined_natively {
+        assert_eq!(
+            transports.get(&(*joiner, *gateway)),
+            Some(&true),
+            "the joiner {joiner} holds its gateway {gateway} natively too"
+        );
+        if rings.contains(&(*gateway, *joiner)) {
+            assert!(
+                keys_sent.contains(&(*gateway, *joiner)),
+                "gateway {gateway} has the native joiner {joiner} in its ring \
+                 without having promoted it; keys sent: {keys_sent:?}"
+            );
+            promoted.push((*gateway, *joiner));
+        } else if !keys_sent.contains(&(*gateway, *joiner)) {
+            // (A pair given its key and no longer in the ring was promoted
+            // and later dropped from it; its charge is a path's, so it is
+            // not this check's concern.)
+            assert!(
+                rings.iter().any(|(a, b)| {
+                    (*a == *joiner && !run.gateways.contains(b))
+                        || (*b == *joiner && !run.gateways.contains(a))
+                }),
+                "the native join {joiner} -> {gateway} was neither accepted nor \
+                 forwarded to a peer that took it; rings: {rings:?}"
+            );
+        }
+    }
+    assert!(
+        !promoted.is_empty(),
+        "no native join was accepted into a gateway's ring; held natively: {joined_natively:?}"
+    );
+    // And the transport promoted each such joiner's charge.
+    assert!(
+        t.native_joiners_promoted() >= promoted.len() as u64,
+        "charges promoted {} < native joins in a gateway's ring {promoted:?}",
+        t.native_joiners_promoted()
+    );
+    assert!(t.native_replaced_by_udp().is_empty());
+    assert_eq!(t.undecodable_closes(), 0);
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// A gateway that completes native joins but closes each one after the
+/// Hello, as a gateway running a release without the hand-off does: the
+/// joiner's native setup succeeds, the link is removed before it carries a
+/// frame, which counts as a failed native join, and the joiner's next join
+/// to that gateway goes over UDP (the cooldown) instead of redialling the
+/// dead native link. Every node still joins, over UDP to the gateways.
+#[test_log::test]
+fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x0059_40B0_0003;
+    let run = run_native_connect_sim("native-gateway-join-closed", SEED, 300, |sim| {
+        // Peer-to-peer native connects at 0%, so every native link in the
+        // run is a gateway join and the assertion below reads only the
+        // closed joins. Production decides every ready pair's ordinary
+        // CONNECT native (`QUIC_NATIVE_PERCENT` 100), and the two gateways' own CONNECT to
+        // each other drew native at this seed: a link the gateway does not
+        // close, since only its join hand-off is missing, not its connect op.
+        sim.with_native_connect(0);
+        sim.with_native_gateway_join(100);
+        let gateways: Vec<NodeLabel> = sim
+            .all_node_addresses()
+            .keys()
+            .filter(|label| label.is_gateway())
+            .cloned()
+            .collect();
+        for gateway in &gateways {
+            sim.with_gateway_native_admission(gateway);
+            sim.with_gateway_closing_native_joins(gateway);
+        }
+    });
+    let t = &run.wire.trace;
+    tracing::info!(
+        native_established = t.gateway_join_native_established(),
+        native_failed = t.gateway_join_native_failed(),
+        dead_before_frame = t.gateway_link_dead_before_frame(),
+        skipped_cooldown = t.gateway_join_skipped_cooldown(),
+        "native gateway join trace"
+    );
+    assert!(
+        t.gateway_join_native_established() > 0,
+        "premise: native setups to the gateways succeeded"
+    );
+    assert!(
+        t.gateway_link_dead_before_frame() > 0,
+        "the closed links counted as failed native joins"
+    );
+    assert!(
+        t.gateway_join_skipped_cooldown() > 0,
+        "a later join to such a gateway went straight to UDP"
+    );
+    let native_to_gateway: Vec<_> = t
+        .transports()
+        .into_iter()
+        .filter(|((own, peer), native)| {
+            *native && (run.gateways.contains(own) || run.gateways.contains(peer))
+        })
+        .collect();
+    assert!(
+        native_to_gateway.is_empty(),
+        "no node ends holding a native link to or from a gateway: {native_to_gateway:?}"
+    );
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// One node whose native path is broken (every QUIC datagram to and from it
+/// dropped, UDP working) collects a rescue on every native setup UDP then
+/// rescues, and keeps deciding `Native` for every joiner the slice gives it:
+/// there is no demotion, and each such join costs the joiner one UDP
+/// fallback. The node offers nothing native as joiner
+/// (`with_node_native_joiner_off`), standing in for a node that rarely joins
+/// (a gateway, a peer at its target). Every other pair keeps native. Fails
+/// closed: the broken node must have decided native at least 3 times, and
+/// other pairs must still form native connections.
+#[test_log::test]
+fn test_quic_native_broken_acceptor_keeps_deciding_native() {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x0059_40A5_00F1;
+    const THRESHOLD: usize = 3;
+    let name = "native-broken-acceptor";
+    // The third node by label (the first regular node after the two
+    // gateways): on this seed it is the busiest acceptor of a healthy run,
+    // so with its path broken it meets several joiners.
+    let broken_index = 2;
+    let mut broken = None;
+    let run = run_native_connect_sim(name, SEED, 200, |sim| {
+        sim.with_native_connect(100);
+        let mut labels: Vec<(NodeLabel, std::net::SocketAddr)> = sim
+            .all_node_addresses()
+            .iter()
+            .map(|(l, a)| (l.clone(), *a))
+            .collect();
+        labels.sort();
+        let (label, addr) = labels[broken_index].clone();
+        assert!(!label.is_gateway(), "premise: a regular node");
+        broken = Some(addr);
+        sim.with_node_native_joiner_off(&label);
+        for (other, _) in &labels {
+            if *other != label {
+                sim.drop_quic_datagrams_between(&label, other, Duration::ZERO);
+            }
+        }
+    });
+    log_native_connect(name, &run);
+    let broken = broken.expect("premise: the broken node was chosen");
+    let t = &run.wire.trace;
+    let decisions = t.decisions();
+    // The old rule demoted a node on its third rescue, so the broken node
+    // must have made at least three. Decisions AFTER the third rescue cannot
+    // be required here: in this harness (8 regular nodes; also tried 14 and
+    // 24) the mesh has settled before the rescues land, so no request reaches
+    // the node afterwards. That behaviour is pinned at the state level by
+    // `rescues_in_either_role_never_turn_native_off` (connection lifecycle),
+    // and every in-slice UDP decision must be an admission refusal.
+    let rescues = t.rescues_of(broken);
+    assert!(
+        rescues.len() >= THRESHOLD,
+        "premise: the broken node made at least {THRESHOLD} rescues ({})",
+        rescues.len()
+    );
+    let natives = decisions
+        .iter()
+        .filter(|(own, _, native, _)| *own == broken && *native)
+        .count();
+    tracing::info!(%broken, rescues = rescues.len(), natives, "broken acceptor run");
+    assert!(
+        natives >= THRESHOLD,
+        "premise: the broken node decided native at least {THRESHOLD} times ({natives})"
+    );
+    assert_in_slice_udp_only_from_refused_setups(t, "broken acceptor");
+    assert!(
+        t.native_established() > 0,
+        "premise: pairs without the broken node still connect natively"
+    );
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// Behind each NAT filtering class, native connections form between peers
+/// (the setup's punches open both NATs), carry messages, and every node
+/// joins. Fails closed: native connections must have formed, and the
+/// restricted NATs must have dropped something (a first punch arrives before
+/// the receiver has sent toward its sender).
+#[test_log::test]
+fn test_quic_native_connections_form_behind_each_nat_class() {
+    use freenet::dev_tool::{NatFiltering, SimNat};
+    const SEED: u64 = 0x0059_40A5_00C1;
+    for filtering in NatFiltering::ALL {
+        let name = format!("native-nat-{}", filtering.label());
+        let run =
+            run_native_connect_sim_with(&name, SEED, 80, Some(SimNat::all(filtering)), |sim| {
+                sim.with_native_connect(100);
+            });
+        log_native_connect(&name, &run);
+        let t = &run.wire.trace;
+        assert!(
+            t.native_established() > 0,
+            "{filtering:?}: native connections formed"
+        );
+        assert!(
+            native_shorts_sent(&run.upgrades) > 0,
+            "{filtering:?}: messages went over native paths"
+        );
+        // A full-cone NAT admits anything once its node has sent anything,
+        // and every node's first datagram goes to a gateway, so only the
+        // restricted classes drop.
+        if filtering != NatFiltering::Full {
+            assert!(
+                run.nat_filtered.get(&filtering).copied().unwrap_or(0) > 0,
+                "{filtering:?}: premise: the NATs dropped unsolicited datagrams"
+            );
+        }
+        assert_eq!(
+            t.native_failures_without_fallback(),
+            Vec::<String>::new(),
+            "{filtering:?}: every failed native setup was followed by a UDP dial"
+        );
+        let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+        assert_eq!(
+            peers.len(),
+            run.wire.nodes,
+            "{filtering:?}: every node joined"
+        );
+        assert!(connected, "{filtering:?}");
+    }
+}
+
+/// Behind port-restricted NATs, with every QUIC datagram dropped, every
+/// native setup fails and each pair of peers must connect by the two UDP
+/// fallbacks. Behind a NAT a UDP punch gets through only once the receiver
+/// has punched toward the sender, and a node takes a UDP handshake only while
+/// it is punching itself, so the pair connects only if the two fallbacks run
+/// at the same time. Fails closed: native setups between peers must have
+/// failed, and the NATs must have dropped datagrams.
+#[test_log::test]
+fn test_quic_native_blocked_pairs_connect_over_udp_behind_nats() {
+    use freenet::dev_tool::{NatFiltering, NodeLabel, SimNat};
+    const SEED: u64 = 0x0059_40A5_00C2;
+    let name = "native-nat-blocked";
+    let nat = SimNat::all(NatFiltering::PortRestricted);
+    let run = run_native_connect_sim_with(name, SEED, 200, Some(nat), |sim| {
+        sim.with_native_connect(100);
+        let mut labels: Vec<NodeLabel> = sim.all_node_addresses().keys().cloned().collect();
+        labels.sort();
+        for (i, a) in labels.iter().enumerate() {
+            for b in &labels[i + 1..] {
+                sim.drop_quic_datagrams_between(a, b, Duration::ZERO);
+            }
+        }
+    });
+    log_native_connect(name, &run);
+    let t = &run.wire.trace;
+    assert!(t.native_failed() > 0, "premise: native setups failed");
+    assert_eq!(t.native_established(), 0, "premise: no native setup worked");
+    assert!(
+        run.nat_filtered
+            .get(&NatFiltering::PortRestricted)
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "premise: the NATs dropped unsolicited datagrams"
+    );
+    let peer_pairs: Vec<_> = t
+        .native_failed_pairs()
+        .into_iter()
+        .filter(|(a, b)| !run.gateways.contains(a) && !run.gateways.contains(b))
+        .collect();
+    assert!(
+        !peer_pairs.is_empty(),
+        "premise: two non-gateway peers failed"
+    );
+    let unconnected: Vec<_> = peer_pairs
+        .iter()
+        .filter(|pair| !run.wire.mesh.contains(pair))
+        .collect();
+    assert!(
+        unconnected.is_empty(),
+        "pairs whose native setup failed and never connected: {unconnected:?}"
+    );
+    // The fallbacks themselves connect: a pair can also connect by a later
+    // CONNECT, so the mesh alone would hide fallbacks that never meet. Each
+    // side's fallback dial between two peers behind NATs must connect.
+    let between_peers: Vec<_> = t
+        .udp_fallbacks_ended()
+        .into_iter()
+        .filter(|(own, peer, _)| {
+            own.is_some_and(|own| !run.gateways.contains(&own)) && !run.gateways.contains(peer)
+        })
+        .collect();
+    assert!(
+        !between_peers.is_empty(),
+        "premise: fallbacks between peers ended"
+    );
+    let missed: Vec<_> = between_peers.iter().filter(|(_, _, ok)| !ok).collect();
+    assert!(
+        missed.is_empty(),
+        "UDP fallbacks between peers that did not connect ({} of {}): {missed:?}",
+        missed.len(),
+        between_peers.len()
+    );
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined over UDP");
+    assert!(connected);
+}
+
+/// A joiner that offered QUIC-native but can no longer use a `Native` decision
+/// when the response comes (its endpoint went down, in between)
+/// must still meet the acceptor's UDP fallback. The acceptor cannot know: it
+/// waits out its native window and punches UDP. Behind port-restricted NATs a
+/// lone punch never gets through, so before the fix, when the joiner reported
+/// the acceptor failed and did not dial it, every such fallback missed. Every
+/// regular node here offers and then refuses every `Native` decision, which
+/// forces that ordering on every native CONNECT; in the field it needs the
+/// endpoint to go down inside a response's travel time (seen once, on nova, as a
+/// `missed` fallback in the blocked-pairs test). Fails closed: acceptors must
+/// have started native setups, the NATs must have dropped datagrams, and
+/// fallbacks between peers must have ended.
+#[test_log::test]
+fn test_quic_native_refused_decision_still_meets_the_acceptors_udp_fallback() {
+    use freenet::dev_tool::{NatFiltering, NodeLabel, SimNat};
+    const SEED: u64 = 0x0059_40A5_00D1;
+    let name = "native-refused-decision";
+    let nat = SimNat::all(NatFiltering::PortRestricted);
+    let run = run_native_connect_sim_with(name, SEED, 200, Some(nat), |sim| {
+        sim.with_native_connect(100);
+        let mut labels: Vec<NodeLabel> = sim.all_node_addresses().keys().cloned().collect();
+        labels.sort();
+        for label in labels.iter().filter(|label| !label.is_gateway()) {
+            sim.with_node_native_refuses_decisions(label);
+        }
+        for (i, a) in labels.iter().enumerate() {
+            for b in &labels[i + 1..] {
+                sim.drop_quic_datagrams_between(a, b, Duration::ZERO);
+            }
+        }
+    });
+    log_native_connect(name, &run);
+    let t = &run.wire.trace;
+    // The knob fired: native fails here anyway (QUIC is dropped), so only
+    // this count shows that joiners refused decisions rather than tried them.
+    assert!(
+        t.decisions_refused() > 0,
+        "premise: joiners refused Native decisions"
+    );
+    assert!(
+        t.native_failed() > 0,
+        "premise: acceptors started native setups that failed"
+    );
+    assert_eq!(t.native_established(), 0, "premise: no native setup worked");
+    assert!(
+        run.nat_filtered
+            .get(&NatFiltering::PortRestricted)
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "premise: the NATs dropped unsolicited datagrams"
+    );
+    let between_peers: Vec<_> = t
+        .udp_fallbacks_ended()
+        .into_iter()
+        .filter(|(own, peer, _)| {
+            own.is_some_and(|own| !run.gateways.contains(&own)) && !run.gateways.contains(peer)
+        })
+        .collect();
+    assert!(
+        !between_peers.is_empty(),
+        "premise: fallbacks between peers ended"
+    );
+    let missed: Vec<_> = between_peers.iter().filter(|(_, _, ok)| !ok).collect();
+    assert!(
+        missed.is_empty(),
+        "UDP fallbacks between peers that did not connect ({} of {}): {missed:?}",
+        missed.len(),
+        between_peers.len()
+    );
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined over UDP");
+    assert!(connected);
+}
+
+/// Seeds tried, from the listed one, for a run whose survivor-rule order is a premise.
+const SURVIVOR_SEED_SEARCH: u64 = 32;
+
+/// Which survivor-rule decision a run must produce.
+#[derive(Clone, Copy, Debug)]
+enum SurvivorOrder {
+    /// UDP connects first, the native connection is swapped in.
+    UdpFirst,
+    /// Native connects first, the UDP connection is dropped.
+    NativeFirst,
+    /// Native connects first, and the UDP connection that is dropped arrives
+    /// inbound (only the joiner dials UDP beside its native dial).
+    NativeFirstInbound,
+}
+
+/// A forced-order run's seed search may go this far before the run is reported
+/// as having drifted. A change that reorders simulation tasks moves every run to
+/// another trajectory; the search absorbs that, but each seed costs a full
+/// simulation, so a long search is a test about to time out. When this trips,
+/// move the listed seed of the run to the one it reports.
+const SURVIVOR_SEED_SEARCH_WARN: u64 = 8;
+
+/// One run of gate 18; see `test_quic_native_both_ends_keep_the_same_transport_*`.
+fn check_native_survivor_run(
+    run_id: u8,
+    seed: u64,
+    quic_delay: Option<u64>,
+    intro_delay: Option<u64>,
+    order: Option<SurvivorOrder>,
+    drop_some: bool,
+) {
+    use freenet::dev_tool::{NatFiltering, NodeLabel, SimNat};
+    let name = format!("native-survivor-{run_id}");
+    // The decision a run must produce depends on event order, which any
+    // change to connection setup shifts. Search a bounded range of fixed
+    // seeds, starting at the listed one, for the first that yields it;
+    // the search is deterministic and fails closed below.
+    let decided_by = |t: &freenet::dev_tool::NativeWireTrace, order: SurvivorOrder| -> u64 {
+        match order {
+            SurvivorOrder::UdpFirst => t.survivor_swapped(),
+            SurvivorOrder::NativeFirst => t.survivor_udp_dropped(),
+            SurvivorOrder::NativeFirstInbound => t.survivor_inbound_dropped(),
+        }
+    };
+    let seed_range = if order.is_some() {
+        SURVIVOR_SEED_SEARCH
+    } else {
+        1
+    };
+    let mut found = None;
+    for offset in 0..seed_range {
+        let seed = seed + offset;
+        let nat = SimNat::all(NatFiltering::PortRestricted);
+        let run = run_native_connect_sim_with(&name, seed, 200, Some(nat), |sim| {
+            sim.with_native_connect(100);
+            if let Some(ms) = quic_delay {
+                sim.delay_quic_datagrams(Duration::from_millis(ms));
+            }
+            if let Some(ms) = intro_delay {
+                sim.delay_udp_intros(Duration::from_millis(ms));
+            }
+            if let Some(order) = order {
+                sim.with_udp_dial_beside_every_native_dial(matches!(
+                    order,
+                    SurvivorOrder::NativeFirstInbound
+                ));
+            }
+            if drop_some {
+                let mut labels: Vec<NodeLabel> = sim.all_node_addresses().keys().cloned().collect();
+                labels.sort();
+                for (i, a) in labels.iter().enumerate() {
+                    for (j, b) in labels.iter().enumerate().skip(i + 1) {
+                        if (i + j) % 3 == 0 {
+                            sim.drop_quic_datagrams_between(a, b, Duration::ZERO);
+                        }
+                    }
+                }
+            }
+        });
+        let chose = order.is_none_or(|o| decided_by(&run.wire.trace, o) > 0);
+        if chose {
+            println!("{name}: seed {seed:#x} (offset {offset})");
+            assert!(
+                offset < SURVIVOR_SEED_SEARCH_WARN,
+                "{name}: the rule first chose {order:?} at seed {seed:#x} (offset {offset}); \
+                     trajectories shifted; re-seed the run to that seed, do not raise the timeout"
+            );
+            found = Some(run);
+            break;
+        }
+    }
+    let run = found.unwrap_or_else(|| {
+        panic!(
+            "{name}: premise: the rule chose {order:?} for none of the {seed_range} seeds \
+                 from {seed:#x}"
+        )
+    });
+    log_native_connect(&name, &run);
+    let t = &run.wire.trace;
+    let transports = t.transports();
+    let mut mismatched = Vec::new();
+    let mut one_ended_native = Vec::new();
+    let mut both = 0;
+    for (&(own, peer), &native) in &transports {
+        match transports.get(&(peer, own)) {
+            Some(&other) if own < peer => {
+                both += 1;
+                if other != native {
+                    mismatched.push((own, peer, native, other));
+                }
+            }
+            Some(_) => {}
+            None if native => one_ended_native.push((own, peer)),
+            None => {}
+        }
+    }
+    tracing::info!(
+        name,
+        swapped = t.survivor_swapped(),
+        udp_dropped = t.survivor_udp_dropped(),
+        held_at_both_ends = both,
+        native_at_both_ends = transports
+            .iter()
+            .filter(|((own, peer), native)| **native
+                && own < peer
+                && transports.get(&(*peer, *own)) == Some(&true))
+            .count(),
+        one_ended_native = one_ended_native.len(),
+        entries = transports.len(),
+        "survivor rule"
+    );
+    println!(
+        "{name}: swapped={} udp_dropped={} held_at_both_ends={both} \
+             one_ended_native={one_ended_native:?} entries={}",
+        t.survivor_swapped(),
+        t.survivor_udp_dropped(),
+        transports.len()
+    );
+    assert_eq!(
+        t.native_replaced_by_udp(),
+        Vec::new(),
+        "{name}: live native entries a UDP connection replaced"
+    );
+    assert!(
+        mismatched.is_empty(),
+        "{name}: pairs whose ends keep different transports (own, peer, own native, \
+             peer native): {mismatched:?}"
+    );
+    let held_both = both;
+    if let Some(order) = order {
+        let decided = decided_by(t, order);
+        assert!(decided > 0, "{name}: premise: the rule chose {order:?}");
+        // Keep-first instead of native-wins shows as a pair that holds
+        // UDP at both ends although a native setup completed at both
+        // ends after both UDP entries were made; an inbound UDP
+        // connection replacing a native entry shows directly.
+        let seqs = t.transport_seqs();
+        let mut checked = 0;
+        let mut kept_udp = Vec::new();
+        for (a, b, native_at) in t.native_established_at_both_ends() {
+            let (Some(x), Some(y)) = (seqs.get(&(a, b)), seqs.get(&(b, a))) else {
+                continue;
+            };
+            checked += 1;
+            let udp_at_both =
+                transports.get(&(a, b)) == Some(&false) && transports.get(&(b, a)) == Some(&false);
+            if udp_at_both && native_at > *x.max(y) {
+                kept_udp.push((a, b));
+            }
+        }
+        println!("{name}: pairs with native at both ends, held at both: {checked}");
+        assert!(checked > 0, "{name}: premise: such pairs exist");
+        assert!(
+            kept_udp.is_empty(),
+            "{name}: pairs that kept UDP after native connected at both ends: {kept_udp:?}"
+        );
+    }
+    let (pairs, one_sided) = t.native_setup_pairs();
+    println!("{name}: native setups with both ends ended: {pairs}, one-sided: {one_sided}");
+    let setups = (pairs, one_sided);
+    println!(
+        "one-sided native setups (10.2 item 20): {} of {} with both ends ended",
+        setups.1, setups.0
+    );
+    assert!(setups.0 > 0, "premise: native setups ended at both ends");
+    assert!(held_both > 0, "premise: pairs held at both ends");
+}
+
+/// Gate 18, one `#[test]` per run so each has its own time budget and the runs
+/// execute in parallel: both ends of a pair keep the same transport, the native one, and
+/// the rate of one-sided native setups (10.2 items 7 and 20). Behind
+/// port-restricted NATs with native on at 100%.
+///
+/// Three runs make the survivor rule choose: every native dial gets a UDP dial
+/// beside it at once, at both ends (`with_udp_dial_beside_every_native_dial`),
+/// so pairs are handed both connections, as dialler or inbound. With QUIC
+/// delayed the UDP connection lands first and native must be swapped in; with
+/// UDP intros delayed native lands first and UDP must be dropped; a third run
+/// forces the UDP dial at the joiner only, so the acceptor (a gateway, which
+/// takes inbound UDP) sees it arrive inbound and must drop it. Each run
+/// must make that decision (fails closed), and every pair whose two ends both
+/// got a native connection and are held at both ends must hold native at both
+/// (a keep-first rule keeps UDP in the first run). Four more runs (plain, QUIC
+/// dropped between a third of the pairs, QUIC delayed 600 and 1000 ms) have
+/// no forced dial; in them the rule seldom has to choose, and they measure
+/// the one-sided setups (an end that got a native connection while the
+/// other's setup failed).
+///
+/// In every run, every pair held at both ends when the run ends holds the
+/// same transport at both.
+#[test_log::test]
+fn test_quic_native_both_ends_keep_the_same_transport_plain() {
+    check_native_survivor_run(0u8, 0x0059_40A5_00D1u64, None, None, None, false);
+}
+
+#[test_log::test]
+fn test_quic_native_both_ends_keep_the_same_transport_quic_dropped_between_some_pairs() {
+    check_native_survivor_run(1, 0x0059_40A5_00D2, None, None, None, true);
+}
+
+#[test_log::test]
+fn test_quic_native_both_ends_keep_the_same_transport_quic_delayed_600() {
+    check_native_survivor_run(2, 0x0059_40A5_00D3, Some(600), None, None, false);
+}
+
+#[test_log::test]
+fn test_quic_native_both_ends_keep_the_same_transport_quic_delayed_1000() {
+    check_native_survivor_run(3, 0x0059_40A5_00D4, Some(1000), None, None, false);
+}
+
+#[test_log::test]
+fn test_quic_native_both_ends_keep_the_same_transport_udp_first() {
+    check_native_survivor_run(
+        4,
+        0x0059_40A5_00D6,
+        Some(600),
+        None,
+        Some(SurvivorOrder::UdpFirst),
+        false,
+    );
+}
+
+#[test_log::test]
+fn test_quic_native_both_ends_keep_the_same_transport_native_first() {
+    check_native_survivor_run(
+        5,
+        0x0059_40A5_00D7,
+        None,
+        Some(600),
+        Some(SurvivorOrder::NativeFirst),
+        false,
+    );
+}
+
+#[test_log::test]
+fn test_quic_native_both_ends_keep_the_same_transport_native_first_inbound() {
+    check_native_survivor_run(
+        6,
+        // Re-seeded from 0x0059_40A5_00EB: the direct runner's convergence poll
+        // now reads node stores, so it no longer polls an extra 60 s round on
+        // the #5172 phantom divergence that the old seed's decision fell in.
+        0x0059_40A5_0107,
+        None,
+        Some(600),
+        Some(SurvivorOrder::NativeFirstInbound),
+        false,
+    );
+}
+
+/// Option (b), the timeout path (10.4 answer 2): a native connection that
+/// never carries a frame from the peer does not displace the UDP connection.
+/// Native connections here send no first-frame probe, which is what a
+/// one-sided setup looks like to the end that finished it: the peer never
+/// holds the connection, so nothing arrives over it. Every native dial gets a
+/// UDP dial beside it at both ends, with QUIC delayed so the UDP connection
+/// lands first. No native connection may be swapped in, no UDP connection
+/// dropped, the held native connections must expire, and the two ends of
+/// every pair held at both must keep the same transport, so the pairs keep
+/// working over UDP. The other order (native first) cannot be run this way:
+/// a native entry carries the peer's ordinary traffic, which proves it
+/// without any probe; the unit tests cover that order, and the one-sided case
+/// where the peer sends nothing over it.
+#[test_log::test]
+fn test_quic_native_without_frames_keeps_udp() {
+    use freenet::dev_tool::{NatFiltering, SimNat};
+    for (run_id, seed, quic_delay, intro_delay) in [(0u8, 0x0059_40A5_00F1u64, Some(600), None)] {
+        let name = format!("native-no-frames-{run_id}");
+        let nat = SimNat::all(NatFiltering::PortRestricted);
+        let run = run_native_connect_sim_with(&name, seed, 200, Some(nat), |sim| {
+            sim.with_native_connect(100);
+            sim.without_native_probes();
+            if let Some(ms) = quic_delay {
+                sim.delay_quic_datagrams(Duration::from_millis(ms));
+            }
+            if let Some(ms) = intro_delay {
+                sim.delay_udp_intros(Duration::from_millis(ms));
+            }
+            sim.with_udp_dial_beside_every_native_dial(false);
+        });
+        log_native_connect(&name, &run);
+        let t = &run.wire.trace;
+        let transports = t.transports();
+        let mut mismatched = Vec::new();
+        let mut both = 0;
+        let mut native_at_both = 0;
+        for (&(own, peer), &native) in &transports {
+            if let Some(&other) = transports.get(&(peer, own)) {
+                if own < peer {
+                    both += 1;
+                    if other != native {
+                        mismatched.push((own, peer, native, other));
+                    }
+                    if native && other {
+                        native_at_both += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "{name}: held={} expired={} swapped={} udp_dropped={} held_at_both_ends={both} \
+             native_at_both_ends={native_at_both}",
+            t.native_held(),
+            t.native_hold_expired(),
+            t.survivor_swapped(),
+            t.survivor_udp_dropped(),
+        );
+        assert!(
+            t.native_held() > 0,
+            "{name}: premise: native connections were held beside UDP"
+        );
+        assert!(
+            t.native_hold_expired() > 0,
+            "{name}: the held native connections expired"
+        );
+        assert_eq!(t.survivor_swapped(), 0, "{name}: nothing carried a frame");
+        assert_eq!(
+            t.survivor_udp_dropped(),
+            0,
+            "{name}: no UDP connection was dropped for a native one with no frame"
+        );
+        assert!(
+            mismatched.is_empty(),
+            "{name}: pairs whose ends keep different transports (own, peer, own native, \
+             peer native): {mismatched:?}"
+        );
+        assert!(both > 0, "{name}: premise: pairs held at both ends");
+    }
+}
+
+/// A5c-2: nodes behind symmetric NATs. Half the regular nodes are behind a
+/// symmetric NAT (a fresh external port per destination, admitting only that
+/// destination) and half behind port-restricted ones, with native on at
+/// 100%. A native setup with a symmetric peer cannot connect: the setup
+/// admits only the peer's known address, and a symmetric peer's port toward
+/// anyone else is not that address. So every native setup between two
+/// regular nodes that involves a symmetric one fails, none forms, and still
+/// every node joins, through the gateways (reachable from anywhere) and the
+/// pairs that can connect. Nodes are told apart by IP, since a symmetric
+/// node shows each peer a different port. Fails closed: such setups must
+/// have been tried.
+#[test_log::test]
+fn test_quic_native_symmetric_nat_pairs_fail_and_nodes_still_join() {
+    use freenet::dev_tool::{NatFiltering, SimNat};
+    // The premise below (a UDP dial connected after a native failure) holds
+    // for some trajectories and not others: on main, seeds 3 and 7 of 1..=8
+    // fail it and the rest pass. Any change that reorders simulation tasks
+    // (the heal send moving off the event loop did) moves this run to another
+    // trajectory, so the seed is one for which it holds on both sides of that
+    // change.
+    const SEED: u64 = 4;
+    let name = "native-nat-symmetric";
+    let nat = SimNat {
+        classes: vec![NatFiltering::Symmetric, NatFiltering::PortRestricted],
+        lifetime: SimNat::all(NatFiltering::Symmetric).lifetime,
+    };
+    let mut symmetric_ips = std::collections::BTreeSet::new();
+    let run = run_native_connect_sim_with(name, SEED, 200, Some(nat), |sim| {
+        sim.with_native_connect(100);
+        // Regular node `i` gets `classes[i % 2]`; regular nodes are numbered
+        // after the gateways.
+        for (label, addr) in sim.all_node_addresses() {
+            if !label.is_gateway() && label.number().saturating_sub(NATIVE_SIM_GATEWAYS) % 2 == 0 {
+                symmetric_ips.insert(addr.ip());
+            }
+        }
+    });
+    log_native_connect(name, &run);
+    // No port-restricted node (nor a gateway) stops deciding native, though
+    // half the regular nodes are symmetric and every native setup with one
+    // fails: every in-slice UDP decision is an admission refusal.
+    assert!(
+        run.wire.trace.native_failed() > 0,
+        "premise: native setups failed"
+    );
+    assert_in_slice_udp_only_from_refused_setups(&run.wire.trace, "symmetric NATs");
+    // Premise: some port-restricted node failed native setups with three
+    // distinct symmetric peers, so the node had many native failures.
+    let gateway_ips_early: std::collections::BTreeSet<_> =
+        run.gateways.iter().map(|a| a.ip()).collect();
+    let mut symmetric_partners: std::collections::BTreeMap<
+        std::net::IpAddr,
+        std::collections::BTreeSet<std::net::IpAddr>,
+    > = Default::default();
+    for (a, b) in run.wire.trace.native_failed_pairs() {
+        for (own, other) in [(a, b), (b, a)] {
+            if !symmetric_ips.contains(&own.ip())
+                && !gateway_ips_early.contains(&own.ip())
+                && symmetric_ips.contains(&other.ip())
+            {
+                symmetric_partners
+                    .entry(own.ip())
+                    .or_default()
+                    .insert(other.ip());
+            }
+        }
+    }
+    let most = symmetric_partners
+        .values()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        most >= 3,
+        "premise: a port-restricted node failed native setups with 3 symmetric peers ({most})"
+    );
+    // Counted from this run's own wire trace, for both sides: the
+    // process-wide transport counters are shared with every other sim in a
+    // plain `cargo test` process, so they cannot be compared with one run.
+    // (Their wiring is pinned by the connect driver's unit tests; phase D
+    // reads the sum of the joiner and acceptor sides, since whichever side's
+    // dial connects first counts it.)
+    let fallback = run
+        .wire
+        .trace
+        .udp_fallbacks_ended()
+        .iter()
+        .filter(|(_, _, connected)| *connected)
+        .count() as u64;
+    let rescued = run.wire.trace.udp_fallbacks_rescued();
+    assert!(
+        fallback > 0,
+        "premise: UDP dials connected after native failures"
+    );
+    assert!(
+        fallback >= rescued,
+        "fallback {fallback} counts every rescue {rescued}"
+    );
+    let t = &run.wire.trace;
+    let gateway_ips: std::collections::BTreeSet<_> = run.gateways.iter().map(|a| a.ip()).collect();
+    let between_peers = |a: &SocketAddr, b: &SocketAddr| {
+        !gateway_ips.contains(&a.ip()) && !gateway_ips.contains(&b.ip())
+    };
+    let involves_symmetric = |a: &SocketAddr, b: &SocketAddr| {
+        symmetric_ips.contains(&a.ip()) || symmetric_ips.contains(&b.ip())
+    };
+    assert_eq!(symmetric_ips.len(), 4, "premise: half the regular nodes");
+    assert!(
+        run.nat_filtered
+            .get(&NatFiltering::Symmetric)
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "premise: the symmetric NATs dropped datagrams"
+    );
+    let tried: Vec<_> = t
+        .native_failed_pairs()
+        .into_iter()
+        .filter(|(a, b)| between_peers(a, b) && involves_symmetric(a, b))
+        .collect();
+    assert!(
+        !tried.is_empty(),
+        "premise: native setups with symmetric peers were tried"
+    );
+    let formed: Vec<_> = t
+        .native_established_at_both_ends()
+        .into_iter()
+        .filter(|(a, b, _)| between_peers(a, b) && involves_symmetric(a, b))
+        .collect();
+    assert_eq!(
+        formed,
+        Vec::new(),
+        "no native connection with a symmetric peer"
+    );
+    let ips: std::collections::BTreeSet<_> = run
+        .wire
+        .mesh
+        .iter()
+        .flat_map(|(a, b)| [a.ip(), b.ip()])
+        .collect();
+    assert_eq!(ips.len(), run.wire.nodes, "every node joined");
+    for ip in &symmetric_ips {
+        assert!(ips.contains(ip), "symmetric node {ip} joined");
+    }
+}
+
+/// The same seed gives the same native connects: the same counts, the same
+/// native messages, the same mesh. Compared within one process, since the
+/// harness picks its ports per process.
+#[test_log::test]
+fn test_quic_native_connect_is_deterministic() {
+    const SEED: u64 = 0x0059_40A5_0005;
+    let once = |name: &str| {
+        let run = run_native_connect_sim(name, SEED, 40, |sim| {
+            sim.with_native_connect(100);
+        });
+        let t = &run.wire.trace;
+        let shorts: Vec<(std::net::SocketAddr, std::net::SocketAddr, String)> = run
+            .upgrades
+            .records()
+            .into_iter()
+            .filter(|r| r.session == 0)
+            .map(|r| (r.node, r.peer, r.what))
+            .collect();
+        (
+            (
+                t.native_established(),
+                t.native_failed(),
+                t.responses_native(),
+            ),
+            shorts,
+            run.wire.mesh,
+        )
+    };
+    let first = once("native-det-run1");
+    let second = once("native-det-run2");
+    assert!(first.0.0 > 0, "premise: native connections formed");
+    assert_eq!(first.0, second.0, "the same native counts");
+    assert_eq!(first.1, second.1, "the same native path records");
+    assert_eq!(first.2, second.2, "the same mesh");
+}
+
+/// A network where only some nodes have native connects on. A node with them
+/// off offers percent 0 and, as acceptor, decides UDP, so native forms only
+/// between two nodes that have them on, and every node joins. Fails closed:
+/// some native connection formed.
+#[test_log::test]
+fn test_quic_native_mixed_network_joins() {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x0059_40A5_0003;
+    let name = "native-connect-mixed";
+    let run = run_native_connect_sim(name, SEED, 40, |sim| {
+        sim.with_node_native_connect(&NodeLabel::gateway(name, 0), 100);
+        // Nodes are numbered after the gateways: 2 to 9. Half have it on.
+        for id in 2..=5 {
+            sim.with_node_native_connect(&NodeLabel::node(name, id), 100);
+        }
+    });
+    log_native_connect("mixed", &run);
+    let t = &run.wire.trace;
+    assert!(t.native_established() > 0, "native formed between on nodes");
+    assert_eq!(t.undecodable_closes(), 0);
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// A simulation with the version-carrying connection ack (#5161) and no
+/// native helper decides connects natively and forms native connections, as
+/// production does; the same seed without the ack makes no native connect.
+/// Pins the BEHAVIOUR of the native defaults, which the config-field pin
+/// `default_simulation_runs_the_release_native_connect_config` cannot. This
+/// one fails if the native floor rises above this binary's version (no native
+/// variant goes out) or if `QUIC_NATIVE_PERCENT` goes to 0 (variants go out
+/// carrying a UDP decision, so no native decision and no native connection).
+/// It does not cover `GATEWAY_NATIVE_JOIN_PERCENT` (gateways are unmarked) or
+/// `NATIVE_DIAL_READY` (pinning the percent forces dial readiness on).
+///
+/// The ack is on in production and `SimNetwork` still pins it off by
+/// default: without it a joiner never learns its gateway's version, so no
+/// native offer leaves the first hop. Until that default changes,
+/// simulations that do not call `enable_gateway_ack_version` connect over
+/// UDP whatever the native percents are; the second run pins that.
+#[test_log::test]
+fn test_simulation_with_the_version_ack_connects_natively() {
+    const SEED: u64 = 0x0059_6491_0001;
+    let run = |name: &'static str, ack: bool| {
+        setup_deterministic_state(SEED);
+        let rt = create_runtime();
+        let (sim, trace) = rt.block_on(async {
+            let mut sim = SimNetwork::new(name, 1, 6, 10, 3, 10, 3, SEED).await;
+            if ack {
+                sim.enable_gateway_ack_version();
+            }
+            let trace = sim.native_wire_trace();
+            (sim, trace)
+        });
+        drop(rt);
+        sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 2, 150, Duration::from_millis(200))
+            .expect("direct simulation should succeed");
+        trace
+    };
+
+    let with_ack = run("native-release-behaviour", true);
+    assert!(
+        with_ack.responses_native() > 0,
+        "with the version ack, native-variant responses go on the wire"
+    );
+    let native_decisions = with_ack
+        .decisions()
+        .iter()
+        .filter(|(_, _, native, _)| *native)
+        .count();
+    assert!(
+        native_decisions > 0,
+        "with the version ack, acceptors decide some connects natively"
+    );
+    assert!(
+        with_ack.native_established() > 0,
+        "with the version ack, a simulation forms native connections"
+    );
+
+    let without_ack = run("native-release-behaviour-no-ack", false);
+    assert_eq!(
+        without_ack.responses_native(),
+        0,
+        "without the version ack (the SimNetwork default), no native variant goes out"
+    );
+    assert_eq!(without_ack.native_established(), 0);
+}
+
+/// Native connects on at 0% change no connection: every node may dial
+/// native but every offer is at 0, so no acceptor decides native, and the
+/// same seed forms the same mesh, edge for edge, as with native off.
+/// Production is no longer off (`QUIC_NATIVE_PERCENT` is 100), so "off" is
+/// modelled as every peer being below the floor: no native variant is ever
+/// sent.
+#[test_log::test]
+fn test_quic_native_on_at_zero_percent_forms_the_same_mesh() {
+    const SEED: u64 = 0x0059_40A5_0004;
+    // Gateways unmarked in both runs: a native gateway join is decided by
+    // `GATEWAY_NATIVE_JOIN_PERCENT`, not by the connect percent this compares.
+    let off = run_native_connect_sim("native-connect-zero-off", SEED, 40, |sim| {
+        sim.with_quic_native_floor(native_floor_above_binary());
+        sim.with_unmarked_gateways();
+    });
+    let zero = run_native_connect_sim("native-connect-zero-on", SEED, 40, |sim| {
+        sim.with_native_connect(0);
+        sim.with_unmarked_gateways();
+    });
+    assert_eq!(
+        off.wire.trace.responses_native(),
+        0,
+        "premise: off sends no native variants"
+    );
+    assert!(
+        zero.wire.trace.responses_native() > 0,
+        "premise: decisions sent"
+    );
+    assert_eq!(zero.wire.trace.native_established(), 0);
+    assert_eq!(zero.wire.trace.native_failed(), 0);
+    let (off_peers, off_connected) = quic_mesh_peers_and_connected(&off.wire.mesh);
+    assert_eq!(
+        off_peers.len(),
+        off.wire.nodes,
+        "premise: every node joined"
+    );
+    assert!(off_connected);
+    assert_eq!(zero.wire.mesh, off.wire.mesh, "the same connections form");
+}
+
+// =============================================================================
+// Non-settling merge bounded by the per-contract merge budget (#6190)
+// =============================================================================
+
+/// A contract whose merge never settles (every apply yields fresh bytes, so
+/// the applied-payload skip cannot help) turns every broadcast into another
+/// state change. Since #6190 nothing freezes it; the per-contract merge
+/// budget bounds it, by usage alone, identically for every contract.
+///
+/// One run with the PRODUCTION budget constants. Asserts:
+/// 1. the budget engaged on a non-settling contract (drops > 0). With the
+///    budget not binding this fails: a 100/s budget on this run dropped
+///    nothing;
+/// 2. it never dropped a broadcast for a healthy contract. This run's busiest
+///    healthy contract stays well under one node's burst, so this shows the
+///    budget leaves ordinary traffic alone, not where its edge is;
+/// 3. nothing bypasses it at scale: `update_state` calls for each hot
+///    non-settling contract stay within 1.1x the state-changing merges the
+///    budget charged. The rest is the idempotency probes' re-applies and the
+///    merges of repair `ResyncResponse`s and anti-entropy, which ride other
+///    paths and are bounded by their own limiters. Measured at this seed:
+///    24,464 calls against 24,146 charged (1.013); streamed, 4,339 against
+///    4,308 (1.007), and deleting the streaming charge site makes the
+///    streaming variant fail (4,339 against 1,387).
+///
+/// Admissions per node over time are bounded by the token bucket itself
+/// (`ring::contract_merge_budget` unit tests); this test does not re-derive
+/// that from an estimate of virtual time. That a flagged contract still
+/// commits updates is pinned at the executor
+/// (`flagged_contract_subsequent_apply_is_committed`).
+///
+/// The hooks are process-global, so the body runs alone in a child process:
+/// armed in-process they would make a quarter of the contracts of every
+/// concurrently running mock-WASM simulation non-settling under plain
+/// `cargo test`, and fold those simulations' counts into these.
+#[test_log::test]
+fn non_settling_contract_is_bounded_by_merge_budget() {
+    if run_alone_in_child_process("non_settling_contract_is_bounded_by_merge_budget") {
+        return;
+    }
+    assert_non_settling_contract_is_bounded(None, true);
+}
+
+/// [`non_settling_contract_is_bounded_by_merge_budget`] with every state sent
+/// as a stream, so the streaming broadcast apply path (its own charge site) is
+/// exercised: its state-changing merges must be charged, and nothing may
+/// bypass the budget. The streamed loop is slower (measured ~4.7 merges per
+/// node per second against a budget of 20), so the budget does not have to
+/// engage here, and drops are not required.
+#[test_log::test]
+fn non_settling_contract_is_bounded_by_merge_budget_streaming() {
+    if run_alone_in_child_process("non_settling_contract_is_bounded_by_merge_budget_streaming") {
+        return;
+    }
+    assert_non_settling_contract_is_bounded(Some(1), false);
+}
+
+fn assert_non_settling_contract_is_bounded(streaming_threshold: Option<usize>, expect_drops: bool) {
+    use freenet::dev_tool::sim_merge_budget::*;
+    const BAD_MODULUS: u8 = 4;
+
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            disarm();
+        }
+    }
+    let _disarm = Disarm;
+    arm(BAD_MODULUS);
+    // One name per variant: the network name is the node data directory under
+    // the temp dir, and nextest runs the two variants at the same time, so a
+    // shared name lets one run delete the other's config files.
+    let name = if streaming_threshold.is_some() {
+        "merge-budget-non-settling-streaming"
+    } else {
+        "merge-budget-non-settling"
+    };
+    let mut config = TestConfig::medium(name, 0x4D31_0001)
+        .with_nodes(12)
+        .with_gateways(2)
+        .with_iterations(300)
+        .with_max_contracts(8)
+        .with_connections(4, 10)
+        .with_event_wait(Duration::from_millis(200))
+        .with_mock_wasm()
+        .no_convergence_wait()
+        // Kept on the legacy UDP transport: this test counts merges against a
+        // budget and does not depend on the transport, and under QUIC data it
+        // takes about twice as long (measured alone: 409 s off, 815 s on), past
+        // its 600 s CI cap, which has no retries.
+        .with_legacy_udp();
+    if let Some(bytes) = streaming_threshold {
+        config = config.with_streaming_threshold(bytes);
+    }
+    let res = config.run_direct();
+    let merges = take_merge_counts();
+    let budget = take_merge_budget_counts();
+    res.assert_ok();
+
+    let is_bad = |first: u8| first % BAD_MODULUS == 0;
+    println!("merge-budget sim: update_state calls {merges:?}");
+    println!("merge-budget sim: (admitted, dropped, charged) {budget:?}");
+    assert!(
+        merges.iter().any(|(b, _, _)| is_bad(*b)),
+        "premise: the seed must produce a non-settling contract: {merges:?}"
+    );
+    assert!(
+        merges.iter().any(|(b, _, _)| !is_bad(*b)),
+        "premise: healthy contracts were merged too"
+    );
+
+    let hot: Vec<_> = budget
+        .iter()
+        .filter(|(first, _, _, dropped, charged)| {
+            is_bad(*first)
+                && if expect_drops {
+                    *dropped > 0
+                } else {
+                    *charged > 0
+                }
+        })
+        .collect();
+    assert!(
+        !hot.is_empty(),
+        "the budget never engaged on any non-settling contract (expect_drops: \
+         {expect_drops}): {budget:?}"
+    );
+    for (first, id, admitted, dropped, _) in &budget {
+        assert!(
+            is_bad(*first) || *dropped == 0,
+            "the budget dropped {dropped} broadcasts for healthy contract {id} \
+             ({admitted} admitted)"
+        );
+    }
+    for (_, id, admitted, _, charged) in hot {
+        let calls = merges.iter().find(|(_, m, _)| m == id).map_or(0, |m| m.2);
+        assert!(*charged > 0, "{id}: state-changing merges must be charged");
+        assert!(
+            charged <= admitted,
+            "{id}: charged {charged} > admitted {admitted}"
+        );
+        assert!(
+            (calls as f64) <= 1.1 * *charged as f64,
+            "non-settling contract {id}: {calls} update_state calls against {charged} \
+             charged merges ({admitted} admitted); something bypasses the budget"
+        );
+    }
+}
+
+// =============================================================================
+// #6143 verify-soon, step 1: does the existing summary-mismatch heal fire when
+// the PEER is the one behind?
+// =============================================================================
+
+/// What one verify-soon experiment run observed.
+struct PeerBehindOutcome {
+    /// (label, stored CRDT version) for every host other than the originator.
+    versions: Vec<(String, Option<u64>)>,
+    /// Inline legs the fault seam swallowed.
+    swallowed: usize,
+    /// The heal path's decisions for the contract, summed over every node.
+    heal: freenet::dev_tool::stale_peer_heal_observations::Observations,
+}
+
+/// Node 1 sends one client UPDATE (version 100) while the inline-leg fault
+/// seam drops every inline leg node 1 sends for the contract, so the other
+/// three hosts never get it. The fault is then lifted, and with
+/// `send_summary_requests` node 1 sends `SummaryRequest` for the contract to
+/// each other host by hand. The run continues 30 s of virtual time.
+fn run_peer_behind_scenario(
+    network_name: &'static str,
+    seed: u64,
+    contract_seed: u8,
+    send_summary_requests: bool,
+) -> PeerBehindOutcome {
+    use freenet::dev_tool::{
+        NodeLabel, ScheduledOperation, SimOperation, inline_leg_fault_injection,
+        register_crdt_contract, stale_peer_heal_observations,
+    };
+
+    const VERSION: u64 = 100;
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+
+    // A contract per arm: the seam and the observations are process-wide and
+    // keyed by contract, and the arms run in parallel.
+    let contract = SimOperation::create_test_contract(contract_seed);
+    let contract_id = *contract.key().id();
+    let contract_key = contract.key();
+    register_crdt_contract(contract_id);
+    stale_peer_heal_observations::clear(&contract_key);
+    // This experiment measures the existing heal alone: the automatic
+    // verify-soon check that this step motivated is off for its contract.
+    freenet::dev_tool::verify_soon_switch::disable_for(contract_key);
+
+    let sim = rt.block_on(async {
+        SimNetwork::new(
+            network_name,
+            1,  // gateway
+            3,  // nodes
+            7,  // max_htl
+            3,  // rnd_if_htl_above
+            10, // max_connections
+            2,  // min_connections
+            seed,
+        )
+        .await
+    });
+
+    let originator = NodeLabel::node(network_name, 1);
+    let originator_addr = sim
+        .node_address(&originator)
+        .expect("node 1 has an address");
+    inline_leg_fault_injection::drop_inline_legs_from(originator_addr, contract_key);
+
+    let others = [
+        NodeLabel::gateway(network_name, 0),
+        NodeLabel::node(network_name, 2),
+        NodeLabel::node(network_name, 3),
+    ];
+
+    let mut operations = vec![ScheduledOperation::new(
+        NodeLabel::gateway(network_name, 0),
+        SimOperation::Put {
+            contract: contract.clone(),
+            state: SimOperation::create_crdt_state(1, 0x01),
+            subscribe: true,
+        },
+    )];
+    for n in 1..=3 {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(network_name, n),
+            SimOperation::Subscribe { contract_id },
+        ));
+    }
+    operations.push(ScheduledOperation::new(
+        originator.clone(),
+        SimOperation::Update {
+            key: contract_key,
+            data: SimOperation::create_crdt_state(VERSION, contract_seed),
+        },
+    ));
+    operations.push(ScheduledOperation::new(
+        originator.clone(),
+        SimOperation::LiftInlineLegFault { key: contract_key },
+    ));
+    if send_summary_requests {
+        for to in &others {
+            operations.push(ScheduledOperation::new(
+                originator.clone(),
+                SimOperation::SendSummaryRequest {
+                    key: contract_key,
+                    to: to.clone(),
+                },
+            ));
+        }
+    }
+
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(120),
+        Duration::from_secs(30),
+    );
+    let swallowed = inline_leg_fault_injection::swallowed(&contract_key);
+    inline_leg_fault_injection::clear(&contract_key);
+    let heal = stale_peer_heal_observations::get(&contract_key);
+    stale_peer_heal_observations::clear(&contract_key);
+    freenet::dev_tool::verify_soon_switch::enable_for(&contract_key);
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation must complete: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let version_of = |label: &NodeLabel| {
+        result
+            .node_storages
+            .get(label)
+            .and_then(|s| s.get_stored_state(&contract_key))
+            .map(|state| {
+                let bytes: &[u8] = state.as_ref();
+                u64::from_le_bytes(bytes[..8].try_into().expect("CRDT state has a version"))
+            })
+    };
+    assert_eq!(
+        version_of(&originator),
+        Some(VERSION),
+        "the originator must hold its own update"
+    );
+    let outcome = PeerBehindOutcome {
+        versions: others
+            .iter()
+            .map(|label| (label.to_string(), version_of(label)))
+            .collect(),
+        swallowed,
+        heal,
+    };
+    tracing::info!(
+        network_name,
+        versions = ?outcome.versions,
+        swallowed = outcome.swallowed,
+        heal = ?outcome.heal,
+        "peer-behind experiment outcome"
+    );
+    outcome
+}
+
+/// Control: the fault strands node 1's update and nothing repairs it within
+/// 30 s once the fault is lifted. No `Summaries` comparison runs for the
+/// contract, so no heal fires.
+#[test_log::test]
+fn test_peer_behind_stays_behind_without_a_summary_request() {
+    let outcome = run_peer_behind_scenario("peer-behind-control", 0x6143_5EED_0001, 0x71, false);
+    assert!(
+        outcome.swallowed > 0,
+        "the fault seam never fired, so this run says nothing about #6143"
+    );
+    assert!(
+        outcome.versions.iter().all(|(_, v)| *v != Some(100)),
+        "no other host should hold node 1's update without a repair; got {:?}",
+        outcome.versions
+    );
+    assert_eq!(
+        outcome.heal.heals_emitted, 0,
+        "no heal should fire without a summary exchange; got {:?}",
+        outcome.heal
+    );
+}
+
+/// Treatment: the same fault, then node 1 sends `SummaryRequest` to each other
+/// host, 3 s apart. The first host asked answers with its stale summary; node
+/// 1's `Summaries` arm finds it stale and `emit_stale_peer_syncs` sends it a
+/// targeted `SyncStateToPeer`. That host applies the heal and fans it out to
+/// its co-hosts, so the hosts asked later usually answer converged. Either
+/// way every host ends up with the update, and node 1 emits at most one heal
+/// per host asked.
+#[test_log::test]
+fn test_summary_request_heals_a_peer_that_is_behind() {
+    let outcome = run_peer_behind_scenario("peer-behind-treatment", 0x6143_5EED_0001, 0x72, true);
+    assert!(
+        outcome.swallowed > 0,
+        "the fault seam never fired, so this run says nothing about #6143"
+    );
+    assert!(
+        outcome.heal.peers_found_stale >= 1,
+        "node 1 should find at least the first host asked stale; got {:?}",
+        outcome.heal
+    );
+    assert!(
+        (1..=3).contains(&outcome.heal.heals_emitted),
+        "node 1 should emit between one heal and one per host asked; got {:?}",
+        outcome.heal
+    );
+    assert!(
+        outcome.versions.iter().all(|(_, v)| *v == Some(100)),
+        "every host should hold node 1's update after the heal; got {:?}",
+        outcome.versions
+    );
+}
+
+// =============================================================================
+// #6143 verify-soon: the check of a node's own originated UPDATEs, end to end.
+// One gateway and three nodes, all subscribed; node 1 originates.
+// =============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InlineFault {
+    /// No fault.
+    None,
+    /// Node 1's inline legs are lost while it writes, then the fault lifts.
+    Lifted,
+    /// Node 1's inline legs for the contract are lost for the whole run; its
+    /// streams still work. The real #6143 shape.
+    Persistent,
+}
+
+struct VerifyScenario {
+    network_name: &'static str,
+    seed: u64,
+    contract_seed: u8,
+    fault: InlineFault,
+    /// Updates node 1 sends, one per controlled-op interval (3 s).
+    updates: u64,
+    /// Bytes after the CRDT version prefix.
+    state_len: usize,
+    /// Node 3 advertises a version below the hash-first floor.
+    node3_pre_floor: bool,
+    /// Node 3 is crashed (its traffic blocked) before node 1 writes.
+    node3_crashed: bool,
+    /// Run with the verify-soon check off for the contract (a control arm).
+    check_disabled: bool,
+    /// Writes by other hosts after node 1's, as (host index, CRDT version);
+    /// index 0 is the gateway, n is node n. A version below node 1's changes
+    /// the other hosts' state, and so their summaries, without superseding
+    /// node 1's write.
+    other_writes: Vec<(usize, u64)>,
+    /// Node 1's inline legs for the contract are delivered this late, and its
+    /// routed request is dropped: a slow but healthy path.
+    inline_delay: Option<Duration>,
+    /// Virtual time the run continues after node 1's last write.
+    bound: Duration,
+    /// Broadcast streams node 1 starts for the contract that are refused
+    /// (the first ones; after that its streams work).
+    fail_streams: usize,
+}
+
+impl VerifyScenario {
+    fn new(network_name: &'static str, contract_seed: u8, fault: InlineFault) -> Self {
+        Self {
+            network_name,
+            seed: 0x6143_7E51_0001,
+            contract_seed,
+            fault,
+            updates: 1,
+            state_len: 128,
+            node3_pre_floor: false,
+            node3_crashed: false,
+            check_disabled: false,
+            other_writes: Vec::new(),
+            inline_delay: None,
+            bound: VERIFY_BOUND,
+            fail_streams: 0,
+        }
+    }
+}
+
+struct VerifyOutcome {
+    final_version: u64,
+    /// (label, address, stored CRDT version) for each host other than node 1.
+    others: Vec<(String, std::net::SocketAddr, Option<u64>)>,
+    swallowed: usize,
+    /// Broadcast streams the seam refused.
+    streams_failed: usize,
+    obs: freenet::dev_tool::stale_peer_heal_observations::Observations,
+}
+
+impl VerifyOutcome {
+    fn all_converged(&self) -> bool {
+        self.others
+            .iter()
+            .all(|(_, _, v)| *v == Some(self.final_version))
+    }
+    fn versions(&self) -> Vec<(&str, Option<u64>)> {
+        self.others
+            .iter()
+            .map(|(l, _, v)| (l.as_str(), *v))
+            .collect()
+    }
+}
+
+/// Virtual time the run continues after node 1's last write: the 25 s bound
+/// of the success criterion (5 s delay, a round, 5 s confirm delay, a round,
+/// the forced stream).
+const VERIFY_BOUND: Duration = Duration::from_secs(25);
+
+fn run_verify_scenario(scenario: VerifyScenario) -> VerifyOutcome {
+    use freenet::dev_tool::{
+        NodeLabel, ScheduledOperation, SimOperation, inline_leg_fault_injection,
+        register_crdt_contract, stale_peer_heal_observations,
+    };
+    let VerifyScenario {
+        network_name,
+        seed,
+        contract_seed,
+        fault,
+        updates,
+        state_len,
+        node3_pre_floor,
+        node3_crashed,
+        check_disabled,
+        other_writes,
+        inline_delay,
+        bound,
+        fail_streams,
+    } = scenario;
+
+    const FIRST_VERSION: u64 = 100;
+    let final_version = FIRST_VERSION + updates - 1;
+    let crdt_state = |version: u64| {
+        let mut state = version.to_le_bytes().to_vec();
+        state.extend((0..state_len).map(|i| (i as u8).wrapping_mul(3) ^ contract_seed));
+        state
+    };
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+
+    let contract = SimOperation::create_test_contract(contract_seed);
+    let contract_id = *contract.key().id();
+    let contract_key = contract.key();
+    register_crdt_contract(contract_id);
+    stale_peer_heal_observations::clear(&contract_key);
+    if check_disabled {
+        freenet::dev_tool::verify_soon_switch::disable_for(contract_key);
+    }
+
+    let mut sim =
+        rt.block_on(async { SimNetwork::new(network_name, 1, 3, 7, 3, 10, 2, seed).await });
+    // As in production since 0.2.120: a joiner learns its gateway's version,
+    // so the gateway is a version-gated target like any other peer.
+    sim.enable_gateway_ack_version();
+    let originator = NodeLabel::node(network_name, 1);
+    let node3 = NodeLabel::node(network_name, 3);
+    if node3_pre_floor {
+        let (min, real) = (
+            SimNetwork::min_compatible_protocol_version(),
+            SimNetwork::real_protocol_version(),
+        );
+        assert_ne!(
+            min, real,
+            "no older version can be advertised, so this test would check nothing"
+        );
+        // Every node except node 3 advertises `real` (at the floor); node 3
+        // advertises `min` (strictly below `real`).
+        sim.with_hash_first_summaries_floor(real);
+        sim.with_node_advertised_version(&node3, min);
+    }
+    let originator_addr = sim
+        .node_address(&originator)
+        .expect("node 1 has an address");
+    let others = [
+        NodeLabel::gateway(network_name, 0),
+        NodeLabel::node(network_name, 2),
+        node3.clone(),
+    ];
+    let other_addrs: Vec<_> = others
+        .iter()
+        .map(|l| sim.node_address(l).expect("node has an address"))
+        .collect();
+    if fault != InlineFault::None {
+        inline_leg_fault_injection::drop_inline_legs_from(originator_addr, contract_key);
+    }
+    if let Some(delay) = inline_delay {
+        inline_leg_fault_injection::delay_inline_legs_from(originator_addr, contract_key, delay);
+    }
+    if fail_streams > 0 {
+        inline_leg_fault_injection::fail_next_streams_from(
+            originator_addr,
+            contract_key,
+            fail_streams,
+        );
+    }
+
+    let mut operations = vec![ScheduledOperation::new(
+        NodeLabel::gateway(network_name, 0),
+        SimOperation::Put {
+            contract: contract.clone(),
+            state: SimOperation::create_crdt_state(1, 0x01),
+            subscribe: true,
+        },
+    )];
+    for n in 1..=3 {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(network_name, n),
+            SimOperation::Subscribe { contract_id },
+        ));
+    }
+    if node3_crashed {
+        operations.push(ScheduledOperation::new(
+            node3.clone(),
+            SimOperation::CrashNode,
+        ));
+    }
+    for version in FIRST_VERSION..=final_version {
+        operations.push(ScheduledOperation::new(
+            originator.clone(),
+            SimOperation::Update {
+                key: contract_key,
+                data: crdt_state(version),
+            },
+        ));
+    }
+    // Every op after node 1's last write is sequenced one op interval (3 s)
+    // later and counts toward the bound.
+    let mut post_wait = bound;
+    for (host, version) in &other_writes {
+        let label = if *host == 0 {
+            NodeLabel::gateway(network_name, 0)
+        } else {
+            NodeLabel::node(network_name, *host)
+        };
+        operations.push(ScheduledOperation::new(
+            label,
+            SimOperation::Update {
+                key: contract_key,
+                data: crdt_state(*version),
+            },
+        ));
+        post_wait -= Duration::from_secs(3);
+    }
+    if fault == InlineFault::Lifted {
+        operations.push(ScheduledOperation::new(
+            originator.clone(),
+            SimOperation::LiftInlineLegFault { key: contract_key },
+        ));
+        post_wait -= Duration::from_secs(3);
+    }
+
+    let result =
+        sim.run_controlled_simulation(seed, operations, Duration::from_secs(400), post_wait);
+    let swallowed = inline_leg_fault_injection::swallowed(&contract_key);
+    let streams_failed = inline_leg_fault_injection::streams_failed(&contract_key);
+    inline_leg_fault_injection::clear(&contract_key);
+    let obs = stale_peer_heal_observations::get(&contract_key);
+    stale_peer_heal_observations::clear(&contract_key);
+    freenet::dev_tool::verify_soon_switch::enable_for(&contract_key);
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation must complete: {:?}",
+        result.turmoil_result.err()
+    );
+    let version_of = |label: &NodeLabel| {
+        result
+            .node_storages
+            .get(label)
+            .and_then(|s| s.get_stored_state(&contract_key))
+            .map(|state| {
+                let bytes: &[u8] = state.as_ref();
+                u64::from_le_bytes(bytes[..8].try_into().expect("CRDT state has a version"))
+            })
+    };
+    assert_eq!(
+        version_of(&originator),
+        Some(final_version),
+        "the originator must hold its own last update"
+    );
+    let outcome = VerifyOutcome {
+        final_version,
+        others: others
+            .iter()
+            .zip(other_addrs)
+            .map(|(l, a)| (l.to_string(), a, version_of(l)))
+            .collect(),
+        swallowed,
+        streams_failed,
+        obs,
+    };
+    tracing::info!(
+        network_name,
+        versions = ?outcome.versions(),
+        swallowed = outcome.swallowed,
+        obs = ?outcome.obs,
+        "verify-soon scenario outcome"
+    );
+    outcome
+}
+
+/// Every forced leg was decided first, and every one was delivered (the
+/// forced stream is the path that works in these arms).
+fn assert_forced_legs_accounted(o: &VerifyOutcome) {
+    assert!(
+        o.obs.verify_forced_legs <= o.obs.verify_forced,
+        "a forced leg needs a decision: {:?}",
+        o.obs
+    );
+    assert_eq!(
+        o.obs.verify_forced_delivered, o.obs.verify_forced_legs,
+        "every forced stream here is delivered, and the delivery is what arms the pair: {:?}",
+        o.obs
+    );
+}
+
+/// (a) Healthy network: the check costs one request per co-host and finds
+/// nothing to heal.
+#[test_log::test]
+fn test_verify_soon_healthy_update_costs_one_request_per_cohost() {
+    let o = run_verify_scenario(VerifyScenario::new("vs-healthy", 0xE1, InlineFault::None));
+    assert!(o.all_converged(), "versions: {:?}", o.versions());
+    assert!(
+        o.obs.verify_requests() >= 1,
+        "the check must run at all: {:?}",
+        o.obs
+    );
+    assert!(
+        o.obs.verify_requests() <= 3,
+        "one request per co-host per check: {:?}",
+        o.obs
+    );
+    assert_eq!(
+        o.obs.verify_converged,
+        o.obs.verify_requests(),
+        "every request answered, converged: {:?}",
+        o.obs
+    );
+    assert_eq!(o.obs.verify_stale, 0, "{:?}", o.obs);
+    assert_eq!(o.obs.verify_forced, 0, "{:?}", o.obs);
+    assert_eq!(o.obs.verify_forced_legs, 0, "{:?}", o.obs);
+    assert_eq!(o.obs.heals_emitted, 0, "{:?}", o.obs);
+    assert_eq!(o.obs.verify_rounds_timed_out, 0, "{:?}", o.obs);
+}
+
+/// (b) Legs lost, fault lifted before the check: the delta heal repairs every
+/// host within the bound, with no forced stream.
+#[test_log::test]
+fn test_verify_soon_heals_lost_legs_with_a_delta() {
+    let o = run_verify_scenario(VerifyScenario::new("vs-lifted", 0xE2, InlineFault::Lifted));
+    assert!(o.swallowed > 0, "the fault seam never fired");
+    assert!(o.obs.verify_stale >= 1, "{:?}", o.obs);
+    assert_eq!(o.obs.verify_forced, 0, "{:?}", o.obs);
+    assert!(
+        o.all_converged(),
+        "every host must converge within {VERIFY_BOUND:?}: {:?} {:?}",
+        o.versions(),
+        o.obs
+    );
+}
+
+/// (c) The real #6143 shape: every inline leg from node 1 for the contract is
+/// lost for the whole run, its streams work. The delta heal is lost too, so
+/// the confirm round escalates to a forced full-state stream.
+#[test_log::test]
+fn test_verify_soon_escalates_to_a_stream_under_a_persistent_inline_fault() {
+    let o = run_verify_scenario(VerifyScenario::new(
+        "vs-persistent",
+        0xE3,
+        InlineFault::Persistent,
+    ));
+    assert_forced_legs_accounted(&o);
+    assert!(o.swallowed > 0, "the fault seam never fired");
+    assert!(o.obs.verify_forced >= 1, "{:?}", o.obs);
+    assert!(
+        o.obs.verify_forced <= 3,
+        "one per co-host per update: {:?}",
+        o.obs
+    );
+    assert!(o.obs.verify_forced_legs >= 1, "{:?}", o.obs);
+    assert!(
+        o.all_converged(),
+        "every host must converge within {VERIFY_BOUND:?}: {:?} {:?}",
+        o.versions(),
+        o.obs
+    );
+}
+
+/// Control for (c): the same persistent fault with the check off. Every host
+/// stays behind for the whole bound, so a pass in (c) is the check's doing.
+#[test_log::test]
+fn test_verify_soon_control_persistent_fault_strands_the_update() {
+    let mut s = VerifyScenario::new("vs-persistent-control", 0xE9, InlineFault::Persistent);
+    s.check_disabled = true;
+    let o = run_verify_scenario(s);
+    assert!(o.swallowed > 0, "the fault seam never fired");
+    assert_eq!(o.obs.verify_requests(), 0, "{:?}", o.obs);
+    assert!(
+        o.others.iter().all(|(_, _, v)| *v != Some(o.final_version)),
+        "with the check off no host should get the update: {:?}",
+        o.versions()
+    );
+}
+
+/// (c'') The persistent fault on a contract other hosts also write to (River's
+/// shape). The other writes change the peers' summaries between the two
+/// rounds without superseding node 1's write, and node 1's update must still
+/// reach every host through the forced stream.
+#[test_log::test]
+fn test_verify_soon_escalates_on_a_contract_other_hosts_write_to() {
+    let mut s = VerifyScenario::new("vs-multi-writer", 0xEA, InlineFault::Persistent);
+    // Node 1 writes v100 at t; the gateway writes v50 at t+3 s (before the
+    // first round at t+5 s) and node 2 writes v60 at t+6 s (before the
+    // confirm round at about t+10 s).
+    s.other_writes = vec![(0, 50), (2, 60)];
+    let o = run_verify_scenario(s);
+    assert_forced_legs_accounted(&o);
+    assert!(o.swallowed > 0, "the fault seam never fired");
+    assert!(o.obs.verify_forced >= 1, "{:?}", o.obs);
+    assert!(
+        o.all_converged(),
+        "versions: {:?} {:?}",
+        o.versions(),
+        o.obs
+    );
+}
+
+/// A slow but healthy path: node 1's legs arrive 7 s late. The first round
+/// (at 5 s) finds the hosts stale; by the confirm round (about 10 s) the late
+/// legs have landed, so nothing is forced.
+#[test_log::test]
+fn test_verify_soon_does_not_force_a_slow_healthy_peer() {
+    let mut s = VerifyScenario::new("vs-slow", 0xEB, InlineFault::None);
+    s.inline_delay = Some(Duration::from_secs(7));
+    let o = run_verify_scenario(s);
+    assert!(o.all_converged(), "versions: {:?}", o.versions());
+    assert!(
+        o.obs.verify_stale >= 1,
+        "the first round must see the late legs missing, or this tests nothing: {:?}",
+        o.obs
+    );
+    // A confirm round ran (each host asked twice) and found every host
+    // converged.
+    for (label, addr, _) in &o.others {
+        assert_eq!(
+            o.obs.verify_requests_to.get(addr).copied(),
+            Some(2),
+            "{label}: First and Confirm: {:?}",
+            o.obs
+        );
+    }
+    assert!(o.obs.verify_converged >= 3, "{:?}", o.obs);
+    assert_eq!(o.obs.verify_stale_confirm, 0, "{:?}", o.obs);
+    assert_eq!(o.obs.verify_forced, 0, "{:?}", o.obs);
+    assert_eq!(o.obs.verify_forced_legs, 0, "{:?}", o.obs);
+}
+
+/// (d) Sustained writes, healthy: checks are coalesced, never postponed, and
+/// bounded; nothing is forced.
+#[test_log::test]
+fn test_verify_soon_sustained_writes_are_bounded() {
+    let mut s = VerifyScenario::new("vs-sustained", 0xE4, InlineFault::None);
+    s.updates = 6;
+    let o = run_verify_scenario(s);
+    assert!(o.all_converged(), "versions: {:?}", o.versions());
+    // Six writes 3 s apart span 15 s: at most ceil(15 / 5) + 1 = 4 checks,
+    // each one request per co-host (no stale peer, so no confirm round).
+    assert!(o.obs.verify_requests() >= 1, "{:?}", o.obs);
+    assert!(o.obs.verify_requests() <= 12, "{:?}", o.obs);
+    assert_eq!(o.obs.verify_forced, 0, "{:?}", o.obs);
+}
+
+/// (d') Sustained writes under the persistent fault: node 1's checks force full
+/// state to one host at a time (the node's single forced slot); a healed host's
+/// own fan-out repairs the others, and later writes are forced again past the
+/// floor. Every host ends at the last version. Every host holds it
+/// within `PERSISTENT_FAULT_BOUND` of node 1's last write, plus one
+/// `SLOT_WAIT_BOUND` for each other stale host whose forced leg holds the
+/// node's single slot first (2 of the 3).
+#[test_log::test]
+fn test_verify_soon_sustained_writes_under_a_persistent_fault_converge() {
+    let mut s = VerifyScenario::new("vs-sustained-fault", 0xE5, InlineFault::Persistent);
+    s.updates = 6;
+    s.bound = freenet::dev_tool::VERIFY_SOON_PERSISTENT_FAULT_BOUND
+        + freenet::dev_tool::VERIFY_SOON_SLOT_WAIT_BOUND * 2;
+    let o = run_verify_scenario(s);
+    assert_forced_legs_accounted(&o);
+    assert!(o.swallowed > 0, "the fault seam never fired");
+    assert!(o.obs.verify_forced >= 1, "{:?}", o.obs);
+    assert!(
+        o.obs.verify_forced_delivered >= 1,
+        "a delivered forced stream is what arms the floor: {:?}",
+        o.obs
+    );
+    assert!(o.obs.verify_forced <= 3, "{:?}", o.obs);
+    assert!(
+        o.all_converged(),
+        "versions: {:?} {:?}",
+        o.versions(),
+        o.obs
+    );
+}
+
+/// (d'') The persistent fault while node 1 never stops writing (every 3 s, to
+/// the end of the run): a write merges into the running check instead of
+/// restarting it, so the confirm round still runs and forces repairs. Every
+/// host is at most the bound behind node 1's last write when the run ends.
+/// (Were each write to restart the check, no confirm round would run while
+/// the writes continue, and every host would still hold the PUT state.)
+#[test_log::test]
+fn test_verify_soon_repairs_while_the_originator_keeps_writing() {
+    let mut s = VerifyScenario::new("vs-continuous", 0xEC, InlineFault::Persistent);
+    s.updates = 60;
+    s.bound = Duration::from_secs(3);
+    let writes = s.updates;
+    let o = run_verify_scenario(s);
+    assert_forced_legs_accounted(&o);
+    assert!(o.swallowed > 0, "the fault seam never fired");
+    assert!(o.obs.verify_forced >= 1, "{:?}", o.obs);
+    let bound = freenet::dev_tool::VERIFY_SOON_PERSISTENT_FAULT_BOUND
+        + freenet::dev_tool::VERIFY_SOON_SLOT_WAIT_BOUND * 2;
+    // One write per 3 s op interval: how many writes fit in the bound.
+    let lag = bound.as_secs().div_ceil(3);
+    // Fails loudly if a bound grows until the check below accepts any host
+    // that was ever repaired.
+    assert!(
+        lag * 3 < writes * 2,
+        "the allowed lag ({lag} writes) is not well below the {writes} writes: the check is vacuous"
+    );
+    for (label, _, v) in &o.others {
+        assert!(
+            v.is_some_and(|v| v + lag >= o.final_version),
+            "{label} at {v:?}, more than {lag} writes behind {} while writes continue: {:?}",
+            o.final_version,
+            o.obs
+        );
+    }
+}
+
+/// (e) Mixed versions: a peer below the hash-first floor cannot decode
+/// `SummaryRequest`, so it is never sent one; the others are still checked.
+#[test_log::test]
+fn test_verify_soon_never_asks_a_peer_below_the_floor() {
+    let mut s = VerifyScenario::new("vs-mixed", 0xE6, InlineFault::Lifted);
+    s.node3_pre_floor = true;
+    let o = run_verify_scenario(s);
+    let node3 = o.others[2].1;
+    assert_eq!(
+        o.obs.verify_requests_to.get(&node3).copied().unwrap_or(0),
+        0,
+        "node 3 is below the floor: {:?}",
+        o.obs
+    );
+    assert!(o.obs.verify_requests() >= 1, "{:?}", o.obs);
+}
+
+/// (f) A peer that never replies: its round times out and the check ends;
+/// no request is retried beyond the two rounds.
+#[test_log::test]
+fn test_verify_soon_a_silent_peer_is_not_retried() {
+    let mut s = VerifyScenario::new("vs-silent", 0xE7, InlineFault::Lifted);
+    s.node3_crashed = true;
+    let o = run_verify_scenario(s);
+    let node3 = o.others[2].1;
+    let to_node3 = o.obs.verify_requests_to.get(&node3).copied().unwrap_or(0);
+    assert!(
+        to_node3 >= 1,
+        "node 3 is still a target, so it is asked: {:?}",
+        o.obs
+    );
+    assert!(to_node3 <= 2, "First + at most Confirm: {:?}", o.obs);
+    assert!(
+        o.obs.verify_rounds_timed_out >= 1,
+        "the round waiting on node 3 ends at its deadline: {:?}",
+        o.obs
+    );
+    assert!(o.obs.verify_requests() >= 1, "{:?}", o.obs);
+    for (label, _, v) in &o.others[..2] {
+        assert_eq!(
+            *v,
+            Some(o.final_version),
+            "{label} must converge despite the silent peer: {:?}",
+            o.obs
+        );
+    }
+}
+
+/// (h) Under the persistent inline fault, node 1's first forced stream is
+/// refused (its metadata send fails, so the real `ForcedLeg` drop path
+/// reports a failure) and its streams work after that. The failure bars that
+/// peer from the slot (`PeerBar`, `FORCE_FLOOR` for a stream that failed at
+/// once) without stalling the others' forced legs. Node 1 keeps writing for
+/// 90 s, past the bar, and every host converges.
+#[test_log::test]
+fn test_verify_soon_a_failed_forced_stream_bars_the_peer_then_converges() {
+    let mut s = VerifyScenario::new("vs-stream-fail", 0xED, InlineFault::Persistent);
+    s.fail_streams = 1;
+    s.updates = 30;
+    s.bound = freenet::dev_tool::VERIFY_SOON_PERSISTENT_FAULT_BOUND
+        + freenet::dev_tool::VERIFY_SOON_SLOT_WAIT_BOUND * 2;
+    let o = run_verify_scenario(s);
+    assert!(o.swallowed > 0, "the fault seam never fired");
+    assert_eq!(
+        o.streams_failed, 1,
+        "one forced stream was refused: {:?}",
+        o.obs
+    );
+    assert!(
+        o.obs.verify_forced_legs <= o.obs.verify_forced,
+        "{:?}",
+        o.obs
+    );
+    assert_eq!(
+        o.obs.verify_forced_legs - o.obs.verify_forced_delivered,
+        1,
+        "every forced stream but the refused one is delivered, and the refused \
+         one arms nothing: {:?}",
+        o.obs
+    );
+    assert!(o.obs.verify_forced_delivered >= 1, "{:?}", o.obs);
+    // Only the per-peer bar produces this hold: the refused peer was stale in
+    // a Confirm round inside its bar and was kept off the slot.
+    assert!(
+        o.obs.verify_not_forced_peer_failed >= 1,
+        "the failed peer's bar never held a confirm verdict: {:?}",
+        o.obs
+    );
+    assert!(
+        o.all_converged(),
+        "versions: {:?} {:?}",
+        o.versions(),
+        o.obs
+    );
+}
+
+/// (g) A large, multi-fragment state under the persistent fault converges
+/// through the forced stream.
+#[test_log::test]
+fn test_verify_soon_large_state_escalates_to_a_stream() {
+    let mut s = VerifyScenario::new("vs-large", 0xE8, InlineFault::Persistent);
+    s.state_len = 8 * 1024;
+    let o = run_verify_scenario(s);
+    assert_forced_legs_accounted(&o);
+    assert!(o.swallowed > 0, "the fault seam never fired");
+    assert!(o.obs.verify_forced >= 1, "{:?}", o.obs);
+    assert!(o.obs.verify_forced_legs >= 1, "{:?}", o.obs);
+    assert!(
+        o.all_converged(),
+        "versions: {:?} {:?}",
+        o.versions(),
+        o.obs
+    );
+}
+
+/// A simulation's node data dirs live under a root private to this process,
+/// not directly in the shared temp dir. With the shared `/tmp/freenet-{id}`
+/// path, a concurrent run of the same test could delete this run's dirs or
+/// leave files this run then loaded: a node loaded the other process's
+/// persisted peer cache, its bootstrap changed, and a fixed-seed run of
+/// `test_quic_native_blocked_pairs_connect_over_udp_behind_nats` took a
+/// different path and failed on a busy machine.
+#[test]
+fn simulation_data_dirs_are_private_to_this_process() {
+    const NAME: &str = "tmp-isolation-probe";
+    let tmp = std::env::temp_dir();
+    let dir_name = format!("freenet-{NAME}-gateway-0");
+    // Only a run of this test from before the fix could have left it.
+    let shared = tmp.join(&dir_name);
+    let _cleanup = std::fs::remove_dir_all(&shared);
+
+    let rt = create_runtime();
+    let _sim = rt.block_on(SimNetwork::new(NAME, 1, 1, 7, 3, 10, 2, 0x7E57_0001));
+
+    assert!(
+        !shared.exists(),
+        "the gateway's data dir is in the shared temp dir: {}",
+        shared.display()
+    );
+    let own_root = format!("freenet-test-{}", std::process::id());
+    let private = std::fs::read_dir(&tmp)
+        .expect("read the temp dir")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name == own_root || name.starts_with(&format!("{own_root}-"))
+        })
+        .any(|root| root.path().join(&dir_name).is_dir());
+    assert!(
+        private,
+        "the gateway's data dir is not under this process's root {own_root}"
+    );
+}
+
+/// A GET that reaches the node holding the contract with no hops left (HTL 0)
+/// must be answered Found, not NotFound. HTL only bounds forwarding; the relay
+/// GET driver used to test `htl == 0` before it looked at its own store, so a
+/// holder reached at exactly HTL 0 answered NotFound.
+///
+/// One copy is seeded at the node closest to the key with scatter off (so it
+/// stays the only copy), and every other node GETs it. `ring_max_htl` is swept
+/// low so some request is spent exactly when it arrives at the holder. The GET
+/// terminus probe records `HtlZero` for an HTL-exhausted NotFound and `Found`
+/// for a local serve, so an `HtlZero` terminus AT the holder is the bug.
+///
+/// The probe record is written before the Found frame is sent, so it cannot
+/// show that the requester received the answer. The client-visible check does:
+/// a requester that was answered Found stores the state, and a GET attempt
+/// logs `GetSuccess` at the requester. With `ring_max_htl = 1` the only way a
+/// request reaches the holder is at HTL 0, so dropping the send leaves no
+/// requester with state and no successful attempt.
+///
+/// Two seedings are run: `SeedHostedContract` (the holder has no local interest,
+/// so HTL 0 serves it through the stale-but-hosted fallback) and
+/// `SeedDemandlessCopy` (the holder has local interest, which is what every
+/// hosted copy registers in production, so HTL 0 serves it through the fresh
+/// path).
+#[test_log::test]
+fn test_get_reaching_holder_at_htl_zero_is_answered_found() {
+    let mut served_at_htl_zero_total = 0usize;
+    for demandless in [false, true] {
+        for ring_max_htl in 1..=4usize {
+            let run = run_get_at_htl_zero_sim(ring_max_htl, demandless);
+            eprintln!(
+                "demandless={demandless} ring_max_htl={ring_max_htl}: holder \
+                 NotFound-at-HTL0={} Found-at-HTL0={} requesters_with_state={} \
+                 successful_attempts={}",
+                run.not_found_at_htl_zero,
+                run.found_at_htl_zero,
+                run.requesters_with_state,
+                run.successful_attempts,
+            );
+            assert_eq!(
+                run.not_found_at_htl_zero, 0,
+                "demandless={demandless} ring_max_htl={ring_max_htl}: a GET reached the \
+                 holder with HTL 0 and was answered NotFound although the holder hosts \
+                 the contract"
+            );
+            if run.found_at_htl_zero > 0 {
+                assert!(
+                    run.requesters_with_state >= 1 && run.successful_attempts >= 1,
+                    "demandless={demandless} ring_max_htl={ring_max_htl}: the holder served \
+                     {} GETs at HTL 0 but no requester received the contract \
+                     (requesters_with_state={}, successful_attempts={}): the Found frame \
+                     was not sent",
+                    run.found_at_htl_zero,
+                    run.requesters_with_state,
+                    run.successful_attempts,
+                );
+            }
+            if ring_max_htl == 1 {
+                // Every request that reaches the holder does so at HTL 0, so a
+                // holder with a servable copy next to any requester must have
+                // answered at least one.
+                assert!(
+                    run.found_at_htl_zero > 0 && run.requesters_with_state >= 1,
+                    "demandless={demandless}: with ring_max_htl=1 no GET was served by the \
+                     holder at HTL 0; the scenario no longer exercises the HTL-0 boundary"
+                );
+            }
+            served_at_htl_zero_total += run.found_at_htl_zero;
+        }
+    }
+    assert!(served_at_htl_zero_total > 0);
+}
+
+struct GetAtHtlZeroRun {
+    not_found_at_htl_zero: usize,
+    found_at_htl_zero: usize,
+    requesters_with_state: usize,
+    successful_attempts: usize,
+}
+
+/// One sweep point of `test_get_reaching_holder_at_htl_zero_is_answered_found`.
+fn run_get_at_htl_zero_sim(ring_max_htl: usize, demandless: bool) -> GetAtHtlZeroRun {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ProbeOpKind, ProbeStopReason, ScheduledOperation, SimNetwork,
+        SimOperation,
+    };
+
+    const NUM_NODES: usize = 12;
+    let seed = 0x4854_4C30_0000_u64 + ring_max_htl as u64 + if demandless { 0x100 } else { 0 };
+    setup_deterministic_state(seed);
+    freenet::dev_tool::set_scatter_disabled(true);
+    freenet::dev_tool::clear_op_traces();
+    let _guard = NnLatticeTestGuard;
+
+    let network = format!("get-htl0-holder-{ring_max_htl}-{demandless}");
+    let contract = SimOperation::create_test_contract(0xA5);
+    let contract_id = *contract.key().id();
+    let contract_key = contract.key();
+    let key_loc = Location::from(&contract_key).as_f64();
+    let node_locations = nn_node_locations(key_loc, NUM_NODES);
+
+    let rt = create_runtime();
+    let sim = rt.block_on(async {
+        SimNetwork::new_with_node_locations(
+            &network,
+            1,
+            NUM_NODES,
+            ring_max_htl,
+            ring_max_htl,
+            4,
+            2,
+            seed,
+            &node_locations,
+        )
+        .await
+    });
+    let locs = sim.get_peer_locations();
+    let ranked = nodes_by_distance_to_key(&locs, NUM_NODES, key_loc);
+    let holder_no = ranked[0];
+    let holder_loc = locs[holder_no];
+    let holder = NodeLabel::node(&network, holder_no);
+
+    let state = SimOperation::create_test_state(1);
+    let seed_op = if demandless {
+        SimOperation::SeedDemandlessCopy {
+            contract: contract.clone(),
+            state,
+        }
+    } else {
+        SimOperation::SeedHostedContract {
+            contract: contract.clone(),
+            state,
+        }
+    };
+    let mut operations = vec![ScheduledOperation::new(holder.clone(), seed_op)];
+    let mut requesters = Vec::new();
+    for n in 1..=NUM_NODES {
+        if n != holder_no {
+            let label = NodeLabel::node(&network, n);
+            requesters.push(label.clone());
+            operations.push(ScheduledOperation::new(
+                label,
+                SimOperation::Get {
+                    contract_id,
+                    return_contract_code: true,
+                    subscribe: false,
+                },
+            ));
+        }
+    }
+    let logs_handle = sim.event_logs_handle();
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(240),
+        Duration::from_secs(60),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "ring_max_htl={ring_max_htl}: sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+    assert!(
+        result.is_node_hosting(&holder, &contract_key),
+        "ring_max_htl={ring_max_htl}: the seeded holder must still host"
+    );
+
+    let logs = rt.block_on(async { logs_handle.lock().await.clone() });
+    let traces = freenet::dev_tool::take_op_traces();
+    let at_holder = |t: &&freenet::dev_tool::OpTraceRecord| {
+        matches!(t.kind, ProbeOpKind::Get) && (t.own_loc - holder_loc).abs() < 1e-9
+    };
+    GetAtHtlZeroRun {
+        not_found_at_htl_zero: traces
+            .iter()
+            .filter(at_holder)
+            .filter(|t| matches!(t.stop_reason, ProbeStopReason::HtlZero))
+            .count(),
+        found_at_htl_zero: traces
+            .iter()
+            .filter(at_holder)
+            .filter(|t| matches!(t.stop_reason, ProbeStopReason::Found) && t.htl_remaining == 0)
+            .count(),
+        // Client-visible: a requester answered Found stores the contract.
+        requesters_with_state: requesters
+            .iter()
+            .filter(|r| {
+                result
+                    .node_storages
+                    .get(*r)
+                    .and_then(|s| s.get_stored_state(&contract_key))
+                    .is_some()
+            })
+            .count(),
+        successful_attempts: freenet::tracing::summarize_get_outcomes_per_tx(&logs).successes
+            as usize,
+    }
+}
+
+// =============================================================================
+// Related-state mesh measurements (measurement only; no production change).
+//
+// D1: does a later UPDATE still reach the node where a related-state PUT chain
+//     ended, when a hop that lacked the related contract skipped its store?
+// D2: is the contract still findable by GET across many sources?
+// Each run prints one `RSM-*` line; run with `--nocapture --test-threads=1`
+// (the requirement and the counters are keyed by contract id, and the runs of
+// one test reuse the same ids).
+// The harness discards the client's HostResponse (`_cli_response_sender`), so
+// the "client PUT result" is read from wire PutSuccess/PutFailure events per tx.
+// =============================================================================
+
+/// (txs with a PutSuccess, txs with a PutFailure) for PUT events on `key`.
+fn rsm_put_tally(
+    logs: &[freenet::tracing::NetLogMessage],
+    key: &freenet_stdlib::prelude::ContractKey,
+) -> (usize, usize) {
+    let mut per_tx: HashMap<String, (bool, bool)> = HashMap::new();
+    for l in logs {
+        if l.kind.variant_name() != "Put" || l.kind.contract_key().as_ref() != Some(key) {
+            continue;
+        }
+        let d = format!("{:?}", l.kind);
+        let e = per_tx.entry(format!("{:?}", l.tx)).or_default();
+        if d.contains("PutSuccess") {
+            e.0 = true;
+        }
+        if d.contains("PutFailure") {
+            e.1 = true;
+        }
+    }
+    (
+        per_tx.values().filter(|v| v.0).count(),
+        per_tx.values().filter(|v| v.1).count(),
+    )
+}
+
+/// Deterministic pick helper (splitmix-style), independent of mode/variant.
+fn rsm_mix(a: u64, b: u64) -> u64 {
+    let mut z = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// What one D1 run found.
+struct RsmD1 {
+    /// The `RSM-D1` report line.
+    line: String,
+    /// At least one node other than the putter holds the contract and every
+    /// such node ended on the new state.
+    converged: bool,
+    /// PUT transactions that ended in a failure on the wire.
+    put_fail: usize,
+    put_ok: usize,
+    /// Nodes holding the gated contract without the related one.
+    gated_without_related: usize,
+    /// Holders other than the putter.
+    others_stored: usize,
+    /// `(requested, ended hosting, ended not hosting)` post-success GETs.
+    post_gets: (u64, u64, u64),
+    /// Virtual time each post-success GET ran.
+    windows: Vec<Duration>,
+    /// Nodes holding the gated contract at the end.
+    holders_total: usize,
+    /// `(nodes that skipped their store of the gated contract, of those the
+    /// nodes hosting it at the end)`.
+    skipped_hosting: (usize, usize),
+}
+
+/// One D1 run. `post_wait` is the virtual time the sim keeps running after the
+/// UPDATE is issued (the convergence window). Returns the report line and
+/// whether every holder other than the putter ended on the new state.
+fn rsm_d1_run(
+    tag: &str,
+    seed: u64,
+    mode: u8, // 0 = skip, 1 = control (related everywhere), 2 = plain (no related-state at all)
+    via_subscriber: bool,
+    post_wait: Duration,
+) -> RsmD1 {
+    rsm_d1_run_with(tag, seed, mode, via_subscriber, post_wait, None, true)
+}
+
+/// [`rsm_d1_run`] with the gap between scheduled operations (`None`: the
+/// default 3 s) and whether the related contract is also seeded at the node
+/// closest to its own key (`false`: only the putter holds it).
+///
+/// `tag` names the calling test in the network name. Node labels, and through
+/// them each node's config directory, derive from the network name, so two
+/// tests that ran the same mode in one process (plain `cargo test`) would
+/// otherwise share directories and delete each other's.
+fn rsm_d1_run_with(
+    tag: &str,
+    seed: u64,
+    mode: u8,
+    via_subscriber: bool,
+    post_wait: Duration,
+    op_interval: Option<Duration>,
+    seed_related_near_its_key: bool,
+) -> RsmD1 {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimOperation, sim_related_state,
+    };
+    const N: usize = 7;
+    // Distinct contracts per calling test: the related-state hooks and the
+    // skip/fetch counters are process-global and keyed by contract id, so
+    // two tests sharing a contract in one process (plain `cargo test`) would
+    // clear each other's requirement and add to each other's counts.
+    let (gated_b, related_b) = match tag {
+        "probe" => (0xC2u8, 0xC1u8),
+        "mesh" => (0xC6, 0xC5),
+        "hosting" => (0xC8, 0xC7),
+        "window" => (0xCA, 0xC9),
+        "putter" => (0xCC, 0xCB),
+        other => panic!("rsm_d1_run: no contract bytes assigned to tag {other:?}"),
+    };
+    let net = format!(
+        "rsmd1-{tag}-{}-{}",
+        ["s", "c", "p"][mode as usize],
+        if via_subscriber { "sub" } else { "put" }
+    );
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(seed);
+
+    let related = SimOperation::create_test_contract(related_b);
+    let gated = SimOperation::create_test_contract(gated_b);
+    let (related_key, gated_key) = (related.key(), gated.key());
+    let key_loc = Location::from(&gated_key).as_f64();
+    let jitter = (seed % 97) as f64 / 97.0 / N as f64;
+    let node_locations: Vec<f64> = (0..N)
+        .map(|i| (key_loc + jitter + (i as f64 + 0.37) / N as f64).rem_euclid(1.0))
+        .collect();
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let mut sim =
+            SimNetwork::new_with_node_locations(&net, 1, N, 10, 7, 3, 2, seed, &node_locations)
+                .await;
+        sim.use_mock_wasm = true;
+        let h = sim.event_logs_handle();
+        (sim, h)
+    });
+    if let Some(interval) = op_interval {
+        sim.with_controlled_op_interval(interval);
+    }
+    let locs = sim.get_peer_locations();
+    let ranked = nodes_by_distance_to_key(&locs, N, key_loc);
+    let a_no = ranked[N - 1]; // putter: farthest from the key
+    let d_no = ranked[N - 2]; // subscriber-updater
+    let a = NodeLabel::node(&net, a_no);
+    let d = NodeLabel::node(&net, d_no);
+
+    if mode != 2 {
+        sim_related_state::require(*gated_key.id(), *related_key.id());
+    }
+    let skipped0 = sim_related_state::stores_skipped(*gated_key.id());
+    let fetch0 = sim_related_state::related_fetches(*gated_key.id());
+    let client0 = sim_related_state::client_put_results(*gated_key.id());
+    sim_related_state::forget_skipping_nodes(*gated_key.id());
+    let pg0 = sim_related_state::post_success_gets(*gated_key.id());
+    let windows0 = sim_related_state::post_success_get_windows(*gated_key.id()).len();
+
+    let v1 = SimOperation::create_test_state(gated_b);
+    let v2 = SimOperation::create_test_state(gated_b ^ 0x55);
+    let mut ops = Vec::new();
+    let seed_related = |ops: &mut Vec<ScheduledOperation>, l: NodeLabel| {
+        ops.push(ScheduledOperation::new(
+            l,
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(related_b),
+            },
+        ));
+    };
+    if mode == 2 {
+        // plain: no related contract exists
+    } else if mode == 1 {
+        seed_related(&mut ops, NodeLabel::gateway(&net, 0));
+        for i in 1..=N {
+            seed_related(&mut ops, NodeLabel::node(&net, i));
+        }
+    } else {
+        seed_related(&mut ops, a.clone());
+        if via_subscriber {
+            seed_related(&mut ops, d.clone());
+        }
+        // The related contract also sits where its own key places it, at the
+        // node closest to that key, as its publisher's PUT would leave it. With
+        // the only copy at the putter (which is the node farthest from the
+        // gated key), no GET routed toward the related key can find it, so no
+        // fetch could succeed anywhere and the run would measure the harness.
+        if seed_related_near_its_key {
+            let related_loc = Location::from(&related_key).as_f64();
+            let r_no = nodes_by_distance_to_key(&locs, N, related_loc)
+                .into_iter()
+                .find(|n| *n != a_no && !(via_subscriber && *n == d_no))
+                .expect("a node other than the putter and the subscriber");
+            seed_related(&mut ops, NodeLabel::node(&net, r_no));
+        }
+    }
+    ops.push(ScheduledOperation::new(
+        a.clone(),
+        SimOperation::Put {
+            contract: gated.clone(),
+            state: v1.clone(),
+            subscribe: true,
+        },
+    ));
+    if via_subscriber {
+        ops.push(ScheduledOperation::new(
+            d.clone(),
+            SimOperation::Get {
+                contract_id: *gated_key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ));
+    }
+    let updater = if via_subscriber { d.clone() } else { a.clone() };
+    ops.push(ScheduledOperation::new(
+        updater.clone(),
+        SimOperation::Update {
+            key: gated_key,
+            data: v2.clone(),
+        },
+    ));
+
+    let result = sim.run_controlled_simulation(seed, ops, Duration::from_secs(400), post_wait);
+    sim_related_state::forget(*gated_key.id());
+    let sim_ok = result.turmoil_result.is_ok();
+
+    let mut holders = Vec::new();
+    let mut related_violations = 0usize;
+    for (label, st) in &result.node_storages {
+        if let Some(s) = st.get_stored_state(&gated_key) {
+            let is_v2 = s.as_ref() == v2.as_slice();
+            holders.push((format!("{label:?}"), is_v2, *label == a));
+            if st.get_stored_state(&related_key).is_none() {
+                related_violations += 1;
+            }
+        }
+    }
+    holders.sort();
+    let others: Vec<_> = holders.iter().filter(|h| !h.2).collect();
+    let others_at_v2 = others.iter().filter(|h| h.1).count();
+    let direct_to_a = result
+        .node_storages
+        .keys()
+        .filter(|l| **l != a && result.node_is_connected_to(&a, l))
+        .count();
+    // The client's own result for its PUT, as the putting node recorded it.
+    let client1 = sim_related_state::client_put_results(*gated_key.id());
+    let (put_ok, put_fail) = (
+        (client1.0 - client0.0) as usize,
+        (client1.1 - client0.1) as usize,
+    );
+    let converged = sim_ok && !others.is_empty() && others_at_v2 == others.len();
+    let line = format!(
+        "RSM-D1 seed={seed:#x} mode={} updater={} post_wait={}s sim_ok={sim_ok} putter=n{a_no} \
+         holders_total={} holders_other_than_putter={} others_at_v2={others_at_v2} putter_at_v2={} \
+         converged={converged} stores_skipped={} related_fetches={} client_put_ok={put_ok} \
+         client_put_failed={put_fail} putter_direct_links={direct_to_a} \
+         gated_without_related={related_violations} holders={:?}",
+        ["skip", "control", "plain"][mode as usize],
+        if via_subscriber {
+            "subscriber"
+        } else {
+            "putter"
+        },
+        post_wait.as_secs(),
+        holders.len(),
+        others.len(),
+        holders.iter().any(|h| h.2 && h.1),
+        sim_related_state::stores_skipped(*gated_key.id()) - skipped0,
+        sim_related_state::related_fetches(*gated_key.id()) - fetch0,
+        holders,
+    );
+    RsmD1 {
+        line,
+        converged,
+        put_fail,
+        put_ok,
+        gated_without_related: related_violations,
+        others_stored: others.len(),
+        post_gets: {
+            let pg1 = sim_related_state::post_success_gets(*gated_key.id());
+            (pg1.0 - pg0.0, pg1.1 - pg0.1, pg1.2 - pg0.2)
+        },
+        windows: sim_related_state::post_success_get_windows(*gated_key.id()).split_off(windows0),
+        holders_total: holders.len(),
+        skipped_hosting: sim_related_state::skipping_nodes_hosting(&gated_key),
+    }
+}
+
+#[test_log::test]
+#[ignore = "measurement: run explicitly with --ignored --nocapture --test-threads=1"]
+fn rsm_measure_d1_update_reaches_terminus() {
+    let seeds: Vec<u64> = (0..10).map(|i| 0x5253_4D00 + i).collect();
+    let waits = [Duration::from_secs(5), Duration::from_secs(90)];
+    for via_subscriber in [false, true] {
+        for &seed in &seeds {
+            for mode in [0u8, 1, 2] {
+                for &w in &waits {
+                    println!(
+                        "{}",
+                        rsm_d1_run("probe", seed, mode, via_subscriber, w).line
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A related-state PUT whose path hops lack the related contract leaves a
+/// connected update mesh and a PUT the client sees succeed.
+///
+/// Every hop that skipped its store asks for the contract with an ordinary GET
+/// once the downstream has stored the PUT, and the GET cache path stores and
+/// hosts it, so a later UPDATE, issued by the putter or by a subscriber,
+/// reaches every holder. Seeds `0x52534d00`, `03` and `06` are the
+/// ones that failed before: the chain's end alone held a copy, or no node but
+/// the putter did, and the client's PUT ended in a failure. The 10-seed
+/// measurement stays in `rsm_measure_d1_update_reaches_terminus`.
+///
+/// Sequential in one test: the related-state requirement is keyed by contract
+/// id, and every run here uses the same two ids.
+///
+/// NOTE: this does not discriminate the post-success GET. With the related
+/// contract also seeded near its own key, the chain's end fetches it and the
+/// replica forward connects the mesh, so every holder converges whether or not
+/// the hops that skipped their store later host the contract (measured: all
+/// seeds converge with the GET disabled, at post waits from 2 s to 90 s). The
+/// test stays as a regression test of the whole PUT-then-UPDATE path;
+/// `test_related_state_every_node_that_skipped_its_store_ends_up_hosting_it`
+/// is the test of the GET.
+///
+/// FALSIFY: answer a failed fetch at the chain's
+/// end with a plain error instead of `PUT_RELATED_UNAVAILABLE_CAUSE` (a PUT
+/// transaction fails).
+#[test_log::test]
+fn test_related_state_update_reaches_every_holder_after_a_skipped_hop() {
+    for seed in [0x5253_4D00u64, 0x5253_4D03, 0x5253_4D06] {
+        for via_subscriber in [false, true] {
+            let run = rsm_d1_run("mesh", seed, 0, via_subscriber, Duration::from_secs(90));
+            println!("{}", run.line);
+            assert!(
+                run.converged,
+                "a later UPDATE must reach every holder (seed {seed:#x}, via_subscriber \
+                 {via_subscriber}): {}",
+                run.line
+            );
+            assert!(
+                run.others_stored > 0,
+                "a node other than the putter must hold the contract: {}",
+                run.line
+            );
+            assert_eq!(
+                run.put_fail, 0,
+                "no PUT transaction may fail while the contract was stored (seed {seed:#x}): {}",
+                run.line
+            );
+            assert!(
+                run.put_ok > 0,
+                "some PUT transaction must succeed (seed {seed:#x}): {}",
+                run.line
+            );
+            assert_eq!(
+                run.gated_without_related, 0,
+                "no node holds the contract without the related one (seed {seed:#x}): {}",
+                run.line
+            );
+        }
+    }
+}
+
+/// Every node that skipped its store of a related-state PUT ends up hosting
+/// the contract (hosting invariants 2 and 4: every hop on the route hosts).
+/// This is the assertion that depends on the post-success GET; the UPDATE
+/// convergence tests above do not (see their note). The nodes are recorded at
+/// the skip, and `is_hosting_contract` is read from their live rings after the
+/// run.
+///
+/// FALSIFY: remove `terminus.get_after_success();` (the skipping nodes do not
+/// host).
+#[test_log::test]
+fn test_related_state_every_node_that_skipped_its_store_ends_up_hosting_it() {
+    for seed in [0x5253_4D00u64, 0x5253_4D03, 0x5253_4D06] {
+        let run = rsm_d1_run("hosting", seed, 0, false, Duration::from_secs(90));
+        println!(
+            "RSM-SKIPPED-HOSTING seed={seed:#x} skipped_nodes={} hosting={} post_gets={:?}: {}",
+            run.skipped_hosting.0, run.skipped_hosting.1, run.post_gets, run.line
+        );
+        assert!(
+            run.skipped_hosting.0 > 0,
+            "a hop must have skipped its store: {}",
+            run.line
+        );
+        assert_eq!(
+            run.skipped_hosting.0, run.skipped_hosting.1,
+            "every node that skipped its store must end up hosting the contract (seed {seed:#x}): {}",
+            run.line
+        );
+    }
+}
+
+/// An UPDATE issued right after the PUT, while the hops that skipped their
+/// store have not yet hosted the contract, still reaches every holder. The
+/// operations run 1 ms or 50 ms apart (the default is 3 s), so the UPDATE is
+/// issued before or inside the window between the PUT's success downstream
+/// and the skipped hop's host formation. The window is measured: each
+/// post-success GET's virtual-time duration is printed and bounded (a few
+/// milliseconds in the runs recorded).
+///
+/// Like `test_related_state_update_reaches_every_holder_after_a_skipped_hop`,
+/// it does not discriminate the post-success GET; it measures the window.
+#[test_log::test]
+fn test_related_state_update_inside_the_hosting_window_still_converges() {
+    let mut longest = Duration::ZERO;
+    for (seed, interval) in [
+        (0x5253_4D00u64, Duration::from_millis(1)),
+        (0x5253_4D00, Duration::from_millis(50)),
+        (0x5253_4D03, Duration::from_millis(1)),
+        (0x5253_4D06, Duration::from_millis(1)),
+    ] {
+        for via_subscriber in [false, true] {
+            // At 1 ms the subscriber's GET has not returned when its UPDATE
+            // is issued, so the UPDATE has nothing to apply to: that run
+            // measures the harness order, not the window.
+            if via_subscriber && interval < Duration::from_millis(10) {
+                continue;
+            }
+            let run = rsm_d1_run_with(
+                "window",
+                seed,
+                0,
+                via_subscriber,
+                Duration::from_secs(90),
+                Some(interval),
+                true,
+            );
+            println!("{}", run.line);
+            let max = run.windows.iter().copied().max().unwrap_or_default();
+            println!(
+                "RSM-WINDOW seed={seed:#x} via_subscriber={via_subscriber} gets={} hosting={} not_hosting={} window_virtual_max={max:?} windows={:?}",
+                run.post_gets.0, run.post_gets.1, run.post_gets.2, run.windows
+            );
+            assert!(
+                run.converged,
+                "an UPDATE in the hosting window must reach every holder (seed {seed:#x}, via_subscriber {via_subscriber}): {}",
+                run.line
+            );
+            assert!(
+                !run.windows.is_empty(),
+                "a post-success GET ran, so the window is measured: {}",
+                run.line
+            );
+            assert!(
+                max < Duration::from_secs(60),
+                "the hosting window is bounded by the GET's own timeout: {max:?}"
+            );
+            longest = longest.max(max);
+        }
+    }
+    println!("RSM-WINDOW longest={longest:?}");
+}
+
+/// With the related contract held only by the putter (nothing near its own
+/// key serves it), no hop can fetch it. The client is told success only when
+/// a copy exists: the result and the holder count are printed, and a success
+/// without a holder fails the test.
+///
+/// The putter's own copy is not counted: only a holder other than the putter
+/// shows a hop stored the PUT.
+///
+/// FALSIFY: report success to the client for a PUT that no node stored (a hop
+/// that skipped its store answers success from `RelayPutTerminusStore::finish`).
+#[test_log::test]
+fn test_related_state_put_with_only_the_putter_holding_it_reports_honestly() {
+    for seed in [0x5253_4D00u64, 0x5253_4D03] {
+        let run = rsm_d1_run_with(
+            "putter",
+            seed,
+            0,
+            false,
+            Duration::from_secs(90),
+            None,
+            false,
+        );
+        println!(
+            "RSM-PUTTER-ONLY seed={seed:#x} client_put_ok={} client_put_failed={} holders_total={} others_stored={}: {}",
+            run.put_ok, run.put_fail, run.holders_total, run.others_stored, run.line
+        );
+        assert!(
+            run.put_ok == 0 || run.others_stored > 0,
+            "the client was told success with no copy at any node but the putter: {}",
+            run.line
+        );
+    }
+}
+
+/// The client's PUT does not fail when the hop where the chain ends cannot get
+/// the related contract but hops before it stored the PUT.
+///
+/// Every node holds the related contract except the one closest to the gated
+/// key, which is where a PUT chain ends; fetching it fails, as when no peer can
+/// serve it. Upstream hops hold the related contract and store. The chain's end
+/// answers with the retryable cause and the hop that stored answers with its own
+/// success, so the client is told the PUT succeeded. Answered with a plain
+/// error it is passed up to the client as a terminal failure although copies
+/// exist.
+///
+/// FALSIFY: drop the `is_missing_related` arm of `relay_put_error_cause` (the
+/// chain's end sends a plain error and the client's PUT fails).
+#[test_log::test]
+fn test_related_state_client_put_succeeds_when_the_chain_end_cannot_fetch() {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimOperation, sim_related_state,
+    };
+    const N: usize = 7;
+    const SEED: u64 = 0x5253_4D40;
+    let (gated_b, related_b) = (0xC4u8, 0xC3u8);
+    let net = "rsm-client-chain-end";
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let related = SimOperation::create_test_contract(related_b);
+    let gated = SimOperation::create_test_contract(gated_b);
+    let (related_key, gated_key) = (related.key(), gated.key());
+    let key_loc = Location::from(&gated_key).as_f64();
+    let node_locations: Vec<f64> = (0..N)
+        .map(|i| (key_loc + (i as f64 + 0.37) / N as f64).rem_euclid(1.0))
+        .collect();
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new_with_node_locations(net, 1, N, 10, 7, 3, 2, SEED, &node_locations).await
+    });
+    sim.use_mock_wasm = true;
+    // One operation per second, so every node holds the related contract
+    // before the PUT is issued.
+    sim.with_controlled_op_interval(Duration::from_millis(1000));
+    let locs = sim.get_peer_locations();
+    let ranked = nodes_by_distance_to_key(&locs, N, key_loc);
+    // Not the farthest node: that one's only link is to the chain's end here,
+    // so no hop that stored could answer for it. This one's first hop holds the
+    // related contract.
+    let putter_no = ranked[N - 2];
+
+    sim_related_state::require(*gated_key.id(), *related_key.id());
+    sim_related_state::fail_fetches(*related_key.id());
+    let skipped0 = sim_related_state::stores_skipped(*gated_key.id());
+    let fetches0 = sim_related_state::related_fetches(*gated_key.id());
+    let client0 = sim_related_state::client_put_results(*gated_key.id());
+
+    let mut ops = Vec::new();
+    // The node closest to the key, where the chain ends, lacks the related
+    // contract.
+    for n in 1..=N {
+        if n == ranked[0] {
+            continue;
+        }
+        ops.push(ScheduledOperation::new(
+            NodeLabel::node(net, n),
+            SimOperation::SeedHostedContract {
+                contract: related.clone(),
+                state: SimOperation::create_test_state(related_b),
+            },
+        ));
+    }
+    ops.push(ScheduledOperation::new(
+        NodeLabel::node(net, putter_no),
+        SimOperation::Put {
+            contract: gated.clone(),
+            state: SimOperation::create_test_state(gated_b),
+            subscribe: false,
+        },
+    ));
+    let result =
+        sim.run_controlled_simulation(SEED, ops, Duration::from_secs(300), Duration::from_secs(60));
+    sim_related_state::forget(*gated_key.id());
+    sim_related_state::allow_fetches(*related_key.id());
+    assert!(
+        result.turmoil_result.is_ok(),
+        "{:?}",
+        result.turmoil_result.err()
+    );
+
+    let stored: Vec<_> = result
+        .node_storages
+        .iter()
+        .filter(|(_, st)| st.get_stored_state(&gated_key).is_some())
+        .map(|(l, _)| l.clone())
+        .collect();
+    let client1 = sim_related_state::client_put_results(*gated_key.id());
+    let skipped = sim_related_state::stores_skipped(*gated_key.id()) - skipped0;
+    let fetches = sim_related_state::related_fetches(*gated_key.id()) - fetches0;
+    assert!(
+        skipped > 0 && fetches > 0,
+        "a hop near the key skipped and tried to fetch (skipped {skipped}, fetches {fetches})"
+    );
+    assert!(
+        stored.len() >= 2,
+        "hops before the chain's end stored the contract: {stored:?}"
+    );
+    assert_eq!(
+        (client1.0 - client0.0, client1.1 - client0.1),
+        (1, 0),
+        "the client's PUT must succeed although the chain's end could not fetch (stored at {stored:?}; related held at {:?}; putter n{putter_no}; ranked {ranked:?})",
+        result
+            .node_storages
+            .iter()
+            .filter(|(_, st)| st.get_stored_state(&related_key).is_some())
+            .map(|(l, _)| l.clone())
+            .collect::<Vec<_>>()
+    );
+    for (label, st) in &result.node_storages {
+        if st.get_stored_state(&gated_key).is_some() {
+            assert!(
+                st.get_stored_state(&related_key).is_some(),
+                "{label:?} holds the gated contract without the related one"
+            );
+        }
+    }
+}
+
+/// One D2 run. variant 0 = skip (related contract only at each putter),
+/// 1 = skip + related also at every requester, 2 = control (related everywhere),
+/// 3 = skip + related also at the node closest to its own key (where its own PUT
+/// would leave it: the placement under which a fetch from a hop can find it).
+fn rsm_d2_run(seed: u64, variant: u8) -> String {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimOperation, sim_related_state,
+    };
+    const N: usize = 40;
+    const CONTRACTS: usize = 5;
+    const REQUESTERS: usize = 12;
+    let net = format!("rsmd2-{variant}");
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(seed);
+
+    let rt = create_runtime();
+    let (sim, logs_handle) = rt.block_on(async {
+        let mut sim = SimNetwork::new(&net, 1, N, 10, 7, 8, 3, seed).await;
+        sim.use_mock_wasm = true;
+        sim.wait_for_join_convergence_before_ops(0.95, Duration::from_secs(900));
+        sim.with_controlled_op_interval(Duration::from_millis(1000));
+        let h = sim.event_logs_handle();
+        (sim, h)
+    });
+
+    // Roles depend only on (seed, contract index), never on the variant.
+    let mut putters = Vec::new();
+    let mut requesters: Vec<Vec<usize>> = Vec::new();
+    for c in 0..CONTRACTS {
+        let p = 1 + (rsm_mix(seed, c as u64) % N as u64) as usize;
+        putters.push(p);
+        let mut rs = Vec::new();
+        let mut k = 0u64;
+        while rs.len() < REQUESTERS {
+            let r = 1 + (rsm_mix(seed ^ 0xABCD, (c as u64) * 1000 + k) % N as u64) as usize;
+            k += 1;
+            if r != p && !rs.contains(&r) {
+                rs.push(r);
+            }
+        }
+        requesters.push(rs);
+    }
+
+    let mut ops = Vec::new();
+    let mut gated_keys = Vec::new();
+    for c in 0..CONTRACTS {
+        let related = SimOperation::create_test_contract(0x70 + c as u8);
+        let gated = SimOperation::create_test_contract(0x60 + c as u8);
+        sim_related_state::require(*gated.key().id(), *related.key().id());
+        gated_keys.push(gated.key());
+        let mut hold = vec![putters[c]];
+        match variant {
+            1 => hold.extend(requesters[c].iter().copied()),
+            2 => hold = (1..=N).collect(),
+            3 => {
+                let locs = sim.get_peer_locations();
+                let near_related =
+                    nodes_by_distance_to_key(&locs, N, Location::from(&related.key()).as_f64())[0];
+                if !hold.contains(&near_related) {
+                    hold.push(near_related);
+                }
+            }
+            _ => {}
+        }
+        for h in hold {
+            ops.push(ScheduledOperation::new(
+                NodeLabel::node(&net, h),
+                SimOperation::SeedHostedContract {
+                    contract: related.clone(),
+                    state: SimOperation::create_test_state(0x70 + c as u8),
+                },
+            ));
+        }
+    }
+    for (c, &putter) in putters.iter().enumerate() {
+        ops.push(ScheduledOperation::new(
+            NodeLabel::node(&net, putter),
+            SimOperation::Put {
+                contract: SimOperation::create_test_contract(0x60 + c as u8),
+                state: SimOperation::create_test_state(0x60 + c as u8),
+                subscribe: false,
+            },
+        ));
+    }
+    let skipped0: u64 = gated_keys
+        .iter()
+        .map(|k| sim_related_state::stores_skipped(*k.id()))
+        .sum();
+    let fetch0: u64 = gated_keys
+        .iter()
+        .map(|k| sim_related_state::related_fetches(*k.id()))
+        .sum();
+    for c in 0..CONTRACTS {
+        for &r in &requesters[c] {
+            ops.push(ScheduledOperation::new(
+                NodeLabel::node(&net, r),
+                SimOperation::Get {
+                    contract_id: *gated_keys[c].id(),
+                    return_contract_code: true,
+                    subscribe: false,
+                },
+            ));
+        }
+    }
+    let result = sim.run_controlled_simulation(
+        seed,
+        ops,
+        Duration::from_secs(2400),
+        Duration::from_secs(120),
+    );
+    for k in &gated_keys {
+        sim_related_state::forget(*k.id());
+    }
+    let sim_ok = result.turmoil_result.is_ok();
+    let logs = rt.block_on(async { logs_handle.lock().await.clone() });
+    let cs = freenet::tracing::summarize_client_get_outcomes(&logs);
+
+    let mut stored_counts = Vec::new();
+    let (mut put_ok, mut put_fail) = (0, 0);
+    let mut requesters_with_state = 0usize;
+    let mut violations = 0usize;
+    for c in 0..CONTRACTS {
+        let n = result
+            .node_storages
+            .values()
+            .filter(|s| s.get_stored_state(&gated_keys[c]).is_some())
+            .count();
+        stored_counts.push(n);
+        let (o, f) = rsm_put_tally(&logs, &gated_keys[c]);
+        put_ok += o;
+        put_fail += f;
+        for &r in &requesters[c] {
+            if result
+                .node_storages
+                .get(&NodeLabel::node(&net, r))
+                .is_some_and(|s| s.get_stored_state(&gated_keys[c]).is_some())
+            {
+                requesters_with_state += 1;
+            }
+        }
+        let rel = SimOperation::create_test_contract(0x70 + c as u8).key();
+        violations += result
+            .node_storages
+            .values()
+            .filter(|s| {
+                s.get_stored_state(&gated_keys[c]).is_some() && s.get_stored_state(&rel).is_none()
+            })
+            .count();
+    }
+    let total = cs.total();
+    let network_n = total.saturating_sub(cs.local_successes);
+    format!(
+        "RSM-D2 seed={seed:#x} variant={} sim_ok={sim_ok} client_gets_n={total} successes={} \
+         local_successes={} network_successes={} not_found={} timeout_exhausted={} \
+         end_state_requesters_with_gated={requesters_with_state}/{} \
+         stored_nodes_per_contract={stored_counts:?} put_tx_success={put_ok} put_tx_failure={put_fail} \
+         stores_skipped={} terminus_fetches={} gated_without_related={violations} \
+         network_attempts_n={network_n}",
+        [
+            "skip",
+            "skip+requesters_hold_related",
+            "control",
+            "skip+related_near_its_key"
+        ][variant as usize],
+        cs.successes,
+        cs.local_successes,
+        cs.network_successes,
+        cs.not_found,
+        cs.timeout_exhausted,
+        CONTRACTS * REQUESTERS,
+        gated_keys
+            .iter()
+            .map(|k| sim_related_state::stores_skipped(*k.id()))
+            .sum::<u64>()
+            - skipped0,
+        gated_keys
+            .iter()
+            .map(|k| sim_related_state::related_fetches(*k.id()))
+            .sum::<u64>()
+            - fetch0,
+    )
+}
+
+#[test_log::test]
+#[ignore = "measurement: run explicitly with --ignored --nocapture --test-threads=1"]
+fn rsm_measure_d2_get_findability() {
+    // RSM_D2_VARIANT (0|1|2, default all) and RSM_D2_SEEDS (default 6) let the
+    // long runs be split across processes; every run is independent.
+    let n_seeds: u64 = std::env::var("RSM_D2_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let only: Option<u8> = std::env::var("RSM_D2_VARIANT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    for seed in (0..n_seeds).map(|i| 0x5253_4D80 + i) {
+        for variant in [0u8, 1, 2, 3] {
+            if only.is_none_or(|v| v == variant) {
+                println!("{}", rsm_d2_run(seed, variant));
+            }
+        }
+    }
+}
+
+/// A subscriber that misses a 1 MiB contract's update (crashed while it was
+/// broadcast) is healed by anti-entropy, and the heal never holds a node's event
+/// loop. Before the fix, the simulation build awaited the heal's send inside the
+/// event loop, and that send waits for its stream's completion, which the blocked
+/// loop could not dispatch: each heal held the loop for `stream_completion_timeout`
+/// (270 s for this state), and every message the node received waited behind it.
+#[test_log::test]
+fn test_heal_of_a_streamed_state_does_not_block_the_event_loop() {
+    use freenet::dev_tool::{
+        NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract,
+        stale_peer_heal_observations,
+    };
+    const NETWORK: &str = "heal-event-loop";
+    const SEED: u64 = 0x5842_E5B9_0001;
+    const STATE_LEN: usize = 1024 * 1024;
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x91);
+    let key = contract.key();
+    register_crdt_contract(*key.id());
+    stale_peer_heal_observations::clear(&key);
+    // Incompressible, so the update stays about 1 MiB on the wire: a periodic
+    // state compresses (0.2.169+) to a few KB, small enough for the reliable UDP
+    // layer to deliver the update after the crashed subscriber recovers, and
+    // then there is nothing for anti-entropy to heal.
+    let state = |version: u64| {
+        let mut bytes = version.to_le_bytes().to_vec();
+        bytes.extend(incompressible_bytes(SEED ^ version, STATE_LEN));
+        bytes
+    };
+    let (initial, updated) = (state(1), state(2));
+
+    let rt = create_runtime();
+    let sim = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 2, 7, 3, 10, 2, SEED).await;
+        sim.with_streaming_threshold(64 * 1024);
+        sim.with_controlled_op_interval(Duration::from_secs(10));
+        sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(60));
+        sim
+    });
+    drop(rt);
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let stale = NodeLabel::node(NETWORK, 1);
+    let other = NodeLabel::node(NETWORK, 2);
+    let subscribe = |label: &NodeLabel| {
+        ScheduledOperation::new(
+            label.clone(),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        )
+    };
+    let operations = vec![
+        ScheduledOperation::new(
+            gateway.clone(),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: initial,
+                subscribe: true,
+            },
+        ),
+        subscribe(&stale),
+        subscribe(&other),
+        ScheduledOperation::new(stale.clone(), SimOperation::CrashNode),
+        ScheduledOperation::new(
+            gateway.clone(),
+            SimOperation::Update {
+                key,
+                data: updated.clone(),
+            },
+        ),
+        ScheduledOperation::new(stale.clone(), SimOperation::RecoverNode),
+    ];
+    // Long enough for anti-entropy (about 5 minutes) to find and heal the
+    // stale copy.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(1200),
+        Duration::from_secs(600),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let longest = GlobalTestMetrics::longest_event_loop_event();
+    let heals = stale_peer_heal_observations::get(&key).heals_emitted;
+    stale_peer_heal_observations::clear(&key);
+    let stored = |label: &NodeLabel| {
+        result
+            .node_storages
+            .get(label)
+            .and_then(|storage| storage.get_stored_state(&key))
+            .map(|state| state.as_ref().to_vec())
+    };
+    assert!(
+        stored(&other).as_deref() == Some(updated.as_slice()),
+        "premise: the subscriber that stayed up got the update"
+    );
+    assert!(
+        heals >= 1,
+        "premise: anti-entropy emitted a heal, so the path under test ran"
+    );
+    assert!(
+        stored(&stale).as_deref() == Some(updated.as_slice()),
+        "the crashed subscriber was healed (longest event-loop event {longest:?})"
+    );
+    // Virtual time only moves when something awaits a timer, so an event that
+    // does not wait reads as zero: zero is the healthy value. The bound has
+    // teeth because the inline await it guards against reads 120 s or more.
+    assert!(
+        longest < Duration::from_secs(10),
+        "a node's event loop was held for {longest:?} by one event"
+    );
+}
+
+/// Every node's second large PUT starts. Before the fix, the simulation build
+/// healed a stale peer by awaiting the send inside the node's event loop, and
+/// that send waits for its stream's completion, which the same loop has to
+/// dispatch. A node that had healed a peer was wedged from then on, so its next
+/// client PUT was never dequeued: it logged "client request received" and
+/// nothing after, and the harness read the sweep's PUT failures and GET misses
+/// from it. The schedule is the one that exposed it: 30 nodes, 24 PUTs of 1.2 MB
+/// 4 s apart from a rotation of 12 origins (so each origin issues two), filler
+/// GETs in between, and a GET of each PUT's contract 10 s later.
+///
+/// It takes about six minutes (30 nodes, 24 streamed PUTs), so it runs in the
+/// nightly simulation job (`nightly_tests`), not in PR CI;
+/// `test_heal_of_a_streamed_state_does_not_block_the_event_loop` is the PR-CI
+/// guard for the same defect.
+#[cfg(feature = "nightly_tests")]
+#[test_log::test]
+fn test_every_origins_second_large_put_starts() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+    const NETWORK: &str = "second-big-put";
+    const SEED: u64 = 0xB16_9071;
+    const NODES: usize = 30;
+    const ORIGINS: usize = 12;
+    const PUTS: usize = 24;
+    const PUT_EVERY_SLOTS: usize = 80;
+    const GET_AFTER_SLOTS: usize = 200;
+    const STATE_LEN: usize = 1_200_000;
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let sim = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, NODES, 7, 3, 10, 2, SEED).await;
+        sim.with_streaming_threshold(64 * 1024);
+        sim.wait_for_join_convergence_before_ops(0.95, Duration::from_secs(300));
+        sim.with_controlled_op_interval(Duration::from_millis(50));
+        sim
+    });
+    drop(rt);
+    let origin_of = |i: usize| NodeLabel::node(NETWORK, 1 + i % ORIGINS);
+    let contracts: Vec<_> = (0..PUTS)
+        .map(|i| SimOperation::create_test_contract(0x70 + i as u8))
+        .collect();
+    let warm = SimOperation::create_test_contract(0x10);
+    let filler = || {
+        ScheduledOperation::new(
+            NodeLabel::gateway(NETWORK, 0),
+            SimOperation::Get {
+                contract_id: *warm.key().id(),
+                return_contract_code: false,
+                subscribe: false,
+            },
+        )
+    };
+    let mut operations = vec![ScheduledOperation::new(
+        NodeLabel::gateway(NETWORK, 0),
+        SimOperation::Put {
+            contract: warm.clone(),
+            state: vec![7u8; 64],
+            subscribe: false,
+        },
+    )];
+    operations.extend((0..40).map(|_| filler()));
+    let mut gets_due: Vec<(usize, usize)> = Vec::new();
+    let (mut next_put, mut slot) = (0usize, 0usize);
+    while next_put < PUTS || !gets_due.is_empty() {
+        if let Some(pos) = gets_due.iter().position(|(due, _)| *due <= slot) {
+            let (_, i) = gets_due.remove(pos);
+            operations.push(ScheduledOperation::new(
+                NodeLabel::node(NETWORK, ORIGINS + 1 + i % (NODES - ORIGINS)),
+                SimOperation::Get {
+                    contract_id: *contracts[i].key().id(),
+                    return_contract_code: true,
+                    subscribe: false,
+                },
+            ));
+        } else if next_put < PUTS && slot % PUT_EVERY_SLOTS == 0 {
+            let mut state = vec![(next_put % 251) as u8; STATE_LEN];
+            state[..8].copy_from_slice(&(next_put as u64).to_le_bytes());
+            operations.push(ScheduledOperation::new(
+                origin_of(next_put),
+                SimOperation::Put {
+                    contract: contracts[next_put].clone(),
+                    state,
+                    subscribe: false,
+                },
+            ));
+            gets_due.push((slot + GET_AFTER_SLOTS, next_put));
+            next_put += 1;
+        } else {
+            operations.push(filler());
+        }
+        slot += 1;
+    }
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(900),
+        Duration::from_secs(120),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    // A PUT that never left its origin's operation queue never stored its
+    // state at the origin either.
+    let never_started: Vec<usize> = (0..PUTS)
+        .filter(|&i| {
+            result
+                .node_storages
+                .get(&origin_of(i))
+                .and_then(|storage| storage.get_stored_state(&contracts[i].key()))
+                .is_none()
+        })
+        .collect();
+    let longest = GlobalTestMetrics::longest_event_loop_event();
+    assert!(
+        never_started.is_empty(),
+        "PUTs that never started at their origin: {never_started:?} (longest event-loop event {longest:?})"
+    );
+    assert!(
+        longest < Duration::from_secs(10),
+        "a node's event loop was held for {longest:?} by one event"
+    );
+}
+
+// =============================================================================
+// Client PUT whose first hop is dead after the local store
+// =============================================================================
+
+/// What a dead-first-hop PUT scenario ended with.
+struct DeadFirstHopRun {
+    /// Client PUTs reported to the client as success / failure.
+    successes: u64,
+    failures: u64,
+    /// Labels of the peers (not the originating gateway) holding the contract.
+    remote_hosts: Vec<freenet::dev_tool::NodeLabel>,
+    /// The scripted crash actually blocked traffic.
+    crash_packets_dropped: u64,
+    /// Attempts the client PUT driver saw end known-undelivered (dispatch
+    /// failure or first-hop disconnect): proves the dead-first-hop path ran,
+    /// not merely that packets were dropped.
+    undelivered_attempts: u64,
+    /// Times the client PUT moved on to another candidate after a failed
+    /// attempt. Non-zero only if the first hop failed, whatever the failure kind.
+    retry_advances: u64,
+}
+
+/// Gateway + two peers, streaming-size state. The listed peers are crashed
+/// (silently, as `CrashNode` does) before the gateway's client PUT, so
+/// whichever peer the PUT picks as its first hop is dead. The gateway stores
+/// locally first, then forwards; the dead hop's connection is later pruned
+/// (`PeerDisconnected`, which beats the 240 s stream-stall watchdog).
+fn run_dead_first_hop_put(
+    network: &'static str,
+    seed: u64,
+    crash_node_numbers: &[usize],
+    streaming: bool,
+) -> DeadFirstHopRun {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+
+    setup_deterministic_state(seed);
+    let rt = create_runtime();
+    let gateway = NodeLabel::gateway(network, 0);
+    let contract = SimOperation::create_test_contract(0x44);
+    let contract_key = contract.key();
+    // Above the 64 KiB production streaming threshold: the shape of a River
+    // room (contract code + state), which is the live-network case.
+    let state = if streaming {
+        SimOperation::create_large_state(96 * 1024, 0x44)
+    } else {
+        SimOperation::create_large_state(2 * 1024, 0x44)
+    };
+
+    let mut sim = rt.block_on(async { SimNetwork::new(network, 1, 2, 7, 3, 10, 2, seed).await });
+    if streaming {
+        sim.with_streaming_threshold(64 * 1024);
+    }
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+    let mut operations: Vec<ScheduledOperation> = crash_node_numbers
+        .iter()
+        .map(|n| ScheduledOperation::new(NodeLabel::node(network, *n), SimOperation::CrashNode))
+        .collect();
+    operations.push(ScheduledOperation::new(
+        gateway.clone(),
+        SimOperation::Put {
+            contract,
+            state,
+            subscribe: false,
+        },
+    ));
+
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(1500),
+        Duration::from_secs(600),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "dead-first-hop sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let remote_hosts = result
+        .captured_node_labels()
+        .into_iter()
+        .filter(|l| *l != gateway && result.is_node_hosting(l, &contract_key))
+        .collect();
+    DeadFirstHopRun {
+        successes: GlobalTestMetrics::client_put_successes(),
+        failures: GlobalTestMetrics::client_put_failures(),
+        remote_hosts,
+        crash_packets_dropped: result.crash_packets_dropped(),
+        undelivered_attempts: GlobalTestMetrics::put_undelivered_attempts(),
+        retry_advances: GlobalTestMetrics::put_retry_advances(),
+    }
+}
+
+/// The first hop is dead, so the forward never leaves the node. The
+/// PUT must be retried to the other peer and the contract must reach it.
+/// Red before the fix: this streaming test (disconnect hook, raised advancement
+/// cap).
+///
+/// Run twice, crashing each peer in turn: whichever one the PUT picks first is
+/// dead in exactly one of the runs, so the dead-first-hop case is exercised
+/// without depending on ring geometry. Before the fix the dead-first-hop run
+/// reported success (#5458) while the contract never left the gateway.
+#[test_log::test]
+fn test_put_dead_first_hop_is_retried_to_another_peer() {
+    dead_first_hop_is_retried("put-dead-first-hop-retry", 0x5E4_0000_0001);
+}
+
+/// Same, for a payload under the streaming threshold (a plain `Request`
+/// forward). Red before the fix: reverting the first-pick exclusion of a
+/// timed-out hop (`RetryDriver::on_attempt_timed_out`) re-picks the dead hop. A dead hop here is not seen as a disconnect first: the attempt
+/// times out (ambiguous), and the timed-out hop is excluded from the next
+/// attempt's first pick (`RetryDriver::on_attempt_timed_out`), so the retry
+/// reaches the surviving peer and the contract is held there (before, the
+/// retry re-picked the dead hop and the contract reached no peer). Seeds are
+/// fixed so that the dead peer is the first hop in both runs (a different seed moves the ring locations and can leave the dead
+/// peer off the path, which would make the test vacuous); `advances` proves it.
+#[test_log::test]
+fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
+    let network = "put-dead-first-hop-retry-ns";
+    let seed = 0x5E4_0000_0101;
+    for (idx, (crashed, survivor)) in [(2usize, 1usize), (1, 2)].into_iter().enumerate() {
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false);
+        assert!(
+            run.crash_packets_dropped > 0,
+            "premise: the crash blocked traffic (crashed node {crashed})"
+        );
+        assert!(
+            run.retry_advances > 0,
+            "premise: node {crashed} was the first hop, so the PUT must have failed an \
+             attempt on it and advanced (seed {})",
+            seed + idx as u64
+        );
+        let survivor_label = freenet::dev_tool::NodeLabel::node(network, survivor);
+        assert!(
+            run.remote_hosts.contains(&survivor_label),
+            "node {crashed} is dead, so the PUT must be retried to node {survivor} and \
+             the contract must reach it; remote hosts: {:?} (client saw {} success, {} failure)",
+            run.remote_hosts,
+            run.successes,
+            run.failures
+        );
+        // The dead peer is the first hop because it is closest to the key, so
+        // the survivor (which now holds the contract) forwards onward to that
+        // same dead peer. Its forward times out or fails, and because it
+        // already stored the contract it must answer as the storer rather than
+        // bubble the lost forward upstream as an error.
+        assert_eq!(
+            (run.successes, run.failures),
+            (1, 0),
+            "the survivor stored the contract, so a lost forward to the dead node \
+             {crashed} must still be reported to the client as success"
+        );
+    }
+}
+
+fn dead_first_hop_is_retried(network: &'static str, seed: u64) {
+    let mut undelivered = 0;
+    for (idx, (crashed, survivor)) in [(1usize, 2usize), (2, 1)].into_iter().enumerate() {
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], true);
+        undelivered += run.undelivered_attempts;
+        assert!(
+            run.crash_packets_dropped > 0,
+            "premise: the crash blocked traffic (crashed node {crashed})"
+        );
+        let survivor_label = freenet::dev_tool::NodeLabel::node(network, survivor);
+        assert!(
+            run.remote_hosts.contains(&survivor_label),
+            "node {crashed} is dead, so the PUT must be retried to node {survivor} and \
+             the contract must reach it; remote hosts: {:?} (client saw {} success, {} failure)",
+            run.remote_hosts,
+            run.successes,
+            run.failures
+        );
+        assert_eq!(
+            (run.successes, run.failures),
+            (1, 0),
+            "once the retry lands, the client is told success (crashed node {crashed})"
+        );
+    }
+    assert!(
+        undelivered > 0,
+        "premise: in one of the two runs the first hop was the dead one, so an \
+         undelivered attempt must have been seen and retried"
+    );
+}
+
+/// No peer can be reached. The contract is stored locally and goes nowhere, so
+/// the client must be told the PUT failed, not that it succeeded. Red before
+/// the fix: the streaming test (it reported the #5458 local success).
+#[test_log::test]
+fn test_put_no_reachable_peer_reports_failure_not_success() {
+    no_reachable_peer_fails("put-no-reachable-peer", 0x5E4_0000_0010, true);
+}
+
+/// Non-regression guard, NOT a red-before test: a non-streaming PUT that
+/// exhausts every peer was already an error on main (the #5458 local success is
+/// streaming-only). It keeps that from widening.
+#[test_log::test]
+fn test_put_no_reachable_peer_reports_failure_not_success_non_streaming() {
+    no_reachable_peer_fails("put-no-reachable-peer-ns", 0x5E4_0000_0110, false);
+}
+
+fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool) {
+    let run = run_dead_first_hop_put(network, seed, &[1, 2], streaming);
+    assert!(
+        run.crash_packets_dropped > 0,
+        "premise: the crashes blocked traffic"
+    );
+    if streaming {
+        assert!(
+            run.undelivered_attempts > 0,
+            "premise: an attempt was seen to end undelivered, not just packets dropped"
+        );
+    } else {
+        // A non-streaming attempt on a dead peer times out (ambiguous) and the
+        // retry goes to the other dead peer, which times out too, so no attempt
+        // is seen as undelivered; the PUT must still fail.
+        assert!(
+            run.retry_advances > 0,
+            "premise: the first attempt failed and the PUT advanced to the other peer"
+        );
+    }
+    assert!(
+        run.remote_hosts.is_empty(),
+        "premise: every peer is dead, so none can hold the contract: {:?}",
+        run.remote_hosts
+    );
+    assert_eq!(
+        (run.successes, run.failures),
+        (0, 1),
+        "the contract never left the originator; the client must see a failure, not success"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PUT stops only when no connected peer is strictly closer to the key
+// (hosting invariant 4; the gw1 live repro).
+// ---------------------------------------------------------------------------
+
+/// What a streamed-PUT run left behind.
+struct PutStopRun {
+    /// Ring distance from the key of each node hosting it, nearest first.
+    host_distances: Vec<f64>,
+    /// Ring distance of the nearest-to-key node in the network.
+    nearest_node_distance: f64,
+}
+
+/// A 1.2 MB PUT from the node farthest from the key. With
+/// `cost_window = Some(w)` the router's cost pick for every PUT hop is forced
+/// to the farthest of the `w` geometrically closest candidates, which stands in
+/// for a router whose learned cost prefers a peer that is not the closest to
+/// the key. No GETs are issued: a GET caches copies along its path, which
+/// would hide where the PUT stopped.
+fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
+    use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
+    const NUM_NODES: usize = 24;
+    const STATE_LEN: usize = 1_200_000;
+
+    setup_deterministic_state(seed);
+    let network = format!("put-stop-{seed:x}");
+    let contract = SimOperation::create_test_contract(0xC3);
+    let contract_key = contract.key();
+    let key_loc = Location::from(&contract_key).as_f64();
+    let state = SimOperation::create_large_state(STATE_LEN, 0x5A);
+
+    let wrap = |x: f64| x.rem_euclid(1.0);
+    let node_locations: Vec<f64> = (0..NUM_NODES)
+        .map(|i| wrap(key_loc + (i as f64 + 0.5) / NUM_NODES as f64))
+        .collect();
+
+    let _hook = cost_window.map(freenet::dev_tool::PutCostPickGuard::farthest_of_closest);
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new_with_node_locations(
+            &network,
+            1,
+            NUM_NODES,
+            10,
+            7,
+            6,
+            3,
+            seed,
+            &node_locations,
+        )
+        .await
+    });
+    sim.disable_placement_migration();
+    sim.with_streaming_threshold(64 * 1024);
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+    let locs = sim.get_peer_locations();
+    let ranked = nodes_by_distance_to_key(&locs, NUM_NODES, key_loc);
+    let ring_dist = |a: f64| {
+        let d = (a - key_loc).abs();
+        d.min(1.0 - d)
+    };
+    let origin = NodeLabel::node(&network, ranked[NUM_NODES - 1]);
+    let operations = vec![ScheduledOperation::new(
+        origin,
+        SimOperation::Put {
+            contract: contract.clone(),
+            state,
+            subscribe: false,
+        },
+    )];
+
+    let result = sim.run_controlled_simulation(
+        seed,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(120),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "seed={seed:x}: sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let mut host_distances: Vec<f64> = (1..=NUM_NODES)
+        .filter(|n| result.is_node_hosting(&NodeLabel::node(&network, *n), &contract_key))
+        .map(|n| ring_dist(locs[n]))
+        .collect();
+    host_distances.sort_by(f64::total_cmp);
+    PutStopRun {
+        host_distances,
+        nearest_node_distance: ring_dist(locs[ranked[0]]),
+    }
+}
+
+/// A streamed PUT whose router cost pick is farther from the key than the hop
+/// it is at, while a strictly closer peer is connected, must continue to a
+/// closer peer until none is closer, so a copy lands at the nearest-to-key
+/// node. The old rule tested the cost-ranked pick, stopped at the first
+/// descended hop and left the copy far from the key (red on main: hosts only
+/// at 0.104 and 0.479, nearest node 0.021). The control run, with the router's
+/// pick left alone, reaches the nearest node, so the forced cost pick is what
+/// the assertion tests.
+///
+/// Far GETs finding the copy is deliberately not asserted here: on main a far
+/// GET also succeeds (the PUT origin and first hop still hold copies, and a GET
+/// caches along its path), so such an assertion does not discriminate.
+#[test_log::test]
+fn test_streamed_put_continues_while_a_closer_peer_exists() {
+    let seed = 0x6D57_0001_u64;
+    let reaches_nearest = |run: &PutStopRun| {
+        run.host_distances
+            .first()
+            // Two nodes can sit at the same distance on either side of the key.
+            .is_some_and(|d| (d - run.nearest_node_distance).abs() < 1e-3)
+    };
+
+    let control = run_put_stop_sim(seed, None);
+    assert!(
+        reaches_nearest(&control),
+        "control: with no forced cost pick the PUT must reach the nearest node (hosts {:?}, \
+         nearest node {:.4}); the scenario no longer isolates the stop rule",
+        control.host_distances,
+        control.nearest_node_distance
+    );
+
+    let forced = run_put_stop_sim(seed, Some(3));
+    eprintln!(
+        "seed={seed:x}: PUT hosts at {:?} (nearest node {:.4})",
+        forced.host_distances, forced.nearest_node_distance
+    );
+    assert!(
+        reaches_nearest(&forced),
+        "seed={seed:x}: the PUT stopped with a closer peer connected: hosts {:?}, nearest node {:.4}",
+        forced.host_distances,
+        forced.nearest_node_distance
     );
 }

@@ -124,6 +124,7 @@ impl<ER> Builder<ER> {
             &self.config,
             op_manager.clone(),
             self.event_register.clone(),
+            &task_monitor,
         )
         .await?;
 
@@ -268,6 +269,7 @@ impl<ER> Builder<ER> {
             &self.config,
             op_manager.clone(),
             self.event_register.clone(),
+            &task_monitor,
         )
         .await?;
 
@@ -411,6 +413,7 @@ impl<ER> Builder<ER> {
             &self.config,
             op_manager.clone(),
             self.event_register.clone(),
+            &task_monitor,
         )
         .await?;
 
@@ -493,6 +496,7 @@ async fn append_contracts(
                 state,
                 related_contracts: RelatedContracts::default(),
                 contract: Some(contract),
+                origin: crate::contract::PutOrigin::LocalClient,
             })
             .await?;
         tracing::debug!(

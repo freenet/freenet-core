@@ -211,7 +211,8 @@ State lives in `/var/lib/freenet` (mode 0700, since the config directory holds
 the node's keys), which is also the `freenet` user's home. The default package
 is the flake's own, built with the pinned toolchain, not `pkgs.freenet-node`
 from the overlay. `nix build .#checks.x86_64-linux.nixos-module` boots a VM
-running the module (`nix/module-test.nix`).
+running the module (`nix/module-test.nix`). It needs KVM (`/dev/kvm` writable
+by the build user).
 
 ## Running it under systemd on NixOS
 
@@ -352,8 +353,8 @@ A packager working from a source tarball can supply the provenance that
 
 | Variable | Value | Effect |
 |---|---|---|
-| `FREENET_GIT_COMMIT_HASH` | up to 40 hex characters, or **empty** | Reported by `freenet --version`. Empty means "no override": build.rs probes `git`, and reports `unknown` if there is none. A non-hex value **fails the build** — never pass a placeholder like `unknown`. |
-| `FREENET_GIT_IS_DIRTY` | `1`/`true`, `0`/`false`, or empty | Empty means "no override" (probe `git`). Anything else fails the build. |
+| `FREENET_GIT_COMMIT_HASH` | up to 40 hex characters, or **empty** | Reported by `freenet --version`. Empty means "no override": a source with a `.cargo_vcs_info.json` (a crates.io package) takes its commit from that file; otherwise build.rs probes `git`, and reports `unknown` if neither has it. A non-hex value **fails the build** — never pass a placeholder like `unknown`. |
+| `FREENET_GIT_IS_DIRTY` | `1`/`true`, `0`/`false`, or empty | Empty means "no override": a source with a `.cargo_vcs_info.json` takes the dirty flag from it, otherwise build.rs probes `git`. With neither, the build reports clean, so the `git_dirty=false` in telemetry is then a default, not an observation. Anything else fails the build. |
 | `SOURCE_DATE_EPOCH` | seconds since the epoch, or **empty** | Fixes `BUILD_TIMESTAMP`. Empty means "no override": build.rs uses the current time. A non-numeric value **fails the build**. |
 
 `FREENET_GIT_IS_DIRTY` is **the third way to disable auto-update**, alongside a
@@ -397,9 +398,12 @@ via `rust-overlay`, not from nixpkgs, so `cargo fmt` and
 
 ## CI
 
-`.github/workflows/nix.yml` builds both outputs and checks the devShell. It is
-path-filtered to the nix files and is **not a required check** — see the note in
-the workflow for why, and for who is expected to watch it.
+`.github/workflows/nix.yml` builds both outputs and checks the devShell. The
+NixOS module VM test runs in a separate job on a GitHub-hosted runner, because
+it needs KVM and the ubicloud runners do not reliably provide it (#6024). The
+workflow is path-filtered to the nix files and neither job is a **required
+check**; the note at the top of the workflow says why, and who is expected to
+watch it.
 
 `scripts/nix-node-wrapper_test.sh` drives `nix/freenet-node.sh` against a fake
 `freenet` and asserts, by execution:

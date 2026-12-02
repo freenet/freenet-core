@@ -31,6 +31,11 @@ stalling the entire event loop. This has caused 6+ production deadlocks:
   offline (#3959). #3960 replaced it with `tokio::sync::mpsc` so
   `try_send` is guaranteed non-blocking. #3961 closed the remaining
   `.send().await` site on the listener path (`send_nat_traversal`).
+  `new_connection_notifier` in `UdpPacketsListener::listen` also uses
+  non-blocking `try_reserve()` (with capacity 64, matching `NATIVE_JOIN_HANDOFF`)
+  before `complete_gateway_handshake`, calling `fail_gateway_handshake` on
+  `Full` or `Closed` so a slow inbound acceptor cannot stall the UDP/QUIC
+  listener loop.
   The recv-loop forwarding from `PeerConnection::recv` into the
   per-stream `inbound_streams` channel was investigated and *kept* as
   `.send().await`: the receiver there is the freenet-spawned
@@ -56,7 +61,9 @@ stalling the entire event loop. This has caused 6+ production deadlocks:
   `tokio::time::timeout(500ms, peer_connection.sender.reserve())` so
   ownership of `completion_tx` is retained on the timeout path,
   releasing the broadcast queue's permit immediately instead of
-  waiting `STREAM_COMPLETION_TIMEOUT` (120 s). One emission site
+  waiting out the stream completion wait (then a flat 120 s; since
+  #6127 the permit is held for at most `STREAM_PERMIT_HOLD`, 120 s,
+  of a size-scaled wait). One emission site
   (`announce_contract_hosted`) intentionally kept the blocking variant
   because it carries a one-shot transition — see its inline
   `DELIBERATELY blocking` comment for the rationale.
@@ -71,7 +78,8 @@ stalling the entire event loop. This has caused 6+ production deadlocks:
   fan-out that meant every update re-sent full state to every
   subscriber, swamping the event loop. Fixed (#4442) by caching the
   summary on any *delivered* broadcast (delta OR full state): #4235's
-  real-delivery signal (`StreamSendOutcome::Delivered`) makes
+  real-delivery signal (`StreamSendOutcome::Delivered`; `Dropped` and,
+  since #6143, `EgressAbandoned` both mean not delivered) makes
   caching on a full-state delivery safe, so the next broadcast to that
   peer collapses to a small delta. A wrongly-cached summary (e.g. a
   lost stream tail — `Delivered` is sender-side completion, not a
@@ -153,7 +161,7 @@ guards against *new* offenders.
 
 Watched senders (the identifier allowlist): `ev_listener_tx`,
 `bridge_sender`, `handshake_cmd_sender`, `handshake_commands`,
-`events_tx`, `result_router_tx`. It also matches the **wrapper form**
+`events_tx`, `result_router_tx`, `new_connection_notifier`. It also matches the **wrapper form**
 `bridge.send(...).await` (`P2pBridge::send`, which enqueues onto the
 bounded `ev_listener_tx` — the most common way an on-loop caller hits
 the channel). These are the senders that are drained by — or feed — the

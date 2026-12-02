@@ -31,12 +31,50 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 filter = "test(test_evicted_contracts_keep_no_interest_records)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 
+# #6237 merge-budget sims (non_settling_contract_is_bounded_by_merge_budget and
+# its _streaming variant): a 12-node / 2-gateway Turmoil simulation of 300
+# iterations with a quarter of contracts made non-settling, each run alone in a
+# child process. Measured 370s wall-clock for the pair running side by side
+# under nextest on a 2-thread local run (2026-11-18), well past the default
+# 240s cap; they timed out on all three tries in CI run 44433313054 once #6283
+# stopped them crashing early on a shared data directory. No retries: the run
+# is deterministic (fixed seed), so a retry could only hide a regression, and
+# three 600s attempts would use most of the Simulation job's 40 min.
+[[profile.ci.overrides]]
+filter = "test(/non_settling_contract_is_bounded_by_merge_budget/)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
+
 # #5814 degree-creep model: two arms of a 1000-peer topology model over 3h of
 # virtual time, on parallel threads. Measured ~55s wall-clock locally; give it
 # headroom on a contended runner.
 [[profile.ci.overrides]]
 filter = "test(lattice_probe_does_not_grow_degree_with_uptime)"
 slow-timeout = { period = "300s", terminate-after = 2 }
+
+# PUT stop rule: two 24-node simulations that each move a 1.2 MB streamed state
+# (about 4 minutes in total locally, so close to the default 240s cap and over it
+# on a slower runner).
+# retries = 0: a deterministic simulation, and three attempts would use most of
+# the Simulation job.
+[[profile.ci.overrides]]
+filter = "test(test_streamed_put_continues_while_a_closer_peer_exists)"
+slow-timeout = { period = "300s", terminate-after = 3 }
+retries = 0
+
+# Mixed-version interop (freenet-ping-app, mixed_version_test.rs). Each test
+# builds one or two Docker NAT networks of old and new binaries and runs PUT,
+# GET, SUBSCRIBE, UPDATE and a large-state transfer across versions; the floor
+# test runs two networks. No retries: an interop failure that passes on a second
+# attempt is a real intermittent break and must stay visible.
+#
+# This must stay ABOVE the package(freenet-ping-app) override below: nextest
+# applies the first matching override for each setting, so placed after it the
+# slow-timeout here would never take effect.
+[[profile.ci.overrides]]
+filter = "test(mixed_version)"
+slow-timeout = { period = "300s", terminate-after = 4 }
+retries = 0
 
 # Ping integration tests have internal timeouts of 360-600s with sequential
 # phases (WS connect retries, ring connection waits, contract operations).
@@ -57,6 +95,29 @@ slow-timeout = { period = "300s", terminate-after = 3 }
 [[profile.ci.overrides]]
 filter = "test(test_fanout_liveness)"
 slow-timeout = { period = "600s", terminate-after = 2 }
+retries = 0
+
+# #6132 same-seed trace test: one 1-gateway / 9-node Turmoil simulation of
+# about 300s virtual time, run five times in one process and compared event
+# by event. Measured 48-53s wall-clock locally for three runs (so about 85s
+# for five), too close to the default 120s period on a contended runner.
+# retries = 0: a retry could turn a determinism regression (one run in two
+# diverging) into a pass, the masking described for test_ping_blocked_peers
+# below.
+[[profile.ci.overrides]]
+filter = "test(test_same_seed_same_trace_in_one_process_past_four_minutes)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
+
+# The same check with QUIC-native connects on (#6509): one 1-gateway / 9-node
+# Turmoil simulation of about 130s virtual time, run thirty times in one
+# process. Measured about 7s a run alone (about 210s in all) and 280-290s
+# with six copies running side by side, past the default 120s period.
+# retries = 0: the regression it guards made about one run in twenty diverge,
+# which a retry would turn into a pass.
+[[profile.ci.overrides]]
+filter = "test(test_same_seed_same_trace_with_native_connects)"
+slow-timeout = { period = "300s", terminate-after = 2 }
 retries = 0
 
 # test_ping_blocked_peers is the canary for the CONNECT promotion-drop bug
@@ -137,6 +198,31 @@ retries = 0
 filter = "test(/link_model::r1_tests::/)"
 retries = 0
 
+# #6138 data ramp, PR CI's two short runs of the real ramp curve (the whole
+# 26 h day runs nightly under nightly_tests). Deterministic direct-runner
+# simulations, so retries = 0: a retry could only turn a real regression into
+# a green run. Measured on nova: 42.5 s alone for the end-of-day run, with
+# test_connection_growth_stall_regression at 143 s in the same run against its
+# 138-147 s on CI (#5176), so nova and the CI runner are about the same speed
+# here; under heavy local load the end-of-day run took 198 s. The five-percent
+# run (3 h of virtual time) took 38.4 s beside the end-of-day run's 46.7 s.
+# Caps leave room for load like that: 360 s each.
+[[profile.ci.overrides]]
+filter = "test(test_quic_data_ramp_recycles_nothing_while_the_share_is_five_percent)"
+slow-timeout = { period = "180s", terminate-after = 2 }
+retries = 0
+
+[[profile.ci.overrides]]
+filter = "test(test_quic_data_ramp_turns_on_every_pair_by_the_end_of_the_day)"
+slow-timeout = { period = "180s", terminate-after = 2 }
+retries = 0
+
+# The emergency-stop run (two 2 h virtual runs): 72 s alone on nova.
+[[profile.ci.overrides]]
+filter = "test(test_quic_data_ramp_stops_against_a_node_on_the_default_off_release)"
+slow-timeout = { period = "180s", terminate-after = 2 }
+retries = 0
+
 [profile.nightly]
 # Nightly tests run longer by design; no retries since failures need investigation.
 retries = 0
@@ -145,3 +231,30 @@ fail-fast = false
 # (test_get_reliability_with_latency: 100 nodes + fault injection).
 # Allow 15 min per period with 2 periods = 30 min hard cap.
 slow-timeout = { period = "900s", terminate-after = 2 }
+
+# Retransmit-cap rows (transport::link_model::storm_tests): real PeerConnection
+# loops on virtual time, each row run twice (retransmits capped and as on
+# main) on the same seed. The receipt-loss row runs 12 connection runs and
+# reads flight until it drains after the idle point (at least 180 s of
+# virtual time each); measured 420 s wall-clock under a load of ~35 on 16
+# cores. The storm rows (16 connections, 60 s, 3 seeds, 2 caps) measured
+# 136 s, the outage row 80 s. They are seeded and on virtual time, so
+# deterministic: a retry cannot pass what failed, and would only triple the
+# runner time of a hang.
+[[profile.ci.overrides]]
+filter = "test(receipt_loss_under_a_cap_matches_or_beats_main) | test(storm_under_a_cap_matches_or_beats_main) | test(an_outage_under_a_cap_matches_or_beats_main)"
+slow-timeout = { period = "600s", terminate-after = 2 }
+retries = 0
+
+# The Windows QUIC crash-loop breaker tests (#6031) drive the real binary
+# through several starts each; a failure is deterministic (an injected panic
+# is counted or it is not), so a retry only repeats the minutes.
+[[profile.ci.overrides]]
+filter = "binary(quic_breaker_windows)"
+retries = 0
+# #6138 the QUIC data ramp over a 26 h virtual day: 772 s alone on nova and
+# 1536 s beside other simulations, against the profile's 1800 s cap. The
+# nightly step runs one test at a time, but give it room.
+[[profile.nightly.overrides]]
+filter = "test(test_quic_data_ramp_turns_on_every_pair_within_a_day)"
+slow-timeout = { period = "1200s", terminate-after = 2 }

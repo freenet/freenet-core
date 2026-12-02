@@ -21,19 +21,71 @@
 //! }
 //! ```
 
+#[cfg(any(test, feature = "testing"))]
 use dashmap::DashMap;
 use std::net::SocketAddr;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
-use crate::tracing::{TransferDirection, TransferEvent};
+use crate::tracing::{TransferDirection, TransferEvent, TransferTransport};
+
+mod quic_data;
+pub use quic_data::QuicDataSnapshot;
+#[cfg(test)]
+pub(crate) use quic_data::STALL_CLOSE_LABELS;
+pub(crate) use quic_data::{
+    AckWaitKind, DarkEnd, PathGateWindow, PathLossWindow, PipeDropCause, QuicDataCounters,
+    SHORT_DROP_LABELS, ShareSource, ShortDropCause, StreamsOpenPeak,
+};
 
 /// Global transport metrics instance.
 ///
 /// All peer connections report to this single instance, which aggregates
 /// metrics for periodic telemetry snapshots.
 pub static TRANSPORT_METRICS: LazyLock<TransportMetrics> = LazyLock::new(TransportMetrics::new);
+
+#[cfg(test)]
+thread_local! {
+    /// Failed transfers recorded on THIS thread, for tests only (#6365).
+    ///
+    /// `TRANSPORT_METRICS.transfers_failed` is shared by every test in the
+    /// process, and any test that drives a real connection's stream task can
+    /// bump it, so an exact before/after delta on it is racy under plain
+    /// `cargo test`. A current-thread test runtime runs `recv()` on the test's
+    /// own thread, so this counter sees that test's increments and no one
+    /// else's.
+    static THREAD_TRANSFERS_FAILED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: failed transfers recorded on the calling thread so far.
+#[cfg(test)]
+pub(crate) fn thread_transfers_failed() -> u64 {
+    THREAD_TRANSFERS_FAILED.with(|c| c.get())
+}
+
+/// Test hook: connection identity decisions since the process started, by
+/// [`ConnIdentity`]. Unlike the period counters, never reset by
+/// `take_snapshot`, so a simulation can read its totals at the end.
+#[cfg(any(test, feature = "testing"))]
+static CONN_IDENTITY_TOTAL: [AtomicU64; ConnIdentity::COUNT] =
+    [const { AtomicU64::new(0) }; ConnIdentity::COUNT];
+
+/// Test hook: [`CONN_IDENTITY_TOTAL`] as `(label, count)` pairs, every kind
+/// included. Process-wide: under plain `cargo test` it also counts other
+/// tests running in the same process.
+#[cfg(any(test, feature = "testing"))]
+pub fn conn_identity_totals() -> Vec<(&'static str, u64)> {
+    ConnIdentity::ALL
+        .iter()
+        .map(|kind| {
+            (
+                kind.label(),
+                CONN_IDENTITY_TOTAL[*kind as usize].load(Ordering::Relaxed),
+            )
+        })
+        .collect()
+}
 
 /// Declares a telemetry label enum with `COUNT`, `ALL` and `label` generated
 /// from the one variant list, so a variant cannot be added without growing the
@@ -70,32 +122,44 @@ macro_rules! labelled_counters {
 }
 
 labelled_counters! {
-    /// A decision about the peer identity (public key) the node records for
-    /// a connection, counted where the node makes it, to measure how often a
-    /// connection's peer identity is set or changed after establishment.
-    /// Exported per period as `conn_identity_<label>`, each key only when its
-    /// count is non-zero. Each `set_*`, `same_*` and `changed_*` kind is one
-    /// per decision on its path; `connect_request_known_addr`, `own_key`,
-    /// `duplicate_key` and `changed_ring_promotion` (which accompanies a
-    /// `changed_connect_peer` on the same ConnectPeer) are counted in
-    /// addition to the kind of the decision they qualify.
+    /// A decision about the peer identity (public key) the node binds to a
+    /// connection, counted where the node makes it. A connection is bound at
+    /// most once and keeps its key until it closes. Exported per period as
+    /// `conn_identity_<label>`, each key only when its count is non-zero.
+    /// Each `set_*`, `same_*` and `changed_*` kind is one per decision on its
+    /// path; `connect_request_known_addr`, `own_key` and `duplicate_key` are
+    /// counted in addition to the kind of the decision they qualify.
     ///
-    /// An inbound connection that matched an expected-inbound registration
-    /// is recorded under the key the connect op dialled
+    /// An outbound connection is bound to the key it was dialled with
+    /// (`set_dialed`). An inbound connection that matched an expected-inbound
+    /// registration is bound to the key the connect op dialled
     /// (`expected_inbound_bound`), or, when the registration carried no key,
     /// starts with none (`expected_inbound_unbound`). Any other inbound
     /// connection starts with no key, so its first key is counted as
     /// `set_connect_peer` or `set_connect_request`, whichever names the peer
-    /// first. A connection is recorded under this node's own key only when a
-    /// dial, a registration, a ConnectRequest or a ConnectPeer names that
+    /// first. Both kinds of inbound match happen on a gateway, and on any
+    /// node that accepts a reconnection from an address it already has a
+    /// session with. A connection is bound to this node's own key only when
+    /// a dial, a registration, a ConnectRequest or a ConnectPeer names that
     /// key, so `own_key` is expected to stay at zero.
+    ///
+    /// `changed_connect_request` and `changed_connect_peer` changed meaning
+    /// when a connection's identity became fixed at establishment: they now
+    /// count a ConnectRequest that closed the connection and a ConnectPeer
+    /// that was refused. Before that change they counted a connection's key
+    /// being replaced or promoted under another key, so their values are not
+    /// comparable across node versions.
     pub(crate) enum ConnIdentity {
-        /// An outbound connection was established and recorded under the key
+        /// An outbound connection was established and bound to the key
         /// it was dialled with.
         SetDialed => "set_dialed",
+        /// A QUIC-native connection was established and bound to the key its
+        /// peer proved in the TLS handshake (`IdentitySource::Proven`).
+        SetProven => "set_proven",
         /// An inbound connection matched an expected-inbound registration and
-        /// was recorded under the key the connect op dialled, which the
-        /// registration carried.
+        /// was bound to the key the connect op dialled, which the
+        /// registration carried. The match is by address only, so this
+        /// binding is a claim (see `claim_held`).
         ExpectedInboundBound => "expected_inbound_bound",
         /// An inbound connection matched an expected-inbound registration
         /// that carried no key, so it starts with none, like an unexpected
@@ -105,12 +169,13 @@ labelled_counters! {
         SetConnectRequest => "set_connect_request",
         /// A ConnectRequest named the key the connection already had.
         SameConnectRequest => "same_connect_request",
-        /// A ConnectRequest named a key other than the one the connection had,
-        /// and the connection's key was replaced with it.
+        /// A ConnectRequest named a key other than the one the connection is
+        /// bound to or waiting for. The connection keeps its key: the request
+        /// is dropped and the connection closed.
         ChangedConnectRequest => "changed_connect_request",
-        /// The ConnectRequest counted by one of the three kinds above gave the
-        /// joiner a known address equal to the connection's remote address,
-        /// rather than an unknown one.
+        /// A ConnectRequest on an open connection gave the joiner a known
+        /// address equal to the connection's remote address, rather than an
+        /// unknown one, whatever the binding outcome.
         ConnectRequestKnownAddr => "connect_request_known_addr",
         /// A ConnectPeer for an existing connection gave the key of a
         /// connection that had none.
@@ -118,31 +183,92 @@ labelled_counters! {
         /// A ConnectPeer for an existing connection named the key it had.
         SameConnectPeer => "same_connect_peer",
         /// A ConnectPeer for an existing connection named a key other than the
-        /// one it had; the connection kept its key.
+        /// one it is bound to or waiting for. The connection keeps its key and
+        /// is not promoted; the connect op is told the connection failed.
         ChangedConnectPeer => "changed_connect_peer",
-        /// A ConnectPeer promoted an existing connection into the ring, and
-        /// the ring took it, under a key other than the one recorded for the
-        /// connection.
+        /// A ConnectPeer promoted a connection under a key other than the one
+        /// recorded for it. No longer recorded: a connection's key is bound
+        /// once and a ConnectPeer naming another is refused
+        /// (`changed_connect_peer`). Kept, always zero, so readers of the
+        /// snapshot that expect the field still parse it.
         ChangedRingPromotion => "changed_ring_promotion",
-        /// A connection was recorded under this node's own key, on any path.
+        /// An attempt to bind a key to a connection (a dial, an
+        /// expected-inbound match or a ConnectRequest) was refused because
+        /// another open connection, heard from within the last 30 s, is bound
+        /// to it. Counted per attempt, so
+        /// a connection whose peer repeats its ConnectRequest counts once per
+        /// request. The claiming connection stays without an identity, with
+        /// the claim kept pending until the holder closes or goes quiet
+        /// (`pending_claim_bound`); a ConnectRequest carrying the claim is
+        /// dropped.
+        ClaimHeld => "claim_held",
+        /// A claim held back by `claim_held` was bound later, on the
+        /// connection that made it, after the connection holding its key
+        /// closed (on its own, or replaced: `quiet_holder_replaced`).
+        PendingClaimBound => "pending_claim_bound",
+        /// A connection bound to a key that a newer connection claimed had not
+        /// been heard from within 30 s, and was closed so the claim could be
+        /// bound. Counted on the closed connection.
+        QuietHolderReplaced => "quiet_holder_replaced",
+        /// A claim held back by `claim_held` had waited more than three
+        /// times the 30 s hold window behind a holder that is still heard
+        /// from. Counted once per claim, on the waiting connection. Two
+        /// sessions with one peer established at the same time can stay
+        /// crossed this way (each side binds the one the other keeps
+        /// waiting). An upper bound on crossed sessions: any claim that
+        /// waits this long behind a live holder is counted, crossed or not.
+        ClaimHeldLong => "claim_held_long",
+        /// A connection was bound to this node's own key, on any path.
         OwnKey => "own_key",
-        /// A key was recorded for a connection while the key-to-address map
-        /// held it for another open connection that still has that key (the
-        /// newer one replaces it in the map).
+        /// A key was bound to a connection while another open connection was
+        /// still bound to it. No longer recorded: a key is bound to one
+        /// connection at a time, and a second one waits (`claim_held`). Kept,
+        /// reading zero, so readers of the snapshot that expect the field
+        /// still parse it; releases before the rule recorded it in the
+        /// hundreds per version, so its drop to zero is also the
+        /// before-and-after comparison for the rule. `changed_ring_promotion`
+        /// is kept, always zero, for the same reason.
         DuplicateKey => "duplicate_key",
         /// Cleanup ran for a connection whose key is mapped to a different
-        /// connection. Counted on transport close, on an explicit drop, on
-        /// the unpromoted-connection sweep and when a new connection at the
-        /// same address replaces the entry; not on the cleanup when the event
-        /// loop shuts down.
+        /// connection. That connection keeps the mapping and the peer's
+        /// state. Counted on transport close, on an explicit drop, on the
+        /// unpromoted-connection sweep and when a new connection at the same
+        /// address replaces the entry; not on the cleanup when the event loop
+        /// shuts down. Not expected to be recorded: a key is bound to one
+        /// connection at a time, and the map points at it.
         TeardownKeyElsewhere => "teardown_key_elsewhere",
-        /// Cleanup, on the same paths, ran for a connection with no recorded
+        /// Cleanup, on the same paths, ran for a connection with no bound
         /// key, so no per-peer cleanup ran for it.
         TeardownUnidentified => "teardown_unidentified",
         /// Cleanup, on the same paths, ran for a connection whose key is not
-        /// mapped to any connection (for example, an earlier cleanup of
-        /// another connection with the same key removed the mapping).
+        /// mapped to any connection. Not expected to be recorded, since the
+        /// map holds every bound key; the cleanup then runs the per-peer
+        /// cleanup unless the key is in the ring at another address.
         TeardownKeyUnmapped => "teardown_key_unmapped",
+        /// A connection was promoted into the ring under a key other than
+        /// the one bound to it, or with no key bound. Its transport is not
+        /// given the key. Not expected to be recorded: a connection is
+        /// promoted only under the key bound to it.
+        PromotionKeyMismatch => "promotion_key_mismatch",
+        /// A connection's transport, holding no peer key, was given the key
+        /// the connection was promoted under (an inbound connection).
+        TransportKeySet => "transport_key_set",
+        /// A connection's transport was given, at promotion, the key it
+        /// already held (the key it dialled).
+        TransportKeySame => "transport_key_same",
+        /// A connection's transport was given, at promotion, a key other
+        /// than the one it holds. It keeps the key it holds. Not expected to
+        /// be recorded.
+        TransportKeyRefused => "transport_key_refused",
+        /// The node handed a promoted connection's peer key to the
+        /// connection's task, to give to its transport (only with a QUIC
+        /// endpoint). Compare with `transport_key_set` + `_same` + `_refused`,
+        /// which the transport counts when it takes the key.
+        TransportKeySent => "transport_key_sent",
+        /// A promoted connection's peer key could not be handed to the
+        /// connection's task within 1 s (its channel stayed full), so its
+        /// transport holds no key from the promotion. Not re-sent.
+        TransportKeyUndelivered => "transport_key_undelivered",
     }
 }
 
@@ -164,6 +290,14 @@ labelled_counters! {
         EvictedIdle => "evicted_idle",
         /// Evicted: past its age limit.
         EvictedAge => "evicted_age",
+        /// A QUIC stream cancelled because its id was already used, on either
+        /// path. Only a faulty peer or a bug sends one.
+        StreamIdOnBothPaths => "stream_id_on_both_paths",
+        /// Neither a refusal nor an eviction, and not a limit being hit: a
+        /// complete stream, of either path, still held past its age limit by a
+        /// consumer that has not let go. Nothing evicts one. Read it as a
+        /// consumer that is slow to take what it was given.
+        CompleteChargePastAge => "complete_charge_past_age",
     }
 }
 
@@ -253,6 +387,10 @@ labelled_counters! {
         SourceFull => "source_full",
         /// Dropped: no QUIC ingress is enabled, or its receiver is gone.
         NoIngress => "no_ingress",
+        /// Dropped: only the queue's reserve for quiet sources was free
+        /// (`demux::QUIC_INGRESS_QUIET_RESERVE`) and this source already had
+        /// `demux::QUIC_INGRESS_QUIET_SOURCE_DATAGRAMS` or more queued.
+        ReserveFull => "reserve_full",
     }
 }
 
@@ -268,8 +406,502 @@ labelled_counters! {
         Downgrade => "downgrade",
         /// The peer proved a key this node does not have on record for it.
         IdentityMismatch => "identity_mismatch",
+        /// This side reset too many sends on the connection
+        /// (`quic::recycle::SEND_ABORT_LIMIT`).
+        SendAbortLimit => "send_abort_limit",
+        /// The peer kept sending but acknowledged none of this side's
+        /// packets for `quic::recycle::ACK_WATCH_WINDOW`.
+        PeerNotAcknowledging => "peer_not_acknowledging",
+        /// A control frame this node cannot read arrived while the path was
+        /// being set up (an unknown version or type).
+        ControlRefused => "control_refused",
+        /// This node's UDP session to the peer ended, so the path went with
+        /// it.
+        SessionEnded => "session_ended",
+        /// A path with no data closed so the next attempt carries the data
+        /// bit that came on while it was up (the ramp). Not a fallback.
+        RecycleForData => "recycle_for_data",
+        /// The peer held more of this node's QUIC buffer budget than it
+        /// allows (its gaps past the cap a second time).
+        OverBudget => "over_budget",
+        /// A native connection's peer sent a `Hello` with a version this node
+        /// cannot talk to.
+        VersionIncompatible => "version_incompatible",
+        /// A native connection's peer sent a malformed or oversized `Hello`.
+        HelloRefused => "hello_refused",
     }
 }
+
+labelled_counters! {
+    /// What a QUIC upgrade negotiation decided, counted by the code making
+    /// the decision (`quic::upgrade::machine::Outcome`, recorded by the
+    /// driver) or, for the last three, where the event is seen. Exported per
+    /// period as `quic_upgrade_<label>`.
+    ///
+    /// Success rate on eligible pairs: `established_as_offerer` over
+    /// `accepted` (attempts the peer accepted, by its Accept or, if that was
+    /// lost, by its connection), reported beside `offered` and
+    /// `declined_uncharged`. Offers repeat every 60 s while a peer
+    /// answers Busy, NotReady or Backoff, so a per-offer rate is not
+    /// meaningful. `accept_sent` and `established` also count the client
+    /// side. Zero while QUIC is off.
+    pub(crate) enum QuicUpgradeOutcome {
+        /// This node sent an Offer.
+        Offered => "offered",
+        /// The peer accepted this node's Offer.
+        Accepted => "accepted",
+        /// This node accepted the peer's Offer.
+        AcceptSent => "accept_sent",
+        /// A path became active on this node's evidence (either role).
+        Established => "established",
+        /// As `established`, for a path this node offered (the server).
+        EstablishedAsOfferer => "established_as_offerer",
+        /// An Offer got no reply in time.
+        NoReply => "no_reply",
+        /// A setup stage ran out of time.
+        Timeout => "timeout",
+        /// The connection failed during setup, or a send of setup failed.
+        HandshakeFailed => "handshake_failed",
+        /// The key proved on the path is not the key on record. Counted on
+        /// both ends: a peer's close with the identity-mismatch code ends
+        /// this node's attempt as `identity_mismatch` too, so a sum across
+        /// the fleet counts one mismatch up to twice.
+        IdentityMismatch => "identity_mismatch",
+        /// Both sides acted as server, or the keys were equal.
+        RoleConflict => "role_conflict",
+        /// The `allow_peer` set was full.
+        AllowSetFull => "allow_set_full",
+        /// The key was already allowed for another address.
+        KeyConflict => "key_conflict",
+        /// A control frame this node cannot read ended the setup.
+        ControlRefused => "control_refused",
+        /// A peer below the version floor was not offered.
+        IneligibleVersion => "ineligible_version",
+        /// The peer declined this node's Offer, by reason.
+        DeclinedDisabled => "declined_disabled",
+        DeclinedBackoff => "declined_backoff",
+        DeclinedBusy => "declined_busy",
+        DeclinedNotReady => "declined_not_ready",
+        /// A reason this node does not know.
+        DeclinedUnknown => "declined_unknown",
+        /// A decline of any reason that the machine did not charge to the
+        /// peer's backoff (Busy, NotReady, Backoff).
+        DeclinedUncharged => "declined_uncharged",
+        /// This node declined the peer's Offer, by reason. Counted when the
+        /// decline passes the rate gate; one the gate holds back is not.
+        DeclineSentDisabled => "decline_sent_disabled",
+        DeclineSentBackoff => "decline_sent_backoff",
+        DeclineSentBusy => "decline_sent_busy",
+        DeclineSentNotReady => "decline_sent_not_ready",
+        /// A peer's upgrade message was dropped because the session's inbox
+        /// was full. A closed inbox (the session is ending) is not counted.
+        InboxOverflow => "inbox_overflow",
+        /// A QUIC connection attempt reached no session, a full or closed
+        /// session inbox, or no attempt waiting for it, and was ignored. It
+        /// counts attempts that reached this node, not dials: a client
+        /// retransmits its Initial, and each one that arrives can count.
+        AttemptUnrouted => "attempt_unrouted",
+        /// A QUIC connection attempt whose source address was not yet
+        /// validated: a Retry was attempted and the attempt did not take the
+        /// waiting slot. The Retry is not known to have been sent; a refused
+        /// send is `quic_send_refused`. An upgrade with no loss counts one.
+        /// Each Initial that arrives unvalidated counts, whoever sent it.
+        AttemptRetried => "attempt_retried",
+        /// A session's driver or a path's pump panicked.
+        TaskPanicked => "task_panicked",
+        /// The peer closed the connection of an attempt that was not yet
+        /// active with a downgrade-class code. After activation the same
+        /// close is `quic_fallback_downgrade_rx`.
+        SetupDowngraded => "setup_downgrade_rx",
+        /// The QUIC endpoint went down under an attempt that was not yet
+        /// active. After activation it is `quic_fallback_endpoint_down`.
+        SetupEndpointDown => "setup_endpoint_down",
+        /// The UDP session ended under an attempt that was not yet active
+        /// (a peer restart or a dropped connection). Together with the
+        /// setup outcomes above it accounts for an `accepted` that never
+        /// reached `established_as_offerer`.
+        SessionEndedSetup => "session_ended_setup",
+        /// The UDP session ended under a path that was active, or one
+        /// waiting out a protocol recheck after it was. Not a `quic_fallback`.
+        SessionEndedActive => "session_ended_active",
+    }
+}
+
+labelled_counters! {
+    /// Why a QUIC path that had been active ended and traffic stayed on UDP,
+    /// as the upgrade machine decided. Exported per period as
+    /// `quic_fallback_<label>`. An attempt that ended before it was active is
+    /// not here; see `quic_upgrade_*`. The UDP session ending under a path is
+    /// `quic_upgrade_session_ended_active`.
+    /// A close this node sent reaches the machine as a lost connection; it is
+    /// counted by the reason the closer recorded (`liveness_tx`, `closed_tx`),
+    /// and its code by `quic_close_sent_*`; the codes sent
+    /// by the peer are `downgrade_rx`, with the raw code in
+    /// `quic_close_received_*`. A key mismatch is
+    /// `quic_upgrade_identity_mismatch`.
+    pub(crate) enum QuicFallback {
+        /// The path timed out idle.
+        Idle => "idle",
+        /// The connection was lost or reset, or a send on it failed.
+        Reset => "reset",
+        /// A QUIC protocol error ended it.
+        Protocol => "protocol",
+        /// The peer closed it with a downgrade-class code.
+        DowngradeReceived => "downgrade_rx",
+        /// The QUIC endpoint went down.
+        EndpointDown => "endpoint_down",
+        /// The peer closed it with `session_ended`: its UDP session to this
+        /// node ended (it pruned the connection or restarted). Peer churn,
+        /// not a QUIC failure. A peer on a release before the code sends
+        /// `downgrade` in the same case, which counts as `downgrade_rx`.
+        SessionEndedReceived => "session_ended_rx",
+        /// The peer closed it with `over_budget`: this node held more of the
+        /// peer's QUIC buffer budget than it allows. A peer on a release
+        /// before the code does not send it.
+        OverBudgetReceived => "over_budget_rx",
+        /// This node closed it because the peer stopped making progress on
+        /// it: an acknowledgement-watch rule (`quic_stall_close_<stall>`
+        /// says which) or the stalled-sends count. Counted as `reset` by
+        /// releases before the label.
+        LivenessClosed => "liveness_tx",
+        /// This node closed it for another recorded reason: too many reset
+        /// sends, the peer over its buffer budget, refused data, or a
+        /// panicked receive task. Counted as `reset` by releases before the
+        /// label.
+        LocallyClosed => "closed_tx",
+    }
+}
+
+labelled_counters! {
+    /// How long an active QUIC path lasted when it ended. Exported per period
+    /// as `quic_path_age_at_close_<label>`.
+    pub(crate) enum QuicPathAge {
+        /// Under 1 minute.
+        Lt1M => "lt_1m",
+        /// 1 minute to under 10 minutes (`STABLE_PATH`).
+        Lt10M => "lt_10m",
+        /// 10 minutes to under 1 hour.
+        Lt1H => "lt_1h",
+        /// 1 hour to under 1 day.
+        Lt1D => "lt_1d",
+        /// 1 day or more.
+        Ge1D => "ge_1d",
+    }
+}
+
+/// The side a node had in a CONNECT: the joiner dials the acceptors its
+/// request was routed to; the acceptor dials back the joiner it accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeConnectSide {
+    Joiner,
+    Acceptor,
+}
+
+/// The comparison arm of a CONNECT's transport decision (QUIC-NATIVE-CONNECT
+/// 3.2). Only pairs where both ends offered are in an arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectArm {
+    /// Both offered, the offer's `min` was above 0 and the pair's bucket was
+    /// below it: the pair dials native.
+    Treated,
+    /// Both offered and the bucket was at or above `min` (every pair when
+    /// `min` is 0): the pair dials UDP BECAUSE of the slice.
+    Control,
+}
+
+labelled_counters! {
+    /// Outcomes of the CONNECT dials of each [`ConnectArm`], by the side this
+    /// node had, counted once per dial that ended: `attempts` for every one,
+    /// `established` for those that gave a connection. Exported per period as
+    /// `connect_arm_<label>`. A control UDP dial counts only when it was the
+    /// decided transport; the UDP dial that follows a failed native setup (the
+    /// rescue) and one run beside a native dial are in no arm.
+    ///
+    /// Joiner control includes pairs where the acceptor already held a
+    /// transport to the joiner and reused it without dialling (the joiner
+    /// cannot see that), and is a subset of control by the bucket rule; use the
+    /// acceptor's control counters for rates. The acceptor's attempt is counted
+    /// when its dial starts, the joiner's when its dial ends.
+    pub(crate) enum ConnectArmCounter {
+        TreatedAttemptsJoiner => "treated_attempts_joiner",
+        TreatedEstablishedJoiner => "treated_established_joiner",
+        TreatedAttemptsAcceptor => "treated_attempts_acceptor",
+        TreatedEstablishedAcceptor => "treated_established_acceptor",
+        ControlAttemptsJoiner => "control_attempts_joiner",
+        ControlEstablishedJoiner => "control_established_joiner",
+        ControlAttemptsAcceptor => "control_attempts_acceptor",
+        ControlEstablishedAcceptor => "control_established_acceptor",
+    }
+}
+
+impl ConnectArmCounter {
+    /// The counter for a dial of `arm` as `side`: its attempts counter, or
+    /// its established counter.
+    fn of(arm: ConnectArm, side: NativeConnectSide, established: bool) -> Self {
+        use ConnectArmCounter as C;
+        match (arm, side, established) {
+            (ConnectArm::Treated, NativeConnectSide::Joiner, false) => C::TreatedAttemptsJoiner,
+            (ConnectArm::Treated, NativeConnectSide::Joiner, true) => C::TreatedEstablishedJoiner,
+            (ConnectArm::Treated, NativeConnectSide::Acceptor, false) => C::TreatedAttemptsAcceptor,
+            (ConnectArm::Treated, NativeConnectSide::Acceptor, true) => {
+                C::TreatedEstablishedAcceptor
+            }
+            (ConnectArm::Control, NativeConnectSide::Joiner, false) => C::ControlAttemptsJoiner,
+            (ConnectArm::Control, NativeConnectSide::Joiner, true) => C::ControlEstablishedJoiner,
+            (ConnectArm::Control, NativeConnectSide::Acceptor, false) => C::ControlAttemptsAcceptor,
+            (ConnectArm::Control, NativeConnectSide::Acceptor, true) => {
+                C::ControlEstablishedAcceptor
+            }
+        }
+    }
+}
+
+labelled_counters! {
+    /// How a QUIC-native connection setup ended, counted where the setup
+    /// decides it (`QuicUpgrades::setup_native`), one per setup. Exported per
+    /// period as `connect_native_setup_<label>`. Zero until the connect op
+    /// asks for native connections (`connect::native::NATIVE_DIAL_READY`, true
+    /// since A+ step 1).
+    pub(crate) enum NativeSetupOutcome {
+        /// The setup gave a connection, after the Hello exchange.
+        Established => "established",
+        /// Less than `setup::MIN_WINDOW_LEFT` of the window was left.
+        TooLate => "too_late",
+        /// The destination's punch budget was spent.
+        OverBudgetDestination => "over_budget_destination",
+        /// The node's punch budget was spent.
+        OverBudgetNode => "over_budget_node",
+        /// The punch budget's table had no destination it could forget.
+        OverBudgetTable => "over_budget_table",
+        /// The node already ran `QuicPolicy::native_setups_max` setups.
+        SetupsFull => "setups_full",
+        /// A native setup from this address was already waiting.
+        AlreadyWaiting => "already_waiting",
+        /// The QUIC allow-set was full.
+        AllowSetFull => "allow_set_full",
+        /// The address was allowed for another key or kind.
+        KeyConflict => "key_conflict",
+        /// The peer's key cannot be used in a QUIC handshake.
+        UnusableKey => "unusable_key",
+        /// No connection within the window.
+        TimedOut => "timed_out",
+        /// The handshake failed (TLS, the dial, or the connection).
+        HandshakeFailed => "handshake_failed",
+        /// A Hello was refused, by this node or the peer.
+        HelloRefused => "hello_refused",
+        /// The two versions cannot talk to each other.
+        HelloVersion => "hello_version",
+        /// The Hello exchange ran out of time or lost its connection.
+        HelloLost => "hello_lost",
+        /// The node has no QUIC upgrades hub (no endpoint, policy or task
+        /// registrar), so it cannot set one up.
+        Unavailable => "unavailable",
+        /// QUIC-native connections are disabled by local policy (mode,
+        /// breaker, `quic-max-paths = 0`, or endpoint unavailable).
+        Disabled => "disabled",
+        /// Every QUIC path permit (`quic-max-paths`) is held.
+        PathsFull => "paths_full",
+    }
+}
+
+labelled_counters! {
+    /// How a joiner's native join at a gateway marked native went (#5940,
+    /// phase B), counted by the handshake driver. Kept apart from
+    /// [`NativeSetupOutcome`]'s `connect_native_setup_<label>`, which the
+    /// peer-to-peer comparison reads. Exported per period as
+    /// `gateway_native_join_<label>`. Counts only joins to a gateway the
+    /// index marks native (`connect::native::GATEWAY_NATIVE_JOIN_PERCENT` is
+    /// 100); zero while no gateway is marked.
+    pub(crate) enum GatewayNativeJoin {
+        /// The native attempt gave a connection, after the Hello exchange.
+        Established => "established",
+        /// The native attempt gave no connection (the legacy join runs next
+        /// while `breaker::udp_fallback()` is true).
+        Failed => "failed",
+        /// The legacy join after a failed native attempt connected: a join
+        /// that would be lost once there is no legacy join.
+        FallbackConnected => "fallback_connected",
+        /// The legacy join after a failed native attempt failed too.
+        FallbackFailed => "fallback_failed",
+        /// The gateway is marked native, but a recent native failure with it
+        /// sent this join straight to legacy
+        /// (`connect::native::GATEWAY_NATIVE_FAILURE_COOLDOWN`).
+        SkippedCooldown => "skipped_cooldown",
+    }
+}
+
+labelled_counters! {
+    /// How long a joiner's join took, from the start of the native attempt
+    /// to a connection, whichever join gave it (#5940, phase B): a
+    /// fallback's time includes the failed native attempt. ONLY joins that
+    /// tried native first are timed. A join to a marked gateway that went
+    /// straight to UDP (cooldown, outside the slice) is not, so these
+    /// counters have no legacy control arm; compare against the
+    /// [`GatewayNativeJoin`] counts instead (`established`,
+    /// `fallback_connected`, `fallback_failed`, `skipped_cooldown`). Joins
+    /// that gave no connection are not counted. Exported per period as `gateway_native_join_time_<label>`.
+    pub(crate) enum GatewayNativeJoinTime {
+        /// Under 1 second.
+        Lt1S => "lt_1s",
+        /// 1 to under 2 seconds.
+        Lt2S => "lt_2s",
+        /// 2 to under 5 seconds.
+        Lt5S => "lt_5s",
+        /// 5 to under 10 seconds.
+        Lt10S => "lt_10s",
+        /// 10 to under 20 seconds.
+        Lt20S => "lt_20s",
+        /// 20 seconds or more.
+        Ge20S => "ge_20s",
+    }
+}
+
+impl GatewayNativeJoinTime {
+    /// The bucket for a join that took `took`.
+    pub(crate) fn bucket(took: std::time::Duration) -> Self {
+        match took.as_millis() {
+            0..1_000 => Self::Lt1S,
+            1_000..2_000 => Self::Lt2S,
+            2_000..5_000 => Self::Lt5S,
+            5_000..10_000 => Self::Lt10S,
+            10_000..20_000 => Self::Lt20S,
+            _ => Self::Ge20S,
+        }
+    }
+}
+
+labelled_counters! {
+    /// What a gateway's admission of native joins from sources it was not
+    /// told about did (`quic::admission`, #5940 A7b): per datagram from such
+    /// a source, then per connection attempt, then per admitted connection.
+    /// Exported per period as `quic_gateway_admission_<label>`. Zero on a
+    /// node that is not a gateway; on a gateway (admission is on, `admission::GATEWAY_NATIVE_ADMISSION`)
+    /// it counts every unknown source that sends QUIC datagrams, scanners included.
+    pub(crate) enum GatewayAdmission {
+        /// A datagram was queued for the endpoint.
+        Queued => "queued",
+        /// A datagram was dropped: the queue for unknown sources was full.
+        QueueFull => "queue_full",
+        /// A datagram was dropped: a short header.
+        ShortHeader => "short_header",
+        /// A datagram was dropped: shorter than a client Initial.
+        Runt => "runt",
+        /// A datagram was dropped: a QUIC version the endpoint does not speak.
+        UnknownVersion => "unknown_version",
+        /// A datagram was dropped: a long header of a type other than Initial.
+        NotInitial => "not_initial",
+        /// An attempt without a Retry token was answered with a Retry.
+        Retried => "retried",
+        /// An attempt was ignored: its address had one admitted within a second.
+        ThrottledAddress => "throttled_address",
+        /// An attempt was ignored: the node's rate was spent.
+        ThrottledGlobal => "throttled_global",
+        /// An attempt was ignored: the gateway restart join ramp
+        /// (`transport::ramp`) had no slot left this second.
+        ThrottledRamp => "throttled_ramp",
+        /// An attempt was ignored: the allow-set was full.
+        AllowSetFull => "allow_set_full",
+        /// An attempt was admitted: recorded against both limits.
+        Admitted => "admitted",
+        /// An admission was given back before its handshake started (the
+        /// allow-set full, the attempt dropped on a full queue or at
+        /// shutdown); `admitted - refunded` is the admissions used.
+        Refunded => "refunded",
+        /// An admitted attempt was dropped: the queue of joins waiting to
+        /// start was full.
+        JoinQueueFull => "join_queue_full",
+        /// An admitted attempt's handshake failed or timed out.
+        HandshakeFailed => "handshake_failed",
+        /// A handshake completed without a proven client key.
+        Unproven => "unproven",
+        /// The Hello exchange failed.
+        HelloFailed => "hello_failed",
+        /// A joiner connection reached the end of admission and was handed
+        /// to the node as an inbound connection (#5940, phase B).
+        Joined => "joined",
+        /// A joiner connection reached the end of admission, but the node's
+        /// queue of handed-over joins was full (or the node gone), so it was
+        /// closed.
+        HandoffFull => "handoff_full",
+        /// A joiner connection reached the end of admission after its QUIC
+        /// stack was gone (the endpoint died and was rebuilt, or the node is
+        /// stopping), so it was closed. Not a full queue: the rebuilt stack
+        /// hands off its own joins.
+        StackGone => "stack_gone",
+        /// A joiner connection handed to the node sent no ConnectRequest in
+        /// time, so the node closed it.
+        NoConnectRequest => "no_connect_request",
+        /// A join panicked; its task's owner caught it and goes on.
+        JoinPanicked => "join_panicked",
+        /// An attempt was ignored: no room for another joiner inside the
+        /// node's QUIC connection cap (`admission`, `QuicPathPermits`), or
+        /// the cap is not attached yet.
+        JoinerCapFull => "joiner_cap_full",
+        /// A datagram from an admitted, unpromoted joiner was dropped: the
+        /// joiners' share of the ingress queue was full
+        /// (`demux::QUIC_INGRESS_JOINER_DATAGRAMS`).
+        JoinerShareFull => "joiner_share_full",
+    }
+}
+
+labelled_counters! {
+    /// What the Kleinberg connection evaluator did that differs from before
+    /// #6347 (`topology::connection_evaluator`). Exported per period as
+    /// `connect_evaluator_<label>`.
+    pub(crate) enum EvaluatorEvent {
+        /// A candidate was accepted although its own earlier entry, which
+        /// the evaluator no longer compares it with, would have refused it.
+        AcceptedOverOwnEntry => "accepted_over_own_entry",
+        /// The window held more than its cap of candidates and dropped the
+        /// lowest-scoring one.
+        CapEviction => "cap_eviction",
+    }
+}
+
+impl NativeSetupOutcome {
+    /// Whether this end says native does not work on the path to that peer,
+    /// so a UDP connection to the same peer after it is a rescue. A refusal
+    /// by this node's own limits or policy (disabled, path cap, budget, setup
+    /// cap, allow-set, window left, no hub) says nothing about the path, nor
+    /// does a Hello the peer answered: the connection worked.
+    pub(crate) fn says_native_failed_on_path(self) -> bool {
+        match self {
+            Self::TimedOut | Self::HandshakeFailed | Self::HelloLost => true,
+            Self::Established
+            | Self::TooLate
+            | Self::OverBudgetDestination
+            | Self::OverBudgetNode
+            | Self::OverBudgetTable
+            | Self::SetupsFull
+            | Self::AlreadyWaiting
+            | Self::AllowSetFull
+            | Self::KeyConflict
+            | Self::UnusableKey
+            | Self::HelloRefused
+            | Self::HelloVersion
+            | Self::Unavailable
+            | Self::Disabled
+            | Self::PathsFull => false,
+        }
+    }
+}
+
+impl QuicPathAge {
+    /// The bucket for a path that lasted `age`.
+    pub(crate) fn bucket(age: std::time::Duration) -> Self {
+        match age.as_secs() {
+            0..60 => Self::Lt1M,
+            60..600 => Self::Lt10M,
+            600..3600 => Self::Lt1H,
+            3600..86400 => Self::Lt1D,
+            _ => Self::Ge1D,
+        }
+    }
+}
+
+/// Most establish-latency samples kept per period; `quic_establish_samples`
+/// counts all of them.
+const QUIC_ESTABLISH_SAMPLES_MAX: usize = 256;
 
 labelled_counters! {
     /// What took most of a paced stream's gap between fragments, for a gap
@@ -487,7 +1119,7 @@ pub struct TransportMetrics {
     //
     // When the table is full a new entry evicts the least-recently-updated
     // entry (LRU on `last_seen_tick`).
-    per_peer_stats: DashMap<SocketAddr, PeerTransferStats>,
+    per_peer_stats: crate::util::DecisionDashMap<SocketAddr, PeerTransferStats>,
 
     // Monotonically increasing tick stamped onto each per-peer entry on
     // update. Used purely for LRU ordering — no wall-clock semantics, so
@@ -520,11 +1152,14 @@ pub struct TransportMetrics {
     inbound_queue_drops: AtomicU64,
 
     /// QUIC upgrade control messages received (#5940 e1, reset each
-    /// snapshot). Nothing sends them yet, so a non-zero value means a newer
-    /// peer is offering upgrades this node only decodes and ignores.
+    /// snapshot).
     upgrade_control_received: AtomicU64,
     /// Never-reset twin of `upgrade_control_received`.
     cumulative_upgrade_control_received: AtomicU64,
+    /// `Decline` replies `DeclineGate` held back (reset each snapshot).
+    upgrade_decline_suppressed: AtomicU64,
+    /// Never-reset twin of `upgrade_decline_suppressed`.
+    cumulative_upgrade_decline_suppressed: AtomicU64,
 
     /// Packets that would have completed a hole-punch handshake on the
     /// side that answered the remote's intro, dropped because they were not
@@ -538,12 +1173,155 @@ pub struct TransportMetrics {
     conn_identity: [AtomicU32; ConnIdentity::COUNT],
 
     /// Times the QUIC endpoint went down while the node still held it (its
-    /// driver future returned), after which the node runs with QUIC off
-    /// (reset each snapshot). At most one per endpoint.
+    /// driver future returned, or the QUIC socket adapter caught a panic),
+    /// after which the node runs with QUIC off (reset each snapshot). At
+    /// most one per endpoint.
     quic_endpoint_down: AtomicU64,
-    /// QUIC connections this node closed, by [`QuicCloseCode`] (reset each
+    /// QUIC endpoints whose socket adapter caught a panic, at most one per
+    /// endpoint however often the fault repeats; each turns that endpoint
+    /// off, unless the node had already released it (reset each snapshot).
+    /// A panic in a path's receive task is not counted here
+    /// (`receive_task_panicked`), and a panic in quinn's own driver code is
+    /// not caught at all.
+    quic_adapter_panicked: AtomicU64,
+    /// Times the QUIC crash-loop breaker tripped at startup (reset each
+    /// snapshot; at most one per process).
+    quic_breaker_trips: AtomicU64,
+    /// Sends the QUIC socket refused with `WouldBlock`, at the egress cap or
+    /// a full socket buffer (reset each snapshot). A connection waits for
+    /// write readiness before it sends, so this is chiefly a datagram quinn's
+    /// endpoint made on its own (a Retry, a close, a reset): quinn drops it
+    /// without retrying, and the peer's own retransmit is what recovers.
+    quic_send_refused: AtomicU64,
+    /// Whether the crash-loop breaker keeps QUIC off in this process (a
+    /// state, never reset).
+    quic_breaker_suppressed: AtomicBool,
+    /// The QUIC endpoint's state, a [`QuicEndpointState`] as `u8` (a state,
+    /// never reset).
+    quic_endpoint_state: AtomicU8,
+    /// QUIC-native connect offers this node built as joiner, at percent 0
+    /// and above 0 (#5940; reset each snapshot).
+    connect_native_offered_zero: AtomicU64,
+    connect_native_offered_nonzero: AtomicU64,
+    /// QUIC-native decisions this node made as acceptor for a request that
+    /// carried an offer, by decision (reset each snapshot). One per accept: a
+    /// relay accepts a transaction at most once, but a join re-routed to
+    /// several acceptors counts at each of them, so these count decisions,
+    /// not joins.
+    connect_native_decided_native: AtomicU64,
+    connect_native_decided_udp: AtomicU64,
+    /// Responses deciding `Native` this node received as joiner and could not
+    /// use: to a request with no offer or percent 0, or to a real offer when
+    /// it can no longer dial native (reset each snapshot). Each failed that
+    /// attempt.
+    connect_native_decision_without_offer: AtomicU64,
+    connect_native_decision_native_unsupported: AtomicU64,
+    /// `Native` responses dropped unanswered once a CONNECT had refused as
+    /// many acceptors as its acceptor limit (reset each snapshot). Not counted
+    /// as failures above.
+    connect_native_decision_over_cap: AtomicU64,
+    /// Native setups this node did not admit as acceptor, deciding UDP
+    /// instead (`connect::native::NativeSetupAdmission`) (reset each
     /// snapshot).
+    connect_native_admission_refused: AtomicU64,
+    /// Control pairs this node left out of the connect arms as acceptor
+    /// because it had no room for a native setup (reset each snapshot).
+    connect_native_admission_control_dropped: AtomicU64,
+    /// A UDP dial that followed a failed native setup connected, by the side
+    /// this node had in the CONNECT (reset each snapshot).
+    connect_native_rescued_by_udp_joiner: AtomicU64,
+    connect_native_rescued_by_udp_acceptor: AtomicU64,
+    /// A UDP dial that followed ANY failed native setup (a path failure, a
+    /// local refusal, a Hello mismatch) connected, by side: every join a node
+    /// without UDP would lose, which phase D's gate reads (reset each
+    /// snapshot).
+    connect_native_fallback_connected_joiner: AtomicU64,
+    connect_native_fallback_connected_acceptor: AtomicU64,
+    /// A native dial and the UDP dial beside it both connected, UDP first or
+    /// native first; the native connection was kept (reset each snapshot).
+    connect_native_both_dials_connected_udp_first: AtomicU64,
+    connect_native_both_dials_connected_native_first: AtomicU64,
+    /// Survivor-rule decisions, from any source: a native connection swapped
+    /// in for a UDP one to the same peer, or a UDP connection dropped because
+    /// a native one holds the peer (reset each snapshot).
+    connect_native_survivor_swapped: AtomicU64,
+    connect_native_survivor_udp_dropped: AtomicU64,
+    /// Native setups to a proven destination charged to the punch allowance, those
+    /// that found the allowance spent and fell back to the shared budget, and
+    /// those the shared budget then refused (reset each snapshot).
+    connect_native_punch_allowance_used: AtomicU64,
+    connect_native_punch_allowance_exhausted_peer: AtomicU64,
+    connect_native_punch_allowance_exhausted_node: AtomicU64,
+    connect_native_punch_refused_proven: AtomicU64,
+    connect_native_punch_refused_unproven: AtomicU64,
+    /// The last offer this node built: level, percent and whether it was
+    /// ready to dial native (a state, never reset).
+    connect_native_offer_level: AtomicU8,
+    connect_native_offer_percent: AtomicU8,
+    connect_native_offer_ready: AtomicBool,
+    /// QUIC connections this node closed, by [`QuicCloseCode`] (reset each
+    /// snapshot). Counted when the close is queued, and only while it can
+    /// still be sent (not after the endpoint went Down or its socket adapter
+    /// caught a panic); a panic between the count and quinn's transmit can
+    /// still leave a counted close unsent, so this is an upper bound.
     quic_close_sent: [AtomicU64; QuicCloseCode::COUNT],
+    /// QUIC connections the peer (or the transport) ended with an application
+    /// close, by [`QuicCloseCode`]; the last slot is a code this node does
+    /// not know. One per connection, counted where quinn reports the close
+    /// (reset each snapshot).
+    quic_close_received: [AtomicU64; QuicCloseCode::COUNT + 1],
+    /// Upgrade decisions this period, by [`QuicUpgradeOutcome`].
+    quic_upgrade: [AtomicU64; QuicUpgradeOutcome::COUNT],
+    /// Path fallbacks this period, by [`QuicFallback`].
+    quic_fallback: [AtomicU64; QuicFallback::COUNT],
+    /// Fallbacks this period that the UDP session's end followed, by the
+    /// fallback's [`QuicFallback`].
+    quic_churned_fallback: [AtomicU64; QuicFallback::COUNT],
+    /// Fallbacks this period of paths that carried data when they ended, by
+    /// [`QuicFallback`].
+    quic_carried_fallback: [AtomicU64; QuicFallback::COUNT],
+    /// Active paths that ended this period, by [`QuicPathAge`].
+    quic_path_age: [AtomicU64; QuicPathAge::COUNT],
+    /// QUIC-native setups this period, by [`NativeSetupOutcome`].
+    connect_native_setup: [AtomicU64; NativeSetupOutcome::COUNT],
+    /// The same, for the setups of a CONNECT's joiner and of its acceptor
+    /// (the dial's origin). Every setup is in the total (`setup_native`, or
+    /// `Unavailable` in the connection handler), but these are counted when the
+    /// dial's result reaches `connect_outbound`, so they can be below it: a
+    /// setup with another origin (a gateway join) is in the total only, and so
+    /// is one whose dial future was dropped before its result.
+    connect_native_setup_joiner: [AtomicU64; NativeSetupOutcome::COUNT],
+    connect_native_setup_acceptor: [AtomicU64; NativeSetupOutcome::COUNT],
+    /// CONNECT dials by arm and side, by [`ConnectArmCounter`].
+    connect_arm: [AtomicU64; ConnectArmCounter::COUNT],
+    /// Gateway admission of native joins this period, by [`GatewayAdmission`].
+    quic_gateway_admission: [AtomicU64; GatewayAdmission::COUNT],
+    /// Connection evaluator events this period, by [`EvaluatorEvent`].
+    connect_evaluator: [AtomicU64; EvaluatorEvent::COUNT],
+    /// Native gateway joins this period, by [`GatewayNativeJoin`].
+    gateway_native_join: [AtomicU64; GatewayNativeJoin::COUNT],
+    /// Why native gateway joins gave no connection this period, by
+    /// [`NativeSetupOutcome`].
+    gateway_native_join_failure: [AtomicU64; NativeSetupOutcome::COUNT],
+    /// How long joins to gateways marked native took this period, by
+    /// [`GatewayNativeJoinTime`].
+    gateway_native_join_time: [AtomicU64; GatewayNativeJoinTime::COUNT],
+    /// Establish latencies this period in ms (bounded), and how many there
+    /// were.
+    quic_establish_ms: parking_lot::Mutex<Vec<u64>>,
+    quic_establish_samples: AtomicU64,
+    /// Paths with a live attempt that is not active yet (state, never reset).
+    quic_paths_offered_or_dialing: AtomicU64,
+    /// Paths active on this node's evidence (state, never reset).
+    quic_paths_active: AtomicU64,
+    /// The flow-control window every QUIC connection of this node starts
+    /// with, per direction (`quic::config::QuicSettings::window_bytes`, the
+    /// floor): a state set when the endpoint is built, 0 without one. A data
+    /// path's windows then move within the buffer budget
+    /// (`quic_budget_*`, `quic_window_*`).
+    quic_flow_control_window_bytes: AtomicU64,
+    /// What QUIC paths' data sends and receives did (`quic_data`).
+    pub(crate) quic_data: QuicDataCounters,
 
     /// The current snapshot period, starting at 1 and advanced by each
     /// `take_snapshot`. A connection's [`InboundConcurrencyPeak`] from an
@@ -613,6 +1391,17 @@ struct EgressCounters {
     debt_hwm_bytes: AtomicU64,
     /// Unpaced bytes forgiven because the debt reached the debt limit.
     debt_forgiven_bytes: AtomicU64,
+    /// Refusals of a due legacy UDP RTO resend by the node-wide egress cap
+    /// (`EgressCap::admit_retransmit`). Counts refusals, not packets: a
+    /// resend refused at each of several wakes counts once per wake.
+    retransmits_deferred: AtomicU64,
+    /// Legacy UDP RTO resends sent uncapped after being deferred for
+    /// `RETX_DEFER_LIMIT_RTOS` effective RTOs.
+    retransmits_uncapped: AtomicU64,
+    /// Bytes of those resends: what the node sent past the retransmit limits.
+    retransmits_uncapped_bytes: AtomicU64,
+    /// Legacy UDP tail-loss probes skipped because the egress cap had no room for them.
+    probes_skipped: AtomicU64,
 }
 
 /// Period counters for packet loss, retransmission and standalone-ACK
@@ -623,8 +1412,11 @@ struct LossCounters {
     /// call site as `cumulative_packets_sent`).
     packets_sent: AtomicU64,
     /// Retransmissions (RTO resends and TLP probes) successfully handed to
-    /// the socket.
+    /// the socket on legacy UDP established connections.
     packets_retransmitted: AtomicU64,
+    /// On-wire datagram bytes for those legacy UDP retransmissions (QUIC loss
+    /// is exported separately in `quic_lost_bytes`).
+    bytes_retransmitted: AtomicU64,
     /// Packets given up on after `MAX_PACKET_RETRANSMITS` with no ACK.
     packets_abandoned: AtomicU64,
     /// Per-packet RTO expiries (each one triggers a resend).
@@ -687,7 +1479,9 @@ struct NatDetailCounters {
     demux_watched: DashMap<SocketAddr, Vec<DemuxClass>>,
     /// Test-only record of QUIC ingress outcomes, for the remotes a test
     /// registered with `watch_quic_ingress`; same rules as `demux_watched`.
-    #[cfg(test)]
+    /// Also built with the `testing` feature, for the simulation harness's
+    /// endpoint probe (`SimNetwork::probe_quic_endpoints_at`).
+    #[cfg(any(test, feature = "testing"))]
     quic_ingress_watched: DashMap<SocketAddr, Vec<QuicIngressOutcome>>,
     /// Test-only log of dropped stray intros `(remote, kind)` (bounded).
     #[cfg(test)]
@@ -706,10 +1500,19 @@ struct NatDetailCounters {
     /// down (bounded), one per `record_quic_endpoint_down`.
     #[cfg(test)]
     quic_endpoint_down_at: parking_lot::Mutex<std::collections::VecDeque<SocketAddr>>,
+    /// Test-only log of the local addresses of QUIC endpoints whose socket
+    /// adapter caught a panic (bounded), one per
+    /// `record_quic_adapter_panicked`.
+    #[cfg(test)]
+    quic_adapter_panicked_at: parking_lot::Mutex<std::collections::VecDeque<SocketAddr>>,
     /// Test-only log of QUIC closes this node sent, with the remote
     /// (bounded).
     #[cfg(test)]
     quic_close_sent_to: parking_lot::Mutex<std::collections::VecDeque<(SocketAddr, QuicCloseCode)>>,
+    /// Test-only log of QUIC upgrade telemetry events, as `Debug` text with
+    /// the remote (bounded).
+    #[cfg(test)]
+    quic_events: parking_lot::Mutex<std::collections::VecDeque<(SocketAddr, String)>>,
     /// Test-only log of observed-address reporters (bounded).
     #[cfg(test)]
     observed_reporters: parking_lot::Mutex<std::collections::VecDeque<SocketAddr>>,
@@ -842,6 +1645,70 @@ impl ConnRttDistribution {
 
 #[cfg(test)]
 thread_local! {
+    /// Test-only: joiner decision failures recorded on this thread, by
+    /// `JoinerDecisionFailure` discriminant. The global counters are reset by
+    /// any test that takes a snapshot, so a test reads these instead.
+    pub(crate) static NATIVE_DECISION_FAILURES_ON_THIS_THREAD: std::cell::Cell<[u64; 2]> =
+        const { std::cell::Cell::new([0; 2]) };
+
+    /// Test-only: `Native` responses dropped past the per-CONNECT cap on
+    /// this thread, for the same reason.
+    pub(crate) static NATIVE_DECISIONS_OVER_CAP_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// Test-only: QUIC-native offers recorded on this thread, for the same
+    /// reason.
+    pub(crate) static NATIVE_OFFERS_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// Test-only: native setups by side (joiner, acceptor) and
+    /// [`NativeSetupOutcome`] on this thread, for the same reason.
+    pub(crate) static CONNECT_SETUP_BY_SIDE_ON_THIS_THREAD:
+        std::cell::Cell<[[u64; NativeSetupOutcome::COUNT]; 2]> =
+        const { std::cell::Cell::new([[0; NativeSetupOutcome::COUNT]; 2]) };
+
+    /// Test-only: CONNECT dials counted per [`ConnectArmCounter`] on this
+    /// thread, for the same reason.
+    pub(crate) static CONNECT_ARM_ON_THIS_THREAD: std::cell::Cell<[u64; ConnectArmCounter::COUNT]> =
+        const { std::cell::Cell::new([0; ConnectArmCounter::COUNT]) };
+
+    /// Test-only: gateway admission outcomes counted per [`GatewayAdmission`]
+    /// on this thread, so a test reads its own run's outcomes, not other
+    /// tests' in the process-wide counters.
+    pub(crate) static GATEWAY_ADMISSION_ON_THIS_THREAD: std::cell::Cell<[u64; GatewayAdmission::COUNT]> =
+        const { std::cell::Cell::new([0; GatewayAdmission::COUNT]) };
+
+    /// Test-only: control pairs dropped for lack of setup room on this thread.
+    pub(crate) static NATIVE_CONTROL_DROPPED_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// Test-only: native setups not admitted as acceptor on this thread.
+    pub(crate) static NATIVE_ADMISSIONS_REFUSED_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// Test-only: native setups rescued by UDP on this thread, as joiner and
+    /// as acceptor, for the same reason.
+    pub(crate) static NATIVE_RESCUES_ON_THIS_THREAD: std::cell::Cell<[u64; 2]> =
+        const { std::cell::Cell::new([0; 2]) };
+
+    /// Test-only: UDP dials that connected after any failed native setup on
+    /// this thread, as joiner and as acceptor, for the same reason.
+    pub(crate) static NATIVE_FALLBACKS_CONNECTED_ON_THIS_THREAD: std::cell::Cell<[u64; 2]> =
+        const { std::cell::Cell::new([0; 2]) };
+
+    /// Test-only: both dials connected on this thread, [UDP first, native
+    /// first], for the same reason.
+    pub(crate) static BOTH_DIALS_CONNECTED_ON_THIS_THREAD: std::cell::Cell<[u64; 2]> =
+        const { std::cell::Cell::new([0; 2]) };
+
+    /// Test-only: survivor-rule decisions on this thread, [UDP dropped,
+    /// native swapped in], for the same reason.
+    pub(crate) static SURVIVOR_ON_THIS_THREAD: std::cell::Cell<[u64; 2]> =
+        const { std::cell::Cell::new([0; 2]) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Test-only per-address byte totals returned by
     /// [`TransportMetrics::connection_peer_bytes`] in place of the global table.
     pub(crate) static PEER_BYTES_OVERRIDE: std::cell::RefCell<
@@ -912,7 +1779,7 @@ impl TransportMetrics {
             max_rtt_us: AtomicU64::new(0),
             rtt_sum_us: AtomicU64::new(0),
             rtt_samples: AtomicU32::new(0),
-            per_peer_stats: DashMap::new(),
+            per_peer_stats: Default::default(),
             per_peer_tick: AtomicU64::new(0),
             loss: LossCounters::default(),
             nat_detail: NatDetailCounters::default(),
@@ -923,10 +1790,63 @@ impl TransportMetrics {
             inbound_queue_drops: AtomicU64::new(0),
             upgrade_control_received: AtomicU64::new(0),
             cumulative_upgrade_control_received: AtomicU64::new(0),
+            upgrade_decline_suppressed: AtomicU64::new(0),
+            cumulative_upgrade_decline_suppressed: AtomicU64::new(0),
             handshake_unauthenticated_dropped: AtomicU64::new(0),
             conn_identity: Default::default(),
             quic_endpoint_down: AtomicU64::new(0),
+            quic_adapter_panicked: AtomicU64::new(0),
+            quic_breaker_trips: AtomicU64::new(0),
+            quic_send_refused: AtomicU64::new(0),
+            quic_breaker_suppressed: AtomicBool::new(false),
+            quic_endpoint_state: AtomicU8::new(QuicEndpointState::Unknown as u8),
+            connect_native_offered_zero: AtomicU64::new(0),
+            connect_native_offered_nonzero: AtomicU64::new(0),
+            connect_native_decided_native: AtomicU64::new(0),
+            connect_native_decided_udp: AtomicU64::new(0),
+            connect_native_decision_without_offer: AtomicU64::new(0),
+            connect_native_decision_native_unsupported: AtomicU64::new(0),
+            connect_native_decision_over_cap: AtomicU64::new(0),
+            connect_native_admission_refused: AtomicU64::new(0),
+            connect_native_admission_control_dropped: AtomicU64::new(0),
+            connect_native_rescued_by_udp_joiner: AtomicU64::new(0),
+            connect_native_rescued_by_udp_acceptor: AtomicU64::new(0),
+            connect_native_fallback_connected_joiner: AtomicU64::new(0),
+            connect_native_fallback_connected_acceptor: AtomicU64::new(0),
+            connect_native_both_dials_connected_udp_first: AtomicU64::new(0),
+            connect_native_both_dials_connected_native_first: AtomicU64::new(0),
+            connect_native_survivor_swapped: AtomicU64::new(0),
+            connect_native_survivor_udp_dropped: AtomicU64::new(0),
+            connect_native_punch_allowance_used: AtomicU64::new(0),
+            connect_native_punch_allowance_exhausted_peer: AtomicU64::new(0),
+            connect_native_punch_allowance_exhausted_node: AtomicU64::new(0),
+            connect_native_punch_refused_proven: AtomicU64::new(0),
+            connect_native_punch_refused_unproven: AtomicU64::new(0),
+            connect_native_offer_level: AtomicU8::new(0),
+            connect_native_offer_percent: AtomicU8::new(0),
+            connect_native_offer_ready: AtomicBool::new(false),
             quic_close_sent: Default::default(),
+            quic_close_received: Default::default(),
+            quic_upgrade: Default::default(),
+            quic_fallback: Default::default(),
+            quic_churned_fallback: Default::default(),
+            quic_carried_fallback: Default::default(),
+            quic_path_age: Default::default(),
+            connect_native_setup: Default::default(),
+            connect_native_setup_joiner: Default::default(),
+            connect_native_setup_acceptor: Default::default(),
+            connect_arm: Default::default(),
+            quic_gateway_admission: Default::default(),
+            connect_evaluator: Default::default(),
+            gateway_native_join: Default::default(),
+            gateway_native_join_failure: Default::default(),
+            gateway_native_join_time: Default::default(),
+            quic_establish_ms: Default::default(),
+            quic_establish_samples: AtomicU64::new(0),
+            quic_paths_offered_or_dialing: AtomicU64::new(0),
+            quic_paths_active: AtomicU64::new(0),
+            quic_flow_control_window_bytes: AtomicU64::new(0),
+            quic_data: QuicDataCounters::new(),
             inbound_concurrency_epoch: AtomicU64::new(1),
             inbound_concurrency: Default::default(),
             inbound_stream_outcomes: Default::default(),
@@ -951,8 +1871,17 @@ impl TransportMetrics {
         self.loss.tlp_probes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A retransmission (RTO resend or TLP probe) was handed to the socket.
-    pub(crate) fn record_retransmission_sent(&self) {
+    /// A retransmission (RTO resend or TLP probe) of `bytes` on-wire bytes was
+    /// handed to the socket on a legacy UDP established connection.
+    pub(crate) fn record_retransmission_sent(&self, bytes: u64) {
+        // Uses `Ordering::Relaxed` like the other `LossCounters` fields; the
+        // two swaps in `period_extras(true)` (called from `take_snapshot()`)
+        // are independent, so `SnapshotExtras::has_activity()` checks
+        // `bytes_retransmitted` too to ensure a split snapshot never drops
+        // recorded bytes.
+        self.loss
+            .bytes_retransmitted
+            .fetch_add(bytes, Ordering::Relaxed);
         self.loss
             .packets_retransmitted
             .fetch_add(1, Ordering::Relaxed);
@@ -1096,16 +2025,22 @@ impl TransportMetrics {
     /// Test-only: start recording what the demultiplexer's QUIC ingress did
     /// with each QUIC-class datagram from `remote`. Same rules as
     /// [`Self::watch_demux`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn watch_quic_ingress(&self, remote: SocketAddr) {
         self.nat_detail
             .quic_ingress_watched
             .insert(remote, Vec::new());
     }
 
+    /// Test-only: stop recording QUIC ingress outcomes for `remote`.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn unwatch_quic_ingress(&self, remote: SocketAddr) {
+        self.nat_detail.quic_ingress_watched.remove(&remote);
+    }
+
     /// Test-only: the QUIC ingress outcomes recorded, in order, for
     /// datagrams from a `remote` registered with `watch_quic_ingress`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn quic_ingress_from(&self, remote: SocketAddr) -> Vec<QuicIngressOutcome> {
         self.nat_detail
             .quic_ingress_watched
@@ -1115,7 +2050,7 @@ impl TransportMetrics {
     }
 
     /// Test-only: add `outcome` to `remote`'s record if it is watched.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn note_quic_ingress_from(&self, remote: SocketAddr, outcome: QuicIngressOutcome) {
         if let Some(mut watched) = self.nat_detail.quic_ingress_watched.get_mut(&remote) {
             watched.push(outcome);
@@ -1223,11 +2158,19 @@ impl TransportMetrics {
     }
 
     /// A QUIC upgrade control message arrived on an established connection
-    /// and was ignored (#5940 e1). Counted once per distinct packet.
+    /// (#5940 e1). Counted once per distinct packet.
     pub(crate) fn record_upgrade_control_received(&self) {
         self.cumulative_upgrade_control_received
             .fetch_add(1, Ordering::Relaxed);
         self.upgrade_control_received
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `DeclineGate` held back a `Decline` reply to an upgrade offer.
+    pub(crate) fn record_upgrade_decline_suppressed(&self) {
+        self.cumulative_upgrade_decline_suppressed
+            .fetch_add(1, Ordering::Relaxed);
+        self.upgrade_decline_suppressed
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1321,6 +2264,8 @@ impl TransportMetrics {
         #[cfg(not(test))]
         let _ = remote;
         self.conn_identity[kind as usize].fetch_add(1, Ordering::Relaxed);
+        #[cfg(any(test, feature = "testing"))]
+        CONN_IDENTITY_TOTAL[kind as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Test-only: start recording the connection identity decisions for the
@@ -1352,6 +2297,269 @@ impl TransportMetrics {
         #[cfg(not(test))]
         let _ = local;
         self.quic_endpoint_down.fetch_add(1, Ordering::Relaxed);
+        self.set_quic_endpoint_state(QuicEndpointState::Died);
+    }
+
+    /// The socket adapter of the QUIC endpoint bound at `local` caught its
+    /// first panic (`local` is never exported).
+    pub(crate) fn record_quic_adapter_panicked(&self, local: SocketAddr) {
+        #[cfg(test)]
+        push_test_log(&self.nat_detail.quic_adapter_panicked_at, local);
+        #[cfg(not(test))]
+        let _ = local;
+        self.quic_adapter_panicked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test-only: how many times a socket-adapter panic was counted for the
+    /// QUIC endpoint bound at `local`.
+    #[cfg(test)]
+    pub(crate) fn quic_adapter_panicked_at(&self, local: SocketAddr) -> usize {
+        self.nat_detail
+            .quic_adapter_panicked_at
+            .lock()
+            .iter()
+            .filter(|addr| **addr == local)
+            .count()
+    }
+
+    /// The QUIC crash-loop breaker tripped at startup
+    /// (`quic::breaker`).
+    pub(crate) fn record_quic_breaker_trip(&self) {
+        self.quic_breaker_trips.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The QUIC socket refused a send with `WouldBlock`.
+    pub(crate) fn record_quic_send_refused(&self) {
+        self.quic_send_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the crash-loop breaker keeps QUIC off in this process.
+    pub(crate) fn set_quic_breaker_suppressed(&self, suppressed: bool) {
+        self.quic_breaker_suppressed
+            .store(suppressed, Ordering::Relaxed);
+    }
+
+    /// Record the QUIC endpoint's state. [`QuicEndpointState::Died`] is final
+    /// for the process: nothing set after it replaces it, except a rebuilt
+    /// endpoint ([`Self::record_quic_endpoint_rebuilt`]).
+    pub(crate) fn set_quic_endpoint_state(&self, state: QuicEndpointState) {
+        let died = QuicEndpointState::Died as u8;
+        // An `Err` is a death already recorded, which stays.
+        self.quic_endpoint_state
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current != died).then_some(state as u8)
+            })
+            .ok();
+    }
+
+    /// The node built a new QUIC endpoint in place of one that died
+    /// (`quic::rebuild`): the state is `Up` again, replacing `Died`, unless
+    /// the new endpoint already died (`still_up` false): its death is then
+    /// the state.
+    pub(crate) fn record_quic_endpoint_rebuilt(&self, still_up: bool) {
+        if still_up {
+            self.quic_endpoint_state
+                .store(QuicEndpointState::Up as u8, Ordering::Relaxed);
+        }
+    }
+
+    /// The QUIC endpoint's state as last recorded.
+    pub(crate) fn quic_endpoint_state(&self) -> QuicEndpointState {
+        QuicEndpointState::from_u8(self.quic_endpoint_state.load(Ordering::Relaxed))
+    }
+
+    /// The joiner built a connect request carrying `offer`; `ready` is
+    /// whether it could dial native. Also records the offer as the current
+    /// state.
+    pub(crate) fn record_connect_native_offered(
+        &self,
+        offer: crate::operations::connect::native::NativeOffer,
+        ready: bool,
+    ) {
+        let counter = if offer.percent == 0 {
+            &self.connect_native_offered_zero
+        } else {
+            &self.connect_native_offered_nonzero
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.connect_native_offer_level
+            .store(offer.level, Ordering::Relaxed);
+        self.connect_native_offer_percent
+            .store(offer.percent, Ordering::Relaxed);
+        self.connect_native_offer_ready
+            .store(ready, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_OFFERS_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// A UDP dial that followed ANY failed native setup connected: a join a
+    /// node without UDP would lose, whatever the native failure was. Counted
+    /// by the side whose own dial connected; phase D's gate reads the sum of
+    /// both sides (the joiner's dial and the acceptor's can each make the
+    /// connection, and the one that does not make it counts nothing). A
+    /// rescue (below) is the subset after a path failure.
+    pub(crate) fn record_connect_native_fallback_connected(&self, side: NativeConnectSide) {
+        match side {
+            NativeConnectSide::Joiner => &self.connect_native_fallback_connected_joiner,
+            NativeConnectSide::Acceptor => &self.connect_native_fallback_connected_acceptor,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_FALLBACKS_CONNECTED_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[side as usize] += 1;
+            count.set(counts);
+        });
+    }
+
+    /// A UDP dial that followed a native setup that failed ON THE PATH
+    /// connected: a connection that a node without UDP would not have made
+    /// because native does not work on that path (R5).
+    pub(crate) fn record_connect_native_rescued_by_udp(&self, side: NativeConnectSide) {
+        match side {
+            NativeConnectSide::Joiner => &self.connect_native_rescued_by_udp_joiner,
+            NativeConnectSide::Acceptor => &self.connect_native_rescued_by_udp_acceptor,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_RESCUES_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[side as usize] += 1;
+            count.set(counts);
+        });
+    }
+
+    /// A native dial and the UDP dial beside it both connected, UDP first
+    /// (`native_first` false) or native first. The native one was kept.
+    pub(crate) fn record_connect_native_both_dials_connected(&self, native_first: bool) {
+        if native_first {
+            &self.connect_native_both_dials_connected_native_first
+        } else {
+            &self.connect_native_both_dials_connected_udp_first
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        BOTH_DIALS_CONNECTED_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[usize::from(native_first)] += 1;
+            count.set(counts);
+        });
+    }
+
+    /// The survivor rule kept a native connection over a UDP one to the same
+    /// peer: the native one was swapped in for a UDP entry (`swapped`), or
+    /// the UDP connection was dropped.
+    pub(crate) fn record_connect_native_survivor(&self, swapped: bool) {
+        if swapped {
+            &self.connect_native_survivor_swapped
+        } else {
+            &self.connect_native_survivor_udp_dropped
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        SURVIVOR_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[usize::from(swapped)] += 1;
+            count.set(counts);
+        });
+    }
+
+    /// A native setup to a proven destination was charged to the punch
+    /// allowance.
+    pub(crate) fn record_connect_native_punch_allowance_used(&self) {
+        self.connect_native_punch_allowance_used
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A native setup to a proven peer found the punch allowance spent: the
+    /// peer's own (`exhausted_peer`) or the node's, and went to the shared
+    /// budget.
+    pub(crate) fn record_connect_native_punch_allowance_exhausted_peer(&self) {
+        self.connect_native_punch_allowance_exhausted_peer
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// As [`Self::record_connect_native_punch_allowance_exhausted_peer`], for
+    /// the node's allowance.
+    pub(crate) fn record_connect_native_punch_allowance_exhausted_node(&self) {
+        self.connect_native_punch_allowance_exhausted_node
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A native setup was refused by the shared punch budget: `proven` says
+    /// whether the peer had an allowance that was spent.
+    pub(crate) fn record_connect_native_punch_refused(&self, proven: bool) {
+        if proven {
+            &self.connect_native_punch_refused_proven
+        } else {
+            &self.connect_native_punch_refused_unproven
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// This node, as acceptor, left a control pair out of the connect arms:
+    /// it had no room for a native setup, as a treated pair would have been
+    /// refused.
+    pub(crate) fn record_connect_native_control_dropped(&self) {
+        self.connect_native_admission_control_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_CONTROL_DROPPED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// This node did not admit a native setup as acceptor and decided UDP.
+    pub(crate) fn record_connect_native_admission_refused(&self) {
+        self.connect_native_admission_refused
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_ADMISSIONS_REFUSED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// A `Native` response was dropped unanswered: the CONNECT had already
+    /// refused its cap of acceptors.
+    pub(crate) fn record_connect_native_decision_over_cap(&self) {
+        self.connect_native_decision_over_cap
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_DECISIONS_OVER_CAP_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The acceptor decided `decision` for a request that carried an offer.
+    pub(crate) fn record_connect_native_decided(
+        &self,
+        decision: crate::operations::connect::native::NativeDecision,
+    ) {
+        use crate::operations::connect::native::NativeDecision;
+        let counter = match decision {
+            NativeDecision::Native => &self.connect_native_decided_native,
+            // This node never decides a value it does not know; were one to
+            // reach here, it is not `Native`.
+            NativeDecision::Udp | NativeDecision::Unknown(_) => &self.connect_native_decided_udp,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The joiner could not use a response deciding `Native`.
+    pub(crate) fn record_connect_native_decision_failure(
+        &self,
+        failure: crate::operations::connect::native::JoinerDecisionFailure,
+    ) {
+        use crate::operations::connect::native::JoinerDecisionFailure;
+        let counter = match failure {
+            JoinerDecisionFailure::DecisionWithoutOffer => {
+                &self.connect_native_decision_without_offer
+            }
+            JoinerDecisionFailure::NativeUnsupported => {
+                &self.connect_native_decision_native_unsupported
+            }
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_DECISION_FAILURES_ON_THIS_THREAD.with(|counts| {
+            let mut now = counts.get();
+            now[failure as usize] += 1;
+            counts.set(now);
+        });
     }
 
     /// Test-only: how many times the QUIC endpoint bound at `local` went
@@ -1368,6 +2576,141 @@ impl TransportMetrics {
 
     /// This node closed a QUIC connection to `remote` with `code`
     /// (`remote` is never exported).
+    /// A QUIC-native setup ended with `outcome`.
+    ///
+    /// `remote` is the peer's address, kept only in test builds, where
+    /// `quic_events_of(remote)` shows the setups counted for it (as
+    /// `("setup", outcome)`): the A+ pair comparison reads these counts, and
+    /// a gateway join must stay out of them.
+    pub(crate) fn record_connect_native_setup(
+        &self,
+        outcome: NativeSetupOutcome,
+        remote: SocketAddr,
+    ) {
+        #[cfg(test)]
+        self.note_quic_event(remote, ("setup", outcome));
+        #[cfg(not(test))]
+        let _ = remote;
+        self.connect_native_setup[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A native setup of a CONNECT ended with `outcome`, by the side this node
+    /// had. Counted where the dial's result is known, with the side the
+    /// dial's origin names; the total is [`Self::record_connect_native_setup`].
+    pub(crate) fn record_connect_native_setup_by_side(
+        &self,
+        side: NativeConnectSide,
+        outcome: NativeSetupOutcome,
+    ) {
+        let by_outcome = match side {
+            NativeConnectSide::Joiner => &self.connect_native_setup_joiner,
+            NativeConnectSide::Acceptor => &self.connect_native_setup_acceptor,
+        };
+        by_outcome[outcome as usize].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        CONNECT_SETUP_BY_SIDE_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[side as usize][outcome as usize] += 1;
+            count.set(counts);
+        });
+    }
+
+    /// A CONNECT dial of `arm` ended as `side`: one attempt, and one
+    /// established when it gave a connection. Called by the code that holds
+    /// the arm's decision, never by one that infers the arm.
+    pub(crate) fn record_connect_arm(
+        &self,
+        arm: ConnectArm,
+        side: NativeConnectSide,
+        established: bool,
+    ) {
+        self.record_connect_arm_started(arm, side);
+        if established {
+            self.record_connect_arm_established(arm, side);
+        }
+    }
+
+    /// A CONNECT dial of `arm` as `side` started: one attempt. For a dial whose
+    /// start is its decision and whose result may never be seen; the
+    /// established count follows via [`Self::record_connect_arm_established`].
+    pub(crate) fn record_connect_arm_started(&self, arm: ConnectArm, side: NativeConnectSide) {
+        self.count_connect_arm(ConnectArmCounter::of(arm, side, false));
+    }
+
+    /// A CONNECT dial of `arm` as `side` gave a connection.
+    pub(crate) fn record_connect_arm_established(&self, arm: ConnectArm, side: NativeConnectSide) {
+        self.count_connect_arm(ConnectArmCounter::of(arm, side, true));
+    }
+
+    fn count_connect_arm(&self, counter: ConnectArmCounter) {
+        self.connect_arm[counter as usize].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        CONNECT_ARM_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[counter as usize] += 1;
+            count.set(counts);
+        });
+    }
+
+    /// A gateway's admission of a native join did `outcome`.
+    pub(crate) fn record_gateway_admission(&self, outcome: GatewayAdmission) {
+        self.quic_gateway_admission[outcome as usize].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        GATEWAY_ADMISSION_ON_THIS_THREAD.with(|count| {
+            let mut counts = count.get();
+            counts[outcome as usize] += 1;
+            count.set(counts);
+        });
+    }
+
+    /// The connection evaluator did `event`.
+    pub(crate) fn record_connect_evaluator(&self, event: EvaluatorEvent) {
+        self.connect_evaluator[event as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A joiner's native join to the gateway at `remote` did `outcome`
+    /// (`remote` is never exported).
+    pub(crate) fn record_gateway_native_join(
+        &self,
+        outcome: GatewayNativeJoin,
+        remote: SocketAddr,
+    ) {
+        #[cfg(test)]
+        self.note_quic_event(remote, outcome);
+        #[cfg(not(test))]
+        let _ = remote;
+        self.gateway_native_join[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A joiner's native join to the gateway at `remote` gave no connection,
+    /// for `outcome` (`remote` is never exported).
+    pub(crate) fn record_gateway_native_join_failure(
+        &self,
+        outcome: NativeSetupOutcome,
+        remote: SocketAddr,
+    ) {
+        #[cfg(test)]
+        self.note_quic_event(remote, outcome);
+        #[cfg(not(test))]
+        let _ = remote;
+        self.gateway_native_join_failure[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A joiner's join to the gateway at `remote`, marked native, connected
+    /// `took` after its native attempt started (`remote` is never exported).
+    pub(crate) fn record_gateway_native_join_time(
+        &self,
+        took: std::time::Duration,
+        remote: SocketAddr,
+    ) {
+        let bucket = GatewayNativeJoinTime::bucket(took);
+        #[cfg(test)]
+        self.note_quic_event(remote, bucket);
+        #[cfg(not(test))]
+        let _ = remote;
+        self.gateway_native_join_time[bucket as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn record_quic_close_sent(&self, code: QuicCloseCode, remote: SocketAddr) {
         #[cfg(test)]
         push_test_log(&self.nat_detail.quic_close_sent_to, (remote, code));
@@ -1389,11 +2732,167 @@ impl TransportMetrics {
             .collect()
     }
 
+    /// Test-only: log one QUIC upgrade telemetry event of `remote`.
+    #[cfg(test)]
+    fn note_quic_event(&self, remote: SocketAddr, event: impl std::fmt::Debug) {
+        push_test_log(&self.nat_detail.quic_events, (remote, format!("{event:?}")));
+    }
+
+    /// Test-only: the QUIC upgrade telemetry events recorded for `remote`, in
+    /// order, as `Debug` text.
+    #[cfg(test)]
+    pub(crate) fn quic_events_of(&self, remote: SocketAddr) -> Vec<String> {
+        self.nat_detail
+            .quic_events
+            .lock()
+            .iter()
+            .filter(|(addr, _)| *addr == remote)
+            .map(|(_, event)| event.clone())
+            .collect()
+    }
+
+    /// The upgrade machine of the session with `remote` decided `outcome`
+    /// (`remote` is never exported).
+    pub(crate) fn record_quic_upgrade(&self, outcome: QuicUpgradeOutcome, remote: SocketAddr) {
+        #[cfg(test)]
+        self.note_quic_event(remote, outcome);
+        #[cfg(not(test))]
+        let _ = remote;
+        self.quic_upgrade[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A path to `remote` ended, and the upgrade machine named why.
+    pub(crate) fn record_quic_fallback(&self, cause: QuicFallback, remote: SocketAddr) {
+        #[cfg(test)]
+        self.note_quic_event(remote, cause);
+        #[cfg(not(test))]
+        let _ = remote;
+        self.quic_fallback[cause as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The path to `remote` that `record_quic_fallback` counted for `cause`
+    /// carried data when it ended, as the upgrade machine decided.
+    pub(crate) fn record_quic_carried_fallback(&self, cause: QuicFallback, remote: SocketAddr) {
+        #[cfg(test)]
+        self.note_quic_event(remote, ("carrying", cause));
+        #[cfg(not(test))]
+        let _ = remote;
+        self.quic_carried_fallback[cause as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The UDP session to `remote` ended within the upgrade machine's churn
+    /// window of a fallback of `cause`, which `record_quic_fallback` already
+    /// counted.
+    pub(crate) fn record_quic_churned_fallback(&self, cause: QuicFallback, remote: SocketAddr) {
+        #[cfg(test)]
+        self.note_quic_event(remote, ("churned", cause));
+        #[cfg(not(test))]
+        let _ = remote;
+        self.quic_churned_fallback[cause as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// quinn reported a QUIC connection to `remote` closed by the peer's
+    /// application close with raw `code`: counted under its [`QuicCloseCode`],
+    /// or under `unknown_code` when this node has no name for it.
+    pub(crate) fn record_quic_close_received(&self, code: u64, remote: SocketAddr) {
+        let known = QuicCloseCode::from_code(code);
+        #[cfg(test)]
+        self.note_quic_event(remote, ("close_received", known, code));
+        #[cfg(not(test))]
+        let _ = remote;
+        let slot = known.map_or(QuicCloseCode::COUNT, |known| known as usize);
+        self.quic_close_received[slot].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An active path to `remote` ended after `age`.
+    pub(crate) fn record_quic_path_closed(&self, age: std::time::Duration, remote: SocketAddr) {
+        let bucket = QuicPathAge::bucket(age);
+        #[cfg(test)]
+        self.note_quic_event(remote, bucket);
+        #[cfg(not(test))]
+        let _ = remote;
+        self.quic_path_age[bucket as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A path to `remote` went from the Offer (or Accept) to active in `took`.
+    pub(crate) fn record_quic_establish_latency(
+        &self,
+        took: std::time::Duration,
+        remote: SocketAddr,
+    ) {
+        #[cfg(test)]
+        self.note_quic_event(remote, ("establish_ms", took.as_millis()));
+        #[cfg(not(test))]
+        let _ = remote;
+        {
+            let mut samples = self.quic_establish_ms.lock();
+            if samples.len() < QUIC_ESTABLISH_SAMPLES_MAX {
+                samples.push(u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
+            }
+        }
+        self.quic_establish_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A path with `remote` got a live attempt (an Offer under way or a dial).
+    pub(crate) fn quic_path_attempting(&self, remote: SocketAddr) {
+        #[cfg(test)]
+        self.note_quic_event(remote, "path_attempting");
+        #[cfg(not(test))]
+        let _ = remote;
+        self.quic_paths_offered_or_dialing
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The path with `remote` became active.
+    pub(crate) fn quic_path_activated(&self, remote: SocketAddr) {
+        #[cfg(test)]
+        self.note_quic_event(remote, "path_activated");
+        #[cfg(not(test))]
+        let _ = remote;
+        self.quic_paths_offered_or_dialing
+            .fetch_sub(1, Ordering::Relaxed);
+        self.quic_paths_active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The attempt or path with `remote` ended; `was_active` says which gauge
+    /// it leaves.
+    pub(crate) fn quic_path_left(&self, was_active: bool, remote: SocketAddr) {
+        #[cfg(test)]
+        self.note_quic_event(remote, ("path_left", was_active));
+        #[cfg(not(test))]
+        let _ = remote;
+        let gauge = if was_active {
+            &self.quic_paths_active
+        } else {
+            &self.quic_paths_offered_or_dialing
+        };
+        let before = gauge.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(before > 0, "a QUIC path gauge went below zero");
+    }
+
+    /// Paths active on this node's evidence now.
+    pub(crate) fn quic_paths_active(&self) -> u64 {
+        self.quic_paths_active.load(Ordering::Relaxed)
+    }
+
+    /// The QUIC endpoint was built with this flow-control window.
+    pub(crate) fn set_quic_flow_control_window_bytes(&self, window: u64) {
+        self.quic_flow_control_window_bytes
+            .store(window, Ordering::Relaxed);
+    }
+
     /// QUIC upgrade control messages received since process start, never
     /// reset (tests only).
     #[cfg(test)]
     pub(crate) fn cumulative_upgrade_control_received(&self) -> u64 {
         self.cumulative_upgrade_control_received
+            .load(Ordering::Relaxed)
+    }
+
+    /// Never-reset count of `Decline` replies held back (tests only).
+    #[cfg(test)]
+    pub(crate) fn cumulative_upgrade_decline_suppressed(&self) -> u64 {
+        self.cumulative_upgrade_decline_suppressed
             .load(Ordering::Relaxed)
     }
 
@@ -1461,8 +2960,8 @@ impl TransportMetrics {
             })
             .ok();
 
-        // Update cwnd stats. A controller without a bounded window (FixedRate)
-        // reports `None`; recording its effectively-infinite window would make
+        // Update cwnd stats. A controller without a bounded window reports
+        // `None`; recording an effectively-infinite window would make
         // the snapshot's avg/peak/min cwnd a sentinel rather than a value.
         if let Some(final_cwnd) = stats.final_cwnd_bytes {
             self.record_cwnd_sample(final_cwnd);
@@ -1508,6 +3007,8 @@ impl TransportMetrics {
     /// and the bytes it did put on the wire are already counted at the socket
     /// layer by `record_packet_sent`.
     pub fn record_transfer_failed(&self) {
+        #[cfg(test)]
+        THREAD_TRANSFERS_FAILED.with(|c| c.set(c.get() + 1));
         self.cumulative_transfers_failed
             .fetch_add(1, Ordering::Relaxed);
         // Saturating, matching `record_transfer_completed` — a pinned u32::MAX
@@ -1622,6 +3123,29 @@ impl TransportMetrics {
         self.egress
             .debt_forgiven_bytes
             .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Record a legacy UDP retransmit the egress cap deferred.
+    pub(crate) fn record_egress_retransmit_deferred(&self) {
+        self.egress
+            .retransmits_deferred
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a legacy UDP RTO resend of `bytes` sent uncapped after its
+    /// deferral limit.
+    pub(crate) fn record_egress_retransmit_uncapped(&self, bytes: u64) {
+        self.egress
+            .retransmits_uncapped
+            .fetch_add(1, Ordering::Relaxed);
+        self.egress
+            .retransmits_uncapped_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Record a legacy UDP tail-loss probe skipped for want of egress cap.
+    pub(crate) fn record_egress_probe_skipped(&self) {
+        self.egress.probes_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record `n` recent traversal failures the listener forgot early
@@ -1796,6 +3320,29 @@ impl TransportMetrics {
         self.record_per_peer(remote_addr, bytes, |s| &s.bytes_received);
     }
 
+    /// Record authenticated inbound QUIC stream payload bytes of one connection.
+    ///
+    /// QUIC packets are decrypted inside quinn and never reach
+    /// [`Self::record_packet_received`], so without this the download counters
+    /// miss every QUIC byte while [`Self::record_packet_sent`] counts QUIC
+    /// sends at the socket. `bytes` must come from data quinn returned after
+    /// authenticating it (stream reads), never from quinn's `udp_rx`, which
+    /// counts before decryption (#3999). `remote_addr` is `None` for a
+    /// connection that has ended: only the cumulative counter moves, so the
+    /// per-peer table does not regrow an entry for a peer that is gone. Skips
+    /// zero so an idle path does not churn the per-peer LRU. The packet count
+    /// is not moved: quinn exposes no authenticated packet count.
+    pub(crate) fn record_quic_received(&self, remote_addr: Option<SocketAddr>, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.cumulative_bytes_received
+            .fetch_add(bytes, Ordering::Relaxed);
+        if let Some(addr) = remote_addr {
+            self.record_per_peer(addr, bytes, |s| &s.bytes_received);
+        }
+    }
+
     /// Read cumulative bytes downloaded without resetting counters.
     pub fn cumulative_bytes_received(&self) -> u64 {
         self.cumulative_bytes_received.load(Ordering::Relaxed)
@@ -1955,9 +3502,20 @@ impl TransportMetrics {
         // Indexed by position in INBOUND_CONCURRENCY_THRESHOLDS; the const
         // assertion next to that list pins the order these fields assume.
         let concurrency_ge = concurrency.conns_ge;
+        let (establish_p50, establish_p90) = {
+            let mut samples = self.quic_establish_ms.lock();
+            let mut sorted = if reset {
+                std::mem::take(&mut *samples)
+            } else {
+                samples.clone()
+            };
+            sorted.sort_unstable();
+            (percentile(&sorted, 50), percentile(&sorted, 90))
+        };
         SnapshotExtras {
             packets_sent: get64(&l.packets_sent),
             packets_retransmitted: get64(&l.packets_retransmitted),
+            bytes_retransmitted: get64(&l.bytes_retransmitted),
             packets_abandoned: get64(&l.packets_abandoned),
             rto_expiries: get64(&l.rto_expiries),
             tlp_probes: get64(&l.tlp_probes),
@@ -1978,8 +3536,63 @@ impl TransportMetrics {
             inbound_queue_depth_hwm: get32(&self.inbound_queue_depth_hwm),
             inbound_queue_drops: get64(&self.inbound_queue_drops),
             upgrade_control_received: get64(&self.upgrade_control_received),
+            upgrade_decline_suppressed: get64(&self.upgrade_decline_suppressed),
             handshake_unauthenticated_dropped: get64(&self.handshake_unauthenticated_dropped),
             quic_endpoint_down: get64(&self.quic_endpoint_down),
+            quic_adapter_panicked: get64(&self.quic_adapter_panicked),
+            quic_breaker_trips: get64(&self.quic_breaker_trips),
+            quic_send_refused: get64(&self.quic_send_refused),
+            quic_breaker_suppressed: self.quic_breaker_suppressed.load(Ordering::Relaxed),
+            quic_endpoint: self.quic_endpoint_state().label().to_string(),
+            connect_native_offered_zero: get64(&self.connect_native_offered_zero),
+            connect_native_offered_nonzero: get64(&self.connect_native_offered_nonzero),
+            connect_native_decided_native: get64(&self.connect_native_decided_native),
+            connect_native_decided_udp: get64(&self.connect_native_decided_udp),
+            connect_native_decision_without_offer: get64(
+                &self.connect_native_decision_without_offer,
+            ),
+            connect_native_decision_native_unsupported: get64(
+                &self.connect_native_decision_native_unsupported,
+            ),
+            connect_native_decision_over_cap: get64(&self.connect_native_decision_over_cap),
+            connect_native_demotions: 0,
+            connect_native_acceptor_demotions: 0,
+            connect_native_admission_refused: get64(&self.connect_native_admission_refused),
+            connect_native_admission_control_dropped: get64(
+                &self.connect_native_admission_control_dropped,
+            ),
+            connect_native_rescued_by_udp_joiner: get64(&self.connect_native_rescued_by_udp_joiner),
+            connect_native_rescued_by_udp_acceptor: get64(
+                &self.connect_native_rescued_by_udp_acceptor,
+            ),
+            connect_native_fallback_connected_joiner: get64(
+                &self.connect_native_fallback_connected_joiner,
+            ),
+            connect_native_fallback_connected_acceptor: get64(
+                &self.connect_native_fallback_connected_acceptor,
+            ),
+            connect_native_both_dials_connected_udp_first: get64(
+                &self.connect_native_both_dials_connected_udp_first,
+            ),
+            connect_native_both_dials_connected_native_first: get64(
+                &self.connect_native_both_dials_connected_native_first,
+            ),
+            connect_native_survivor_swapped: get64(&self.connect_native_survivor_swapped),
+            connect_native_survivor_udp_dropped: get64(&self.connect_native_survivor_udp_dropped),
+            connect_native_punch_allowance_used: get64(&self.connect_native_punch_allowance_used),
+            connect_native_punch_allowance_exhausted_peer: get64(
+                &self.connect_native_punch_allowance_exhausted_peer,
+            ),
+            connect_native_punch_allowance_exhausted_node: get64(
+                &self.connect_native_punch_allowance_exhausted_node,
+            ),
+            connect_native_punch_refused_proven: get64(&self.connect_native_punch_refused_proven),
+            connect_native_punch_refused_unproven: get64(
+                &self.connect_native_punch_refused_unproven,
+            ),
+            connect_native_offer_level: self.connect_native_offer_level.load(Ordering::Relaxed),
+            connect_native_offer_percent: self.connect_native_offer_percent.load(Ordering::Relaxed),
+            connect_native_offer_ready: self.connect_native_offer_ready.load(Ordering::Relaxed),
             quic_close_sent_node_dropped_peer: get64(
                 &self.quic_close_sent[QuicCloseCode::NodeDroppedPeer as usize],
             ),
@@ -1988,6 +3601,64 @@ impl TransportMetrics {
             ),
             quic_close_sent_identity_mismatch: get64(
                 &self.quic_close_sent[QuicCloseCode::IdentityMismatch as usize],
+            ),
+            quic_close_sent_send_abort_limit: get64(
+                &self.quic_close_sent[QuicCloseCode::SendAbortLimit as usize],
+            ),
+            quic_close_sent_control_refused: get64(
+                &self.quic_close_sent[QuicCloseCode::ControlRefused as usize],
+            ),
+            quic_close_sent_session_ended: get64(
+                &self.quic_close_sent[QuicCloseCode::SessionEnded as usize],
+            ),
+            quic_close_sent_recycle_for_data: get64(
+                &self.quic_close_sent[QuicCloseCode::RecycleForData as usize],
+            ),
+            quic_close_sent_over_budget: get64(
+                &self.quic_close_sent[QuicCloseCode::OverBudget as usize],
+            ),
+            quic_close_sent_version_incompatible: get64(
+                &self.quic_close_sent[QuicCloseCode::VersionIncompatible as usize],
+            ),
+            quic_close_sent_hello_refused: get64(
+                &self.quic_close_sent[QuicCloseCode::HelloRefused as usize],
+            ),
+            quic_close_received: std::array::from_fn(|i| get64(&self.quic_close_received[i])),
+            quic_upgrade: std::array::from_fn(|i| get64(&self.quic_upgrade[i])),
+            quic_fallback: std::array::from_fn(|i| get64(&self.quic_fallback[i])),
+            quic_churned_fallback: std::array::from_fn(|i| get64(&self.quic_churned_fallback[i])),
+            quic_carried_fallback: std::array::from_fn(|i| get64(&self.quic_carried_fallback[i])),
+            quic_path_age_at_close: std::array::from_fn(|i| get64(&self.quic_path_age[i])),
+            connect_native_setup: std::array::from_fn(|i| get64(&self.connect_native_setup[i])),
+            connect_native_setup_joiner: std::array::from_fn(|i| {
+                get64(&self.connect_native_setup_joiner[i])
+            }),
+            connect_native_setup_acceptor: std::array::from_fn(|i| {
+                get64(&self.connect_native_setup_acceptor[i])
+            }),
+            connect_arm: std::array::from_fn(|i| get64(&self.connect_arm[i])),
+            quic_gateway_admission: std::array::from_fn(|i| get64(&self.quic_gateway_admission[i])),
+            connect_evaluator: std::array::from_fn(|i| get64(&self.connect_evaluator[i])),
+            gateway_native_join: std::array::from_fn(|i| get64(&self.gateway_native_join[i])),
+            gateway_native_join_failure: std::array::from_fn(|i| {
+                get64(&self.gateway_native_join_failure[i])
+            }),
+            gateway_native_join_time: std::array::from_fn(|i| {
+                get64(&self.gateway_native_join_time[i])
+            }),
+            quic_establish_ms_p50: establish_p50,
+            quic_establish_ms_p90: establish_p90,
+            quic_establish_samples: get64(&self.quic_establish_samples),
+            quic_paths_offered_or_dialing: self
+                .quic_paths_offered_or_dialing
+                .load(Ordering::Relaxed),
+            quic_paths_active: self.quic_paths_active.load(Ordering::Relaxed),
+            quic_flow_control_window_bytes: self
+                .quic_flow_control_window_bytes
+                .load(Ordering::Relaxed),
+            quic_data: self.quic_data.snapshot(reset),
+            quic_close_sent_peer_not_acknowledging: get64(
+                &self.quic_close_sent[QuicCloseCode::PeerNotAcknowledging as usize],
             ),
             nat_fail_samples: if reset {
                 std::mem::take(&mut *d.samples.lock())
@@ -2014,6 +3685,12 @@ impl TransportMetrics {
             ),
             inbound_stream_evicted_age: get32(
                 &self.inbound_stream_outcomes[InboundStreamOutcome::EvictedAge as usize],
+            ),
+            inbound_stream_stream_id_on_both_paths: get32(
+                &self.inbound_stream_outcomes[InboundStreamOutcome::StreamIdOnBothPaths as usize],
+            ),
+            inbound_stream_complete_charge_past_age: get32(
+                &self.inbound_stream_outcomes[InboundStreamOutcome::CompleteChargePastAge as usize],
             ),
             nat_attempts_connect_joiner: get32(&attempts[NatAttemptOrigin::ConnectJoiner as usize]),
             nat_attempts_connect_acceptor: get32(
@@ -2049,6 +3726,7 @@ impl TransportMetrics {
             quic_ingress_queue_full: get64(&quic[QuicIngressOutcome::QueueFull as usize]),
             quic_ingress_source_full: get64(&quic[QuicIngressOutcome::SourceFull as usize]),
             quic_ingress_no_ingress: get64(&quic[QuicIngressOutcome::NoIngress as usize]),
+            quic_ingress_reserve_full: get64(&quic[QuicIngressOutcome::ReserveFull as usize]),
             egress_immediate: get64(&egress.packets[EgressDecision::Immediate as usize]),
             egress_waited: get64(&egress.packets[EgressDecision::Waited as usize]),
             egress_unpaced: get64(&egress.packets[EgressDecision::Unpaced as usize]),
@@ -2073,7 +3751,12 @@ impl TransportMetrics {
             egress_streams_refused_other: get64(&egress.streams_refused[WaitCause::Other as usize]),
             egress_debt_hwm_bytes: get64(&egress.debt_hwm_bytes),
             egress_debt_forgiven_bytes: get64(&egress.debt_forgiven_bytes),
+            egress_retransmits_deferred: get64(&egress.retransmits_deferred),
+            egress_retransmits_uncapped: get64(&egress.retransmits_uncapped),
+            egress_retransmits_uncapped_bytes: get64(&egress.retransmits_uncapped_bytes),
+            egress_probes_skipped: get64(&egress.probes_skipped),
             conn_identity_set_dialed: get32(&identity[ConnIdentity::SetDialed as usize]),
+            conn_identity_set_proven: get32(&identity[ConnIdentity::SetProven as usize]),
             conn_identity_expected_inbound_bound: get32(
                 &identity[ConnIdentity::ExpectedInboundBound as usize],
             ),
@@ -2102,6 +3785,14 @@ impl TransportMetrics {
             conn_identity_changed_ring_promotion: get32(
                 &identity[ConnIdentity::ChangedRingPromotion as usize],
             ),
+            conn_identity_claim_held: get32(&identity[ConnIdentity::ClaimHeld as usize]),
+            conn_identity_pending_claim_bound: get32(
+                &identity[ConnIdentity::PendingClaimBound as usize],
+            ),
+            conn_identity_quiet_holder_replaced: get32(
+                &identity[ConnIdentity::QuietHolderReplaced as usize],
+            ),
+            conn_identity_claim_held_long: get32(&identity[ConnIdentity::ClaimHeldLong as usize]),
             conn_identity_own_key: get32(&identity[ConnIdentity::OwnKey as usize]),
             conn_identity_duplicate_key: get32(&identity[ConnIdentity::DuplicateKey as usize]),
             conn_identity_teardown_key_elsewhere: get32(
@@ -2112,6 +3803,24 @@ impl TransportMetrics {
             ),
             conn_identity_teardown_key_unmapped: get32(
                 &identity[ConnIdentity::TeardownKeyUnmapped as usize],
+            ),
+            conn_identity_promotion_key_mismatch: get32(
+                &identity[ConnIdentity::PromotionKeyMismatch as usize],
+            ),
+            conn_identity_transport_key_set: get32(
+                &identity[ConnIdentity::TransportKeySet as usize],
+            ),
+            conn_identity_transport_key_same: get32(
+                &identity[ConnIdentity::TransportKeySame as usize],
+            ),
+            conn_identity_transport_key_refused: get32(
+                &identity[ConnIdentity::TransportKeyRefused as usize],
+            ),
+            conn_identity_transport_key_sent: get32(
+                &identity[ConnIdentity::TransportKeySent as usize],
+            ),
+            conn_identity_transport_key_undelivered: get32(
+                &identity[ConnIdentity::TransportKeyUndelivered as usize],
             ),
             inbound_concurrency_conns_sampled: concurrency.conns_sampled,
             inbound_concurrency_conns_ge_8: concurrency_ge[0],
@@ -2368,6 +4077,71 @@ impl TransportMetrics {
     }
 }
 
+/// The node's QUIC endpoint state for telemetry: whether it is up, and if
+/// not, why. The telemetry gate for removing the UDP transport counts nodes
+/// whose endpoint is up, not nodes on a release that has one (#5940).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum QuicEndpointState {
+    /// Not decided yet: the node has not reached the point where it builds
+    /// the endpoint (or it is not a node, as in many tests).
+    Unknown = 0,
+    /// The endpoint was built and its driver runs.
+    Up = 1,
+    /// `transport-quic` is set to `off`, or to a value this binary does not
+    /// know.
+    OffConfig = 2,
+    /// `transport-quic` is unset and this build's default is off. No build
+    /// has an off default today (it is `prefer` on every platform), so a
+    /// node reports this only if a later build restores one.
+    OffPlatform = 3,
+    /// The build aborts on panic, which the QUIC transport refuses.
+    OffAbort = 4,
+    /// The endpoint could not be built (socket or configuration error).
+    OffBind = 5,
+    /// The crash-loop breaker keeps QUIC off for this run.
+    OffBreaker = 6,
+    /// The endpoint died while the node held it: its driver ended, or its
+    /// socket adapter caught a panic (`quic::liveness`). Final, unless the
+    /// node rebuilds its endpoint (`quic::rebuild`, dark until the UDP
+    /// removal), which records `Up` again.
+    Died = 7,
+}
+
+impl QuicEndpointState {
+    const ALL: [Self; 8] = [
+        Self::Unknown,
+        Self::Up,
+        Self::OffConfig,
+        Self::OffPlatform,
+        Self::OffAbort,
+        Self::OffBind,
+        Self::OffBreaker,
+        Self::Died,
+    ];
+
+    /// The value uploaded in `quic_endpoint`.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Up => "up",
+            Self::OffConfig => "off_config",
+            Self::OffPlatform => "off_platform",
+            Self::OffAbort => "off_abort",
+            Self::OffBind => "off_bind",
+            Self::OffBreaker => "off_breaker",
+            Self::Died => "died",
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|state| *state as u8 == value)
+            .unwrap_or(Self::Unknown)
+    }
+}
+
 /// Periodic transport metrics snapshot.
 ///
 /// Emitted every N seconds to provide aggregate transport layer statistics
@@ -2394,8 +4168,8 @@ pub struct TransportSnapshot {
     /// Peak throughput observed (bytes per second).
     pub peak_throughput_bps: u64,
     /// Average congestion window size in bytes. `None` (JSON null) if no
-    /// bounded cwnd was sampled, e.g. when every transfer ran under the
-    /// FixedRate controller, which has no meaningful window.
+    /// bounded cwnd was sampled. FixedRate reports its flight-size ceiling
+    /// (or a loss pause's lower window).
     ///
     /// Type change: this was a `u32` that read `0` (or, under FixedRate,
     /// a `u32::MAX`-derived sentinel) with no samples. A typed consumer must
@@ -2443,8 +4217,11 @@ pub struct TransportSnapshot {
     /// UDP datagrams handed to the socket (all traffic).
     pub packets_sent: u64,
     /// Retransmissions (RTO resends + TLP probes) handed to the socket on
-    /// established connections.
+    /// legacy UDP established connections.
     pub packets_retransmitted: u64,
+    /// On-wire datagram bytes for legacy UDP established-connection
+    /// retransmissions (QUIC declared loss is reported in `quic_lost_bytes`).
+    pub bytes_retransmitted: u64,
     /// Packets abandoned after the maximum number of retransmissions.
     pub packets_abandoned: u64,
     /// Per-packet retransmission-timeout expiries.
@@ -2485,19 +4262,183 @@ pub struct TransportSnapshot {
     pub inbound_queue_depth_hwm: u32,
     /// Inbound packets the listener dropped because that channel was full.
     pub inbound_queue_drops: u64,
-    /// QUIC upgrade control messages received and ignored (#5940 e1).
+    /// QUIC upgrade control messages received (#5940 e1).
     pub upgrade_control_received: u64,
+    /// `Decline` replies to upgrade offers held back by the per-connection gate.
+    pub upgrade_decline_suppressed: u64,
     /// Hole-punch handshake packets dropped because they were not
     /// encrypted under the attempt's inbound session key (per packet).
     pub handshake_unauthenticated_dropped: u64,
     /// Times the QUIC endpoint went down while the node held it; the node
     /// then runs with QUIC off (#5940 e4).
     pub quic_endpoint_down: u64,
+    /// QUIC endpoints whose socket adapter caught a panic (at most one per
+    /// endpoint); each turns that endpoint off unless the node had already
+    /// released it (#5940). Not counted: a panic in a path's receive task.
+    pub quic_adapter_panicked: u64,
+    /// Times the QUIC crash-loop breaker tripped, so this run started with
+    /// QUIC off (#5940): on a peer (two while UDP exists) and a gateway on
+    /// Windows or with no boot identity (three), runs in a row ended within ten
+    /// minutes after a panic in QUIC code; on a gateway on Linux or macOS a run
+    /// with QUIC enabled ended
+    /// abnormally. The `quic_breaker_start` event says which rule decided.
+    pub quic_breaker_trips: u64,
+    /// Sends the QUIC socket refused with `WouldBlock` (egress cap or full
+    /// socket buffer). Chiefly datagrams quinn's endpoint made on its own,
+    /// such as a Retry, which it drops without retrying.
+    pub quic_send_refused: u64,
+    /// Whether the crash-loop breaker keeps QUIC off in this process.
+    pub quic_breaker_suppressed: bool,
+    /// The QUIC endpoint's state ([`QuicEndpointState::label`]): `up`, or why
+    /// there is no endpoint. A state, never reset, and not activity.
+    pub quic_endpoint: String,
+    /// QUIC-native connect offers built as joiner, at percent 0 and above 0
+    /// (#5940).
+    pub connect_native_offered_zero: u64,
+    pub connect_native_offered_nonzero: u64,
+    /// QUIC-native decisions made as acceptor for an offered request.
+    pub connect_native_decided_native: u64,
+    pub connect_native_decided_udp: u64,
+    /// `Native` decisions received as joiner that failed the attempt: to a
+    /// request with no offer (or percent 0), and to a real offer when it can
+    /// no longer dial native.
+    pub connect_native_decision_without_offer: u64,
+    pub connect_native_decision_native_unsupported: u64,
+    /// `Native` responses dropped past the per-CONNECT cap on refused
+    /// acceptors.
+    pub connect_native_decision_over_cap: u64,
+    /// Retired: always 0. Native-connect demotion was removed; the key stays
+    /// because the snapshot JSON is additive and older nodes still report it.
+    pub connect_native_demotions: u64,
+    /// Retired: always 0, as [`Self::connect_native_demotions`].
+    pub connect_native_acceptor_demotions: u64,
+    /// Native setups not admitted as acceptor (decided UDP instead).
+    pub connect_native_admission_refused: u64,
+    /// Control pairs left out of the arms for lack of setup room.
+    pub connect_native_admission_control_dropped: u64,
+    /// UDP dials that connected after a native setup that failed on the
+    /// path, as joiner and as acceptor (R5's rescue).
+    pub connect_native_rescued_by_udp_joiner: u64,
+    pub connect_native_rescued_by_udp_acceptor: u64,
+    /// UDP dials that connected after ANY failed native setup: the joins
+    /// phase D would lose. Each side counts the UDP dial of its own that
+    /// connected, so phase D's gate reads the SUM of the joiner and acceptor
+    /// fields; neither alone is the figure (whichever side's dial makes the
+    /// connection first counts it, and the other side's does not).
+    pub connect_native_fallback_connected_joiner: u64,
+    pub connect_native_fallback_connected_acceptor: u64,
+    /// A native dial and the UDP dial beside it both connected, UDP first or
+    /// native first; the native connection was kept.
+    pub connect_native_both_dials_connected_udp_first: u64,
+    pub connect_native_both_dials_connected_native_first: u64,
+    /// Survivor-rule decisions: a native connection swapped in for a UDP one,
+    /// or a UDP connection dropped because a native one holds the peer.
+    pub connect_native_survivor_swapped: u64,
+    pub connect_native_survivor_udp_dropped: u64,
+    /// Punch allowance use: setups charged to it, setups that found it spent,
+    /// and setups refused after that.
+    pub connect_native_punch_allowance_used: u64,
+    pub connect_native_punch_allowance_exhausted_peer: u64,
+    pub connect_native_punch_allowance_exhausted_node: u64,
+    pub connect_native_punch_refused_proven: u64,
+    pub connect_native_punch_refused_unproven: u64,
+    /// The last offer built: level, percent, and whether the node could dial
+    /// native. States, never reset, and not activity.
+    pub connect_native_offer_level: u8,
+    pub connect_native_offer_percent: u8,
+    pub connect_native_offer_ready: bool,
     /// QUIC connections this node closed, by close code
     /// ([`QuicCloseCode`]).
     pub quic_close_sent_node_dropped_peer: u64,
     pub quic_close_sent_downgrade: u64,
     pub quic_close_sent_identity_mismatch: u64,
+    pub quic_close_sent_send_abort_limit: u64,
+    pub quic_close_sent_peer_not_acknowledging: u64,
+    pub quic_close_sent_control_refused: u64,
+    pub quic_close_sent_session_ended: u64,
+    pub quic_close_sent_recycle_for_data: u64,
+    /// QUIC connections this node closed with `over_budget`.
+    pub quic_close_sent_over_budget: u64,
+    /// Native QUIC connections this node closed with `version_incompatible`.
+    pub quic_close_sent_version_incompatible: u64,
+    /// Native QUIC connections this node closed with `hello_refused`.
+    pub quic_close_sent_hello_refused: u64,
+    /// QUIC connections closed by the peer's application close, by
+    /// [`QuicCloseCode`] in order; the last slot is a code this node does not
+    /// know (`quic_close_received_<label>`, `..._unknown_code`).
+    pub quic_close_received: [u64; QuicCloseCode::COUNT + 1],
+    /// Upgrade decisions by [`QuicUpgradeOutcome`] (`quic_upgrade_<label>`).
+    pub quic_upgrade: [u64; QuicUpgradeOutcome::COUNT],
+    /// Path fallbacks by [`QuicFallback`] (`quic_fallback_<label>`).
+    pub quic_fallback: [u64; QuicFallback::COUNT],
+    /// Fallbacks the UDP session's end followed within
+    /// `FALLBACK_CHURN_WINDOW` (150 s), by the label of the fallback
+    /// (`quic_churned_fallback_<label>`). Counted at the session's end, so in
+    /// a later snapshot than the fallback when the end comes after the
+    /// period closes: subtract it from `quic_fallback` only over windows much
+    /// longer than 150 s. The rule docs ("Upgrade telemetry") give the gate
+    /// formula.
+    pub quic_churned_fallback: [u64; QuicFallback::COUNT],
+    /// The fallbacks of paths that carried data when they ended, by label
+    /// (`quic_carried_fallback_<label>`): a subset of `quic_fallback`, counted
+    /// by the same decision. Defaulted, so JSON from before it decodes; the
+    /// bincode event log is positional and skips older records once, with a
+    /// WARN (see `upload_json`).
+    #[serde(default)]
+    pub quic_carried_fallback: [u64; QuicFallback::COUNT],
+    /// Active paths that ended, by [`QuicPathAge`]
+    /// (`quic_path_age_at_close_<label>`).
+    pub quic_path_age_at_close: [u64; QuicPathAge::COUNT],
+    /// QUIC-native setups, by [`NativeSetupOutcome`]
+    /// (`connect_native_setup_<label>`).
+    pub connect_native_setup: [u64; NativeSetupOutcome::COUNT],
+    /// The same for a CONNECT's joiner and acceptor
+    /// (`connect_native_setup_{joiner,acceptor}_<label>`).
+    pub connect_native_setup_joiner: [u64; NativeSetupOutcome::COUNT],
+    pub connect_native_setup_acceptor: [u64; NativeSetupOutcome::COUNT],
+    /// CONNECT dials by arm and side, by [`ConnectArmCounter`]
+    /// (`connect_arm_<label>`).
+    pub connect_arm: [u64; ConnectArmCounter::COUNT],
+    /// Gateway admission of native joins, by [`GatewayAdmission`]
+    /// (`quic_gateway_admission_<label>`).
+    pub quic_gateway_admission: [u64; GatewayAdmission::COUNT],
+    /// Connection evaluator events, by [`EvaluatorEvent`]
+    /// (`connect_evaluator_<label>`).
+    #[serde(default)]
+    pub connect_evaluator: [u64; EvaluatorEvent::COUNT],
+    /// Native gateway joins, by [`GatewayNativeJoin`]
+    /// (`gateway_native_join_<label>`).
+    #[serde(default)]
+    pub gateway_native_join: [u64; GatewayNativeJoin::COUNT],
+    /// Why native gateway joins gave no connection, by [`NativeSetupOutcome`]
+    /// (`gateway_native_join_failure_<label>`).
+    #[serde(default)]
+    pub gateway_native_join_failure: [u64; NativeSetupOutcome::COUNT],
+    /// How long joins to gateways marked native took, by
+    /// [`GatewayNativeJoinTime`] (`gateway_native_join_time_<label>`).
+    #[serde(default)]
+    pub gateway_native_join_time: [u64; GatewayNativeJoinTime::COUNT],
+    /// Median and p90 of this period's establish latencies, in ms (the
+    /// first `QUIC_ESTABLISH_SAMPLES_MAX` of them), and how many there were.
+    /// Both roles are mixed: a server times from its Offer to `ReadyAck`, a
+    /// client from its Accept to `Ready`, so the two measure different spans.
+    /// Past the cap, which samples are kept depends on arrival order.
+    pub quic_establish_ms_p50: Option<u64>,
+    pub quic_establish_ms_p90: Option<u64>,
+    pub quic_establish_samples: u64,
+    /// Gauges (never reset): paths with a live attempt not yet active, and
+    /// paths active on this node's evidence. Zero outside shadow mode.
+    pub quic_paths_offered_or_dialing: u64,
+    pub quic_paths_active: u64,
+    /// The flow-control window of this node's QUIC connections, per
+    /// connection and direction (0 without an endpoint). A state, not reset,
+    /// and not activity by itself. Field data by window size shows whether
+    /// low-memory nodes, whose window is the 128 KiB floor, are slower on QUIC
+    /// than on UDP over long paths.
+    pub quic_flow_control_window_bytes: u64,
+    /// What QUIC paths' data sends and receives did (`metrics::quic_data`).
+    /// Uploaded flat, a key per non-zero count ([`QuicDataSnapshot::keys`]).
+    pub quic_data: QuicDataSnapshot,
     /// Per-attempt records of the FIRST 8 failed outbound NAT traversals in
     /// the period (not a representative sample of a busy period);
     /// `nat_fail_samples_dropped` counts the rest. Read with the same
@@ -2511,12 +4452,16 @@ pub struct TransportSnapshot {
     /// Inbound streams refused or evicted during the period, by reason
     /// (see [`InboundStreamOutcome`]; the field suffix is its label). Counts
     /// only, no addresses. The never-reset twin feeds the OTel metric.
+    /// `inbound_stream_complete_charge_past_age` is neither a refusal nor an
+    /// eviction: complete streams a consumer still held past their age limit.
     pub inbound_stream_refused_invalid_length: u32,
     pub inbound_stream_refused_connection_bytes: u32,
     pub inbound_stream_refused_connection_streams: u32,
     pub inbound_stream_closed_too_many_refusals: u32,
     pub inbound_stream_evicted_idle: u32,
     pub inbound_stream_evicted_age: u32,
+    pub inbound_stream_stream_id_on_both_paths: u32,
+    pub inbound_stream_complete_charge_past_age: u32,
     /// Outbound NAT traversals started during the period, by
     /// [`NatAttemptOrigin`] (the field suffix is its label). They sum to
     /// `nat_traversal_attempts`, up to a snapshot race.
@@ -2560,6 +4505,7 @@ pub struct TransportSnapshot {
     pub quic_ingress_queue_full: u64,
     pub quic_ingress_source_full: u64,
     pub quic_ingress_no_ingress: u64,
+    pub quic_ingress_reserve_full: u64,
     /// Datagrams sent during the period by how the node-wide egress cap
     /// paced them, by [`EgressDecision`], with their bytes, the bytes and
     /// total and longest wait (microseconds) of those that waited, the
@@ -2587,10 +4533,15 @@ pub struct TransportSnapshot {
     pub egress_streams_refused_other: u64,
     pub egress_debt_hwm_bytes: u64,
     pub egress_debt_forgiven_bytes: u64,
+    pub egress_retransmits_deferred: u64,
+    pub egress_retransmits_uncapped: u64,
+    pub egress_retransmits_uncapped_bytes: u64,
+    pub egress_probes_skipped: u64,
     /// Connection identity decisions during the period, by
     /// [`ConnIdentity`] (the field suffix is its label). Counts only, no
     /// addresses or keys.
     pub conn_identity_set_dialed: u32,
+    pub conn_identity_set_proven: u32,
     pub conn_identity_expected_inbound_bound: u32,
     pub conn_identity_expected_inbound_unbound: u32,
     pub conn_identity_set_connect_request: u32,
@@ -2601,11 +4552,21 @@ pub struct TransportSnapshot {
     pub conn_identity_same_connect_peer: u32,
     pub conn_identity_changed_connect_peer: u32,
     pub conn_identity_changed_ring_promotion: u32,
+    pub conn_identity_claim_held: u32,
+    pub conn_identity_pending_claim_bound: u32,
+    pub conn_identity_quiet_holder_replaced: u32,
+    pub conn_identity_claim_held_long: u32,
     pub conn_identity_own_key: u32,
     pub conn_identity_duplicate_key: u32,
     pub conn_identity_teardown_key_elsewhere: u32,
     pub conn_identity_teardown_unidentified: u32,
     pub conn_identity_teardown_key_unmapped: u32,
+    pub conn_identity_promotion_key_mismatch: u32,
+    pub conn_identity_transport_key_set: u32,
+    pub conn_identity_transport_key_same: u32,
+    pub conn_identity_transport_key_refused: u32,
+    pub conn_identity_transport_key_sent: u32,
+    pub conn_identity_transport_key_undelivered: u32,
     /// Inbound concurrency per connection during the period (one snapshot
     /// window, `transport_snapshot_interval_secs`, default 30 s): an
     /// estimate, at each inbound short message or admitted stream, of the
@@ -2665,6 +4626,7 @@ impl TransportSnapshot {
     pub(crate) fn conn_identity(&self, kind: ConnIdentity) -> u32 {
         match kind {
             ConnIdentity::SetDialed => self.conn_identity_set_dialed,
+            ConnIdentity::SetProven => self.conn_identity_set_proven,
             ConnIdentity::ExpectedInboundBound => self.conn_identity_expected_inbound_bound,
             ConnIdentity::ExpectedInboundUnbound => self.conn_identity_expected_inbound_unbound,
             ConnIdentity::SetConnectRequest => self.conn_identity_set_connect_request,
@@ -2675,11 +4637,21 @@ impl TransportSnapshot {
             ConnIdentity::SameConnectPeer => self.conn_identity_same_connect_peer,
             ConnIdentity::ChangedConnectPeer => self.conn_identity_changed_connect_peer,
             ConnIdentity::ChangedRingPromotion => self.conn_identity_changed_ring_promotion,
+            ConnIdentity::ClaimHeld => self.conn_identity_claim_held,
+            ConnIdentity::PendingClaimBound => self.conn_identity_pending_claim_bound,
+            ConnIdentity::QuietHolderReplaced => self.conn_identity_quiet_holder_replaced,
+            ConnIdentity::ClaimHeldLong => self.conn_identity_claim_held_long,
             ConnIdentity::OwnKey => self.conn_identity_own_key,
             ConnIdentity::DuplicateKey => self.conn_identity_duplicate_key,
             ConnIdentity::TeardownKeyElsewhere => self.conn_identity_teardown_key_elsewhere,
             ConnIdentity::TeardownUnidentified => self.conn_identity_teardown_unidentified,
             ConnIdentity::TeardownKeyUnmapped => self.conn_identity_teardown_key_unmapped,
+            ConnIdentity::PromotionKeyMismatch => self.conn_identity_promotion_key_mismatch,
+            ConnIdentity::TransportKeySet => self.conn_identity_transport_key_set,
+            ConnIdentity::TransportKeySame => self.conn_identity_transport_key_same,
+            ConnIdentity::TransportKeyRefused => self.conn_identity_transport_key_refused,
+            ConnIdentity::TransportKeySent => self.conn_identity_transport_key_sent,
+            ConnIdentity::TransportKeyUndelivered => self.conn_identity_transport_key_undelivered,
         }
     }
 
@@ -2752,8 +4724,13 @@ impl TransportSnapshot {
         let mut json = serde_json::to_value(self)?;
         if let Some(map) = json.as_object_mut() {
             map.retain(|key, _| {
-                !key.starts_with("conn_identity_") && !key.starts_with("inbound_concurrency_")
+                !key.starts_with("conn_identity_")
+                    && !key.starts_with("inbound_concurrency_")
+                    && key != "quic_data"
             });
+            for (key, count) in self.quic_data.upload_keys() {
+                map.insert(key, serde_json::json!(count));
+            }
             for (key, count) in self.nonzero_conn_identity() {
                 map.insert(key, serde_json::json!(count));
             }
@@ -2779,6 +4756,7 @@ impl TransportSnapshot {
         let SnapshotExtras {
             packets_sent,
             packets_retransmitted,
+            bytes_retransmitted,
             packets_abandoned,
             rto_expiries,
             tlp_probes,
@@ -2799,11 +4777,74 @@ impl TransportSnapshot {
             inbound_queue_depth_hwm,
             inbound_queue_drops,
             upgrade_control_received,
+            upgrade_decline_suppressed,
             handshake_unauthenticated_dropped,
             quic_endpoint_down,
+            quic_adapter_panicked,
+            quic_breaker_trips,
+            quic_send_refused,
+            quic_breaker_suppressed,
+            quic_endpoint,
+            connect_native_offered_zero,
+            connect_native_offered_nonzero,
+            connect_native_decided_native,
+            connect_native_decided_udp,
+            connect_native_decision_without_offer,
+            connect_native_decision_native_unsupported,
+            connect_native_decision_over_cap,
+            connect_native_demotions,
+            connect_native_acceptor_demotions,
+            connect_native_admission_refused,
+            connect_native_admission_control_dropped,
+            connect_native_rescued_by_udp_joiner,
+            connect_native_rescued_by_udp_acceptor,
+            connect_native_fallback_connected_joiner,
+            connect_native_fallback_connected_acceptor,
+            connect_native_both_dials_connected_udp_first,
+            connect_native_both_dials_connected_native_first,
+            connect_native_survivor_swapped,
+            connect_native_survivor_udp_dropped,
+            connect_native_punch_allowance_used,
+            connect_native_punch_allowance_exhausted_peer,
+            connect_native_punch_allowance_exhausted_node,
+            connect_native_punch_refused_proven,
+            connect_native_punch_refused_unproven,
+            connect_native_offer_level,
+            connect_native_offer_percent,
+            connect_native_offer_ready,
             quic_close_sent_node_dropped_peer,
             quic_close_sent_downgrade,
             quic_close_sent_identity_mismatch,
+            quic_close_sent_send_abort_limit,
+            quic_close_sent_peer_not_acknowledging,
+            quic_close_sent_control_refused,
+            quic_close_sent_session_ended,
+            quic_close_sent_recycle_for_data,
+            quic_close_sent_over_budget,
+            quic_close_sent_version_incompatible,
+            quic_close_sent_hello_refused,
+            quic_close_received,
+            quic_upgrade,
+            quic_fallback,
+            quic_churned_fallback,
+            quic_carried_fallback,
+            quic_path_age_at_close,
+            connect_native_setup,
+            connect_native_setup_joiner,
+            connect_native_setup_acceptor,
+            connect_arm,
+            quic_gateway_admission,
+            connect_evaluator,
+            gateway_native_join,
+            gateway_native_join_failure,
+            gateway_native_join_time,
+            quic_establish_ms_p50,
+            quic_establish_ms_p90,
+            quic_establish_samples,
+            quic_paths_offered_or_dialing,
+            quic_paths_active,
+            quic_flow_control_window_bytes,
+            quic_data,
             nat_fail_samples,
             nat_fail_samples_dropped,
             inbound_stream_refused_invalid_length,
@@ -2812,6 +4853,8 @@ impl TransportSnapshot {
             inbound_stream_closed_too_many_refusals,
             inbound_stream_evicted_idle,
             inbound_stream_evicted_age,
+            inbound_stream_stream_id_on_both_paths,
+            inbound_stream_complete_charge_past_age,
             nat_attempts_connect_joiner,
             nat_attempts_connect_acceptor,
             nat_attempts_gateway,
@@ -2836,6 +4879,7 @@ impl TransportSnapshot {
             quic_ingress_queue_full,
             quic_ingress_source_full,
             quic_ingress_no_ingress,
+            quic_ingress_reserve_full,
             egress_immediate,
             egress_waited,
             egress_unpaced,
@@ -2854,7 +4898,12 @@ impl TransportSnapshot {
             egress_streams_refused_other,
             egress_debt_hwm_bytes,
             egress_debt_forgiven_bytes,
+            egress_retransmits_deferred,
+            egress_retransmits_uncapped,
+            egress_retransmits_uncapped_bytes,
+            egress_probes_skipped,
             conn_identity_set_dialed,
+            conn_identity_set_proven,
             conn_identity_expected_inbound_bound,
             conn_identity_expected_inbound_unbound,
             conn_identity_set_connect_request,
@@ -2865,11 +4914,21 @@ impl TransportSnapshot {
             conn_identity_same_connect_peer,
             conn_identity_changed_connect_peer,
             conn_identity_changed_ring_promotion,
+            conn_identity_claim_held,
+            conn_identity_pending_claim_bound,
+            conn_identity_quiet_holder_replaced,
+            conn_identity_claim_held_long,
             conn_identity_own_key,
             conn_identity_duplicate_key,
             conn_identity_teardown_key_elsewhere,
             conn_identity_teardown_unidentified,
             conn_identity_teardown_key_unmapped,
+            conn_identity_promotion_key_mismatch,
+            conn_identity_transport_key_set,
+            conn_identity_transport_key_same,
+            conn_identity_transport_key_refused,
+            conn_identity_transport_key_sent,
+            conn_identity_transport_key_undelivered,
             inbound_concurrency_conns_sampled,
             inbound_concurrency_conns_ge_8,
             inbound_concurrency_conns_ge_16,
@@ -2888,6 +4947,7 @@ impl TransportSnapshot {
         self.conn_min_rtt_max_us = conn_min_rtt_max_us;
         self.packets_sent = packets_sent;
         self.packets_retransmitted = packets_retransmitted;
+        self.bytes_retransmitted = bytes_retransmitted;
         self.packets_abandoned = packets_abandoned;
         self.rto_expiries = rto_expiries;
         self.tlp_probes = tlp_probes;
@@ -2908,11 +4968,80 @@ impl TransportSnapshot {
         self.inbound_queue_depth_hwm = inbound_queue_depth_hwm;
         self.inbound_queue_drops = inbound_queue_drops;
         self.upgrade_control_received = upgrade_control_received;
+        self.upgrade_decline_suppressed = upgrade_decline_suppressed;
         self.handshake_unauthenticated_dropped = handshake_unauthenticated_dropped;
         self.quic_endpoint_down = quic_endpoint_down;
+        self.quic_adapter_panicked = quic_adapter_panicked;
+        self.quic_breaker_trips = quic_breaker_trips;
+        self.quic_send_refused = quic_send_refused;
+        self.quic_breaker_suppressed = quic_breaker_suppressed;
+        self.quic_endpoint = quic_endpoint;
+        self.connect_native_offered_zero = connect_native_offered_zero;
+        self.connect_native_offered_nonzero = connect_native_offered_nonzero;
+        self.connect_native_decided_native = connect_native_decided_native;
+        self.connect_native_decided_udp = connect_native_decided_udp;
+        self.connect_native_decision_without_offer = connect_native_decision_without_offer;
+        self.connect_native_decision_native_unsupported =
+            connect_native_decision_native_unsupported;
+        self.connect_native_decision_over_cap = connect_native_decision_over_cap;
+        self.connect_native_demotions = connect_native_demotions;
+        self.connect_native_acceptor_demotions = connect_native_acceptor_demotions;
+        self.connect_native_admission_refused = connect_native_admission_refused;
+        self.connect_native_admission_control_dropped = connect_native_admission_control_dropped;
+        self.connect_native_rescued_by_udp_joiner = connect_native_rescued_by_udp_joiner;
+        self.connect_native_rescued_by_udp_acceptor = connect_native_rescued_by_udp_acceptor;
+        self.connect_native_fallback_connected_joiner = connect_native_fallback_connected_joiner;
+        self.connect_native_fallback_connected_acceptor =
+            connect_native_fallback_connected_acceptor;
+        self.connect_native_both_dials_connected_udp_first =
+            connect_native_both_dials_connected_udp_first;
+        self.connect_native_both_dials_connected_native_first =
+            connect_native_both_dials_connected_native_first;
+        self.connect_native_survivor_swapped = connect_native_survivor_swapped;
+        self.connect_native_survivor_udp_dropped = connect_native_survivor_udp_dropped;
+        self.connect_native_punch_allowance_used = connect_native_punch_allowance_used;
+        self.connect_native_punch_allowance_exhausted_peer =
+            connect_native_punch_allowance_exhausted_peer;
+        self.connect_native_punch_allowance_exhausted_node =
+            connect_native_punch_allowance_exhausted_node;
+        self.connect_native_punch_refused_proven = connect_native_punch_refused_proven;
+        self.connect_native_punch_refused_unproven = connect_native_punch_refused_unproven;
+        self.connect_native_offer_level = connect_native_offer_level;
+        self.connect_native_offer_percent = connect_native_offer_percent;
+        self.connect_native_offer_ready = connect_native_offer_ready;
         self.quic_close_sent_node_dropped_peer = quic_close_sent_node_dropped_peer;
         self.quic_close_sent_downgrade = quic_close_sent_downgrade;
         self.quic_close_sent_identity_mismatch = quic_close_sent_identity_mismatch;
+        self.quic_close_sent_send_abort_limit = quic_close_sent_send_abort_limit;
+        self.quic_close_sent_peer_not_acknowledging = quic_close_sent_peer_not_acknowledging;
+        self.quic_close_sent_control_refused = quic_close_sent_control_refused;
+        self.quic_close_sent_session_ended = quic_close_sent_session_ended;
+        self.quic_close_sent_recycle_for_data = quic_close_sent_recycle_for_data;
+        self.quic_close_sent_over_budget = quic_close_sent_over_budget;
+        self.quic_close_sent_version_incompatible = quic_close_sent_version_incompatible;
+        self.quic_close_sent_hello_refused = quic_close_sent_hello_refused;
+        self.quic_close_received = quic_close_received;
+        self.quic_upgrade = quic_upgrade;
+        self.quic_fallback = quic_fallback;
+        self.quic_churned_fallback = quic_churned_fallback;
+        self.quic_carried_fallback = quic_carried_fallback;
+        self.quic_path_age_at_close = quic_path_age_at_close;
+        self.connect_native_setup = connect_native_setup;
+        self.connect_native_setup_joiner = connect_native_setup_joiner;
+        self.connect_native_setup_acceptor = connect_native_setup_acceptor;
+        self.connect_arm = connect_arm;
+        self.quic_gateway_admission = quic_gateway_admission;
+        self.connect_evaluator = connect_evaluator;
+        self.gateway_native_join = gateway_native_join;
+        self.gateway_native_join_failure = gateway_native_join_failure;
+        self.gateway_native_join_time = gateway_native_join_time;
+        self.quic_establish_ms_p50 = quic_establish_ms_p50;
+        self.quic_establish_ms_p90 = quic_establish_ms_p90;
+        self.quic_establish_samples = quic_establish_samples;
+        self.quic_paths_offered_or_dialing = quic_paths_offered_or_dialing;
+        self.quic_paths_active = quic_paths_active;
+        self.quic_flow_control_window_bytes = quic_flow_control_window_bytes;
+        self.quic_data = quic_data;
         self.nat_fail_samples = nat_fail_samples;
         self.nat_fail_samples_dropped = nat_fail_samples_dropped;
         self.inbound_stream_refused_invalid_length = inbound_stream_refused_invalid_length;
@@ -2921,6 +5050,8 @@ impl TransportSnapshot {
         self.inbound_stream_closed_too_many_refusals = inbound_stream_closed_too_many_refusals;
         self.inbound_stream_evicted_idle = inbound_stream_evicted_idle;
         self.inbound_stream_evicted_age = inbound_stream_evicted_age;
+        self.inbound_stream_stream_id_on_both_paths = inbound_stream_stream_id_on_both_paths;
+        self.inbound_stream_complete_charge_past_age = inbound_stream_complete_charge_past_age;
         self.nat_attempts_connect_joiner = nat_attempts_connect_joiner;
         self.nat_attempts_connect_acceptor = nat_attempts_connect_acceptor;
         self.nat_attempts_gateway = nat_attempts_gateway;
@@ -2945,6 +5076,7 @@ impl TransportSnapshot {
         self.quic_ingress_queue_full = quic_ingress_queue_full;
         self.quic_ingress_source_full = quic_ingress_source_full;
         self.quic_ingress_no_ingress = quic_ingress_no_ingress;
+        self.quic_ingress_reserve_full = quic_ingress_reserve_full;
         self.egress_immediate = egress_immediate;
         self.egress_waited = egress_waited;
         self.egress_unpaced = egress_unpaced;
@@ -2963,7 +5095,12 @@ impl TransportSnapshot {
         self.egress_streams_refused_other = egress_streams_refused_other;
         self.egress_debt_hwm_bytes = egress_debt_hwm_bytes;
         self.egress_debt_forgiven_bytes = egress_debt_forgiven_bytes;
+        self.egress_retransmits_deferred = egress_retransmits_deferred;
+        self.egress_retransmits_uncapped = egress_retransmits_uncapped;
+        self.egress_retransmits_uncapped_bytes = egress_retransmits_uncapped_bytes;
+        self.egress_probes_skipped = egress_probes_skipped;
         self.conn_identity_set_dialed = conn_identity_set_dialed;
+        self.conn_identity_set_proven = conn_identity_set_proven;
         self.conn_identity_expected_inbound_bound = conn_identity_expected_inbound_bound;
         self.conn_identity_expected_inbound_unbound = conn_identity_expected_inbound_unbound;
         self.conn_identity_set_connect_request = conn_identity_set_connect_request;
@@ -2974,11 +5111,21 @@ impl TransportSnapshot {
         self.conn_identity_same_connect_peer = conn_identity_same_connect_peer;
         self.conn_identity_changed_connect_peer = conn_identity_changed_connect_peer;
         self.conn_identity_changed_ring_promotion = conn_identity_changed_ring_promotion;
+        self.conn_identity_claim_held = conn_identity_claim_held;
+        self.conn_identity_pending_claim_bound = conn_identity_pending_claim_bound;
+        self.conn_identity_quiet_holder_replaced = conn_identity_quiet_holder_replaced;
+        self.conn_identity_claim_held_long = conn_identity_claim_held_long;
         self.conn_identity_own_key = conn_identity_own_key;
         self.conn_identity_duplicate_key = conn_identity_duplicate_key;
         self.conn_identity_teardown_key_elsewhere = conn_identity_teardown_key_elsewhere;
         self.conn_identity_teardown_unidentified = conn_identity_teardown_unidentified;
         self.conn_identity_teardown_key_unmapped = conn_identity_teardown_key_unmapped;
+        self.conn_identity_promotion_key_mismatch = conn_identity_promotion_key_mismatch;
+        self.conn_identity_transport_key_set = conn_identity_transport_key_set;
+        self.conn_identity_transport_key_same = conn_identity_transport_key_same;
+        self.conn_identity_transport_key_refused = conn_identity_transport_key_refused;
+        self.conn_identity_transport_key_sent = conn_identity_transport_key_sent;
+        self.conn_identity_transport_key_undelivered = conn_identity_transport_key_undelivered;
         self.inbound_concurrency_conns_sampled = inbound_concurrency_conns_sampled;
         self.inbound_concurrency_conns_ge_8 = inbound_concurrency_conns_ge_8;
         self.inbound_concurrency_conns_ge_16 = inbound_concurrency_conns_ge_16;
@@ -3012,8 +5159,11 @@ struct SnapshotExtras {
     /// UDP datagrams handed to the socket (all traffic).
     pub packets_sent: u64,
     /// Retransmissions (RTO resends + TLP probes) handed to the socket on
-    /// established connections.
+    /// legacy UDP established connections.
     pub packets_retransmitted: u64,
+    /// On-wire datagram bytes for legacy UDP established-connection
+    /// retransmissions (QUIC declared loss is reported in `quic_lost_bytes`).
+    pub bytes_retransmitted: u64,
     /// Packets abandoned after the maximum number of retransmissions.
     pub packets_abandoned: u64,
     /// Per-packet retransmission-timeout expiries.
@@ -3054,19 +5204,176 @@ struct SnapshotExtras {
     pub inbound_queue_depth_hwm: u32,
     /// Inbound packets the listener dropped because that channel was full.
     pub inbound_queue_drops: u64,
-    /// QUIC upgrade control messages received and ignored (#5940 e1).
+    /// QUIC upgrade control messages received (#5940 e1).
     pub upgrade_control_received: u64,
+    /// `Decline` replies to upgrade offers held back by the per-connection gate.
+    pub upgrade_decline_suppressed: u64,
     /// Hole-punch handshake packets dropped because they were not
     /// encrypted under the attempt's inbound session key (per packet).
     pub handshake_unauthenticated_dropped: u64,
     /// Times the QUIC endpoint went down while the node held it; the node
     /// then runs with QUIC off (#5940 e4).
     pub quic_endpoint_down: u64,
+    /// QUIC endpoints whose socket adapter caught a panic (at most one per
+    /// endpoint); each turns that endpoint off unless the node had already
+    /// released it (#5940). Not counted: a panic in a path's receive task.
+    pub quic_adapter_panicked: u64,
+    /// Times the QUIC crash-loop breaker tripped, so this run started with
+    /// QUIC off (#5940): on a peer (two while UDP exists) and a gateway on
+    /// Windows or with no boot identity (three), runs in a row ended within ten
+    /// minutes after a panic in QUIC code; on a gateway on Linux or macOS a run
+    /// with QUIC enabled ended
+    /// abnormally. The `quic_breaker_start` event says which rule decided.
+    pub quic_breaker_trips: u64,
+    /// Sends the QUIC socket refused with `WouldBlock` (egress cap or full
+    /// socket buffer). Chiefly datagrams quinn's endpoint made on its own,
+    /// such as a Retry, which it drops without retrying.
+    pub quic_send_refused: u64,
+    /// Whether the crash-loop breaker keeps QUIC off in this process.
+    pub quic_breaker_suppressed: bool,
+    /// The QUIC endpoint's state ([`QuicEndpointState::label`]): `up`, or why
+    /// there is no endpoint. A state, never reset, and not activity.
+    pub quic_endpoint: String,
+    /// QUIC-native connect offers built as joiner, at percent 0 and above 0
+    /// (#5940).
+    pub connect_native_offered_zero: u64,
+    pub connect_native_offered_nonzero: u64,
+    /// QUIC-native decisions made as acceptor for an offered request.
+    pub connect_native_decided_native: u64,
+    pub connect_native_decided_udp: u64,
+    /// `Native` decisions received as joiner that failed the attempt: to a
+    /// request with no offer (or percent 0), and to a real offer when it can
+    /// no longer dial native.
+    pub connect_native_decision_without_offer: u64,
+    pub connect_native_decision_native_unsupported: u64,
+    /// `Native` responses dropped past the per-CONNECT cap on refused
+    /// acceptors.
+    pub connect_native_decision_over_cap: u64,
+    /// Retired: always 0. Native-connect demotion was removed; the key stays
+    /// because the snapshot JSON is additive and older nodes still report it.
+    pub connect_native_demotions: u64,
+    /// Retired: always 0, as [`Self::connect_native_demotions`].
+    pub connect_native_acceptor_demotions: u64,
+    /// Native setups not admitted as acceptor (decided UDP instead).
+    pub connect_native_admission_refused: u64,
+    /// Control pairs left out of the arms for lack of setup room.
+    pub connect_native_admission_control_dropped: u64,
+    /// UDP dials that connected after a native setup that failed on the
+    /// path, as joiner and as acceptor (R5's rescue).
+    pub connect_native_rescued_by_udp_joiner: u64,
+    pub connect_native_rescued_by_udp_acceptor: u64,
+    /// UDP dials that connected after ANY failed native setup: the joins
+    /// phase D would lose. Each side counts the UDP dial of its own that
+    /// connected, so phase D's gate reads the SUM of the joiner and acceptor
+    /// fields; neither alone is the figure (whichever side's dial makes the
+    /// connection first counts it, and the other side's does not).
+    pub connect_native_fallback_connected_joiner: u64,
+    pub connect_native_fallback_connected_acceptor: u64,
+    /// A native dial and the UDP dial beside it both connected, UDP first or
+    /// native first; the native connection was kept.
+    pub connect_native_both_dials_connected_udp_first: u64,
+    pub connect_native_both_dials_connected_native_first: u64,
+    /// Survivor-rule decisions: a native connection swapped in for a UDP one,
+    /// or a UDP connection dropped because a native one holds the peer.
+    pub connect_native_survivor_swapped: u64,
+    pub connect_native_survivor_udp_dropped: u64,
+    /// Punch allowance use: setups charged to it, setups that found it spent,
+    /// and setups refused after that.
+    pub connect_native_punch_allowance_used: u64,
+    pub connect_native_punch_allowance_exhausted_peer: u64,
+    pub connect_native_punch_allowance_exhausted_node: u64,
+    pub connect_native_punch_refused_proven: u64,
+    pub connect_native_punch_refused_unproven: u64,
+    /// The last offer built: level, percent, and whether the node could dial
+    /// native. States, never reset, and not activity.
+    pub connect_native_offer_level: u8,
+    pub connect_native_offer_percent: u8,
+    pub connect_native_offer_ready: bool,
     /// QUIC connections this node closed, by close code
     /// ([`QuicCloseCode`]).
     pub quic_close_sent_node_dropped_peer: u64,
     pub quic_close_sent_downgrade: u64,
     pub quic_close_sent_identity_mismatch: u64,
+    pub quic_close_sent_send_abort_limit: u64,
+    pub quic_close_sent_peer_not_acknowledging: u64,
+    pub quic_close_sent_control_refused: u64,
+    pub quic_close_sent_session_ended: u64,
+    pub quic_close_sent_recycle_for_data: u64,
+    /// QUIC connections this node closed with `over_budget`.
+    pub quic_close_sent_over_budget: u64,
+    /// Native QUIC connections this node closed with `version_incompatible`.
+    pub quic_close_sent_version_incompatible: u64,
+    /// Native QUIC connections this node closed with `hello_refused`.
+    pub quic_close_sent_hello_refused: u64,
+    /// QUIC connections closed by the peer's application close, by
+    /// [`QuicCloseCode`] in order; the last slot is a code this node does not
+    /// know (`quic_close_received_<label>`, `..._unknown_code`).
+    pub quic_close_received: [u64; QuicCloseCode::COUNT + 1],
+    /// Upgrade decisions by [`QuicUpgradeOutcome`] (`quic_upgrade_<label>`).
+    pub quic_upgrade: [u64; QuicUpgradeOutcome::COUNT],
+    /// Path fallbacks by [`QuicFallback`] (`quic_fallback_<label>`).
+    pub quic_fallback: [u64; QuicFallback::COUNT],
+    /// Fallbacks the UDP session's end followed within
+    /// `FALLBACK_CHURN_WINDOW` (150 s), by the label of the fallback
+    /// (`quic_churned_fallback_<label>`). Counted at the session's end, so in
+    /// a later snapshot than the fallback when the end comes after the
+    /// period closes: subtract it from `quic_fallback` only over windows much
+    /// longer than 150 s. The rule docs ("Upgrade telemetry") give the gate
+    /// formula.
+    pub quic_churned_fallback: [u64; QuicFallback::COUNT],
+    /// The fallbacks of paths that carried data when they ended, by label
+    /// (`quic_carried_fallback_<label>`): a subset of `quic_fallback`, counted
+    /// by the same decision.
+    pub quic_carried_fallback: [u64; QuicFallback::COUNT],
+    /// Active paths that ended, by [`QuicPathAge`]
+    /// (`quic_path_age_at_close_<label>`).
+    pub quic_path_age_at_close: [u64; QuicPathAge::COUNT],
+    /// QUIC-native setups, by [`NativeSetupOutcome`]
+    /// (`connect_native_setup_<label>`).
+    pub connect_native_setup: [u64; NativeSetupOutcome::COUNT],
+    /// The same for a CONNECT's joiner and acceptor
+    /// (`connect_native_setup_{joiner,acceptor}_<label>`).
+    pub connect_native_setup_joiner: [u64; NativeSetupOutcome::COUNT],
+    pub connect_native_setup_acceptor: [u64; NativeSetupOutcome::COUNT],
+    /// CONNECT dials by arm and side, by [`ConnectArmCounter`]
+    /// (`connect_arm_<label>`).
+    pub connect_arm: [u64; ConnectArmCounter::COUNT],
+    /// Gateway admission of native joins, by [`GatewayAdmission`]
+    /// (`quic_gateway_admission_<label>`).
+    pub quic_gateway_admission: [u64; GatewayAdmission::COUNT],
+    /// Connection evaluator events, by [`EvaluatorEvent`]
+    /// (`connect_evaluator_<label>`).
+    pub connect_evaluator: [u64; EvaluatorEvent::COUNT],
+    /// Native gateway joins, by [`GatewayNativeJoin`]
+    /// (`gateway_native_join_<label>`).
+    pub gateway_native_join: [u64; GatewayNativeJoin::COUNT],
+    /// Why native gateway joins gave no connection, by [`NativeSetupOutcome`]
+    /// (`gateway_native_join_failure_<label>`).
+    pub gateway_native_join_failure: [u64; NativeSetupOutcome::COUNT],
+    /// How long joins to gateways marked native took, by
+    /// [`GatewayNativeJoinTime`] (`gateway_native_join_time_<label>`).
+    pub gateway_native_join_time: [u64; GatewayNativeJoinTime::COUNT],
+    /// Median and p90 of this period's establish latencies, in ms (the
+    /// first `QUIC_ESTABLISH_SAMPLES_MAX` of them), and how many there were.
+    /// Both roles are mixed: a server times from its Offer to `ReadyAck`, a
+    /// client from its Accept to `Ready`, so the two measure different spans.
+    /// Past the cap, which samples are kept depends on arrival order.
+    pub quic_establish_ms_p50: Option<u64>,
+    pub quic_establish_ms_p90: Option<u64>,
+    pub quic_establish_samples: u64,
+    /// Gauges (never reset): paths with a live attempt not yet active, and
+    /// paths active on this node's evidence. Zero outside shadow mode.
+    pub quic_paths_offered_or_dialing: u64,
+    pub quic_paths_active: u64,
+    /// The flow-control window of this node's QUIC connections, per
+    /// connection and direction (0 without an endpoint). A state, not reset,
+    /// and not activity by itself. Field data by window size shows whether
+    /// low-memory nodes, whose window is the 128 KiB floor, are slower on QUIC
+    /// than on UDP over long paths.
+    pub quic_flow_control_window_bytes: u64,
+    /// What QUIC paths' data sends and receives did (`metrics::quic_data`).
+    /// Uploaded flat, a key per non-zero count ([`QuicDataSnapshot::keys`]).
+    pub quic_data: QuicDataSnapshot,
     /// Per-attempt records of the FIRST 8 failed outbound NAT traversals in
     /// the period (not a representative sample of a busy period);
     /// `nat_fail_samples_dropped` counts the rest. Read with the same
@@ -3080,12 +5387,16 @@ struct SnapshotExtras {
     /// Inbound streams refused or evicted during the period, by reason
     /// (see [`InboundStreamOutcome`]; the field suffix is its label). Counts
     /// only, no addresses. The never-reset twin feeds the OTel metric.
+    /// `inbound_stream_complete_charge_past_age` is neither a refusal nor an
+    /// eviction: complete streams a consumer still held past their age limit.
     pub inbound_stream_refused_invalid_length: u32,
     pub inbound_stream_refused_connection_bytes: u32,
     pub inbound_stream_refused_connection_streams: u32,
     pub inbound_stream_closed_too_many_refusals: u32,
     pub inbound_stream_evicted_idle: u32,
     pub inbound_stream_evicted_age: u32,
+    pub inbound_stream_stream_id_on_both_paths: u32,
+    pub inbound_stream_complete_charge_past_age: u32,
     /// Outbound NAT traversals started during the period, by
     /// [`NatAttemptOrigin`] (the field suffix is its label). They sum to
     /// `nat_traversal_attempts`, up to a snapshot race.
@@ -3129,6 +5440,7 @@ struct SnapshotExtras {
     pub quic_ingress_queue_full: u64,
     pub quic_ingress_source_full: u64,
     pub quic_ingress_no_ingress: u64,
+    pub quic_ingress_reserve_full: u64,
     /// Datagrams sent during the period by how the node-wide egress cap
     /// paced them, by [`EgressDecision`], with their bytes, the bytes and
     /// total and longest wait (microseconds) of those that waited, the
@@ -3156,10 +5468,15 @@ struct SnapshotExtras {
     pub egress_streams_refused_other: u64,
     pub egress_debt_hwm_bytes: u64,
     pub egress_debt_forgiven_bytes: u64,
+    pub egress_retransmits_deferred: u64,
+    pub egress_retransmits_uncapped: u64,
+    pub egress_retransmits_uncapped_bytes: u64,
+    pub egress_probes_skipped: u64,
     /// Connection identity decisions during the period, by
     /// [`ConnIdentity`] (the field suffix is its label). Counts only, no
     /// addresses or keys.
     pub conn_identity_set_dialed: u32,
+    pub conn_identity_set_proven: u32,
     pub conn_identity_expected_inbound_bound: u32,
     pub conn_identity_expected_inbound_unbound: u32,
     pub conn_identity_set_connect_request: u32,
@@ -3170,11 +5487,21 @@ struct SnapshotExtras {
     pub conn_identity_same_connect_peer: u32,
     pub conn_identity_changed_connect_peer: u32,
     pub conn_identity_changed_ring_promotion: u32,
+    pub conn_identity_claim_held: u32,
+    pub conn_identity_pending_claim_bound: u32,
+    pub conn_identity_quiet_holder_replaced: u32,
+    pub conn_identity_claim_held_long: u32,
     pub conn_identity_own_key: u32,
     pub conn_identity_duplicate_key: u32,
     pub conn_identity_teardown_key_elsewhere: u32,
     pub conn_identity_teardown_unidentified: u32,
     pub conn_identity_teardown_key_unmapped: u32,
+    pub conn_identity_promotion_key_mismatch: u32,
+    pub conn_identity_transport_key_set: u32,
+    pub conn_identity_transport_key_same: u32,
+    pub conn_identity_transport_key_refused: u32,
+    pub conn_identity_transport_key_sent: u32,
+    pub conn_identity_transport_key_undelivered: u32,
     /// Inbound concurrency per connection during the period; see the
     /// `inbound_concurrency_*` fields of [`TransportSnapshot`].
     pub inbound_concurrency_conns_sampled: u32,
@@ -3193,6 +5520,7 @@ impl SnapshotExtras {
         // packet sets it, and `packets_sent` already covers a live node.
         self.packets_sent != 0
             || self.packets_retransmitted != 0
+            || self.bytes_retransmitted != 0
             || self.packets_abandoned != 0
             || self.rto_expiries != 0
             || self.tlp_probes != 0
@@ -3207,11 +5535,70 @@ impl SnapshotExtras {
             || self.transfers_acked != 0
             || self.inbound_queue_drops != 0
             || self.upgrade_control_received != 0
+            || self.upgrade_decline_suppressed != 0
             || self.handshake_unauthenticated_dropped != 0
             || self.quic_endpoint_down != 0
+            || self.quic_adapter_panicked != 0
+            || self.quic_breaker_trips != 0
+            || self.quic_send_refused != 0
+            || self.connect_native_offered_zero != 0
+            || self.connect_native_offered_nonzero != 0
+            || self.connect_native_decided_native != 0
+            || self.connect_native_decided_udp != 0
+            || self.connect_native_decision_without_offer != 0
+            || self.connect_native_decision_native_unsupported != 0
+            || self.connect_native_decision_over_cap != 0
+            || self.connect_native_admission_refused != 0
+            || self.connect_native_admission_control_dropped != 0
+            || self.connect_native_rescued_by_udp_joiner != 0
+            || self.connect_native_rescued_by_udp_acceptor != 0
+            || self.connect_native_fallback_connected_joiner != 0
+            || self.connect_native_fallback_connected_acceptor != 0
+            || self.connect_native_both_dials_connected_udp_first != 0
+            || self.connect_native_both_dials_connected_native_first != 0
+            || self.connect_native_survivor_swapped != 0
+            || self.connect_native_survivor_udp_dropped != 0
+            || self.connect_native_punch_allowance_used != 0
+            || self.connect_native_punch_allowance_exhausted_peer != 0
+            || self.connect_native_punch_allowance_exhausted_node != 0
+            || self.connect_native_punch_refused_proven != 0
+            || self.connect_native_punch_refused_unproven != 0
             || self.quic_close_sent_node_dropped_peer != 0
             || self.quic_close_sent_downgrade != 0
             || self.quic_close_sent_identity_mismatch != 0
+            || self.quic_close_sent_send_abort_limit != 0
+            || self.quic_close_sent_peer_not_acknowledging != 0
+            || self.quic_close_sent_control_refused != 0
+            || self.quic_close_sent_session_ended != 0
+            || self.quic_close_sent_recycle_for_data != 0
+            || self.quic_close_sent_over_budget != 0
+            || self.quic_close_sent_version_incompatible != 0
+            || self.quic_close_sent_hello_refused != 0
+            || self.quic_close_received.iter().any(|n| *n != 0)
+            || self.quic_upgrade.iter().any(|n| *n != 0)
+            || self.quic_fallback.iter().any(|n| *n != 0)
+            || self
+                .quic_churned_fallback
+                .iter()
+                .any(|n| *n != 0)
+            || self
+                .quic_carried_fallback
+                .iter()
+                .any(|n| *n != 0)
+            || self.quic_path_age_at_close.iter().any(|n| *n != 0)
+            || self.connect_native_setup.iter().any(|n| *n != 0)
+            || self.connect_native_setup_joiner.iter().any(|n| *n != 0)
+            || self.connect_native_setup_acceptor.iter().any(|n| *n != 0)
+            || self.connect_arm.iter().any(|n| *n != 0)
+            || self.quic_gateway_admission.iter().any(|n| *n != 0)
+            || self.connect_evaluator.iter().any(|n| *n != 0)
+            || self.gateway_native_join.iter().any(|n| *n != 0)
+            || self.gateway_native_join_failure.iter().any(|n| *n != 0)
+            || self.gateway_native_join_time.iter().any(|n| *n != 0)
+            || self.quic_establish_samples != 0
+            || self.quic_paths_offered_or_dialing != 0
+            || self.quic_paths_active != 0
+            || self.quic_data.has_activity()
             || !self.nat_fail_samples.is_empty()
             || self.inbound_stream_refused_invalid_length != 0
             || self.inbound_stream_refused_connection_bytes != 0
@@ -3219,6 +5606,8 @@ impl SnapshotExtras {
             || self.inbound_stream_closed_too_many_refusals != 0
             || self.inbound_stream_evicted_idle != 0
             || self.inbound_stream_evicted_age != 0
+            || self.inbound_stream_stream_id_on_both_paths != 0
+            || self.inbound_stream_complete_charge_past_age != 0
             || self.nat_attempts_connect_joiner != 0
             || self.nat_attempts_connect_acceptor != 0
             || self.nat_attempts_gateway != 0
@@ -3243,6 +5632,7 @@ impl SnapshotExtras {
             || self.quic_ingress_queue_full != 0
             || self.quic_ingress_source_full != 0
             || self.quic_ingress_no_ingress != 0
+            || self.quic_ingress_reserve_full != 0
             // The debt high-water mark alone is not activity: it is only set
             // by a charge, which also counts a packet.
             || self.egress_immediate != 0
@@ -3258,7 +5648,12 @@ impl SnapshotExtras {
             || self.egress_streams_refused_connection != 0
             || self.egress_streams_refused_other != 0
             || self.egress_debt_forgiven_bytes != 0
+            || self.egress_retransmits_deferred != 0
+            || self.egress_retransmits_uncapped != 0
+            || self.egress_retransmits_uncapped_bytes != 0
+            || self.egress_probes_skipped != 0
             || self.conn_identity_set_dialed != 0
+            || self.conn_identity_set_proven != 0
             || self.conn_identity_expected_inbound_bound != 0
             || self.conn_identity_expected_inbound_unbound != 0
             || self.conn_identity_set_connect_request != 0
@@ -3269,11 +5664,21 @@ impl SnapshotExtras {
             || self.conn_identity_same_connect_peer != 0
             || self.conn_identity_changed_connect_peer != 0
             || self.conn_identity_changed_ring_promotion != 0
+            || self.conn_identity_claim_held != 0
+            || self.conn_identity_pending_claim_bound != 0
+            || self.conn_identity_quiet_holder_replaced != 0
+            || self.conn_identity_claim_held_long != 0
             || self.conn_identity_own_key != 0
             || self.conn_identity_duplicate_key != 0
             || self.conn_identity_teardown_key_elsewhere != 0
             || self.conn_identity_teardown_unidentified != 0
             || self.conn_identity_teardown_key_unmapped != 0
+            || self.conn_identity_promotion_key_mismatch != 0
+            || self.conn_identity_transport_key_set != 0
+            || self.conn_identity_transport_key_same != 0
+            || self.conn_identity_transport_key_refused != 0
+            || self.conn_identity_transport_key_sent != 0
+            || self.conn_identity_transport_key_undelivered != 0
             // The thresholds and the maximum are set only with a sampled
             // connection in the same period (`record_inbound_concurrency`
             // updates them under one lock), so `conns_sampled` alone decides.
@@ -3300,27 +5705,53 @@ pub fn init_transfer_event_channel() -> mpsc::Receiver<TransferEvent> {
 }
 
 /// Emit a transfer started event.
-/// Returns immediately if telemetry is not enabled (sender not initialized).
+///
+/// The central OTLP collector drops `transfer_started` unconditionally
+/// (`filter/drop_transfer_started`, ~9.5% of raw telemetry volume) because
+/// `transfer_completed` and `transfer_failed` already carry the outcome, byte
+/// count, and duration. In production builds this is a no-op so `Started`
+/// events do not serialize timestamps or contend for `TRANSFER_EVENT_SENDER`
+/// against `Completed`/`Failed` during collector flushes. In `#[cfg(test)]`
+/// builds the per-thread test log still records the event for transport tests.
 pub fn emit_transfer_started(
     stream_id: u64,
     peer_addr: SocketAddr,
     expected_bytes: u64,
     direction: TransferDirection,
+    transport: TransferTransport,
 ) {
-    let sender_guard = TRANSFER_EVENT_SENDER.read();
-    if let Some(sender) = sender_guard.as_ref() {
-        let event = TransferEvent::Started {
-            stream_id,
-            peer_addr,
-            expected_bytes,
-            direction,
-            tx_id: None, // Transaction ID not available at transport layer
-            timestamp: crate::tracing::telemetry::current_timestamp_ms(),
-        };
-        // Fire-and-forget: try_send avoids blocking the transport layer; channel full means telemetry drops
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = sender.try_send(event);
-    }
+    #[cfg(test)]
+    note_transfer_event(stream_id, "transfer_started", transport);
+    let _ = (stream_id, peer_addr, expected_bytes, direction, transport);
+}
+
+// Test-only: the transfer events emitted on this thread, as (stream id, event,
+// transport), so a test finds its own: events are recorded per thread and
+// transfers run on the test's thread (a current-thread runtime), so another
+// test's events never land here. Kept apart from the QUIC event log, which every
+// transfer would otherwise crowd.
+#[cfg(test)]
+thread_local! {
+    static TRANSFER_TEST_LOG: std::cell::RefCell<Vec<(u64, &'static str, TransferTransport)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn note_transfer_event(stream_id: u64, event: &'static str, transport: TransferTransport) {
+    TRANSFER_TEST_LOG.with(|log| log.borrow_mut().push((stream_id, event, transport)));
+}
+
+/// Test-only: the transfer events of `stream_id` emitted on this thread, in
+/// order.
+#[cfg(test)]
+pub(crate) fn transfer_events_of(stream_id: u64) -> Vec<(&'static str, TransferTransport)> {
+    TRANSFER_TEST_LOG.with(|log| {
+        log.borrow()
+            .iter()
+            .filter(|(id, _, _)| *id == stream_id)
+            .map(|(_, event, transport)| (*event, *transport))
+            .collect()
+    })
 }
 
 /// Emit a transfer completed event.
@@ -3342,7 +5773,10 @@ pub fn emit_transfer_completed(
     min_rtt_ms: Option<u32>,
     peak_flightsize_bytes: Option<u32>,
     direction: TransferDirection,
+    transport: TransferTransport,
 ) {
+    #[cfg(test)]
+    note_transfer_event(stream_id, "transfer_completed", transport);
     let sender_guard = TRANSFER_EVENT_SENDER.read();
     if let Some(sender) = sender_guard.as_ref() {
         let event = TransferEvent::Completed {
@@ -3361,6 +5795,7 @@ pub fn emit_transfer_completed(
             min_rtt_ms,
             peak_flightsize_bytes,
             direction,
+            transport,
             timestamp: crate::tracing::telemetry::current_timestamp_ms(),
         };
         // Fire-and-forget: try_send avoids blocking the transport layer; channel full means telemetry drops
@@ -3378,7 +5813,10 @@ pub fn emit_transfer_failed(
     reason: String,
     elapsed_ms: u64,
     direction: TransferDirection,
+    transport: TransferTransport,
 ) {
+    #[cfg(test)]
+    note_transfer_event(stream_id, "transfer_failed", transport);
     let sender_guard = TRANSFER_EVENT_SENDER.read();
     if let Some(sender) = sender_guard.as_ref() {
         let event = TransferEvent::Failed {
@@ -3388,6 +5826,7 @@ pub fn emit_transfer_failed(
             reason,
             elapsed_ms,
             direction,
+            transport,
             timestamp: crate::tracing::telemetry::current_timestamp_ms(),
         };
         // Fire-and-forget: try_send avoids blocking the transport layer; channel full means telemetry drops
@@ -3934,9 +6373,9 @@ mod tests {
         metrics.record_rto_expiry();
         metrics.record_rto_expiry();
         metrics.record_tlp_probe();
-        metrics.record_retransmission_sent();
-        metrics.record_retransmission_sent();
-        metrics.record_retransmission_sent();
+        metrics.record_retransmission_sent(1200);
+        metrics.record_retransmission_sent(800);
+        metrics.record_retransmission_sent(400);
         metrics.record_packet_abandoned();
         metrics.record_standalone_ack(60);
         metrics.record_standalone_ack(40);
@@ -3947,10 +6386,35 @@ mod tests {
         assert_eq!(snap.rto_expiries, 2);
         assert_eq!(snap.tlp_probes, 1);
         assert_eq!(snap.packets_retransmitted, 3);
+        assert_eq!(snap.bytes_retransmitted, 2400);
         assert_eq!(snap.packets_abandoned, 1);
         assert_eq!(snap.standalone_ack_packets, 2);
         assert_eq!(snap.standalone_ack_bytes, 100);
         assert!(metrics.take_snapshot().is_none(), "counters must reset");
+    }
+
+    #[test]
+    fn bytes_retransmitted_alone_is_activity_and_resets() {
+        assert!(
+            SnapshotExtras {
+                bytes_retransmitted: 1,
+                ..Default::default()
+            }
+            .has_activity(),
+            "trailing bytes_retransmitted after a split concurrent swap must not be dropped"
+        );
+
+        let metrics = TransportMetrics::new();
+        metrics.record_retransmission_sent(1350);
+        let snap = metrics
+            .take_snapshot()
+            .expect("record_retransmission_sent alone must produce a snapshot");
+        assert_eq!(snap.packets_retransmitted, 1);
+        assert_eq!(snap.bytes_retransmitted, 1350);
+        let after = metrics.read_snapshot();
+        assert_eq!(after.packets_retransmitted, 0);
+        assert_eq!(after.bytes_retransmitted, 0);
+        assert!(metrics.take_snapshot().is_none());
     }
 
     /// `packets_sent` is metered by `record_packet_sent`, alongside the
@@ -3968,8 +6432,8 @@ mod tests {
         assert_eq!(metrics.cumulative_packets().0, 3, "cumulative is not reset");
     }
 
-    /// A FixedRate transfer has no bounded cwnd. It must not feed the cwnd
-    /// accumulators, and `avg_cwnd_bytes` must then be null, not a sentinel.
+    /// A transfer with no bounded cwnd must not feed the cwnd accumulators,
+    /// and `avg_cwnd_bytes` must then be null, not a sentinel.
     #[test]
     fn unbounded_cwnd_transfer_leaves_avg_cwnd_null() {
         let metrics = TransportMetrics::new();
@@ -4031,8 +6495,61 @@ mod tests {
         assert_eq!(snap.inbound_queue_drops, 1);
     }
 
+    /// The QUIC-native connect counters reach the snapshot by kind and reset;
+    /// the effective offer is a state that stays.
+    #[test]
+    fn connect_native_counters_reach_snapshot_and_reset() {
+        use crate::operations::connect::native::{
+            JoinerDecisionFailure, NativeDecision, NativeOffer,
+        };
+        let metrics = TransportMetrics::new();
+        metrics.record_connect_native_offered(NativeOffer::capable(0), false);
+        metrics.record_connect_native_offered(NativeOffer::capable(0), false);
+        metrics.record_connect_native_offered(NativeOffer::capable(25), true);
+        metrics.record_connect_native_decided(NativeDecision::Udp);
+        metrics.record_connect_native_decided(NativeDecision::Udp);
+        metrics.record_connect_native_decided(NativeDecision::Native);
+        metrics.record_connect_native_decision_failure(JoinerDecisionFailure::DecisionWithoutOffer);
+        metrics.record_connect_native_decision_failure(JoinerDecisionFailure::NativeUnsupported);
+        metrics.record_connect_native_decision_failure(JoinerDecisionFailure::NativeUnsupported);
+        let snap = metrics.take_snapshot().expect("offers are activity");
+        assert_eq!(snap.connect_native_offered_zero, 2);
+        assert_eq!(snap.connect_native_offered_nonzero, 1);
+        assert_eq!(snap.connect_native_decided_udp, 2);
+        assert_eq!(snap.connect_native_decided_native, 1);
+        assert_eq!(snap.connect_native_decision_without_offer, 1);
+        assert_eq!(snap.connect_native_decision_native_unsupported, 2);
+        assert_eq!(snap.connect_native_offer_level, 1);
+        assert_eq!(snap.connect_native_offer_percent, 25);
+        assert!(snap.connect_native_offer_ready);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["connect_native_offered_zero"], 2);
+        assert_eq!(json["connect_native_offer_percent"], 25);
+        assert!(metrics.take_snapshot().is_none(), "the counters reset");
+        metrics.record_connect_native_decided(NativeDecision::Udp);
+        let snap = metrics.take_snapshot().expect("a decision is activity");
+        assert_eq!(snap.connect_native_offer_percent, 25, "the state stays");
+        assert_eq!(snap.connect_native_offered_zero, 0);
+    }
+
     /// Received QUIC upgrade control messages reach the snapshot, count as
     /// activity on their own, and reset.
+    #[test]
+    fn upgrade_decline_suppressed_reaches_snapshot_and_resets() {
+        let metrics = TransportMetrics::new();
+        metrics.record_upgrade_decline_suppressed();
+        metrics.record_upgrade_decline_suppressed();
+        let snap = metrics
+            .take_snapshot()
+            .expect("a held back reply is activity");
+        assert_eq!(snap.upgrade_decline_suppressed, 2);
+        assert_eq!(metrics.cumulative_upgrade_decline_suppressed(), 2);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["upgrade_decline_suppressed"], 2);
+        assert!(metrics.take_snapshot().is_none(), "the counter must reset");
+        assert_eq!(metrics.cumulative_upgrade_decline_suppressed(), 2);
+    }
+
     #[test]
     fn upgrade_control_received_reaches_snapshot_and_resets() {
         let metrics = TransportMetrics::new();
@@ -4097,6 +6614,234 @@ mod tests {
         assert_eq!(metrics.quic_endpoint_down_at(local), 1);
     }
 
+    /// Socket-adapter panics reach the snapshot and its JSON, count as
+    /// activity on their own, and reset.
+    #[test]
+    fn quic_adapter_panicked_reaches_snapshot_and_resets() {
+        let metrics = TransportMetrics::new();
+        let local: SocketAddr = "10.255.10.2:7".parse().unwrap();
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "a fresh instance is idle"
+        );
+        metrics.record_quic_adapter_panicked(local);
+        let snap = metrics
+            .take_snapshot()
+            .expect("a caught panic alone is activity");
+        assert_eq!(snap.quic_adapter_panicked, 1);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["quic_adapter_panicked"], 1);
+        assert!(metrics.take_snapshot().is_none(), "the counter must reset");
+        assert_eq!(metrics.quic_adapter_panicked_at(local), 1);
+    }
+
+    /// The QUIC flow-control window is a state: carried in every snapshot,
+    /// not reset, and not activity by itself.
+    #[test]
+    fn quic_flow_control_window_is_a_state_in_the_snapshot() {
+        let metrics = TransportMetrics::new();
+        metrics.set_quic_flow_control_window_bytes(128 * 1024);
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "the window alone is not activity"
+        );
+        metrics.record_upgrade_control_received();
+        let snap = metrics.take_snapshot().expect("activity");
+        assert_eq!(snap.quic_flow_control_window_bytes, 128 * 1024);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["quic_flow_control_window_bytes"], 128 * 1024);
+        metrics.record_upgrade_control_received();
+        let snap = metrics.take_snapshot().expect("activity");
+        assert_eq!(snap.quic_flow_control_window_bytes, 128 * 1024, "not reset");
+    }
+
+    /// The QUIC data counts go through `take_snapshot` end to end: a count makes
+    /// the period active and reaches the upload under its key, the next period
+    /// is empty, the gauge alone is not activity and is not reset, and a read
+    /// that does not reset leaves the counts for the next snapshot.
+    #[test]
+    fn quic_data_counts_go_through_take_snapshot() {
+        use crate::transport::quic::path::{QuicSendResult, SendKind};
+        let metrics = TransportMetrics::new();
+        metrics.quic_data.data_path_started();
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "the gauge alone is not activity"
+        );
+        metrics
+            .quic_data
+            .record_send(SendKind::Short, QuicSendResult::Sent);
+        let peek = metrics.read_snapshot();
+        assert_eq!(peek.quic_data.sends.iter().sum::<u64>(), 1);
+        let snap = metrics.take_snapshot().expect("a send is activity");
+        let json = snap.upload_json().unwrap();
+        assert_eq!(
+            json["quic_data_send_short_sent"], 1,
+            "the peek did not reset"
+        );
+        assert_eq!(json["quic_live_data_paths"], 1);
+        assert!(metrics.take_snapshot().is_none(), "the count was reset");
+        metrics.quic_data.record_open(false);
+        let snap = metrics.take_snapshot().expect("an open is activity");
+        let json = snap.upload_json().unwrap();
+        assert_eq!(json["quic_live_data_paths"], 1, "the gauge survives");
+        assert!(json.get("quic_data_send_short_sent").is_none());
+        assert_eq!(json["quic_sends"], 1);
+    }
+
+    /// quinn's per-path loss counts go through `take_snapshot` end to end: a
+    /// report makes the period active and reaches the upload under its keys with
+    /// its own values, the loss-rate bucket included, a read that does not reset
+    /// leaves them, and the next period is empty.
+    #[test]
+    fn quic_path_loss_goes_through_take_snapshot() {
+        let metrics: &'static TransportMetrics = Box::leak(Box::new(TransportMetrics::new()));
+        let mut window = PathLossWindow::new(&metrics.quic_data);
+        metrics.quic_data.record_path_loss(
+            &mut window,
+            crate::transport::quic::recycle::PathLoss {
+                sent_packets: 1000,
+                lost_packets: 7,
+                lost_bytes: 8400,
+                congestion_events: 3,
+            },
+            false,
+        );
+        let peek = metrics.read_snapshot();
+        assert_eq!(peek.quic_data.lost_packets, 7);
+        let snap = metrics.take_snapshot().expect("a report is activity");
+        let json = snap.upload_json().unwrap();
+        assert_eq!(json["quic_sent_packets"], 1000, "the peek did not reset");
+        assert_eq!(json["quic_lost_packets"], 7);
+        assert_eq!(json["quic_lost_bytes"], 8400);
+        assert_eq!(json["quic_congestion_events"], 3);
+        assert_eq!(json["quic_loss_rate_lt_1pct"], 1);
+        assert_eq!(json["quic_loss_rate_zero"], 0, "a gauge of 0 is sent");
+        assert!(
+            json.get("quic_ended_loss_rate_zero").is_none(),
+            "a count of 0 is not"
+        );
+        assert!(json.get("quic_ended_paths_below_floor").is_none());
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "the sums were reset, and the bucket alone is not activity"
+        );
+        assert_eq!(metrics.read_snapshot().quic_data.loss_rate[2], 1, "a gauge");
+        // A path that ends below the floor reaches the JSON by its own key.
+        drop(PathLossWindow::new(&metrics.quic_data));
+        let json = metrics
+            .take_snapshot()
+            .expect("an ended path is activity")
+            .upload_json()
+            .unwrap();
+        assert_eq!(json["quic_ended_paths_below_floor"], 1);
+    }
+
+    /// A breaker trip reaches the snapshot and its JSON, counts as activity
+    /// on its own, and resets; the suppressed state is carried while it
+    /// holds and is not activity by itself.
+    #[test]
+    fn quic_breaker_reaches_snapshot_and_trips_reset() {
+        let metrics = TransportMetrics::new();
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "a fresh instance is idle"
+        );
+        metrics.set_quic_breaker_suppressed(true);
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "a suppressed state alone is not activity"
+        );
+        metrics.record_quic_breaker_trip();
+        let snap = metrics
+            .take_snapshot()
+            .expect("a breaker trip alone is activity");
+        assert_eq!(snap.quic_breaker_trips, 1);
+        assert!(snap.quic_breaker_suppressed);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["quic_breaker_trips"], 1);
+        assert_eq!(json["quic_breaker_suppressed"], true);
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "the trip count must reset"
+        );
+        metrics.record_upgrade_control_received();
+        let snap = metrics.take_snapshot().expect("activity");
+        assert_eq!(snap.quic_breaker_trips, 0);
+        assert!(snap.quic_breaker_suppressed, "the state is not reset");
+    }
+
+    /// The endpoint state reaches the snapshot as its label, is not activity,
+    /// is never reset, and `died` is final: nothing recorded after a death
+    /// replaces it.
+    #[test]
+    fn quic_endpoint_state_reaches_snapshot_and_died_is_final() {
+        let metrics = TransportMetrics::new();
+        assert_eq!(metrics.quic_endpoint_state(), QuicEndpointState::Unknown);
+        metrics.set_quic_endpoint_state(QuicEndpointState::Up);
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "an endpoint state alone is not activity"
+        );
+        metrics.record_upgrade_control_received();
+        let snap = metrics.take_snapshot().expect("activity");
+        assert_eq!(snap.quic_endpoint, "up");
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["quic_endpoint"], "up");
+        metrics.record_quic_endpoint_down("127.0.0.1:1".parse().unwrap());
+        assert_eq!(metrics.quic_endpoint_state(), QuicEndpointState::Died);
+        for state in QuicEndpointState::ALL {
+            metrics.set_quic_endpoint_state(state);
+            assert_eq!(
+                metrics.quic_endpoint_state(),
+                QuicEndpointState::Died,
+                "{state:?} after a death"
+            );
+        }
+        let snap = metrics.take_snapshot().expect("the death is activity");
+        assert_eq!(snap.quic_endpoint, "died", "the state is not reset");
+    }
+
+    /// A rebuilt endpoint makes the state `Up` again, except one that
+    /// already died: its death stays the state.
+    #[test]
+    fn a_rebuilt_endpoint_replaces_died_only_while_it_is_up() {
+        let metrics = TransportMetrics::new();
+        metrics.record_quic_endpoint_down("127.0.0.1:1".parse().unwrap());
+        assert_eq!(metrics.quic_endpoint_state(), QuicEndpointState::Died);
+        metrics.record_quic_endpoint_rebuilt(false);
+        assert_eq!(metrics.quic_endpoint_state(), QuicEndpointState::Died);
+        metrics.record_quic_endpoint_rebuilt(true);
+        assert_eq!(metrics.quic_endpoint_state(), QuicEndpointState::Up);
+    }
+
+    /// Every endpoint state has its own label and survives the round trip
+    /// through the atomic.
+    #[test]
+    fn quic_endpoint_states_have_distinct_labels_and_round_trip() {
+        let labels: std::collections::BTreeSet<_> =
+            QuicEndpointState::ALL.iter().map(|s| s.label()).collect();
+        assert_eq!(labels.len(), QuicEndpointState::ALL.len());
+        for state in QuicEndpointState::ALL {
+            assert_eq!(QuicEndpointState::from_u8(state as u8), state);
+        }
+        assert_eq!(QuicEndpointState::from_u8(200), QuicEndpointState::Unknown);
+    }
+
+    #[test]
+    fn quic_send_refused_is_activity_reaches_snapshot_and_resets() {
+        let metrics = TransportMetrics::new();
+        assert!(metrics.take_snapshot().is_none());
+        metrics.record_quic_send_refused();
+        let snap = metrics
+            .take_snapshot()
+            .expect("a refused send alone is activity");
+        assert_eq!(snap.quic_send_refused, 1);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["quic_send_refused"], 1);
+        assert!(metrics.take_snapshot().is_none(), "the count must reset");
+    }
+
     /// The snapshot field that carries the period count of closes sent
     /// with `code`. Exhaustive on purpose: a new `QuicCloseCode` fails to
     /// compile here until it is given a `TransportSnapshot` field.
@@ -4105,6 +6850,14 @@ mod tests {
             QuicCloseCode::NodeDroppedPeer => snap.quic_close_sent_node_dropped_peer,
             QuicCloseCode::Downgrade => snap.quic_close_sent_downgrade,
             QuicCloseCode::IdentityMismatch => snap.quic_close_sent_identity_mismatch,
+            QuicCloseCode::SendAbortLimit => snap.quic_close_sent_send_abort_limit,
+            QuicCloseCode::PeerNotAcknowledging => snap.quic_close_sent_peer_not_acknowledging,
+            QuicCloseCode::ControlRefused => snap.quic_close_sent_control_refused,
+            QuicCloseCode::SessionEnded => snap.quic_close_sent_session_ended,
+            QuicCloseCode::RecycleForData => snap.quic_close_sent_recycle_for_data,
+            QuicCloseCode::OverBudget => snap.quic_close_sent_over_budget,
+            QuicCloseCode::VersionIncompatible => snap.quic_close_sent_version_incompatible,
+            QuicCloseCode::HelloRefused => snap.quic_close_sent_hello_refused,
         }
     }
 
@@ -4136,6 +6889,344 @@ mod tests {
         }
     }
 
+    /// The slot counts of a family: one record per slot index plus one, so
+    /// each slot has its own value, alone counts as activity, and resets.
+    fn check_quic_family<const N: usize>(
+        record: impl Fn(&TransportMetrics, usize, SocketAddr),
+        read: impl Fn(&TransportSnapshot) -> [u64; N],
+    ) {
+        let remote: SocketAddr = "10.255.11.2:7".parse().unwrap();
+        for slot in 0..N {
+            let metrics = TransportMetrics::new();
+            for _ in 0..=slot {
+                record(&metrics, slot, remote);
+            }
+            let snap = metrics.take_snapshot().expect("a count alone is activity");
+            let mut expected = [0u64; N];
+            expected[slot] = slot as u64 + 1;
+            assert_eq!(read(&snap), expected, "slot {slot}");
+            assert!(metrics.take_snapshot().is_none(), "slot {slot} must reset");
+        }
+    }
+
+    #[test]
+    fn quic_upgrade_outcomes_count_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, remote| m.record_quic_upgrade(QuicUpgradeOutcome::ALL[slot], remote),
+            |snap| snap.quic_upgrade,
+        );
+    }
+
+    #[test]
+    fn quic_fallbacks_count_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, remote| m.record_quic_fallback(QuicFallback::ALL[slot], remote),
+            |snap| snap.quic_fallback,
+        );
+    }
+
+    #[test]
+    fn quic_carried_fallbacks_count_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, remote| m.record_quic_carried_fallback(QuicFallback::ALL[slot], remote),
+            |snap| snap.quic_carried_fallback,
+        );
+    }
+
+    #[test]
+    fn quic_churned_fallbacks_count_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, remote| m.record_quic_churned_fallback(QuicFallback::ALL[slot], remote),
+            |snap| snap.quic_churned_fallback,
+        );
+    }
+
+    /// A raw close code is counted under its name; one this node does not
+    /// know, under the last slot.
+    #[test]
+    fn quic_close_received_counts_by_raw_code_and_reset() {
+        let raw = |slot: usize| {
+            QuicCloseCode::ALL
+                .get(slot)
+                .map_or(0xAB, |code| u64::from(code.code()))
+        };
+        check_quic_family(
+            |m, slot, remote| m.record_quic_close_received(raw(slot), remote),
+            |snap| snap.quic_close_received,
+        );
+    }
+
+    #[test]
+    fn only_path_failures_say_native_failed_on_path() {
+        let counted: Vec<NativeSetupOutcome> = NativeSetupOutcome::ALL
+            .into_iter()
+            .filter(|o| o.says_native_failed_on_path())
+            .collect();
+        assert_eq!(
+            counted,
+            [
+                NativeSetupOutcome::TimedOut,
+                NativeSetupOutcome::HandshakeFailed,
+                NativeSetupOutcome::HelloLost,
+            ]
+        );
+    }
+
+    #[test]
+    fn connect_native_setup_outcomes_count_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, remote| m.record_connect_native_setup(NativeSetupOutcome::ALL[slot], remote),
+            |snap| snap.connect_native_setup,
+        );
+    }
+
+    /// The two admission counters (treated refusals, control drops) are each
+    /// activity, reach the snapshot and its JSON under their own keys, and
+    /// reset with the snapshot.
+    #[test]
+    fn native_admission_counters_count_snapshot_and_reset() {
+        let metrics = TransportMetrics::new();
+        assert!(
+            metrics.take_snapshot().is_none(),
+            "a fresh instance is idle"
+        );
+        metrics.record_connect_native_admission_refused();
+        metrics.record_connect_native_control_dropped();
+        metrics.record_connect_native_control_dropped();
+        let snap = metrics.take_snapshot().expect("activity");
+        assert_eq!(snap.connect_native_admission_refused, 1);
+        assert_eq!(snap.connect_native_admission_control_dropped, 2);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["connect_native_admission_control_dropped"], 2);
+        assert!(metrics.take_snapshot().is_none(), "both reset");
+    }
+
+    /// The two retired demotion keys stay in the snapshot JSON (it is
+    /// additive and older nodes still report them), always 0.
+    #[test]
+    fn retired_demotion_keys_stay_in_the_snapshot_as_zero() {
+        let metrics = TransportMetrics::new();
+        metrics.record_connect_native_decision_over_cap();
+        let snap = metrics
+            .take_snapshot()
+            .expect("a decision drop is activity");
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["connect_native_demotions"], 0);
+        assert_eq!(json["connect_native_acceptor_demotions"], 0);
+    }
+
+    #[test]
+    fn connect_native_setup_by_side_counts_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, _| {
+                m.record_connect_native_setup_by_side(
+                    NativeConnectSide::Joiner,
+                    NativeSetupOutcome::ALL[slot],
+                )
+            },
+            |snap| snap.connect_native_setup_joiner,
+        );
+        check_quic_family(
+            |m, slot, _| {
+                m.record_connect_native_setup_by_side(
+                    NativeConnectSide::Acceptor,
+                    NativeSetupOutcome::ALL[slot],
+                )
+            },
+            |snap| snap.connect_native_setup_acceptor,
+        );
+    }
+
+    /// Each (arm, side) dial moves its own attempts counter, and its
+    /// established counter only when it gave a connection; nothing else moves.
+    #[test]
+    fn connect_arm_dials_count_attempts_and_established_apart() {
+        use ConnectArmCounter as C;
+        let cases = [
+            (
+                ConnectArm::Treated,
+                NativeConnectSide::Joiner,
+                C::TreatedAttemptsJoiner,
+                C::TreatedEstablishedJoiner,
+            ),
+            (
+                ConnectArm::Treated,
+                NativeConnectSide::Acceptor,
+                C::TreatedAttemptsAcceptor,
+                C::TreatedEstablishedAcceptor,
+            ),
+            (
+                ConnectArm::Control,
+                NativeConnectSide::Joiner,
+                C::ControlAttemptsJoiner,
+                C::ControlEstablishedJoiner,
+            ),
+            (
+                ConnectArm::Control,
+                NativeConnectSide::Acceptor,
+                C::ControlAttemptsAcceptor,
+                C::ControlEstablishedAcceptor,
+            ),
+        ];
+        for (arm, side, attempts, established) in cases {
+            let metrics = TransportMetrics::new();
+            metrics.record_connect_arm(arm, side, false);
+            let snap = metrics.take_snapshot().expect("a count is activity");
+            let mut want = [0u64; ConnectArmCounter::COUNT];
+            want[attempts as usize] = 1;
+            assert_eq!(snap.connect_arm, want, "{arm:?} {side:?} failed dial");
+            metrics.record_connect_arm(arm, side, true);
+            let snap = metrics.take_snapshot().expect("a count is activity");
+            want[established as usize] = 1;
+            assert_eq!(snap.connect_arm, want, "{arm:?} {side:?} connected dial");
+            assert!(metrics.take_snapshot().is_none(), "reset");
+        }
+    }
+
+    #[test]
+    fn connect_evaluator_events_count_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, _| m.record_connect_evaluator(EvaluatorEvent::ALL[slot]),
+            |snap| snap.connect_evaluator,
+        );
+    }
+
+    #[test]
+    fn gateway_admission_outcomes_count_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, _| m.record_gateway_admission(GatewayAdmission::ALL[slot]),
+            |snap| snap.quic_gateway_admission,
+        );
+    }
+
+    #[test]
+    fn gateway_native_join_outcomes_count_snapshot_and_reset() {
+        check_quic_family(
+            |m, slot, remote| m.record_gateway_native_join(GatewayNativeJoin::ALL[slot], remote),
+            |snap| snap.gateway_native_join,
+        );
+        check_quic_family(
+            |m, slot, remote| {
+                m.record_gateway_native_join_failure(NativeSetupOutcome::ALL[slot], remote)
+            },
+            |snap| snap.gateway_native_join_failure,
+        );
+        // One duration per bucket, at its lower edge.
+        let edges = [0, 1_000, 2_000, 5_000, 10_000, 20_000];
+        check_quic_family(
+            |m, slot, remote| {
+                m.record_gateway_native_join_time(
+                    std::time::Duration::from_millis(edges[slot]),
+                    remote,
+                )
+            },
+            |snap| snap.gateway_native_join_time,
+        );
+    }
+
+    #[test]
+    fn gateway_native_join_time_buckets_split_at_their_edges() {
+        use std::time::Duration;
+        for (ms, want) in [
+            (0, GatewayNativeJoinTime::Lt1S),
+            (999, GatewayNativeJoinTime::Lt1S),
+            (1_000, GatewayNativeJoinTime::Lt2S),
+            (1_999, GatewayNativeJoinTime::Lt2S),
+            (2_000, GatewayNativeJoinTime::Lt5S),
+            (4_999, GatewayNativeJoinTime::Lt5S),
+            (5_000, GatewayNativeJoinTime::Lt10S),
+            (9_999, GatewayNativeJoinTime::Lt10S),
+            (10_000, GatewayNativeJoinTime::Lt20S),
+            (19_999, GatewayNativeJoinTime::Lt20S),
+            (20_000, GatewayNativeJoinTime::Ge20S),
+            (3_600_000, GatewayNativeJoinTime::Ge20S),
+        ] {
+            assert_eq!(
+                GatewayNativeJoinTime::bucket(Duration::from_millis(ms)),
+                want,
+                "{ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn quic_path_age_buckets_count_snapshot_and_reset() {
+        let secs = [0, 59, 60, 599, 600, 3599, 3600, 86399, 86400];
+        let want = [2, 2, 2, 2, 1];
+        let metrics = TransportMetrics::new();
+        let remote: SocketAddr = "10.255.11.3:7".parse().unwrap();
+        for s in secs {
+            metrics.record_quic_path_closed(std::time::Duration::from_secs(s), remote);
+        }
+        let snap = metrics.take_snapshot().expect("a closed path is activity");
+        assert_eq!(snap.quic_path_age_at_close, want);
+        assert!(metrics.take_snapshot().is_none());
+        check_quic_family(
+            |m, slot, remote| {
+                let age = [0, 60, 600, 3600, 86400][slot];
+                m.record_quic_path_closed(std::time::Duration::from_secs(age), remote)
+            },
+            |snap| snap.quic_path_age_at_close,
+        );
+    }
+
+    #[test]
+    fn quic_establish_latency_reports_percentiles_and_resets() {
+        let metrics = TransportMetrics::new();
+        let remote: SocketAddr = "10.255.11.4:7".parse().unwrap();
+        assert!(metrics.take_snapshot().is_none());
+        for ms in 1..=10u64 {
+            metrics.record_quic_establish_latency(std::time::Duration::from_millis(ms), remote);
+        }
+        let snap = metrics.take_snapshot().expect("a sample is activity");
+        assert_eq!(
+            (
+                snap.quic_establish_ms_p50,
+                snap.quic_establish_ms_p90,
+                snap.quic_establish_samples
+            ),
+            (Some(5), Some(9), 10)
+        );
+        assert!(metrics.take_snapshot().is_none());
+        for _ in 0..QUIC_ESTABLISH_SAMPLES_MAX + 5 {
+            metrics.record_quic_establish_latency(std::time::Duration::from_millis(3), remote);
+        }
+        let snap = metrics.take_snapshot().unwrap();
+        assert_eq!(
+            snap.quic_establish_samples,
+            QUIC_ESTABLISH_SAMPLES_MAX as u64 + 5,
+            "the count includes samples past the bound"
+        );
+    }
+
+    /// The gauges follow attempts and paths, survive a snapshot, and are
+    /// activity while non-zero.
+    #[test]
+    fn quic_path_gauges_follow_paths_and_survive_snapshots() {
+        let metrics = TransportMetrics::new();
+        let remote: SocketAddr = "10.255.11.5:7".parse().unwrap();
+        metrics.quic_path_attempting(remote);
+        metrics.quic_path_attempting(remote);
+        let snap = metrics.take_snapshot().expect("a live attempt is activity");
+        assert_eq!(
+            (snap.quic_paths_offered_or_dialing, snap.quic_paths_active),
+            (2, 0)
+        );
+        metrics.quic_path_activated(remote);
+        let snap = metrics
+            .take_snapshot()
+            .expect("gauges stay across snapshots");
+        assert_eq!(
+            (snap.quic_paths_offered_or_dialing, snap.quic_paths_active),
+            (1, 1)
+        );
+        assert_eq!(metrics.quic_paths_active(), 1);
+        metrics.quic_path_left(true, remote);
+        metrics.quic_path_left(false, remote);
+        // The two leaves are activity of their own only through the gauges.
+        assert!(metrics.take_snapshot().is_none());
+    }
+
     /// The snapshot field that carries `outcome`'s period count. Exhaustive
     /// on purpose: a new `InboundStreamOutcome` fails to compile here until it
     /// is given a `TransportSnapshot` field.
@@ -4155,6 +7246,12 @@ mod tests {
             }
             InboundStreamOutcome::EvictedIdle => snap.inbound_stream_evicted_idle,
             InboundStreamOutcome::EvictedAge => snap.inbound_stream_evicted_age,
+            InboundStreamOutcome::StreamIdOnBothPaths => {
+                snap.inbound_stream_stream_id_on_both_paths
+            }
+            InboundStreamOutcome::CompleteChargePastAge => {
+                snap.inbound_stream_complete_charge_past_age
+            }
         }
     }
 
@@ -4673,6 +7770,7 @@ mod tests {
             QuicIngressOutcome::QueueFull => snap.quic_ingress_queue_full,
             QuicIngressOutcome::SourceFull => snap.quic_ingress_source_full,
             QuicIngressOutcome::NoIngress => snap.quic_ingress_no_ingress,
+            QuicIngressOutcome::ReserveFull => snap.quic_ingress_reserve_full,
         }
     }
 
@@ -5190,6 +8288,7 @@ mod tests {
             "max_rtt_us",
             "packets_sent",
             "packets_retransmitted",
+            "bytes_retransmitted",
             "packets_abandoned",
             "rto_expiries",
             "tlp_probes",
@@ -5217,11 +8316,72 @@ mod tests {
             "inbound_queue_depth_hwm",
             "inbound_queue_drops",
             "upgrade_control_received",
+            "upgrade_decline_suppressed",
             "handshake_unauthenticated_dropped",
             "quic_endpoint_down",
+            "quic_adapter_panicked",
+            "quic_breaker_trips",
+            "quic_send_refused",
+            "quic_breaker_suppressed",
+            "quic_endpoint",
+            "connect_native_offered_zero",
+            "connect_native_offered_nonzero",
+            "connect_native_decided_native",
+            "connect_native_decided_udp",
+            "connect_native_decision_without_offer",
+            "connect_native_decision_native_unsupported",
+            "connect_native_decision_over_cap",
+            "connect_native_demotions",
+            "connect_native_acceptor_demotions",
+            "connect_native_admission_refused",
+            "connect_native_admission_control_dropped",
+            "connect_native_rescued_by_udp_joiner",
+            "connect_native_rescued_by_udp_acceptor",
+            "connect_native_fallback_connected_joiner",
+            "connect_native_fallback_connected_acceptor",
+            "connect_native_both_dials_connected_udp_first",
+            "connect_native_both_dials_connected_native_first",
+            "connect_native_survivor_swapped",
+            "connect_native_survivor_udp_dropped",
+            "connect_native_punch_allowance_used",
+            "connect_native_punch_allowance_exhausted_peer",
+            "connect_native_punch_allowance_exhausted_node",
+            "connect_native_punch_refused_proven",
+            "connect_native_punch_refused_unproven",
+            "connect_native_offer_level",
+            "connect_native_offer_percent",
+            "connect_native_offer_ready",
             "quic_close_sent_node_dropped_peer",
             "quic_close_sent_downgrade",
             "quic_close_sent_identity_mismatch",
+            "quic_close_sent_send_abort_limit",
+            "quic_close_sent_peer_not_acknowledging",
+            "quic_close_sent_control_refused",
+            "quic_close_sent_session_ended",
+            "quic_close_sent_recycle_for_data",
+            "quic_close_sent_over_budget",
+            "quic_close_sent_version_incompatible",
+            "quic_close_sent_hello_refused",
+            "quic_close_received",
+            "quic_upgrade",
+            "quic_fallback",
+            "quic_churned_fallback",
+            "quic_carried_fallback",
+            "quic_path_age_at_close",
+            "connect_native_setup",
+            "connect_native_setup_joiner",
+            "connect_native_setup_acceptor",
+            "connect_arm",
+            "quic_gateway_admission",
+            "gateway_native_join",
+            "gateway_native_join_failure",
+            "gateway_native_join_time",
+            "quic_establish_ms_p50",
+            "quic_establish_ms_p90",
+            "quic_establish_samples",
+            "quic_paths_offered_or_dialing",
+            "quic_paths_active",
+            "quic_flow_control_window_bytes",
             "nat_fail_samples",
             "nat_fail_samples_dropped",
             "inbound_stream_refused_invalid_length",
@@ -5230,6 +8390,8 @@ mod tests {
             "inbound_stream_closed_too_many_refusals",
             "inbound_stream_evicted_idle",
             "inbound_stream_evicted_age",
+            "inbound_stream_stream_id_on_both_paths",
+            "inbound_stream_complete_charge_past_age",
             "nat_attempts_connect_joiner",
             "nat_attempts_connect_acceptor",
             "nat_attempts_gateway",
@@ -5254,6 +8416,7 @@ mod tests {
             "quic_ingress_queue_full",
             "quic_ingress_source_full",
             "quic_ingress_no_ingress",
+            "quic_ingress_reserve_full",
             "egress_immediate",
             "egress_waited",
             "egress_unpaced",
@@ -5272,7 +8435,10 @@ mod tests {
             "egress_streams_refused_other",
             "egress_debt_hwm_bytes",
             "egress_debt_forgiven_bytes",
+            "egress_retransmits_deferred",
+            "egress_probes_skipped",
             "conn_identity_set_dialed",
+            "conn_identity_set_proven",
             "conn_identity_expected_inbound_bound",
             "conn_identity_expected_inbound_unbound",
             "conn_identity_set_connect_request",
@@ -5283,11 +8449,21 @@ mod tests {
             "conn_identity_same_connect_peer",
             "conn_identity_changed_connect_peer",
             "conn_identity_changed_ring_promotion",
+            "conn_identity_claim_held",
+            "conn_identity_pending_claim_bound",
+            "conn_identity_quiet_holder_replaced",
+            "conn_identity_claim_held_long",
             "conn_identity_own_key",
             "conn_identity_duplicate_key",
             "conn_identity_teardown_key_elsewhere",
             "conn_identity_teardown_unidentified",
             "conn_identity_teardown_key_unmapped",
+            "conn_identity_promotion_key_mismatch",
+            "conn_identity_transport_key_set",
+            "conn_identity_transport_key_same",
+            "conn_identity_transport_key_refused",
+            "conn_identity_transport_key_sent",
+            "conn_identity_transport_key_undelivered",
             "inbound_concurrency_conns_sampled",
             "inbound_concurrency_conns_ge_8",
             "inbound_concurrency_conns_ge_16",

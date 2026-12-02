@@ -28,6 +28,11 @@ pub(crate) trait NetEventRegister: std::any::Any + Send + Sync + 'static {
         &'a self,
         events: Either<NetEventLog<'a>, Vec<NetEventLog<'a>>>,
     ) -> BoxFuture<'a, ()>;
+    // No production caller remains: the only one was the garbage-collection
+    // sweep's `ops.completed` branch, removed with that set (ANT-2026-OZWLXLHH),
+    // which could never run. Kept as part of the registers' interface; tests
+    // still exercise every implementation.
+    #[allow(dead_code)]
     fn notify_of_time_out(
         &mut self,
         tx: Transaction,
@@ -425,6 +430,7 @@ impl<'a> NetEventLog<'a> {
         instance_id: ContractInstanceId,
         target: PeerKeyLocation,
         htl: usize,
+        upstream: Option<PeerKeyLocation>,
     ) -> Option<Self> {
         let peer_id = Self::get_own_peer_id(ring)?;
         let own_loc = ring.connection_manager.own_location();
@@ -438,6 +444,8 @@ impl<'a> NetEventLog<'a> {
                 target,
                 htl,
                 timestamp: chrono::Utc::now().timestamp() as u64,
+                upstream,
+                key_location: Some(Location::from(&instance_id)),
             }),
         })
     }
@@ -475,6 +483,7 @@ impl<'a> NetEventLog<'a> {
         ring: &'a Ring,
         instance_id: ContractInstanceId,
         hop_count: Option<usize>,
+        downstream_wait: Option<(u64, u32)>,
     ) -> Option<Self> {
         let peer_id = Self::get_own_peer_id(ring)?;
         let own_loc = ring.connection_manager.own_location();
@@ -489,6 +498,9 @@ impl<'a> NetEventLog<'a> {
                 hop_count,
                 elapsed_ms: tx.elapsed().as_millis() as u64,
                 timestamp: chrono::Utc::now().timestamp() as u64,
+                key_location: Some(Location::from(&instance_id)),
+                downstream_wait_ms: downstream_wait.map(|(ms, _)| ms),
+                downstream_timeout_attempts: downstream_wait.map(|(_, n)| n),
             }),
         })
     }
@@ -905,32 +917,44 @@ impl<'a> NetEventLog<'a> {
     ///
     /// This should be called once when the node starts and is ready to participate in the network.
     /// The event captures version info, platform details, and gateway status.
-    pub fn peer_startup(
-        ring: &'a Ring,
-        version: String,
-        git_commit: Option<String>,
-        git_dirty: Option<bool>,
-    ) -> Option<Self> {
+    ///
+    /// The commit and dirty flag come from this crate's build
+    /// (`GIT_COMMIT_HASH` and `GIT_DIRTY`, set by `build.rs` for the library
+    /// as well as the binary), never from the caller.
+    pub fn peer_startup(ring: &'a Ring, version: String) -> Option<Self> {
         let peer_id = Self::get_own_peer_id(ring)?;
         let is_gateway = ring.connection_manager.is_gateway();
-
-        // Get OS version info
-        let os_version = Self::get_os_version();
-
         Some(NetEventLog {
             tx: Transaction::NULL,
             peer_id,
-            kind: EventKind::Lifecycle(PeerLifecycleEvent::Startup {
+            kind: EventKind::Lifecycle(Self::startup_event(
                 version,
-                git_commit,
-                git_dirty,
-                arch: std::env::consts::ARCH.to_string(),
-                os: std::env::consts::OS.to_string(),
-                os_version,
                 is_gateway,
-                timestamp: chrono::Utc::now().timestamp() as u64,
-            }),
+                env!("GIT_COMMIT_HASH"),
+                env!("GIT_DIRTY"),
+            )),
         })
+    }
+
+    /// The `Startup` record for this build. Separate from [`Self::peer_startup`]
+    /// so it can be tested without a `Ring`.
+    fn startup_event(
+        version: String,
+        is_gateway: bool,
+        commit: &str,
+        dirty_suffix: &str,
+    ) -> PeerLifecycleEvent {
+        let (git_commit, git_dirty) = build_git_fields(commit, dirty_suffix);
+        PeerLifecycleEvent::Startup {
+            version,
+            git_commit,
+            git_dirty,
+            arch: std::env::consts::ARCH.to_string(),
+            os: std::env::consts::OS.to_string(),
+            os_version: Self::get_os_version(),
+            is_gateway,
+            timestamp: chrono::Utc::now().timestamp() as u64,
+        }
     }
 
     /// Create a peer shutdown event.
@@ -1116,7 +1140,12 @@ impl<'a> NetEventLog<'a> {
                     timestamp: chrono::Utc::now().timestamp() as u64,
                 })
             }
-            NetMessage::V1(NetMessageV1::Get(GetMsg::Response { id, .. })) => {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                id,
+                instance_id,
+                result,
+                ..
+            })) => {
                 // Track outbound Get response for message routing visibility
                 // Key may not be available for NotFound responses, but include if present
                 let key = match msg {
@@ -1135,6 +1164,43 @@ impl<'a> NetEventLog<'a> {
                     to,
                     key,
                     timestamp: chrono::Utc::now().timestamp() as u64,
+                    found: Some(matches!(result, GetMsgResult::Found { .. })),
+                    key_location: Some(Location::from(instance_id)),
+                })
+            }
+            NetMessage::V1(NetMessageV1::Get(
+                GetMsg::ResponseStreaming {
+                    id,
+                    instance_id,
+                    key,
+                    ..
+                }
+                | GetMsg::ResponseCodeHash {
+                    id,
+                    instance_id,
+                    key,
+                    ..
+                }
+                | GetMsg::ResponseCodeHashStreaming {
+                    id,
+                    instance_id,
+                    key,
+                    ..
+                },
+            )) => {
+                // Streaming or code-hash-first Found response: same event as
+                // inline Found so large-state and code-hash GETs remain visible.
+                let to = target_addr
+                    .and_then(|addr| ring.connection_manager.get_peer_by_addr(addr))
+                    .unwrap_or_else(|| own_loc.clone());
+                EventKind::Get(GetEvent::ResponseSent {
+                    id: *id,
+                    from: own_loc,
+                    to,
+                    key: Some(*key),
+                    timestamp: chrono::Utc::now().timestamp() as u64,
+                    found: Some(true),
+                    key_location: Some(Location::from(instance_id)),
                 })
             }
             NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response { id, .. })) => {
@@ -1253,6 +1319,17 @@ impl<'a> NetEventLog<'a> {
                     timestamp: chrono::Utc::now().timestamp() as u64,
                 })
             }
+            NetMessageV1::Put(PutMsg::RequestCodeHash { id, key, htl, .. }) => {
+                let this_peer = &op_manager.ring.connection_manager.own_location();
+                EventKind::Put(PutEvent::Request {
+                    requester: this_peer.clone(),
+                    target: this_peer.clone(),
+                    key: *key,
+                    id: *id,
+                    htl: *htl,
+                    timestamp: chrono::Utc::now().timestamp() as u64,
+                })
+            }
             NetMessageV1::Put(PutMsg::Response { id, key, hop_count }) => {
                 let this_peer = &op_manager.ring.connection_manager.own_location();
                 // hop_count is carried on the wire Response: set by the storer
@@ -1280,6 +1357,8 @@ impl<'a> NetEventLog<'a> {
                 ..
             }) => {
                 let this_peer = op_manager.ring.connection_manager.own_location();
+                let upstream = source_addr
+                    .and_then(|addr| op_manager.ring.connection_manager.get_peer_by_addr(addr));
                 EventKind::Get(GetEvent::Request {
                     id: *id,
                     requester: this_peer.clone(),
@@ -1287,6 +1366,8 @@ impl<'a> NetEventLog<'a> {
                     target: this_peer,
                     htl: *htl,
                     timestamp: chrono::Utc::now().timestamp() as u64,
+                    upstream,
+                    key_location: Some(Location::from(instance_id)),
                 })
             }
             NetMessageV1::Get(GetMsg::Response {
@@ -1310,6 +1391,22 @@ impl<'a> NetEventLog<'a> {
                     elapsed_ms: id.elapsed().as_millis() as u64,
                     timestamp: chrono::Utc::now().timestamp() as u64,
                     state_hash: None, // Hash not available from message
+                })
+            }
+            NetMessageV1::Get(GetMsg::ResponseCodeHash {
+                id, key, hop_count, ..
+            }) => {
+                let this_peer = op_manager.ring.connection_manager.own_location();
+                let max_htl = op_manager.ring.max_hops_to_live;
+                EventKind::Get(GetEvent::GetSuccess {
+                    id: *id,
+                    requester: this_peer.clone(),
+                    target: this_peer,
+                    key: *key,
+                    hop_count: Some((*hop_count).min(max_htl)),
+                    elapsed_ms: id.elapsed().as_millis() as u64,
+                    timestamp: chrono::Utc::now().timestamp() as u64,
+                    state_hash: None,
                 })
             }
             NetMessageV1::Get(GetMsg::Response {
@@ -1341,6 +1438,9 @@ impl<'a> NetEventLog<'a> {
                     hop_count: Some((*hop_count).min(max_htl)),
                     elapsed_ms: id.elapsed().as_millis() as u64,
                     timestamp: chrono::Utc::now().timestamp() as u64,
+                    key_location: Some(Location::from(instance_id)),
+                    downstream_wait_ms: None,
+                    downstream_timeout_attempts: None,
                 })
             }
             NetMessageV1::Subscribe(SubscribeMsg::Request {
@@ -1902,6 +2002,91 @@ fn note_dropped_event_log() {
     }
 }
 
+/// The `Startup` event's commit and dirty flag from `build.rs`'s
+/// `GIT_COMMIT_HASH` and `GIT_DIRTY`. `"unknown"` means the build found no
+/// commit (no repository, no override, no published `.cargo_vcs_info.json`),
+/// and the dirty flag is then unknown too: `build.rs` reads a missing
+/// repository as clean. A build with a commit but no repository (a nix build
+/// without `FREENET_GIT_IS_DIRTY`) reports `Some(false)` as a default, not as
+/// an observation.
+fn build_git_fields(commit: &str, dirty_suffix: &str) -> (Option<String>, Option<bool>) {
+    if commit.is_empty() || commit == "unknown" {
+        return (None, None);
+    }
+    (Some(commit.to_string()), Some(!dirty_suffix.is_empty()))
+}
+
+#[cfg(test)]
+mod startup_git_fields_tests {
+    use super::*;
+
+    /// Every `peer_startup` event carried `None` for both fields, because the
+    /// one caller passed `None` with a comment saying they were not available
+    /// in the library. The record now carries what it is given from the build.
+    #[test]
+    fn the_startup_event_carries_the_commit_and_dirty_flag_it_is_given() {
+        let fields = |commit, suffix| {
+            let PeerLifecycleEvent::Startup {
+                git_commit,
+                git_dirty,
+                ..
+            } = NetEventLog::startup_event("0.0.0".to_string(), false, commit, suffix)
+            else {
+                panic!("not a Startup event");
+            };
+            (git_commit, git_dirty)
+        };
+        assert_eq!(
+            fields("0123456789ab", "-dirty"),
+            (Some("0123456789ab".to_string()), Some(true))
+        );
+        assert_eq!(
+            fields("0123456789ab", ""),
+            (Some("0123456789ab".to_string()), Some(false))
+        );
+        assert_eq!(fields("unknown", ""), (None, None));
+    }
+
+    /// `peer_startup` passes the real build variables to the record. The
+    /// fixture test above cannot see which values the caller hands it, and
+    /// `""` or `"unknown"` there would silently return the old `None, None`.
+    #[test]
+    fn peer_startup_passes_the_build_variables() {
+        let all = include_str!("register.rs");
+        let code: String = all
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = code
+            .find("pub fn peer_startup(")
+            .expect("peer_startup not found");
+        let (body, _) = code[start..]
+            .split_once("\n    }\n")
+            .expect("could not locate the end of peer_startup");
+        let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            body.contains("Self::startup_event(version,is_gateway,env!(\"GIT_COMMIT_HASH\"),env!(\"GIT_DIRTY\"),)"),
+            "peer_startup must hand the record the build's GIT_COMMIT_HASH and GIT_DIRTY"
+        );
+    }
+
+    #[test]
+    fn git_fields_from_the_build_variables() {
+        assert_eq!(
+            build_git_fields("0123456789ab", ""),
+            (Some("0123456789ab".to_string()), Some(false))
+        );
+        assert_eq!(
+            build_git_fields("0123456789ab", "-dirty"),
+            (Some("0123456789ab".to_string()), Some(true))
+        );
+        assert_eq!(build_git_fields("unknown", ""), (None, None));
+        assert_eq!(build_git_fields("unknown", "-dirty"), (None, None));
+        assert_eq!(build_git_fields("", ""), (None, None));
+    }
+}
+
 #[cfg(test)]
 fn dropped_event_log_count() -> u64 {
     DROPPED_EVENT_LOGS.load(std::sync::atomic::Ordering::Relaxed)
@@ -2158,6 +2343,7 @@ mod broadcast_to_telemetry_tests {
             "UpdateMsg::BroadcastToStreaming {",
             "UpdateMsg::BroadcastToV2 {",
             "UpdateMsg::BroadcastToStreamingV2 {",
+            "UpdateMsg::BroadcastToDeltaStreaming {",
         ] {
             assert!(
                 !body.contains(variant),
@@ -2359,5 +2545,132 @@ mod span_completed_tests {
             !request.span_completed(),
             "UpdateEvent::Request is not terminal and must not close the span"
         );
+    }
+}
+
+#[cfg(test)]
+mod get_hop_telemetry_pins {
+    //! Source-scrape pins (the real emit paths need a live `Ring`): the GET
+    //! hop-diagnostic fields must keep being populated at their emit sites.
+    //!
+    //! Fail-closed by construction: the search text is only the production
+    //! part of this file (everything before the first top-level test module,
+    //! so this module's own literals can never satisfy an anchor), each
+    //! region is scoped to the body of the enclosing production function, and
+    //! a missing anchor panics rather than passing. Comment lines are stripped
+    //! so commented-out code cannot satisfy a pin.
+
+    fn production_source() -> &'static str {
+        const SOURCE: &str = include_str!("register.rs");
+        let end = SOURCE
+            .find("\n#[cfg(test)]\n")
+            .expect("register.rs must have a top-level test module");
+        &SOURCE[..end]
+    }
+
+    /// Code (comments stripped) of the production fn starting at `sig`.
+    fn fn_body(sig: &str) -> String {
+        let src = production_source();
+        let start = src
+            .find(sig)
+            .unwrap_or_else(|| panic!("production fn `{sig}` not found"));
+        let open = start + src[start..].find('{').expect("fn body");
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, b) in src.bytes().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        src[open..end.expect("unterminated fn body")]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Text of `body` from `start` up to the next `end` (both must exist).
+    fn region<'a>(body: &'a str, start: &str, end: &str) -> &'a str {
+        let a = body
+            .find(start)
+            .unwrap_or_else(|| panic!("anchor `{start}` not found in fn body"));
+        let b = a + body[a..]
+            .find(end)
+            .unwrap_or_else(|| panic!("anchor `{end}` not found after `{start}`"));
+        &body[a..b]
+    }
+
+    #[test]
+    fn outbound_get_response_records_result_for_inline_and_streaming() {
+        let body = fn_body("pub fn from_outbound_msg(");
+        let inline = region(
+            &body,
+            "NetMessage::V1(NetMessageV1::Get(GetMsg::Response {",
+            "GetMsg::ResponseStreaming {",
+        );
+        assert!(
+            inline.contains("found: Some(matches!(result, GetMsgResult::Found { .. }))"),
+            "inline get_response_sent must record found/not_found from the message"
+        );
+        assert!(inline.contains("key_location: Some(Location::from(instance_id))"));
+        let streaming = region(
+            &body,
+            "GetMsg::ResponseStreaming {",
+            "NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response",
+        );
+        assert!(
+            streaming.contains("GetMsg::ResponseCodeHash {")
+                && streaming.contains("GetMsg::ResponseCodeHashStreaming {")
+                && streaming.contains("EventKind::Get(GetEvent::ResponseSent {")
+                && streaming.contains("found: Some(true)")
+                && streaming.contains("key_location: Some(Location::from(instance_id))"),
+            "streaming and code-hash Found headers must emit get_response_sent with result found"
+        );
+    }
+
+    #[test]
+    fn inbound_code_hash_messages_emit_put_request_and_get_success() {
+        let body = fn_body("pub fn from_inbound_msg_v1(");
+        let put_arm = region(
+            &body,
+            "NetMessageV1::Put(PutMsg::RequestCodeHash {",
+            "NetMessageV1::Put(PutMsg::Response {",
+        );
+        assert!(
+            put_arm.contains("EventKind::Put(PutEvent::Request {"),
+            "inbound PutMsg::RequestCodeHash must emit PutEvent::Request"
+        );
+        let get_arm = region(
+            &body,
+            "NetMessageV1::Get(GetMsg::ResponseCodeHash {",
+            "NetMessageV1::Get(GetMsg::Response {",
+        );
+        assert!(
+            get_arm.contains("EventKind::Get(GetEvent::GetSuccess {"),
+            "inbound GetMsg::ResponseCodeHash must emit GetEvent::GetSuccess"
+        );
+    }
+
+    #[test]
+    fn inbound_get_request_records_upstream() {
+        let body = fn_body("pub fn from_inbound_msg_v1(");
+        let arm = region(
+            &body,
+            "NetMessageV1::Get(GetMsg::Request {",
+            "NetMessageV1::Get(GetMsg::Response {",
+        );
+        assert!(
+            arm.contains("source_addr") && arm.contains("get_peer_by_addr(addr)"),
+            "inbound get_request must resolve the sender into `upstream`"
+        );
+        assert!(arm.contains("upstream,") && arm.contains("key_location: Some("));
     }
 }

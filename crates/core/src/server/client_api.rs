@@ -42,7 +42,7 @@ use super::{
 /// and notifications can never show on mobile (where the page-level
 /// `Notification` constructor is unsupported). `worker-src 'self'` is the
 /// minimal directive that permits the same-origin worker.
-const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'";
+const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
 
 /// The notification service worker, served at `/freenet-notify-sw.js`. See the
 /// file header for why a service worker is required: mobile browsers reject the
@@ -160,12 +160,16 @@ fn sandbox_origin_from_headers(headers: &axum::http::HeaderMap) -> String {
         .unwrap_or_else(|| "'self'".to_string())
 }
 
+pub(crate) mod app_grants;
+pub(crate) mod bandwidth_limit;
 pub(crate) mod hosted_export;
 pub(crate) mod hosted_import;
 pub(crate) mod hosted_migrate;
 mod permission_prompts;
 mod v1;
 mod v2;
+
+pub(crate) use permission_prompts::is_origin_trusted;
 
 #[derive(Clone)]
 pub(super) struct HttpClientApiRequest(mpsc::Sender<ClientConnection>);
@@ -212,15 +216,89 @@ impl OriginContract {
 /// Maps authentication tokens to origin contract metadata.
 pub type OriginContractMap = Arc<DashMap<AuthToken, OriginContract>>;
 
+/// Hard ceiling on entries retained in [`OriginContractMap`]. Prevents
+/// unbounded memory growth over the 24-hour token TTL if a client repeatedly
+/// requests contract shell pages.
+pub(crate) const MAX_ORIGIN_CONTRACTS: usize = 10_000;
+
+/// Striped per-map admission locks (keyed by `Arc::as_ptr` of the
+/// [`OriginContractMap`]) so concurrent shell loads against the same node
+/// enforce [`MAX_ORIGIN_CONTRACTS`] without a `len()` TOCTOU overshoot, while
+/// independent nodes/tests do not contend on a single global mutex.
+const ORIGIN_CONTRACT_LOCK_STRIPES: usize = 16;
+static ORIGIN_CONTRACT_INSERT_LOCKS: [std::sync::Mutex<()>; ORIGIN_CONTRACT_LOCK_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; ORIGIN_CONTRACT_LOCK_STRIPES];
+
+fn origin_contract_stripe(map: &OriginContractMap) -> &'static std::sync::Mutex<()> {
+    // Mix pointer bits (Arc allocations are aligned) to spread across stripes.
+    let addr = Arc::as_ptr(map) as usize;
+    let idx = (addr ^ (addr >> 6) ^ (addr >> 12)) % ORIGIN_CONTRACT_LOCK_STRIPES;
+    &ORIGIN_CONTRACT_INSERT_LOCKS[idx]
+}
+
+/// Insert an entry into `origin_contracts`, evicting the least-recently-accessed
+/// entries down to a 90% low-water mark whenever the map reaches
+/// [`MAX_ORIGIN_CONTRACTS`].
+pub(crate) fn insert_origin_contract(
+    origin_contracts: &OriginContractMap,
+    token: AuthToken,
+    origin: OriginContract,
+) {
+    insert_origin_contract_with_cap(origin_contracts, token, origin, MAX_ORIGIN_CONTRACTS);
+}
+
+fn insert_origin_contract_with_cap(
+    origin_contracts: &OriginContractMap,
+    token: AuthToken,
+    origin: OriginContract,
+    max_entries: usize,
+) {
+    let cap = max_entries.max(1);
+    let _guard = origin_contract_stripe(origin_contracts)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let len = origin_contracts.len();
+    if len >= cap && !origin_contracts.contains_key(&token) {
+        let lwm = cap.saturating_sub((cap / 10).max(1));
+        let target_removals = len - lwm;
+        let mut entries: Vec<(AuthToken, Instant)> = origin_contracts
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().last_accessed))
+            .collect();
+        entries.sort_by_key(|(_, last_accessed)| *last_accessed);
+        let mut evicted = 0usize;
+        for (oldest_token, _) in entries.into_iter().take(target_removals) {
+            if origin_contracts.remove(&oldest_token).is_some() {
+                evicted += 1;
+            }
+        }
+        tracing::warn!(
+            evicted,
+            remaining = origin_contracts.len(),
+            cap,
+            "origin_contracts reached capacity; evicted least-recently-accessed shell auth tokens"
+        );
+    }
+    origin_contracts.insert(token, origin);
+    debug_assert!(
+        origin_contracts.len() <= cap,
+        "origin_contracts exceeded cap {cap} under stripe lock"
+    );
+}
+
 /// Handles HTTP client requests for contract access and interaction.
 pub struct HttpClientApi {
     pub(crate) origin_contracts: OriginContractMap,
     proxy_server_request: mpsc::Receiver<ClientConnection>,
-    response_channels: HashMap<ClientId, mpsc::UnboundedSender<HostCallbackResult>>,
+    response_channels: HashMap<ClientId, mpsc::Sender<HostCallbackResult>>,
     /// Per-node route to the executor for the hosted-mode export endpoint
     /// (P3-live of #4381). Shared (same `Arc`) with the router's `Extension`;
     /// the node fills it at startup via `set_op_manager`.
     export_op_manager: hosted_export::ExportOpManagerHandle,
+    /// Native app grants (#5264): pending approvals and the live connections
+    /// opened with each grant. Shared (same `Arc`) with the router's
+    /// `Extension`; the WebSocket router gets it from `server.rs`.
+    app_grants: app_grants::AppGrantState,
 }
 
 /// Set `HostedMode(false)` on a request that has no `HostedMode`; keep one set
@@ -300,6 +378,10 @@ impl HttpClientApi {
         // the public pull drains it.
         let migrate_store = hosted_migrate::MigratePullStore::default();
 
+        // Native app grants (#5264). Reaches the grant store through the same
+        // per-node op_manager handle.
+        let app_grants = app_grants::AppGrantState::new(export_op_manager.clone());
+
         let router = Router::new()
             .route("/", axum::routing::get(home_page::homepage))
             .route(
@@ -311,6 +393,8 @@ impl HttpClientApi {
                 "/contract/{key}",
                 axum::routing::get(home_page::contract_detail),
             )
+            // Applies to the four dashboard routes above only.
+            .route_layer(axum::middleware::from_fn(require_trusted_host))
             // Notification service worker, served at the origin root so its
             // default scope (`/`) covers every contract shell page. The shell
             // registers it to show notifications via showNotification() — the
@@ -345,7 +429,13 @@ impl HttpClientApi {
             // per-node `ExportOpManagerHandle`; the pull-token store below.
             .merge(hosted_migrate::routes(ApiVersion::V1))
             .merge(hosted_migrate::routes(ApiVersion::V2))
+            // Live upload bandwidth cap control from the local dashboard (#6375).
+            .merge(bandwidth_limit::routes(ApiVersion::V1))
+            .merge(bandwidth_limit::routes(ApiVersion::V2))
             .merge(permission_prompts::routes())
+            // User-approved app grants for native clients (#5264).
+            .merge(app_grants::routes())
+            .layer(Extension(app_grants.clone()))
             .layer(Extension(origin_contracts.clone()))
             .layer(Extension(pending_prompts))
             .layer(Extension(export_op_manager.clone()))
@@ -358,6 +448,7 @@ impl HttpClientApi {
                 origin_contracts,
                 response_channels: HashMap::new(),
                 export_op_manager,
+                app_grants,
             },
             router,
         )
@@ -367,6 +458,12 @@ impl HttpClientApi {
     /// This allows tests to verify token expiration behavior.
     pub fn origin_contracts(&self) -> &OriginContractMap {
         &self.origin_contracts
+    }
+
+    /// The native-app-grant state, for the WebSocket router's on-upgrade
+    /// lookup (see `server::serve_client_api_in_impl`).
+    pub(crate) fn app_grants(&self) -> app_grants::AppGrantState {
+        self.app_grants.clone()
     }
 }
 
@@ -500,6 +597,8 @@ async fn web_home(
     query_string: Option<String>,
     hosted_mode: bool,
     source_addr: Option<std::net::SocketAddr>,
+    host_trusted: bool,
+    origin_contracts: Option<&OriginContractMap>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     // Check if this is the sandboxed iframe requesting its content
     let is_sandbox = query_string
@@ -530,6 +629,8 @@ async fn web_home(
         rs,
         hosted_mode,
         source_addr,
+        host_trusted,
+        origin_contracts,
     )
     .await
 }
@@ -541,7 +642,7 @@ async fn web_home(
 /// Shared by `web_home` (root document loads, `sub_path = None`) and the
 /// deep-link branch of `web_subpages` (`sub_path = Some(path)` so a
 /// reloaded/bookmarked sub-page URL renders the shell pointed at that
-/// page instead of 404ing or being flattened to the contract root — see
+/// page instead of 404ing or being flattened to the contract root; see
 /// freenet/freenet-core#3841). Both must issue the SAME credentials and
 /// headers; factoring it here keeps the deep-link path from drifting out
 /// of sync with the root path (e.g. forgetting the cookie or the CSP).
@@ -557,52 +658,24 @@ async fn render_shell_response(
     // Peer address of the requesting connection, for the issuance audit log.
     // `None` only where no `ConnectInfo` is installed (standalone test routers).
     source_addr: Option<std::net::SocketAddr>,
+    // Result of [`request_host_trusted`] for this request.
+    host_trusted: bool,
+    origin_contracts: Option<&OriginContractMap>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     use headers::{Header, HeaderMapExt};
 
-    // Shell page: generate auth token, serve iframe wrapper with CSP
-    let token = AuthToken::generate();
-
-    // AUDIT (GHSA-824h-7x5x-wfmf): this is THE issuance point for an
-    // app-identity auth token — the node mints one on request for ANY contract
-    // id, and whoever holds it is thereafter attested as that app. Record every
-    // issuance so the trail exists after the fact.
-    //
-    // `info!` deliberately, not `debug!`: the crate builds with
-    // `release_max_level_info`, so a `debug!` here would be compiled out of
-    // every shipped binary and the audit log would exist only in development.
-    //
-    // Ids and addresses ONLY. The token itself is never logged — it IS the
-    // credential — and neither is any key material.
-    //
-    // LOG THE PARSED ID, NEVER THE RAW PATH. `key` is an unvalidated
-    // `Path<String>` that axum has already percent-DECODED, and this route is
-    // exposed publicly through the hosted proxy, so logging it raw would let any
-    // internet user inject newlines (`%0A`) and forge entries inside the very
-    // audit trail this line exists to produce. Parsing first bounds the value to
-    // 32 base58-encoded bytes with no control characters. An unparseable key is
-    // not logged here at all — it cannot yield a token, and the request fails
-    // below.
-    if let Ok(instance_id) = ContractInstanceId::from_base58(&key) {
-        tracing::info!(
-            contract_id = %instance_id,
-            peer_addr = ?source_addr,
-            api_version = %api_version.prefix(),
-            "Issued app-identity auth token for a contract shell page"
-        );
+    // The token below attests its holder as this contract's app. Issue it
+    // only when the request's `Host` names this node, the same allowlist the WebSocket
+    // upgrade and `/permission` endpoints apply. Checked before minting so a
+    // refused request leaves no token behind.
+    if !host_trusted {
+        return Ok(untrusted_host_response());
     }
 
-    let auth_header = headers::Authorization::<headers::authorization::Bearer>::name().to_string();
-    let version_prefix = api_version.prefix();
-    // Don't set a cookie domain — the browser will default to the request's origin host,
-    // which works for both localhost and remote access.
-    let cookie = cookie::Cookie::build((auth_header, format!("Bearer {}", token.as_str())))
-        .path(format!("/{version_prefix}/contract/web/{key}"))
-        .same_site(cookie::SameSite::Strict)
-        .max_age(cookie::time::Duration::days(1))
-        .secure(!config.localhost)
-        .http_only(false)
-        .build();
+    // Shell page: generate auth token, serve iframe wrapper with CSP.
+    let token = AuthToken::generate();
+    let parsed_instance_id = ContractInstanceId::from_base58(&key).ok();
+    let cookie = shell_token_cookie(&token, &key, api_version, config.localhost);
 
     let token_header = headers::Authorization::bearer(token.as_str()).unwrap();
     let contract_response = path_handlers::contract_home(
@@ -616,6 +689,29 @@ async fn render_shell_response(
         &config.webapp_cache,
     )
     .await?;
+
+    // Only register and log the issued token AFTER `contract_home` has fetched
+    // and unpacked the contract. Registering eagerly before the GET would let
+    // unauthenticated requests for non-existent keys populate `origin_contracts`
+    // even when the node answers 404/503.
+    if let Some(instance_id) = parsed_instance_id {
+        if let Some(origin_contracts) = origin_contracts {
+            insert_origin_contract(
+                origin_contracts,
+                token.clone(),
+                OriginContract::new(instance_id, ClientId::next()),
+            );
+        }
+        // AUDIT (GHSA-824h-7x5x-wfmf): record every app-identity auth token
+        // actually issued (parsed contract ID and peer address only; never the
+        // raw path or the token itself).
+        tracing::info!(
+            contract_id = %instance_id,
+            peer_addr = ?source_addr,
+            api_version = %api_version.prefix(),
+            "Issued app-identity auth token for a contract shell page"
+        );
+    }
 
     let mut response = contract_response.into_response();
     response.headers_mut().typed_insert(token_header);
@@ -668,6 +764,80 @@ fn hosted_mode_or_default(ext: Option<Extension<crate::server::HostedMode>>) -> 
     ext.map(|Extension(hm)| hm.0).unwrap_or(false)
 }
 
+/// The cookie carrying a shell page's app-identity token.
+///
+/// `HttpOnly`: nothing in the shell or in a webapp reads it from script (the
+/// shell gets the token from the page body, the sandboxed app from its URL).
+fn shell_token_cookie(
+    token: &AuthToken,
+    key: &str,
+    api_version: ApiVersion,
+    localhost: bool,
+) -> cookie::Cookie<'static> {
+    use headers::Header;
+    let auth_header = headers::Authorization::<headers::authorization::Bearer>::name().to_string();
+    let version_prefix = api_version.prefix();
+    // Don't set a cookie domain — the browser will default to the request's origin host,
+    // which works for both localhost and remote access.
+    cookie::Cookie::build((auth_header, format!("Bearer {}", token.as_str())))
+        .path(format!("/{version_prefix}/contract/web/{key}"))
+        .same_site(cookie::SameSite::Strict)
+        .max_age(cookie::time::Duration::days(1))
+        .secure(!localhost)
+        .http_only(true)
+        .build()
+}
+
+/// The refusal for [`request_host_trusted`]. Not logged; the body tells the
+/// user what to change.
+fn untrusted_host_response() -> axum::response::Response {
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        "Host header not allowed for this node. To use a hostname or public address, \
+         start the node with --allowed-host <name>; a reverse proxy must pass the \
+         browser's Host header through unchanged.",
+    )
+        .into_response()
+}
+
+/// Middleware for the node dashboard pages, which show the node's identity,
+/// peers and hosted contracts: refuse them for an untrusted `Host`.
+async fn require_trusted_host(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !request_host_trusted(req.headers(), req.extensions()) {
+        return untrusted_host_response();
+    }
+    next.run(req).await
+}
+
+/// Whether this request's `Host` names this node: `localhost` on any port, an
+/// `allowed-host` entry, or a private/LAN or `allowed-source-cidrs` IP literal
+/// (see `is_host_acceptable`). Gates the pages a
+/// browser reaches by navigation, which carries no `Origin`: the contract
+/// shell (before it issues an app-identity token) and the node dashboard.
+///
+/// Where the router carries no `AllowedHosts` / `AllowedSourceCidrs` layer
+/// (the standalone `as_router` composition), the lists are taken as empty, so
+/// only `localhost` or a private IP-literal `Host` qualifies.
+fn request_host_trusted(
+    headers: &axum::http::HeaderMap,
+    extensions: &axum::http::Extensions,
+) -> bool {
+    let no_hosts = crate::server::AllowedHosts::default();
+    let no_cidrs = crate::server::AllowedSourceCidrs::default();
+    crate::client_events::websocket::is_host_acceptable(
+        headers,
+        extensions
+            .get::<crate::server::AllowedHosts>()
+            .unwrap_or(&no_hosts),
+        extensions
+            .get::<crate::server::AllowedSourceCidrs>()
+            .unwrap_or(&no_cidrs),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn web_subpages(
     key: String,
@@ -679,6 +849,8 @@ async fn web_subpages(
     request_sender: HttpClientApiRequest,
     hosted_mode: bool,
     source_addr: Option<std::net::SocketAddr>,
+    host_trusted: bool,
+    origin_contracts: Option<&OriginContractMap>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     let is_sandbox = query_string
         .as_ref()
@@ -735,6 +907,8 @@ async fn web_subpages(
             request_sender,
             hosted_mode,
             source_addr,
+            host_trusted,
+            origin_contracts,
         )
         .await;
     }
@@ -1114,14 +1288,33 @@ impl ClientEventsProxy for HttpClientApi {
                     ClientConnection::NewConnection {
                         callbacks,
                         assigned_token,
+                        evict,
                     } => {
                         let cli_id = ClientId::next();
-                        callbacks
-                            .send(HostCallbackResult::NewId { id: cli_id })
-                            .map_err(|_e| ErrorKind::NodeUnavailable)?;
+                        if callbacks
+                            .try_send(HostCallbackResult::NewId { id: cli_id })
+                            .is_err()
+                        {
+                            // HTTP client aborted before ID assignment. Skip registration
+                            // and continue rather than returning an error, so transient
+                            // aborts cannot trip `MAX_CONSECUTIVE_TRANSIENT_ERRORS` and
+                            // terminate the HTTP proxy slot (#3479).
+                            if let Some(tok) = evict {
+                                tok.cancel();
+                            }
+                            tracing::debug!(
+                                %cli_id,
+                                "NewConnection callback closed or full -- HTTP client disconnected before ID assignment"
+                            );
+                            continue;
+                        }
                         if let Some((assigned_token, contract)) = assigned_token {
                             let origin = OriginContract::new(contract, cli_id);
-                            self.origin_contracts.insert(assigned_token.clone(), origin);
+                            insert_origin_contract(
+                                &self.origin_contracts,
+                                assigned_token.clone(),
+                                origin,
+                            );
                             tracing::debug!(
                                 ?assigned_token,
                                 ?contract,
@@ -1147,6 +1340,15 @@ impl ClientEventsProxy for HttpClientApi {
                         user_context,
                         ..
                     } => {
+                        // The node never answers a `Disconnect`, so `send()`
+                        // would never remove this client's channel: drop it
+                        // here or it stays until the process exits.
+                        if matches!(
+                            &*req,
+                            freenet_stdlib::client_api::ClientRequest::Disconnect { .. }
+                        ) {
+                            self.response_channels.remove(&client_id);
+                        }
                         return Ok(OpenRequest::new(client_id, req)
                             .with_token(auth_token)
                             .with_origin_contract(origin_contract)
@@ -1174,11 +1376,23 @@ impl ClientEventsProxy for HttpClientApi {
                     .map_err(|err| matches!(err.kind(), ErrorKind::Disconnect))
                     .err()
                     .unwrap_or(false);
-                if ch.send(HostCallbackResult::Result { id, result }).is_ok() && !should_rm {
-                    // still alive connection, keep it
-                    self.response_channels.insert(id, ch);
-                } else {
-                    tracing::info!("dropped connection to client #{id}");
+                match ch.try_send(HostCallbackResult::Result { id, result }) {
+                    Ok(()) if !should_rm => {
+                        // still alive connection, keep it
+                        self.response_channels.insert(id, ch);
+                    }
+                    Ok(()) => {
+                        tracing::info!("dropped connection to client #{id}");
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(
+                            client_id = %id,
+                            "Dropping slow HTTP client whose response queue is full"
+                        );
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::info!("dropped connection to client #{id}");
+                    }
                 }
             } else {
                 tracing::warn!("client: {id} not found");
@@ -1207,6 +1421,113 @@ impl ClientEventsProxy for HttpClientApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freenet_stdlib::client_api::ClientRequest;
+
+    /// The HTTP handlers register a transient client with the node and send a
+    /// `Disconnect` after waiting on it. Hyper drops the handler future when
+    /// the browser aborts the load, which used to skip that `Disconnect`, so
+    /// the response channel (and the subscription under the client id) leaked.
+    /// Drives the real `HttpClientApi` and drops the handler mid-wait.
+    #[tokio::test]
+    async fn aborted_handler_still_releases_its_client() {
+        use crate::client_events::ClientEventsProxy;
+        let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        let (tx, rx) = mpsc::channel(1);
+        api.proxy_server_request = rx;
+        let sender = HttpClientApiRequest(tx);
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache = path_handlers::WebappCache::with_root(cache_root.path().to_path_buf());
+        let id = ContractInstanceId::new([7u8; 32]);
+
+        for presence_query in [false, true] {
+            let handler = {
+                let sender = sender.clone();
+                let cache = cache.clone();
+                tokio::spawn(async move {
+                    if presence_query {
+                        let _known = path_handlers::is_locally_known(id, &sender).await;
+                    } else {
+                        drop(
+                            path_handlers::ensure_contract_cached(id, &sender, None, &cache).await,
+                        );
+                    }
+                })
+            };
+            // The handler is now suspended waiting for the node's answer to
+            // its first request (the GET, or the diagnostics query).
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), api.recv())
+                .await
+                .expect("handler must send a request")
+                .expect("recv must not fail");
+            assert!(!matches!(*first.request, ClientRequest::Disconnect { .. }));
+            assert_eq!(api.response_channels.len(), 1);
+
+            // The browser aborts the load: the handler future is dropped.
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+
+            let last = tokio::time::timeout(std::time::Duration::from_secs(5), api.recv())
+                .await
+                .expect("an aborted handler must still send Disconnect")
+                .expect("recv must not fail");
+            assert!(matches!(*last.request, ClientRequest::Disconnect { .. }));
+            assert!(
+                api.response_channels.is_empty(),
+                "presence_query={presence_query}: client leaked after the handler was dropped"
+            );
+        }
+    }
+
+    /// A client's final `Disconnect` is never answered by the node, so the
+    /// proxy must drop that client's response channel itself. Before the fix
+    /// the entry (~10 KB per page load) stayed until the process exited.
+    #[tokio::test]
+    async fn disconnect_drops_http_response_channel() {
+        use crate::client_events::ClientEventsProxy;
+        let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        let (tx, rx) = mpsc::channel(8);
+        api.proxy_server_request = rx;
+
+        const N: usize = 25;
+        let mut keep_open = vec![];
+        for _ in 0..N {
+            let (cb_tx, mut cb_rx) = mpsc::channel(4);
+            tx.send(ClientConnection::NewConnection {
+                callbacks: cb_tx,
+                assigned_token: None,
+                evict: None,
+            })
+            .await
+            .unwrap();
+            // recv() processes the NewConnection while waiting for a request,
+            // so drive it concurrently with the client side.
+            let client = async {
+                let Some(HostCallbackResult::NewId { id }) = cb_rx.recv().await else {
+                    unreachable!("NewId must be the first callback")
+                };
+                tx.send(ClientConnection::Request {
+                    client_id: id,
+                    req: Box::new(ClientRequest::Disconnect { cause: None }),
+                    auth_token: None,
+                    origin_contract: None,
+                    connection_scope: crate::client_events::ConnectionScope::Local,
+                    user_context: None,
+                    api_version: Default::default(),
+                })
+                .await
+                .unwrap();
+            };
+            let (req, ()) = tokio::join!(api.recv(), client);
+            let req = req.expect("Disconnect must be forwarded");
+            assert!(matches!(*req.request, ClientRequest::Disconnect { .. }));
+            keep_open.push(cb_rx);
+        }
+        assert!(
+            api.response_channels.is_empty(),
+            "{} response channels leaked after {N} disconnected clients",
+            api.response_channels.len()
+        );
+    }
 
     /// Builds an `HttpClientApiRequest` whose receiver is dropped immediately,
     /// so any attempt to send on it fails fast with a closed-channel error.
@@ -1980,6 +2301,8 @@ mod tests {
                     sender,
                     false,
                     None,
+                    true,
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -2015,6 +2338,8 @@ mod tests {
             dead_request_sender(),
             false,
             None,
+            true,
+            None,
         )
         .await
         .expect("sandbox document load must redirect, not error");
@@ -2036,6 +2361,8 @@ mod tests {
             dead_request_sender(),
             false,
             None,
+            true,
+            None,
         )
         .await;
         match res {
@@ -2045,6 +2372,389 @@ mod tests {
                 // fetch attempt — that's fine, the point is that we did
                 // not take a redirect branch.
             }
+        }
+    }
+
+    /// The shell refuses to mint an app-identity token for a request whose
+    /// `Host` does not name this node, and refuses BEFORE minting: no
+    /// `NewConnection` reaches the node, and neither the `Authorization`
+    /// header nor the token cookie is set. Covers both entry points (root
+    /// document and deep-link sub-page).
+    #[tokio::test]
+    async fn shell_refuses_untrusted_host_before_minting_a_token() {
+        let key = valid_contract_key_b58();
+        let check = |resp: axum::response::Response, what: &str| {
+            assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN, "{what}");
+            assert!(
+                resp.headers()
+                    .get(axum::http::header::AUTHORIZATION)
+                    .is_none()
+                    && resp.headers().get(axum::http::header::SET_COOKIE).is_none(),
+                "{what}: a refused shell must carry no token"
+            );
+        };
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let resp = web_home(
+            Path(key.clone()),
+            Extension(HttpClientApiRequest::from_sender(tx)),
+            axum::extract::State(localhost_config()),
+            axum::http::HeaderMap::new(),
+            ApiVersion::V1,
+            None,
+            false,
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("a refused shell is a response, not an error");
+        check(resp, "root shell");
+        assert!(rx.try_recv().is_err(), "root shell must not reach the node");
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("sec-fetch-dest", "document".parse().unwrap());
+        let (tx, mut rx) = mpsc::channel(4);
+        let resp = web_subpages(
+            key,
+            "page2".to_string(),
+            ApiVersion::V1,
+            None,
+            headers,
+            &localhost_config(),
+            HttpClientApiRequest::from_sender(tx),
+            false,
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("a refused shell is a response, not an error");
+        check(resp, "deep-link shell");
+        assert!(
+            rx.try_recv().is_err(),
+            "deep-link shell must not reach the node"
+        );
+    }
+
+    /// `request_host_trusted` applies the node's Host allowlist, and with no
+    /// allowlist layer (standalone `as_router`) accepts only `localhost` or a
+    /// private IP literal.
+    #[test]
+    fn request_host_trusted_uses_the_host_allowlist() {
+        fn headers(host: Option<&str>) -> axum::http::HeaderMap {
+            let mut h = axum::http::HeaderMap::new();
+            if let Some(host) = host {
+                h.insert(axum::http::header::HOST, host.parse().unwrap());
+            }
+            h
+        }
+        let mut layered = axum::http::Extensions::new();
+        layered.insert::<crate::server::AllowedHosts>(Arc::new(
+            crate::server::build_allowed_hosts(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                7509,
+                &["try.freenet.org".to_string()],
+            ),
+        ));
+        layered.insert(crate::server::AllowedSourceCidrs(Arc::new(vec![
+            "100.64.0.0/10".parse().unwrap(),
+        ])));
+        let bare = axum::http::Extensions::new();
+
+        for host in [
+            "127.0.0.1:7509",
+            "localhost:7509",
+            "[::1]:7509",
+            "try.freenet.org",
+            "192.168.1.5:7509",
+            "[fd00::5]:7509",
+            "100.64.1.5:7509",
+            "localhost:8000",
+            "LOCALHOST",
+        ] {
+            assert!(
+                request_host_trusted(&headers(Some(host)), &layered),
+                "{host} must be trusted"
+            );
+        }
+        for host in [
+            "evil.example",
+            "other.example:7509",
+            "localhost.evil.example:7509",
+            "8.8.8.8:7509",
+            "[2001:db8::1]:7509",
+            "100-64-1-5.evil.example:7509",
+            "localhost.:7509",
+            "localhost:",
+            "localhost:80x",
+            "localhost:+1",
+            "localhost:7509:1",
+            "evil.localhost:7509",
+        ] {
+            assert!(
+                !request_host_trusted(&headers(Some(host)), &layered),
+                "{host} must not be trusted"
+            );
+        }
+        assert!(
+            !request_host_trusted(&headers(None), &layered),
+            "missing Host"
+        );
+
+        assert!(request_host_trusted(
+            &headers(Some("127.0.0.1:1234")),
+            &bare
+        ));
+        assert!(request_host_trusted(
+            &headers(Some("localhost:1234")),
+            &bare
+        ));
+        assert!(!request_host_trusted(&headers(Some("evil.example")), &bare));
+    }
+
+    /// Wiring: the real v1/v2 routes feed the request's `Host` and the
+    /// router's allowlist layers into the shell check. An unlisted Host is
+    /// refused with no token; an allowed Host reaches the render.
+    #[tokio::test]
+    async fn contract_web_routes_refuse_untrusted_host() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest, ContractResponse};
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+            WrappedState,
+        };
+        use tower::ServiceExt;
+
+        // A real bundle served by a stub node, so an admitted request renders
+        // the actual shell (200 with a token) rather than failing on a closed
+        // node channel, which would also read as "not refused".
+        let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        for (name, body) in [
+            ("index.html", &b"<html><body>root-xwhm</body></html>"[..]),
+            ("page2", b"<html><body>page2-xwhm</body></html>"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append_data(&mut header, name, body).unwrap();
+        }
+        let state = WrappedState::new(
+            super::super::app_packaging::WebApp::from_data(Vec::new(), archive)
+                .unwrap()
+                .pack()
+                .unwrap(),
+        );
+        // Unique code, so process-global cache state from other tests cannot
+        // reach this one.
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(b"xwhm-contract-web-host-check".to_vec())),
+            Parameters::from(vec![]),
+        )));
+        let key = contract.key().id().to_string();
+
+        let cache_root = tempfile::tempdir().unwrap();
+        let (mut api, router) = HttpClientApi::as_router_with_origin_contracts(
+            &"127.0.0.1:0".parse().unwrap(),
+            Arc::new(DashMap::new()),
+            crate::contract::user_input::pending_prompts(),
+            cache_root.path().to_path_buf(),
+        );
+        let new_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let node = {
+            let new_connections = new_connections.clone();
+            tokio::spawn(async move {
+                let mut clients = HashMap::new();
+                while let Some(msg) = api.proxy_server_request.recv().await {
+                    match msg {
+                        ClientConnection::NewConnection { callbacks, .. } => {
+                            new_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let id = ClientId::next();
+                            if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
+                                clients.insert(id, callbacks);
+                            }
+                        }
+                        ClientConnection::Request { client_id, req, .. } => {
+                            let Some(callbacks) = clients.get(&client_id) else {
+                                continue;
+                            };
+                            if let ClientRequest::ContractOp(ContractRequest::Get { .. }) = *req {
+                                let _sent = callbacks
+                                    .try_send(HostCallbackResult::Result {
+                                        id: client_id,
+                                        result: Ok(HostResponse::ContractResponse(
+                                            ContractResponse::GetResponse {
+                                                key: contract.key(),
+                                                contract: Some(contract.clone()),
+                                                state: state.clone(),
+                                            },
+                                        )),
+                                    })
+                                    .is_ok();
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let allowed_hosts: crate::server::AllowedHosts =
+            Arc::new(crate::server::build_allowed_hosts(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                7509,
+                &["try.freenet.org".to_string()],
+            ));
+        let router = router
+            .layer(Extension(allowed_hosts))
+            .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+        for (uri, deep) in [
+            (format!("/v1/contract/web/{key}/"), false),
+            (format!("/v2/contract/web/{key}/"), false),
+            (format!("/v1/contract/web/{key}/page2"), true),
+            (format!("/v2/contract/web/{key}/page2"), true),
+        ] {
+            for (host, refused) in [
+                ("other.example:7509", true),
+                ("evil.localhost:7509", true),
+                ("127.0.0.1:7509", false),
+                ("localhost:8000", false),
+                // Hosted mode: the reverse proxy passes the public Host.
+                ("try.freenet.org", false),
+            ] {
+                let before = new_connections.load(std::sync::atomic::Ordering::SeqCst);
+                let mut req = axum::http::Request::builder()
+                    .uri(&uri)
+                    .header(axum::http::header::HOST, host);
+                if deep {
+                    req = req.header("sec-fetch-dest", "document");
+                }
+                let resp = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    router
+                        .clone()
+                        .oneshot(req.body(axum::body::Body::empty()).unwrap()),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{uri} hung"))
+                .unwrap();
+                let after = new_connections.load(std::sync::atomic::Ordering::SeqCst);
+                let has_cookie = resp.headers().get(axum::http::header::SET_COOKIE).is_some();
+                let has_token = resp
+                    .headers()
+                    .get(axum::http::header::AUTHORIZATION)
+                    .is_some();
+                if refused {
+                    assert_eq!(
+                        resp.status(),
+                        axum::http::StatusCode::FORBIDDEN,
+                        "{uri} with Host {host}"
+                    );
+                    assert!(
+                        !has_cookie && !has_token,
+                        "{uri} with Host {host} must carry no token"
+                    );
+                    assert_eq!(after, before, "{uri} with Host {host} reached the node");
+                } else {
+                    assert_eq!(
+                        resp.status(),
+                        axum::http::StatusCode::OK,
+                        "{uri} with Host {host} must render the shell"
+                    );
+                    assert!(
+                        has_cookie && has_token,
+                        "{uri} with Host {host}: the shell carries its token"
+                    );
+                }
+            }
+        }
+        node.abort();
+    }
+
+    /// The node dashboard pages (`/`, `/peer/..`, `/routing`, `/contract/..`) show the
+    /// node's identity, peers and hosted contracts, and are reached by
+    /// navigation (no `Origin`), so they get the same Host check as the shell.
+    #[tokio::test]
+    async fn dashboard_routes_refuse_untrusted_host() {
+        use tower::ServiceExt;
+        let allowed_hosts: crate::server::AllowedHosts = Arc::new(
+            crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
+        );
+        for uri in [
+            "/",
+            "/peer/127.0.0.1:31337",
+            "/routing",
+            "/contract/EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr",
+        ] {
+            for (host, refused) in [
+                ("other.example:7509", true),
+                ("localhost.evil.example:7509", true),
+                ("127.0.0.1:7509", false),
+                ("localhost:7509", false),
+                // SSH tunnel / port map, and LAN access by IP.
+                ("localhost:8000", false),
+                ("192.168.1.5:7509", false),
+            ] {
+                let (_api, router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+                let router = router
+                    .layer(Extension(allowed_hosts.clone()))
+                    .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+                let req = axum::http::Request::builder()
+                    .uri(uri)
+                    .header(axum::http::header::HOST, host)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let status =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), router.oneshot(req))
+                        .await
+                        .unwrap_or_else(|_| panic!("{uri} hung"))
+                        .unwrap()
+                        .status();
+                if refused {
+                    assert_eq!(
+                        status,
+                        axum::http::StatusCode::FORBIDDEN,
+                        "{uri} with Host {host}"
+                    );
+                } else {
+                    assert!(
+                        status != axum::http::StatusCode::FORBIDDEN && !status.is_server_error(),
+                        "{uri} with Host {host}: got {status}"
+                    );
+                }
+            }
+        }
+
+        // The layer covers the dashboard routes only. Gating every route would
+        // refuse non-browser clients and proxies whose Host is not on the
+        // allowlist; the other routes carry their own checks.
+        let (_api, router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        let router = router
+            .layer(Extension(allowed_hosts.clone()))
+            .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+        for uri in ["/v1/version", "/freenet-notify-sw.js"] {
+            let req = axum::http::Request::builder()
+                .uri(uri)
+                .header(axum::http::header::HOST, "other.example:7509")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let status = router.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, axum::http::StatusCode::OK, "{uri}");
+        }
+    }
+
+    /// The token cookie is `HttpOnly` (script on another localhost port could
+    /// otherwise read it; cookies are not port-isolated), and keeps its
+    /// existing scoping.
+    #[test]
+    fn shell_token_cookie_is_http_only() {
+        let token = AuthToken::from("tok".to_owned());
+        for localhost in [true, false] {
+            let c = shell_token_cookie(&token, "KEY", ApiVersion::V1, localhost);
+            assert_eq!(c.http_only(), Some(true));
+            assert_eq!(c.same_site(), Some(cookie::SameSite::Strict));
+            assert_eq!(c.path(), Some("/v1/contract/web/KEY"));
+            assert_eq!(c.secure(), Some(!localhost));
+            assert!(c.to_string().contains("HttpOnly"));
         }
     }
 
@@ -2086,6 +2796,8 @@ mod tests {
             &localhost_config(),
             dead_request_sender(),
             false,
+            None,
+            true,
             None,
         )
         .await
@@ -2166,6 +2878,8 @@ mod tests {
                     &localhost_config(),
                     dead_request_sender(),
                     false,
+                    None,
+                    true,
                     None,
                 )
                 .await
@@ -2680,7 +3394,7 @@ mod tests {
                 match msg {
                     ClientConnection::NewConnection { callbacks, .. } => {
                         let id = ClientId::next();
-                        if callbacks.send(HostCallbackResult::NewId { id }).is_ok() {
+                        if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
                             clients.insert(id, callbacks);
                         }
                     }
@@ -2690,7 +3404,7 @@ mod tests {
                         };
                         if let ClientRequest::ContractOp(ContractRequest::Get { .. }) = *req {
                             let _sent = callbacks
-                                .send(HostCallbackResult::Result {
+                                .try_send(HostCallbackResult::Result {
                                     id: client_id,
                                     result: Ok(HostResponse::ContractResponse(
                                         ContractResponse::GetResponse {
@@ -2710,7 +3424,12 @@ mod tests {
         let request = |method: Method, uri: String, fetch_dest: Option<&'static str>| {
             let router = router.clone();
             async move {
-                let mut req = Request::builder().method(method).uri(&uri);
+                // A browser always sends Host; the shell refuses one that
+                // does not name this node.
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("host", "127.0.0.1:7509");
                 if let Some(dest) = fetch_dest {
                     req = req.header("sec-fetch-dest", dest);
                 }
@@ -2951,5 +3670,496 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn origin_contracts_not_populated_when_contract_get_fails() {
+        use axum::http::{Request, StatusCode};
+        use freenet_stdlib::client_api::{ContractRequest, ContractResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        let missing_key = valid_contract_key_b58();
+        let origin_contracts: OriginContractMap = Arc::new(DashMap::new());
+        let gets_seen = Arc::new(AtomicUsize::new(0));
+        let cache_root = tempfile::tempdir().unwrap();
+        let (mut api, router) = HttpClientApi::as_router_with_origin_contracts(
+            &"127.0.0.1:0".parse().unwrap(),
+            origin_contracts.clone(),
+            crate::contract::user_input::pending_prompts(),
+            cache_root.path().to_path_buf(),
+        );
+
+        let gets_seen_node = gets_seen.clone();
+        let node = tokio::spawn(async move {
+            let mut clients = HashMap::new();
+            while let Some(msg) = api.proxy_server_request.recv().await {
+                match msg {
+                    ClientConnection::NewConnection {
+                        callbacks,
+                        assigned_token,
+                        ..
+                    } => {
+                        let id = ClientId::next();
+                        if let Some((tok, contract)) = assigned_token {
+                            insert_origin_contract(
+                                &api.origin_contracts,
+                                tok,
+                                OriginContract::new(contract, id),
+                            );
+                        }
+                        if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
+                            clients.insert(id, callbacks);
+                        }
+                    }
+                    ClientConnection::Request { client_id, req, .. } => {
+                        if let ClientRequest::ContractOp(ContractRequest::Get { key, .. }) = *req
+                            && let Some(callbacks) = clients.get(&client_id)
+                        {
+                            gets_seen_node.fetch_add(1, Ordering::SeqCst);
+                            let _sent = callbacks
+                                .try_send(HostCallbackResult::Result {
+                                    id: client_id,
+                                    result: Ok(HostResponse::ContractResponse(
+                                        ContractResponse::NotFound { instance_id: key },
+                                    )),
+                                })
+                                .is_ok();
+                        }
+                    }
+                }
+            }
+        });
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/contract/web/{missing_key}/"))
+                    .header("host", "localhost:7509")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        node.abort();
+
+        assert_eq!(
+            gets_seen.load(Ordering::SeqCst),
+            1,
+            "request must have reached contract_home and issued a GET"
+        );
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ContractResponse::NotFound maps to 503"
+        );
+        assert!(
+            origin_contracts.is_empty(),
+            "failed contract GET must not leak tokens into origin_contracts (found {})",
+            origin_contracts.len()
+        );
+    }
+
+    /// Positive-path test: successful shell page loads (both v1 root `/` and v2
+    /// deep-link document loads) must register the exact emitted bearer token
+    /// in `origin_contracts` mapped to the contract's `ContractInstanceId`.
+    #[tokio::test]
+    async fn shell_page_get_registers_bearer_token_in_origin_contracts() {
+        use axum::http::{Request, StatusCode, header::AUTHORIZATION};
+        use freenet_stdlib::client_api::{ContractRequest, ContractResponse};
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+            WrappedState,
+        };
+        use tower::ServiceExt;
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut tar_bytes);
+            let html = b"<!doctype html><html><body>ok</body></html>";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(html.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "index.html", &html[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let mut xz_bytes = Vec::new();
+        {
+            use std::io::Write;
+            let mut enc = xz2::write::XzEncoder::new(&mut xz_bytes, 1);
+            enc.write_all(&tar_bytes).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut state_bytes = Vec::new();
+        state_bytes.extend_from_slice(&(0u64).to_be_bytes()); // metadata len = 0
+        state_bytes.extend_from_slice(&(xz_bytes.len() as u64).to_be_bytes());
+        state_bytes.extend_from_slice(&xz_bytes);
+        let state = WrappedState::new(state_bytes);
+
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(b"origin-contracts-happy-path".to_vec())),
+            Parameters::from(vec![]),
+        )));
+        let expected_id = *contract.key().id();
+        let key = expected_id.to_string();
+
+        let origin_contracts: OriginContractMap = Arc::new(DashMap::new());
+        let cache_root = tempfile::tempdir().unwrap();
+        let (mut api, router) = HttpClientApi::as_router_with_origin_contracts(
+            &"127.0.0.1:0".parse().unwrap(),
+            origin_contracts.clone(),
+            crate::contract::user_input::pending_prompts(),
+            cache_root.path().to_path_buf(),
+        );
+
+        let node = tokio::spawn(async move {
+            let mut clients = HashMap::new();
+            while let Some(msg) = api.proxy_server_request.recv().await {
+                match msg {
+                    ClientConnection::NewConnection { callbacks, .. } => {
+                        let id = ClientId::next();
+                        if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
+                            clients.insert(id, callbacks);
+                        }
+                    }
+                    ClientConnection::Request { client_id, req, .. } => {
+                        if let ClientRequest::ContractOp(ContractRequest::Get { .. }) = *req
+                            && let Some(callbacks) = clients.get(&client_id)
+                        {
+                            let _sent = callbacks
+                                .try_send(HostCallbackResult::Result {
+                                    id: client_id,
+                                    result: Ok(HostResponse::ContractResponse(
+                                        ContractResponse::GetResponse {
+                                            key: contract.key(),
+                                            contract: Some(contract.clone()),
+                                            state: state.clone(),
+                                        },
+                                    )),
+                                })
+                                .is_ok();
+                        }
+                    }
+                }
+            }
+        });
+
+        for (uri, deep) in [
+            (format!("/v1/contract/web/{key}/"), false),
+            (format!("/v2/contract/web/{key}/page2"), true),
+        ] {
+            let mut req = Request::builder()
+                .uri(&uri)
+                .header("host", "localhost:7509");
+            if deep {
+                req = req.header("sec-fetch-dest", "document");
+            }
+            let resp = router
+                .clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "shell load {uri} must succeed"
+            );
+            let auth = resp
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .expect("shell response must carry Authorization header");
+            let raw_token = auth
+                .strip_prefix("Bearer ")
+                .expect("Authorization must be Bearer token");
+            let token = AuthToken::from(raw_token.to_string());
+            let entry = origin_contracts
+                .get(&token)
+                .expect("issued bearer token must be registered in origin_contracts");
+            assert_eq!(entry.contract_id, expected_id);
+        }
+        node.abort();
+        assert_eq!(origin_contracts.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn origin_contracts_bounded_and_evicts_least_recently_accessed() {
+        let map: OriginContractMap = Arc::new(DashMap::new());
+        let contract = ContractInstanceId::new([3u8; 32]);
+        let t0 = Instant::now();
+        let cap = 10usize;
+        let mut tokens = Vec::new();
+
+        for i in 0..cap as u64 {
+            let tok = AuthToken::generate();
+            let mut origin = OriginContract::new(contract, ClientId::next());
+            origin.last_accessed = t0 + std::time::Duration::from_secs(i);
+            insert_origin_contract_with_cap(&map, tok.clone(), origin, cap);
+            tokens.push(tok);
+        }
+        assert_eq!(map.len(), cap);
+
+        // Refresh the oldest inserted token (`tokens[0]`) as if a WebSocket
+        // connection just authenticated with it. It must survive eviction while
+        // the untouched second-oldest token (`tokens[1]`) is evicted instead.
+        map.get_mut(&tokens[0]).unwrap().last_accessed = t0 + std::time::Duration::from_secs(100);
+
+        for i in (cap as u64)..50 {
+            let tok = AuthToken::generate();
+            let mut origin = OriginContract::new(contract, ClientId::next());
+            origin.last_accessed = t0 + std::time::Duration::from_secs(i);
+            insert_origin_contract_with_cap(&map, tok.clone(), origin, cap);
+            tokens.push(tok);
+            assert!(
+                map.len() <= cap,
+                "origin_contracts exceeded cap {cap}: len={} at step {i}",
+                map.len()
+            );
+        }
+
+        assert!(
+            map.contains_key(&tokens[0]),
+            "refreshed token must survive LRU eviction"
+        );
+        assert!(
+            !map.contains_key(&tokens[1]),
+            "untouched older token must be evicted"
+        );
+        assert!(map.contains_key(tokens.last().unwrap()));
+    }
+
+    #[test]
+    fn origin_contracts_concurrent_inserts_respect_hard_cap() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 32;
+        const CAP: usize = 16;
+        const PER_THREAD: usize = 32;
+
+        let map: OriginContractMap = Arc::new(DashMap::new());
+        let contract = ContractInstanceId::new([5u8; 32]);
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let map = map.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..PER_THREAD {
+                        let tok = AuthToken::generate();
+                        let origin = OriginContract::new(contract, ClientId::next());
+                        // `insert_origin_contract_with_cap` asserts `len <= CAP`
+                        // under the stripe lock on every insert; calling
+                        // `DashMap::len()` unlocked during concurrent
+                        // remove+insert across shards is non-linearizable.
+                        insert_origin_contract_with_cap(&map, tok, origin, CAP);
+                    }
+                });
+            }
+        });
+        assert!(
+            map.len() <= CAP,
+            "origin_contracts exceeded hard cap {CAP}: {}",
+            map.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_routes_in_router_set_anti_framing_headers() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let origin_contracts: OriginContractMap = Arc::new(DashMap::new());
+        let cache_root = tempfile::tempdir().unwrap();
+        let (_api, router) = HttpClientApi::as_router_with_origin_contracts(
+            &"127.0.0.1:0".parse().unwrap(),
+            origin_contracts,
+            crate::contract::user_input::pending_prompts(),
+            cache_root.path().to_path_buf(),
+        );
+
+        for uri in [
+            "/",
+            "/peer/127.0.0.1:31337",
+            "/routing",
+            "/contract/4k8g1kL2bK3jH5mN7pQ9rS2tU4vW6xY8zA1bC3dE5fG7",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "localhost:7509")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "dashboard {uri} must render");
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY"),
+                "dashboard {uri} must set X-Frame-Options: DENY"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("frame-ancestors 'none'"),
+                "dashboard {uri} must set CSP frame-ancestors 'none'"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "dashboard {uri} must set X-Content-Type-Options: nosniff"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_page_csp_forbids_framing() {
+        assert!(
+            SHELL_PAGE_CSP.contains("frame-ancestors 'none'"),
+            "SHELL_PAGE_CSP must set frame-ancestors 'none': {SHELL_PAGE_CSP}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_api_send_drops_slow_reader_without_blocking() {
+        use crate::client_events::ClientEventsProxy;
+        use std::time::Duration;
+
+        let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+
+        // 1. Slow reader whose bounded response queue fills up.
+        let slow_id = ClientId::next();
+        let (cb_tx, mut cb_rx) = mpsc::channel::<HostCallbackResult>(2);
+        api.response_channels.insert(slow_id, cb_tx);
+
+        for _ in 0..2 {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                api.send(slow_id, Ok(HostResponse::Ok)),
+            )
+            .await
+            .expect("send within capacity must not block")
+            .expect("send must succeed");
+            assert!(api.response_channels.contains_key(&slow_id));
+        }
+
+        // 3rd send hits a full queue: returns promptly without blocking and evicts client.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            api.send(slow_id, Ok(HostResponse::Ok)),
+        )
+        .await
+        .expect("full HTTP response queue must not block proxy send")
+        .expect("evicting slow reader must not error proxy");
+        assert!(
+            !api.response_channels.contains_key(&slow_id),
+            "slow HTTP client must be removed from response_channels on Full"
+        );
+        assert!(cb_rx.recv().await.is_some());
+        assert!(cb_rx.recv().await.is_some());
+        assert!(
+            cb_rx.recv().await.is_none(),
+            "evicted HTTP client receiver must observe closure after draining"
+        );
+
+        // 2. Closed receiver drops entry cleanly without erroring proxy.
+        let closed_id = ClientId::next();
+        let (closed_tx, closed_rx) = mpsc::channel::<HostCallbackResult>(2);
+        drop(closed_rx);
+        api.response_channels.insert(closed_id, closed_tx);
+        api.send(closed_id, Ok(HostResponse::Ok))
+            .await
+            .expect("closed receiver must not error proxy");
+        assert!(!api.response_channels.contains_key(&closed_id));
+
+        // 3. Disconnect error removes the entry after delivering it.
+        let disc_id = ClientId::next();
+        let (disc_tx, mut disc_rx) = mpsc::channel::<HostCallbackResult>(2);
+        api.response_channels.insert(disc_id, disc_tx);
+        api.send(disc_id, Err(ErrorKind::Disconnect.into()))
+            .await
+            .expect("disconnect send must succeed");
+        assert!(!api.response_channels.contains_key(&disc_id));
+        assert!(disc_rx.recv().await.is_some());
+        assert!(disc_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_client_api_recv_ignores_aborted_new_connection_without_error() {
+        use crate::client_events::ClientEventsProxy;
+        use std::time::Duration;
+
+        let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        let (tx, rx) = mpsc::channel(8);
+        api.proxy_server_request = rx;
+
+        // Send an aborted NewConnection whose receiver is already dropped.
+        let (dead_tx, dead_rx) = mpsc::channel(4);
+        drop(dead_rx);
+        let evict_tok = tokio_util::sync::CancellationToken::new();
+        tx.send(ClientConnection::NewConnection {
+            callbacks: dead_tx,
+            assigned_token: None,
+            evict: Some(evict_tok.clone()),
+        })
+        .await
+        .unwrap();
+
+        // Followed by a valid connection + Disconnect request.
+        let (live_tx, mut live_rx) = mpsc::channel(4);
+        tx.send(ClientConnection::NewConnection {
+            callbacks: live_tx,
+            assigned_token: None,
+            evict: None,
+        })
+        .await
+        .unwrap();
+
+        let client = async {
+            let Some(HostCallbackResult::NewId { id }) = live_rx.recv().await else {
+                panic!("live NewConnection must receive NewId");
+            };
+            tx.send(ClientConnection::Request {
+                client_id: id,
+                req: Box::new(ClientRequest::Disconnect { cause: None }),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: crate::client_events::ConnectionScope::Local,
+                user_context: None,
+                api_version: Default::default(),
+            })
+            .await
+            .unwrap();
+        };
+
+        let (res, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), api.recv()),
+            client
+        );
+        let open_req = res
+            .expect("recv must not hang after aborted NewConnection")
+            .expect("aborted NewConnection must not return Err(NodeUnavailable)");
+        assert!(matches!(
+            *open_req.request,
+            ClientRequest::Disconnect { .. }
+        ));
+        assert!(
+            evict_tok.is_cancelled(),
+            "aborted NewConnection must cancel its evict token"
+        );
+        assert!(
+            api.response_channels.is_empty(),
+            "neither aborted nor disconnected client should remain registered"
+        );
     }
 }

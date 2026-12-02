@@ -81,7 +81,7 @@ sequenceDiagram
 **Gateway Behavior:**
 1. Check if packet type is intro (0x01)
 2. Per-IP rate limit: Enforce 1 second minimum between intro packets from same IP
-3. Global rate limit: Connection acceptance ramp-up after gateway restart (5/s for 30s, 20/s for 2min, then unlimited) — prevents thundering herd when all peers reconnect simultaneously
+3. Global rate limit: Connection acceptance ramp-up after gateway restart (5/s for 30s, 20/s for 2min, then unlimited) — prevents thundering herd when all peers reconnect simultaneously (native QUIC admission has its own ramp; see `crates/core/src/transport/ramp.rs`)
 4. Decrypt intro packet with local static secret key
 5. Extract protocol version and remote's symmetric key
 6. Validate protocol version

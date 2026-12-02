@@ -7,15 +7,17 @@ name: CI
 #    permanently unmergeable, so it is confined to the trigger where no
 #    required check is at stake.
 #    This is a REAL cost increase, not a relocation: since #5571 a docs-only PR
-#    pays the full PR suite (Clippy on ubicloud-standard-8; Unit & Integration,
-#    Simulation and NAT Validation on ubicloud-standard-16; the macOS/Windows
+#    pays the full PR suite (NAT Validation on ubicloud-standard-8; Clippy on
+#    ubuntu-latest;
+#    Unit & Integration and Simulation on ubicloud-standard-16; the macOS/Windows
 #    unit jobs) PLUS a paid Claude rule review, on top of the merge_group run it
 #    already paid. That was accepted because docs-only merges are rare (15 in
 #    the year to 2026-09-05) and the alternative — gating each expensive STEP on
 #    a changed-files check — is a large, subtle diff on required checks, where a
 #    mistake makes them pass unconditionally. If docs-only PRs ever become
 #    frequent, that step-level version is the right answer, with data behind it.
-# 2. Skip expensive jobs on main push — PR already validated
+# 2. Skip expensive jobs on main push — PR already validated. A push to a
+#    `release/v*` branch is the exception: it is the release gate (see 7).
 # 3. Skip NAT validation for dependabot PRs — Test is sufficient for version bumps
 # 4. Run fast checks (Fmt, Clippy) in parallel with the heavy jobs. No test job
 #    `needs:` Fmt: a formatting slip must not suppress the test signal (#5621).
@@ -29,11 +31,22 @@ name: CI
 #      Simulation and NAT Validation are present-but-skipped to keep branch
 #      protection happy without contending for ubicloud-standard-16 slots.
 #    - Release merge_group (commit message starts with "build: release") runs
-#      the full suite as the pre-publish gate, so what ships is known-green.
+#      the full suite. release.yml no longer opens such a PR (only the older
+#      local scripts/release.sh does), so this tier is legacy.
+#    - Push to `release/v*` runs the full suite: release.yml pushes the exact
+#      commit it will tag (the soaked ship_sha plus the version bump) to that
+#      branch and waits for this run (scripts/wait_for_release_ci.sh), so what
+#      ships is known-green. Pinned by scripts/wait_for_release_ci_test.sh.
+# 8. Heavy jobs restore a main-scoped Rust cache and never save on PRs. The
+#    entries are written by ci-cache-warm.yml, which mirrors those jobs' ids,
+#    env and build commands; check_cache_warm_parity.py keeps them in step.
 
 on:
   push:
-    branches: [main]
+    # `release/v*` is the release gate (point 7 above). The paths-ignore below
+    # cannot skip a release push: the release commit always changes a Cargo
+    # manifest, and wait_for_release_ci_test.sh pins that no pattern matches one.
+    branches: [main, 'release/v*']
     # Skip CI for docs-only changes on main (saves ~$0.13/run)
     paths-ignore:
       - 'docs/**'
@@ -112,8 +125,11 @@ jobs:
   fmt_check:
     name: Fmt
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    # Run in parallel with conventional_commits (both are fast GitHub-hosted checks)
+    # 10, not 5: besides `cargo fmt --check` (~16 s) this job runs the script
+    # self-tests, which have grown the job to roughly 4-5 min, so a slightly
+    # slow runner crossed 5 min and the job was cancelled mid-self-test.
+    timeout-minutes: 10
+    # Runs in parallel with conventional_commits (both GitHub-hosted, no Rust build)
     #
     # DO NOT add `needs: fmt_check` to a test or build job (#5621). Rule Lint
     # enforces this for every required-context job, with an allowlist for the
@@ -133,16 +149,16 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           components: rustfmt
 
       - name: Check code formatting
         run: cargo fmt -- --check
 
-      # Locks the bash predicate that the merge_group release-gate keys off
-      # (#3973). The actual release path is only exercised on a real release
-      # merge_group entry, so a regression in the matching logic would
-      # silently skip the pre-publish gate. This self-test catches predicate
+      # Locks the bash predicate the legacy merge_group release tier keys off
+      # (#3973; only release.sh's bump PR still produces such an entry). The
+      # pre-publish gate is now the push run on release/v*, pinned by
+      # scripts/wait_for_release_ci_test.sh. This self-test catches predicate
       # quoting, anchoring, and case-sensitivity bugs on every CI run.
       - name: Self-test merge_group release detector
         run: |
@@ -198,6 +214,12 @@ jobs:
       - name: Self-test deploy-local-gateway verify_service
         run: bash scripts/release-agent/deploy-local-gateway_test.sh
 
+      # The companion gateway (nova's freenet-gateway-2) restarts a few minutes
+      # AFTER the primary, not with it (#6336). Pins: no restart while the
+      # primary is young or down, and every failure exits non-zero.
+      - name: Self-test gateway-staggered-restart
+        run: bash scripts/release-agent/gateway-staggered-restart_test.sh
+
       # Regression gate for the release-announce River post (the
       # v0.2.74/v0.2.75 incident: the announce raced the gateway self-update,
       # a WS-port probe passed, but riverctl's room GET hit a mid-teardown
@@ -211,9 +233,11 @@ jobs:
       # Regression gate for the v0.2.93 release failure (2026-07-07): the
       # version-bump auto-merge step ran `gh pr merge --squash --auto`, but the
       # merge queue rejects --squash, so the step exited non-zero (under bash -e)
-      # and skipped the entire publish cascade. Pins that release.yml's merge
-      # invocation stays --auto and never re-adds --squash.
-      - name: Self-test release.yml merge-queue auto-merge
+      # and skipped the entire publish cascade. Pins that the release path's
+      # one auto-merge (the merge-back PR, scripts/release_sync.sh) stays
+      # --auto and never re-adds --squash, that release.yml merges nothing, and
+      # that the release jobs stay pinned to one commit (#5233).
+      - name: Self-test release merge-queue auto-merge
         run: bash scripts/release_mergequeue_test.sh
 
       # Regression gate for #5170: a merge_group-triggered workflow whose
@@ -239,6 +263,38 @@ jobs:
       - name: Self-test required-check path-filter guard
         run: bash scripts/required_check_path_filters_test.sh
 
+      # Regression gate for #5628: the rule review is a required check whose
+      # review step is continue-on-error, so a dead reviewer used to leave every
+      # PR with a green `rule-review/warnings` for a review that never ran. Pins
+      # that a non-run reports FAILURE, never success, and that the outage-issue
+      # bookkeeping can never cost the comment/status or fail the required job.
+      # Runs the post step's real script under mocks, then mutates it and checks
+      # the harness goes red.
+      - name: Self-test rule-review post step
+        run: bash scripts/claude_pr_review_post_step_test.sh
+
+      # Regression gate for the Rust cache warm (#6105). ci-cache-warm.yml
+      # writes the main-scoped caches the heavy PR jobs restore, and drift
+      # between the two files fails silently (green checks, cold builds).
+      # Pins that the parity linter fires on the real defect it found
+      # (Simulation's run step recompiling for want of the linker env), that
+      # the repo satisfies it, that it is wired into rule_lint, and that the
+      # release pre-flight ignores "Warm cache:" check runs.
+      - name: Self-test cache-warm parity guard
+        run: bash scripts/cache_warm_parity_test.sh
+
+      # Release selection and the checksum gate of the mixed-version test's
+      # binary resolver (semver ordering, junk tags, tampered and unlisted
+      # archives, cache reuse), against local fixtures with no network.
+      - name: Self-test release binary resolver
+        run: bash scripts/fetch-release-binary_test.sh
+
+      # Each simulation-nightly job selects its cron with a literal copy of the
+      # string under `on.schedule`. If they drift, the job is skipped on every
+      # run, which the notifiers and the release pre-flight read as healthy.
+      - name: Self-test simulation schedule pairing
+        run: bash scripts/simulation_schedule_test.sh
+
       # Regression gate for the release driver's cross-compile wait: under
       # `set -euo pipefail` a bare `var=$(gh ...)` aborts the whole driver on a
       # transient GitHub blip, AFTER the release publishes but BEFORE the
@@ -247,6 +303,19 @@ jobs:
       # an unknown publish gate still stop the release loudly.
       - name: Self-test release wait_for_binaries gh resilience
         run: bash scripts/release_wait_for_binaries_test.sh
+
+      # Regression gate for 0.2.152, whose C dependencies were built for
+      # x86-64-v3 and died with SIGILL on CPUs without AVX2. The check itself
+      # runs on the real binaries in cross-compile.yml; this tests the check.
+      - name: Self-test x86-64 baseline check
+        run: bash scripts/check-x86-64-baseline_test.sh
+
+      # The release-time check that the QUIC data ramp release is cut within
+      # 3 h of its ramp start (#5940): its decisions on a fixed clock, that it
+      # is a no-op while QUIC_DATA_RAMP_RELEASE is None, and that release.yml's
+      # validate job still runs it.
+      - name: Self-test QUIC data ramp start check
+        run: bash scripts/check_quic_data_ramp_t0_test.sh
 
       # Release-driver RESUME state. Two regressions, both of the shape where a
       # resumed release is wrong in a way the operator cannot see: the v0.2.42
@@ -294,6 +363,38 @@ jobs:
       # stubs to prove it refuses (and calls nothing) when not live.
       - name: Self-test release dry run
         run: bash scripts/release_dry_run_test.sh
+
+      # release.yml's live pre-flight refuses a concurrent cut, a tag or
+      # crates.io version that already exists, and a non-forward version,
+      # before anything is created. Each case flips one input against stubs.
+      - name: Self-test release pre-flight
+        run: bash scripts/check_release_preflight_test.sh
+
+      # Executes the steps that publish, sign and announce a release
+      # (cross-compile.yml's attach-to-release, release-announce.yml's resolve)
+      # and two release.yml steps against stub gh: the latest marker, the
+      # signing refusal, the checksum and asset packaging, and the announce skip.
+      - name: Self-test release publish steps
+        run: bash scripts/release_publish_steps_test.sh
+
+      # The commit a release ships (ship_sha): live runs require it, it must be
+      # on main and contain the previous release's ship commit, and fdev's next
+      # version accounts for main lagging a release. Also the one version-bump
+      # script both release workflows share, on the real manifests.
+      - name: Self-test release ship commit and version bump
+        run: bash scripts/resolve_release_ship_test.sh
+
+      # The release gate: a push to release/v* must run the full suite (every
+      # job's `if:` evaluated for that push), and the waiter must refuse any
+      # run that is not a full pass. A condition that silently skips the heavy
+      # jobs would otherwise tag an untested commit behind a green run.
+      - name: Self-test release CI gate
+        run: bash scripts/wait_for_release_ci_test.sh
+
+      # The merge-back after a release: regenerated on main, idempotent,
+      # supersedes older sync PRs, never a `build: release` title.
+      - name: Self-test release sync
+        run: bash scripts/release_sync_test.sh
 
       # Regression gate for #5221/#5222: auto-update was broken fleet-wide for
       # TWO releases (v0.2.120, v0.2.121) and nothing noticed, because every
@@ -346,7 +447,7 @@ jobs:
       # clean when they landed but were not actually in this list, so nothing
       # held them to it. `-x` because the two test scripts `source` the canary.
       - name: Lint install/uninstall scripts (shellcheck)
-        run: shellcheck -x scripts/install.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh
+        run: shellcheck -x scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/install.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/wan-bench-classify.sh scripts/wan-bench-classify_test.sh scripts/cache_warm_parity_test.sh scripts/simulation_schedule_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh scripts/gateway-auto-update.sh scripts/release-agent/gateway-auto-update_test.sh scripts/release-agent/verify-version-decision.sh scripts/release-agent/verify-version-decision_test.sh docker/freenet-gateway/freenet-gateway-startup.sh docker/freenet-gateway/generate-keypair.sh docker/freenet-gateway/generate-keypair_test.sh docker/freenet-gateway/gateway-docker_test.sh
       # The PR-backlog sweep reports stalled PRs (see
       # .github/workflows/pr-backlog-sweep.yml). Its self-test drives the ABORT
       # paths -- failed query, empty listing the REST probe contradicts,
@@ -365,11 +466,21 @@ jobs:
       # in the path-filtered nix.yml.
       - name: Self-test the Nix node supervisor
         run: bash scripts/nix-node-wrapper_test.sh
+      # The nightly WAN Bench R1 job decides with this classifier whether a
+      # known-failure controller (BBR, LEDBAT++) still fails only the known
+      # way. It runs only nightly, so a change that broke it would otherwise
+      # surface as a false alarm or a missed regression days later.
+      - name: Self-test the WAN bench known-failure classifier
+        run: bash scripts/wan-bench-classify_test.sh
 
       - name: Self-test install.sh service-mode decision
         run: sh scripts/test-install-sh.sh
       - name: Self-test uninstall.sh
         run: sh scripts/test-uninstall-sh.sh
+      - name: Self-test gateway Docker scripts and Dockerfile invariants
+        run: |
+          bash docker/freenet-gateway/generate-keypair_test.sh
+          bash docker/freenet-gateway/gateway-docker_test.sh
 
       - name: Check for old-style mod.rs files
         run: |
@@ -477,6 +588,17 @@ jobs:
 
       - name: Check release dry_run cannot push, merge, tag or publish
         run: python3 .github/scripts/check_release_dry_run.py .github/workflows
+
+      # Self-test the cache-warm parity linter, then run it. Not diff-scoped.
+      # ci-cache-warm.yml writes the main-scoped Rust caches that the heavy
+      # jobs here restore, and only helps while it produces the same cache
+      # keys and compiles the same things. Drift fails silently (PR jobs stay
+      # green and quietly go back to building cold), hence a linter.
+      - name: Cache-warm parity linter self-test
+        run: python3 .github/scripts/check_cache_warm_parity.py --self-test
+
+      - name: Check ci-cache-warm.yml mirrors the heavy jobs it warms
+        run: python3 .github/scripts/check_cache_warm_parity.py .github/workflows/ci.yml .github/workflows/ci-cache-warm.yml
 
       - name: Check for banned patterns in new code
         env:
@@ -730,18 +852,24 @@ jobs:
 
           echo "Rule lint passed — no banned patterns in new code"
 
-  # Clippy runs in parallel with fmt_check (and with every heavy job)
-  # Using Ubicloud for faster builds with more cores
+  # Clippy runs in parallel with fmt_check (and with every heavy job).
+  # Only the failure-notification jobs `needs:` it, so its wall time gates
+  # nothing else.
   clippy_check:
     name: Clippy
-    runs-on: ubicloud-standard-8
-    # Raised from 15 for the two added all-targets steps, which compile the test
-    # and bench targets the other steps skip. Measured on a warm
-    # `Swatinem/rust-cache` hit: 46s + 41s + 2m09s = 4m26s for the job with one
-    # all-targets step, so the headroom is not for the warm case -- it is for a
-    # cold cache, where the first step absorbs the full dependency build and the
-    # later steps each add an incremental pass on top.
-    timeout-minutes: 30
+    # GitHub-hosted, not Ubicloud (#6244). Lint output does not depend on
+    # machine speed, so a 4-vCPU runner cannot make this check flaky, and on a
+    # public repo it is free; on ubicloud-standard-8 it cost about $33/month.
+    # The PR critical path is the Windows/macOS unit jobs (~37 min), so a
+    # slower Clippy does not delay the verdict. Its cache lives in GitHub's
+    # backend, which shares a 10 GB limit with the Windows/macOS jobs: hence
+    # `save-if` main below, and no warm twin is needed because this job runs
+    # on main pushes and saves its own entry.
+    runs-on: ubuntu-latest
+    # 30 was sized on ubicloud-standard-8. Measured here with a cold cache
+    # (2026-11-16, #6245): 11 min for the whole job, clippy steps 5m46s +
+    # 1m32s + 3m13s. 45 leaves room for a slow runner or a cache eviction.
+    timeout-minutes: 45
     # No dependencies - runs immediately in parallel with fmt_check
 
     env:
@@ -758,11 +886,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           components: clippy
           targets: wasm32-unknown-unknown
 
+      # Save on main only: a 0.7-1 GB entry per PR would churn GitHub's 10 GB
+      # cache and evict the main entry every PR restores from.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # `--all-targets` (= --lib --bins --tests --benches --examples) is a strict
       # superset of the lib+bins this used to check, and it is what brings
@@ -829,27 +961,53 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      # This job builds three feature sets into one target dir. Record the
+      # headroom so a creeping disk-full is visible before it fails the check.
+      # First measurement (cold cache, 2026-11-16, #6245): target 2.6 GB,
+      # ~/.cargo 0.6 GB, 83 GB still free on /.
+      - name: Disk headroom
+        if: always()
+        run: |
+          df -h / || true
+          du -sh target ~/.cargo 2>/dev/null || true
+
   # Windows compile check - catches missing imports, feature flags, and
   # platform-specific errors that Linux CI misses. Added after #3685 where
   # PRs #3669/#3680 introduced Windows-only code that failed to compile,
   # but wasn't caught until the release cross-compile workflow ran.
+  #
+  # Clippy over all targets, not `cargo check` of the default ones: the
+  # check built no test target, and Linux clippy never sees a
+  # `cfg(windows)` line, so a Windows-only unused import, an undocumented
+  # `unsafe` block or a test that did not compile on Windows passed every
+  # job.
   windows_check:
     name: Windows Check
     runs-on: windows-latest
-    timeout-minutes: 20
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    timeout-minutes: 40
+    # PRs, the merge queue, and the release gate (a push to `release/v*`).
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))
 
     steps:
       - uses: actions/checkout@v7
 
+      - name: Test install.ps1 (Windows PowerShell 5.1)
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1
+
+      - name: Test install.ps1 (PowerShell 7)
+        shell: cmd
+        run: pwsh -NoProfile -File scripts/test-install-ps1.ps1
+
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check compilation
-        run: cargo check --locked -p freenet -p fdev
+      - name: Clippy (all targets)
+        run: cargo clippy --locked -p freenet -p fdev --all-targets -- -D warnings
 
   test_unit:
     name: Unit & Integration
@@ -858,14 +1016,22 @@ jobs:
     # the one heavy gate kept on every merge_group entry (release or not), so the
     # tiered model (#3973) doesn't apply here.
     runs-on: ubicloud-standard-16
-    timeout-minutes: 30
-    # Skip on push to main (PR already validated) and on release branches
-    # themselves (the release version-bump PR is gated by its merge_group entry,
-    # which runs the full suite). The release merge_group entry IS the
-    # pre-publish gate — it must run the full suite so we know what ships is
-    # green.
+    # 45, not 30: a stopgap (#6346). The rust-cache restore of the ~1.7 GiB
+    # entry measured 445-799 s at 2-4 MB/s on 2026-11-23, and the worst case
+    # is about restore plus ~14 min of tests plus build, which fits under 45.
+    # The real fix (shrink or speed up the cache, or drop it and the warm job
+    # deliberately) is tracked in #6346.
+    timeout-minutes: 45
+    # Runs on PRs, the merge queue, and a push to `release/v*`, which is
+    # release.yml's pre-publish gate on the exact commit it tags: it must run
+    # the full suite so we know what ships is green, and
+    # scripts/wait_for_release_ci.sh refuses a run where this job did not pass.
+    # Skipped on push to main (the PR already validated it) and on a PR whose
+    # head is a release branch (the older scripts/release.sh bump PR, gated by
+    # its own release merge_group entry and its branch push).
     if: |
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))) &&
       !startsWith(github.head_ref, 'release/v')
 
     env:
@@ -886,7 +1052,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
@@ -902,8 +1068,22 @@ jobs:
         # way is this action's own `cache-on-failure: true` input ("Cache even if
         # the build fails"), which its post hook honours -- NOT a resurrected
         # `if:` here, and NOT a separate step.
+        #
+        # `save-if` main-only means THIS job never saves: it does not run on
+        # pushes to main (see the job's `if:`). Until ci-cache-warm.yml existed
+        # no `v0-rust-test_unit-*` entry existed at all, so every PR run built
+        # its dependencies from scratch. That workflow now writes the entry
+        # under this job's id; see the note on test_simulation's cache step.
+        # `key` folds ci-cache-warm.yml's hash into the cache key. rust-cache
+        # skips the save on an exact key hit, so without it a change to what
+        # this job compiles would re-run the warm job and then save nothing.
+        # Any such change must be mirrored in ci-cache-warm.yml (the parity
+        # linter enforces it), so hashing that file changes the key exactly
+        # when the cached work changes, while comment-only edits to ci.yml
+        # leave it alone. Must match the twin in ci-cache-warm.yml.
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}
 
       # nextest is installed by the maintained action on every platform, NOT by
       # a hand-rolled download. Worth not undoing: on 2026-08-12 the one-liners
@@ -1002,12 +1182,17 @@ jobs:
         # feature, breaking test code that uses Ping::insert().
         # Skip blocked_peers tests (run serially below — they spin up 3 real
         # nodes each and timeout under parallel resource contention).
+        # `quic-panic-injection` (test builds only; it refuses to build without
+        # debug assertions) lets graceful_shutdown_exit_code abort a unix peer
+        # on an injected QUIC panic, the only real-process test of the peer
+        # crash-loop breaker on unix (#6151). It does nothing unless a test
+        # sets FREENET_TEST_QUIC_PANIC.
         # nextest retries only failed tests (via .config/nextest.toml [profile.ci]),
         # avoiding the 10-15 min penalty of re-running the entire workspace.
         run: |
           cargo nextest run --workspace --exclude freenet-ping-types \
             --no-default-features \
-            --features trace,websocket,redb,wasmtime-backend,testing \
+            --features trace,websocket,redb,wasmtime-backend,testing,freenet/quic-panic-injection \
             --profile ci -E 'not test(blocked_peers)'
 
       - name: Test blocked-peers (serial)
@@ -1037,6 +1222,11 @@ jobs:
         # step, and a reader saw a plausible test regression instead of a
         # tool-acquisition problem. Require the install to have succeeded.
         if: ${{ !cancelled() && steps.install-nextest.conclusion == 'success' }}
+        # Same linker env as the other test steps, so its dependencies are not
+        # rebuilt with different flags (and so the warm cache applies).
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         # freenet-ping-types tests need the std feature (default).
         # Run separately since the main step uses --no-default-features.
         run: cargo nextest run -p freenet-ping-types --profile ci
@@ -1044,12 +1234,20 @@ jobs:
   macos_unit:
     name: macOS Service Unit
     runs-on: macos-latest
-    # 45, not 30: the freenet:// LaunchServices e2e rebuilds the freenet crate
-    # (auto-update off) and waits for the app to launch and handle links.
+    # 45, not 30: the freenet:// LaunchServices e2e waits for the app to launch
+    # and handle links, and a cold build of this job takes ~35 min. Normally it
+    # is not cold: this job never runs on main, so ci-cache-warm.yml's
+    # `macos_unit` job writes the cache entry it restores (the key below is that
+    # file's hash; check_cache_warm_parity.py keeps the two in step). After a
+    # lockfile change on main, or if the warm entry was evicted, a PR run is
+    # cold again and the headroom is what keeps it from failing by cancellation.
+    # The warm entry covers dependencies only: rust-cache cleans workspace-member
+    # artifacts before saving, so `freenet` itself still compiles on every run.
     timeout-minutes: 45
-    # Same skip conditions as test_unit (see test_unit comment for details).
+    # Same conditions as test_unit (see test_unit comment for details).
     if: |
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))) &&
       !startsWith(github.head_ref, 'release/v')
 
     env:
@@ -1059,13 +1257,23 @@ jobs:
       # Increase rustc stack size to prevent SIGSEGV during compilation
       # 256MB required for LLVM optimization passes on large workspaces (rustc suggests this value)
       RUST_MIN_STACK: 268435456
+      # Auto-update off for EVERY build in this job, not just the e2e step. The
+      # freenet:// LaunchServices e2e starts a real node from the built binary,
+      # and a newer release must not make it exit 42 and swap the test bundle.
+      # `build.rs` declares `rerun-if-env-changed=FREENET_GIT_IS_DIRTY`, so
+      # setting this only on the e2e step changed the build script's input and
+      # recompiled the whole freenet crate there (2m42s on a fast runner; it ran
+      # the job into its timeout on a slow one, #6214). Set once here, the e2e
+      # build is a no-op. The other steps are unaffected: the node tests already
+      # pass --disable-auto-update.
+      FREENET_GIT_IS_DIRTY: "1"
 
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
@@ -1083,6 +1291,7 @@ jobs:
         # `if:` here, and NOT a separate step.
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}
 
       # nextest via the maintained action, not a hand-rolled download.
       # Rationale at the first of these in ci.yml (test_unit job); see #5296.
@@ -1100,6 +1309,14 @@ jobs:
       - name: Test service commands
         run: cargo nextest run -p freenet --bin freenet --profile ci -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link)'
 
+      # QUIC is on by default on macOS (`prefer`, #5940), and its crash-loop
+      # breaker reads kern.boottime there: run the real-binary shutdown tests on
+      # a real Mac (a clean stop clears it, a SIGKILL trips it, which needs the
+      # boot identity, and a node with no setting arms it). Not the lib unit
+      # tests: building the lib test target here takes over 20 minutes.
+      - name: Test QUIC crash-loop breaker
+        run: cargo nextest run -p freenet --profile ci --test graceful_shutdown_exit_code
+
       # freenet:// scheme handler (#5726) against the real binary.
       - name: Test freenet:// handler binary
         run: cargo nextest run -p freenet --profile ci --test url_scheme_handler
@@ -1107,23 +1324,23 @@ jobs:
       # And through LaunchServices: build an unsigned Freenet.app with the real
       # package-macos.sh, register it, click links with `open`, and check the
       # menu-bar wrapper handled them, including the instance launchd starts at
-      # login. The app starts a real node, so this rebuilds the binary with
-      # FREENET_GIT_IS_DIRTY=1 (auto-update off; only the freenet crate
-      # recompiles): otherwise a release newer than this branch would make
-      # the node exit 42 and the DMG-swap updater replace the test bundle
-      # mid-run. Last step on purpose, since it changes target/debug/freenet.
+      # login. It also checks that the menu bar icon is really on screen, which
+      # needs macOS 26 or later to mean anything (#6093), and that Launch at
+      # Login registers and repairs old agents. The app starts a real node, so
+      # the binary must be built with FREENET_GIT_IS_DIRTY=1 (auto-update off;
+      # set job-wide above, so this `cargo build` is a no-op).
+      # Last step on purpose, since it changes target/debug/freenet.
       - name: freenet:// end to end through LaunchServices
-        env:
-          FREENET_GIT_IS_DIRTY: "1"
         run: |
           cargo build --locked -p freenet --bin freenet
           scripts/macos-url-scheme-e2e.sh target/debug/freenet
 
   # Windows unit tests for the wrapper's Windows-only code paths (named-mutex
   # single-instance guard, process classification, etc). `windows_check` above
-  # only `cargo check`s — compilation is not verification of a `#[cfg(target_os
-  # = "windows")]` path (see .claude/rules/deployment.md) — so without this job
-  # the Windows-specific tests in commands::service would never actually run.
+  # compiles and lints every target but runs nothing, and compilation is not
+  # verification of a `#[cfg(target_os = "windows")]` path (see
+  # .claude/rules/deployment.md), so without this job the Windows-specific
+  # tests in commands::service would never actually run.
   # Added alongside the #5132 fix (Windows wrapper had no single-instance
   # guard at all), mirroring macos_unit above.
   windows_unit:
@@ -1138,9 +1355,10 @@ jobs:
     # this job at least once (cache only saves on `github.ref ==
     # refs/heads/main`, see the cache step below).
     timeout-minutes: 60
-    # Same skip conditions as test_unit (see test_unit comment for details).
+    # Same conditions as test_unit (see test_unit comment for details).
     if: |
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))) &&
       !startsWith(github.head_ref, 'release/v')
 
     env:
@@ -1155,7 +1373,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1171,18 +1389,27 @@ jobs:
           tool: cargo-nextest
           fallback: none
 
+      # Every step here builds with `quic-panic-injection` (test builds only;
+      # it lets the QUIC breaker test below abort the node on a QUIC panic),
+      # so the job compiles the crate once.
       - name: Build freenet bin
-        run: cargo build --locked -p freenet --bin freenet
+        run: cargo build --locked -p freenet --bin freenet --features quic-panic-injection
 
       - name: Test service commands
-        run: cargo nextest run -p freenet --bin freenet --profile ci -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link)'
+        run: cargo nextest run -p freenet --bin freenet --profile ci --features quic-panic-injection -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link)'
 
       # freenet:// scheme handler (#5726). Includes the argument-injection
       # test: the command line registered in HKCU, with hostile links
       # substituted for %1 and launched raw, so the real Windows argv parser
       # splits it.
       - name: Test freenet:// handler binary
-        run: cargo nextest run -p freenet --profile ci --test url_scheme_handler
+        run: cargo nextest run -p freenet --profile ci --test url_scheme_handler --features quic-panic-injection
+
+      # The QUIC crash-loop breaker through the real process (#6031). Its
+      # decision is tested on every platform; only this reaches the Windows
+      # branch in the binary.
+      - name: Test QUIC breaker on Windows
+        run: cargo nextest run -p freenet --profile ci --test quic_breaker_windows --features quic-panic-injection
 
       # And through real protocol activation: Start-Process hands the link to
       # Windows, which looks up HKCU\Software\Classes\freenet and runs the
@@ -1235,9 +1462,11 @@ jobs:
     # is gated off (see skip_check below).
     runs-on: "${{ (github.event_name == 'merge_group' && !startsWith(github.event.merge_group.head_commit.message, 'build: release')) && 'ubuntu-latest' || 'ubicloud-standard-16' }}"
     timeout-minutes: 40
-    # Same skip conditions as test_unit (see test_unit comment for details)
+    # Same conditions as test_unit (see test_unit comment for details). On a
+    # release push the runner and skip_check below both resolve to the full run.
     if: |
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))) &&
       !startsWith(github.head_ref, 'release/v')
 
     env:
@@ -1248,11 +1477,12 @@ jobs:
       # Skip every real step on non-release merge_group entries. PR-level CI
       # already exercised the same code; running heavy ubicloud-standard-16
       # simulations on every merge-queue entry contends for runner slots
-      # (issue #3973) without catching merge-time-specific regressions. The
-      # release merge_group entry (commit message starts with "build: release")
-      # still runs the full suite as the final pre-publish gate. The job
-      # remains present in the skipped case so branch-protection's required-
-      # check gate stays satisfied.
+      # (issue #3973) without catching merge-time-specific regressions. A
+      # legacy release merge_group entry (commit message starts with
+      # "build: release") still runs the full suite. The pre-publish gate is
+      # the push run on release/v*, where this step resolves to skip=false.
+      # The job remains present in the skipped case so branch-protection's
+      # required-check gate stays satisfied.
       - name: Detect skip
         id: skip_check
         env:
@@ -1278,10 +1508,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.skip_check.outputs.skip != 'true'
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
 
+      # Restore-only on PRs. This used to save on every PR run, which wrote a
+      # ~2.2 GB entry scoped to that PR's branch: readable by later pushes to
+      # the same PR and by nothing else, and uploaded in a post step costing
+      # ~0.5-0.9 min of standard-16 time per run. A PR's first run restored
+      # nothing, because this job never runs on main and so main had no entry
+      # to fall back on. ci-cache-warm.yml now writes the main-scoped entry
+      # every PR restores from; it reuses this job's id so the keys match, and
+      # check_cache_warm_parity.py (Rule Lint) fails if the two drift apart.
       - uses: Swatinem/rust-cache@v2
         if: steps.skip_check.outputs.skip != 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # See the `key` note on test_unit's cache step.
+          key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}
 
       # nextest via the maintained action, not a hand-rolled download.
       # Rationale at the first of these in ci.yml (test_unit job); see #5296.
@@ -1328,6 +1570,12 @@ jobs:
         if: steps.skip_check.outputs.skip != 'true'
         env:
           RUST_LOG: info,turmoil=warn
+          # The same linker env as the build step above, or cargo sees changed
+          # flags and recompiles `freenet` before running a single test: 3m04s
+          # of a standard-16 on every run, found by check_cache_warm_parity.py
+          # comparing env per command (run 41154587352, sim-logs/nextest.log).
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           # Each fdev sim runs under `timeout` so one hanging sim cannot eat the
           # entire 30m budget silently. Each sim writes to its own log file so
@@ -1355,14 +1603,16 @@ jobs:
             # e2e lib tests (`kind(lib) & test(sim_e2e_tests)`) — so the ~3000
             # ordinary freenet lib unit tests (already covered by the
             # workspace test job) are NOT re-run here. They were all built with
-            # --no-run above.
+            # --no-run above. `test(decision_hasher)` adds the unit tests of
+            # `util::decision_hasher` (#6132): they exist only under
+            # `simulation_tests`, so this job is the only one that can run them.
             cargo nextest run -p freenet --locked \
               --lib \
               --test simulation_integration \
               --test simulation_smoke \
               --test streaming_e2e \
               --test state_verification \
-              -E 'kind(test) | (kind(lib) & test(sim_e2e_tests))' \
+              -E 'kind(test) | (kind(lib) & (test(sim_e2e_tests) | test(decision_hasher)))' \
               --features simulation_tests,testing --profile ci 2>&1
             rc=$?
             echo "== $(date -u +%H:%M:%S) nextest done rc=${rc}"
@@ -1474,35 +1724,50 @@ jobs:
 
   nat_validation:
     name: NAT Validation
-    # Run on the heavy runner for PRs (validates the change) and for release
+    # Run on a Ubicloud runner for PRs (validates the change) and for release
     # merge_group entries (the full-suite release gate). Skip the real steps on
-    # non-release merge_group entries to avoid contending for ubicloud-standard-16
-    # slots on every queue entry — the runner stays cheap there since every step
-    # is gated off (see skip_check below).
-    runs-on: "${{ (github.event_name == 'merge_group' && !startsWith(github.event.merge_group.head_commit.message, 'build: release')) && 'ubuntu-latest' || 'ubicloud-standard-16' }}"
+    # non-release merge_group entries to avoid contending for Ubicloud slots on
+    # every queue entry — the runner stays cheap there since every step is
+    # gated off (see skip_check below).
+    #
+    # standard-8, not standard-16 like Unit & Integration and Simulation. The
+    # job is off the PR's critical path: measured on Oct 2026 PR runs it took
+    # 6-11 min against 13-18 min for Unit & Integration, and its test step is a
+    # Docker NAT scenario that waits on the network, not the CPU. At
+    # standard-16 it was ~$55/month of Ubicloud spend; halving the per-minute
+    # rate costs a few minutes of wall clock nobody is waiting on.
+    runs-on: "${{ (github.event_name == 'merge_group' && !startsWith(github.event.merge_group.head_commit.message, 'build: release')) && 'ubuntu-latest' || 'ubicloud-standard-8' }}"
     timeout-minutes: 30
-    # Skip on:
+    # Runs on PRs, the merge queue, and a push to `release/v*` (the release
+    # gate, see test_unit). Skip on:
     # - push to main: PR already validated code before merge
-    # - release branches: covered by the release merge_group gate
+    # - PRs from release branches: the older scripts/release.sh bump PR
     # - dependabot PRs: just version bumps, Test job is sufficient
     if: |
-      (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v'))) &&
       !startsWith(github.head_ref, 'release/v') &&
       !startsWith(github.head_ref, 'dependabot/')
 
     env:
       RUST_LOG: error
       RUST_MIN_STACK: 268435456
+      # Auto-update off in the Docker test nodes (#6341). They run the built
+      # binary with no supervisor, so a release newer than the branch makes
+      # every node exit 42 and the network never connects. `build.rs` reads
+      # this at build time; set job-wide so no step rebuilds on a changed env.
+      FREENET_GIT_IS_DIRTY: "1"
 
     steps:
       # Skip every real step on non-release merge_group entries. PR-level CI
-      # already exercised the same code; running heavy ubicloud-standard-16
-      # Docker NAT validation on every merge-queue entry contends for runner
+      # already exercised the same code; running Ubicloud Docker NAT
+      # validation on every merge-queue entry contends for runner
       # slots (issue #3973) without catching merge-time-specific regressions.
-      # The release merge_group entry (commit message starts with
-      # "build: release") still runs the full suite as the final pre-publish
-      # gate. The job remains present in the skipped case so branch-
-      # protection's required-check gate stays satisfied.
+      # A legacy release merge_group entry (commit message starts with
+      # "build: release") still runs the full suite. The pre-publish gate is
+      # the push run on release/v*, where this step resolves to skip=false.
+      # The job remains present in the skipped case so branch-protection's
+      # required-check gate stays satisfied.
       - name: Detect skip
         id: skip_check
         env:
@@ -1528,11 +1793,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: steps.skip_check.outputs.skip != 'true'
         with:
-          toolchain: 1.93.0
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
 
+      # Restore-only on PRs; the main-scoped entry is written by
+      # ci-cache-warm.yml. See the note on test_simulation's cache step.
       - uses: Swatinem/rust-cache@v2
         if: steps.skip_check.outputs.skip != 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # See the `key` note on test_unit's cache step.
+          key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}
 
       - name: Pull Docker images for NAT simulation
         if: steps.skip_check.outputs.skip != 'true'

@@ -205,12 +205,14 @@ secret to fire all the workflow events that keep releases zero-touch. GitHub's
 workflow run (anti-recursion safeguard). Two distinct failure modes hit the
 v0.2.57 release, and they have DIFFERENT remedies:
 
-1. **Bump PR gets 0 check-runs.** No `pull_request` event fires, so `ci.yml`
-   never runs and its required checks never turn green. `ci.yml` has no
-   `workflow_dispatch`, so it cannot be started by hand. The old workaround,
-   closing and reopening the PR, breaks the polling in `release.yml`'s
-   `wait_for_pr` job, whose `release_sha` output `verify_publishable` and
-   `create_release` depend on.
+1. **The release branch gets 0 check-runs.** No `push` event fires for
+   `release/vX.Y.Z`, so `ci.yml` never runs its full-suite release gate, and
+   `release.yml`'s `wait_for_ci` job (whose `release_sha` output
+   `verify_publishable` and `create_release` depend on) fails after its
+   no-run timeout. `ci.yml` has no `workflow_dispatch`, so it cannot be
+   started by hand. (In the v0.2.57 incident this was the bump PR; release.yml
+   no longer opens one.) The merge-back PR from `release-sync.yml` has the
+   same dependency.
 2. **`release.published` does not fire downstream workflows.** Those DO expose
    `workflow_dispatch`, so they can be triggered per step by hand.
 
@@ -220,14 +222,14 @@ v0.2.57 release, and they have DIFFERENT remedies:
 token with at minimum:
 
 - **`repo`** (Contents: read/write, Pull requests: read/write,
-  Metadata: read) for `gh pr create`, `gh release edit`, and push of
-  release branches.
+  Metadata: read) for `gh pr create` (the merge-back PR),
+  `gh release edit`, and push of `release/v*` and `release-sync/v*` branches.
 - **`workflow`** required for any token that lands on
   `.github/workflows/`-adjacent code paths.
 
 Add it under
 **Settings → Secrets and variables → Actions → Repository secrets**
-as `RELEASE_PAT`. Both `release.yml` and `cross-compile.yml`
+as `RELEASE_PAT`. `release.yml`, `cross-compile.yml` and `release-sync.yml`
 coalesce on it. The coalesce appears in two forms:
 
 ```yaml
@@ -241,12 +243,11 @@ env:
   GH_TOKEN: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
 ```
 
-When the secret is missing the workflows degrade gracefully: they
-still complete, but the bump-PR CI, the tag-push → cross-compile
-trigger, and the release-published cascade won't auto-fire and a
-human has to intervene. `release.yml` emits a GitHub `::warning::`
-on every run that's missing the secret, so the gap is visible
-early.
+When the secret is missing, the release-branch CI, the tag-push →
+cross-compile trigger, and the release-published cascade (including the
+merge-back) won't auto-fire, so a live release would stall half-done. A
+live `release.yml` run therefore refuses in `validate`, before anything is
+created; a dry run only warns.
 
 `.github/workflows/check-token-coalesce.yml` runs on every PR that
 touches a workflow file — it is path-filtered to
@@ -260,29 +261,50 @@ class this guard prevents.
 
 The PAT belongs to a maintainer's account (currently @sanity). Rotate
 it on the GitHub PAT expiry schedule, and update the `RELEASE_PAT`
-secret in the freenet-core repo when you do. If `release.yml` prints
-the "RELEASE_PAT not set" warning unexpectedly, the secret has
-expired and the same rotation procedure applies.
+secret in the freenet-core repo when you do. If `release.yml` reports
+"RELEASE_PAT not set" unexpectedly, the secret has expired and the
+same rotation procedure applies.
 
 ### Cutting a release
 
-End-to-end procedure for any maintainer is in
-[`docs/RELEASING.md`](docs/RELEASING.md). One-line summary:
-`gh workflow run release.yml --field version=X.Y.Z`. The `RELEASE_PAT`
-section above is the prerequisite for the cascade to fire automatically.
+Cut releases only via the `freenet:release` skill. Its mandatory
+preconditions come first: the auto-update canaries, a 30-minute real-NAT
+soak of the exact SHA, and a telemetry baseline. Do not dispatch
+`release.yml` directly. A live dispatch must name that soaked commit as the
+`ship_sha` input: the release is that commit plus a version bump (pushed as
+`release/vX.Y.Z`, full CI on the push, then tagged), never `main`'s tip, so
+`main` does not need to be frozen during a cut. `main` gets the version bump
+afterwards from `release-sync.yml`'s `build: sync main to X after release`
+PR, when the release is published. A blocked cut (tag and draft deleted) is
+re-cut by dispatching again with the same version and the corrected
+`ship_sha`. A `dry_run=true` dispatch pushes nothing from any ref carrying
+this flow; never point `--ref` at a ref from before #5939, where a "dry run"
+still pushes, opens and auto-merges a version-bump PR (#5936).
+[`docs/RELEASING.md`](docs/RELEASING.md) describes how the pipeline works
+once triggered. The `RELEASE_PAT` section above is the prerequisite for the
+cascade to fire automatically.
 
 ## Release artifact signing (`FREENET_RELEASE_SIGNING_KEY`)
 
 `cross-compile.yml` signs the release `SHA256SUMS.txt` with an ed25519 key
 (`FREENET_RELEASE_SIGNING_KEY` repo secret) and uploads `SHA256SUMS.txt.sig`.
-The auto-updater (`crates/core/src/bin/commands/update.rs`) verifies that
-signature against the public key baked into the binary (`FREENET_RELEASE_PUBKEY`)
-before trusting the checksum manifest. Rotating the key means updating BOTH the
-secret AND the baked-in `FREENET_RELEASE_PUBKEY` (a mismatch would make every
-client refuse the release). To verify the secret matches the baked-in key
-without cutting a release, run `cross-compile.yml` via `workflow_dispatch` and
-check the `verify-signing-key` job. The full prerequisites table (including the
-two-release `REQUIRE_RELEASE_SIGNATURE` transition) is in `docs/RELEASING.md`.
+The auto-updater (`crates/core/src/bin/commands/update.rs`, with
+`REQUIRE_RELEASE_SIGNATURE = true`) verifies that signature against the public
+key baked into the binary (`FREENET_RELEASE_PUBKEY`) before trusting the
+checksum manifest. Rotating the key means updating the secret AND every copy of
+the public key: the baked-in `FREENET_RELEASE_PUBKEY`,
+`docker/freenet-node/release-signing-key.der`,
+`docker/freenet-gateway/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
+`scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` in `scripts/install.sh`,
+`$releasePubkeyHex` in `scripts/install.ps1`, and `EXPECTED_PUBKEY_HEX` in
+`.github/workflows/cross-compile.yml` (plus syncing the mirrored copies of
+`install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`). A
+mismatch makes clients, image builds, installers, or gateway updates refuse the
+release; tests in `update.rs`, `scripts/test-install-sh.sh`, and
+`scripts/release-agent/gateway-auto-update_test.sh` fail if the in-repo copies
+drift. To verify the secret matches the baked-in key without cutting a release,
+run `cross-compile.yml` via `workflow_dispatch` and check the
+`verify-signing-key` job. The full prerequisites table is in `docs/RELEASING.md`.
 
 ### Reserved offline revocation key (`FREENET_REVOCATION_PUBKEY`)
 

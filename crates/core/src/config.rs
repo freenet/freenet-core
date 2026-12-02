@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Context;
 use directories::ProjectDirs;
 use either::Either;
 use serde::{Deserialize, Serialize};
@@ -31,8 +30,17 @@ pub use kek::{
 };
 pub use secret::*;
 
-/// Default maximum number of connections for the peer.
+/// Default maximum number of connections for regular (non-gateway) peers.
 pub const DEFAULT_MAX_CONNECTIONS: usize = crate::ring::Ring::DEFAULT_MAX_CONNECTIONS;
+
+/// Default maximum number of connections for gateway nodes.
+pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize =
+    crate::ring::Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS;
+
+/// Prior non-gateway default persisted into `config.toml` by releases `<= 0.2.168`.
+/// Skipped when merging `config.toml` for non-gateway peers (unless overridden by
+/// CLI/env) so upgrading peers automatically adopt [`DEFAULT_MAX_CONNECTIONS`] (64).
+const LEGACY_DEFAULT_MAX_CONNECTIONS: usize = 200;
 
 /// Memory assumed for sizing the QUIC windows when the OS query fails: 1 GiB,
 /// the same fallback the caches use.
@@ -82,6 +90,36 @@ const ORGANIZATION: &str = "The Freenet Project Inc";
 const APPLICATION: &str = "Freenet";
 
 const FREENET_GATEWAYS_INDEX: &str = "https://freenet.org/keys/gateways.toml";
+
+/// Official gateways compiled into the binary as `("host:port", hex X25519
+/// public key)`, mirroring [`FREENET_GATEWAYS_INDEX`]. The address is spelled
+/// exactly as the index spells it (`hostname = "..."`), because entries are
+/// deduplicated against the cached index by [`Address`] equality and
+/// `Address::Hostname` never equals the same gateway as `Address::Host`.
+///
+/// Used only when the remote index was fetched and returned nothing, merged
+/// AFTER the on-disk `gateways.toml` cache (the cache wins on an address
+/// collision). A successful fetch never consults this list, so the remote index
+/// stays authoritative and a gateway is still retired by editing the index.
+///
+/// Without it, a first boot with the index unreachable refuses to start, and a
+/// node holding an old cache never learns a gateway added since. When a gateway
+/// is added to the index, add it here too: a list whose entries all share one
+/// host does not survive that host's outage.
+const FALLBACK_GATEWAYS: &[(&str, &str)] = &[
+    (
+        "gw1.freenet.org:31337",
+        "25836988b1d2449f7971a3c553dc896619a170d9c6ad46e75c2443778d70585a",
+    ),
+    (
+        "gw2.freenet.org:31338",
+        "a7e93b2b0f6c353a66a115b618547bcb739353f4640f1431cae91833beaf690c",
+    ),
+    (
+        "gw3.freenet.org:31336",
+        "0d4a65d85b0772d46878668ecbad74332aa599dbea947969eb6c99def5adbb62",
+    ),
+];
 
 #[derive(clap::Parser, Debug, Clone)]
 pub struct ConfigArgs {
@@ -248,6 +286,20 @@ pub struct ConfigArgs {
     #[arg(long, env = "FREENET_MODULE_CACHE_BUDGET_BYTES")]
     pub module_cache_budget_bytes: Option<usize>,
 
+    /// Bound the CPU time and memory of compiling contract code: `off`
+    /// (default), `dry-run` or `enforce`. In `dry-run` a hard-capped helper
+    /// process checks a module on a thread of its own while the normal compile
+    /// proceeds without waiting for it, and the node logs what it would refuse
+    /// (a module is skipped when another dry-run check is running or memory is
+    /// short); no outcome changes. `enforce` refuses what the check refuses.
+    /// Delegate code is covered in `enforce` only on a node run with
+    /// `--hosted-mode`. `enforce` needs a systemd `MemoryMax` of at least 4 GiB
+    /// (or none): on a smaller limit the node cannot spare a worker beside its
+    /// own memory, the startup check marks isolation degraded, and compiles are
+    /// not checked. Linux only; other platforms ignore it.
+    #[arg(long, env = "FREENET_COMPILE_ISOLATION", value_enum)]
+    pub compile_isolation: Option<CompileIsolationMode>,
+
     /// Write the local append-only diagnostic event log (`_EVENT_LOG`).
     ///
     /// On by default in `local` mode, off in `network` mode. Local mode is a
@@ -318,7 +370,10 @@ impl Default for ConfigArgs {
                 gateways: None,
                 gateway: None,
                 location: None,
-                bandwidth_limit: Some(3_000_000), // 3 MB/s default for streaming transfers only
+                // Unset, as a bare CLI parse leaves it (NetworkArgs::bandwidth_limit).
+                // Since #6047 the limit caps every rate update, so a library default
+                // here would silently cap callers that pick a faster controller.
+                bandwidth_limit: None,
                 total_bandwidth_limit: None,
                 min_bandwidth_per_connection: None,
                 blocked_addresses: None,
@@ -331,7 +386,10 @@ impl Default for ConfigArgs {
                 ledbat_min_ssthresh: None, // Uses default from NetworkApiConfig
                 congestion_control: None,  // Default: fixedrate (set in NetworkApiConfig)
                 bbr_startup_rate: None,    // Uses default from BBR config
-                transport_quic: None,      // Default: off
+                transport_quic: None,      // Default: prefer on every platform
+                quic_max_paths: None,      // Default: the node's connection limit
+                quic_data_percent: None,   // Default: this release's share of pairs
+                quic_ignore_crash_breaker: None,
             },
             ws_api: WebsocketApiArgs {
                 // `None`, NOT an explicit address: this is the "operator said
@@ -367,6 +425,7 @@ impl Default for ConfigArgs {
             per_user_inactive_ttl_secs: None,
             inactive_user_sweep_interval_secs: None,
             module_cache_budget_bytes: None,
+            compile_isolation: None,
             enable_event_log: None,
             shutdown_drain_secs: None,
             disable_auto_update: false,
@@ -595,7 +654,15 @@ impl ConfigArgs {
         PCK_VERSION
     }
 
+    #[cfg(test)]
     fn read_config(dir: &PathBuf) -> std::io::Result<Option<Config>> {
+        Self::read_config_with_meta(dir).map(|opt| opt.map(|(cfg, _)| cfg))
+    }
+
+    /// Reads the configuration file from `dir`, also reporting whether
+    /// `max-number-of-connections` was explicitly present in the file (as
+    /// opposed to populated by serde's field default).
+    fn read_config_with_meta(dir: &PathBuf) -> std::io::Result<Option<(Config, bool)>> {
         if !dir.exists() {
             return Ok(None);
         }
@@ -700,6 +767,8 @@ impl ConfigArgs {
                         // line/column spans that a Value-level parse loses.
                         let mut table =
                             toml::from_str::<toml::Table>(&content).map_err(invalid_data)?;
+                        let max_connections_explicit =
+                            table.contains_key("max-number-of-connections");
                         let redundant = redundant_key_spellings(
                             CONFIG_KEY_SPELLINGS,
                             &path.display().to_string(),
@@ -722,7 +791,7 @@ impl ConfigArgs {
                             config.secrets.cipher_path.clone(),
                         )?;
                         config.secrets = secrets;
-                        Ok(Some(config))
+                        Ok(Some((config, max_connections_explicit)))
                     }
                     "json" => {
                         let mut file = File::open(&path)?;
@@ -770,6 +839,10 @@ impl ConfigArgs {
                                 rewritten = true;
                             }
                         }
+                        let max_connections_explicit = object.as_object().is_some_and(|map| {
+                            map.get("max-number-of-connections")
+                                .is_some_and(|v| !v.is_null())
+                        });
                         let mut config = if rewritten {
                             serde_json::from_value::<Config>(object)?
                         } else {
@@ -781,7 +854,7 @@ impl ConfigArgs {
                             config.secrets.cipher_path.clone(),
                         )?;
                         config.secrets = secrets;
-                        Ok(Some(config))
+                        Ok(Some((config, max_connections_explicit)))
                     }
                     ext => Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -795,7 +868,8 @@ impl ConfigArgs {
 
     /// Parse the command line arguments and return the configuration.
     pub async fn build(self) -> anyhow::Result<Config> {
-        self.build_with_gateways_index(FREENET_GATEWAYS_INDEX).await
+        self.build_with_gateway_sources(FREENET_GATEWAYS_INDEX, FALLBACK_GATEWAYS)
+            .await
     }
 
     /// Build the configuration, fetching the remote gateway index from
@@ -805,7 +879,22 @@ impl ConfigArgs {
     /// [`FREENET_GATEWAYS_INDEX`] constant. Tests inject a local mock-server
     /// URL so the remote-fetch path is exercised deterministically without
     /// reaching out to `freenet.org` (which would be slow and flaky in CI).
-    async fn build_with_gateways_index(mut self, gateways_index: &str) -> anyhow::Result<Config> {
+    ///
+    /// Uses NO compiled-in fallback gateways, so a test that drives the fetch
+    /// into failure never ends up dialing the production gateways.
+    #[cfg(test)]
+    async fn build_with_gateways_index(self, gateways_index: &str) -> anyhow::Result<Config> {
+        self.build_with_gateway_sources(gateways_index, &[]).await
+    }
+
+    /// Build the configuration from the remote index at `gateways_index`,
+    /// with `fallback_gateways` (see [`FALLBACK_GATEWAYS`]) merged in after
+    /// the on-disk cache when that fetch returns nothing.
+    async fn build_with_gateway_sources(
+        mut self,
+        gateways_index: &str,
+        fallback_gateways: &[(&str, &str)],
+    ) -> anyhow::Result<Config> {
         let cfg = if let Some(path) = self.config_paths.config_dir.as_ref() {
             if !path.exists() {
                 return Err(anyhow::Error::new(std::io::Error::new(
@@ -814,7 +903,7 @@ impl ConfigArgs {
                 )));
             }
 
-            Self::read_config(path)?
+            Self::read_config_with_meta(path)?
         } else {
             // find default application dir to see if there is a config file
             let (config, data, is_temp_dir) = {
@@ -836,7 +925,7 @@ impl ConfigArgs {
             if is_temp_dir {
                 None
             } else {
-                Self::read_config(&config)?.inspect(|_| {
+                Self::read_config_with_meta(&config)?.inspect(|_| {
                     tracing::debug!("Found configuration file in default directory");
                 })
             }
@@ -863,7 +952,7 @@ impl ConfigArgs {
         let cidrs_granted_this_boot = self.ws_api.allowed_source_cidrs.clone();
 
         // merge the configuration from the file with the command line arguments
-        if let Some(cfg) = cfg {
+        if let Some((cfg, max_connections_explicit)) = cfg {
             self.secrets.merge(cfg.secrets);
             self.mode.get_or_insert(cfg.mode);
             // GHSA-824h-7x5x-wfmf upgrade migration. `build()` persists the
@@ -991,9 +1080,41 @@ impl ConfigArgs {
             self.network_api
                 .min_connections
                 .get_or_insert(cfg.network_api.min_connections);
-            self.network_api
-                .max_connections
-                .get_or_insert(cfg.network_api.max_connections);
+            // Migrate persisted `max-number-of-connections = 200` (the pre-0.2.169
+            // default) down to `DEFAULT_MAX_CONNECTIONS` (64) on non-gateway peers
+            // unless overridden by CLI/env or incompatible with `min_connections`
+            // (so we never invert `min_connections > max_connections`).
+            // For gateways, preserve any explicitly written `max-number-of-connections`
+            // (including an explicit `64`) and only fall through to
+            // `DEFAULT_GATEWAY_MAX_CONNECTIONS` (200) when the key was omitted from
+            // the file or when promoting a peer that held the peer default (`64`).
+            let effective_min_connections = self
+                .network_api
+                .min_connections
+                .unwrap_or(DEFAULT_MIN_CONNECTIONS);
+            let effective_is_gateway = self.network_api.is_gateway || cfg.is_gateway;
+            let skip_persisted_max_connections = if !max_connections_explicit {
+                true
+            } else if effective_is_gateway {
+                !cfg.is_gateway && cfg.network_api.max_connections == DEFAULT_MAX_CONNECTIONS
+            } else {
+                let migrating_legacy = cfg.network_api.max_connections
+                    == LEGACY_DEFAULT_MAX_CONNECTIONS
+                    && effective_min_connections <= DEFAULT_MAX_CONNECTIONS;
+                if migrating_legacy && self.network_api.max_connections.is_none() {
+                    tracing::info!(
+                        previous_max_connections = LEGACY_DEFAULT_MAX_CONNECTIONS,
+                        new_max_connections = DEFAULT_MAX_CONNECTIONS,
+                        "Migrating persisted legacy max-number-of-connections default to small-world cap"
+                    );
+                }
+                migrating_legacy
+            };
+            if !skip_persisted_max_connections {
+                self.network_api
+                    .max_connections
+                    .get_or_insert(cfg.network_api.max_connections);
+            }
             if cfg.network_api.streaming_threshold != default_streaming_threshold() {
                 self.network_api
                     .streaming_threshold
@@ -1021,6 +1142,19 @@ impl ConfigArgs {
             // survives a rollback's rewrite of the file.
             if self.network_api.transport_quic.is_none() {
                 self.network_api.transport_quic = cfg.network_api.transport_quic.clone();
+            }
+            // Merged whatever it holds, an unparsable value included, like
+            // `transport-quic` above.
+            if let Some(limit) = cfg.network_api.quic_max_paths.clone() {
+                self.network_api.quic_max_paths.get_or_insert(limit);
+            }
+            if let Some(percent) = cfg.network_api.quic_data_percent.clone() {
+                self.network_api.quic_data_percent.get_or_insert(percent);
+            }
+            if cfg.network_api.quic_ignore_crash_breaker {
+                self.network_api
+                    .quic_ignore_crash_breaker
+                    .get_or_insert(true);
             }
             if let Some(limit) = cfg.network_api.total_bandwidth_limit {
                 self.network_api.total_bandwidth_limit.get_or_insert(limit);
@@ -1106,6 +1240,7 @@ impl ConfigArgs {
                 self.module_cache_budget_bytes
                     .get_or_insert(cfg.module_cache_budget_bytes);
             }
+            self.compile_isolation.get_or_insert(cfg.compile_isolation);
             self.shutdown_drain_secs
                 .get_or_insert(cfg.shutdown_drain_secs);
             self.max_blocking_threads
@@ -1177,16 +1312,24 @@ impl ConfigArgs {
         let remotely_loaded_gateways = if mode == OperationMode::Local {
             Gateways::default()
         } else if !self.network_api.skip_load_from_network {
-            load_gateways_from_index(gateways_index, &config_paths.secrets_dir)
-                .await
-                .inspect_err(|error| {
+            match load_gateways_from_index(gateways_index, &config_paths.secrets_dir).await {
+                Ok(load) => {
+                    let cache = fs::read_to_string(&gateways_file)
+                        .ok()
+                        .and_then(|content| parse_gateways_toml(&content, "gateways.toml").ok())
+                        .map(|cache| cache.gateways)
+                        .unwrap_or_default();
+                    keep_cached_entries_for_unusable(load.gateways, &load.unusable, &cache)
+                }
+                Err(error) => {
                     tracing::error!(
                         error = %error,
                         index = gateways_index,
                         "Failed to load gateways from index"
                     );
-                })
-                .unwrap_or_default()
+                    Gateways::default()
+                }
+            }
         } else if let Some(gateways) = self.network_api.gateways {
             let gateways = gateways
                 .into_iter()
@@ -1196,6 +1339,7 @@ impl ConfigArgs {
                         address: Address::HostAddress(cfg.address),
                         public_key_path: cfg.public_key_path,
                         location: cfg.location,
+                        native: false,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1315,6 +1459,24 @@ impl ConfigArgs {
                 );
             }
 
+            // The compiled-in list stands in for the remote index, so it is
+            // used exactly when the index was asked and gave nothing — never
+            // under --skip-load-from-network, whose isolated networks must not
+            // learn the production gateways. It is merged after the cache
+            // below, so a cached entry wins on an address collision.
+            //
+            // A cached entry wins even if the compiled-in key for the same
+            // address is newer: the cache usually came from a live fetch (or
+            // from an earlier offline boot, whose fallback key file this call
+            // rewrites anyway), and a stale key costs only that one gateway's
+            // handshake. Local mode never
+            // reaches this branch.
+            let fallback = if remote_fetch_failed {
+                compiled_fallback_gateways(fallback_gateways, &config_paths.secrets_dir(mode))
+            } else {
+                Gateways::default()
+            };
+
             let mut gateways = match File::open(&*gateways_file) {
                 Ok(mut file) => {
                     let mut content = String::new();
@@ -1348,6 +1510,7 @@ impl ConfigArgs {
                         && !self.network_api.is_gateway
                         && mode == OperationMode::Network
                         && remotely_loaded_gateways.gateways.is_empty()
+                        && fallback.gateways.is_empty()
                         && !has_cli_gateways
                     {
                         let hint = if remote_fetch_failed {
@@ -1370,7 +1533,8 @@ impl ConfigArgs {
                             hint,
                         )));
                     }
-                    if remotely_loaded_gateways.gateways.is_empty() {
+                    if remotely_loaded_gateways.gateways.is_empty() && fallback.gateways.is_empty()
+                    {
                         tracing::warn!("No gateways file found, initializing disjoint gateway");
                     }
                     Gateways { gateways: vec![] }
@@ -1379,6 +1543,19 @@ impl ConfigArgs {
 
             if !remotely_loaded_gateways.gateways.is_empty() {
                 gateways.merge_and_deduplicate(remotely_loaded_gateways);
+            }
+
+            if !fallback.gateways.is_empty() {
+                let before = gateways.gateways.len();
+                gateways.merge_and_deduplicate(fallback);
+                let added = gateways.gateways.len() - before;
+                if added > 0 {
+                    tracing::info!(
+                        added,
+                        total = gateways.gateways.len(),
+                        "Remote gateway index unavailable; added compiled-in fallback gateways"
+                    );
+                }
             }
 
             gateways
@@ -1516,10 +1693,19 @@ impl ConfigArgs {
                     .network_api
                     .min_connections
                     .unwrap_or(DEFAULT_MIN_CONNECTIONS),
-                max_connections: self
-                    .network_api
-                    .max_connections
-                    .unwrap_or(DEFAULT_MAX_CONNECTIONS),
+                max_connections: {
+                    let resolved_min = self
+                        .network_api
+                        .min_connections
+                        .unwrap_or(DEFAULT_MIN_CONNECTIONS);
+                    let role_default = if self.network_api.is_gateway {
+                        DEFAULT_GATEWAY_MAX_CONNECTIONS
+                    } else {
+                        DEFAULT_MAX_CONNECTIONS
+                    }
+                    .max(resolved_min);
+                    self.network_api.max_connections.unwrap_or(role_default)
+                },
                 streaming_threshold: self
                     .network_api
                     .streaming_threshold
@@ -1535,6 +1721,12 @@ impl ConfigArgs {
                     .unwrap_or_else(default_congestion_control),
                 bbr_startup_rate: self.network_api.bbr_startup_rate,
                 transport_quic: self.network_api.transport_quic.clone(),
+                quic_max_paths: self.network_api.quic_max_paths.clone(),
+                quic_data_percent: self.network_api.quic_data_percent.clone(),
+                quic_ignore_crash_breaker: self
+                    .network_api
+                    .quic_ignore_crash_breaker
+                    .unwrap_or(false),
                 skip_load_from_network: self.network_api.skip_load_from_network,
                 dropped_persisted_loopback: dropped_persisted_network_loopback,
             },
@@ -1644,6 +1836,7 @@ impl ConfigArgs {
             module_cache_budget_bytes: self
                 .module_cache_budget_bytes
                 .unwrap_or_else(crate::wasm_runtime::default_module_cache_budget_bytes),
+            compile_isolation: self.compile_isolation.unwrap_or_default(),
             shutdown_drain_secs: self
                 .shutdown_drain_secs
                 .unwrap_or_else(default_shutdown_drain_secs),
@@ -1727,6 +1920,70 @@ impl ConfigArgs {
 
         Ok(this)
     }
+}
+
+static LIVE_CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically patch only `total_bandwidth_limit` in an existing `config.toml`
+/// without touching unrelated settings.
+///
+/// Refuses to synthesize a new partial `config.toml` if the file does not exist
+/// (a partial file missing required `Config` fields would fail to parse on the
+/// next boot). Removes both `"total_bandwidth_limit"` and its alias
+/// `"total-bandwidth-limit"` so a hand-edited kebab-case key can never collide
+/// with or shadow the updated value on restart. When `limit` is `None` (or
+/// `Some(0)`), both keys are omitted (unlimited). Writes to a PID+sequence
+/// temp file (`*.toml.tmp`), fsyncs, and atomically renames into place,
+/// removing the temp file if any step fails.
+pub(crate) fn persist_total_bandwidth_limit(
+    config_path: &std::path::Path,
+    limit: Option<u64>,
+) -> std::io::Result<()> {
+    let content = std::fs::read_to_string(config_path)?;
+    let mut table: toml::Table = toml::from_str(&content)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    table.remove("total_bandwidth_limit");
+    table.remove("total-bandwidth-limit");
+
+    if let Some(bytes) = limit.filter(|&b| b > 0) {
+        let signed = i64::try_from(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bandwidth limit exceeds TOML integer range",
+            )
+        })?;
+        table.insert(
+            "total_bandwidth_limit".to_string(),
+            toml::Value::Integer(signed),
+        );
+    }
+
+    let rendered = toml::to_string(&table)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = LIVE_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = config_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(rendered.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, config_path)?;
+        Ok(())
+    })();
+    if write_res.is_err()
+        && let Err(rm_err) = std::fs::remove_file(&tmp_path)
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(path = %tmp_path.display(), error = %rm_err, "Failed to clean up temp config file");
+    }
+    write_res
 }
 
 mod serde_log_level_filter {
@@ -1883,6 +2140,12 @@ pub struct Config {
         rename = "module-cache-budget-bytes"
     )]
     pub module_cache_budget_bytes: usize,
+
+    /// How the node bounds the compile of contract code (`off`, `dry-run`,
+    /// `enforce`). See [`CompileIsolationMode`]. A release that does not know
+    /// the key ignores it.
+    #[serde(default, rename = "compile-isolation")]
+    pub compile_isolation: CompileIsolationMode,
 
     /// Whether to write the local append-only diagnostic event log
     /// (`_EVENT_LOG`). Resolved in [`ConfigArgs::build`], where the operation
@@ -2139,6 +2402,25 @@ impl Config {
         }
     }
 
+    /// Warn that UDP-only transport settings will stop having any effect.
+    ///
+    /// **Call this AFTER [`set_logger`]**, like the other `log_*` replays here:
+    /// `build()` runs with no subscriber, so a warning emitted there is lost.
+    /// Called once per start. The settings keep their current effect until the
+    /// legacy UDP transport is removed.
+    pub fn log_udp_only_settings(&self) {
+        let keys = self.network_api.udp_only_settings_in_use();
+        if keys.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            keys = %keys.join(", "),
+            "These settings tune the legacy UDP transport, which a future release removes. \
+             After that release they are accepted and ignored, so you can delete them \
+             from your config."
+        );
+    }
+
     /// Report how the client (HTTP/WebSocket) API's exposure was decided.
     ///
     /// **Call this AFTER [`set_logger`].** These messages cannot live in
@@ -2339,7 +2621,17 @@ pub struct NetworkArgs {
     /// Bandwidth limit for large streaming data transfers, in bytes per second.
     /// Applies only to the streaming path used for large transfers; the general
     /// packet rate limiter is currently disabled for reliability reasons.
-    /// Default: 3 MB/s (3,000,000 bytes/second).
+    /// Applies to each connection separately and caps the congestion
+    /// controller's rate: it can lower a connection's rate, never raise it, and
+    /// N connections may send up to N times this. Short messages, ACKs and
+    /// retransmits are not paced. To limit what the node sends as a whole, use
+    /// --total-bandwidth-limit, which overrides this unless it is 0.
+    /// 0 means unset; a value below 64 KiB/s (65,536 bytes/second) is raised to
+    /// it with a warning. Low limits slow large transfers in proportion, and
+    /// very large ones (multi-MB contract states) can miss their deadlines.
+    /// Default: unset, so each connection is paced at the congestion
+    /// controller's rate, 1.25 MB/s (1,250,000 bytes/second) for the default
+    /// `fixedrate` controller.
     #[arg(long)]
     pub bandwidth_limit: Option<usize>,
 
@@ -2347,7 +2639,9 @@ pub struct NetworkArgs {
     /// across all connections: data, handshakes, ACKs, keepalives and
     /// retransmissions. Each connection is also paced at
     /// total / active_connections (at least --min-bandwidth-per-connection).
-    /// Overrides the per-connection `--bandwidth-limit`.
+    /// Overrides the per-connection `--bandwidth-limit`. 0 means unset: no cap
+    /// and no per-connection share on UDP or QUIC, and `--bandwidth-limit`, if
+    /// set, then applies to both transports.
     #[arg(long)]
     #[serde(
         rename = "total-bandwidth-limit",
@@ -2385,7 +2679,9 @@ pub struct NetworkArgs {
     #[serde(rename = "transient-budget", skip_serializing_if = "Option::is_none")]
     pub transient_budget: Option<usize>,
 
-    /// Time (in seconds) before an unpromoted transient connection is dropped.
+    /// Time (in seconds) after which an unpromoted transient connection is counted
+    /// as expired. Its transport stays open, and its slot in the transient budget
+    /// is held until it is promoted or closed.
     #[arg(long, env = "TRANSIENT_TTL_SECS")]
     #[serde(rename = "transient-ttl-secs", skip_serializing_if = "Option::is_none")]
     pub transient_ttl_secs: Option<u64>,
@@ -2398,7 +2694,15 @@ pub struct NetworkArgs {
     )]
     pub min_connections: Option<usize>,
 
-    /// Maximum allowed connections for the ring topology. Defaults to 20.
+    /// Maximum allowed connections for the ring topology.
+    /// Default: 64 for regular peers, 200 for gateways.
+    ///
+    /// While this node carries data on QUIC (`transport-quic` prefer with a
+    /// data share above 0), it is lowered to what QUIC's per-connection memory
+    /// fits in an eighth of the host's memory (about 48 at 1 GiB, 80 at 2 GiB,
+    /// 161 at 4 GiB; 64 is kept from 2 GiB up and 200 from about 5 GiB up),
+    /// with a line in the log, but never below min-number-of-connections. The
+    /// configured value is kept.
     #[arg(long = "max-number-of-connections", env = "MAX_NUMBER_OF_CONNECTIONS")]
     #[serde(
         rename = "max-number-of-connections",
@@ -2458,15 +2762,94 @@ pub struct NetworkArgs {
     #[serde(rename = "bbr-startup-rate", skip_serializing_if = "Option::is_none")]
     pub bbr_startup_rate: Option<u64>,
 
-    /// QUIC transport (#5940): `off` (default) or `prefer`.
+    /// QUIC transport (#5940): `off`, `shadow` or `prefer`. Unset means
+    /// `prefer` on every platform.
     ///
-    /// `prefer` builds a QUIC endpoint on the network port. In this release
-    /// the endpoint accepts no connections and opens none, so the node
-    /// behaves as with `off`. An unknown value is treated as `off`, with a
-    /// warning in the log.
-    #[arg(long, env = "FREENET_TRANSPORT_QUIC", value_name = "off|prefer")]
+    /// `shadow` builds a QUIC endpoint on the network port and upgrades
+    /// connections to peers that also run it to a QUIC path. The path carries
+    /// control frames only, so all traffic stays on the existing transport.
+    /// `prefer` also negotiates data with a share of pairs (`quic-data-percent`,
+    /// or this release's share: its data ramp, or 0 when it has none), and a
+    /// pair where both sides did
+    /// sends its traffic on the path. `off` builds no endpoint. An unknown value is treated as `off`,
+    /// with a warning in the log.
+    #[arg(long, env = "FREENET_TRANSPORT_QUIC", value_name = "off|shadow|prefer")]
     #[serde(rename = "transport-quic", skip_serializing_if = "Option::is_none")]
     pub transport_quic: Option<String>,
+
+    /// The most QUIC paths this node holds at once, counting paths being
+    /// offered or dialed (#5940).
+    ///
+    /// Default: the node's connection limit (`max-number-of-connections`,
+    /// lowered for QUIC memory while the node may carry data); a larger value
+    /// is lowered to it, and 0 turns QUIC upgrades off. A value that is not a whole number is
+    /// ignored with a warning in the log.
+    #[arg(
+        long = "quic-max-paths",
+        env = "FREENET_QUIC_MAX_PATHS",
+        value_name = "N"
+    )]
+    #[serde(
+        default,
+        rename = "quic-max-paths",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count::deserialize",
+        serialize_with = "lenient_count::serialize"
+    )]
+    pub quic_max_paths: Option<String>,
+
+    /// The share of pairs, from 0 to 100, that this node offers to carry data
+    /// on QUIC with (#5940), in place of this release's own share. Only this
+    /// node's own half: a pair carries data only if both sides say so. Takes
+    /// effect with `transport-quic = "prefer"`. A value that cannot be read is
+    /// ignored with a warning in the log. For test runs: setting it to 100 makes a
+    /// `prefer` node say it accepts data from every peer, and send its own data on
+    /// QUIC to every peer that says the same.
+    #[arg(
+        long = "quic-data-percent",
+        env = "FREENET_QUIC_DATA_PERCENT",
+        value_name = "PERCENT"
+    )]
+    #[serde(
+        default,
+        rename = "quic-data-percent",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count::deserialize",
+        serialize_with = "lenient_count::serialize"
+    )]
+    pub quic_data_percent: Option<String>,
+
+    /// Run QUIC even when the crash-loop breaker would keep it off.
+    ///
+    /// After two short runs in a row that each panicked in QUIC code, a
+    /// peer starts with QUIC off for 24 hours. A gateway on Linux or macOS does so
+    /// when a run with QUIC enabled ends abnormally, and a gateway on
+    /// Windows, or on any platform with no boot identity, after three such
+    /// short runs, in both cases for 15
+    /// minutes, doubling on repeat trips up to 4 hours (a gateway whose
+    /// service unit sets FREENET_SUPERVISED=1 restarts itself at the end).
+    /// Set this to run QUIC anyway. A start with this
+    /// set erases the trip: removing it later does not bring the cooldown
+    /// back. Default: false.
+    ///
+    /// Works as a bare flag after the subcommand: `--quic-ignore-crash-breaker`
+    /// turns it on, `--quic-ignore-crash-breaker=false` turns it off. Before
+    /// the subcommand give the value (`--quic-ignore-crash-breaker=true`). The environment
+    /// variable also accepts `1`/`0`, `yes`/`no` and `on`/`off`, so a value
+    /// written for another tool cannot fail argument parsing and make a
+    /// supervised node restart-loop.
+    #[arg(
+        long = "quic-ignore-crash-breaker",
+        env = "FREENET_QUIC_IGNORE_CRASH_BREAKER",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    #[serde(
+        rename = "quic-ignore-crash-breaker",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quic_ignore_crash_breaker: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2486,6 +2869,49 @@ pub struct InlineGwConfig {
 
     /// Optional location of the gateway. Necessary for deterministic testing.
     pub location: Option<f64>,
+}
+
+/// Turn `("host:port", hex key)` entries (see [`FALLBACK_GATEWAYS`]) into
+/// gateway configs, writing each key to `secrets_dir` where `NodeConfig` reads
+/// gateway keys from.
+///
+/// Never fails: this is a last resort, so it must not turn a startup that
+/// worked without it into one that does not. An entry with a malformed key (a
+/// build defect; `fallback_gateways_are_well_formed` keeps the shipped list
+/// clean) or whose key file cannot be written (read-only or full secrets dir)
+/// is skipped with a log, and the cache or the other entries may still
+/// bootstrap the node.
+fn compiled_fallback_gateways(entries: &[(&str, &str)], secrets_dir: &Path) -> Gateways {
+    let mut gateways = Vec::with_capacity(entries.len());
+    for &(hostname, key_hex) in entries {
+        if !matches!(hex::decode(key_hex), Ok(bytes) if bytes.len() == 32) {
+            tracing::error!(
+                hostname,
+                "Compiled-in fallback gateway has an invalid public key; skipping it"
+            );
+            continue;
+        }
+        // Hex-encode the address so the filename is safe on every platform.
+        let key_path = secrets_dir.join(format!("fallback_gw_{}.pub", hex::encode(hostname)));
+        if let Err(error) =
+            fs::create_dir_all(secrets_dir).and_then(|()| fs::write(&key_path, key_hex))
+        {
+            tracing::warn!(
+                hostname,
+                file = ?key_path,
+                error = %error,
+                "Could not write compiled-in fallback gateway key; skipping it"
+            );
+            continue;
+        }
+        gateways.push(GatewayConfig {
+            address: Address::Hostname(hostname.to_string()),
+            public_key_path: key_path,
+            location: None,
+            native: false,
+        });
+    }
+    Gateways { gateways }
 }
 
 /// Parse a `--gateway` value in the format "ip:port,hex-pubkey".
@@ -2543,6 +2969,7 @@ fn parse_gateway(input: &str, secrets_dir: &Path) -> anyhow::Result<GatewayConfi
         address: Address::HostAddress(addr),
         public_key_path: key_path,
         location: None,
+        native: false,
     })
 }
 
@@ -2603,11 +3030,17 @@ pub struct NetworkApiConfig {
     pub ignore_protocol_version: bool,
 
     /// Bandwidth limit per connection for data transfers (in bytes per second).
-    /// NOTE: This applies to each connection independently - N connections may use N * bandwidth_limit total.
-    /// Each connection uses LEDBAT congestion control to yield to foreground traffic.
-    /// Default: 10 MB/s (10,000,000 bytes/second)
+    /// NOTE: This applies to each connection independently - N connections may use
+    /// N * bandwidth_limit total. It caps the congestion controller's rate for
+    /// streamed transfers (short messages, ACKs and retransmits are not paced), so it
+    /// can lower a connection's rate but never raise it. A value of 0 is treated as unset,
+    /// and one below `MIN_BANDWIDTH_LIMIT` (64 KiB/s) is raised to it
+    /// (`NetworkApiConfig::transport_bandwidth_limit`).
+    /// Default: None, so each connection is paced at the congestion controller's
+    /// rate: 1.25 MB/s (`fixed_rate::DEFAULT_RATE_BYTES_PER_SEC`) for the default
+    /// `fixedrate` controller, which does not adapt to queuing delay or other traffic.
     ///
-    /// If `total_bandwidth_limit` is set, this field is ignored and per-connection rates
+    /// If `total_bandwidth_limit` is set and not 0, this field is ignored and per-connection rates
     /// are derived from: `total_bandwidth_limit / active_connections`.
     #[serde(alias = "bandwidth-limit", skip_serializing_if = "Option::is_none")]
     pub bandwidth_limit: Option<usize>,
@@ -2663,7 +3096,9 @@ pub struct NetworkApiConfig {
     #[serde(default = "default_transient_budget", rename = "transient-budget")]
     pub transient_budget: usize,
 
-    /// Time (in seconds) before an unpromoted transient connection is dropped.
+    /// Time (in seconds) after which an unpromoted transient connection is counted
+    /// as expired. Its transport stays open, and its slot in the transient budget
+    /// is held until it is promoted or closed.
     #[serde(default = "default_transient_ttl_secs", rename = "transient-ttl-secs")]
     pub transient_ttl_secs: u64,
 
@@ -2723,15 +3158,51 @@ pub struct NetworkApiConfig {
     )]
     pub bbr_startup_rate: Option<u64>,
 
-    /// QUIC transport (#5940): `off` (the default when unset) or `prefer`.
-    /// Kept as written, so a value from a later release round-trips; see
-    /// [`Self::quic_settings`] for how it is read.
+    /// QUIC transport (#5940): `off`, `shadow` or `prefer`; unset reads as
+    /// `QuicMode::default_mode` (prefer on every platform). Kept as written, so a value from a later release
+    /// round-trips; see [`Self::quic_settings`] for how it is read.
     #[serde(
         default,
         rename = "transport-quic",
         skip_serializing_if = "Option::is_none"
     )]
     pub transport_quic: Option<String>,
+
+    /// The most QUIC paths this node holds at once (#5940), stored as text so
+    /// a value this binary cannot parse does not stop it from starting (as
+    /// with `transport-quic`). An integer or string is kept as written; a
+    /// bool or float is kept as its text, and an array, table or datetime as
+    /// a placeholder ([`lenient_count`]). Read through
+    /// [`Self::quic_max_paths`].
+    #[serde(
+        default,
+        rename = "quic-max-paths",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count::deserialize",
+        serialize_with = "lenient_count::serialize"
+    )]
+    pub quic_max_paths: Option<String>,
+
+    /// This node's share of pairs for carrying data on QUIC (#5940), stored as
+    /// text like [`Self::quic_max_paths`]. Read through
+    /// [`Self::quic_data_percent`].
+    #[serde(
+        default,
+        rename = "quic-data-percent",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count::deserialize",
+        serialize_with = "lenient_count::serialize"
+    )]
+    pub quic_data_percent: Option<String>,
+
+    /// Run QUIC even when the crash-loop breaker would keep it off
+    /// (`transport::quic::breaker`). Default false.
+    #[serde(
+        default,
+        rename = "quic-ignore-crash-breaker",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub quic_ignore_crash_breaker: bool,
 
     /// When true, this node is part of a local/test network and does not load
     /// gateways from the public remote index. Used to disable the relay-ready
@@ -2757,20 +3228,181 @@ pub struct NetworkApiConfig {
 }
 
 impl NetworkApiConfig {
+    /// The `total-bandwidth-limit` the node applies: the configured value, with
+    /// 0 read as unset. A total of 0 is no cap, so it builds no egress cap, no
+    /// global pool and no per-connection share, for UDP and QUIC alike, and a
+    /// `bandwidth-limit` beside it applies.
+    pub(crate) fn effective_total_bandwidth_limit(&self) -> Option<usize> {
+        self.total_bandwidth_limit.filter(|total| *total > 0)
+    }
+
+    /// Warn that a `total-bandwidth-limit` of 0 is no limit
+    /// ([`Self::effective_total_bandwidth_limit`]), so an operator who set it
+    /// expecting a cap sees why none applies. Call it once per node.
+    pub(crate) fn warn_if_total_bandwidth_limit_is_zero(&self) {
+        if self.total_bandwidth_limit == Some(0) {
+            tracing::warn!(
+                "total-bandwidth-limit is 0, which is no limit: no node-wide egress cap \
+                 and no per-connection share is applied, and bandwidth-limit applies \
+                 if set"
+            );
+        }
+    }
+
+    /// The node's global bandwidth pool, when `total-bandwidth-limit` is set
+    /// ([`Self::effective_total_bandwidth_limit`]). Its per-connection share
+    /// paces UDP (`peer_connection::paced_rate`) and QUIC
+    /// (`quic::config::QuicRateLimit`) alike.
+    ///
+    /// Returns `None` when `total-bandwidth-limit` is unset or 0; for live
+    /// dashboard reconfiguration (#6375), `P2pConnManager::build` falls back to
+    /// a dormant `GlobalBandwidthManager::new(0, ...)` whose
+    /// `effective_per_connection_rate()` returns `None` while total is 0.
+    pub(crate) fn global_bandwidth_manager(
+        &self,
+    ) -> Option<std::sync::Arc<crate::transport::global_bandwidth::GlobalBandwidthManager>> {
+        self.effective_total_bandwidth_limit().map(|total| {
+            std::sync::Arc::new(
+                crate::transport::global_bandwidth::GlobalBandwidthManager::new(
+                    total,
+                    self.min_bandwidth_per_connection,
+                ),
+            )
+        })
+    }
+
+    /// The per-connection `bandwidth-limit` the node hands its transport
+    /// (#6047): the configured value after
+    /// [`effective_bandwidth_limit`](crate::transport::peer_connection::effective_bandwidth_limit),
+    /// which ignores it whenever `total-bandwidth-limit` is set
+    /// ([`Self::effective_total_bandwidth_limit`]: a total of 0 is unset, so
+    /// the limit then applies). Logs what it decided, so call it once per node.
+    pub(crate) fn transport_bandwidth_limit(&self) -> Option<usize> {
+        crate::transport::peer_connection::effective_bandwidth_limit(
+            self.bandwidth_limit,
+            self.effective_total_bandwidth_limit().is_some(),
+        )
+    }
+
     /// The QUIC endpoint settings when `transport-quic` turns QUIC on, or
-    /// `None` when it is off, unset or a value this binary does not know
-    /// (which logs a warning). Reads the node's memory limit, since the
+    /// `None` when it reads as off: set to `off`, unset on a platform whose
+    /// default is off, or a value this binary does not know (which logs a
+    /// warning). Reads the node's memory limit, since the
     /// endpoint's flow-control windows are sized from it.
     pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
         use crate::transport::quic::QuicMode;
-        match QuicMode::from_config_value(self.transport_quic.as_deref()) {
-            QuicMode::Off => None,
-            QuicMode::Prefer => Some(crate::transport::quic::QuicSettings {
-                max_connections: self.max_connections,
-                memory_limit: crate::wasm_runtime::read_total_ram_bytes()
-                    .unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
-            }),
+        if !QuicMode::from_config_value(self.transport_quic.as_deref()).builds_endpoint() {
+            return None;
         }
+        Some(crate::transport::quic::QuicSettings {
+            memory_limit: crate::wasm_runtime::read_total_ram_bytes()
+                .unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
+            idle_timeout: None,
+            initial_window: None,
+            // The transport sets it from its bandwidth settings when it binds.
+            rate_limit: Default::default(),
+        })
+    }
+
+    /// The most QUIC paths this node may hold at once: `quic-max-paths`,
+    /// lowered to the node's connection limit ([`Self::connection_limit`]:
+    /// `max-number-of-connections`, lowered for QUIC memory while the node may
+    /// carry data), which is also the value when the key is unset or cannot be
+    /// parsed ([`Self::quic_max_paths_setting`]).
+    ///
+    /// The cap is the connection limit: a path needs a UDP session, and the
+    /// node's QUIC memory is bounded per path (the fixed charge,
+    /// `quic::config::QUIC_CONNECTION_CHARGE_BYTES`, plus, for a data path, the
+    /// floor grant, `quic::budget::floor_grant`) and by the buffer budget its
+    /// data paths' windows grow into above that (`quic::budget`). At the
+    /// default the limit rarely binds: a connection has at most one path, but
+    /// a permit is held from the offer, so a path still closing can briefly
+    /// hold a slot.
+    pub(crate) fn quic_max_paths(&self) -> usize {
+        let max_connections = self.connection_limit().max;
+        match self.quic_max_paths_setting() {
+            QuicMaxPathsSetting::Set(limit) => limit.min(max_connections),
+            QuicMaxPathsSetting::Unset | QuicMaxPathsSetting::Invalid(_) => max_connections,
+        }
+    }
+
+    /// The connection limit this node runs with: `max-number-of-connections`,
+    /// lowered for QUIC memory while the node may carry QUIC data
+    /// ([`connection_limit_for`]). The host's memory is read as for the QUIC
+    /// endpoint ([`Self::quic_settings`]). The configured value is not
+    /// changed, so config.toml keeps it.
+    pub(crate) fn connection_limit(&self) -> ConnectionLimit {
+        self.connection_limit_with_memory(
+            crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
+        )
+    }
+
+    /// [`Self::connection_limit`] on a host with `memory` bytes.
+    pub(crate) fn connection_limit_with_memory(&self, memory: usize) -> ConnectionLimit {
+        // `quic-max-paths` 0 turns QUIC paths off, so no connection holds QUIC
+        // memory. Whether QUIC actually runs (the crash-loop breaker, a failed
+        // bind) is not known here; a node that turns out to run without QUIC
+        // keeps the lower limit, the conservative side.
+        let carries_data = crate::transport::quic::upgrade::policy::may_carry_data(self)
+            && self.quic_settings().is_some()
+            && !matches!(self.quic_max_paths_setting(), QuicMaxPathsSetting::Set(0));
+        connection_limit_for(
+            self.max_connections,
+            self.min_connections,
+            carries_data,
+            memory,
+        )
+    }
+
+    /// `quic-data-percent`, if it is set and reads as a whole number from 0 to
+    /// 100. Anything else reads as unset, and the release's share applies.
+    pub(crate) fn quic_data_percent(&self) -> Option<u8> {
+        self.quic_data_percent
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<u8>().ok())
+            .filter(|percent| *percent <= 100)
+    }
+
+    /// How `quic-max-paths` reads.
+    pub(crate) fn quic_max_paths_setting(&self) -> QuicMaxPathsSetting<'_> {
+        match self.quic_max_paths.as_deref() {
+            None => QuicMaxPathsSetting::Unset,
+            Some(raw) => match raw.trim().parse::<usize>() {
+                Ok(limit) => QuicMaxPathsSetting::Set(limit),
+                Err(_) => QuicMaxPathsSetting::Invalid(raw),
+            },
+        }
+    }
+
+    /// Names of the UDP-only transport settings this node was given a
+    /// non-default value for (D-1 of the legacy-UDP removal).
+    ///
+    /// Each still takes effect today. They tune the legacy UDP data path, which
+    /// a later release removes; from then on the keys are accepted and ignored,
+    /// so a config file or flag written for this release keeps parsing after a
+    /// rollback or an upgrade. Defaults are not reported, so a node that never
+    /// set them hears nothing.
+    pub fn udp_only_settings_in_use(&self) -> Vec<&'static str> {
+        let mut set = Vec::new();
+        if self.min_bandwidth_per_connection.is_some() {
+            set.push("min-bandwidth-per-connection");
+        }
+        if self.streaming_threshold != default_streaming_threshold() {
+            set.push("streaming-threshold");
+        }
+        if self.ledbat_min_ssthresh != default_ledbat_min_ssthresh() {
+            set.push("ledbat-min-ssthresh");
+        }
+        if !self
+            .congestion_control
+            .eq_ignore_ascii_case(&default_congestion_control())
+        {
+            set.push("congestion-control");
+        }
+        if self.bbr_startup_rate != default_bbr_startup_rate() {
+            set.push("bbr-startup-rate");
+        }
+        set
     }
 
     /// Build a `CongestionControlConfig` from the current network API configuration.
@@ -2821,8 +3453,199 @@ fn default_min_connections() -> usize {
     DEFAULT_MIN_CONNECTIONS
 }
 
+/// How the `quic-max-paths` key reads ([`NetworkApiConfig::quic_max_paths_setting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuicMaxPathsSetting<'a> {
+    Unset,
+    Set(usize),
+    /// Not a whole number: ignored, with a warning at startup.
+    Invalid(&'a str),
+}
+
+/// Serde for a count stored as text (`quic-max-paths`). Any TOML value is
+/// accepted, so a value this binary cannot parse does not stop `config.toml`
+/// from loading. An integer or string is stored as written and written back
+/// the same way; a bool or float is stored as its text and written back as a
+/// string; an array, table or datetime (which TOML hands over as a table) is
+/// stored as [`NOT_A_SCALAR`].
+mod lenient_count {
+    use std::fmt;
+
+    use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    /// Stored for an array or table, which has no text form to keep.
+    const NOT_A_SCALAR: &str = "<not a number>";
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        struct Any;
+        impl<'de> Visitor<'de> for Any {
+            type Value = Option<String>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a whole number")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Some(v.to_string()))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(v.to_string()))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(v.to_string()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(Some(v.to_string()))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(v.to_string()))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Some(NOT_A_SCALAR.to_string()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Some(NOT_A_SCALAR.to_string()))
+            }
+        }
+        deserializer.deserialize_any(Any)
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value.as_deref() {
+            None => serializer.serialize_none(),
+            // i64, not u64: TOML integers are signed, so a larger value is
+            // kept as text.
+            Some(raw) => match raw.trim().parse::<i64>() {
+                Ok(count) => serializer.serialize_i64(count),
+                Err(_) => serializer.serialize_str(raw),
+            },
+        }
+    }
+}
+
 fn default_max_connections() -> usize {
     DEFAULT_MAX_CONNECTIONS
+}
+
+/// The connection limit a node runs with, and whether it was lowered for QUIC
+/// memory ([`connection_limit_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectionLimit {
+    /// The most connections the ring keeps.
+    pub max: usize,
+    /// `max-number-of-connections` as configured, when `max` is lower.
+    pub lowered_from: Option<usize>,
+    /// The memory the cap was computed for.
+    pub memory: usize,
+    /// The QUIC connection cap at that memory, while the node may carry QUIC
+    /// data; `None` without data, where no cap applies.
+    pub cap: Option<usize>,
+}
+
+impl ConnectionLimit {
+    /// Whether the limit is above the QUIC connection cap while the node may
+    /// carry data: min-number-of-connections held it there, so QUIC may use
+    /// more than an eighth of memory. Logged at WARN whether or not anything
+    /// was lowered.
+    pub(crate) fn above_cap(&self) -> bool {
+        self.cap.is_some_and(|cap| self.max > cap)
+    }
+
+    /// Log a lowered limit once, at startup. The configured value is the
+    /// default when it matches the node's role default
+    /// ([`DEFAULT_GATEWAY_MAX_CONNECTIONS`] for gateways,
+    /// [`DEFAULT_MAX_CONNECTIONS`] for regular peers), which is logged at
+    /// INFO; any other value was set by the operator and is a WARN.
+    pub(crate) fn log(&self, is_gateway: bool) {
+        let Some(cap) = self.cap else {
+            return;
+        };
+        let memory_mib = self.memory / (1024 * 1024);
+        let role_default = if is_gateway {
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        } else {
+            DEFAULT_MAX_CONNECTIONS
+        };
+        match self.lowered_from {
+            Some(configured) if configured == role_default => tracing::info!(
+                max_connections = self.max,
+                memory_mib,
+                "Connection limit lowered from {configured} (the default value) to {} for \
+                 QUIC memory on this host",
+                self.max
+            ),
+            Some(configured) => tracing::warn!(
+                max_connections = self.max,
+                configured,
+                quic_connection_cap = cap,
+                memory_mib,
+                "max-number-of-connections {configured} is more than QUIC's memory fits \
+                 on this host ({memory_mib} MiB); running with {}",
+                self.max
+            ),
+            None => {}
+        }
+        // Whether or not anything was lowered: min-number-of-connections can
+        // hold the limit above the cap.
+        if self.above_cap() {
+            tracing::warn!(
+                max_connections = self.max,
+                quic_connection_cap = cap,
+                "min-number-of-connections keeps the limit above what QUIC's memory fits \
+                 on this host; QUIC may use more than an eighth of its memory"
+            );
+        }
+    }
+}
+
+/// The connection limit for a node configured with `max_connections` and
+/// `min_connections` on a host with `memory` bytes. While the node may carry
+/// QUIC data (`carries_data`), a limit above the QUIC connection cap
+/// (`quic::config::quic_connection_cap`) is lowered to it, but never below
+/// `min_connections`: a host too small for that many runs over the eighth of
+/// its memory QUIC is sized for. Otherwise the configured limit stands: a
+/// shadow path carries no data and costs only the fixed charge.
+pub(crate) fn connection_limit_for(
+    max_connections: usize,
+    min_connections: usize,
+    carries_data: bool,
+    memory: usize,
+) -> ConnectionLimit {
+    if !carries_data {
+        return ConnectionLimit {
+            max: max_connections,
+            lowered_from: None,
+            memory,
+            cap: None,
+        };
+    }
+    let cap = crate::transport::quic::config::quic_connection_cap(memory);
+    let max = if max_connections <= cap {
+        max_connections
+    } else {
+        cap.max(min_connections).min(max_connections)
+    };
+    ConnectionLimit {
+        max,
+        lowered_from: (max < max_connections).then_some(max_connections),
+        memory,
+        cap: Some(cap),
+    }
 }
 
 /// Default streaming threshold: 64KB
@@ -2905,9 +3728,12 @@ pub struct WebsocketApiArgs {
     /// endpoints `/permission/pending`, `/permission/events`,
     /// `/permission/events/ws`, and
     /// `/permission/{nonce}/respond`).
-    /// Use when accessing the node via a custom domain (e.g., through a reverse proxy).
-    /// Can be specified multiple times. If omitted, only the machine's hostname and
-    /// bound IP are accepted.
+    /// Use when accessing the node via a custom domain (e.g., through a reverse proxy),
+    /// or through a forwarder that keeps the original `Host`. On a loopback bind that
+    /// includes the machine's own LAN address.
+    /// Can be specified multiple times. If omitted, only localhost, the machine's
+    /// hostname and the bound IP are accepted, plus the machine's IPs on a bind
+    /// reachable at them.
     #[arg(long, env = "FREENET_ALLOWED_HOST")]
     #[serde(rename = "allowed-host", skip_serializing_if = "Option::is_none")]
     pub allowed_host: Option<Vec<String>>,
@@ -3019,7 +3845,7 @@ pub struct WebsocketApiArgs {
 
     /// Per-user operation burst capacity for hosted mode: how many operations an
     /// idle user can issue back to back before being throttled to
-    /// `--per-user-op-rate-limit`. Default: 100. Only meaningful when operation
+    /// `--per-user-op-rate-limit`. Default: 500. Only meaningful when operation
     /// rate limiting is on.
     // Internal: #4561.
     #[arg(long = "per-user-op-burst", env = "PER_USER_OP_BURST")]
@@ -3224,6 +4050,22 @@ pub enum OtelAuthMode {
     Disabled,
 }
 
+/// How a node bounds the CPU time and memory of compiling contract code.
+///
+/// `off` is the DEFAULT: compiles behave as before this option existed.
+/// `dry-run` runs the bounded compile check beside every compile and records
+/// what it would have decided, without changing any outcome. `enforce` refuses
+/// code the check refuses. Linux only; other platforms behave as `off`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[clap(rename_all = "kebab-case")]
+pub enum CompileIsolationMode {
+    #[default]
+    Off,
+    DryRun,
+    Enforce,
+}
+
 /// CLI/file args for the OpenTelemetry SDK metrics exporter.
 ///
 /// Strictly independent of [`TelemetryArgs`]: no shared field, no shared
@@ -3346,7 +4188,8 @@ pub struct WebsocketApiConfig {
     pub token_cleanup_interval_seconds: u64,
 
     /// Additional hostnames allowed in the Host header for WebSocket connections.
-    /// Empty means only auto-detected hostnames (machine hostname + bound IP) are allowed.
+    /// Empty means only auto-detected hosts are allowed: the loopback names, the bound
+    /// IP, and (for a non-loopback bind only) the machine hostname and its IPs.
     #[serde(default, rename = "allowed-host")]
     pub allowed_hosts: Vec<String>,
 
@@ -3388,7 +4231,7 @@ pub struct WebsocketApiConfig {
 
     /// Per-user operation burst capacity for hosted mode (#4561). Max ops a
     /// previously-idle user may issue back-to-back before being throttled to
-    /// the sustained rate. Default 100.
+    /// the sustained rate. Default 500.
     #[serde(default = "default_per_user_op_burst", rename = "per-user-op-burst")]
     pub per_user_op_burst: u64,
 
@@ -3872,27 +4715,33 @@ pub struct ConfigPathsArgs {
 /// Directory under which `ConfigPathsArgs::default_dirs` places the
 /// `freenet-{id}` temp data dirs.
 ///
-/// Outside unit tests this is the OS temp dir, unchanged. In a unit-test
-/// build it is a directory private to this process
+/// Outside tests this is the OS temp dir, unchanged. In a unit-test build,
+/// and in a build with the `simulation_tests` feature (the simulation
+/// integration tests), it is a directory private to this process
 /// (`$TMPDIR/freenet-test-<pid>`, see [`test_temp_root`]). `default_dirs`
 /// deletes any existing `freenet-{id}` dir before reusing the name, and the
 /// ids are fixed strings in the tests, so with a shared root a second test
 /// process (another worktree's `cargo test` on the same machine, or a second
 /// binary run in parallel) deleted this process's live data dirs mid-test and
-/// the test failed with `build Config: No such file or directory`.
-#[cfg(not(test))]
+/// the test failed with `build Config: No such file or directory`. A
+/// simulation could also start from files a concurrent run of the same test
+/// had just written there: a node loaded another process's persisted peer
+/// cache, its bootstrap changed, and a fixed-seed run took a different path
+/// (`test_quic_native_blocked_pairs_connect_over_udp_behind_nats` failed
+/// that way on a busy machine and passed in CI).
+#[cfg(not(any(test, feature = "simulation_tests")))]
 fn default_temp_root() -> PathBuf {
     std::env::temp_dir()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "simulation_tests"))]
 fn default_temp_root() -> PathBuf {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| test_temp_root::claim(&std::env::temp_dir()))
         .clone()
 }
 
-/// Per-process temp roots for unit-test builds.
+/// Per-process temp roots for unit-test builds and `simulation_tests` builds.
 ///
 /// A root is `freenet-test-<pid>`, or `freenet-test-<pid>-<n>` if that name
 /// is held by another live process (for example one with the same pid in
@@ -3933,7 +4782,7 @@ fn default_temp_root() -> PathBuf {
 /// the right name only by the same age rule, skipping this process's own.
 /// A live test process older than that age can therefore lose its root on
 /// non-unix.
-#[cfg(test)]
+#[cfg(any(test, feature = "simulation_tests"))]
 mod test_temp_root {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -4042,6 +4891,13 @@ mod test_temp_root {
     /// The non-unix sweep (no `flock` there): remove root-named real
     /// directories other than `own` whose mtime is older than
     /// [`LOCKLESS_ROOT_MAX_AGE`]. Compiled everywhere so unix tests cover it.
+    #[cfg_attr(
+        all(unix, not(test)),
+        allow(
+            dead_code,
+            reason = "unix calls it only from its tests; a unix simulation_tests build compiles it unused"
+        )
+    )]
     pub(super) fn sweep_aged_roots(tmp: &Path, own: &Path, now: SystemTime) {
         let Ok(entries) = fs::read_dir(tmp) else {
             return;
@@ -4282,8 +5138,9 @@ impl ConfigPathsArgs {
                     // Ensure the parent directory exists before rename.
                     // On a fresh Local AppData install, the intermediate dirs
                     // (e.g., "The Freenet Project Inc/Freenet") won't exist yet.
+                    // A failure here surfaces as the rename's error below.
                     if let Some(parent) = app_data_dir.parent() {
-                        let _ = fs::create_dir_all(parent);
+                        drop(fs::create_dir_all(parent));
                     }
                     if let Err(e) = fs::rename(&old_roaming, &app_data_dir) {
                         tracing::warn!(
@@ -4636,6 +5493,16 @@ pub struct GatewayConfig {
     /// Optional location of the gateway.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<f64>,
+
+    /// Whether the gateway takes QUIC-native joins (#5940, phase B): a joiner
+    /// may then try a native connection to it before today's join
+    /// (`operations::connect::native::GATEWAY_NATIVE_JOIN_PERCENT`). Set in
+    /// the published index only once the gateway admits native joins. Absent
+    /// means false, and false is not written, so a cache with no marked
+    /// gateway is written as before. A release without this field ignores
+    /// the key (serde skips unknown keys here).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
 }
 
 impl PartialEq for GatewayConfig {
@@ -4918,6 +5785,17 @@ impl GlobalRng {
         THREAD_INDEX.with(|idx| idx.set(Some(0)));
     }
 
+    /// Give the current thread index `idx`, as if it were the `idx`-th
+    /// thread to ask. Only for a fresh thread that has not asked yet: a
+    /// thread-local derived from the index (the nonce counter, or a seeded or
+    /// reset stream-id counter) is initialized on first use and does not see a
+    /// later change. Unseeded threads draw stream ids from a process-wide
+    /// counter that does not read it.
+    #[cfg(test)]
+    pub(crate) fn pin_thread_index_for_test(idx: u64) {
+        THREAD_INDEX.with(|c| c.set(Some(idx)));
+    }
+
     /// Clears the simulation seed, reverting to system RNG.
     pub fn clear_seed() {
         THREAD_SEED.with(|s| s.set(None));
@@ -4931,6 +5809,11 @@ impl GlobalRng {
     ///
     /// Each thread gets a unique index from the global `THREAD_INDEX_COUNTER`.
     /// This is used by thread-local ID counters to compute non-overlapping offset blocks.
+    ///
+    /// Indices are never reused, so a long-running node's index keeps growing
+    /// with every thread it creates (tens of thousands within days). Any
+    /// `idx * block` arithmetic must be wide enough or wrap safely, and must
+    /// not reach bits that carry meaning (#6143).
     pub fn thread_index() -> u64 {
         THREAD_INDEX.with(|c| match c.get() {
             Some(idx) => idx,
@@ -4983,6 +5866,40 @@ impl GlobalRng {
         F: FnOnce() -> R,
     {
         let _guard = Self::seed_guard(seed);
+        f()
+    }
+
+    /// Runs `f` with this thread's seeded RNG replaced by one seeded from
+    /// the thread's seed and `stream`, then puts the thread's RNG back
+    /// exactly as it was (also if `f` panics). Draws inside `f` are
+    /// repeatable and do not move the main stream, so a component that
+    /// takes randomness when it is built (the simulated QUIC endpoint)
+    /// changes no other random choice in the run. Without a seed
+    /// (production) it runs `f` with the system RNG, unchanged.
+    pub fn with_side_stream<F, R>(stream: u64, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        struct Restore(Option<SmallRng>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let saved = self.0.take();
+                THREAD_RNG.with(|rng| *rng.borrow_mut() = saved);
+            }
+        }
+        let Some(seed) = THREAD_SEED.with(|s| s.get()) else {
+            return f();
+        };
+        // Both inputs pass through a mixer (SplitMix64's finalizer), so no
+        // stream id makes the side seed equal the main seed by construction.
+        fn mix(mut z: u64) -> u64 {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        let side = SmallRng::seed_from_u64(mix(seed ^ mix(stream)));
+        let _restore = Restore(THREAD_RNG.with(|rng| rng.borrow_mut().replace(side)));
         f()
     }
 
@@ -5355,10 +6272,15 @@ std::thread_local! {
     /// a merge that moved no state (#5147).
     static GLOBAL_REDUNDANT_BROADCAST_DELIVERIES: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    /// Received payloads skipped because they were already merged into the
+    /// node's current state (`crate::ring::applied_payloads`).
+    static GLOBAL_ALREADY_APPLIED_SKIPS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     static GLOBAL_FULL_STATE_SENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_FULL_STATE_SEND_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PENDING_OP_INSERTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PENDING_OP_REMOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_LONGEST_EVENT_LOOP_EVENT_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PENDING_OP_HWM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PENDING_OP_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_NEIGHBOR_HOSTING_UPDATES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -5381,6 +6303,10 @@ std::thread_local! {
     // Count + bytes for the new-contract case (no holder found; full state
     // ships hop-by-hop via the existing `PutMsg::Request` path).
     static GLOBAL_PUT_PROBE_NEW_CONTRACT_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_CLIENT_PUT_SUCCESSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_CLIENT_PUT_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_PUT_UNDELIVERED_ATTEMPTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_PUT_RETRY_ADVANCES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_PROBE_NEW_CONTRACT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // Count + bytes for the existing-mesh case (holder found; only a
     // `StateDelta` ships via `ProbeReconcile`).
@@ -5470,11 +6396,13 @@ impl GlobalTestMetrics {
         GLOBAL_BROADCAST_LEGS_SPACED.with(|c| c.set(0));
         GLOBAL_BROADCAST_DELIVERIES.with(|c| c.set(0));
         GLOBAL_REDUNDANT_BROADCAST_DELIVERIES.with(|c| c.set(0));
+        GLOBAL_ALREADY_APPLIED_SKIPS.with(|c| c.set(0));
         GLOBAL_FULL_STATE_SENDS.with(|c| c.set(0));
         GLOBAL_FULL_STATE_SEND_BYTES.with(|c| c.set(0));
         GLOBAL_PENDING_OP_INSERTS.with(|c| c.set(0));
         GLOBAL_PENDING_OP_SKIPS.with(|c| c.set(0));
         GLOBAL_PENDING_OP_REMOVES.with(|c| c.set(0));
+        GLOBAL_LONGEST_EVENT_LOOP_EVENT_NANOS.with(|c| c.set(0));
         GLOBAL_PENDING_OP_HWM.with(|c| c.set(0));
         GLOBAL_NEIGHBOR_HOSTING_UPDATES.with(|c| c.set(0));
         GLOBAL_NOTIFICATION_COHOSTS_SKIPPED.with(|c| c.set(0));
@@ -5486,6 +6414,10 @@ impl GlobalTestMetrics {
         GLOBAL_TERMINAL_CONSULT_RESOLVED_FOUND.with(|c| c.set(0));
         GLOBAL_TERMINAL_CONSULT_STILL_NOT_FOUND.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_NEW_CONTRACT_COUNT.with(|c| c.set(0));
+        GLOBAL_CLIENT_PUT_SUCCESSES.with(|c| c.set(0));
+        GLOBAL_CLIENT_PUT_FAILURES.with(|c| c.set(0));
+        GLOBAL_PUT_UNDELIVERED_ATTEMPTS.with(|c| c.set(0));
+        GLOBAL_PUT_RETRY_ADVANCES.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_NEW_CONTRACT_BYTES.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_COUNT.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_BYTES.with(|c| c.set(0));
@@ -5692,6 +6624,18 @@ impl GlobalTestMetrics {
         }
     }
 
+    /// Count one received payload skipped because it was already merged into
+    /// the node's current state. Called only from
+    /// `PayloadMix::record_already_applied`, at the skip decision.
+    pub fn record_already_applied_skip() {
+        GLOBAL_ALREADY_APPLIED_SKIPS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Received payloads skipped as already applied since reset.
+    pub fn already_applied_skips() -> u64 {
+        GLOBAL_ALREADY_APPLIED_SKIPS.with(|c| c.get())
+    }
+
     /// Inbound broadcast payloads that reached a terminal outcome since reset.
     pub fn broadcast_deliveries() -> u64 {
         GLOBAL_BROADCAST_DELIVERIES.with(|c| c.get())
@@ -5742,6 +6686,19 @@ impl GlobalTestMetrics {
 
     pub fn pending_op_inserts() -> u64 {
         GLOBAL_PENDING_OP_INSERTS.with(|c| c.get())
+    }
+
+    /// Records how long a node's event loop spent handling one event, keeping
+    /// the longest. Every node's event loop on this thread shares the figure.
+    pub fn record_event_loop_event(elapsed: std::time::Duration) {
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        GLOBAL_LONGEST_EVENT_LOOP_EVENT_NANOS.with(|c| c.set(c.get().max(nanos)));
+    }
+
+    /// The longest time any node's event loop on this thread spent on one event
+    /// since the last reset. A loop busy that long received nothing else.
+    pub fn longest_event_loop_event() -> std::time::Duration {
+        std::time::Duration::from_nanos(GLOBAL_LONGEST_EVENT_LOOP_EVENT_NANOS.with(|c| c.get()))
     }
 
     pub fn record_pending_op_remove() {
@@ -5909,6 +6866,48 @@ impl GlobalTestMetrics {
     // record_put_probe_outcome`) so this thread-local counter and the
     // per-node `node::network_status` dashboard counter never drift
     // relative to each other.
+
+    /// Record the terminal outcome the client PUT driver published to its
+    /// client. Fed from `put::op_ctx_task::deliver_outcome`, the single funnel
+    /// every client PUT outcome passes through, so a simulation can assert what
+    /// the client was TOLD (not just what the network ended up holding).
+    pub fn record_client_put_outcome(success: bool) {
+        if success {
+            GLOBAL_CLIENT_PUT_SUCCESSES.with(|c| c.set(c.get() + 1));
+        } else {
+            GLOBAL_CLIENT_PUT_FAILURES.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    /// Record a client PUT attempt known not to have left this node.
+    pub fn record_put_undelivered_attempt() {
+        GLOBAL_PUT_UNDELIVERED_ATTEMPTS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Record a client PUT moving on to its next candidate peer after a failed attempt.
+    pub fn record_put_retry_advance() {
+        GLOBAL_PUT_RETRY_ADVANCES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Times a client PUT moved on to another candidate since the last reset.
+    pub fn put_retry_advances() -> u64 {
+        GLOBAL_PUT_RETRY_ADVANCES.with(|c| c.get())
+    }
+
+    /// Client PUT attempts known not to have left this node since the last reset.
+    pub fn put_undelivered_attempts() -> u64 {
+        GLOBAL_PUT_UNDELIVERED_ATTEMPTS.with(|c| c.get())
+    }
+
+    /// Client PUTs reported to the client as success since the last reset.
+    pub fn client_put_successes() -> u64 {
+        GLOBAL_CLIENT_PUT_SUCCESSES.with(|c| c.get())
+    }
+
+    /// Client PUTs reported to the client as failure since the last reset.
+    pub fn client_put_failures() -> u64 {
+        GLOBAL_CLIENT_PUT_FAILURES.with(|c| c.get())
+    }
 
     /// Record a summary-first PUT probe that found no holder (genuinely new
     /// contract): `bytes` is the full-state payload size about to ship
@@ -6132,7 +7131,144 @@ pub fn set_logger(
     }
 }
 
-async fn load_gateways_from_index(url: &str, pub_keys_dir: &Path) -> anyhow::Result<Gateways> {
+/// Parse the remote gateway index, dropping an entry that does not deserialize
+/// instead of rejecting the whole index.
+///
+/// The index is shared by every node, so a single malformed entry (a gateway
+/// added without its `public_key`, say) would otherwise make every peer ignore
+/// the update. The strict whole-document parse is tried first; the per-entry
+/// fallback runs only for a document that is valid TOML with a `gateways`
+/// array. A document-level failure (not TOML, or no `gateways` array) is still
+/// an error, never swallowed into an empty list. (A hand-edited local
+/// `gateways.toml` is deliberately NOT parsed this way: see
+/// [`parse_gateways_toml`].)
+fn parse_index_tolerating_bad_entries(content: &str, source: &str) -> anyhow::Result<Gateways> {
+    let strict_error = match parse_gateways_toml(content, source) {
+        Ok(gateways) => return Ok(gateways),
+        Err(e) => e,
+    };
+    let table: toml::Table = toml::from_str(content)?;
+    let Some(toml::Value::Array(entries)) = table.get("gateways") else {
+        return Err(strict_error.into());
+    };
+    let mut gateways = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let mut single = toml::Table::new();
+        single.insert("gateways".into(), toml::Value::Array(vec![entry.clone()]));
+        let parsed = toml::to_string(&single)
+            .map_err(anyhow::Error::from)
+            .and_then(|doc| parse_gateways_toml(&doc, source).map_err(anyhow::Error::from));
+        match parsed {
+            Ok(mut one) => gateways.append(&mut one.gateways),
+            // The address (when there is one) and position identify the entry;
+            // the raw entry is not logged, so a bad one cannot flood the log.
+            Err(error) => tracing::warn!(
+                entry_index = index,
+                address = %entry
+                    .get("address")
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "<none>".to_string()),
+                error = %error,
+                "Skipping malformed gateway entry in the remote index"
+            ),
+        }
+    }
+    Ok(Gateways { gateways })
+}
+
+/// Why fetching one index gateway's key failed. The two are logged apart: a
+/// local disk problem is the operator's to fix, a bad remote key is not.
+enum IndexKeyError {
+    /// The key could not be fetched, or what was served is not a usable key.
+    Unusable(anyhow::Error),
+    /// The key was fetched and is valid but could not be stored locally.
+    LocalWrite(anyhow::Error),
+}
+
+/// A key file already in `pub_keys_dir` for this gateway that holds a valid
+/// X25519 key, from an earlier successful fetch.
+fn cached_gateway_key(gateway: &GatewayConfig, pub_keys_dir: &Path) -> Option<PathBuf> {
+    let path = pub_keys_dir.join(gateway.public_key_path.file_name()?);
+    let content = fs::read_to_string(&path).ok()?;
+    matches!(hex::decode(content.trim()), Ok(bytes) if bytes.len() == 32).then_some(path)
+}
+
+/// Fetch one index gateway's public key into `pub_keys_dir` and return the
+/// local path. The body is validated BEFORE it is written, so a bad response
+/// can never overwrite a good cached key of the same name.
+async fn fetch_index_gateway_key(
+    client: &reqwest::Client,
+    base_url: &reqwest::Url,
+    gateway: &GatewayConfig,
+    pub_keys_dir: &Path,
+) -> Result<PathBuf, IndexKeyError> {
+    use IndexKeyError::{LocalWrite, Unusable};
+    let public_key_url = base_url
+        .join(&gateway.public_key_path.to_string_lossy())
+        .map_err(|e| Unusable(e.into()))?;
+    let content = async {
+        client
+            .get(public_key_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await
+    }
+    .await
+    .map_err(|e| Unusable(e.into()))?;
+    let file_name = gateway
+        .public_key_path
+        .file_name()
+        .ok_or_else(|| Unusable(anyhow::anyhow!("Invalid public key path")))?;
+
+    // Validate the public key (hex-encoded X25519 public key, 32 bytes = 64 hex chars)
+    let text = std::str::from_utf8(&content)
+        .map_err(|_| Unusable(anyhow::anyhow!("public key is not valid UTF-8")))?
+        .trim();
+    // Legacy RSA PEM keys are not usable; the gateway needs to move to X25519.
+    if text.starts_with("-----BEGIN") {
+        return Err(Unusable(anyhow::anyhow!(
+            "legacy RSA PEM public key format; gateway needs to be updated to X25519"
+        )));
+    }
+    let key_bytes = hex::decode(text)
+        .map_err(|e| Unusable(anyhow::anyhow!("invalid public key hex encoding: {e}")))?;
+    if key_bytes.len() != 32 {
+        return Err(Unusable(anyhow::anyhow!(
+            "invalid public key length {} (expected 32)",
+            key_bytes.len()
+        )));
+    }
+
+    let local_path = pub_keys_dir.join(file_name);
+    fs::write(&local_path, &content).map_err(|e| {
+        LocalWrite(
+            anyhow::Error::new(e)
+                .context(format!("failed writing gateway pubkey to {local_path:?}")),
+        )
+    })?;
+    Ok(local_path)
+}
+
+/// What [`load_gateways_from_index`] found.
+struct IndexLoad {
+    /// Gateways whose key is usable locally.
+    gateways: Gateways,
+    /// Index entries skipped because no usable key could be obtained for them,
+    /// with the index's own key path. The caller uses these to keep a cached
+    /// entry for the same address rather than shrink the cache.
+    unusable: Vec<GatewayConfig>,
+}
+
+/// Maximum number of key fetches in flight at once. Each has its own 30 s HTTP
+/// timeout, so an index of up to this many gateways costs at most one timeout
+/// in the worst case instead of one per gateway.
+const INDEX_KEY_FETCH_CONCURRENCY: usize = 8;
+
+async fn load_gateways_from_index(url: &str, pub_keys_dir: &Path) -> anyhow::Result<IndexLoad> {
+    use futures::StreamExt;
+
     // Use an explicit timeout so the node doesn't hang indefinitely when the
     // network is unavailable (e.g., immediately after a Windows restart before
     // the network stack is ready). See #3716, #3717.
@@ -6151,71 +7287,111 @@ async fn load_gateways_from_index(url: &str, pub_keys_dir: &Path) -> anyhow::Res
     // Name the remote index, not a local file: a duplicate spelling published
     // there would otherwise have every node on the network tell its operator to
     // go edit an innocent gateways.toml, on every boot.
-    let mut gateways: Gateways = parse_gateways_toml(&response, url)?;
+    let mut gateways: Gateways = parse_index_tolerating_bad_entries(&response, url)?;
     let mut base_url = reqwest::Url::parse(url)?;
     base_url.set_path("");
-    let mut valid_gateways = Vec::new();
 
-    for gateway in &mut gateways.gateways {
-        gateway.location = None; // always ignore any location from files if set, it should be derived from IP
-        let public_key_url = base_url.join(&gateway.public_key_path.to_string_lossy())?;
-        let public_key_response = client
-            .get(public_key_url)
-            .send()
-            .await?
-            .error_for_status()?;
-        let file_name = gateway
-            .public_key_path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("Invalid public key path"))?;
-        let local_path = pub_keys_dir.join(file_name);
-        let mut public_key_file = File::create(&local_path)?;
-        let content = public_key_response.bytes().await?;
-        std::io::copy(&mut content.as_ref(), &mut public_key_file)?;
-
-        // Validate the public key (hex-encoded X25519 public key, 32 bytes = 64 hex chars)
-        // Also accept legacy RSA PEM keys temporarily for backwards compatibility
-        let mut key_file = File::open(&local_path).with_context(|| {
-            format!(
-                "failed loading gateway pubkey from {:?}",
-                gateway.public_key_path
-            )
-        })?;
-        let mut buf = String::new();
-        key_file.read_to_string(&mut buf)?;
-        let buf = buf.trim();
-
-        // Check if it's a legacy RSA PEM public key
-        if buf.starts_with("-----BEGIN") {
-            tracing::warn!(
-                public_key_path = ?gateway.public_key_path,
-                "Gateway uses legacy RSA PEM public key format. \
-                 Gateway needs to be updated to X25519 format. Skipping."
-            );
-            continue;
-        }
-
-        if let Ok(key_bytes) = hex::decode(buf) {
-            if key_bytes.len() == 32 {
-                gateway.public_key_path = local_path;
-                valid_gateways.push(gateway.clone());
-            } else {
-                tracing::warn!(
-                    public_key_path = ?gateway.public_key_path,
-                    "Invalid public key length {} (expected 32), ignoring",
-                    key_bytes.len()
-                );
+    // One gateway whose key cannot be fetched or validated (a 404 for a gateway
+    // the index lists before its key is served, a truncated body, a timeout)
+    // must not fail the whole load: every peer would then keep its stale cache,
+    // so a single bad entry would block the update for the entire network. Each
+    // entry is resolved on its own. If its fetch fails but an earlier fetch left
+    // a valid key file, that key is reused; otherwise just that entry is skipped.
+    let resolved = futures::stream::iter(std::mem::take(&mut gateways.gateways))
+        .map(|mut gateway| {
+            let (client, base_url) = (&client, &base_url);
+            async move {
+                gateway.location = None; // always ignore any location from files if set, it should be derived from IP
+                match fetch_index_gateway_key(client, base_url, &gateway, pub_keys_dir).await {
+                    Ok(local_path) => Ok((gateway, local_path)),
+                    Err(error) => {
+                        let (what, error) = match error {
+                            IndexKeyError::Unusable(e) => (
+                                "Gateway key from the remote index could not be fetched or is invalid",
+                                e,
+                            ),
+                            IndexKeyError::LocalWrite(e) => (
+                                "Could not store a fetched gateway key on the local disk",
+                                e,
+                            ),
+                        };
+                        tracing::warn!(
+                            address = ?gateway.address,
+                            public_key_path = ?gateway.public_key_path,
+                            error = %format!("{error:#}"),
+                            "{what}"
+                        );
+                        match cached_gateway_key(&gateway, pub_keys_dir) {
+                            Some(local_path) => {
+                                tracing::warn!(
+                                    address = ?gateway.address,
+                                    cached_key = ?local_path,
+                                    "Using the previously cached key for this gateway"
+                                );
+                                Ok((gateway, local_path))
+                            }
+                            None => {
+                                tracing::warn!(
+                                    address = ?gateway.address,
+                                    "Skipping gateway from the remote index: no usable key"
+                                );
+                                Err(gateway)
+                            }
+                        }
+                    }
+                }
             }
-        } else {
-            tracing::warn!(
-                public_key_path = ?gateway.public_key_path,
-                "Invalid public key hex encoding in remote gateway file, ignoring"
-            );
+        })
+        .buffered(INDEX_KEY_FETCH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+
+    let mut valid_gateways = Vec::with_capacity(resolved.len());
+    let mut unusable = Vec::new();
+    for outcome in resolved {
+        match outcome {
+            Ok((mut gateway, local_path)) => {
+                gateway.public_key_path = local_path;
+                valid_gateways.push(gateway);
+            }
+            Err(gateway) => unusable.push(gateway),
         }
     }
 
     gateways.gateways = valid_gateways;
-    Ok(gateways)
+    Ok(IndexLoad { gateways, unusable })
+}
+
+/// Keep, in the set that will replace and be saved over the local cache, the
+/// cached entry for every address the index listed but whose key was unusable
+/// this time (a transient timeout, or a key not deployed yet).
+///
+/// Without this a partial index would shrink the cache: a gateway that is fine
+/// but whose key host hiccuped once would be dropped from `gateways.toml`.
+/// Only applies when at least one index gateway was usable; if none was, the
+/// caller falls back to the cache (and the compiled-in list) as a whole.
+fn keep_cached_entries_for_unusable(
+    mut loaded: Gateways,
+    unusable: &[GatewayConfig],
+    cache: &[GatewayConfig],
+) -> Gateways {
+    if loaded.gateways.is_empty() {
+        return loaded;
+    }
+    for entry in unusable {
+        if loaded.gateways.iter().any(|g| g.address == entry.address) {
+            continue;
+        }
+        if let Some(cached) = cache.iter().find(|c| c.address == entry.address) {
+            tracing::warn!(
+                address = ?entry.address,
+                "Keeping the locally cached entry for a gateway whose key the \
+                 remote index did not provide this time"
+            );
+            loaded.gateways.push(cached.clone());
+        }
+    }
+    loaded
 }
 
 /// Test-only: build a `ConfigArgs` rooted at `dir` in the given mode, ready to
@@ -6670,6 +7846,8 @@ streaming-threshold = 65537
 ledbat-min-ssthresh = 102401
 congestion-control = "bbr"
 bbr-startup-rate = 12345678
+quic-max-paths = 7
+quic-data-percent = 7
 skip_load_from_network = true
 ws-api-address = "127.0.0.1"
 ws-api-port = 7510
@@ -6704,6 +7882,7 @@ per-user-secret-quota = 4194305
 per-user-inactive-ttl = 2592001
 inactive-user-sweep-interval = 3601
 module-cache-budget-bytes = 4294967296
+compile-isolation = "dry-run"
 enable-event-log = true
 telemetry-enabled = true
 telemetry-endpoint = "http://127.0.0.1:14318"
@@ -6831,6 +8010,8 @@ shutdown-drain-secs = 42
         assert_eq!(cfg.network_api.congestion_control, "bbr");
         assert_eq!(cfg.ws_api.per_user_op_burst, 101);
         assert_eq!(cfg.shutdown_drain_secs, 42);
+        assert_eq!(cfg.network_api.quic_max_paths.as_deref(), Some("7"));
+        assert_eq!(cfg.network_api.quic_max_paths(), 7);
     }
 
     /// THE BUG (#5124): a `config.toml` key could not be spelled the way the
@@ -6855,6 +8036,37 @@ shutdown-drain-secs = 42
         assert_seeded_values_bound(&cfg);
     }
 
+    /// An unset `transport-quic` is prefer on every platform; Windows
+    /// joined first, once its crash-loop breaker was confirmed on a real Windows
+    /// machine (#6031). The lib tests do not compile on Windows, so
+    /// `tests/quic_breaker_windows.rs` pins the Windows half through the real
+    /// binary. The default is not written into the config, so a default-off
+    /// release turns QUIC off on every node that did not set the key.
+    #[test]
+    fn quic_is_prefer_by_default_on_linux_macos_and_windows() {
+        use crate::transport::quic::QuicMode;
+        let expected = if cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
+            QuicMode::Prefer
+        } else {
+            QuicMode::Off
+        };
+        assert_eq!(QuicMode::default(), expected);
+        assert_eq!(QuicMode::from_config_value(None), expected);
+        let args = ConfigArgs::default();
+        assert_eq!(
+            args.network_api.transport_quic, None,
+            "the default is not stored"
+        );
+        assert_eq!(
+            QuicMode::from_config_value(args.network_api.transport_quic.as_deref()),
+            expected
+        );
+    }
+
     /// `transport-quic` (#5940) is read from `config.toml` in kebab-case, is
     /// absent from a file that does not set it (so a release that predates
     /// it sees nothing new), and survives a rewrite of the file even when
@@ -6865,13 +8077,22 @@ shutdown-drain-secs = 42
     fn transport_quic_round_trips_and_unknown_values_are_off() {
         let unset: Config = toml::from_str(RELEASED_CONFIG_TOML).unwrap();
         assert_eq!(unset.network_api.transport_quic, None);
-        assert!(unset.network_api.quic_settings().is_none());
+        assert_eq!(
+            unset.network_api.quic_settings().is_some(),
+            crate::transport::quic::QuicMode::default_mode().builds_endpoint(),
+            "an unset key builds an endpoint where the platform default does"
+        );
         assert!(
             !toml::to_string(&unset).unwrap().contains("transport-quic"),
             "an unset key is not written"
         );
 
-        for (value, on) in [("prefer", true), ("off", false), ("a-later-mode", false)] {
+        for (value, on) in [
+            ("shadow", true),
+            ("prefer", true),
+            ("off", false),
+            ("a-later-mode", false),
+        ] {
             let text = RELEASED_CONFIG_TOML.replacen(
                 "mode = \"network\"\n",
                 &format!("mode = \"network\"\ntransport-quic = \"{value}\"\n"),
@@ -6886,14 +8107,64 @@ shutdown-drain-secs = 42
                 on,
                 "transport-quic = {value:?}"
             );
-            if let Some(settings) = cfg.network_api.quic_settings() {
-                assert_eq!(settings.max_connections, cfg.network_api.max_connections);
-            }
             let rewritten = toml::to_string(&cfg).unwrap();
             assert!(
                 rewritten.contains(&format!("transport-quic = \"{value}\"")),
                 "written back as it was read: {rewritten}"
             );
+        }
+
+        // `quic-max-paths`: kebab-case, and any value loads (so neither a
+        // later release's value nor a typo stops the node from starting).
+        // Integers and strings round-trip as written; other values are kept
+        // as text or a placeholder. Only the parsed value is lowered or
+        // ignored.
+        assert!(
+            toml::to_string(&unset)
+                .unwrap()
+                .contains("quic-max-paths = 7")
+        );
+        let without = RELEASED_CONFIG_TOML.replacen("quic-max-paths = 7\n", "", 1);
+        assert_ne!(without, RELEASED_CONFIG_TOML, "the key was removed");
+        let without: Config = toml::from_str(&without).unwrap();
+        assert_eq!(without.network_api.quic_max_paths, None);
+        assert!(
+            !toml::to_string(&without)
+                .unwrap()
+                .contains("quic-max-paths"),
+            "an unset key is not written"
+        );
+        for (written, kept, limit, rewritten) in [
+            ("5", "5", 5, "quic-max-paths = 5"),
+            ("1000000", "1000000", 200, "quic-max-paths = 1000000"),
+            ("\"lots\"", "lots", 200, "quic-max-paths = \"lots\""),
+            ("-3", "-3", 200, "quic-max-paths = -3"),
+            ("2.5", "2.5", 200, "quic-max-paths = \"2.5\""),
+            ("true", "true", 200, "quic-max-paths = \"true\""),
+            (
+                "[1, 2]",
+                "<not a number>",
+                200,
+                "quic-max-paths = \"<not a number>\"",
+            ),
+        ] {
+            let text = RELEASED_CONFIG_TOML.replacen(
+                "quic-max-paths = 7\n",
+                &format!("quic-max-paths = {written}\n"),
+                1,
+            );
+            assert_ne!(text, RELEASED_CONFIG_TOML, "the key was replaced");
+            let cfg: Config = toml::from_str(&text)
+                .unwrap_or_else(|e| panic!("quic-max-paths = {written} must parse: {e}"));
+            assert_eq!(cfg.network_api.max_connections, 200, "premise");
+            assert_eq!(
+                cfg.network_api.quic_max_paths.as_deref(),
+                Some(kept),
+                "{written}"
+            );
+            assert_eq!(cfg.network_api.quic_max_paths(), limit, "{written}");
+            let out = toml::to_string(&cfg).unwrap();
+            assert!(out.contains(rewritten), "{written}: {out}");
         }
     }
 
@@ -7486,6 +8757,48 @@ shutdown-drain-secs = 42
         }
     }
 
+    /// The UDP-only transport keys (D-1) must keep parsing in a config file
+    /// after the legacy UDP transport is removed, where they are accepted and
+    /// ignored. Parse each one, in every spelling, and check it is reported as
+    /// in use. When a key is removed from `NetworkApiConfig` instead of
+    /// ignored, this fails to parse and the rollback case it guards breaks.
+    #[test]
+    fn udp_only_transport_keys_still_parse_and_are_reported() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "min_bandwidth_per_connection",
+                "2000000",
+                "min-bandwidth-per-connection",
+            ),
+            (
+                "min-bandwidth-per-connection",
+                "2000000",
+                "min-bandwidth-per-connection",
+            ),
+            ("streaming-threshold", "131072", "streaming-threshold"),
+            ("ledbat-min-ssthresh", "204800", "ledbat-min-ssthresh"),
+            ("congestion-control", "\"bbr\"", "congestion-control"),
+            ("bbr-startup-rate", "5000000", "bbr-startup-rate"),
+        ];
+        for (key, value, reported) in cases {
+            let cfg: NetworkApiConfig = toml::from_str(&format!("{key} = {value}\n"))
+                .unwrap_or_else(|e| panic!("`{key}` no longer parses in config.toml: {e}"));
+            assert_eq!(
+                cfg.udp_only_settings_in_use(),
+                vec![*reported],
+                "`{key}` set to {value} must be reported, and nothing else"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_only_settings_report_nothing_at_their_defaults() {
+        let cfg: NetworkApiConfig = toml::from_str("").unwrap();
+        assert!(cfg.udp_only_settings_in_use().is_empty());
+        let cfg: NetworkApiConfig = toml::from_str("congestion-control = \"FixedRate\"").unwrap();
+        assert!(cfg.udp_only_settings_in_use().is_empty());
+    }
+
     /// [`CONFIG_KEY_SPELLINGS`] drives the duplicate-spelling normalization,
     /// and the `#[serde(alias = ...)]` attributes drive what deserializes.
     /// They are two hand-maintained lists of the same fact, so pin that every
@@ -7780,7 +9093,9 @@ shutdown-drain-secs = 42
         }
     }
 
-    /// ...and the remote-index call site must actually PASS its URL.
+    /// ...and the remote-index call site must actually PASS its URL (through
+    /// `parse_index_tolerating_bad_entries`, which hands it on to
+    /// `parse_gateways_toml`).
     ///
     /// The message-formatting test above pins what `redundant_key_spellings`
     /// produces; this pins the one line that decides which source it is told
@@ -7794,7 +9109,7 @@ shutdown-drain-secs = 42
         let source = include_str!("config.rs");
         // Assembled at runtime: spelled out as a literal, the needle would
         // appear in this test's own text and match itself. (It did.)
-        let needle = format!("parse_gateways_toml(&response, {})", "url");
+        let needle = format!("parse_index_tolerating_bad_entries(&response, {})", "url");
         assert!(
             source.contains(&needle),
             "load_gateways_from_index must pass the index URL as the source \
@@ -7815,6 +9130,37 @@ shutdown-drain-secs = 42
             err.contains("line") && err.contains("column"),
             "an unambiguous file must take the span-preserving parse; got: {err}"
         );
+    }
+
+    /// The `native` mark defaults to off, is written only when set, and
+    /// survives the cache round trip.
+    #[test]
+    fn gateways_toml_native_mark_defaults_off_and_round_trips() {
+        // The published index today: no mark, so no gateway is native.
+        let today = "[[gateways]]\npublic_key = \"keys/public.nova.gw.pem\"\n\
+                     \n[gateways.address]\nhostname = \"nova.locut.us:31337\"\n";
+        let gateways = parse_gateways_toml(today, "gateways.toml").unwrap();
+        assert!(!gateways.gateways[0].native);
+        // An unmarked gateway is written as before: no `native` key, so a
+        // cache this release writes is the cache the last one wrote.
+        let written = toml::to_string(&gateways).unwrap();
+        assert!(!written.contains("native"), "{written}");
+
+        let marked = "[[gateways]]\npublic_key = \"keys/public.nova.gw.pem\"\nnative = true\n\
+                      \n[gateways.address]\nhostname = \"nova.locut.us:31337\"\n";
+        let gateways = parse_gateways_toml(marked, "gateways.toml").unwrap();
+        assert!(gateways.gateways[0].native);
+        let reread =
+            parse_gateways_toml(&toml::to_string(&gateways).unwrap(), "gateways.toml").unwrap();
+        assert!(reread.gateways[0].native, "the cache keeps the mark");
+
+        // A release before this field reads a marked index as it reads any
+        // key it does not know: ignored. Shown here with a key this release
+        // does not know.
+        let later = "[[gateways]]\npublic_key = \"keys/public.nova.gw.pem\"\nnot_yet_a_key = 3\n\
+                     \n[gateways.address]\nhostname = \"nova.locut.us:31337\"\n";
+        let gateways = parse_gateways_toml(later, "gateways.toml").unwrap();
+        assert_eq!(gateways.gateways.len(), 1);
     }
 
     /// `host_address` is `gateways.toml`'s OTHER key with this history — the
@@ -8613,6 +9959,39 @@ shutdown-drain-secs = 42
         }
     }
 
+    /// `--quic-ignore-crash-breaker` works as a bare flag and with an explicit
+    /// value. Only command-line forms, which clap prefers over the
+    /// environment, so the test does not depend on or change the environment;
+    /// the environment forms (including `1` and `0`) are tested in child
+    /// processes by the binary's
+    /// `quic_ignore_crash_breaker_prefers_the_command_line_over_the_environment`.
+    #[test]
+    fn quic_ignore_crash_breaker_accepts_a_bare_flag_and_a_value() {
+        use clap::Parser;
+        let parse = |argv: &[&str]| {
+            ConfigArgs::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"))
+                .network_api
+                .quic_ignore_crash_breaker
+        };
+        assert_eq!(
+            parse(&["freenet", "--quic-ignore-crash-breaker"]),
+            Some(true)
+        );
+        for (value, expected) in [
+            ("true", true),
+            ("false", false),
+            ("1", true),
+            ("off", false),
+        ] {
+            assert_eq!(
+                parse(&["freenet", &format!("--quic-ignore-crash-breaker={value}")]),
+                Some(expected),
+                "{value}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn max_hosting_storage_explicit_value_round_trips() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -9110,7 +10489,7 @@ shutdown-drain-secs = 42
     /// command line wins over the file.
     #[tokio::test]
     async fn transport_quic_survives_a_bare_build_and_cli_overrides_it() {
-        for value in ["prefer", "off", "a-later-mode"] {
+        for value in ["shadow", "prefer", "off", "a-later-mode"] {
             let temp_dir = tempfile::tempdir().unwrap();
             let mut first = local_args(temp_dir.path());
             first.network_api.transport_quic = Some(value.to_string());
@@ -9134,6 +10513,413 @@ shutdown-drain-secs = 42
             );
             assert_eq!(cfg.network_api.quic_settings().is_some(), other == "prefer");
         }
+    }
+
+    /// `quic-data-percent` (#5940) survives a bare restart as written, and only
+    /// a whole number from 0 to 100 reads as a share: anything else reads as
+    /// unset, so the release's share applies.
+    #[tokio::test]
+    async fn quic_data_percent_survives_a_bare_build_and_unknown_values_read_as_unset() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cfg = local_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(cfg.network_api.quic_data_percent, None);
+        assert_eq!(cfg.network_api.quic_data_percent(), None);
+
+        for (value, percent) in [
+            ("0", Some(0)),
+            ("5", Some(5)),
+            (" 25 ", Some(25)),
+            ("100", Some(100)),
+            ("101", None),
+            ("-1", None),
+            ("lots", None),
+            ("", None),
+        ] {
+            let mut first = local_args(temp_dir.path());
+            first.network_api.quic_data_percent = Some(value.to_string());
+            first.build().await.unwrap();
+            let cfg = local_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(
+                // A whole number is written back as an integer, without spaces.
+                cfg.network_api.quic_data_percent.as_deref().map(str::trim),
+                Some(value.trim()),
+                "bare build"
+            );
+            assert_eq!(cfg.network_api.quic_data_percent(), percent, "{value:?}");
+        }
+    }
+
+    /// The connection limit while the node may carry QUIC data: the default
+    /// and any larger setting are lowered to the QUIC connection cap, a
+    /// smaller setting is kept, and min-number-of-connections is a floor.
+    /// Without data the configured limit always stands.
+    #[test]
+    fn the_connection_limit_is_lowered_for_quic_memory_only_with_data() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        let at = |max, min, data, memory| connection_limit_for(max, min, data, memory);
+        // The regular-peer default (64) at each host size, with data.
+        for (memory, max) in [
+            (GIB, 48),
+            (2 * GIB, DEFAULT_MAX_CONNECTIONS),
+            (4 * GIB, DEFAULT_MAX_CONNECTIONS),
+            (8 * GIB, DEFAULT_MAX_CONNECTIONS),
+            (7_600 * 1024 * 1024, DEFAULT_MAX_CONNECTIONS),
+        ] {
+            let limit = at(
+                DEFAULT_MAX_CONNECTIONS,
+                DEFAULT_MIN_CONNECTIONS,
+                true,
+                memory,
+            );
+            assert_eq!(limit.max, max, "{memory}");
+            assert_eq!(
+                limit.lowered_from,
+                (max < DEFAULT_MAX_CONNECTIONS).then_some(DEFAULT_MAX_CONNECTIONS)
+            );
+        }
+        // The gateway default (200) at each host size, with data.
+        for (memory, max) in [
+            (GIB, 48),
+            (2 * GIB, 80),
+            (4 * GIB, 161),
+            (8 * GIB, DEFAULT_GATEWAY_MAX_CONNECTIONS),
+            (7_600 * 1024 * 1024, DEFAULT_GATEWAY_MAX_CONNECTIONS),
+        ] {
+            let limit = at(
+                DEFAULT_GATEWAY_MAX_CONNECTIONS,
+                DEFAULT_MIN_CONNECTIONS,
+                true,
+                memory,
+            );
+            assert_eq!(limit.max, max, "gateway {memory}");
+            assert_eq!(
+                limit.lowered_from,
+                (max < DEFAULT_GATEWAY_MAX_CONNECTIONS).then_some(DEFAULT_GATEWAY_MAX_CONNECTIONS)
+            );
+        }
+        // Without data nothing is lowered.
+        assert_eq!(at(200, 25, false, GIB).max, 200);
+        assert_eq!(at(200, 25, false, GIB).lowered_from, None);
+        // A setting below the cap is kept; one above it is lowered.
+        assert_eq!(at(30, 25, true, GIB).max, 30);
+        assert_eq!(at(1000, 25, true, 8 * GIB).max, 323);
+        assert_eq!(at(1000, 25, true, 8 * GIB).lowered_from, Some(1000));
+        // min-number-of-connections is a floor, on a small host or set high.
+        assert_eq!(at(200, 25, true, GIB / 2).max, 25);
+        assert_eq!(at(200, 60, true, GIB).max, 60);
+        assert_eq!(at(200, 60, true, GIB).lowered_from, Some(200));
+        // A floor above the setting does not raise it.
+        assert_eq!(at(20, 25, true, GIB / 2).max, 20);
+        // Above the cap with nothing lowered (max = min = 60 at 1 GiB, cap 48):
+        // still reported, so it is warned about.
+        let held = at(60, 60, true, GIB);
+        assert_eq!(
+            (held.max, held.lowered_from, held.cap),
+            (60, None, Some(48))
+        );
+        assert!(held.above_cap());
+        assert!(!at(200, 25, true, GIB).above_cap(), "lowered to the cap");
+        assert!(!at(200, 25, false, GIB).above_cap(), "no cap without data");
+        assert_eq!(at(200, 25, false, GIB).cap, None);
+    }
+
+    /// The node's limit follows its data share: `prefer` with a share above 0
+    /// lowers it on a 1 GiB host; a share of 0, `shadow`, or an off endpoint
+    /// keeps `DEFAULT_MAX_CONNECTIONS` (64). `prefer` with no `quic-data-percent` takes the release's
+    /// share: lowered once the release sets a ramp start. `quic-max-paths`
+    /// follows the limit.
+    #[tokio::test]
+    async fn the_node_lowers_its_connection_limit_only_when_it_may_carry_quic_data() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = local_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(cfg.network_api.max_connections, DEFAULT_MAX_CONNECTIONS);
+        for (mode, percent, lowered) in [
+            ("prefer", Some("5"), true),
+            ("prefer", Some("100"), true),
+            ("prefer", Some("0"), false),
+            (
+                "prefer",
+                None,
+                crate::transport::quic::upgrade::policy::RAMP_START_IS_SET,
+            ),
+            ("shadow", Some("5"), false),
+            ("off", Some("5"), false),
+        ] {
+            cfg.network_api.transport_quic = Some(mode.to_string());
+            cfg.network_api.quic_data_percent = percent.map(str::to_string);
+            cfg.network_api.quic_max_paths = None;
+            let limit = cfg.network_api.connection_limit_with_memory(GIB);
+            let expected = if lowered { 48 } else { DEFAULT_MAX_CONNECTIONS };
+            assert_eq!(limit.max, expected, "{mode} {percent:?}");
+            assert_eq!(
+                cfg.network_api.max_connections, DEFAULT_MAX_CONNECTIONS,
+                "the configured value is kept"
+            );
+        }
+        // quic-max-paths 0 turns QUIC paths off: nothing is lowered.
+        cfg.network_api.transport_quic = Some("prefer".to_string());
+        cfg.network_api.quic_data_percent = Some("5".to_string());
+        cfg.network_api.quic_max_paths = Some("0".to_string());
+        assert_eq!(
+            cfg.network_api.connection_limit_with_memory(GIB).max,
+            DEFAULT_MAX_CONNECTIONS
+        );
+        cfg.network_api.quic_max_paths = Some("10".to_string());
+        assert_eq!(cfg.network_api.connection_limit_with_memory(GIB).max, 48);
+    }
+
+    /// The node runs with the lowered limit, and `quic-max-paths` follows it:
+    /// with data on, a setting far above any host's cap is lowered in the
+    /// `NodeConfig` the ring is built from, and the path limit with it.
+    #[tokio::test]
+    async fn the_node_config_and_quic_max_paths_take_the_lowered_limit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut args = local_args(temp_dir.path());
+        args.network_api.max_connections = Some(1_000_000);
+        args.network_api.transport_quic = Some("prefer".to_string());
+        args.network_api.quic_data_percent = Some("5".to_string());
+        let cfg = args.build().await.unwrap();
+        let limit = cfg.network_api.connection_limit();
+        assert!(limit.max < 1_000_000, "{limit:?}");
+        assert_eq!(cfg.network_api.quic_max_paths(), limit.max);
+        let node = NodeConfig::new(cfg.clone()).await.unwrap();
+        assert_eq!(node.max_number_conn, Some(limit.max));
+        // Without data the configured value stands.
+        let mut off = cfg;
+        off.network_api.quic_data_percent = Some("0".to_string());
+        assert_eq!(off.network_api.connection_limit().max, 1_000_000);
+        assert_eq!(off.network_api.quic_max_paths(), 1_000_000);
+    }
+
+    /// Upgrading non-gateway peers whose `config.toml` saved the legacy `200`
+    /// default migrate down to `DEFAULT_MAX_CONNECTIONS` (64), while explicit
+    /// CLI overrides and custom non-200 values are preserved. Gateways default
+    /// to `DEFAULT_GATEWAY_MAX_CONNECTIONS` (200) and keep `200` across reloads.
+    #[tokio::test]
+    async fn max_connections_sentinel_migration_and_gateway_default() {
+        // 1. Fresh non-gateway peer defaults to 64.
+        let peer_dir = tempfile::tempdir().unwrap();
+        let fresh_peer = local_args(peer_dir.path()).build().await.unwrap();
+        assert_eq!(
+            fresh_peer.network_api.max_connections,
+            DEFAULT_MAX_CONNECTIONS
+        );
+        assert_eq!(DEFAULT_MAX_CONNECTIONS, 64);
+
+        // 2. Non-gateway peer with persisted legacy `200` migrates to 64 on bare restart.
+        let mut legacy = local_args(peer_dir.path());
+        legacy.network_api.max_connections = Some(LEGACY_DEFAULT_MAX_CONNECTIONS);
+        let built_legacy = legacy.build().await.unwrap();
+        assert_eq!(
+            built_legacy.network_api.max_connections, LEGACY_DEFAULT_MAX_CONNECTIONS,
+            "explicit CLI/env override of 200 must be honored"
+        );
+        let migrated = local_args(peer_dir.path()).build().await.unwrap();
+        assert_eq!(
+            migrated.network_api.max_connections, DEFAULT_MAX_CONNECTIONS,
+            "persisted legacy 200 must migrate to 64 on bare restart for non-gateway peers"
+        );
+
+        // 3. Non-gateway peer with custom non-200 setting (e.g. 120) preserves it.
+        let mut custom = local_args(peer_dir.path());
+        custom.network_api.max_connections = Some(120);
+        custom.build().await.unwrap();
+        let reloaded_custom = local_args(peer_dir.path()).build().await.unwrap();
+        assert_eq!(reloaded_custom.network_api.max_connections, 120);
+
+        // 4. Fresh gateway defaults to 200 and keeps 200 across bare restarts.
+        let gw_dir = tempfile::tempdir().unwrap();
+        let mut gw_args = local_args(gw_dir.path());
+        gw_args.network_api.is_gateway = true;
+        gw_args.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        gw_args.network_api.public_port = Some(31337);
+        let fresh_gw = gw_args.build().await.unwrap();
+        assert_eq!(
+            fresh_gw.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+        assert_eq!(DEFAULT_GATEWAY_MAX_CONNECTIONS, 200);
+        let reloaded_gw = local_args(gw_dir.path()).build().await.unwrap();
+        assert!(reloaded_gw.is_gateway);
+        assert_eq!(
+            reloaded_gw.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+
+        // 5. Gateway config.toml omitting `max-number-of-connections` gets 200
+        //    (even though serde's field default is 64).
+        let min_gw_dir = tempfile::tempdir().unwrap();
+        let saved_gw_toml = std::fs::read_to_string(gw_dir.path().join("config.toml")).unwrap();
+        let stripped_toml: String = saved_gw_toml
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(
+            stripped_toml, saved_gw_toml,
+            "saved gateway config.toml must contain max-number-of-connections"
+        );
+        std::fs::write(min_gw_dir.path().join("config.toml"), stripped_toml).unwrap();
+        let min_gw = local_args(min_gw_dir.path()).build().await.unwrap();
+        assert!(min_gw.is_gateway);
+        assert_eq!(
+            min_gw.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+
+        // 6. Explicit CLI `--max-number-of-connections 64` on a gateway is honored
+        //    AND persists across a subsequent bare restart (not overwritten to 200).
+        let mut cli_gw = local_args(gw_dir.path());
+        cli_gw.network_api.is_gateway = true;
+        cli_gw.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        cli_gw.network_api.public_port = Some(31337);
+        cli_gw.network_api.max_connections = Some(64);
+        let built_cli_gw = cli_gw.build().await.unwrap();
+        assert_eq!(built_cli_gw.network_api.max_connections, 64);
+        let restarted_cli_gw = local_args(gw_dir.path()).build().await.unwrap();
+        assert!(restarted_cli_gw.is_gateway);
+        assert_eq!(
+            restarted_cli_gw.network_api.max_connections, 64,
+            "explicit max-number-of-connections = 64 on a gateway must survive bare restart"
+        );
+
+        // 7. High `min_connections > 64` never inverts `min_connections > max_connections`
+        //    on either fresh start or legacy `200` migration.
+        let high_min_dir = tempfile::tempdir().unwrap();
+        let mut high_min_legacy = local_args(high_min_dir.path());
+        high_min_legacy.network_api.min_connections = Some(80);
+        high_min_legacy.network_api.max_connections = Some(LEGACY_DEFAULT_MAX_CONNECTIONS);
+        let built_high_min = high_min_legacy.build().await.unwrap();
+        assert_eq!(built_high_min.network_api.min_connections, 80);
+        assert_eq!(built_high_min.network_api.max_connections, 200);
+        let restarted_high_min = local_args(high_min_dir.path()).build().await.unwrap();
+        assert_eq!(restarted_high_min.network_api.min_connections, 80);
+        assert_eq!(
+            restarted_high_min.network_api.max_connections, 200,
+            "legacy 200 must not migrate below min_connections = 80"
+        );
+
+        let fresh_high_min_dir = tempfile::tempdir().unwrap();
+        let mut fresh_high_min = local_args(fresh_high_min_dir.path());
+        fresh_high_min.network_api.min_connections = Some(80);
+        let built_fresh_high_min = fresh_high_min.build().await.unwrap();
+        assert_eq!(built_fresh_high_min.network_api.min_connections, 80);
+        assert_eq!(
+            built_fresh_high_min.network_api.max_connections, 80,
+            "default max_connections must clamp up to min_connections"
+        );
+
+        // 8. Minimal non-gateway config.toml omitting `max-number-of-connections`
+        //    with `min-number-of-connections = 80` must clamp up to 80 (never 64).
+        let omitted_high_min_dir = tempfile::tempdir().unwrap();
+        let saved_high_min =
+            std::fs::read_to_string(fresh_high_min_dir.path().join("config.toml")).unwrap();
+        let stripped_high_min: String = saved_high_min
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(
+            omitted_high_min_dir.path().join("config.toml"),
+            stripped_high_min,
+        )
+        .unwrap();
+        let omitted_high_min = local_args(omitted_high_min_dir.path())
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(omitted_high_min.network_api.min_connections, 80);
+        assert_eq!(
+            omitted_high_min.network_api.max_connections, 80,
+            "omitted max-number-of-connections must clamp up to min_connections = 80"
+        );
+
+        // 9. Peer-to-gateway promotion via `--is-gateway`: persisted peer default
+        //    (64) promotes to 200, while explicit CLI `--max-number-of-connections 64`
+        //    stays 64.
+        let promo_dir = tempfile::tempdir().unwrap();
+        let promo_peer = local_args(promo_dir.path()).build().await.unwrap();
+        assert_eq!(promo_peer.network_api.max_connections, 64);
+        let mut promo_gw = local_args(promo_dir.path());
+        promo_gw.network_api.is_gateway = true;
+        promo_gw.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)));
+        promo_gw.network_api.public_port = Some(31337);
+        let promoted = promo_gw.build().await.unwrap();
+        assert_eq!(
+            promoted.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+
+        let promo_cli_dir = tempfile::tempdir().unwrap();
+        let _ = local_args(promo_cli_dir.path()).build().await.unwrap();
+        let mut promo_cli_gw = local_args(promo_cli_dir.path());
+        promo_cli_gw.network_api.is_gateway = true;
+        promo_cli_gw.network_api.public_address = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)));
+        promo_cli_gw.network_api.public_port = Some(31337);
+        promo_cli_gw.network_api.max_connections = Some(64);
+        let promoted_cli = promo_cli_gw.build().await.unwrap();
+        assert_eq!(promoted_cli.network_api.max_connections, 64);
+    }
+
+    /// `quic-max-paths` (#5940) survives a bare restart, an unparsable value
+    /// included (it reads as the default and does not stop the build), a
+    /// value on the command line wins over the file, and unset reads as
+    /// `max-number-of-connections`.
+    #[tokio::test]
+    async fn quic_max_paths_survives_a_bare_build_and_defaults_to_max_connections() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cfg = local_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(cfg.network_api.quic_max_paths, None);
+        let max_connections = cfg.network_api.max_connections;
+        assert_eq!(cfg.network_api.quic_max_paths(), max_connections);
+
+        for (value, limit) in [("3", 3), ("lots", max_connections)] {
+            let mut first = local_args(temp_dir.path());
+            first.network_api.quic_max_paths = Some(value.to_string());
+            first.build().await.unwrap();
+            let cfg = local_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(
+                cfg.network_api.quic_max_paths.as_deref(),
+                Some(value),
+                "bare build"
+            );
+            assert_eq!(cfg.network_api.quic_max_paths(), limit, "{value}");
+        }
+
+        let mut cli = local_args(temp_dir.path());
+        cli.network_api.quic_max_paths = Some("0".to_string());
+        let cfg = cli.build().await.unwrap();
+        assert_eq!(
+            cfg.network_api.quic_max_paths(),
+            0,
+            "the command line overrides the file"
+        );
+    }
+
+    /// `--quic-max-paths` takes a value in either form, accepts one that is
+    /// not a number (it is ignored later, with a warning, rather than
+    /// refused here), and `--transport-quic shadow` parses. The environment
+    /// is not touched: `FREENET_QUIC_MAX_PATHS` and `FREENET_TRANSPORT_QUIC`
+    /// go through the same parser as the flags.
+    #[test]
+    fn quic_flags_parse_from_the_command_line() {
+        use clap::Parser as _;
+        for (argv, max_paths) in [
+            (&["freenet", "--quic-max-paths", "5"][..], "5"),
+            (&["freenet", "--quic-max-paths=5"][..], "5"),
+            (&["freenet", "--quic-max-paths", "lots"][..], "lots"),
+        ] {
+            let args = ConfigArgs::try_parse_from(argv).expect("parses");
+            assert_eq!(
+                args.network_api.quic_max_paths.as_deref(),
+                Some(max_paths),
+                "{argv:?}"
+            );
+        }
+        let args =
+            ConfigArgs::try_parse_from(["freenet", "--transport-quic", "shadow"]).expect("parses");
+        assert_eq!(args.network_api.transport_quic.as_deref(), Some("shadow"));
     }
 
     #[tokio::test]
@@ -9256,6 +11042,7 @@ shutdown-drain-secs = 42
                 },
                 public_key_path: PathBuf::from("/dev/null"),
                 location: None,
+                native: false,
             }
         }
 
@@ -9274,6 +11061,171 @@ shutdown-drain-secs = 42
         // Remote is a superset / identical → nothing is dropped → no warning.
         assert!(gateways_dropped_by_remote_replace(&local, &local).is_empty());
         assert!(gateways_dropped_by_remote_replace(&[], &remote).is_empty());
+    }
+
+    /// `transport_bandwidth_limit` is what a node hands its transport (#6047):
+    /// ignored under a non-zero `total-bandwidth-limit` (a total of 0 is unset
+    /// and builds no global pool), 0 means unset, and a value below the floor
+    /// is raised to it.
+    #[tokio::test]
+    async fn transport_bandwidth_limit_sanitizes_the_configured_limit() {
+        use crate::transport::peer_connection::MIN_BANDWIDTH_LIMIT;
+        // The library default leaves the limit unset, as the CLI does: a value
+        // here would silently cap callers that pick a faster controller.
+        assert_eq!(ConfigArgs::default().network_api.bandwidth_limit, None);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut api = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .unwrap()
+            .network_api;
+        let cases = [
+            (None, None, None),
+            (Some(500_000), None, Some(500_000)),
+            (Some(0), None, None),
+            (Some(1_000), None, Some(MIN_BANDWIDTH_LIMIT)),
+            (Some(500_000), Some(10_000_000), None),
+            // A total of 0 is unset, so the per-connection limit applies.
+            (Some(500_000), Some(0), Some(500_000)),
+        ];
+        for (bandwidth_limit, total_bandwidth_limit, expected) in cases {
+            api.bandwidth_limit = bandwidth_limit;
+            api.total_bandwidth_limit = total_bandwidth_limit;
+            assert_eq!(
+                api.transport_bandwidth_limit(),
+                expected,
+                "bandwidth_limit {bandwidth_limit:?}, total {total_bandwidth_limit:?}"
+            );
+        }
+    }
+
+    /// `total-bandwidth-limit = 0` is no cap, on the path the node builds its
+    /// transport from: no global pool, so UDP paces at the controller's rate
+    /// and QUIC gets no pacer and no window cap, and a `bandwidth-limit` beside
+    /// it paces both transports alike. A non-zero total paces both at the
+    /// connection's share. Both transports read the same two values
+    /// (`global_bandwidth_manager`, `transport_bandwidth_limit`), so they
+    /// cannot differ.
+    #[tokio::test]
+    async fn a_total_of_zero_paces_neither_transport() {
+        use crate::transport::peer_connection::paced_rate;
+        use crate::transport::quic::config::QuicRateLimit;
+        const CC: usize = 1_250_000;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut api = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .unwrap()
+            .network_api;
+        // (bandwidth-limit, total, a pool, the rate both transports pace at)
+        let cases = [
+            (None, Some(0), false, None),
+            (Some(500_000), Some(0), false, Some(500_000)),
+            (None, Some(800_000), true, Some(800_000)),
+            (Some(500_000), Some(800_000), true, Some(800_000)),
+        ];
+        for (bandwidth_limit, total, pool, expected) in cases {
+            api.bandwidth_limit = bandwidth_limit;
+            api.total_bandwidth_limit = total;
+            api.min_bandwidth_per_connection = Some(1_000);
+            let manager = api.global_bandwidth_manager();
+            let limit = api.transport_bandwidth_limit();
+            let udp = paced_rate(
+                CC,
+                manager.as_ref().map(|m| m.current_per_connection_rate()),
+                limit,
+            );
+            let quic = QuicRateLimit::new(limit, manager.clone()).rate();
+            let case = format!("bandwidth-limit {bandwidth_limit:?}, total {total:?}");
+            assert_eq!(manager.is_some(), pool, "{case}");
+            assert_eq!(udp, expected.unwrap_or(CC), "UDP: {case}");
+            assert_eq!(quic, expected.map(|rate| rate as u64), "QUIC: {case}");
+        }
+    }
+
+    /// A total of 0 warns that it is no limit, and nothing else does: an unset
+    /// total and a non-zero one say nothing. The node calls the warning where
+    /// it builds its transport (pinned below).
+    #[tokio::test]
+    async fn a_total_of_zero_warns_that_it_is_no_limit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut api = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .unwrap()
+            .network_api;
+        for (total, warns) in [(Some(0), true), (None, false), (Some(800_000), false)] {
+            api.total_bandwidth_limit = total;
+            let (logs, guard) = crate::util::test_log_capture::install();
+            api.warn_if_total_bandwidth_limit_is_zero();
+            drop(guard);
+            let captured = logs.lock().unwrap().clone();
+            let warned = captured
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains("total-bandwidth-limit is 0"));
+            assert_eq!(warned, warns, "total {total:?}; captured: {captured:?}");
+        }
+        let source = include_str!("node/network_bridge/p2p_protoc.rs");
+        let at = source
+            .find("Ok(P2pConnManager {")
+            .expect("P2pConnManager::build constructs the manager");
+        let start = source
+            .find("    pub async fn build(")
+            .expect("P2pConnManager::build");
+        assert!(start < at, "the literal is inside build");
+        let build = &source[start..at];
+        // Whitespace stripped, so a rustfmt reflow cannot disarm it.
+        let compact: String = build.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("config.config.network_api.warn_if_total_bandwidth_limit_is_zero();"),
+            "P2pConnManager::build must call the warning"
+        );
+    }
+
+    /// The node builds its global pool from `global_bandwidth_manager`, which
+    /// reads a total of 0 as unset. A cross-file scrape of the field in
+    /// `P2pConnManager::build`, as the `bandwidth_limit` pin below.
+    #[test]
+    fn p2p_conn_manager_builds_the_pool_from_the_effective_total() {
+        let source = include_str!("node/network_bridge/p2p_protoc.rs");
+        let at = source
+            .find("Ok(P2pConnManager {")
+            .expect("P2pConnManager::build constructs the manager");
+        let literal = &source[at..];
+        let literal = &literal[..literal.find("\n        })").expect("end of the literal")];
+        let field = literal
+            .split("global_bandwidth: config")
+            .nth(1)
+            .expect("the manager's global_bandwidth field");
+        let compact: String = field.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.starts_with(".config.network_api.global_bandwidth_manager()"),
+            "the pool must come from global_bandwidth_manager: {}",
+            &compact[..compact.len().min(80)]
+        );
+    }
+
+    /// The node hands its transport the sanitised limit, not the raw config
+    /// value (#6047). A cross-file scrape scoped to the `bandwidth_limit` field
+    /// of the `P2pConnManager` built in `P2pConnManager::build`, so it cannot
+    /// be satisfied by this test's own text or by another use of the name.
+    #[test]
+    fn p2p_conn_manager_takes_the_sanitised_bandwidth_limit() {
+        let source = include_str!("node/network_bridge/p2p_protoc.rs");
+        let at = source
+            .find("Ok(P2pConnManager {")
+            .expect("P2pConnManager::build constructs the manager");
+        let literal = &source[at..];
+        let literal = &literal[..literal.find("\n        })").expect("end of the literal")];
+        let field = literal
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("bandwidth_limit:"))
+            .expect("the manager's bandwidth_limit field");
+        assert_eq!(
+            field, "bandwidth_limit: config.config.network_api.transport_bandwidth_limit(),",
+            "the transport must get the sanitised per-connection limit"
+        );
     }
 
     /// A `ConfigArgs` mirroring a real bare `freenet network` parse: every
@@ -9303,6 +11255,7 @@ shutdown-drain-secs = 42
             per_user_inactive_ttl_secs: None,
             inactive_user_sweep_interval_secs: None,
             module_cache_budget_bytes: None,
+            compile_isolation: None,
             enable_event_log: None,
             shutdown_drain_secs: None,
             disable_auto_update: false,
@@ -9407,6 +11360,9 @@ shutdown-drain-secs = 42
                 congestion_control: "bbr".to_string(),
                 bbr_startup_rate: Some(5_000),
                 transport_quic: Some("prefer".to_string()),
+                quic_max_paths: Some("17".to_string()),
+                quic_data_percent: Some("35".to_string()),
+                quic_ignore_crash_breaker: true,
                 skip_load_from_network: true,
                 // serde-skip: a per-boot migration record, never persisted.
                 dropped_persisted_loopback: None,
@@ -9457,6 +11413,7 @@ shutdown-drain-secs = 42
             per_user_inactive_ttl_secs: 1_234_567,
             inactive_user_sweep_interval_secs: 7_200,
             module_cache_budget_bytes: 987_654_321,
+            compile_isolation: CompileIsolationMode::DryRun,
             // Non-default on purpose: the seed is Local mode, where the #4968
             // default is ON, so `Some(false)` fails this test if the merge
             // drops the field (it would come back as `None`).
@@ -9527,6 +11484,7 @@ shutdown-drain-secs = 42
             per_user_inactive_ttl_secs,
             inactive_user_sweep_interval_secs,
             module_cache_budget_bytes,
+            compile_isolation,
             enable_event_log,
             telemetry,
             otel,
@@ -9570,6 +11528,10 @@ shutdown-drain-secs = 42
         assert_eq!(
             module_cache_budget_bytes, seed.module_cache_budget_bytes,
             "module_cache_budget_bytes"
+        );
+        assert_eq!(
+            compile_isolation, seed.compile_isolation,
+            "compile_isolation"
         );
         assert_eq!(
             enable_event_log, seed.enable_event_log,
@@ -9618,6 +11580,9 @@ shutdown-drain-secs = 42
             congestion_control,
             bbr_startup_rate,
             transport_quic,
+            quic_max_paths,
+            quic_data_percent,
+            quic_ignore_crash_breaker,
             skip_load_from_network,
             dropped_persisted_loopback: _, // serde-skip: per-boot migration record
         } = network_api;
@@ -9681,8 +11646,20 @@ shutdown-drain-secs = 42
             "bbr_startup_rate"
         );
         assert_eq!(
+            quic_ignore_crash_breaker, seed.network_api.quic_ignore_crash_breaker,
+            "quic_ignore_crash_breaker"
+        );
+        assert_eq!(
             transport_quic, seed.network_api.transport_quic,
             "transport_quic"
+        );
+        assert_eq!(
+            quic_max_paths, seed.network_api.quic_max_paths,
+            "quic_max_paths"
+        );
+        assert_eq!(
+            quic_data_percent, seed.network_api.quic_data_percent,
+            "quic_data_percent"
         );
         assert_eq!(
             skip_load_from_network, seed.network_api.skip_load_from_network,
@@ -9908,7 +11885,8 @@ shutdown-drain-secs = 42
         let pub_keys_dir = tempfile::tempdir().unwrap();
         let gateways = load_gateways_from_index(&url, pub_keys_dir.path())
             .await
-            .unwrap();
+            .unwrap()
+            .gateways;
 
         assert_eq!(gateways.gateways.len(), 1);
         assert_eq!(
@@ -9922,6 +11900,396 @@ shutdown-drain-secs = 42
         assert!(pub_keys_dir.path().join("public_key.pem").exists());
     }
 
+    /// One gateway whose key cannot be used must not poison the whole index:
+    /// the others are still loaded (and so still replace the local cache).
+    /// Before, a single 404 aborted `load_gateways_from_index`, and a newly
+    /// added gateway whose key was not served yet kept every peer on its
+    /// stale cache.
+    #[tokio::test]
+    async fn load_gateways_from_index_skips_a_bad_entry() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(all_of!(request::method("GET"), request::path("/gateways")))
+                .times(1..)
+                .respond_with(status_code(200).body(
+                    r#"
+                    [[gateways]]
+                    address = { hostname = "missing-key.example.com" }
+                    public_key = "/keys/missing.pub"
+
+                    [[gateways]]
+                    address = { hostname = "short-key.example.com" }
+                    public_key = "/keys/short.pub"
+
+                    [[gateways]]
+                    address = { hostname = "good.example.com" }
+                    public_key = "/keys/good.pub"
+
+                    [[gateways]]
+                    address = { hostname = "not-hex.example.com" }
+                    public_key = "/keys/not_hex.pub"
+
+                    [[gateways]]
+                    address = { hostname = "no-key-field.example.com" }
+
+                    [[gateways]]
+                    address = { hostname = "good-two.example.com" }
+                    public_key = "/keys/good_two.pub"
+                    "#,
+                )),
+        );
+        let good_hex = hex::encode(TransportKeypair::new().public().as_bytes());
+        let good_two_hex = hex::encode(TransportKeypair::new().public().as_bytes());
+        server.expect(
+            Expectation::matching(request::path("/keys/missing.pub"))
+                .times(1..)
+                .respond_with(status_code(404)),
+        );
+        server.expect(
+            Expectation::matching(request::path("/keys/short.pub"))
+                .times(1..)
+                .respond_with(status_code(200).body(hex::encode([1u8; 31]))),
+        );
+        server.expect(
+            Expectation::matching(request::path("/keys/good.pub"))
+                .times(1..)
+                .respond_with(status_code(200).body(good_hex.clone())),
+        );
+        server.expect(
+            Expectation::matching(request::path("/keys/not_hex.pub"))
+                .times(1..)
+                .respond_with(status_code(200).body("zz-not-hex")),
+        );
+        server.expect(
+            Expectation::matching(request::path("/keys/good_two.pub"))
+                .times(1..)
+                .respond_with(status_code(200).body(good_two_hex.clone())),
+        );
+
+        let pub_keys_dir = tempfile::tempdir().unwrap();
+        // A previously cached good key under a name that a bad key then reuses
+        // must survive: a rejected body must not overwrite it.
+        std::fs::write(pub_keys_dir.path().join("not_hex.pub"), &good_hex).unwrap();
+
+        let gateways = load_gateways_from_index(&server.url_str("/gateways"), pub_keys_dir.path())
+            .await
+            .expect("one bad entry must not fail the whole index")
+            .gateways;
+        let hosts: Vec<_> = gateways
+            .gateways
+            .iter()
+            .map(|gw| gw.address.clone())
+            .collect();
+        assert_eq!(
+            hosts,
+            vec![
+                Address::Hostname("good.example.com".to_string()),
+                // Served a bad body, but an earlier fetch left a valid key:
+                // that one is reused.
+                Address::Hostname("not-hex.example.com".to_string()),
+                Address::Hostname("good-two.example.com".to_string()),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(pub_keys_dir.path().join("not_hex.pub")).unwrap(),
+            good_hex,
+            "a rejected key body must not overwrite the cached key file"
+        );
+        // The usable keys were actually stored where the entries point.
+        for (gw, expected) in gateways
+            .gateways
+            .iter()
+            .zip([&good_hex, &good_hex, &good_two_hex])
+        {
+            assert_eq!(
+                &std::fs::read_to_string(&gw.public_key_path).unwrap(),
+                expected
+            );
+            assert_eq!(gw.public_key_path.parent().unwrap(), pub_keys_dir.path());
+        }
+        // Rejected bodies left nothing behind for the entries that had no cache.
+        for name in ["missing.pub", "short.pub"] {
+            assert!(!pub_keys_dir.path().join(name).exists(), "{name}");
+        }
+    }
+
+    /// If every entry in the index is unusable the load yields no gateways
+    /// (not an error), so `build()` falls back to the local cache and then the
+    /// compiled-in list instead of starting with nothing.
+    #[tokio::test]
+    async fn load_gateways_from_index_all_bad_yields_empty() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::path("/gateways"))
+                .times(1..)
+                .respond_with(status_code(200).body(
+                    r#"
+                    [[gateways]]
+                    address = { hostname = "a.example.com" }
+                    public_key = "/keys/a.pub"
+                    "#,
+                )),
+        );
+        server.expect(
+            Expectation::matching(request::path("/keys/a.pub"))
+                .times(1..)
+                .respond_with(status_code(404)),
+        );
+        let pub_keys_dir = tempfile::tempdir().unwrap();
+        let gateways = load_gateways_from_index(&server.url_str("/gateways"), pub_keys_dir.path())
+            .await
+            .unwrap()
+            .gateways;
+        assert!(gateways.gateways.is_empty());
+    }
+
+    fn toml_entry(host: &str, key: Option<&str>) -> String {
+        let key = key
+            .map(|k| format!("public_key = \"{k}\"\n"))
+            .unwrap_or_default();
+        format!("[[gateways]]\naddress = {{ hostname = \"{host}\" }}\n{key}\n")
+    }
+
+    /// The index parser drops a bad entry but never swallows a document-level
+    /// failure into an empty list.
+    #[test]
+    fn parse_index_tolerating_bad_entries_only_tolerates_entries() {
+        // Not TOML at all: error.
+        assert!(parse_index_tolerating_bad_entries("this is [not toml", "idx").is_err());
+        // Valid TOML without a `gateways` array: error.
+        assert!(parse_index_tolerating_bad_entries("name = \"x\"\n", "idx").is_err());
+        assert!(parse_index_tolerating_bad_entries("gateways = 5\n", "idx").is_err());
+        // Empty document: no `gateways` array, so also an error.
+        assert!(parse_index_tolerating_bad_entries("", "idx").is_err());
+
+        // A non-table entry and a keyless one among good ones are dropped.
+        let mixed = r#"
+            gateways = [
+                5,
+                { address = { hostname = "a.example.com" }, public_key = "/k/a.pub" },
+                { address = { hostname = "no-key.example.com" } },
+                { address = { hostname = "b.example.com" }, public_key = "/k/b.pub" },
+            ]
+        "#;
+        let parsed = parse_index_tolerating_bad_entries(mixed, "idx").unwrap();
+        assert_eq!(
+            parsed
+                .gateways
+                .iter()
+                .map(|g| g.address.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Address::Hostname("a.example.com".to_string()),
+                Address::Hostname("b.example.com".to_string()),
+            ]
+        );
+
+        // A fully valid index takes the strict path unchanged.
+        let ok = format!(
+            "{}{}",
+            toml_entry("a.example.com", Some("/k/a.pub")),
+            toml_entry("b.example.com", Some("/k/b.pub"))
+        );
+        assert_eq!(
+            parse_index_tolerating_bad_entries(&ok, "idx")
+                .unwrap()
+                .gateways
+                .len(),
+            2
+        );
+        // Every entry bad: Ok(empty), the caller falls back to the cache.
+        let none = toml_entry("a.example.com", None);
+        assert!(
+            parse_index_tolerating_bad_entries(&none, "idx")
+                .unwrap()
+                .gateways
+                .is_empty()
+        );
+    }
+
+    /// A partial index (a key that 404s or timed out this time) must not shrink
+    /// the cache: build keeps the previously fetched key, and the saved
+    /// `gateways.toml` still lists the gateway. A brand-new gateway whose key is
+    /// not served yet is simply not added.
+    #[tokio::test]
+    async fn a_partial_index_does_not_shrink_the_gateway_cache() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_dir = temp_dir.path();
+        let args = || ConfigArgs {
+            mode: Some(OperationMode::Network),
+            config_paths: ConfigPathsArgs {
+                config_dir: Some(config_dir.to_path_buf()),
+                data_dir: Some(config_dir.to_path_buf()),
+                log_dir: Some(config_dir.to_path_buf()),
+            },
+            // Not `ConfigArgs::default()`'s network_api: that one sets
+            // skip_load_from_network, which would skip the index entirely.
+            network_api: NetworkArgs::default(),
+            ..Default::default()
+        };
+        let index_doc = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| toml_entry(&format!("{n}.example.com"), Some(&format!("/k/{n}.pub"))))
+            .collect::<String>();
+        let keys: Vec<String> = (0..3)
+            .map(|_| hex::encode(TransportKeypair::new().public().as_bytes()))
+            .collect();
+        let host = |n: &str| Address::Hostname(format!("{n}.example.com"));
+
+        // Boot 1: A, B, C are served; D does not exist yet.
+        let server1 = Server::run();
+        server1.expect(
+            Expectation::matching(request::path("/idx"))
+                .times(1..)
+                .respond_with(status_code(200).body(index_doc.clone())),
+        );
+        for (n, key) in ["a", "b", "c"].iter().zip(&keys) {
+            server1.expect(
+                Expectation::matching(request::path(format!("/k/{n}.pub")))
+                    .times(1..)
+                    .respond_with(status_code(200).body(key.clone())),
+            );
+        }
+        server1.expect(
+            Expectation::matching(request::path("/k/d.pub"))
+                .times(1..)
+                .respond_with(status_code(404)),
+        );
+        let first = args()
+            .build_with_gateways_index(&server1.url_str("/idx"))
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .gateways
+                .iter()
+                .map(|g| g.address.clone())
+                .collect::<Vec<_>>(),
+            vec![host("a"), host("b"), host("c")]
+        );
+        let cached_file = std::fs::read_to_string(config_dir.join("gateways.toml")).unwrap();
+        let cached = parse_gateways_toml(&cached_file, "gateways.toml").unwrap();
+        assert_eq!(cached.gateways.len(), 3);
+
+        // Boot 2: C's key now 404s (and D's still does).
+        let server2 = Server::run();
+        server2.expect(
+            Expectation::matching(request::path("/idx"))
+                .times(1..)
+                .respond_with(status_code(200).body(index_doc)),
+        );
+        for (n, key) in ["a", "b"].iter().zip(&keys) {
+            server2.expect(
+                Expectation::matching(request::path(format!("/k/{n}.pub")))
+                    .times(1..)
+                    .respond_with(status_code(200).body(key.clone())),
+            );
+        }
+        for n in ["c", "d"] {
+            server2.expect(
+                Expectation::matching(request::path(format!("/k/{n}.pub")))
+                    .times(1..)
+                    .respond_with(status_code(404)),
+            );
+        }
+        let second = args()
+            .build_with_gateways_index(&server2.url_str("/idx"))
+            .await
+            .unwrap();
+        assert_eq!(
+            second
+                .gateways
+                .iter()
+                .map(|g| g.address.clone())
+                .collect::<Vec<_>>(),
+            vec![host("a"), host("b"), host("c")],
+            "C keeps its cached key; new, unserved D is not added"
+        );
+        let c = second
+            .gateways
+            .iter()
+            .find(|g| g.address == host("c"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&c.public_key_path).unwrap(),
+            keys[2]
+        );
+        let saved = std::fs::read_to_string(config_dir.join("gateways.toml")).unwrap();
+        let saved = parse_gateways_toml(&saved, "gateways.toml").unwrap();
+        assert!(
+            saved.gateways.iter().any(|g| g.address == host("c")),
+            "the saved cache must still list C"
+        );
+        // This is the set the "locally-cached gateways the remote index no
+        // longer lists" warning is computed from: it must be empty.
+        assert!(gateways_dropped_by_remote_replace(&cached.gateways, &second.gateways).is_empty());
+    }
+
+    /// If the cached key file is gone too, the cached ENTRY for that address is
+    /// still carried into the replacement set instead of being dropped.
+    #[test]
+    fn unusable_index_entries_keep_their_cached_entry() {
+        let gw = |host: &str, key: &str| GatewayConfig {
+            address: Address::Hostname(host.to_string()),
+            public_key_path: PathBuf::from(key),
+            location: None,
+            native: false,
+        };
+        let loaded = Gateways {
+            gateways: vec![gw("a", "/local/a.pub")],
+        };
+        let unusable = [
+            gw("c", "/k/c.pub"),
+            gw("d", "/k/d.pub"),
+            gw("a", "/k/a.pub"),
+        ];
+        let cache = [gw("a", "/old/a.pub"), gw("c", "/local/c.pub")];
+        let out = keep_cached_entries_for_unusable(loaded, &unusable, &cache);
+        let got: Vec<_> = out
+            .gateways
+            .iter()
+            .map(|g| (g.address.clone(), g.public_key_path.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Address::Hostname("a".into()), PathBuf::from("/local/a.pub")),
+                (Address::Hostname("c".into()), PathBuf::from("/local/c.pub")),
+            ],
+            "C is carried from the cache; D has no cache entry; A is already loaded"
+        );
+
+        // Nothing usable from the index: leave it empty so build() falls back to
+        // the cache AND the compiled-in gateways as a whole.
+        let out = keep_cached_entries_for_unusable(Gateways::default(), &unusable, &cache);
+        assert!(out.gateways.is_empty());
+    }
+
+    /// A corrupt LOCAL `gateways.toml` still fails startup loudly (the decision
+    /// in #6146); only per-entry problems from the index are tolerated.
+    #[tokio::test]
+    async fn a_corrupt_local_gateways_toml_still_fails_build() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_dir = temp_dir.path();
+        fs::write(config_dir.join("gateways.toml"), "this is [not toml").unwrap();
+        let args = ConfigArgs {
+            mode: Some(OperationMode::Network),
+            config_paths: ConfigPathsArgs {
+                config_dir: Some(config_dir.to_path_buf()),
+                data_dir: Some(config_dir.to_path_buf()),
+                log_dir: Some(config_dir.to_path_buf()),
+            },
+            network_api: NetworkArgs {
+                skip_load_from_network: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        args.build()
+            .await
+            .expect_err("a corrupt local gateways.toml must fail startup");
+    }
+
     #[test]
     fn test_gateways() {
         let gateways = Gateways {
@@ -9932,11 +12300,13 @@ shutdown-drain-secs = 42
                     ),
                     public_key_path: PathBuf::from("path/to/key"),
                     location: None,
+                    native: false,
                 },
                 GatewayConfig {
                     address: Address::Hostname("gw1.freenet.org".to_string()),
                     public_key_path: PathBuf::from("path/to/key"),
                     location: None,
+                    native: false,
                 },
             ],
         };
@@ -10112,6 +12482,7 @@ shutdown-drain-secs = 42
                 },
                 public_key_path: PathBuf::from("keys/k.pem"),
                 location: None,
+                native: false,
             }],
         };
         let serialized = toml::to_string(&gateways).unwrap();
@@ -10144,6 +12515,7 @@ shutdown-drain-secs = 42
                 address: Address::Hostname("gw1.freenet.org:31337".to_string()),
                 public_key_path: PathBuf::from("keys/k.pem"),
                 location: None,
+                native: false,
             }],
         };
         let s = toml::to_string(&hostname).unwrap();
@@ -10157,6 +12529,7 @@ shutdown-drain-secs = 42
                 address: Address::HostAddress("203.0.113.1:31337".parse().unwrap()),
                 public_key_path: PathBuf::from("keys/k.pem"),
                 location: None,
+                native: false,
             }],
         };
         let s = toml::to_string(&host_addr).unwrap();
@@ -10172,7 +12545,8 @@ shutdown-drain-secs = 42
         let tmp_dir = tempfile::tempdir().unwrap();
         let gateways = load_gateways_from_index(FREENET_GATEWAYS_INDEX, tmp_dir.path())
             .await
-            .unwrap();
+            .unwrap()
+            .gateways;
         assert!(!gateways.gateways.is_empty());
 
         for gw in gateways.gateways {
@@ -10310,6 +12684,42 @@ shutdown-drain-secs = 42
         assert_eq!(config2.bbr_startup_rate, Some(5_000_000));
     }
 
+    /// Draws inside `with_side_stream` repeat for one seed and stream,
+    /// differ between streams, and leave the main stream exactly where it
+    /// was, whether or not the main stream had drawn yet.
+    #[test]
+    fn side_stream_draws_repeat_and_leave_the_main_stream_alone() {
+        let draw = || GlobalRng::with_rng(|rng| rng.next_u64());
+        let run = |stream: u64, draw_first: bool| {
+            let _guard = GlobalRng::seed_guard(0x5940);
+            let before = draw_first.then(draw);
+            let side = GlobalRng::with_side_stream(stream, || (draw(), draw()));
+            (before, side, draw())
+        };
+        let main_untouched = {
+            let _guard = GlobalRng::seed_guard(0x5940);
+            draw()
+        };
+        let (_, side_a, main_a) = run(1, false);
+        let (_, side_a_again, _) = run(1, false);
+        let (_, side_b, _) = run(2, false);
+        assert_eq!(main_a, main_untouched, "the main stream did not move");
+        assert_eq!(side_a, side_a_again, "a side stream repeats");
+        assert_ne!(side_a, side_b, "streams differ");
+        let (_, side_zero, _) = run(0, false);
+        let main_pair = {
+            let _guard = GlobalRng::seed_guard(0x5940);
+            (draw(), draw())
+        };
+        assert_ne!(side_zero, main_pair, "stream 0 is not the main stream");
+        let (first, _, second) = run(1, true);
+        let expected = {
+            let _guard = GlobalRng::seed_guard(0x5940);
+            (draw(), draw())
+        };
+        assert_eq!((first.unwrap(), second), expected, "resumes mid-stream");
+    }
+
     #[test]
     fn test_set_seed_pins_thread_index_to_zero() {
         GlobalRng::clear_seed();
@@ -10409,6 +12819,7 @@ shutdown-drain-secs = 42
                 address: Address::HostAddress(addr),
                 public_key_path: PathBuf::from("old/key/path"),
                 location: None,
+                native: false,
             }],
         };
 
@@ -10512,6 +12923,7 @@ shutdown-drain-secs = 42
                 address: Address::HostAddress(addr),
                 public_key_path: PathBuf::from("old/stale/key.pub"),
                 location: None,
+                native: false,
             }],
         };
 
@@ -10766,6 +13178,301 @@ shutdown-drain-secs = 42
         );
     }
 
+    /// A gateway index server that answers every request with HTTP 500: the
+    /// shape of the index host being down, as opposed to serving an empty file.
+    fn failing_gateways_index_server() -> (Server, String) {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method("GET"))
+                .times(..)
+                .respond_with(status_code(500)),
+        );
+        let url = server.url_str("/gateways.toml");
+        (server, url)
+    }
+
+    fn random_key_hex() -> String {
+        hex::encode(TransportKeypair::new().public().as_bytes())
+    }
+
+    /// Non-gateway network-mode args rooted at `dir`, with no public identity
+    /// (so `peer_id == None`, the ordinary NAT'd peer).
+    fn plain_peer_args(dir: &Path) -> ConfigArgs {
+        ConfigArgs {
+            mode: Some(OperationMode::Network),
+            config_paths: ConfigPathsArgs {
+                config_dir: Some(dir.to_path_buf()),
+                data_dir: Some(dir.to_path_buf()),
+                log_dir: Some(dir.to_path_buf()),
+            },
+            network_api: NetworkArgs {
+                is_gateway: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn write_cached_gateways(dir: &Path, entries: &[(&str, &str)]) {
+        let gateways = entries
+            .iter()
+            .map(|(hostname, key_file)| GatewayConfig {
+                address: Address::Hostname(hostname.to_string()),
+                public_key_path: dir.join(key_file),
+                location: None,
+                native: false,
+            })
+            .collect();
+        fs::write(
+            dir.join("gateways.toml"),
+            toml::to_string(&Gateways { gateways }).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The first-boot outage case: the index is unreachable and no
+    /// `gateways.toml` cache exists yet. On main the peer refused to start
+    /// ("Cannot initialize node without gateways"); with a compiled-in list it
+    /// starts with those gateways and keeps retrying them. Covers both an index
+    /// that errors and one that serves nothing.
+    #[tokio::test]
+    async fn first_boot_with_index_down_uses_compiled_fallback_gateways() {
+        for (label, (_server, index_url)) in [
+            ("HTTP 500", failing_gateways_index_server()),
+            ("empty body", empty_gateways_index_server()),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dir = temp_dir.path();
+            assert!(!dir.join("gateways.toml").exists());
+            let key = random_key_hex();
+            let fallback = [("gw-a.example:31337", key.as_str())];
+
+            let cfg = plain_peer_args(dir)
+                .build_with_gateway_sources(&index_url, &fallback)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{label}: a peer with a compiled-in fallback must start: {e}")
+                });
+
+            assert_eq!(
+                cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>(),
+                vec![&Address::Hostname("gw-a.example:31337".to_string())],
+                "{label}"
+            );
+            assert_eq!(
+                fs::read_to_string(&cfg.gateways[0].public_key_path).unwrap(),
+                key,
+                "{label}: the fallback key must be written where NodeConfig reads it"
+            );
+        }
+    }
+
+    /// With an older cache on disk, the compiled-in list adds the gateways the
+    /// cache lacks (e.g. one added to the index after the cache was written)
+    /// and never displaces a cached entry: on an address collision the
+    /// cache's entry, with its key, wins.
+    #[tokio::test]
+    async fn index_down_merges_compiled_fallback_after_cache() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path();
+        write_cached_gateways(dir, &[("gw-a.example:31337", "cached_a.pub")]);
+        let (_server, index_url) = failing_gateways_index_server();
+        let key_a_compiled = random_key_hex();
+        let key_b = random_key_hex();
+        let fallback = [
+            ("gw-a.example:31337", key_a_compiled.as_str()),
+            ("gw-b.example:31338", key_b.as_str()),
+        ];
+
+        let cfg = plain_peer_args(dir)
+            .build_with_gateway_sources(&index_url, &fallback)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>(),
+            vec![
+                &Address::Hostname("gw-a.example:31337".to_string()),
+                &Address::Hostname("gw-b.example:31338".to_string()),
+            ]
+        );
+        assert_eq!(
+            cfg.gateways[0].public_key_path,
+            dir.join("cached_a.pub"),
+            "the cached entry must win the collision, not the compiled-in one"
+        );
+        assert_eq!(
+            fs::read_to_string(&cfg.gateways[1].public_key_path).unwrap(),
+            key_b
+        );
+        // The merged set is persisted, as the cache alone was before: a peer
+        // whose first boot was offline gets a cache, and the next successful
+        // fetch replaces it wholesale.
+        let persisted =
+            parse_gateways_toml(&fs::read_to_string(dir.join("gateways.toml")).unwrap(), "t")
+                .unwrap();
+        assert_eq!(
+            persisted
+                .gateways
+                .iter()
+                .map(|g| &g.address)
+                .collect::<Vec<_>>(),
+            cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>()
+        );
+    }
+
+    /// A secrets dir the key cannot be written to skips the fallback instead
+    /// of failing startup; the cache still bootstraps the node.
+    #[test]
+    fn compiled_fallback_skips_entries_whose_key_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where the secrets DIRECTORY should be.
+        let not_a_dir = dir.path().join("secrets");
+        fs::write(&not_a_dir, "").unwrap();
+        let key = random_key_hex();
+        let gateways = compiled_fallback_gateways(&[("gw.example:1", key.as_str())], &not_a_dir);
+        assert!(gateways.gateways.is_empty());
+    }
+
+    /// A gateway with the index down gets the compiled-in list too, just as a
+    /// successful fetch would give it the index (an official gateway drops
+    /// its own entry later, by key, in `NodeConfig::new`).
+    #[tokio::test]
+    async fn gateway_with_index_down_also_uses_compiled_fallback() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path();
+        let (_server, index_url) = failing_gateways_index_server();
+        let mut args = plain_peer_args(dir);
+        args.network_api.is_gateway = true;
+        args.network_api.public_address = Some("203.0.113.10".parse().unwrap());
+        args.network_api.public_port = Some(31337);
+        args.network_api.network_port = Some(31337);
+        let key = random_key_hex();
+        let fallback = [("gw-a.example:31337", key.as_str())];
+
+        let cfg = args
+            .build_with_gateway_sources(&index_url, &fallback)
+            .await
+            .unwrap();
+
+        assert!(cfg.is_gateway);
+        assert_eq!(
+            cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>(),
+            vec![&Address::Hostname("gw-a.example:31337".to_string())]
+        );
+    }
+
+    /// A successful fetch is authoritative: the compiled-in list is not
+    /// merged, so retiring a gateway from the index still retires it.
+    #[tokio::test]
+    async fn successful_index_fetch_ignores_compiled_fallback() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path();
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::path("/gateways.toml")).respond_with(
+                status_code(200).body(
+                    r#"
+                    [[gateways]]
+                    public_key = "keys/gw-c.pub"
+
+                    [gateways.address]
+                    hostname = "gw-c.example:31337"
+                    "#,
+                ),
+            ),
+        );
+        server.expect(
+            Expectation::matching(request::path("/keys/gw-c.pub"))
+                .respond_with(status_code(200).body(random_key_hex())),
+        );
+        let index_url = server.url_str("/gateways.toml");
+        let key_b = random_key_hex();
+        let fallback = [("gw-b.example:31338", key_b.as_str())];
+
+        let cfg = plain_peer_args(dir)
+            .build_with_gateway_sources(&index_url, &fallback)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>(),
+            vec![&Address::Hostname("gw-c.example:31337".to_string())]
+        );
+    }
+
+    /// `--skip-load-from-network` runs isolated networks from the on-disk file
+    /// alone; the compiled-in production gateways must never leak into them.
+    #[tokio::test]
+    async fn skip_load_from_network_never_uses_compiled_fallback() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path();
+        write_cached_gateways(dir, &[("gw-a.example:31337", "cached_a.pub")]);
+        let mut args = plain_peer_args(dir);
+        args.network_api.skip_load_from_network = true;
+        let key_b = random_key_hex();
+        let fallback = [("gw-b.example:31338", key_b.as_str())];
+
+        let cfg = args
+            .build_with_gateway_sources("http://127.0.0.1:9/unused", &fallback)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>(),
+            vec![&Address::Hostname("gw-a.example:31337".to_string())]
+        );
+    }
+
+    /// A malformed compiled-in key skips that entry rather than failing
+    /// startup, and the well-formed entries are still used.
+    #[test]
+    fn compiled_fallback_skips_entries_with_invalid_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = random_key_hex();
+        let entries = [
+            ("bad-hex.example:1", "not hex"),
+            ("short.example:2", "abcd"),
+            ("good.example:3", good.as_str()),
+        ];
+        let gateways = compiled_fallback_gateways(&entries, dir.path());
+        assert_eq!(
+            gateways
+                .gateways
+                .iter()
+                .map(|g| &g.address)
+                .collect::<Vec<_>>(),
+            vec![&Address::Hostname("good.example:3".to_string())]
+        );
+    }
+
+    /// The shipped list: non-empty, every key a 32-byte X25519 key, every
+    /// address `host:port` with a valid port, and no address listed twice.
+    #[test]
+    fn fallback_gateways_are_well_formed() {
+        assert!(!FALLBACK_GATEWAYS.is_empty());
+        let mut seen = HashSet::new();
+        for (hostname, key_hex) in FALLBACK_GATEWAYS {
+            let bytes = hex::decode(key_hex).unwrap_or_else(|e| panic!("{hostname}: {e}"));
+            assert_eq!(bytes.len(), 32, "{hostname}: key must be 32 bytes");
+            let (host, port) = hostname
+                .rsplit_once(':')
+                .unwrap_or_else(|| panic!("{hostname}: expected host:port"));
+            assert!(!host.is_empty(), "{hostname}: empty host");
+            port.parse::<u16>()
+                .unwrap_or_else(|e| panic!("{hostname}: bad port: {e}"));
+            assert!(seen.insert(*hostname), "{hostname} listed twice");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            compiled_fallback_gateways(FALLBACK_GATEWAYS, dir.path())
+                .gateways
+                .len(),
+            FALLBACK_GATEWAYS.len(),
+            "no shipped entry may be skipped"
+        );
+    }
+
     /// Regression test for #3980: when `--skip-load-from-network` is combined
     /// with an explicit `--gateway` entry, the on-disk `gateways.toml` must
     /// NOT be merged into the result. Without this guarantee, a default-install
@@ -10791,6 +13498,7 @@ shutdown-drain-secs = 42
                 address: Address::HostAddress(public_gateway_addr),
                 public_key_path: PathBuf::from("public_gateway.pub"),
                 location: None,
+                native: false,
             }],
         })
         .unwrap();
@@ -10852,6 +13560,7 @@ shutdown-drain-secs = 42
                 address: Address::HostAddress(test_gateway_addr),
                 public_key_path: PathBuf::from("test_gateway.pub"),
                 location: None,
+                native: false,
             }],
         })
         .unwrap();
@@ -10904,6 +13613,7 @@ shutdown-drain-secs = 42
                 address: Address::HostAddress(leaked_addr),
                 public_key_path: PathBuf::from("leaked.pub"),
                 location: None,
+                native: false,
             }],
         })
         .unwrap();
@@ -10952,6 +13662,7 @@ shutdown-drain-secs = 42
                 address: Address::HostAddress(leaked_addr),
                 public_key_path: PathBuf::from("leaked.pub"),
                 location: None,
+                native: false,
             }],
         })
         .unwrap();
@@ -11032,6 +13743,7 @@ shutdown-drain-secs = 42
                 address: Address::HostAddress(leaked_addr),
                 public_key_path: PathBuf::from("leaked.pub"),
                 location: None,
+                native: false,
             }],
         })
         .unwrap();
@@ -11950,18 +14662,15 @@ shutdown-drain-secs = 42
     fn the_client_api_exposure_path_stays_wired_end_to_end() {
         let src = production_source();
 
-        let build = extract_fn_body(
-            src,
-            "async fn build_with_gateways_index(mut self, gateways_index: &str)",
-        );
+        let build = extract_fn_body(src, "async fn build_with_gateway_sources(");
         assert!(
             build.contains("resolve_ws_api_address("),
-            "build_with_gateways_index no longer resolves the client-API bind through \
+            "build_with_gateway_sources no longer resolves the client-API bind through \
              the shared helper"
         );
         assert!(
             build.contains("exposure: ws_api_exposure"),
-            "build_with_gateways_index no longer records the exposure decision, so \
+            "build_with_gateway_sources no longer records the exposure decision, so \
              nothing downstream can report it"
         );
         // `build()` legitimately warns about other things (gateway dedup, source
@@ -12350,6 +15059,74 @@ shutdown-drain-secs = 42
         );
     }
 
+    /// The UDP-only keys must also keep parsing as CLI flags (a rollback must
+    /// not meet an unknown flag in a service unit), in the shapes `ConfigArgs`
+    /// accepts today.
+    #[test]
+    fn udp_only_transport_flags_still_parse() {
+        let args = <ConfigArgs as clap::Parser>::try_parse_from([
+            "freenet",
+            "--min-bandwidth-per-connection",
+            "2000000",
+            "--streaming-threshold",
+            "131072",
+            "--ledbat-min-ssthresh",
+            "204800",
+            "--congestion-control",
+            "bbr",
+            "--bbr-startup-rate",
+            "5000000",
+        ])
+        .expect("UDP-only transport flags must keep parsing");
+        assert_eq!(
+            args.network_api.min_bandwidth_per_connection,
+            Some(2_000_000)
+        );
+        assert_eq!(args.network_api.streaming_threshold, Some(131_072));
+        assert_eq!(args.network_api.ledbat_min_ssthresh, Some(204_800));
+        assert_eq!(args.network_api.congestion_control.as_deref(), Some("bbr"));
+        assert_eq!(args.network_api.bbr_startup_rate, Some(5_000_000));
+    }
+
+    /// The warning must be CALLED from `run_node`, at statement position,
+    /// after `set_logger` (`build()` has no subscriber, so an earlier call is
+    /// silently lost) and before the node starts.
+    #[test]
+    fn udp_only_settings_are_reported_after_the_logger_in_run_node() {
+        let main_src = include_str!("bin/freenet.rs");
+        let run_node = extract_fn_body(
+            main_src,
+            "fn run_node(config_args: ConfigArgs) -> anyhow::Result<()>",
+        );
+        let at_statement = |needle: &str| {
+            run_node
+                .match_indices(needle)
+                .find(|(i, _)| {
+                    let line_start = run_node[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    run_node[line_start..*i].trim().is_empty()
+                })
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    panic!("run_node does not call `{needle}` at statement position")
+                })
+        };
+        let logger = at_statement("freenet::config::set_logger(");
+        let report = at_statement("config.log_udp_only_settings();");
+        let node = at_statement("run(config).await");
+        assert!(
+            logger < report && report < node,
+            "log_udp_only_settings must run after set_logger and before the node starts"
+        );
+        let body = extract_fn_body(
+            include_str!("config.rs"),
+            "pub fn log_udp_only_settings(&self)",
+        );
+        assert!(
+            body.contains("udp_only_settings_in_use()") && body.contains("tracing::warn!"),
+            "log_udp_only_settings no longer warns about the keys it finds"
+        );
+    }
+
     /// `--skip-load-from-network` passed on THIS boot exempts the node too,
     /// before the merge restores the flag from the file.
     #[tokio::test]
@@ -12380,5 +15157,62 @@ shutdown-drain-secs = 42
         let cfg = boot_network_address(dir.path(), OperationMode::Network, None, false).await;
         assert_eq!(cfg.network_api.address, mapped);
         assert_eq!(cfg.network_api.dropped_persisted_loopback, None);
+    }
+
+    #[tokio::test]
+    async fn persist_total_bandwidth_limit_round_trips_through_config_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.total_bandwidth_limit = Some(2_000_000);
+        let initial = args
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("initial config build");
+        assert_eq!(initial.network_api.total_bandwidth_limit, Some(2_000_000));
+
+        let config_path = initial.config_dir().join("config.toml");
+
+        // Patch to 500 KB/s and verify a fresh boot reads 500 KB/s while
+        // preserving unrelated config keys (mode, ws_api port, etc.).
+        persist_total_bandwidth_limit(&config_path, Some(500_000)).unwrap();
+        let reboot1 = ws_api_test_args(OperationMode::Network, dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("reboot after cap update");
+        assert_eq!(reboot1.network_api.total_bandwidth_limit, Some(500_000));
+        assert_eq!(reboot1.ws_api.port, initial.ws_api.port);
+
+        // Patch to Unlimited (None) and verify a fresh boot reads None.
+        persist_total_bandwidth_limit(&config_path, None).unwrap();
+        let reboot2 = ws_api_test_args(OperationMode::Network, dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("reboot after removing cap");
+        assert_eq!(reboot2.network_api.total_bandwidth_limit, None);
+        assert_eq!(reboot2.ws_api.port, initial.ws_api.port);
+
+        // Missing config.toml must error without synthesizing a partial file.
+        let missing = dir.path().join("nonexistent_config.toml");
+        let err = persist_total_bandwidth_limit(&missing, Some(500_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !missing.exists(),
+            "must never synthesize a partial config.toml"
+        );
+
+        // Invalid TOML must fail without clobbering the file.
+        let broken = dir.path().join("broken_config.toml");
+        std::fs::write(&broken, "not = [valid toml").unwrap();
+        let err = persist_total_bandwidth_limit(&broken, Some(500_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read_to_string(&broken).unwrap(),
+            "not = [valid toml"
+        );
+
+        // Values exceeding i64::MAX (TOML integer range) must return InvalidInput.
+        let err = persist_total_bandwidth_limit(&config_path, Some(u64::MAX)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

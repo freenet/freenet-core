@@ -21,6 +21,106 @@ pub(crate) enum ValidateOverride {
     EmptyRequestRelated,
     /// `Valid` exactly when the predicate holds for the state bytes.
     ValidWhen(fn(&[u8]) -> bool),
+    /// Always `Valid`, recording the bytes of every state validated, so a test
+    /// can assert which states were (and were not) validated.
+    Record(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>),
+    /// `Valid`, but only once the gate is released: the validate call BLOCKS
+    /// the calling thread until then, the way a long contract WASM call holds
+    /// the contract loop.
+    Block(std::sync::Arc<BlockingGate>),
+    /// Return `RequestRelated(ids)` while no related state is populated; once
+    /// populated, `Valid` exactly when `valid` holds for the bytes of the first
+    /// populated related state, else `Invalid`. Models a contract whose
+    /// validity depends on another contract's state.
+    ValidWhenRelated {
+        ids: Vec<ContractInstanceId>,
+        valid: fn(&[u8]) -> bool,
+    },
+    /// Like `RequestRelated(ids)`, additionally recording how many related
+    /// states each `validate_state` call was given.
+    RequestRelatedRecording {
+        ids: Vec<ContractInstanceId>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    },
+    /// The host's compute deadline fires during `validate_state`
+    /// (`ContractExecError::MaxComputeTimeExceeded`) for states the predicate
+    /// accepts; other states are `Valid`.
+    HostTimeoutWhen(fn(&[u8]) -> bool),
+    /// The guest's `validate_state` returns an error (a deserialization
+    /// failure) for states the predicate accepts; other states are `Valid`.
+    GuestErrorWhen(fn(&[u8]) -> bool),
+    /// Like `ValidWhenRelated`, but `valid` also sees the state being
+    /// validated: `Valid` exactly when `valid(state, first related state)`.
+    ValidWhenStateAndRelated {
+        ids: Vec<ContractInstanceId>,
+        valid: fn(&[u8], &[u8]) -> bool,
+    },
+    /// `validate_state` fails with `error()` for states the predicate accepts;
+    /// other states are `Valid`.
+    ErrorWhen {
+        when: fn(&[u8]) -> bool,
+        error: fn() -> crate::wasm_runtime::ContractError,
+    },
+    /// `RequestRelated(ids)` while no related state is populated; once one is,
+    /// `validate_state` fails with `error()`.
+    RequestRelatedThenError {
+        ids: Vec<ContractInstanceId>,
+        error: fn() -> crate::wasm_runtime::ContractError,
+    },
+}
+
+/// A synchronous gate for [`ValidateOverride::Block`].
+#[derive(Default)]
+pub(crate) struct BlockingGate {
+    /// `(entered, released)`.
+    state: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl std::fmt::Debug for BlockingGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlockingGate")
+    }
+}
+
+impl BlockingGate {
+    /// Whether a caller has reached the gate.
+    #[cfg(test)]
+    pub(crate) fn entered(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.changed.notify_all();
+    }
+
+    /// Blocks the calling thread like a long contract WASM call does. On a
+    /// multi-thread runtime it does so inside `block_in_place`, as
+    /// `execute_wasm_blocking` does for real contract WASM: that hands the
+    /// worker's queued tasks to another thread. Blocking the worker outright
+    /// instead would strand whatever task was queued behind the loop on that
+    /// worker (a task the loop just woke sits in that worker's LIFO slot,
+    /// which other workers do not steal), which production does not do.
+    fn wait(&self) {
+        if matches!(
+            tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+        ) {
+            tokio::task::block_in_place(|| self.wait_inner());
+        } else {
+            self.wait_inner();
+        }
+    }
+
+    fn wait_inner(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = true;
+        while !state.1 {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// Configurable `update_state` behavior for testing related contract flows.
@@ -96,6 +196,66 @@ pub(crate) enum UpdateOverride {
 /// merge), `MockWasmRuntime` delegates to the same `bridged_*` methods that
 /// `Executor<Runtime>` uses, exercising init_tracker, validation, subscriber
 /// notification pipeline, corrupted state recovery, and contract key indexing.
+/// Simulation hooks (#6190, `dev_tool::sim_merge_budget`). Process-global
+/// because simulation contract ids are random; a test that arms them must run
+/// in its own process (it does: `run_alone_in_child_process`).
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod sim_hooks {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+    /// Contracts whose first id byte is a multiple of this merge
+    /// non-idempotently (fresh bytes on every apply). 0 disables the hook and
+    /// the merge counter.
+    pub(crate) static BAD_CONTRACT_MODULUS: AtomicU8 = AtomicU8::new(0);
+    /// `update_state` calls per contract id while armed.
+    pub(crate) static MERGE_COUNTS: std::sync::Mutex<Option<HashMap<ContractInstanceId, u64>>> =
+        std::sync::Mutex::new(None);
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+
+    /// Contracts whose `validate_state` asks for one related contract and is
+    /// `Valid` once that contract's (non-empty) state is supplied. Keyed by the
+    /// contract's instance id, so a test arms it with ids no other simulation
+    /// in the process uses.
+    pub(crate) static RELATED_REQUIREMENTS: std::sync::Mutex<
+        Option<HashMap<ContractInstanceId, ContractInstanceId>>,
+    > = std::sync::Mutex::new(None);
+
+    /// The `validate_state` override for `key` if a test armed one.
+    pub(crate) fn related_requirement(key: &ContractInstanceId) -> Option<ValidateOverride> {
+        let related = RELATED_REQUIREMENTS
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .get(key)
+            .copied()?;
+        Some(ValidateOverride::ValidWhenRelated {
+            ids: vec![related],
+            valid: |bytes| !bytes.is_empty(),
+        })
+    }
+
+    /// Count the call and return the non-settling override for `key` if the
+    /// hook selects it. A no-op (one atomic load) while disarmed.
+    pub(crate) fn on_update_state(key: &ContractInstanceId) -> Option<UpdateOverride> {
+        let modulus = BAD_CONTRACT_MODULUS.load(Ordering::Relaxed);
+        if modulus == 0 {
+            return None;
+        }
+        *MERGE_COUNTS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .entry(*key)
+            .or_insert(0) += 1;
+        (key.as_bytes()[0] % modulus == 0).then(|| {
+            UpdateOverride::NonIdempotent(std::sync::Arc::new(AtomicU64::new(
+                NONCE.fetch_add(1 << 20, Ordering::Relaxed),
+            )))
+        })
+    }
+}
+
 pub(crate) struct MockWasmRuntime {
     pub(crate) contract_store: InMemoryContractStore,
     /// Per-contract validation overrides for testing related contract flows.
@@ -103,6 +263,9 @@ pub(crate) struct MockWasmRuntime {
     /// Per-contract update_state overrides for testing the
     /// `requires(missing)` fetch-and-retry path.
     pub(crate) update_overrides: HashMap<ContractInstanceId, UpdateOverride>,
+    /// Contracts that declare `__frnt__update_validates` (see
+    /// `ContractRuntimeInterface::update_validates`).
+    pub(crate) update_validates_ids: std::collections::HashSet<ContractInstanceId>,
     /// Scripted delegate runs (#5544). Each `execute_delegate_request` pops the
     /// next entry; an exhausted script returns no messages, which the caller
     /// reads as "the delegate is done".
@@ -163,6 +326,132 @@ pub(crate) struct MockWasmRuntime {
     /// by a helper-call indirection. A prohibition worth pinning is worth being
     /// able to execute.
     pub(crate) delegate_wrong_variant: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A one-shot pause after the next delegate run through the lane runner
+    /// (see [`PauseAfterNextRun`]). Lets a test hold a loop round-trip
+    /// BETWEEN two `process()` calls, with the runner's lock released.
+    pub(crate) delegate_pause_after: DelegatePauseSlot,
+    /// Called with the delegate key at the start of every scripted delegate
+    /// run, on whichever task runs it. Lets a test observe node state WHILE
+    /// a run is in progress.
+    pub(crate) delegate_run_hook: DelegateRunHook,
+    /// A delegate lane runner over this mock's delegate state, when a test
+    /// opted in with [`MockWasmRuntime::enable_delegate_lane`]. `None` (the
+    /// default) keeps every delegate run on the contract loop, as every test
+    /// written before the lane expects.
+    pub(crate) delegate_lane: Option<std::sync::Arc<MockDelegateRunner>>,
+}
+
+/// The delegate half of [`MockWasmRuntime`], as handles a lane runner can
+/// share with the executor.
+#[derive(Clone)]
+pub(crate) struct MockDelegateState {
+    script: DelegateScript,
+    calls: DelegateCallLog,
+    contexts: DelegateContexts,
+    observations: DelegateObservations,
+    unregistered: UnregisteredDelegates,
+    wrong_variant: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pause_after: DelegatePauseSlot,
+    run_hook: DelegateRunHook,
+}
+
+/// See [`MockWasmRuntime::delegate_run_hook`].
+pub(crate) type DelegateRunHook =
+    std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnMut(&DelegateKey) + Send>>>>;
+
+/// Shared slot for a [`PauseAfterNextRun`].
+pub(crate) type DelegatePauseSlot = std::sync::Arc<std::sync::Mutex<Option<PauseAfterNextRun>>>;
+
+/// Taken by the next delegate run through [`MockDelegateRunner`]: once that
+/// run's `process()` has returned and the runner's lock is released, the
+/// caller marks `reached` and waits for one `release` permit.
+#[derive(Clone)]
+pub(crate) struct PauseAfterNextRun {
+    pub(crate) reached: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) release: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for PauseAfterNextRun {
+    fn default() -> Self {
+        Self {
+            reached: std::sync::Arc::default(),
+            release: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+}
+
+/// The mock's delegate runner: one lock around the scripted run, shared by the
+/// executor's own delegate calls and the lane, like `PooledDelegateRunner`.
+pub(crate) struct MockDelegateRunner {
+    state: MockDelegateState,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl crate::contract::delegate_lane::DelegateRunner for MockDelegateRunner {
+    fn run<'a>(
+        &'a self,
+        req: DelegateRequest<'a>,
+        origin_contract: Option<&'a ContractInstanceId>,
+        caller_delegate: Option<&'a DelegateKey>,
+        connection_scope: crate::client_events::ConnectionScope,
+        user_context: Option<&'a UserSecretContext>,
+    ) -> futures::future::BoxFuture<'a, Response> {
+        Box::pin(async move {
+            let result = {
+                let _serial = self.lock.lock().await;
+                let user = user_context.map(|u| *u.user_id());
+                let attestation = Attestation {
+                    origin_contract,
+                    caller_delegate,
+                    connection_scope,
+                };
+                scripted_delegate_request(&self.state, req, user, user, attestation)
+            };
+            let pause = self
+                .state
+                .pause_after
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(pause) = pause {
+                pause
+                    .reached
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                pause
+                    .release
+                    .acquire()
+                    .await
+                    .expect("pause semaphore closed")
+                    .forget();
+            }
+            result
+        })
+    }
+}
+
+impl MockWasmRuntime {
+    fn delegate_state(&self) -> MockDelegateState {
+        MockDelegateState {
+            script: self.delegate_script.clone(),
+            calls: self.delegate_calls.clone(),
+            contexts: self.delegate_contexts.clone(),
+            observations: self.delegate_observations.clone(),
+            unregistered: self.unregistered_delegates.clone(),
+            wrong_variant: self.delegate_wrong_variant.clone(),
+            pause_after: self.delegate_pause_after.clone(),
+            run_hook: self.delegate_run_hook.clone(),
+        }
+    }
+
+    /// Serve client delegate requests on a delegate lane, as the production
+    /// pool does. Call before handing the handler to `contract_handling`.
+    #[cfg(test)]
+    pub(crate) fn enable_delegate_lane(&mut self) {
+        self.delegate_lane = Some(std::sync::Arc::new(MockDelegateRunner {
+            state: self.delegate_state(),
+            lock: tokio::sync::Mutex::new(()),
+        }));
+    }
 }
 
 /// One scripted delegate invocation.
@@ -201,6 +490,23 @@ pub(crate) struct DelegateObservation {
     /// The hosted user whose secrets the run was given, or `None` for a run
     /// with no user (`SecretScope::Local`).
     pub secret_user: Option<crate::wasm_runtime::UserId>,
+    /// The `MessageOrigin` the real runtime would hand this run, resolved by
+    /// the production `resolve_message_origin` from what the executor was
+    /// given (with an empty inherited-origin map). Lets a test see, for
+    /// instance, that an inter-delegate hop's target observes
+    /// `MessageOrigin::Delegate(caller)`.
+    pub origin: Option<MessageOrigin>,
+    /// The `sender` of each inbound `DelegateMessage`, in order: what a
+    /// delegate reads to tell which delegate a message (or a reply) came from.
+    pub delegate_message_senders: Vec<DelegateKey>,
+}
+
+/// What the executor was told about who is calling, for [`DelegateObservation::origin`].
+#[derive(Clone, Copy)]
+struct Attestation<'a> {
+    origin_contract: Option<&'a ContractInstanceId>,
+    caller_delegate: Option<&'a DelegateKey>,
+    connection_scope: crate::client_events::ConnectionScope,
 }
 
 /// Shared handle to a mock delegate's scripted runs.
@@ -251,6 +557,10 @@ fn inbound_kind(msg: &InboundDelegateMsg<'_>) -> &'static str {
 }
 
 impl ContractRuntimeInterface for MockWasmRuntime {
+    fn update_validates(&mut self, key: &ContractKey, _parameters: &Parameters<'_>) -> bool {
+        self.update_validates_ids.contains(key.id())
+    }
+
     fn validate_state(
         &mut self,
         key: &ContractKey,
@@ -259,7 +569,10 @@ impl ContractRuntimeInterface for MockWasmRuntime {
         related: &RelatedContracts<'_>,
     ) -> crate::wasm_runtime::RuntimeResult<ValidateResult> {
         let instance_id = key.id();
-        if let Some(override_behavior) = self.validate_overrides.get(instance_id).cloned() {
+        let armed = self.validate_overrides.get(instance_id).cloned();
+        #[cfg(any(test, feature = "testing"))]
+        let armed = armed.or_else(|| sim_hooks::related_requirement(instance_id));
+        if let Some(override_behavior) = armed {
             return Ok(match override_behavior {
                 ValidateOverride::RequestRelated(ids) => {
                     // First call (related empty) → RequestRelated.
@@ -285,6 +598,81 @@ impl ContractRuntimeInterface for MockWasmRuntime {
                         ValidateResult::Invalid
                     }
                 }
+                ValidateOverride::Record(seen) => {
+                    seen.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(_state.as_ref().to_vec());
+                    ValidateResult::Valid
+                }
+                ValidateOverride::Block(gate) => {
+                    gate.wait();
+                    ValidateResult::Valid
+                }
+                ValidateOverride::ValidWhenRelated { ids, valid } => {
+                    let owned = related.clone().into_owned();
+                    let first = owned.states().find_map(|(_, s)| s.as_ref());
+                    match first {
+                        None => ValidateResult::RequestRelated(ids),
+                        Some(s) if valid(s.as_ref()) => ValidateResult::Valid,
+                        Some(_) => ValidateResult::Invalid,
+                    }
+                }
+                ValidateOverride::RequestRelatedRecording { ids, seen } => {
+                    let owned = related.clone().into_owned();
+                    let n = owned.states().filter(|(_, s)| s.is_some()).count();
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                    if n > 0 {
+                        ValidateResult::Valid
+                    } else {
+                        ValidateResult::RequestRelated(ids)
+                    }
+                }
+                ValidateOverride::ValidWhenStateAndRelated { ids, valid } => {
+                    let owned = related.clone().into_owned();
+                    let first = owned.states().find_map(|(_, s)| s.as_ref());
+                    match first {
+                        None => ValidateResult::RequestRelated(ids),
+                        Some(r) if valid(_state.as_ref(), r.as_ref()) => ValidateResult::Valid,
+                        Some(_) => ValidateResult::Invalid,
+                    }
+                }
+                ValidateOverride::ErrorWhen { when, error } => {
+                    if !when(_state.as_ref()) {
+                        return Ok(ValidateResult::Valid);
+                    }
+                    return Err(error());
+                }
+                ValidateOverride::RequestRelatedThenError { ids, error } => {
+                    let populated = related
+                        .clone()
+                        .into_owned()
+                        .states()
+                        .any(|(_, s)| s.is_some());
+                    if populated {
+                        return Err(error());
+                    }
+                    ValidateResult::RequestRelated(ids)
+                }
+                ValidateOverride::HostTimeoutWhen(when) => {
+                    if !when(_state.as_ref()) {
+                        return Ok(ValidateResult::Valid);
+                    }
+                    return Err(crate::wasm_runtime::ContractError::from(
+                        crate::wasm_runtime::ContractExecError::MaxComputeTimeExceeded,
+                    ));
+                }
+                ValidateOverride::GuestErrorWhen(when) => {
+                    if !when(_state.as_ref()) {
+                        return Ok(ValidateResult::Valid);
+                    }
+                    return Err(crate::wasm_runtime::ContractError::from(
+                        crate::wasm_runtime::ContractExecError::ContractError(
+                            freenet_stdlib::prelude::ContractError::Deser(
+                                "mock validate_state deserialization failure".into(),
+                            ),
+                        ),
+                    ));
+                }
             });
         }
         Ok(ValidateResult::Valid)
@@ -302,7 +690,17 @@ impl ContractRuntimeInterface for MockWasmRuntime {
         // update_data slice) returns `requires`; once the bridged path
         // re-attempts with `RelatedState` entries appended, fall through
         // to the default merge.
-        if let Some(override_) = self.update_overrides.get(_key.id()).cloned() {
+        #[cfg(any(test, feature = "testing"))]
+        let sim_override = sim_hooks::on_update_state(_key.id())
+            .filter(|_| !self.update_overrides.contains_key(_key.id()));
+        #[cfg(not(any(test, feature = "testing")))]
+        let sim_override: Option<UpdateOverride> = None;
+        if let Some(override_) = self
+            .update_overrides
+            .get(_key.id())
+            .cloned()
+            .or(sim_override)
+        {
             match override_ {
                 UpdateOverride::RequiresRelated(ids) => {
                     let has_related = update_data
@@ -550,6 +948,13 @@ impl ContractStoreBridge for MockWasmRuntime {
         self.contract_store.code_blob_stored(code_hash)
     }
 
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        self.contract_store.fetch_code_by_hash(code_hash)
+    }
+
     fn store_contract(&mut self, contract: ContractContainer) -> Result<(), anyhow::Error> {
         self.contract_store.store_contract(contract)
     }
@@ -561,124 +966,156 @@ impl ContractStoreBridge for MockWasmRuntime {
 
 impl crate::wasm_runtime::ContractRuntimeBridge for MockWasmRuntime {}
 
-impl Executor<MockWasmRuntime, MockStateStorage> {
-    /// The scripted delegate run behind both `execute_delegate_request` and
-    /// `execute_delegate_hop`. `context_user` selects the context entry, as
-    /// in the real runtime.
-    fn scripted_delegate_request(
-        &mut self,
-        req: DelegateRequest<'_>,
-        secret_user: Option<crate::wasm_runtime::UserId>,
-        context_user: Option<crate::wasm_runtime::UserId>,
-    ) -> Response {
-        // Scripted, for the #5544 park/resume tests. Without a script this
-        // stays the "not supported" error it has always been, so no existing
-        // test changes behaviour.
-        let key = req.key().clone();
-        if self
-            .runtime
-            .delegate_wrong_variant
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            // An internal invariant violation: the executor answering a
-            // delegate request with something that is not a delegate response.
-            // Any non-delegate variant does; `StreamChunk` is simply the
-            // cheapest to construct.
-            return Ok(freenet_stdlib::client_api::HostResponse::StreamChunk {
-                stream_id: 0,
-                index: 0,
-                total: 1,
-                data: Default::default(),
-            });
+/// The scripted delegate run behind both `execute_delegate_request` and
+/// `execute_delegate_hop`, and behind the mock lane runner. `context_user`
+/// selects the context entry, as in the real runtime.
+fn scripted_delegate_request(
+    state: &MockDelegateState,
+    req: DelegateRequest<'_>,
+    secret_user: Option<crate::wasm_runtime::UserId>,
+    context_user: Option<crate::wasm_runtime::UserId>,
+    attestation: Attestation<'_>,
+) -> Response {
+    // Scripted, for the #5544 park/resume tests. Without a script this
+    // stays the "not supported" error it has always been, so no existing
+    // test changes behaviour.
+    let key = req.key().clone();
+    if let Some(hook) = state
+        .run_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        hook(&key);
+    }
+    if state
+        .wrong_variant
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        // An internal invariant violation: the executor answering a
+        // delegate request with something that is not a delegate response.
+        // Any non-delegate variant does; `StreamChunk` is simply the
+        // cheapest to construct.
+        return Ok(freenet_stdlib::client_api::HostResponse::StreamChunk {
+            stream_id: 0,
+            index: 0,
+            total: 1,
+            data: Default::default(),
+        });
+    }
+
+    if state.unregistered.lock().unwrap().contains(&key) {
+        return Err(ExecutorError::request(
+            freenet_stdlib::client_api::DelegateError::Missing(key),
+        ));
+    }
+
+    // Model the real `DelegateContextCache` read-modify-write around every
+    // invocation (#5544 S7): read on entry, record what was seen, write on
+    // exit. Same key (delegate and hosted user), same last-write-wins
+    // semantics as the runtime's.
+    let context_key: DelegateContextKey = (key.clone(), context_user);
+    let observed_context = state.contexts.lock().unwrap().get(&context_key).cloned();
+    // Only `ApplicationMessages` carries inbound to classify; the
+    // registration variants carry none. The wildcard is required by
+    // `#[non_exhaustive]` and is listed alongside the known variants so a
+    // future one is not silently swallowed.
+    let (inbound_kinds, params, delegate_message_senders): (
+        Vec<&'static str>,
+        Vec<u8>,
+        Vec<DelegateKey>,
+    ) = match &req {
+        DelegateRequest::ApplicationMessages {
+            inbound, params, ..
+        } => (
+            inbound.iter().map(inbound_kind).collect(),
+            params.as_ref().to_vec(),
+            inbound
+                .iter()
+                .filter_map(|m| {
+                    if let InboundDelegateMsg::DelegateMessage(dm) = m {
+                        Some(dm.sender.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        ),
+        DelegateRequest::RegisterDelegate { .. } | DelegateRequest::UnregisterDelegate(_) | _ => {
+            (Vec::new(), Vec::new(), Vec::new())
         }
+    };
 
-        if self
-            .runtime
-            .unregistered_delegates
-            .lock()
-            .unwrap()
-            .contains(&key)
-        {
-            return Err(ExecutorError::request(
-                freenet_stdlib::client_api::DelegateError::Missing(key),
-            ));
-        }
-
-        // Model the real `DelegateContextCache` read-modify-write around every
-        // invocation (#5544 S7): read on entry, record what was seen, write on
-        // exit. Same key (delegate and hosted user), same last-write-wins
-        // semantics as the runtime's.
-        let context_key: DelegateContextKey = (key.clone(), context_user);
-        let observed_context = self
-            .runtime
-            .delegate_contexts
-            .lock()
-            .unwrap()
-            .get(&context_key)
-            .cloned();
-        // Only `ApplicationMessages` carries inbound to classify; the
-        // registration variants carry none. The wildcard is required by
-        // `#[non_exhaustive]` and is listed alongside the known variants so a
-        // future one is not silently swallowed.
-        let (inbound_kinds, params): (Vec<&'static str>, Vec<u8>) = match &req {
-            DelegateRequest::ApplicationMessages {
-                inbound, params, ..
-            } => (
-                inbound.iter().map(inbound_kind).collect(),
-                params.as_ref().to_vec(),
-            ),
-            DelegateRequest::RegisterDelegate { .. }
-            | DelegateRequest::UnregisterDelegate(_)
-            | _ => (Vec::new(), Vec::new()),
-        };
-
-        let script = self.runtime.delegate_script.lock().unwrap().pop_front();
-        let record = |rt: &MockWasmRuntime, writes: Option<Vec<u8>>| {
-            rt.delegate_calls.lock().unwrap().push(key.clone());
-            rt.delegate_observations
+    let origin = super::runtime::resolve_message_origin(
+        &crate::wasm_runtime::new_inherited_origins(),
+        attestation.caller_delegate,
+        attestation.origin_contract,
+        &key,
+        attestation.connection_scope,
+    );
+    let script = state.script.lock().unwrap().pop_front();
+    let record = |rt: &MockDelegateState, writes: Option<Vec<u8>>| {
+        rt.calls.lock().unwrap().push(key.clone());
+        rt.observations.lock().unwrap().push(DelegateObservation {
+            delegate_key: key.clone(),
+            inbound_kinds: inbound_kinds.clone(),
+            observed_context: observed_context.clone(),
+            params: params.clone(),
+            secret_user,
+            origin: origin.clone(),
+            delegate_message_senders: delegate_message_senders.clone(),
+        });
+        if let Some(bytes) = writes {
+            rt.contexts
                 .lock()
                 .unwrap()
-                .push(DelegateObservation {
-                    delegate_key: key.clone(),
-                    inbound_kinds: inbound_kinds.clone(),
-                    observed_context: observed_context.clone(),
-                    params: params.clone(),
-                    secret_user,
-                });
-            if let Some(bytes) = writes {
-                rt.delegate_contexts
-                    .lock()
-                    .unwrap()
-                    .insert(context_key.clone(), bytes);
-            }
-        };
+                .insert(context_key.clone(), bytes);
+        }
+    };
 
-        let Some(run) = script else {
-            if self.runtime.delegate_calls.lock().unwrap().is_empty() {
-                return Err(ExecutorError::other(anyhow::anyhow!(
-                    "delegates not supported in MockWasmRuntime"
-                )));
-            }
-            // Script exhausted after a real scripted run: the delegate has
-            // nothing more to say. Record the entry so exclusion assertions
-            // still see it.
-            record(&self.runtime, None);
-            return Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse {
-                key,
-                values: Vec::new(),
-            });
-        };
-        record(&self.runtime, run.writes_context);
-        Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse {
+    let Some(run) = script else {
+        if state.calls.lock().unwrap().is_empty() {
+            return Err(ExecutorError::other(anyhow::anyhow!(
+                "delegates not supported in MockWasmRuntime"
+            )));
+        }
+        // Script exhausted after a real scripted run: the delegate has
+        // nothing more to say. Record the entry so exclusion assertions
+        // still see it.
+        record(state, None);
+        return Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse {
             key,
-            values: run.outbound,
-        })
-    }
+            values: Vec::new(),
+        });
+    };
+    record(state, run.writes_context);
+    Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse {
+        key,
+        values: run.outbound,
+    })
 }
 
 impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey> {
         self.bridged_lookup_key(instance_id)
+    }
+
+    /// Keeps the state (the mock has no disk to reclaim), but a contract whose
+    /// validate RECORDS (`ValidateOverride::Record`) also records its eviction
+    /// there as `b"evicted"`, so a test can read the order the loop ran a PUT
+    /// and an `EvictContract` in.
+    async fn remove_contract(
+        &mut self,
+        key: &ContractKey,
+        _expected_generation: u64,
+    ) -> Result<(), ExecutorError> {
+        if let Some(ValidateOverride::Record(seen)) = self.runtime.validate_overrides.get(key.id())
+        {
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(b"evicted".to_vec());
+        }
+        Ok(())
     }
 
     fn delegate_capabilities(
@@ -716,6 +1153,13 @@ impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
 
     fn op_manager_handle(&self) -> Option<std::sync::Arc<crate::node::OpManager>> {
         self.op_manager.clone()
+    }
+
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        self.runtime.fetch_code_by_hash(code_hash)
     }
 
     async fn fetch_contract(
@@ -763,24 +1207,69 @@ impl ContractExecutor for Executor<MockWasmRuntime, MockStateStorage> {
     async fn execute_delegate_request(
         &mut self,
         req: DelegateRequest<'_>,
-        _origin_contract: Option<&ContractInstanceId>,
-        _caller_delegate: Option<&DelegateKey>,
-        _connection_scope: crate::client_events::ConnectionScope,
+        origin_contract: Option<&ContractInstanceId>,
+        caller_delegate: Option<&DelegateKey>,
+        connection_scope: crate::client_events::ConnectionScope,
         user_context: Option<&UserSecretContext>,
     ) -> Response {
+        if let Some(runner) = self.runtime.delegate_lane.clone() {
+            use crate::contract::delegate_lane::DelegateRunner;
+            return runner
+                .run(
+                    req,
+                    origin_contract,
+                    caller_delegate,
+                    connection_scope,
+                    user_context,
+                )
+                .await;
+        }
         let user = user_context.map(|u| *u.user_id());
-        self.scripted_delegate_request(req, user, user)
+        let attestation = Attestation {
+            origin_contract,
+            caller_delegate,
+            connection_scope,
+        };
+        scripted_delegate_request(&self.runtime.delegate_state(), req, user, user, attestation)
+    }
+
+    fn delegate_runner(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::contract::delegate_lane::DelegateRunner>> {
+        self.runtime
+            .delegate_lane
+            .clone()
+            .map(|r| r as std::sync::Arc<dyn crate::contract::delegate_lane::DelegateRunner>)
     }
 
     async fn execute_delegate_hop(
         &mut self,
         req: DelegateRequest<'_>,
-        _caller_delegate: &DelegateKey,
-        _connection_scope: crate::client_events::ConnectionScope,
+        caller_delegate: &DelegateKey,
+        connection_scope: crate::client_events::ConnectionScope,
         user_context: Option<&UserSecretContext>,
     ) -> Response {
+        if let Some(runner) = self.runtime.delegate_lane.clone() {
+            use crate::contract::delegate_lane::DelegateRunner;
+            // The hop's attested caller rides through the runner, as in
+            // `RuntimePool::execute_delegate_hop`.
+            return runner
+                .run(
+                    req,
+                    None,
+                    Some(caller_delegate),
+                    connection_scope,
+                    user_context,
+                )
+                .await;
+        }
         let user = user_context.map(|u| *u.user_id());
-        self.scripted_delegate_request(req, user, user)
+        let attestation = Attestation {
+            origin_contract: None,
+            caller_delegate: Some(caller_delegate),
+            connection_scope,
+        };
+        scripted_delegate_request(&self.runtime.delegate_state(), req, user, user, attestation)
     }
 
     fn hosted_mode(&self) -> bool {
@@ -847,6 +1336,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: contract_store.unwrap_or_default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),
             delegate_contexts: DelegateContexts::default(),
@@ -856,6 +1346,9 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             registered_params: RegisteredParams::default(),
             unregistered_delegates: UnregisteredDelegates::default(),
             delegate_wrong_variant: std::sync::Arc::default(),
+            delegate_pause_after: std::sync::Arc::default(),
+            delegate_run_hook: std::sync::Arc::default(),
+            delegate_lane: None,
         };
 
         Executor::new(
@@ -886,6 +1379,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: InMemoryContractStore::default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),
             delegate_contexts: DelegateContexts::default(),
@@ -895,6 +1389,9 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             registered_params: RegisteredParams::default(),
             unregistered_delegates: UnregisteredDelegates::default(),
             delegate_wrong_variant: std::sync::Arc::default(),
+            delegate_pause_after: std::sync::Arc::default(),
+            delegate_run_hook: std::sync::Arc::default(),
+            delegate_lane: None,
         };
 
         Executor::new(state_store, || Ok(()), OperationMode::Local, runtime, None).await
@@ -917,6 +1414,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: InMemoryContractStore::default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),
             delegate_contexts: DelegateContexts::default(),
@@ -926,6 +1424,9 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             registered_params: RegisteredParams::default(),
             unregistered_delegates: UnregisteredDelegates::default(),
             delegate_wrong_variant: std::sync::Arc::default(),
+            delegate_pause_after: std::sync::Arc::default(),
+            delegate_run_hook: std::sync::Arc::default(),
+            delegate_lane: None,
         };
 
         Executor::new(

@@ -124,5 +124,34 @@
             </div>
         </div>
     </div>
+
+    <!-- Custom upload bandwidth limit modal (#6375). Lives OUTSIDE <main> so
+         the 5s auto-refresh swap never wipes user input while typing. -->
+    <div class="modal-overlay" id="bw-custom-modal" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="bw-custom-modal-title">
+            <h2 id="bw-custom-modal-title">Custom upload limit</h2>
+            <p class="note">
+                Limit how fast this node uploads to peers. Changes apply right away and are saved to <code>config.toml</code>.
+            </p>
+            <div class="bw-custom-row">
+                <label class="modal-field bw-custom-num-field">
+                    <span>Speed</span>
+                    <input type="number" id="bw-custom-value" min="0.01" step="any" inputmode="decimal" placeholder="1.5" />
+                </label>
+                <label class="modal-field bw-custom-unit-field">
+                    <span>Unit</span>
+                    <select id="bw-custom-unit">
+                        <option value="1000000" selected>MB/s</option>
+                        <option value="1000">KB/s</option>
+                    </select>
+                </label>
+            </div>
+            <div class="modal-status" id="bw-custom-status" role="status" aria-live="polite"></div>
+            <div class="modal-actions">
+                <button class="import-btn import-btn-secondary" type="button" id="bw-custom-cancel">Cancel</button>
+                <button class="import-btn import-btn-primary" type="button" id="bw-custom-submit">Save</button>
+            </div>
+        </div>
+    </div>
 </body>
 </html>

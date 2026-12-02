@@ -265,8 +265,20 @@ impl DelegateContextStore {
     }
 
     /// Store `bytes` as `user`'s context for `delegate`, then keep the cache
-    /// within its budget.
+    /// within its budget. Entries at or above `DelegateContext::MAX_SIZE` are
+    /// dropped (removing any prior slot) so callers can never read back a
+    /// context that would trip `DelegateContext::new`.
     pub(crate) fn store(&self, delegate: &DelegateKey, user: Option<&UserId>, bytes: Vec<u8>) {
+        if bytes.len() >= freenet_stdlib::prelude::DelegateContext::MAX_SIZE {
+            tracing::warn!(
+                delegate_key = %delegate,
+                bytes = bytes.len(),
+                max = freenet_stdlib::prelude::DelegateContext::MAX_SIZE,
+                "Refusing to cache delegate context at or above DelegateContext::MAX_SIZE"
+            );
+            self.remove(delegate, user);
+            return;
+        }
         // Charged by length, so hold no spare capacity beyond it.
         let mut bytes = bytes;
         bytes.shrink_to_fit();
@@ -542,6 +554,9 @@ pub(crate) fn prune_expired_contexts(cache: &DelegateContextCache) {
 /// `created_at` cap drops the entry at a fixed age regardless, so an always-busy
 /// entry can't be refreshed forever.
 ///
+/// An already-registered child is never given an entry by `create_delegate`,
+/// so after a restart or expiry it stays without one.
+///
 /// Dropping an entry never loses identity: secrets live in the SecretsStore
 /// keyed by delegate key (not here) and the DEK is re-derived from the node KEK.
 /// `tokio::time::Instant` mirrors [`DelegateContextEntry`].
@@ -745,12 +760,14 @@ pub(super) type InstanceId = i64;
 /// [`next_instance_id`] inside `WasmEngine::create_instance` and returned in
 /// the `InstanceHandle`, so no CALLER of `create_instance` can pick an id.
 ///
-/// Scope, stated precisely: this closes the `create_instance` surface only. The
-/// WASM ABI is a separate id surface that this does NOT validate: four host
-/// functions (`__frnt__logger__info`, `__frnt__rand__rand_bytes`,
-/// `__frnt__time__utc_now`, `__frnt__fill_buffer`) take an instance id as a
-/// guest-supplied parameter and look it up in these same maps. Do not read the
-/// paragraph above as "every id reaching these maps was issued here".
+/// Scope, stated precisely: this closes the `create_instance` surface. The
+/// WASM ABI is a separate id surface. Four host functions
+/// (`__frnt__logger__info`, `__frnt__rand__rand_bytes`,
+/// `__frnt__time__utc_now`, `__frnt__fill_buffer`) still take an instance id
+/// parameter, because it is part of the guest ABI, but the host ignores it and
+/// uses the instance the store recorded at guest entry
+/// (`HostState::calling_instance` in `wasmtime_engine.rs`). Do not reintroduce
+/// a lookup keyed by a guest-supplied id.
 ///
 /// Nor is it a type-level guarantee. `InstanceHandle.id` is `pub(super)`, so
 /// anything inside `wasm_runtime` can still construct a handle with a chosen id
@@ -801,59 +818,64 @@ pub(super) static CONTRACT_IO: LazyLock<DashMap<(InstanceId, i64), PendingContra
 ///
 /// Called by the contract's `StreamingBuffer::read` when the buffer is exhausted.
 /// Returns the number of bytes written into the buffer, or 0 for EOF.
-pub(super) fn fill_buffer_impl(instance_id: InstanceId, buf_ptr_offset: i64) -> u32 {
+///
+/// The builder's fields live in guest memory and the guest may have rewritten
+/// them since the host created the buffer, so they are re-checked against
+/// linear memory on every call. A builder that no longer describes guest-owned
+/// memory is an error, which the caller turns into a trap.
+pub(super) fn fill_buffer_impl(
+    instance_id: InstanceId,
+    buf_ptr_offset: i64,
+) -> Result<u32, super::guest_mem::GuestMemoryError> {
     use freenet_stdlib::memory::WasmLinearMem;
-    use freenet_stdlib::memory::buf::{BufferBuilder, compute_ptr};
 
     let Some(mut pending) = CONTRACT_IO.get_mut(&(instance_id, buf_ptr_offset)) else {
-        return 0; // No pending data — all data fit in the initial buffer
+        return Ok(0); // No pending data — all data fit in the initial buffer
     };
     if pending.cursor >= pending.data.len() {
-        return 0; // EOF
+        return Ok(0); // EOF
     }
     let Some(info) = MEM_ADDR.get(&instance_id) else {
-        // This is a programming error: refresh_mem_addr_from_caller should always
-        // populate MEM_ADDR before this callback runs. Returning 0 here would
-        // silently truncate contract state, so we panic to surface the bug.
-        panic!(
-            "fill_buffer_impl: MEM_ADDR missing for instance {instance_id} — \
-             this indicates a bug in the WASM runtime (memory info not refreshed)"
-        );
+        // Reachable: after a wall-clock timeout the guest can keep running on
+        // an abandoned thread while its `RunningInstance` is dropped (removing
+        // the `MEM_ADDR` record) before the `CONTRACT_IO` guard clears its
+        // pending input. Returning 0 would report EOF and silently truncate
+        // the input, so trap the guest instead. Never panic here: this runs
+        // on behalf of guest code.
+        return Err(super::guest_mem::GuestMemoryError::InstanceNotRecorded { instance_id });
     };
     // SAFETY: `start_ptr` and `mem_size` come from the live wasmtime Caller's memory
     // export, refreshed by `refresh_mem_addr_from_caller` before this function is called.
     let linear_mem =
         unsafe { WasmLinearMem::new(info.start_ptr as *const u8, info.mem_size as u64) };
 
-    // Get the BufferBuilder in WASM memory
-    let builder_ptr = compute_ptr(buf_ptr_offset as *mut BufferBuilder, &linear_mem);
-    // SAFETY: `builder_ptr` was computed from the WASM-side buffer offset and the
-    // validated linear memory base. The buffer was allocated by `initiate_buffer`.
-    let builder = unsafe { &mut *builder_ptr };
-    let capacity = builder.capacity();
+    let builder = super::guest_mem::check_buffer_builder(&linear_mem, buf_ptr_offset)?;
+    let base = linear_mem.start_ptr as *mut u8;
 
-    // SAFETY: The read/write pointers and data buffer are within the WASM linear
-    // memory region validated above. We reset them to 0 and write the next chunk.
+    let remaining = &pending.data[pending.cursor..];
+    let chunk_size = remaining.len().min(builder.capacity as usize);
+    // SAFETY: `check_buffer_builder` verified that both position counters
+    // (4 bytes each, 4-aligned) and the data region `[start, start + capacity)`
+    // lie inside the live linear memory described by `linear_mem`, and that
+    // they are disjoint from each other and from `remaining` (a host `Vec`).
+    // `chunk_size <= capacity`. No guest code runs during this host call.
     unsafe {
-        // Reset read/write pointers to 0
-        let read_ptr = compute_ptr(builder.last_read_ptr(), &linear_mem);
-        let write_ptr = compute_ptr(builder.last_write_ptr(), &linear_mem);
-        *read_ptr = 0;
-        *write_ptr = 0;
-
-        // Copy next chunk from pending data into the buffer
-        let remaining = &pending.data[pending.cursor..];
-        let chunk_size = remaining.len().min(capacity);
-        let buf_data_ptr = compute_ptr(builder.start(), &linear_mem);
-        std::ptr::copy_nonoverlapping(remaining.as_ptr(), buf_data_ptr, chunk_size);
-
-        // Update write pointer to reflect bytes written
-        let write_ptr = compute_ptr(builder.last_write_ptr(), &linear_mem);
-        *write_ptr = chunk_size as u32;
-
-        pending.cursor += chunk_size;
-        chunk_size as u32
+        // Reset the read position, write the next chunk, and record its length.
+        base.add(builder.last_read as usize)
+            .cast::<u32>()
+            .write_unaligned(0u32.to_le());
+        std::ptr::copy_nonoverlapping(
+            remaining.as_ptr(),
+            base.add(builder.start as usize),
+            chunk_size,
+        );
+        base.add(builder.last_write as usize)
+            .cast::<u32>()
+            .write_unaligned((chunk_size as u32).to_le());
     }
+
+    pending.cursor += chunk_size;
+    Ok(chunk_size as u32)
 }
 
 /// Error codes returned by host functions.
@@ -1065,6 +1087,27 @@ pub(super) struct DelegateCallEnv {
     /// after an unrelated release-profile change.
     ///
     secret_read_memo: std::cell::RefCell<SecretReadMemo>,
+    /// Set the first time a secret READ fails with an I/O error rather than the
+    /// secret being absent. #5857. (A blob that reads but fails to
+    /// authenticate keeps its old answer, see #6323.)
+    ///
+    /// A delegate cannot be trusted to tell that apart from "no such secret":
+    /// every stdlib guest to date maps ANY negative return of `get_secret` /
+    /// `get_secret_len` to `None`, so a new error code would be read as absence
+    /// by every delegate already deployed, and those are the ones that matter
+    /// (frozen predecessor generations are never rebuilt). Acting on "absent"
+    /// by initialising or overwriting the secret is the data-loss shape.
+    ///
+    /// So the call is POISONED: the read returns `ERR_STORAGE_FAILED`, secret
+    /// writes, removals and delegate creation are refused for the rest of the
+    /// call, and `exec_inbound_with_env` fails the whole call once `process()`
+    /// returns, so no guest can handle the code and carry on. Effects made
+    /// BEFORE the failed read (an earlier `set_secret`) are not rolled back, so
+    /// a retried call must be safe to repeat.
+    ///
+    /// Holds the first failure's text. Behind a `RefCell` like `context`, for
+    /// the same reason: nothing needs a `&mut DelegateCallEnv`.
+    secret_read_failure: std::cell::RefCell<Option<String>>,
 }
 
 // SAFETY: `DELEGATE_ENV` is a `static`, so its `DashMap` must be `Sync`, which
@@ -1230,6 +1273,17 @@ impl std::ops::Deref for DelegateEnvSlot {
     }
 }
 
+/// The delegate key of the call running as `instance`, for timeout diagnostics
+/// only (river#1017). `None` if the call's env is not registered. Takes a
+/// shared `DELEGATE_ENV` reference for the duration of one `to_string`. Call it
+/// on the calling thread BEFORE the guest starts, never from a host function or
+/// after a timeout, where it could queue behind a stuck host call's `Ref`.
+pub(super) fn delegate_key_for_log(instance: InstanceId) -> Option<String> {
+    DELEGATE_ENV
+        .get(&instance)
+        .map(|env| env.delegate_key.to_string())
+}
+
 /// Typed errors from `DelegateCallEnv` contract operations.
 ///
 /// Replaces string-based error matching so `_impl` host functions can map
@@ -1294,6 +1348,7 @@ impl DelegateCallEnv {
             created_delegates_count,
             inherited_origins,
             secret_read_memo: std::cell::RefCell::new(None),
+            secret_read_failure: std::cell::RefCell::new(None),
         }
     }
 
@@ -1372,12 +1427,64 @@ impl DelegateCallEnv {
                 return Ok(f(plaintext));
             }
         }
-        let plaintext =
-            self.secret_store()
-                .get_secret(&self.delegate_key, secret_id, self.secret_scope())?;
+        let plaintext = self.secret_store().get_secret_for_delegate(
+            &self.delegate_key,
+            secret_id,
+            self.secret_scope(),
+        )?;
         let out = f(&plaintext);
         *self.secret_read_memo.borrow_mut() = Some((*secret_id.hash(), plaintext));
         Ok(out)
+    }
+
+    /// Classify a failed secret read (#5857). Returns the host error code to
+    /// hand the guest: `ERR_STORAGE_FAILED` for an I/O failure, in which case
+    /// the call is poisoned (see the `secret_read_failure` field docs), and
+    /// `ERR_SECRET_NOT_FOUND` for everything else, including a blob that fails
+    /// to authenticate (#6323).
+    fn classify_secret_read_error(&self, secret_id: &SecretsId, e: &SecretStoreError) -> i32 {
+        // Scope: I/O failures, which are transient and retryable. A blob that
+        // reads but does not authenticate is deterministic corruption or a key
+        // mismatch; retrying cannot help and failing the call would leave the
+        // delegate unable to run at all, so it keeps its historical answer.
+        if !matches!(e, SecretStoreError::IO(_)) {
+            return error_codes::ERR_SECRET_NOT_FOUND;
+        }
+        tracing::error!(
+            delegate = %self.delegate_key,
+            secret_id = ?secret_id,
+            error = %e,
+            "secret read I/O failure (not an absent secret); poisoning this delegate call"
+        );
+        self.secret_read_failure
+            .borrow_mut()
+            .get_or_insert_with(|| e.to_string());
+        error_codes::ERR_STORAGE_FAILED
+    }
+
+    /// Record a failed secret-key enumeration (an I/O error reading the key
+    /// registry) as a read failure of this call (#5857) and return the host
+    /// error code for the guest.
+    fn record_secret_enumeration_failure(&self, e: &std::io::Error) -> i32 {
+        tracing::error!(
+            delegate = %self.delegate_key,
+            error = %e,
+            "secret enumeration I/O failure (not an empty set); poisoning this delegate call"
+        );
+        self.secret_read_failure
+            .borrow_mut()
+            .get_or_insert_with(|| format!("key registry read failed: {e}"));
+        error_codes::ERR_STORAGE_FAILED
+    }
+
+    /// The first non-absence secret read failure of this call, if any.
+    pub(super) fn secret_read_failure(&self) -> Option<String> {
+        self.secret_read_failure.borrow().clone()
+    }
+
+    /// Whether a secret read has failed during this call (it is poisoned).
+    fn secret_reads_poisoned(&self) -> bool {
+        self.secret_read_failure.borrow().is_some()
     }
 
     /// Drop the read memo.
@@ -1413,7 +1520,8 @@ impl DelegateCallEnv {
     /// Create a new delegate synchronously during process() execution.
     ///
     /// Validates resource limits, constructs a DelegateContainer from the raw WASM bytes,
-    /// registers it in the delegate store and secret store, and records creator attestation.
+    /// registers it in the delegate store and secret store, and records creator
+    /// attestation for a newly created delegate.
     ///
     /// Note: WASM bytes are stored as-is. Validation is deferred to execution time
     /// (when the delegate is actually invoked). Depth tracking is per-call only — child
@@ -1427,6 +1535,12 @@ impl DelegateCallEnv {
     ///   delegate's DEK from the node KEK; it is not key material and any
     ///   value works. See `SecretsStore::register_delegate`.
     /// * `nonce_bytes` - 24-byte field, discarded for the same reason.
+    ///
+    /// If the delegate is already registered, its key is returned and its
+    /// inherited origins are left unchanged, whether or not an entry exists.
+    /// After a restart or TTL expiry an already-registered child therefore has
+    /// no inherited origin, and tokenless callers resolve to no origin, as
+    /// after the idle TTL. The call counts toward the per-call creation limit.
     ///
     /// # Returns
     /// The new delegate's `DelegateKey` on success, or a `DelegateCreateError`.
@@ -1445,6 +1559,15 @@ impl DelegateCallEnv {
         use freenet_stdlib::prelude::{
             Delegate, DelegateCode, DelegateContainer, DelegateWasmAPIVersion, Parameters,
         };
+
+        // A failed secret read poisons the call (#5857): the guest may be
+        // acting on a belief that something is absent, and a created delegate
+        // is durable, while the call is about to fail and be retried.
+        if self.secret_reads_poisoned() {
+            return Err(DelegateCreateError::StoreFailed(
+                "an earlier secret read failed in this call".to_string(),
+            ));
+        }
 
         // Check per-call creation limit
         let current = self.creations_this_call.get();
@@ -1493,6 +1616,24 @@ impl DelegateCallEnv {
         let container = DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(delegate));
 
         let child_key = container.key().clone();
+
+        // An already-registered delegate is left exactly as it is: return its
+        // key without registering again or touching its inherited origins.
+        // The call still counts toward the per-call creation limit, so a guest
+        // cannot loop on existing keys, but not toward the node-wide count of
+        // created delegates, which holds one slot per delegate.
+        // Deliberately not insert-if-absent: a missing inherited-origins entry
+        // (after a restart or TTL expiry) cannot be told apart from "never
+        // created by this parent", so filling it in here would let any creator
+        // set the attribution of a delegate it did not create.
+        if self
+            .delegate_store_mut()
+            .fetch_delegate(&child_key, &params_owned)
+            .is_some()
+        {
+            self.creations_this_call.set(current + 1);
+            return Ok(child_key);
+        }
 
         // Build cipher and nonce
         let cipher = XChaCha20Poly1305::new((&cipher_bytes).into());
@@ -1588,14 +1729,23 @@ fn current_instance_id() -> InstanceId {
     CURRENT_DELEGATE_INSTANCE.with(|c| c.get())
 }
 
-/// Validates memory bounds and computes a pointer within WASM linear memory.
+/// Validates memory bounds and computes an unaligned byte pointer within WASM linear memory.
 ///
 /// # Safety
-/// This function validates that the pointer arithmetic is safe. It checks for:
-/// - Negative offsets (which would access memory before WASM linear memory)
+/// This function validates that the byte range `[ptr, ptr + size)` lies within
+/// the instance's live linear memory, has `end_offset <= isize::MAX`, does not
+/// originate from a null base, and does not wrap around the host address space.
+/// It checks for:
+/// - Negative offsets or offsets exceeding `usize::MAX`
+/// - Null linear-memory base pointers (even when `ptr > 0` or `size == 0`)
 /// - Overflow when adding offset + size
-/// - Access exceeding the instance's current allocated memory size
-/// - Overflow when adding start_ptr + ptr
+/// - Access exceeding the instance's current allocated memory size or `isize::MAX`
+/// - Host address wraparound across `[base + ptr, base + ptr + size)`
+///
+/// It intentionally returns `*mut u8` and performs NO alignment check: guest
+/// offsets are untrusted and may have arbitrary byte alignment. Callers reading
+/// or writing multi-byte types must cast and use `ptr::read_unaligned` /
+/// `ptr::write_unaligned` (or `ptr::copy_nonoverlapping` on byte slices).
 ///
 /// The `mem_size` parameter reflects the live memory size at the moment of the call.
 /// Every host function calls `refresh_mem_addr_from_caller` before invoking this helper,
@@ -1611,49 +1761,70 @@ fn current_instance_id() -> InstanceId {
 /// * `mem_size` - Current live memory size in bytes (refreshed before each host call)
 ///
 /// # Returns
-/// * `Some(*mut T)` - Valid pointer within current memory bounds
-/// * `None` - Pointer would be out of bounds or overflow
+/// * `Some(*mut u8)` - Valid non-null byte pointer within current memory bounds
+/// * `None` - Pointer would be out of bounds, null-based, or overflow
 #[inline(always)]
-fn validate_and_compute_ptr<T>(
+fn validate_and_compute_ptr(
     ptr: i64,
     start_ptr: i64,
     size: usize,
     mem_size: usize,
-) -> Option<*mut T> {
-    // Check for negative offset (invalid - would access before WASM memory)
-    if ptr < 0 {
-        tracing::warn!("Memory bounds violation: negative offset {ptr}");
+) -> Option<*mut u8> {
+    // Reject negative offsets and offsets that do not fit in `usize` (e.g. 32-bit targets).
+    let Ok(ptr_usize) = usize::try_from(ptr) else {
+        tracing::warn!("Memory bounds violation: invalid offset {ptr}");
+        return None;
+    };
+
+    // Convert base address to unsigned `usize` and reject null linear-memory bases:
+    // a null base cannot back guest memory at any offset or length (and `from_raw_parts`,
+    // `&mut *slice_from_raw_parts_mut`, and `copy_nonoverlapping` require non-null even
+    // for zero-length accesses).
+    let Ok(base) = usize::try_from(start_ptr as u64) else {
+        tracing::warn!("Memory bounds violation: invalid base pointer {start_ptr}");
+        return None;
+    };
+    if base == 0 {
+        tracing::warn!("Memory bounds violation: null base pointer");
         return None;
     }
 
-    let ptr_usize = ptr as usize;
-
-    // Check for overflow when adding size to offset
+    // Check for overflow when adding size to offset, verify the entire range is within
+    // live linear memory, and bound `end_offset <= isize::MAX` (required by Rust slice
+    // and pointer-offset invariants).
     let end_offset = ptr_usize.checked_add(size)?;
-
-    // Verify the entire access range is within the instance's current allocated memory.
-    // `mem_size` is the live size refreshed from the wasmtime Caller immediately before
-    // this call, so it accurately reflects any memory.grow that occurred during execution.
-    // As a defence-in-depth, mem_size is also bounded by the engine's ResourceLimiter
-    // at 256 MiB (DEFAULT_MAX_MEMORY_PAGES × WASM_PAGE_SIZE), so this check is always
-    // at least as tight as the theoretical maximum.
-    if end_offset > mem_size {
+    if end_offset > mem_size || end_offset > isize::MAX as usize {
         tracing::warn!(
             "Memory bounds violation: access range [{ptr_usize}, {end_offset}) exceeds current memory size {mem_size}"
         );
         return None;
     }
 
-    // Check for overflow when computing the host pointer
-    // start_ptr is the host address (i64), ptr is the WASM offset (i64)
-    let host_ptr = start_ptr.checked_add(ptr)?;
+    // Verify the entire host byte range `[base + ptr_usize, base + end_offset)`
+    // does not wrap around `usize::MAX` (and therefore cannot cross null).
+    let _end_host = base.checked_add(end_offset)?;
 
-    // Safe to return the computed pointer
-    Some(host_ptr as *mut T)
+    Some((base + ptr_usize) as *mut u8)
 }
 
 pub(super) mod log {
     use super::*;
+
+    /// Render at most `MAX_GUEST_ERROR_TEXT_BYTES` of a guest log line. `bytes`
+    /// is the prefix already cut to that bound; `full_len` is the length the
+    /// guest asked to log.
+    pub(super) fn guest_log_message(bytes: &[u8], full_len: usize) -> String {
+        let mut msg = String::from_utf8_lossy(bytes).into_owned();
+        if full_len > bytes.len() {
+            // The cut may split a multi-byte char, which lossy decoding turns
+            // into U+FFFD; drop that trailing artefact.
+            while msg.ends_with('\u{FFFD}') {
+                msg.pop();
+            }
+            msg.push_str(&format!("... [truncated, {full_len} bytes total]"));
+        }
+        msg
+    }
 
     // TODO: this API right now is just a patch, ideally we want to impl a tracing subscriber
     // that can be used in wasm and that under the hood will just pass data to the host via
@@ -1663,19 +1834,35 @@ pub(super) mod log {
             tracing::error!("freenet_log::info called with unset module id");
             return;
         }
-        let info = MEM_ADDR.get(&id).expect("instance mem space not recorded");
-        let Some(ptr) =
-            validate_and_compute_ptr::<u8>(ptr, info.start_ptr, len as usize, info.mem_size)
+        // No record yet is reachable from guest code (a start function runs
+        // before `RunningInstance::new` records the instance), so it is an
+        // ordinary refusal, not a panic.
+        let Some(info) = MEM_ADDR.get(&id) else {
+            tracing::debug!(
+                instance_id = id,
+                "freenet_log::info: instance memory not recorded"
+            );
+            return;
+        };
+        let Ok(full_len) = usize::try_from(len) else {
+            tracing::warn!("Invalid negative length in freenet_log::info: {len}");
+            return;
+        };
+        let Some(ptr) = validate_and_compute_ptr(ptr, info.start_ptr, full_len, info.mem_size)
         else {
             tracing::error!("Memory bounds violation in freenet_log::info");
             return;
         };
-        // SAFETY: `ptr` was validated by `validate_and_compute_ptr` to be within the
-        // WASM linear memory bounds. The bytes come from an untrusted WASM contract and
-        // may not be valid UTF-8, so we use from_utf8_lossy which replaces invalid byte
+        // Only a bounded prefix is read: the guest picks `len`, and logging all
+        // of it lets one call write up to the whole linear memory to the logs.
+        let take = full_len.min(super::super::error::MAX_GUEST_ERROR_TEXT_BYTES);
+        // SAFETY: `ptr` was validated by `validate_and_compute_ptr` to cover
+        // `len` bytes of WASM linear memory, and `take <= len`. The bytes come
+        // from an untrusted WASM contract and may not be valid UTF-8, so
+        // `guest_log_message` uses from_utf8_lossy, which replaces invalid byte
         // sequences with U+FFFD rather than invoking undefined behavior.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-        let msg = String::from_utf8_lossy(bytes);
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, take) };
+        let msg = guest_log_message(bytes, full_len);
         tracing::info!(target: "contract", contract = %info.value().key(), "{msg}");
     }
 }
@@ -1693,9 +1880,17 @@ pub(super) mod rand {
             );
             return;
         }
-        let info = MEM_ADDR.get(&id).expect("instance mem space not recorded");
-        let Some(ptr) =
-            validate_and_compute_ptr::<u8>(ptr, info.start_ptr, len as usize, info.mem_size)
+        // No record yet is reachable from guest code (a start function runs
+        // before `RunningInstance::new` records the instance), so it is an
+        // ordinary refusal, not a panic.
+        let Some(info) = MEM_ADDR.get(&id) else {
+            tracing::debug!(
+                instance_id = id,
+                "freenet_rand::rand_bytes: instance memory not recorded"
+            );
+            return;
+        };
+        let Some(ptr) = validate_and_compute_ptr(ptr, info.start_ptr, len as usize, info.mem_size)
         else {
             tracing::error!("Memory bounds violation in freenet_rand::rand_bytes");
             return;
@@ -1835,9 +2030,18 @@ pub(super) mod time {
             );
             return;
         }
-        let info = MEM_ADDR.get(&id).expect("instance mem space not recorded");
+        // No record yet is reachable from guest code (a start function runs
+        // before `RunningInstance::new` records the instance), so it is an
+        // ordinary refusal, not a panic.
+        let Some(info) = MEM_ADDR.get(&id) else {
+            tracing::debug!(
+                instance_id = id,
+                "freenet_time::utc_now: instance memory not recorded"
+            );
+            return;
+        };
         let now = contract_now();
-        let Some(ptr) = validate_and_compute_ptr::<DateTime<UtcOriginal>>(
+        let Some(ptr) = validate_and_compute_ptr(
             ptr,
             info.start_ptr,
             std::mem::size_of::<DateTime<UtcOriginal>>(),
@@ -1846,10 +2050,12 @@ pub(super) mod time {
             tracing::error!("Memory bounds violation in freenet_time::utc_now");
             return;
         };
-        // SAFETY: `ptr` was validated by `validate_and_compute_ptr` to point to a region
-        // large enough for `DateTime<Utc>` within the WASM linear memory.
+        // SAFETY: `ptr` was validated by `validate_and_compute_ptr` to point to
+        // `size_of::<DateTime<UtcOriginal>>()` writable bytes within WASM linear
+        // memory. Guest offsets have no alignment guarantee, so `write_unaligned`
+        // is required.
         unsafe {
-            ptr.write(now);
+            ptr.cast::<DateTime<UtcOriginal>>().write_unaligned(now);
         };
     }
 
@@ -1933,6 +2139,102 @@ pub(super) mod time {
             .join()
             .unwrap();
         }
+
+        /// Regression test for misaligned guest pointers passed to `utc_now`:
+        /// guest linear-memory offsets have no alignment guarantee, so every
+        /// offset within bounds must succeed without UB/panic and write the
+        /// exact `DateTime<Utc>` bytes without touching adjacent sentinel bytes.
+        /// Note: under debug `ub_checks` (or Miri), an aligned `ptr::write` on
+        /// misaligned offsets is caught directly; in release builds on x86_64
+        /// this still pins exact byte placement and bounds enforcement.
+        #[test]
+        fn utc_now_writes_exact_timestamp_at_unaligned_guest_offsets() {
+            use freenet_stdlib::prelude::{CodeHash, DelegateKey};
+
+            use crate::util::time_source::TimeSource;
+            use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+
+            struct MemAddrGuard(InstanceId);
+            impl Drop for MemAddrGuard {
+                fn drop(&mut self) {
+                    MEM_ADDR.remove(&self.0);
+                }
+            }
+
+            const SENTINEL: u8 = 0xAA;
+
+            let test_id = next_instance_id();
+            let mock_clock = Arc::new(SharedMockTimeSource::new());
+            let expected = DateTime::<UtcOriginal>::from(mock_clock.system_time_now());
+            let _clock_guard = override_contract_clock(Arc::clone(&mock_clock) as DynTimeSource);
+
+            let size = std::mem::size_of::<DateTime<UtcOriginal>>();
+            let align = std::mem::align_of::<DateTime<UtcOriginal>>();
+            assert!(
+                align > 1,
+                "premise: DateTime<Utc> requires >1-byte alignment so misaligned offsets exist"
+            );
+
+            let mut mem = vec![SENTINEL; size + align + 8];
+            let dk = DelegateKey::new([0x11; 32], CodeHash::new([0x22; 32]));
+            let _mem_guard = MemAddrGuard(test_id);
+
+            let valid_offsets: Vec<usize> = (0..=align)
+                .chain(std::iter::once(mem.len() - size))
+                .collect();
+
+            for offset in valid_offsets {
+                mem.fill(SENTINEL);
+                // Refresh `MEM_ADDR` after `mem.fill` creates a `&mut [u8]` so
+                // the exposed base pointer stays valid under Stacked/Tree Borrows.
+                MEM_ADDR.insert(
+                    test_id,
+                    InstanceInfo::new(
+                        mem.as_mut_ptr() as i64,
+                        mem.len(),
+                        Key::Delegate(dk.clone()),
+                    ),
+                );
+                utc_now(test_id, offset as i64);
+
+                // SAFETY: `offset + size <= mem.len()`, `utc_now` wrote a valid
+                // `DateTime<UtcOriginal>` bit pattern into `[offset, offset + size)`,
+                // and `read_unaligned` handles arbitrary byte alignment.
+                let actual = unsafe {
+                    mem.as_ptr()
+                        .add(offset)
+                        .cast::<DateTime<UtcOriginal>>()
+                        .read_unaligned()
+                };
+                assert_eq!(actual, expected, "timestamp mismatch at offset {offset}");
+                assert!(
+                    mem[..offset].iter().all(|&b| b == SENTINEL),
+                    "bytes before offset {offset} were clobbered"
+                );
+                assert!(
+                    mem[offset + size..].iter().all(|&b| b == SENTINEL),
+                    "bytes after offset {offset} were clobbered"
+                );
+            }
+
+            // Out-of-bounds and negative offsets must leave memory untouched.
+            for bad_offset in [-1i64, (mem.len() - size + 1) as i64, mem.len() as i64] {
+                mem.fill(SENTINEL);
+                MEM_ADDR.insert(
+                    test_id,
+                    InstanceInfo::new(
+                        mem.as_mut_ptr() as i64,
+                        mem.len(),
+                        Key::Delegate(dk.clone()),
+                    ),
+                );
+                utc_now(test_id, bad_offset);
+                assert!(
+                    mem.iter().all(|&b| b == SENTINEL),
+                    "out-of-bounds offset {bad_offset} modified guest memory"
+                );
+            }
+        }
     }
 }
 
@@ -1950,7 +2252,7 @@ pub(super) mod time {
 /// - Returns non-negative values on success (usually byte counts)
 /// - Returns `ERR_NOT_IN_PROCESS` (-1) if called outside process()
 /// - Returns `ERR_INVALID_PARAM` (-4) for invalid parameters (negative length)
-/// - Returns `ERR_CONTEXT_TOO_LARGE` (-5) if context exceeds i32::MAX bytes
+/// - Returns `ERR_CONTEXT_TOO_LARGE` (-5) if context meets or exceeds `DelegateContext::MAX_SIZE` (or exceeds `i32::MAX` on read)
 pub(super) mod delegate_context {
     use super::*;
 
@@ -2006,7 +2308,7 @@ pub(super) mod delegate_context {
         if to_copy == 0 {
             return 0;
         }
-        let Some(dst) = validate_and_compute_ptr::<u8>(ptr, info.start_ptr, to_copy, info.mem_size)
+        let Some(dst) = validate_and_compute_ptr(ptr, info.start_ptr, to_copy, info.mem_size)
         else {
             tracing::error!("Memory bounds violation in delegate context_read");
             return error_codes::ERR_MEMORY_BOUNDS;
@@ -2027,6 +2329,7 @@ pub(super) mod delegate_context {
     /// - `SUCCESS` (0): write succeeded
     /// - `ERR_NOT_IN_PROCESS`: called outside process()
     /// - `ERR_INVALID_PARAM`: invalid parameter (negative length)
+    /// - `ERR_CONTEXT_TOO_LARGE`: `len` meets or exceeds `DelegateContext::MAX_SIZE`
     pub(crate) fn context_write(ptr: i64, len: i32) -> i32 {
         let id = current_instance_id();
         if id == -1 {
@@ -2036,6 +2339,14 @@ pub(super) mod delegate_context {
         if len < 0 {
             tracing::warn!("delegate context_write called with negative length: {len}");
             return error_codes::ERR_INVALID_PARAM;
+        }
+        if (len as usize) >= freenet_stdlib::prelude::DelegateContext::MAX_SIZE {
+            tracing::warn!(
+                len,
+                max = freenet_stdlib::prelude::DelegateContext::MAX_SIZE,
+                "delegate context_write rejected: length meets or exceeds DelegateContext::MAX_SIZE"
+            );
+            return error_codes::ERR_CONTEXT_TOO_LARGE;
         }
         let Some(info) = MEM_ADDR.get(&id) else {
             tracing::warn!("instance mem space not recorded for {id}");
@@ -2052,8 +2363,7 @@ pub(super) mod delegate_context {
             env.context.borrow_mut().clear();
             return error_codes::SUCCESS;
         }
-        let Some(src) =
-            validate_and_compute_ptr::<u8>(ptr, info.start_ptr, len as usize, info.mem_size)
+        let Some(src) = validate_and_compute_ptr(ptr, info.start_ptr, len as usize, info.mem_size)
         else {
             tracing::error!("Memory bounds violation in delegate context_write");
             return error_codes::ERR_MEMORY_BOUNDS;
@@ -2077,7 +2387,11 @@ pub(super) mod delegate_context {
 /// - Returns non-negative values on success (usually byte counts)
 /// - Returns `ERR_NOT_IN_PROCESS` (-1) if called outside process()
 /// - Returns `ERR_SECRET_NOT_FOUND` (-2) if secret doesn't exist
-/// - Returns `ERR_STORAGE_FAILED` (-3) if storage operation failed
+/// - Returns `ERR_STORAGE_FAILED` (-3) if storage operation failed. A secret
+///   READ that fails with an I/O error (as opposed to the secret being absent)
+///   also returns this, and additionally poisons the call: later
+///   `set_secret` / `remove_secret` / `create_delegate` are refused and the
+///   whole `process()` call fails when it returns (#5857).
 /// - Returns `ERR_INVALID_PARAM` (-4) for invalid parameters (negative length)
 /// - Returns `ERR_BUFFER_TOO_SMALL` (-6) if output buffer is too small
 pub(super) mod delegate_secrets {
@@ -2090,6 +2404,7 @@ pub(super) mod delegate_secrets {
     /// - Non-negative: secret length in bytes
     /// - `ERR_NOT_IN_PROCESS`: called outside process()
     /// - `ERR_SECRET_NOT_FOUND`: secret doesn't exist
+    /// - `ERR_STORAGE_FAILED`: the read failed (I/O); the call is poisoned
     /// - `ERR_INVALID_PARAM`: invalid parameter (negative key length)
     pub(crate) fn get_secret_len(key_ptr: i64, key_len: i32) -> i32 {
         let id = current_instance_id();
@@ -2111,12 +2426,9 @@ pub(super) mod delegate_secrets {
         };
 
         // Read the secret key from WASM memory
-        let Some(key_src) = validate_and_compute_ptr::<u8>(
-            key_ptr,
-            info.start_ptr,
-            key_len as usize,
-            info.mem_size,
-        ) else {
+        let Some(key_src) =
+            validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
+        else {
             tracing::error!("Memory bounds violation in delegate get_secret_len");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
@@ -2149,7 +2461,7 @@ pub(super) mod delegate_secrets {
                     error = %e,
                     "get_secret_len: secret not found or storage error"
                 );
-                error_codes::ERR_SECRET_NOT_FOUND
+                env.classify_secret_read_error(&secret_id, &e)
             }
         }
     }
@@ -2161,6 +2473,7 @@ pub(super) mod delegate_secrets {
     /// - Non-negative: number of bytes written
     /// - `ERR_NOT_IN_PROCESS`: called outside process()
     /// - `ERR_SECRET_NOT_FOUND`: secret doesn't exist
+    /// - `ERR_STORAGE_FAILED`: the read failed (I/O); the call is poisoned
     /// - `ERR_INVALID_PARAM`: invalid parameter (negative length)
     /// - `ERR_BUFFER_TOO_SMALL`: output buffer is too small (use get_secret_len first)
     pub(crate) fn get_secret(key_ptr: i64, key_len: i32, out_ptr: i64, out_len: i32) -> i32 {
@@ -2185,12 +2498,9 @@ pub(super) mod delegate_secrets {
         };
 
         // Read the secret key from WASM memory
-        let Some(key_src) = validate_and_compute_ptr::<u8>(
-            key_ptr,
-            info.start_ptr,
-            key_len as usize,
-            info.mem_size,
-        ) else {
+        let Some(key_src) =
+            validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
+        else {
             tracing::error!("Memory bounds violation in delegate get_secret (key)");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
@@ -2219,7 +2529,7 @@ pub(super) mod delegate_secrets {
             }
 
             let Some(dst) =
-                validate_and_compute_ptr::<u8>(out_ptr, info.start_ptr, secret_len, info.mem_size)
+                validate_and_compute_ptr(out_ptr, info.start_ptr, secret_len, info.mem_size)
             else {
                 tracing::error!("Memory bounds violation in delegate get_secret (output)");
                 return error_codes::ERR_MEMORY_BOUNDS;
@@ -2250,7 +2560,7 @@ pub(super) mod delegate_secrets {
                     error = %e,
                     "get_secret: secret not found or storage error"
                 );
-                error_codes::ERR_SECRET_NOT_FOUND
+                env.classify_secret_read_error(&secret_id, &e)
             }
         }
     }
@@ -2261,7 +2571,8 @@ pub(super) mod delegate_secrets {
     /// ## Returns
     /// - `SUCCESS` (0): store succeeded
     /// - `ERR_NOT_IN_PROCESS`: called outside process()
-    /// - `ERR_STORAGE_FAILED`: storage operation failed
+    /// - `ERR_STORAGE_FAILED`: storage operation failed, or an earlier secret
+    ///   read in this call failed (the call is poisoned, #5857)
     /// - `ERR_INVALID_PARAM`: invalid parameter (negative length)
     pub(crate) fn set_secret(key_ptr: i64, key_len: i32, val_ptr: i64, val_len: i32) -> i32 {
         let id = current_instance_id();
@@ -2285,12 +2596,9 @@ pub(super) mod delegate_secrets {
         };
 
         // Read key and value from WASM memory
-        let Some(key_src) = validate_and_compute_ptr::<u8>(
-            key_ptr,
-            info.start_ptr,
-            key_len as usize,
-            info.mem_size,
-        ) else {
+        let Some(key_src) =
+            validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
+        else {
             tracing::error!("Memory bounds violation in delegate set_secret (key)");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
@@ -2299,12 +2607,9 @@ pub(super) mod delegate_secrets {
         let key_bytes = unsafe { std::slice::from_raw_parts(key_src, key_len as usize) };
         let secret_id = SecretsId::new(key_bytes.to_vec());
 
-        let Some(val_src) = validate_and_compute_ptr::<u8>(
-            val_ptr,
-            info.start_ptr,
-            val_len as usize,
-            info.mem_size,
-        ) else {
+        let Some(val_src) =
+            validate_and_compute_ptr(val_ptr, info.start_ptr, val_len as usize, info.mem_size)
+        else {
             tracing::error!("Memory bounds violation in delegate set_secret (value)");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
@@ -2314,6 +2619,12 @@ pub(super) mod delegate_secrets {
             unsafe { std::slice::from_raw_parts(val_src, val_len as usize) }.to_vec(),
         );
 
+        if env.secret_reads_poisoned() {
+            // A read failed earlier in this call and the delegate may have
+            // taken it for absence; do not let it write on that belief (#5857).
+            tracing::error!("delegate set_secret refused: an earlier secret read failed");
+            return error_codes::ERR_STORAGE_FAILED;
+        }
         let scope = env.secret_scope();
         // A write changes what a read returns, so the read memo must go before
         // the store is touched at all.
@@ -2335,6 +2646,8 @@ pub(super) mod delegate_secrets {
     /// ## Returns
     /// - 1: secret exists
     /// - 0: secret doesn't exist
+    /// - `ERR_STORAGE_FAILED`: the read failed (I/O); the call is poisoned.
+    ///   A blob that fails to authenticate still returns 0 (#6323).
     /// - `ERR_NOT_IN_PROCESS`: called outside process()
     /// - `ERR_INVALID_PARAM`: invalid parameter (negative length)
     pub(crate) fn has_secret(key_ptr: i64, key_len: i32) -> i32 {
@@ -2356,12 +2669,9 @@ pub(super) mod delegate_secrets {
             return error_codes::ERR_NOT_IN_PROCESS;
         };
 
-        let Some(key_src) = validate_and_compute_ptr::<u8>(
-            key_ptr,
-            info.start_ptr,
-            key_len as usize,
-            info.mem_size,
-        ) else {
+        let Some(key_src) =
+            validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
+        else {
             tracing::error!("Memory bounds violation in delegate has_secret");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
@@ -2379,7 +2689,13 @@ pub(super) mod delegate_secrets {
                     error = %e,
                     "has_secret: secret not found or storage error"
                 );
-                0
+                // 0 is "absent". A failed read must not be reported as that
+                // (#5857): the negative code is read by every stdlib guest as
+                // "no" too, but the poisoned call fails once process() returns.
+                match env.classify_secret_read_error(&secret_id, &e) {
+                    error_codes::ERR_SECRET_NOT_FOUND => 0,
+                    code => code,
+                }
             }
         }
     }
@@ -2387,10 +2703,10 @@ pub(super) mod delegate_secrets {
     /// Remove a secret by key.
     ///
     /// ## Returns
-    /// - `SUCCESS` (0): remove succeeded
+    /// - `SUCCESS` (0): remove succeeded, or the secret was already absent
     /// - `ERR_NOT_IN_PROCESS`: called outside process()
-    /// - `ERR_SECRET_NOT_FOUND`: secret doesn't exist
-    /// - `ERR_STORAGE_FAILED`: storage operation failed
+    /// - `ERR_STORAGE_FAILED`: storage operation failed, or an earlier secret
+    ///   read in this call failed (the call is poisoned, #5857)
     /// - `ERR_INVALID_PARAM`: invalid parameter (negative length)
     pub(crate) fn remove_secret(key_ptr: i64, key_len: i32) -> i32 {
         let id = current_instance_id();
@@ -2411,12 +2727,9 @@ pub(super) mod delegate_secrets {
             return error_codes::ERR_NOT_IN_PROCESS;
         };
 
-        let Some(key_src) = validate_and_compute_ptr::<u8>(
-            key_ptr,
-            info.start_ptr,
-            key_len as usize,
-            info.mem_size,
-        ) else {
+        let Some(key_src) =
+            validate_and_compute_ptr(key_ptr, info.start_ptr, key_len as usize, info.mem_size)
+        else {
             tracing::error!("Memory bounds violation in delegate remove_secret");
             return error_codes::ERR_MEMORY_BOUNDS;
         };
@@ -2425,6 +2738,10 @@ pub(super) mod delegate_secrets {
         let key_bytes = unsafe { std::slice::from_raw_parts(key_src, key_len as usize) };
         let secret_id = SecretsId::new(key_bytes.to_vec());
 
+        if env.secret_reads_poisoned() {
+            tracing::error!("delegate remove_secret refused: an earlier secret read failed");
+            return error_codes::ERR_STORAGE_FAILED;
+        }
         let scope = env.secret_scope();
         // A removal changes what a read returns; drop the memo first.
         env.invalidate_secret_memo();
@@ -2434,13 +2751,15 @@ pub(super) mod delegate_secrets {
         {
             Ok(()) => error_codes::SUCCESS,
             Err(e) => {
-                tracing::debug!(
+                // `SecretsStore::remove_secret` is Ok for an absent blob, so
+                // any error here is a real storage failure, not absence.
+                tracing::error!(
                     delegate = %env.delegate_key,
                     secret_id = ?secret_id,
                     error = %e,
-                    "remove_secret: secret not found or storage error"
+                    "delegate remove_secret failed"
                 );
-                error_codes::ERR_SECRET_NOT_FOUND
+                error_codes::ERR_STORAGE_FAILED
             }
         }
     }
@@ -2475,7 +2794,7 @@ pub(super) mod delegate_secrets {
         let prefix: Vec<u8> = if prefix_len == 0 {
             Vec::new()
         } else {
-            let Some(prefix_src) = validate_and_compute_ptr::<u8>(
+            let Some(prefix_src) = validate_and_compute_ptr(
                 prefix_ptr,
                 info.start_ptr,
                 prefix_len as usize,
@@ -2489,9 +2808,16 @@ pub(super) mod delegate_secrets {
             unsafe { std::slice::from_raw_parts(prefix_src, prefix_len as usize) }.to_vec()
         };
 
-        let keys =
-            env.secret_store()
-                .list_secret_keys(&env.delegate_key, env.secret_scope(), &prefix);
+        let keys = match env.secret_store().list_secret_keys(
+            &env.delegate_key,
+            env.secret_scope(),
+            &prefix,
+        ) {
+            Ok(keys) => keys,
+            // An unreadable registry is not "no secrets" (#5857): fail the
+            // call like any other failed secret read.
+            Err(e) => return Err(env.record_secret_enumeration_failure(&e)),
+        };
         Ok(encode_secret_key_list(keys.iter().map(|k| k.as_slice())))
     }
 
@@ -2556,7 +2882,7 @@ pub(super) mod delegate_secrets {
             return error_codes::ERR_NOT_IN_PROCESS;
         };
         let Some(dst) =
-            validate_and_compute_ptr::<u8>(out_ptr, info.start_ptr, bytes.len(), info.mem_size)
+            validate_and_compute_ptr(out_ptr, info.start_ptr, bytes.len(), info.mem_size)
         else {
             tracing::error!("Memory bounds violation in delegate list_secrets (output)");
             return error_codes::ERR_MEMORY_BOUNDS;
@@ -2618,8 +2944,7 @@ pub(super) mod delegate_contracts {
         };
 
         // Read the contract instance ID from WASM memory
-        let Some(id_src) =
-            validate_and_compute_ptr::<u8>(id_ptr, info.start_ptr, 32, info.mem_size)
+        let Some(id_src) = validate_and_compute_ptr(id_ptr, info.start_ptr, 32, info.mem_size)
         else {
             tracing::error!("Memory bounds violation in delegate local_contract_state_len");
             return contract_error_codes::ERR_MEMORY_BOUNDS as i64;
@@ -2698,8 +3023,7 @@ pub(super) mod delegate_contracts {
         };
 
         // Read the contract instance ID from WASM memory
-        let Some(id_src) =
-            validate_and_compute_ptr::<u8>(id_ptr, info.start_ptr, 32, info.mem_size)
+        let Some(id_src) = validate_and_compute_ptr(id_ptr, info.start_ptr, 32, info.mem_size)
         else {
             tracing::error!("Memory bounds violation in delegate local_contract_state (id)");
             return contract_error_codes::ERR_MEMORY_BOUNDS as i64;
@@ -2727,12 +3051,9 @@ pub(super) mod delegate_contracts {
                     return 0;
                 }
 
-                let Some(dst) = validate_and_compute_ptr::<u8>(
-                    out_ptr,
-                    info.start_ptr,
-                    state_len,
-                    info.mem_size,
-                ) else {
+                let Some(dst) =
+                    validate_and_compute_ptr(out_ptr, info.start_ptr, state_len, info.mem_size)
+                else {
                     tracing::error!(
                         "Memory bounds violation in delegate local_contract_state (output)"
                     );
@@ -2830,7 +3151,7 @@ pub(super) mod delegate_management {
 
         // Read WASM bytes from WASM memory
         let Some(wasm_src) =
-            validate_and_compute_ptr::<u8>(wasm_ptr, start_ptr, wasm_len_usize, mem_size)
+            validate_and_compute_ptr(wasm_ptr, start_ptr, wasm_len_usize, mem_size)
         else {
             tracing::error!("Memory bounds violation reading WASM bytes in create_delegate");
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
@@ -2841,7 +3162,7 @@ pub(super) mod delegate_management {
         // Read params from WASM memory
         let params_bytes = if params_len_usize > 0 {
             let Some(params_src) =
-                validate_and_compute_ptr::<u8>(params_ptr, start_ptr, params_len_usize, mem_size)
+                validate_and_compute_ptr(params_ptr, start_ptr, params_len_usize, mem_size)
             else {
                 tracing::error!("Memory bounds violation reading params in create_delegate");
                 return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
@@ -2853,8 +3174,7 @@ pub(super) mod delegate_management {
         };
 
         // Read 32-byte cipher key
-        let Some(cipher_src) = validate_and_compute_ptr::<u8>(cipher_ptr, start_ptr, 32, mem_size)
-        else {
+        let Some(cipher_src) = validate_and_compute_ptr(cipher_ptr, start_ptr, 32, mem_size) else {
             tracing::error!("Memory bounds violation reading cipher in create_delegate");
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
         };
@@ -2864,8 +3184,7 @@ pub(super) mod delegate_management {
         unsafe { std::ptr::copy_nonoverlapping(cipher_src, cipher_bytes.as_mut_ptr(), 32) };
 
         // Read 24-byte nonce
-        let Some(nonce_src) = validate_and_compute_ptr::<u8>(nonce_ptr, start_ptr, 24, mem_size)
-        else {
+        let Some(nonce_src) = validate_and_compute_ptr(nonce_ptr, start_ptr, 24, mem_size) else {
             tracing::error!("Memory bounds violation reading nonce in create_delegate");
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
         };
@@ -2875,14 +3194,12 @@ pub(super) mod delegate_management {
         unsafe { std::ptr::copy_nonoverlapping(nonce_src, nonce_bytes.as_mut_ptr(), 24) };
 
         // Validate output buffers
-        let Some(out_key_dst) =
-            validate_and_compute_ptr::<u8>(out_key_ptr, start_ptr, 32, mem_size)
+        let Some(out_key_dst) = validate_and_compute_ptr(out_key_ptr, start_ptr, 32, mem_size)
         else {
             tracing::error!("Memory bounds violation for out_key_ptr in create_delegate");
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
         };
-        let Some(out_hash_dst) =
-            validate_and_compute_ptr::<u8>(out_hash_ptr, start_ptr, 32, mem_size)
+        let Some(out_hash_dst) = validate_and_compute_ptr(out_hash_ptr, start_ptr, 32, mem_size)
         else {
             tracing::error!("Memory bounds violation for out_hash_ptr in create_delegate");
             return delegate_mgmt_error_codes::ERR_MEMORY_BOUNDS;
@@ -3370,6 +3687,224 @@ mod secret_read_memo_tests {
         );
     }
 
+    /// #5857: a failed enumeration poisons the call like a failed read, and a
+    /// poisoned call cannot create a delegate (a created delegate is durable
+    /// while the call is about to fail and be retried). Fails if the
+    /// `create_delegate_sync` gate or the enumeration poisoning is deleted.
+    #[tokio::test]
+    async fn failed_enumeration_poisons_the_call_and_blocks_create_delegate() {
+        let mut f = fixture().await;
+        // SAFETY: `env` is dropped at the end of this test, before `f`.
+        let env = unsafe { env_of(&mut f) };
+        assert!(env.secret_read_failure().is_none());
+
+        let io = std::io::Error::from_raw_os_error(5);
+        assert_eq!(
+            env.record_secret_enumeration_failure(&io),
+            error_codes::ERR_STORAGE_FAILED
+        );
+        assert!(
+            env.secret_read_failure()
+                .is_some_and(|m| m.contains("key registry read failed")),
+            "an enumeration I/O failure must poison the call"
+        );
+
+        let res = env.create_delegate_sync(&[0u8; 8], &[], [0u8; 32], [0u8; 24]);
+        assert!(
+            matches!(&res, Err(DelegateCreateError::StoreFailed(m)) if m.contains("earlier secret read failed")),
+            "create_delegate must be refused after a failed read, got {res:?}"
+        );
+    }
+
+    /// #5857, host-function layer: `list_secrets_len` / `list_secrets` over an
+    /// UNREADABLE key registry must fail with `ERR_STORAGE_FAILED` and poison
+    /// the call, not return 0 ("no keys"). Registers a real instance in the
+    /// process-global maps (under a private id) and calls the host functions a
+    /// guest would. Fails if `collect_list_secrets` swallows the error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_secrets_host_fn_fails_the_call_on_an_unreadable_registry() {
+        use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+        const ID: i64 = 0x5857_0001;
+
+        let mut f = fixture().await;
+        let dk = delegate_key();
+        f.secret_store
+            .store_secret(
+                &dk,
+                &SecretsId::new(b"room:a".to_vec()),
+                SecretScope::Local,
+                Zeroizing::new(b"v".to_vec()),
+            )
+            .unwrap();
+        let reg_path = f.secret_store.key_registry_path(&dk, &SecretScope::Local);
+        let good = std::fs::read(&reg_path).unwrap();
+
+        // SAFETY: the env is moved into `DELEGATE_ENV` and removed again before
+        // `f` is dropped at the end of this test.
+        let env = unsafe { env_of(&mut f) };
+        MEM_ADDR.insert(ID, InstanceInfo::new(0, 0, Key::Delegate(dk.clone())));
+        DELEGATE_ENV.insert(ID, DelegateEnvSlot::new(env));
+        CURRENT_DELEGATE_INSTANCE.with(|c| c.set(ID));
+
+        let healthy = delegate_secrets::list_secrets_len(0, 0);
+
+        std::fs::remove_file(&reg_path).unwrap();
+        std::fs::create_dir(&reg_path).unwrap();
+        let len_res = delegate_secrets::list_secrets_len(0, 0);
+        let list_res = delegate_secrets::list_secrets(0, 0, 0, 64);
+        let poisoned = DELEGATE_ENV
+            .get(&ID)
+            .map(|e| e.secret_reads_poisoned())
+            .unwrap_or(false);
+
+        CURRENT_DELEGATE_INSTANCE.with(|c| c.set(-1));
+        DELEGATE_ENV.remove(&ID);
+        MEM_ADDR.remove(&ID);
+        std::fs::remove_dir(&reg_path).unwrap();
+        std::fs::write(&reg_path, good).unwrap();
+
+        assert!(healthy > 0, "control: a readable registry lists its key");
+        assert_eq!(len_res, error_codes::ERR_STORAGE_FAILED);
+        assert_eq!(list_res, error_codes::ERR_STORAGE_FAILED);
+        assert!(poisoned, "the failed enumeration must poison the call");
+    }
+
+    /// `remove_secret` host fn: a store failure is `ERR_STORAGE_FAILED`, not
+    /// `ERR_SECRET_NOT_FOUND`, and an absent secret is `SUCCESS` (#5857). The
+    /// failure is a non-empty directory at the blob path (`remove_file` fails).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_secret_host_fn_reports_store_failure_as_storage_failed() {
+        use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+        const ID: i64 = 0x5857_0002;
+
+        let mut f = fixture().await;
+        let dk = delegate_key();
+        let key_bytes = b"k".to_vec();
+        let id = SecretsId::new(key_bytes.clone());
+        let blob = f
+            .secret_store
+            .scope_dir(&dk, &SecretScope::Local)
+            .join(id.encode());
+        std::fs::create_dir_all(blob.join("child")).unwrap();
+
+        // SAFETY: the env is moved into `DELEGATE_ENV` and removed again before
+        // `f` is dropped at the end of this test.
+        let env = unsafe { env_of(&mut f) };
+        // The guest "memory" is `key_bytes` itself: pointer 0 is its first byte.
+        MEM_ADDR.insert(
+            ID,
+            InstanceInfo::new(
+                key_bytes.as_ptr() as i64,
+                key_bytes.len(),
+                Key::Delegate(dk.clone()),
+            ),
+        );
+        DELEGATE_ENV.insert(ID, DelegateEnvSlot::new(env));
+        CURRENT_DELEGATE_INSTANCE.with(|c| c.set(ID));
+
+        let failed = delegate_secrets::remove_secret(0, 1);
+        std::fs::remove_dir_all(&blob).unwrap();
+        let absent = delegate_secrets::remove_secret(0, 1);
+
+        CURRENT_DELEGATE_INSTANCE.with(|c| c.set(-1));
+        DELEGATE_ENV.remove(&ID);
+        MEM_ADDR.remove(&ID);
+
+        assert_eq!(failed, error_codes::ERR_STORAGE_FAILED);
+        assert_eq!(
+            absent,
+            error_codes::SUCCESS,
+            "an absent secret removes cleanly"
+        );
+    }
+
+    /// `get_secret_len` host fn over an unreadable blob: `ERR_STORAGE_FAILED`
+    /// and a poisoned call, while an absent secret stays `ERR_SECRET_NOT_FOUND`
+    /// (#5857).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_secret_len_host_fn_fails_the_call_on_an_unreadable_blob() {
+        use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+        const ID: i64 = 0x5857_0003;
+
+        let mut f = fixture().await;
+        let dk = delegate_key();
+        let key_bytes = b"k".to_vec();
+        let id = SecretsId::new(key_bytes.clone());
+        let blob = f
+            .secret_store
+            .scope_dir(&dk, &SecretScope::Local)
+            .join(id.encode());
+        std::fs::create_dir_all(&blob).unwrap();
+
+        // SAFETY: the env is moved into `DELEGATE_ENV` and removed again before
+        // `f` is dropped at the end of this test.
+        let env = unsafe { env_of(&mut f) };
+        MEM_ADDR.insert(
+            ID,
+            InstanceInfo::new(
+                key_bytes.as_ptr() as i64,
+                key_bytes.len(),
+                Key::Delegate(dk.clone()),
+            ),
+        );
+        DELEGATE_ENV.insert(ID, DelegateEnvSlot::new(env));
+        CURRENT_DELEGATE_INSTANCE.with(|c| c.set(ID));
+
+        let failed = delegate_secrets::get_secret_len(0, 1);
+        let poisoned = DELEGATE_ENV
+            .get(&ID)
+            .map(|e| e.secret_reads_poisoned())
+            .unwrap_or(false);
+        std::fs::remove_dir(&blob).unwrap();
+        let absent = delegate_secrets::get_secret_len(0, 1);
+
+        CURRENT_DELEGATE_INSTANCE.with(|c| c.set(-1));
+        DELEGATE_ENV.remove(&ID);
+        MEM_ADDR.remove(&ID);
+
+        assert_eq!(failed, error_codes::ERR_STORAGE_FAILED);
+        assert!(poisoned, "the failed read must poison the call");
+        assert_eq!(absent, error_codes::ERR_SECRET_NOT_FOUND);
+    }
+
+    /// #6368: the delegate-facing read (`with_secret`, behind `get_secret` and
+    /// `has_secret`) counts a present blob that fails to authenticate. Fails if
+    /// `with_secret` is changed to the uncounted `get_secret`.
+    #[tokio::test]
+    async fn with_secret_counts_a_corrupt_blob_as_an_auth_failure() {
+        let failures = crate::wasm_runtime::secrets_store::read_failures::install_test_tracker();
+        let mut f = fixture().await;
+        let id = SecretsId::new(b"corrupt".to_vec());
+        let blob = f
+            .secret_store
+            .scope_dir(&delegate_key(), &SecretScope::Local)
+            .join(id.encode());
+        // SAFETY: `env` is dropped at the end of this test, before `f`.
+        let env = unsafe { env_of(&mut f) };
+        env.secret_store_mut()
+            .store_secret(
+                &delegate_key(),
+                &id,
+                SecretScope::Local,
+                Zeroizing::new(b"v".to_vec()),
+            )
+            .unwrap();
+        // Healthy read: not counted.
+        assert_eq!(read(&env, &id), b"v".to_vec());
+        assert_eq!(failures.auth_total() + failures.io_total(), 0);
+        env.invalidate_secret_memo();
+
+        // Version byte, nonce and tag-sized garbage: present but unauthentic.
+        let mut bogus = vec![0x01u8];
+        bogus.extend_from_slice(&[0u8; 24 + 32]);
+        std::fs::write(&blob, &bogus).unwrap();
+        assert!(env.with_secret(&id, |_| ()).is_err());
+        assert_eq!((failures.auth_total(), failures.io_total()), (1, 0));
+    }
+
     /// The memo is keyed on the secret's hash. Without that check a read of a
     /// different key would be served the previous secret's bytes — a
     /// cross-secret leak inside a single `process()` call.
@@ -3497,10 +4032,10 @@ mod secret_read_memo_tests {
     /// The current fields divide as follows, which is the review this forces:
     ///  - `!Sync` and load-bearing for the argument: `secret_store`,
     ///    `delegate_store` (`UnsafeCell<*mut _>`), `contract_store`
-    ///    (`*const _`), `context` and `secret_read_memo` (`RefCell`),
-    ///    `creations_this_call` (`Cell`). Six, not three — an earlier draft of
-    ///    the SAFETY block miscounted, which is exactly the kind of slip that
-    ///    makes a reader stop trusting a soundness argument.
+    ///    (`*const _`), `context`, `secret_read_memo` and `secret_read_failure`
+    ///    (`RefCell`), `creations_this_call` (`Cell`). Seven, not three: an
+    ///    earlier draft of the SAFETY block miscounted, which is exactly the
+    ///    kind of slip that makes a reader stop trusting a soundness argument.
     ///  - Plain owned data, safe by construction: everything else.
     #[test]
     fn every_call_env_field_is_named_in_the_safety_argument() {
@@ -3521,6 +4056,7 @@ mod secret_read_memo_tests {
                 created_delegates_count,
                 inherited_origins,
                 secret_read_memo,
+                secret_read_failure,
             } = env;
 
             let _ = (
@@ -3537,6 +4073,7 @@ mod secret_read_memo_tests {
                 created_delegates_count,
                 inherited_origins,
                 secret_read_memo,
+                secret_read_failure,
             );
         }
     }
@@ -3573,5 +4110,163 @@ mod secret_read_memo_tests {
             "the shared-borrow form must appear; if it does not, the search is \
              wrong and the assertion above proves nothing"
         );
+    }
+}
+
+#[cfg(test)]
+mod guest_log_tests {
+    use super::log::guest_log_message;
+
+    #[test]
+    fn short_log_line_is_unchanged() {
+        assert_eq!(guest_log_message(b"hello", 5), "hello");
+    }
+
+    #[test]
+    fn oversize_log_line_is_truncated_with_marker() {
+        let big = vec![b'a'; 1024];
+        let out = guest_log_message(&big, 80_000_000);
+        assert!(out.len() < 1100);
+        assert!(out.ends_with("[truncated, 80000000 bytes total]"));
+    }
+}
+
+#[cfg(test)]
+mod context_write_bound_tests {
+    use super::*;
+    use freenet_stdlib::prelude::DelegateContext;
+
+    #[test]
+    fn context_write_rejects_at_and_above_max_size() {
+        let prev = CURRENT_DELEGATE_INSTANCE.with(|cell| cell.replace(999_001));
+        struct Restore(i64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT_DELEGATE_INSTANCE.with(|cell| cell.set(self.0));
+            }
+        }
+        let _restore = Restore(prev);
+
+        assert_eq!(
+            delegate_context::context_write(0, -1),
+            error_codes::ERR_INVALID_PARAM
+        );
+        assert_ne!(
+            delegate_context::context_write(0, (DelegateContext::MAX_SIZE - 1) as i32),
+            error_codes::ERR_CONTEXT_TOO_LARGE,
+            "MAX_SIZE - 1 must pass the size check"
+        );
+        assert_eq!(
+            delegate_context::context_write(0, DelegateContext::MAX_SIZE as i32),
+            error_codes::ERR_CONTEXT_TOO_LARGE
+        );
+        assert_eq!(
+            delegate_context::context_write(0, DelegateContext::MAX_SIZE as i32 + 1),
+            error_codes::ERR_CONTEXT_TOO_LARGE
+        );
+        assert_eq!(
+            delegate_context::context_write(0, i32::MAX),
+            error_codes::ERR_CONTEXT_TOO_LARGE
+        );
+    }
+
+    #[tokio::test]
+    async fn context_store_rejects_at_and_above_max_size() {
+        let store = DelegateContextStore::with_budget(MIN_DELEGATE_CONTEXT_BYTES);
+        let key = DelegateKey::new(
+            [3u8; 32],
+            freenet_stdlib::prelude::CodeHash::from_code(b"ctx-store-test"),
+        );
+        store.store(&key, None, vec![1u8; DelegateContext::MAX_SIZE - 1]);
+        assert_eq!(
+            store.get(&key, None).map(|v| v.len()),
+            Some(DelegateContext::MAX_SIZE - 1)
+        );
+        store.store(&key, None, vec![2u8; DelegateContext::MAX_SIZE]);
+        assert!(
+            store.get(&key, None).is_none(),
+            "storing MAX_SIZE must drop the entry"
+        );
+    }
+}
+
+#[cfg(test)]
+mod validate_ptr_tests {
+    use super::*;
+
+    #[test]
+    fn validate_and_compute_ptr_checks_null_base_bounds_and_wraparound() {
+        let mut buf = [0u8; 32];
+        let base = buf.as_mut_ptr() as i64;
+
+        // Null base is rejected regardless of offset or length.
+        assert!(validate_and_compute_ptr(0, 0, 0, 0).is_none());
+        assert!(validate_and_compute_ptr(0, 0, 1, 16).is_none());
+        assert!(validate_and_compute_ptr(1, 0, 1, 16).is_none());
+        assert!(validate_and_compute_ptr(4, 0, 8, 16).is_none());
+
+        // Negative, overflowing, and out-of-bounds offsets/sizes are rejected.
+        assert!(validate_and_compute_ptr(-1, base, 1, buf.len()).is_none());
+        assert!(validate_and_compute_ptr(i64::MIN, base, 0, buf.len()).is_none());
+        assert!(validate_and_compute_ptr(i64::MAX, base, 0, buf.len()).is_none());
+        assert!(validate_and_compute_ptr(i64::MAX, base, 1, usize::MAX).is_none());
+        assert!(validate_and_compute_ptr(i64::MAX, i64::MIN + 1, 0, usize::MAX).is_none());
+        assert!(validate_and_compute_ptr(0, base, usize::MAX, buf.len()).is_none());
+        assert!(validate_and_compute_ptr(1, base, usize::MAX, buf.len()).is_none());
+        assert!(validate_and_compute_ptr(0, base, (isize::MAX as usize) + 1, usize::MAX).is_none());
+        assert!(validate_and_compute_ptr(32, base, 1, buf.len()).is_none());
+        assert!(validate_and_compute_ptr(33, base, 0, buf.len()).is_none());
+
+        // Host address wraparound across `usize::MAX` / null is rejected.
+        assert!(validate_and_compute_ptr(0, -4i64, 16, 16).is_none());
+        assert!(validate_and_compute_ptr(12, -10i64, 1, 32).is_none());
+
+        // Zero-length live memory with valid non-null base allows only (0, 0).
+        assert_eq!(
+            validate_and_compute_ptr(0, base, 0, 0),
+            Some(buf.as_mut_ptr())
+        );
+        assert!(validate_and_compute_ptr(0, base, 1, 0).is_none());
+        assert!(validate_and_compute_ptr(1, base, 0, 0).is_none());
+
+        // Valid boundaries: full buffer, unaligned slice to end, and zero-length at end.
+        assert_eq!(
+            validate_and_compute_ptr(0, base, buf.len(), buf.len()),
+            Some(buf.as_mut_ptr())
+        );
+        assert_eq!(
+            validate_and_compute_ptr(1, base, buf.len() - 1, buf.len()),
+            Some(buf.as_mut_ptr().wrapping_add(1))
+        );
+        assert_eq!(
+            validate_and_compute_ptr(buf.len() as i64, base, 0, buf.len()),
+            Some(buf.as_mut_ptr().wrapping_add(buf.len()))
+        );
+    }
+
+    #[test]
+    fn log_info_rejects_negative_length_safely() {
+        use freenet_stdlib::prelude::{CodeHash, DelegateKey};
+
+        use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+
+        struct MemAddrGuard(InstanceId);
+        impl Drop for MemAddrGuard {
+            fn drop(&mut self) {
+                MEM_ADDR.remove(&self.0);
+            }
+        }
+
+        let test_id = next_instance_id();
+        let buf = [b'x'; 16];
+        let dk = DelegateKey::new([0x33; 32], CodeHash::new([0x44; 32]));
+        MEM_ADDR.insert(
+            test_id,
+            InstanceInfo::new(buf.as_ptr() as i64, buf.len(), Key::Delegate(dk)),
+        );
+        let _guard = MemAddrGuard(test_id);
+
+        log::info(test_id, 0, -1);
+        log::info(test_id, 0, i32::MIN);
     }
 }

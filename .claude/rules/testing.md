@@ -244,9 +244,15 @@ builds (`cfg(test)`) those dirs now live under a per-process root,
 has exited (`config::test_temp_root`). `flock` liveness needs a local
 `TMPDIR` (not NFS with `nolock`/`local_lock`). Do not put a test's data under a fixed
 path in the shared temp dir; use `tempfile::tempdir()` or `default_dirs`.
-**Integration tests in `crates/core/tests/` are not covered**: they link the
-library without `cfg(test)`, so they still use `/tmp/freenet-{id}` and can
-still collide across processes.
+Integration tests in `crates/core/tests/` link the library without
+`cfg(test)`, so the per-process root also applies when the library is built
+with the `simulation_tests` feature, which every simulation test binary uses.
+Before that, two concurrent runs of one simulation test shared
+`/tmp/freenet-{id}`, and a node could load the peer cache the other process
+had just persisted: its bootstrap changed and a fixed-seed run took a
+different path, which read as nondeterminism under load
+(`test_quic_native_blocked_pairs_connect_over_udp_behind_nats`). Integration
+tests built WITHOUT `simulation_tests` still use `/tmp/freenet-{id}`.
 
 The fix shape for the `tracing` instance is non-obvious enough to record:
 keep **two** permanently-registered dispatchers alive (`tracing_core`'s
@@ -324,6 +330,8 @@ SimulationSocket::bind(addr).await
 ```
 See: `crates/core/src/transport/in_memory_socket.rs`
 
+**Mixed-version network (N, N-1, N-2 in Docker NAT):** `apps/freenet-ping/app/tests/mixed_version_test.rs`, run by `.github/workflows/mixed-version.yml`. To run it locally follow the recipe in the header of that file; it needs a second HEAD build (N') with `FREENET_MIN_COMPATIBLE_VERSION` set to the lower of N-1's version and HEAD's (the floor test shows the advertised floor decides who is refused, enforced by either side) and the release binaries from `scripts/fetch-release-binary.sh resolve`.
+
 ## Choosing a Simulation Runner
 
 ```
@@ -339,6 +347,7 @@ Scale > 50 nodes or virtual time > 5 minutes?
 
 - **Direct runner** (`run_simulation_direct`): Single `current_thread` + `start_paused(true)` tokio runtime. 100% deterministic. Scales to 500+ nodes. Supports `ChurnConfig` for automated crash/recover cycles via fault injection. Used by fdev CLI and nightly tests.
 - **Turmoil runner** (`run_simulation`): Turmoil scheduler. ~99% deterministic. Supports mid-simulation fault injection via closures (partitions, targeted crashes). Better for fine-grained fault tolerance tests.
+- Both kinds move the network's `VirtualTime`, which QUIC endpoints and paths and the fault injector's time-based rules run on: the direct runner from tokio's clock, the turmoil runners (`run_simulation`, `run_controlled_simulation`, `run_fdev_test`, `run_turmoil_simulation`) through `run_turmoil_on_virtual_time` after each step. A test that drives turmoil itself with `sim.run()` leaves VirtualTime at 0, so no timer on it fires.
 
 ## Fault Injection in Turmoil Tests
 

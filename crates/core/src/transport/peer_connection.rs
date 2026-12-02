@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -24,10 +23,15 @@ use tracing::{Instrument, span};
 
 pub(super) mod inbound_budget;
 mod inbound_concurrency;
+mod inbound_dispatch;
 mod inbound_stream;
 mod outbound_stream;
+// Built only by its tests until the connect op uses it (#5940, A5b).
+pub(in crate::transport) mod native_connection;
 pub(super) use outbound_stream::embeds_metadata;
+mod peer_identity;
 pub(crate) mod piped_stream;
+mod quic_send;
 pub(crate) mod streaming;
 
 #[cfg(test)]
@@ -40,8 +44,9 @@ pub mod streaming_buffer;
 #[cfg(not(feature = "bench"))]
 pub(crate) mod streaming_buffer;
 
+use super::egress_cap::{RetxAdmit, RetxDeferral};
 use super::{
-    TransportError,
+    TransportError, TransportPublicKey,
     bbr::DeliveryRateToken,
     congestion_control::{CongestionControl, CongestionController},
     connection_handler::SerializedMessage,
@@ -50,7 +55,7 @@ use super::{
     received_packet_tracker::ReceivedPacketTracker,
     received_packet_tracker::ReportResult,
     sent_packet_tracker::{PacketStream, ResendAction, SentPacketTracker},
-    symmetric_message::{self, SymmetricMessage, SymmetricMessagePayload},
+    symmetric_message::{self, SymmetricMessage, SymmetricMessagePayload, UpgradeControl},
     token_bucket::TokenBucket,
 };
 use crate::util::time_source::InstantTimeSrc;
@@ -66,6 +71,13 @@ type OutboundStreamResult = std::result::Result<super::TransferStats, TransportE
 /// Measured overhead: 41 bytes (see symmetric_message::stream_fragment_overhead())
 /// The extra byte vs. the original 40 comes from the Option discriminant of `metadata_bytes`.
 const MAX_DATA_SIZE: usize = packet_data::MAX_DATA_SIZE - 41;
+
+/// Whether a short message of `len` payload bytes fits one UDP packet, the
+/// rule the sender uses to choose a short message over a stream. UDP charges
+/// no inbound budget for such a message, and neither does the QUIC path.
+pub(in crate::transport) fn fits_one_packet(len: u64) -> bool {
+    len.saturating_add(SymmetricMessage::short_message_overhead() as u64) <= MAX_DATA_SIZE as u64
+}
 
 /// How often to check for pending ACKs and send them proactively.
 /// This prevents ACKs from being delayed when there's no outgoing traffic to piggyback on.
@@ -98,6 +110,16 @@ const ACK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const SIMULATION_ACK_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const SIMULATION_RESEND_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 const SIMULATION_RESEND_YIELD_DELAY: Duration = Duration::from_millis(10);
+
+/// The most resends (and abandonments) the recv loop's resend arm handles in
+/// one iteration, so it cannot monopolise the select loop; the rest wait
+/// [`RESEND_YIELD_DELAY`] (see the top of the loop), so inbound branches can
+/// interleave.
+pub(in crate::transport) const MAX_RESENDS_PER_ITERATION: usize = 4;
+
+/// How long the resend arm yields after [`MAX_RESENDS_PER_ITERATION`],
+/// outside simulation.
+pub(in crate::transport) const RESEND_YIELD_DELAY: Duration = Duration::from_millis(2);
 
 /// An inbound packet as the listener hands it to an established connection,
 /// with the time the listener queued it (nanoseconds from the listener's
@@ -159,6 +181,9 @@ pub(crate) struct RemoteConnection<S = super::UdpSocket, T: TimeSource = RealTim
     /// Global bandwidth manager for fair sharing across connections.
     /// When Some, the token_bucket rate is periodically updated based on connection count.
     pub(super) global_bandwidth: Option<Arc<GlobalBandwidthManager>>,
+    /// Configured per-connection `bandwidth-limit` (bytes/sec), applied by
+    /// [`paced_rate`] on every rate update. Ignored while `global_bandwidth` is set.
+    pub(super) bandwidth_limit: Option<usize>,
     /// Shadow per-peer rolling RTT stats (issue #4074, Phase 1).
     /// Auto-registers with the global shadow registry on construction
     /// and removes itself on drop. Written here on each non-retransmitted
@@ -167,6 +192,110 @@ pub(crate) struct RemoteConnection<S = super::UdpSocket, T: TimeSource = RealTim
     pub(crate) rolling_rtt_stats: super::rolling_rtt_stats::RollingRttStatsHandle<T>,
     /// Time source for deterministic simulation support
     pub(super) time_source: T,
+}
+
+/// The rate a rate update paces a connection's token bucket at: the
+/// congestion controller's rate, capped by the node's fair share when
+/// `total-bandwidth-limit` is set, and otherwise by the per-connection
+/// `bandwidth-limit`. A cap only lowers the rate, never raises it.
+///
+/// Before #6047 the rate update ignored `bandwidth-limit`, which then only set
+/// the initial rate. `bandwidth_limit` is the value after
+/// [`effective_bandwidth_limit`].
+pub(crate) fn paced_rate(
+    cc_rate: usize,
+    global_rate: Option<usize>,
+    bandwidth_limit: Option<usize>,
+) -> usize {
+    // 0 is unset here too: `create_connection_handler` callers can pass a raw
+    // value that never went through `effective_bandwidth_limit`.
+    match global_rate.or(bandwidth_limit.filter(|&limit| limit > 0)) {
+        Some(cap) => cc_rate.min(cap),
+        None => cc_rate,
+    }
+}
+
+/// A new connection's initial token-bucket rate, which also fixes the bucket's
+/// capacity (`rate / 10`) for the connection's life: the node's fair share
+/// when `total-bandwidth-limit` is set (unchanged by #6047), otherwise the
+/// controller's rate, lowered to `bandwidth-limit` if set. So a per-connection
+/// limit never gives a connection a larger burst than no limit would (#3702).
+pub(super) fn initial_paced_rate(
+    global_share: Option<usize>,
+    bandwidth_limit: Option<usize>,
+    cc_rate: usize,
+) -> usize {
+    match global_share {
+        Some(share) => share,
+        None => paced_rate(cc_rate, None, bandwidth_limit),
+    }
+}
+
+/// The lowest per-connection `bandwidth-limit` the transport applies: twice
+/// [`streaming::MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC`], the slowest stream
+/// rate a receiver allows a long stream (it evicts one that has not completed
+/// within `length / that rate`, and at least 5 minutes). Pacing at exactly that
+/// rate would leave a long stream no margin, and every stream on a connection
+/// shares its bucket. The floor reduces that failure; it does not remove it for
+/// two or more long streams at once on one connection (two at the floor each
+/// get at most the receiver's rate), and it assumes receivers use the current
+/// `MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC`. Low limits still slow
+/// large transfers past other deadlines (the 10-minute streaming PUT/GET
+/// attempt ceiling). The broadcast completion wait stops a tenth short of the
+/// receiver's age limit (`broadcast_queue::stream_completion_timeout`), so it
+/// allows for a stream at about half this rate (about 55%).
+pub(crate) const MIN_BANDWIDTH_LIMIT: usize =
+    2 * streaming::MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC as usize;
+
+/// The per-connection `bandwidth-limit` the transport applies, given the
+/// configured one. Call it once, where the config enters the transport: it
+/// logs what it decided.
+///
+/// - Ignored (`None`) when `total-bandwidth-limit` is set, which overrides it.
+/// - 0 means unset.
+/// - A value below [`MIN_BANDWIDTH_LIMIT`] is raised to it, with a warning: a
+///   value that low would make long streams fail, and the failure would show on
+///   the receiver, not here.
+pub(crate) fn effective_bandwidth_limit(
+    configured: Option<usize>,
+    total_limit_set: bool,
+) -> Option<usize> {
+    let floor = MIN_BANDWIDTH_LIMIT;
+    match configured {
+        None => None,
+        Some(limit) if total_limit_set => {
+            tracing::warn!(
+                bandwidth_limit = limit,
+                "bandwidth-limit is ignored because total-bandwidth-limit is set"
+            );
+            None
+        }
+        Some(0) => {
+            tracing::warn!(
+                "bandwidth-limit = 0 is ignored; set total-bandwidth-limit to limit \
+                 what the node sends"
+            );
+            None
+        }
+        Some(limit) if limit < floor => {
+            tracing::warn!(
+                configured = limit,
+                applied = floor,
+                "bandwidth-limit is too low for long transfers to complete; raised to \
+                 the minimum. Use total-bandwidth-limit to limit what the node sends"
+            );
+            Some(floor)
+        }
+        Some(limit) => {
+            tracing::info!(
+                bandwidth_limit = limit,
+                "each connection streams large transfers at no more than \
+                 bandwidth-limit bytes/sec (binds only below the congestion \
+                 controller's rate)"
+            );
+            Some(limit)
+        }
+    }
 }
 
 impl<S, T: TimeSource> Drop for RemoteConnection<S, T> {
@@ -195,6 +324,11 @@ struct TelemetryTestCounts {
     transfers_acked: u32,
     abandoned: u32,
     retransmissions: u32,
+    retransmitted_bytes: u64,
+    /// RTO resends the egress cap deferred.
+    retransmits_deferred: u32,
+    /// RTO resends sent uncapped after their deferral limit.
+    retransmits_uncapped: u32,
     keepalive_rtt_samples: u32,
     standalone_ack_flushes: u32,
     outbound_streams_failed: u32,
@@ -222,6 +356,16 @@ pub(crate) struct CongestionProbe {
     pub abandoned_packets: u32,
     /// Outbound streams whose send task failed (e.g. the cwnd-wait timeout).
     pub outbound_streams_failed: u32,
+    /// Timer retransmits (RTO resends and probes) sent.
+    pub retransmissions: u32,
+    /// RTO resends the node-wide egress cap deferred.
+    pub retransmits_deferred: u32,
+    /// RTO resends sent uncapped after their deferral limit.
+    pub retransmits_uncapped: u32,
+    /// Packets the sent-packet tracker still waits on a receipt for.
+    pub pending_packets: usize,
+    /// The tail-loss probe timeout; `None` before the first RTT sample.
+    pub probe_timeout: Option<Duration>,
 }
 
 /// The `PeerConnection` struct is responsible for managing the connection with a remote peer.
@@ -248,7 +392,7 @@ pub(crate) struct CongestionProbe {
 pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     remote_conn: RemoteConnection<S, T>,
     received_tracker: ReceivedPacketTracker<InstantTimeSrc>,
-    inbound_streams: HashMap<StreamId, mpsc::Sender<(u32, bytes::Bytes)>>,
+    inbound_streams: crate::util::DecisionHashMap<StreamId, mpsc::Sender<(u32, bytes::Bytes)>>,
     /// Legacy reassembly tasks. Each returns its accounting token with its
     /// result, so the stream's charge is held until `recv()` has taken the
     /// output (see `inbound_budget::Liveness::Task`).
@@ -266,6 +410,10 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     /// Last rate update time as nanoseconds since time_source epoch.
     /// Used to implement RTT-adaptive rate updates (update approximately once per RTT)
     last_rate_update_nanos: Option<u64>,
+    /// Last node-wide per-connection bandwidth share applied by
+    /// `maybe_update_pacing_rate`, used to skip redundant idle refreshes when
+    /// no cap is active or the share has not changed.
+    last_applied_global_limit: Option<usize>,
     /// Timestamp (nanoseconds from time_source epoch) of the last received inbound packet.
     ///
     /// Persisted across `recv()` calls to survive cancellation. When the outer
@@ -278,14 +426,22 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     /// Time of the last authenticated inbound packet, shared with the
     /// keepalive task (resets its backoff).
     last_inbound_nanos: Arc<std::sync::atomic::AtomicU64>,
+    /// When the active QUIC path last heard from the peer, on the same clock. 0
+    /// until a path has been active, as always with QUIC off; after a path ends it
+    /// keeps its last write and ages out. Read only by
+    /// [`Self::receipt_stamp_handle`]: the keepalive backoff and the idle
+    /// timeout read the UDP clocks alone, so QUIC cannot stretch the NAT refresh
+    /// or keep a dead UDP session alive.
+    quic_receipt_nanos: Arc<std::sync::atomic::AtomicU64>,
     /// Whether the remote still tracks its ack-only NoOps, so we must ack them
     /// (true for a remote below [`UNTRACKED_ACK_NOOP_MIN_VERSION`] or of
     /// unknown version). Fixed at construction from the negotiated version.
     ack_remote_noops: bool,
     /// `recv()` timers, persisted across `recv()` cancellation.
     recv_timers: RecvTimers<T>,
-    /// Raised by the sent tracker when a packet enters an empty flight, so the
-    /// resend check is re-evaluated instead of waiting out an idle RTO.
+    /// Raised by the sent tracker when a packet enters an empty flight or
+    /// `drop_stream()` removes the oldest live packet, waking `recv()` to
+    /// re-evaluate the resend schedule immediately.
     new_flight: Arc<super::sent_packet_tracker::NewFlightSignal>,
     /// Test-only stand-in for a pre-#5795 peer: tracked ack-only NoOps and a
     /// receipt for every packet, no duplicate re-ack.
@@ -300,12 +456,23 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     /// Receipts must be flushed at the next loop iteration (QueueFull or the
     /// receipt deadline); see the cancellation note in `recv`.
     receipts_flush_due: bool,
+    /// Set before an `.await` inside the resend loop so a cancellation of
+    /// `recv()` mid-send never strands an in-flight packet with `resend`
+    /// disarmed. Cleared once `resend` is re-armed or the flight goes `Idle`.
+    resend_needs_rearm: bool,
+    /// Deadline (ns on `time_source`) of an active `RESEND_YIELD_DELAY`
+    /// cooldown (after `MAX_RESENDS_PER_ITERATION`, a send error, or a
+    /// cancelled resend) so partial ACKs never clobber the yield window.
+    resend_yield_until: Option<u64>,
     /// Number of timeout-check ticks handled (observability for tests).
     timeout_checks_run: u64,
     /// Set when `recv` ends the connection because nothing was received for
     /// the idle timeout, so the node can report the disconnect as a timeout
     /// rather than a generic transport closure (telemetry only).
     closed_by_idle_timeout: bool,
+    /// This connection's run of RTO resends the node-wide egress cap refused
+    /// (`EgressCap::admit_retransmit`'s deferral limit).
+    retx_deferral: RetxDeferral,
     /// Test-only per-connection tallies of the telemetry events this
     /// connection recorded, so tests need not read process-wide counters
     /// that concurrent tests also move.
@@ -330,22 +497,13 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     /// cancelled the handle, or after the driver claimed-then-timed-out) leaks
     /// the underlying `Arc<LockFreeStreamBuffer>` until the entire connection
     /// drops. See issue #4079.
-    streaming_handles: HashMap<StreamId, (streaming::StreamHandle, u64)>,
+    streaming_handles: crate::util::DecisionHashMap<StreamId, (streaming::StreamHandle, u64)>,
     /// Time source for deterministic simulation support
     time_source: T,
-    /// Registry that receives inbound operations streams, handling the race
-    /// between stream fragments and metadata messages
-    /// (RequestStreaming/ResponseStreaming).
-    /// Set by the node layer after connection establishment.
-    inbound_stream_registry: Option<std::sync::Arc<dyn super::InboundStreamRegistry>>,
-    /// LRU cache of recently dispatched metadata hashes (capacity 1000), used to dedup
-    /// embedded-metadata-in-fragment-#1 against the separate ShortMessage.
-    ///
-    /// Uses `DefaultHasher` (not cryptographic). A hash collision would cause
-    /// a silent metadata drop, leading to a 60-second operation timeout for
-    /// the affected stream -- acceptable given the small working set and
-    /// negligible collision probability. See issue #3317.
-    dispatched_msg_hashes: lru::LruCache<u64, ()>,
+    /// What this connection has handed to the node: the inbound stream
+    /// registry, the hashes of dispatched messages and the completed stream
+    /// ids (`inbound_dispatch`).
+    dispatch: inbound_dispatch::InboundDispatch,
     /// Refused stream ids, so a refused stream's later fragments are dropped
     /// rather than admitted part-way through (see
     /// `inbound_budget::RefusedStreams`).
@@ -355,14 +513,33 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     closed_by_stream_refusals: bool,
     /// Rate limiter for the refused-stream warning.
     refusal_log: RefusalLog,
-    /// Recently completed (and released) inbound streams, so a late
-    /// retransmission does not start one again.
-    completed_inbound_streams: lru::LruCache<StreamId, ()>,
     /// Tokens of the legacy streams in `inbound_streams`, to cancel them.
-    legacy_tokens: HashMap<StreamId, Arc<inbound_budget::LegacyStreamToken>>,
+    legacy_tokens: crate::util::DecisionHashMap<StreamId, Arc<inbound_budget::LegacyStreamToken>>,
     /// This connection's inbound stream outcomes, indexed by
     /// `InboundStreamOutcome` (also counted node-wide in `TRANSPORT_METRICS`).
     inbound_outcomes: [u64; super::metrics::InboundStreamOutcome::COUNT],
+    /// This connection's QUIC upgrade, when the node has upgrades. Declared
+    /// before `inbound_budget`, which its path charges, so the path goes first
+    /// (`quic_path_state_is_declared_before_the_budget`). `None` with QUIC off.
+    quic_path: Option<super::quic::upgrade::driver::QuicPathState>,
+    /// What this connection's QUIC paths deliver, read by two arms of `recv`. Two
+    /// fields because each arm borrows its own. `None` with QUIC off, and those
+    /// arms are then never polled.
+    quic_shorts: Option<mpsc::Receiver<super::quic::path::InboundShort>>,
+    quic_streams: Option<mpsc::Receiver<super::quic::path::InboundStreamArrival>>,
+    /// A route a test built around a path of its own, used in place of the
+    /// session's.
+    #[cfg(test)]
+    quic_route_for_test: Option<super::quic::upgrade::data_route::DataRoute>,
+    /// With QUIC off, bounds the replies to upgrade offers. Fixed size.
+    decline_gate: super::quic::upgrade::driver::DeclineGate,
+    /// With QUIC off, the attempt of an Offer to decline, sent at the top of
+    /// `recv`'s loop and cleared only once that send has finished, so a
+    /// cancelled `recv` sends it on its next call.
+    pending_decline: Option<u32>,
+    /// Where a test records this connection's upgrade messages.
+    #[cfg(any(test, feature = "testing"))]
+    upgrade_trace: Option<super::quic::upgrade::sim_trace::NodeTrace>,
     /// Charges for every inbound stream holding reassembly state on this
     /// connection, released when that state is gone. Shareable with a QUIC
     /// path to the same peer (see [`Self::inbound_budget`]), so the peer has
@@ -377,6 +554,11 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     /// `TRANSPORT_METRICS`, except in tests that need a private instance
     /// (the global one is drained by whichever test snapshots it).
     inbound_concurrency_metrics: &'static super::metrics::TransportMetrics,
+    /// The peer's key as the node recorded it: the key dialled, for an
+    /// outbound connection, then the key the connection was promoted into
+    /// the ring under (see `peer_identity`). A QUIC upgrade authenticates the
+    /// peer against it.
+    peer_identity: peer_identity::PeerIdentity,
 }
 
 impl<S, T: TimeSource> std::fmt::Debug for PeerConnection<S, T> {
@@ -397,10 +579,14 @@ impl<S, T: TimeSource> Drop for PeerConnection<S, T> {
                 "Refused further inbound streams before the connection closed"
             );
         }
+        // End the session first: its connection closes, and whatever a helper holds
+        // of the path ends with it, before the walk below looks at what is live.
+        drop(self.quic_path.take());
         // Unclaimed buffers this connection charged (complete ones it already
         // retired, too) would otherwise wait out the orphan timeout with
-        // nothing accounting for them.
-        if let Some(registry) = &self.inbound_stream_registry {
+        // nothing accounting for them. Both paths' streams: a QUIC path's reader
+        // cancels its own streams but not a complete one.
+        if let Some(registry) = &self.dispatch.inbound_stream_registry {
             // Collected first, so the shared budget is not locked while the
             // registry runs.
             let live: Vec<_> = self.inbound_budget.lock().live_buffer_streams().collect();
@@ -408,7 +594,7 @@ impl<S, T: TimeSource> Drop for PeerConnection<S, T> {
                 self.remote_conn.remote_addr,
                 &mut live
                     .into_iter()
-                    .map(|(id, buffer)| (id, super::StreamIdentity::from_udp_buffer(buffer))),
+                    .map(|(id, buffer)| (id, super::StreamIdentity::from_buffer(buffer))),
             );
         }
         // Cancel all active streaming handles so that any operation blocked on
@@ -436,6 +622,17 @@ impl<S, T: TimeSource> Drop for PeerConnection<S, T> {
     }
 }
 
+/// The next message of `channel`. Waits forever on a closed channel, or none: the
+/// session holds the senders for as long as the connection holds it.
+async fn next_on<M>(channel: &mut Option<mpsc::Receiver<M>>) -> M {
+    if let Some(channel) = channel {
+        if let Some(message) = channel.recv().await {
+            return message;
+        }
+    }
+    std::future::pending().await
+}
+
 /// Interval between keep-alive ping packets.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -446,7 +643,7 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// mapping refreshed comfortably under common UDP NAT idle timeouts (often
 /// 30 s). It was 60 s until #5795; the ack-only NoOp chatter that #5795
 /// removed used to mask that, so it must not be raised again.
-const MAX_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const MAX_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Returns the keepalive interval for the given number of unanswered pings.
 ///
@@ -539,8 +736,8 @@ enum ReceiptPolicy {
     /// a retransmission, i.e. our receipt was lost, so ack it again.
     Ack { reack_duplicate: bool },
     /// Ack it (every time it arrives) but do NOT record its id for dedup.
-    /// For connection acks, whose id 0 is shared with the remote's first data
-    /// packet.
+    /// For connection acks, whose id 0 an older remote also gives its first
+    /// data packet.
     AckWithoutDedup,
 }
 
@@ -558,12 +755,14 @@ enum ReceiptPolicy {
 /// - `Upgrade`: like `ShortMessage`. Its sender tracks it for retransmission,
 ///   so it is acked, recorded for dedup (a retransmitted offer is not
 ///   processed twice) and re-acked on duplicate.
-/// - `AckConnection*`: acked WITHOUT dedup recording. The handshake's
-///   completion ack is TRACKED by its sender (`report_sent_packet` at
-///   `FIRST_PACKET_ID` in `connection_handler.rs`) and retransmitted until a
-///   receipt for id 0 arrives, so it must be acked. But id 0 is also the id of
-///   the remote's first data packet, so recording it for dedup would make that
-///   packet look like a duplicate and drop it. Replying to a connection ack is
+/// - `AckConnection*`: acked WITHOUT dedup recording. A gateway on an
+///   earlier release TRACKS its success ack at `FIRST_PACKET_ID` on the
+///   connection and retransmits it until a receipt for id 0 arrives, so it
+///   must be acked. Such a remote also gives its first data packet id 0, so
+///   recording the ack for dedup would make that packet look like a duplicate
+///   and drop it. (This release tracks no handshake ack on a connection and
+///   starts data at `FIRST_DATA_PACKET_ID`, 1, so the receipts this sends for
+///   id 0 cannot be credited to its own data.) Replying to a connection ack is
 ///   separately limited to once per connection (`answered_connection_ack`).
 fn receipt_policy(payload: &SymmetricMessagePayload, ack_remote_noops: bool) -> ReceiptPolicy {
     match payload {
@@ -591,35 +790,50 @@ fn receipt_policy(payload: &SymmetricMessagePayload, ack_remote_noops: bool) -> 
 
 /// A one-shot sleep toward a deadline that survives `recv()` cancellation.
 ///
-/// Re-arming to the same deadline reuses the existing sleep, so the hot path
-/// does not allocate a boxed sleep per poll (#5795).
+/// The underlying boxed sleep is created lazily in [`Self::poll_fire`] and
+/// reused while the deadline is unchanged, so arming/re-arming/disarming
+/// outside a poll (including in synchronous constructors or when receipts are
+/// piggybacked before polling) allocates nothing and touches no runtime timer
+/// wheel.
 struct DeadlineSleep<T: TimeSource> {
     time_source: T,
-    armed: Option<(u64, crate::simulation::BoxedSleep)>,
+    deadline_nanos: Option<u64>,
+    sleep: Option<(u64, crate::simulation::BoxedSleep)>,
 }
 
 impl<T: TimeSource> DeadlineSleep<T> {
     fn new(time_source: T) -> Self {
         Self {
             time_source,
-            armed: None,
+            deadline_nanos: None,
+            sleep: None,
         }
     }
 
+    #[cfg(test)]
     fn is_armed(&self) -> bool {
-        self.armed.is_some()
+        self.deadline_nanos.is_some()
+    }
+
+    /// Disarm the timer so polling it returns `Pending` with zero wakeups.
+    fn disarm(&mut self) {
+        self.deadline_nanos = None;
+        self.sleep = None;
     }
 
     /// Arm for `deadline_nanos`, replacing any other deadline.
     fn arm_at(&mut self, deadline_nanos: u64) {
-        if !matches!(&self.armed, Some((d, _)) if *d == deadline_nanos) {
-            self.armed = Some((deadline_nanos, self.time_source.sleep_until(deadline_nanos)));
+        if self.deadline_nanos != Some(deadline_nanos) {
+            self.deadline_nanos = Some(deadline_nanos);
+            if !matches!(&self.sleep, Some((d, _)) if *d == deadline_nanos) {
+                self.sleep = None;
+            }
         }
     }
 
     /// Arm for `deadline_nanos` unless already armed for an earlier one.
     fn arm_no_later_than(&mut self, deadline_nanos: u64) {
-        if self.armed.as_ref().is_none_or(|(d, _)| *d > deadline_nanos) {
+        if self.deadline_nanos.is_none_or(|d| d > deadline_nanos) {
             self.arm_at(deadline_nanos);
         }
     }
@@ -627,12 +841,25 @@ impl<T: TimeSource> DeadlineSleep<T> {
     /// Ready once the armed deadline passes; disarms itself when it fires.
     /// Never ready while unarmed.
     fn poll_fire(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        let Some((_, sleep)) = self.armed.as_mut() else {
+        let Some(deadline) = self.deadline_nanos else {
+            self.sleep = None;
             return std::task::Poll::Pending;
         };
+        if self.time_source.now_nanos() >= deadline {
+            self.deadline_nanos = None;
+            self.sleep = None;
+            return std::task::Poll::Ready(());
+        }
+        if !matches!(&self.sleep, Some((armed, _)) if *armed == deadline) {
+            self.sleep = None;
+        }
+        let (_, sleep) = self
+            .sleep
+            .get_or_insert_with(|| (deadline, self.time_source.sleep_until_cancelable(deadline)));
         match sleep.as_mut().poll(cx) {
             std::task::Poll::Ready(()) => {
-                self.armed = None;
+                self.deadline_nanos = None;
+                self.sleep = None;
                 std::task::Poll::Ready(())
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -643,34 +870,40 @@ impl<T: TimeSource> DeadlineSleep<T> {
 /// Timers driving `recv()`, kept on the connection so they survive the
 /// cancellation of `recv()` by `peer_connection_listener`'s outer select,
 /// which happens on every outbound message and every returned inbound one
-/// (#5795). Before, each `recv()` call rebuilt all of them, which (a) cost
-/// several boxed sleeps per call and per inner iteration, (b) ran the 5 s
-/// timeout sweep immediately on EVERY call (its first tick was immediate),
-/// and (c) restarted the 100 ms ack timer and the resend check on every call,
-/// so steady traffic could keep either from ever firing.
+/// (#5795).
+///
+/// Only `timeout_check` (5 s) ticks periodically when idle. `ack_deadline`,
+/// `rate_update`, and `resend` are strictly event-driven one-shot timers so an
+/// idle (or QUIC-upgraded) connection does not wake up at 10-20 Hz.
 struct RecvTimers<T: TimeSource> {
-    /// Idle-timeout check, stale-ping cleanup and streaming-handle sweep.
+    /// Idle-timeout check, stale-ping cleanup, dedup-window cleanup, and
+    /// streaming-handle sweep.
     timeout_check: TimeSourceInterval<T>,
-    /// Flushes pending receipts.
-    ack_check: TimeSourceInterval<T>,
-    /// Updates the token bucket rate from the congestion controller.
-    rate_update_check: TimeSourceInterval<T>,
-    /// Next resend / TLP check.
+    /// One-shot deadline to flush pending receipts; armed only while
+    /// `received_tracker.has_pending_receipts()` is true.
+    ack_deadline: DeadlineSleep<T>,
+    /// Maximum delay before flushing queued receipts.
+    ack_interval: Duration,
+    /// One-shot deadline for pacing-rate updates: armed once at startup for
+    /// initial token-bucket alignment, and thereafter only when an ACK/timeout
+    /// update is deferred by the RTT-adaptive throttle.
+    rate_update: DeadlineSleep<T>,
+    /// Next resend / TLP check; disarmed whenever flight is empty and woken by
+    /// `NewFlightSignal` when a packet enters an empty flight.
     resend: DeadlineSleep<T>,
-    /// Upper bound on the wait for a resend check after `recv()` is entered,
-    /// so a packet sent between calls has its TLP/RTO checked promptly.
-    resend_initial: Duration,
-    /// Short re-check delay after a capped burst of resends.
+    /// Short re-check delay after a capped burst of resends or send error.
     resend_yield: Duration,
 }
 
+/// Interval for the timeout check / sweep of [`RecvTimers`]: the idle timeout
+/// is noticed up to this long after it passes.
+pub(crate) const TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
 impl<T: TimeSource> RecvTimers<T> {
     /// Interval for the timeout check / sweep.
-    const TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+    const TIMEOUT_CHECK_INTERVAL: Duration = TIMEOUT_CHECK_INTERVAL;
 
     fn new(time_source: &T) -> Self {
-        // When SimulationTransportOpt is enabled, use relaxed timer intervals to reduce
-        // scheduling overhead from ~900K to ~180K timer firings/sec across all connections.
         let in_simulation = crate::config::SimulationTransportOpt::is_enabled();
         let ack_interval = if in_simulation {
             SIMULATION_ACK_CHECK_INTERVAL
@@ -678,30 +911,26 @@ impl<T: TimeSource> RecvTimers<T> {
             ACK_CHECK_INTERVAL
         };
         let now = time_source.now_nanos();
-        let first_ack = now + ack_interval.as_nanos() as u64;
+        let mut rate_update = DeadlineSleep::new(time_source.clone());
+        // Run one initial rate sync after `ack_interval` so the token bucket
+        // aligns with `paced_rate(cc_rate, global_limit, bandwidth_limit)` even
+        // before the first ACK arrives (#6047).
+        rate_update.arm_at(now.saturating_add(ack_interval.as_nanos() as u64));
         Self {
             // First check one period from now, not immediately.
             timeout_check: TimeSourceInterval::new_at(
                 time_source.clone(),
-                now + Self::TIMEOUT_CHECK_INTERVAL.as_nanos() as u64,
+                now.saturating_add(Self::TIMEOUT_CHECK_INTERVAL.as_nanos() as u64),
                 Self::TIMEOUT_CHECK_INTERVAL,
             ),
-            ack_check: TimeSourceInterval::new_at(time_source.clone(), first_ack, ack_interval),
-            rate_update_check: TimeSourceInterval::new_at(
-                time_source.clone(),
-                first_ack,
-                ack_interval,
-            ),
+            ack_deadline: DeadlineSleep::new(time_source.clone()),
+            ack_interval,
+            rate_update,
             resend: DeadlineSleep::new(time_source.clone()),
-            resend_initial: if in_simulation {
-                SIMULATION_RESEND_CHECK_INTERVAL
-            } else {
-                Duration::from_millis(10)
-            },
             resend_yield: if in_simulation {
                 SIMULATION_RESEND_YIELD_DELAY
             } else {
-                Duration::from_millis(2)
+                RESEND_YIELD_DELAY
             },
         }
     }
@@ -849,7 +1078,7 @@ pub(super) fn streaming_handle_idle_timeout() -> Duration {
 /// logic can be unit-tested against a plain map without constructing a
 /// full `PeerConnection`. See issue #4079 for the leak scenarios.
 fn sweep_streaming_handles_inner(
-    streaming_handles: &mut HashMap<StreamId, (streaming::StreamHandle, u64)>,
+    streaming_handles: &mut crate::util::DecisionHashMap<StreamId, (streaming::StreamHandle, u64)>,
     streaming_registry: &streaming::StreamRegistry,
     now_nanos: u64,
     threshold: Duration,
@@ -886,6 +1115,220 @@ fn sweep_streaming_handles_inner(
 
 #[allow(private_bounds)]
 impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
+    /// A [`super::ReceiptStamp`] for this connection: when it last received
+    /// an authenticated packet, on this connection's clock.
+    pub(crate) fn receipt_stamp_handle(&self) -> super::ReceiptStamp {
+        let time_source = self.remote_conn.time_source.clone();
+        super::ReceiptStamp::new(
+            self.last_inbound_nanos.clone(),
+            self.quic_receipt_nanos.clone(),
+            std::sync::Arc::new(move || time_source.now_nanos()),
+        )
+    }
+
+    /// This connection was dialled under `key`: the transport holds it as
+    /// the peer's key from the start.
+    pub(super) fn with_dialled_key(mut self, key: TransportPublicKey) -> Self {
+        self.peer_identity = peer_identity::PeerIdentity::dialled(key);
+        self
+    }
+
+    /// Join the node's QUIC upgrades, if it has any. The session uses this
+    /// connection's `time_source`, the listener's clock clone.
+    pub(super) fn with_upgrade_site(
+        mut self,
+        site: &super::quic::upgrade::driver::UpgradeSite,
+    ) -> Self {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.upgrade_trace = site.trace();
+            if let Some(trace) = &self.upgrade_trace {
+                trace.connection_opened();
+            }
+        }
+        if let Some(upgrades) = site.upgrades() {
+            let (quic_path, inbox) = upgrades.open_session(
+                self.remote_conn.remote_addr,
+                self.remote_conn.remote_protoc_version,
+                self.inbound_budget.clone(),
+                self.quic_receipt_nanos.clone(),
+                self.udp_sender(),
+                self.path_rate_limit(),
+                self.remote_conn.time_source.clone(),
+            );
+            self.quic_path = Some(quic_path);
+            self.attach_quic_inbox(inbox);
+        }
+        self
+    }
+
+    fn attach_quic_inbox(&mut self, inbox: super::quic::path::QuicDataInbox) {
+        self.quic_shorts = Some(inbox.shorts);
+        self.quic_streams = Some(inbox.streams);
+    }
+
+    /// A Short from a QUIC path, as the UDP arm takes a `ShortMessage`, with its
+    /// charge released at once. It moves neither of the UDP session's clocks.
+    fn take_quic_short(&mut self, short: super::quic::path::InboundShort) -> Vec<u8> {
+        let bytes = self.dispatch.take_short(short, &self.inbound_budget);
+        self.note_quic_delivery(|| {
+            let decoded = crate::transport::wire_compression::maybe_decompress_net_message(
+                &bytes,
+                streaming::MAX_STREAM_TOTAL_BYTES as usize,
+            )
+            .ok()
+            .is_some_and(|plain| {
+                bincode::deserialize::<crate::message::NetMessage>(&plain).is_ok()
+            });
+            format!(
+                "received a short on the path, {} B, {}",
+                bytes.len(),
+                if decoded {
+                    "a real message"
+                } else {
+                    "not decoded"
+                }
+            )
+        });
+        bytes
+    }
+
+    /// A Stream from a QUIC path: hand it to the registry, as the UDP path does at
+    /// its first fragment, and return its embedded metadata if that is new. The
+    /// reader task feeds the handle, so unlike a UDP stream it is not in
+    /// `streaming_handles`, and it evicts its own stream on its own timer. Moves
+    /// neither of the UDP session's clocks.
+    fn take_quic_stream(
+        &mut self,
+        arrival: super::quic::path::InboundStreamArrival,
+    ) -> Option<Vec<u8>> {
+        match self
+            .dispatch
+            .take_stream(arrival, &self.inbound_budget, self.remote_conn.remote_addr)
+        {
+            inbound_dispatch::TakenStream::IdInUse => {
+                self.record_inbound_outcome(
+                    super::metrics::InboundStreamOutcome::StreamIdOnBothPaths,
+                );
+                None
+            }
+            inbound_dispatch::TakenStream::Dropped => None,
+            inbound_dispatch::TakenStream::Registered { stream_id, message } => {
+                self.note_quic_delivery(|| {
+                    format!("received a stream on the path, id {stream_id}")
+                });
+                message
+            }
+        }
+    }
+
+    /// Tell a test's trace that data arrived on UDP on a connection with upgrades.
+    /// At the receiver, so it counts every send whichever code made it.
+    fn note_udp_data(&self, kind: &str) {
+        if self.quic_path.is_some() {
+            self.note_quic_delivery(|| format!("data arrived on UDP, {kind}"));
+        }
+    }
+
+    /// Tell a test's trace what `recv` took from a path.
+    #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
+    fn note_quic_delivery(&self, what: impl FnOnce() -> String) {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(trace) = &self.upgrade_trace {
+            trace.record(self.remote_conn.remote_addr, 0, what());
+        }
+    }
+
+    /// Refuse the Offer of `attempt`, with QUIC off. A failed send costs what a
+    /// lost datagram costs, so it is not tried again. A cancelled one is: it
+    /// charged nothing, and at worst the peer reads a second `Decline`.
+    async fn send_pending_decline(&mut self, attempt: u32) {
+        let decline = UpgradeControl::Decline {
+            attempt,
+            reason: symmetric_message::DeclineReason::Disabled.wire(),
+        };
+        if let Err(error) = self.udp_sender().send_upgrade(decline).await {
+            tracing::debug!(
+                peer_addr = %self.remote_conn.remote_addr,
+                %error,
+                "Could not decline a QUIC upgrade offer"
+            );
+        }
+        self.pending_decline = None;
+    }
+
+    /// The bandwidth limit this connection's QUIC data is paced at
+    /// (`bandwidth-limit`, or `total-bandwidth-limit` and its share), or `None`
+    /// with no limit. The session builds the pacer from it, on the path's
+    /// clock (`quic::path::pacer`): a bucket of the QUIC side's own, not the
+    /// UDP stream bucket, whose rate the UDP congestion controller can hold
+    /// below the limit.
+    fn path_rate_limit(&self) -> Option<crate::transport::quic::config::QuicRateLimit> {
+        let limit = crate::transport::quic::config::QuicRateLimit::new(
+            self.remote_conn.bandwidth_limit,
+            self.remote_conn.global_bandwidth.clone(),
+        );
+        limit.has_pacer_source().then_some(limit)
+    }
+
+    /// What sends one tracked packet on the UDP session from outside the
+    /// connection's task.
+    fn udp_sender(&self) -> UdpSender<S, T> {
+        UdpSender {
+            remote_addr: self.remote_conn.remote_addr,
+            socket: self.remote_conn.socket.clone(),
+            outbound_symmetric_key: self.remote_conn.outbound_symmetric_key.clone(),
+            sent_tracker: self.remote_conn.sent_tracker.clone(),
+            last_packet_id: self.remote_conn.last_packet_id.clone(),
+            congestion_controller: self.remote_conn.congestion_controller.clone(),
+        }
+    }
+
+    /// The peer's key as the node recorded it, if the transport holds one
+    /// yet (see the `peer_identity` field).
+    /// Holding a key does not mean the connection was promoted: an outbound
+    /// connection holds the key it dialled from the start.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn peer_identity(&self) -> Option<&TransportPublicKey> {
+        self.peer_identity.key()
+    }
+
+    /// Record `key`, the key the node promoted this connection into the ring
+    /// under. A key other than the one held is refused, and counted
+    /// (`transport_key_refused`); the held key is kept.
+    fn set_peer_identity(&mut self, key: TransportPublicKey) {
+        let remote = self.remote_conn.remote_addr;
+        let kind = match self.peer_identity.update(key.clone()) {
+            peer_identity::PeerIdentityUpdate::Set => {
+                self.promote_quic_session(&key);
+                super::metrics::ConnIdentity::TransportKeySet
+            }
+            peer_identity::PeerIdentityUpdate::Same => {
+                self.promote_quic_session(&key);
+                super::metrics::ConnIdentity::TransportKeySame
+            }
+            peer_identity::PeerIdentityUpdate::Refused => {
+                tracing::warn!(
+                    peer_addr = %remote,
+                    held = ?self.peer_identity.key(),
+                    promoted = %key,
+                    "Connection promoted under a key other than the one its \
+                     transport holds; keeping the held key"
+                );
+                super::metrics::ConnIdentity::TransportKeyRefused
+            }
+        };
+        super::metrics::TRANSPORT_METRICS.record_conn_identity(remote, kind);
+    }
+
+    /// The transport took `key` at a promotion, so the QUIC upgrade may start.
+    /// Only here: a key the connection merely dialled does not make it eligible.
+    fn promote_quic_session(&self, key: &TransportPublicKey) {
+        if let Some(quic_path) = &self.quic_path {
+            quic_path.promote(key.clone());
+        }
+    }
+
     pub(super) fn new(remote_conn: RemoteConnection<S, T>) -> Self {
         // Start the keep-alive task before creating Self
         let remote_addr = remote_conn.remote_addr;
@@ -1078,25 +1521,43 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                 remote_conn.remote_protoc_version,
                 UNTRACKED_ACK_NOOP_MIN_VERSION,
             );
-        let recv_timers = RecvTimers::new(&time_source);
-        let new_flight = remote_conn.sent_tracker.lock().new_flight_signal();
+        let mut recv_timers = RecvTimers::new(&time_source);
+        let (new_flight, has_pending_flight) = {
+            let tracker = remote_conn.sent_tracker.lock();
+            (tracker.new_flight_signal(), tracker.has_pending())
+        };
+        if has_pending_flight {
+            let resend_initial = if crate::config::SimulationTransportOpt::is_enabled() {
+                SIMULATION_RESEND_CHECK_INTERVAL
+            } else {
+                Duration::from_millis(10)
+            };
+            recv_timers
+                .resend
+                .arm_at(now_nanos.saturating_add(resend_initial.as_nanos() as u64));
+        }
         Self {
             last_inbound_nanos,
+            quic_receipt_nanos: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             new_flight,
             ack_remote_noops,
             recv_timers,
             timeout_checks_run: 0,
             closed_by_idle_timeout: false,
+            retx_deferral: RetxDeferral::default(),
             #[cfg(test)]
             telemetry_test_counts: TelemetryTestCounts::default(),
             receipts_flush_due: false,
+            resend_needs_rearm: false,
+            resend_yield_until: None,
             answered_connection_ack: false,
             stalled_fragment: None,
             #[cfg(test)]
             legacy_wire_behaviour: false,
+            peer_identity: peer_identity::PeerIdentity::default(),
             remote_conn,
             received_tracker: ReceivedPacketTracker::new(),
-            inbound_streams: HashMap::new(),
+            inbound_streams: Default::default(),
             inbound_stream_futures: FuturesUnordered::new(),
             outbound_stream_futures: FuturesUnordered::new(),
             failure_count: 0,
@@ -1104,20 +1565,32 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             first_failure_time_nanos: None,
             last_packet_report_time_nanos: now_nanos,
             last_rate_update_nanos: None,
+            last_applied_global_limit: None,
             last_received_nanos: now_nanos,
             keep_alive_handle: Some(keep_alive_handle),
             pending_pings,
             streaming_registry: Arc::new(streaming::StreamRegistry::new()),
-            streaming_handles: HashMap::new(),
+            streaming_handles: Default::default(),
             time_source,
-            inbound_stream_registry: None,
-            dispatched_msg_hashes: lru::LruCache::new(DEDUP_CACHE_CAPACITY),
+            dispatch: inbound_dispatch::InboundDispatch {
+                inbound_stream_registry: None,
+                dispatched_msg_hashes: lru::LruCache::new(DEDUP_CACHE_CAPACITY),
+                completed_inbound_streams: lru::LruCache::new(COMPLETED_STREAM_MEMORY),
+            },
             rejected_inbound_streams: inbound_budget::RefusedStreams::default(),
             closed_by_stream_refusals: false,
             refusal_log: RefusalLog::default(),
-            completed_inbound_streams: lru::LruCache::new(COMPLETED_STREAM_MEMORY),
-            legacy_tokens: HashMap::new(),
+            legacy_tokens: Default::default(),
             inbound_outcomes: [0; super::metrics::InboundStreamOutcome::COUNT],
+            quic_path: None,
+            #[cfg(test)]
+            quic_route_for_test: None,
+            quic_shorts: None,
+            quic_streams: None,
+            decline_gate: Default::default(),
+            pending_decline: None,
+            #[cfg(any(test, feature = "testing"))]
+            upgrade_trace: None,
             inbound_budget: inbound_budget::SharedInboundBudget::new(
                 streaming::MAX_INBOUND_STREAMS_PER_CONNECTION,
                 streaming::MAX_INBOUND_STREAM_BYTES_PER_CONNECTION,
@@ -1126,23 +1599,6 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             inbound_concurrency_peak: super::metrics::InboundConcurrencyPeak::default(),
             inbound_concurrency_metrics: &super::TRANSPORT_METRICS,
         }
-    }
-
-    /// Compute a fast hash of the given bytes for dedup tracking.
-    fn msg_hash(bytes: &[u8]) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut h);
-        h.finish()
-    }
-
-    /// Returns true if this message was already dispatched (is a duplicate).
-    /// Only used on the embedded-metadata-in-fragment-#1 path to suppress
-    /// duplicates when the same metadata was already dispatched as a ShortMessage.
-    fn is_duplicate_dispatch(&mut self, bytes: &[u8]) -> bool {
-        self.dispatched_msg_hashes
-            .put(Self::msg_hash(bytes), ())
-            .is_some()
     }
 
     /// Sets the registry that receives this connection's inbound operations
@@ -1155,7 +1611,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         &mut self,
         registry: std::sync::Arc<dyn super::InboundStreamRegistry>,
     ) {
-        self.inbound_stream_registry = Some(registry);
+        self.dispatch.inbound_stream_registry = Some(registry);
     }
 
     /// Sweep `streaming_handles` of entries that have not seen activity for
@@ -1204,21 +1660,63 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
     /// Hand an already-serialized message to the transport: as one short
     /// message when it fits in a packet, otherwise as a stream.
     pub(crate) async fn send_serialized(&mut self, data: SerializedMessage) -> Result<()> {
-        if data.len() + SymmetricMessage::short_message_overhead() > MAX_DATA_SIZE {
+        self.route_serialized(data, None).await.map(|_| ())
+    }
+
+    /// [`Self::send_serialized`], also reporting how the message was carried
+    /// and, for a UDP stream, its fate on `completion_tx` (#6143). Both go
+    /// through [`Self::route_serialized`], so the bytes and the path are the
+    /// same; the only difference is that a UDP stream is given the completion
+    /// sender instead of `None`.
+    pub(crate) async fn send_serialized_observed(
+        &mut self,
+        data: SerializedMessage,
+        completion_tx: tokio::sync::oneshot::Sender<super::StreamSendOutcome>,
+    ) -> Result<super::ObservedSend> {
+        self.route_serialized(data, Some(completion_tx)).await
+    }
+
+    /// The one routing decision for a serialized message, shared by
+    /// [`Self::send_serialized`] and [`Self::send_serialized_observed`] so
+    /// the observed path cannot drift from the real one. Returns the path
+    /// taken. `completion_tx` reaches only a UDP stream; every other path
+    /// drops it, which a waiter reads as "no fate reported".
+    async fn route_serialized(
+        &mut self,
+        data: SerializedMessage,
+        completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
+    ) -> Result<super::ObservedSend> {
+        if !fits_one_packet(data.len() as u64) {
             tracing::trace!(
                 peer_addr = %self.remote_conn.remote_addr,
                 total_size_bytes = data.len(),
                 "Sending as stream"
             );
-            self.outbound_stream(data).await;
-            Ok(())
-        } else {
-            tracing::trace!(
-                peer_addr = %self.remote_conn.remote_addr,
-                "Sending as short message"
-            );
-            self.outbound_short_message(data).await
+            return Ok(self.outbound_stream(data, completion_tx).await);
         }
+        tracing::trace!(
+            peer_addr = %self.remote_conn.remote_addr,
+            "Sending as short message"
+        );
+        // Never waits: this runs in the connection's task (`transport.md`).
+        let data = match self.quic_data_route() {
+            Some(route) => match route.queue_short(data) {
+                Ok(()) => return Ok(super::ObservedSend::Unobserved),
+                Err(data) => data,
+            },
+            None => data,
+        };
+        self.outbound_short_message(data).await?;
+        Ok(super::ObservedSend::Short)
+    }
+
+    /// The path that carries this connection's data right now, if one does.
+    fn quic_data_route(&self) -> Option<super::quic::upgrade::data_route::DataRoute> {
+        #[cfg(test)]
+        if let Some(route) = &self.quic_route_for_test {
+            return Some(route.clone());
+        }
+        self.quic_path.as_ref()?.data_route()
     }
 
     /// Receive the next complete inbound message.
@@ -1228,14 +1726,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
     /// (~1.5% of node CPU on a production peer, #5795) while carrying no
     /// fields. Log lines here already carry `peer_addr`.
     pub async fn recv(&mut self) -> Result<Vec<u8>> {
-        // The timers live on `self` (see `RecvTimers`); only bound the wait for
-        // the next resend check, so packets sent since the last call get their
-        // TLP/RTO checked promptly. This never pushes an earlier check later.
-        let resend_initial = self.recv_timers.resend_initial;
         let resend_yield = self.recv_timers.resend_yield;
-        self.recv_timers
-            .resend
-            .arm_no_later_than(self.time_source.now_nanos() + resend_initial.as_nanos() as u64);
 
         let kill_connection_after = self.time_source.connection_idle_timeout();
         let kill_connection_after_nanos = kill_connection_after.as_nanos() as u64;
@@ -1250,14 +1741,30 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                 self.receipts_flush_due = false;
                 self.flush_receipts_now().await?;
             }
-            // The resend timer disarms when it fires; if the resend branch left it
-            // unarmed (send error path), re-arm with a short delay rather than
-            // leaving it immediately Ready, which during retransmission storms
-            // would starve inbound packet processing (#3215).
-            if !self.recv_timers.resend.is_armed() {
-                self.recv_timers
-                    .resend
-                    .arm_at(self.time_source.now_nanos() + resend_yield.as_nanos() as u64);
+            if self.received_tracker.has_pending_receipts() {
+                self.recv_timers.ack_deadline.arm_no_later_than(
+                    self.time_source
+                        .now_nanos()
+                        .saturating_add(self.recv_timers.ack_interval.as_nanos() as u64),
+                );
+            } else {
+                self.recv_timers.ack_deadline.disarm();
+            }
+            if let Some(attempt) = self.pending_decline {
+                self.send_pending_decline(attempt).await;
+            }
+            // If a prior `recv()` was cancelled mid-`send_to().await` inside the
+            // resend loop, `resend` was already disarmed when the arm woke while
+            // packets remained in flight. Re-arm with a short yield delay so
+            // resends continue without starving inbound processing (#3215).
+            if self.resend_needs_rearm {
+                self.resend_needs_rearm = false;
+                let yield_at = self
+                    .time_source
+                    .now_nanos()
+                    .saturating_add(resend_yield.as_nanos() as u64);
+                self.resend_yield_until = Some(yield_at);
+                self.recv_timers.resend.arm_no_later_than(yield_at);
             }
 
             // tracing::trace!(remote = ?self.remote_conn.remote_addr, "waiting for inbound messages");
@@ -1557,12 +2064,32 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     };
 
                     // Process ACKs and update BBR congestion controller.
-                    // The SRTT read and the final-ACK drain happen under the
-                    // same lock acquisition: telemetry only, no extra lock.
-                    let (ack_info, srtt, completed_stream_acks) = if confirm_receipt.is_empty() {
-                        (Vec::new(), None, Vec::new())
+                    // The SRTT read, final-ACK drain, and resend-deadline
+                    // transition check happen under the same lock acquisition:
+                    // no extra lock.
+                    let (
+                        ack_info,
+                        srtt,
+                        completed_stream_acks,
+                        next_resend_deadlines,
+                        head_changed,
+                        deadline_regime_changed,
+                        effective_rto,
+                    ) = if confirm_receipt.is_empty() {
+                        (
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                            None,
+                            false,
+                            false,
+                            Duration::ZERO,
+                        )
                     } else {
                         let mut tracker = self.remote_conn.sent_tracker.lock();
+                        let head_before = tracker.front_pending_id();
+                        let backoff_before = tracker.rto_backoff();
+                        let had_srtt = tracker.smoothed_rtt().is_some();
                         let (ack_info, _loss_rate) =
                             tracker.report_received_receipts(&confirm_receipt);
                         // Publish only when this batch gave the tracker a new
@@ -1575,8 +2102,92 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             .any(|(rtt, _, _)| rtt.is_some())
                             .then(|| tracker.smoothed_rtt())
                             .flatten();
-                        (ack_info, fresh_srtt, tracker.take_completed_stream_acks())
+                        let head_after = tracker.front_pending_id();
+                        let head_changed = head_before != head_after;
+                        let backoff_reset = tracker.rto_backoff() < backoff_before;
+                        let first_srtt = !had_srtt && tracker.smoothed_rtt().is_some();
+                        let need_deadline_check =
+                            head_after.is_none() || backoff_reset || first_srtt || head_changed;
+                        let next_resend_deadlines = if head_after.is_none() {
+                            None
+                        } else if need_deadline_check {
+                            tracker.next_deadlines_nanos()
+                        } else {
+                            None
+                        };
+                        let effective_rto = tracker.effective_rto();
+                        (
+                            ack_info,
+                            fresh_srtt,
+                            tracker.take_completed_stream_acks(),
+                            next_resend_deadlines,
+                            head_changed,
+                            backoff_reset || first_srtt,
+                            effective_rto,
+                        )
                     };
+                    if !ack_info.is_empty() {
+                        let cap = self
+                            .remote_conn
+                            .socket
+                            .egress_cap()
+                            .filter(|cap| cap.caps_retransmits());
+                        match next_resend_deadlines {
+                            None if head_changed => {
+                                // All in-flight packets are acknowledged: end
+                                // any egress-cap deferral run and disarm the
+                                // resend timer immediately. Any concurrent send
+                                // into the now-empty tracker raises `new_flight`,
+                                // which wakes the resend branch on the next poll.
+                                self.retx_deferral.end_run(cap);
+                                self.recv_timers.resend.disarm();
+                                self.resend_needs_rearm = false;
+                                self.resend_yield_until = None;
+                            }
+                            None => {}
+                            Some((earliest_deadline, rto_deadline)) => {
+                                let now_nanos = self.time_source.now_nanos();
+                                let yield_floor = self
+                                    .resend_yield_until
+                                    .filter(|&until| until > now_nanos)
+                                    .unwrap_or(0);
+                                if head_changed
+                                    && rto_deadline > now_nanos
+                                    && self.retx_deferral.is_active()
+                                {
+                                    // The deferred head packet itself was ACKed
+                                    // and the new head's RTO is not due yet
+                                    // (even if its TLP probe is due, TLP probes
+                                    // are never deferred by `RetxDeferral`):
+                                    // end the deferral run immediately so its
+                                    // booked share slot is refunded and stale
+                                    // `refused_since` cannot let the next
+                                    // packet bypass the cap.
+                                    self.retx_deferral.end_run(cap);
+                                    self.recv_timers
+                                        .resend
+                                        .arm_at(earliest_deadline.max(yield_floor));
+                                } else if deadline_regime_changed {
+                                    // Backoff reset (e.g. 60 s -> 1x RTO) or
+                                    // first SRTT sample (enabling TLP): pull
+                                    // `resend` earlier while preserving any
+                                    // active `EgressCap` deferral run and
+                                    // `RESEND_YIELD_DELAY`.
+                                    if let Some(uncapped_at) =
+                                        self.retx_deferral.uncapped_deadline_nanos(effective_rto)
+                                    {
+                                        self.recv_timers
+                                            .resend
+                                            .arm_no_later_than(uncapped_at.max(yield_floor));
+                                    } else {
+                                        self.recv_timers
+                                            .resend
+                                            .arm_no_later_than(earliest_deadline.max(yield_floor));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(srtt) = srtt {
                         self.remote_conn.rolling_rtt_stats.publish_srtt(srtt);
                     }
@@ -1592,6 +2203,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     // All ACKs decrement flightsize, but only non-retransmitted packets
                     // update RTT estimation (Karn's algorithm)
                     // For BBR: passing the delivery token enables accurate bandwidth estimation
+                    let had_acks = !ack_info.is_empty();
                     for (rtt_sample_opt, packet_size, token) in ack_info {
                         match rtt_sample_opt {
                             Some(rtt_sample) => {
@@ -1613,6 +2225,9 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                                 self.remote_conn.congestion_controller.on_ack_without_rtt(packet_size);
                             }
                         }
+                    }
+                    if had_acks {
+                        self.maybe_update_pacing_rate();
                     }
 
                     // Decide whether this packet earns a receipt (#5795). A
@@ -1676,6 +2291,14 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     // loses only receipts, which the duplicate re-ack recovers.
                     if flush_receipts {
                         self.receipts_flush_due = true;
+                    } else if self.received_tracker.has_pending_receipts() {
+                        // Arm before `process_inbound()` so a returned short
+                        // message still starts the ACK deadline from arrival.
+                        self.recv_timers.ack_deadline.arm_no_later_than(
+                            self.time_source
+                                .now_nanos()
+                                .saturating_add(self.recv_timers.ack_interval.as_nanos() as u64),
+                        );
                     }
                     if let Some(msg) = self.process_inbound(payload, queued_nanos).await.map_err(|error| {
                         tracing::error!(
@@ -1730,7 +2353,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     self.inbound_budget
                         .lock()
                         .release_if_gone(InboundKey::Udp(stream_id));
-                    self.completed_inbound_streams.put(stream_id, ());
+                    self.dispatch.completed_inbound_streams.put(stream_id, ());
                     // Record inbound bytes for dashboard metrics
                     let bytes_received = msg.len() as u64;
                     super::TRANSPORT_METRICS.record_inbound_completed(bytes_received);
@@ -1915,41 +2538,126 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     // fragment-arrival sites cannot fire when no more
                     // fragments are coming.
                     self.sweep_streams();
-                },
-                // Fires once the armed resend deadline passes (and disarms; the
-                // top-of-loop guard re-arms it). Not consumed when another branch
-                // wins, so it cannot fall back to "always ready" (#3215).
-                _ = std::future::poll_fn(|cx| {
-                    // A packet entered an empty flight: re-evaluate now rather
-                    // than at the idle RTO the timer was parked at.
-                    if self.new_flight.poll_take(cx).is_ready() {
-                        return std::task::Poll::Ready(());
+
+                    // Expire dedup entries past RETAIN_TIME during idle spells
+                    // now that `get_receipts()` is no longer polled every 100 ms.
+                    self.received_tracker.cleanup();
+
+                    // If a node-wide bandwidth cap changed (peer count or live
+                    // limit toggle), refresh this connection's share even while
+                    // idle without a 100 ms polling timer.
+                    if self.current_global_limit() != self.last_applied_global_limit {
+                        self.maybe_update_pacing_rate();
                     }
-                    self.recv_timers.resend.poll_fire(cx)
+                },
+                // Fires when `new_flight` signals a tracker transition (packet
+                // entered an empty flight, or head dropped by `drop_stream`),
+                // or when the armed resend deadline passes. Not consumed when
+                // another branch wins, so it cannot fall back to "always ready"
+                // (#3215).
+                woke_by_new_flight = std::future::poll_fn(|cx| {
+                    if self.new_flight.poll_take(cx).is_ready() {
+                        // Clear any stale armed deadline before re-evaluating
+                        // the tracker in the arm body below.
+                        self.recv_timers.resend.disarm();
+                        return std::task::Poll::Ready(true);
+                    }
+                    self.recv_timers.resend.poll_fire(cx).map(|()| false)
                 }) => {
-                    // Bound retransmissions per iteration to prevent monopolizing the
-                    // select loop. Remaining resends are deferred by a short sleep
-                    // (see top of loop) so inbound branches can interleave.
-                    const MAX_RESENDS_PER_ITERATION: usize = 4;
+                    self.resend_yield_until = None;
+                    if woke_by_new_flight {
+                        // Resuming from an empty flight can trigger BBR
+                        // cold-start recovery inside `on_send`; sync the token
+                        // bucket before waiting for the first ACK.
+                        self.maybe_update_pacing_rate();
+                    }
                     let mut resend_count = 0;
                     loop {
                         tracing::trace!(
                             peer_addr = %self.remote_conn.remote_addr,
                             "Checking for resends"
                         );
-                        let maybe_resend = self.remote_conn
-                            .sent_tracker
-                            .lock()
-                            .get_resend();
+                        // With a node-wide egress cap, a resend or probe goes
+                        // only if the cap takes it (`EgressCap::admit_retransmit`,
+                        // no await, no lock): a refused RTO resend is deferred
+                        // with its state unchanged, at most until it has been
+                        // due for one effective RTO, then sent uncapped; a
+                        // refused probe is skipped. Without a cap nothing is
+                        // asked. A deferred resend calls the congestion
+                        // controller's on_timeout when it goes (below), once
+                        // per expiry as on main, at most one RTO later.
+                        let socket = &self.remote_conn.socket;
+                        let cap = socket.egress_cap().filter(|cap| cap.caps_retransmits());
+                        let mut take = None;
+                        let mut deferred = false;
+                        #[cfg(test)]
+                        let mut uncapped = false;
+                        let maybe_resend = {
+                            let mut tracker = self.remote_conn.sent_tracker.lock();
+                            let rto = tracker.effective_rto();
+                            let now = self.time_source.now_nanos();
+                            let retx_deferral = &mut self.retx_deferral;
+                            tracker.get_resend_admitted(|kind, len| {
+                                let Some(cap) = cap else {
+                                    retx_deferral.end_run(None);
+                                    return Ok(());
+                                };
+                                match retx_deferral.admit(cap, kind, len, rto, now) {
+                                    RetxAdmit::Take(taken) => {
+                                        take = Some(taken);
+                                        Ok(())
+                                    }
+                                    RetxAdmit::Uncapped => {
+                                        #[cfg(test)]
+                                        {
+                                            uncapped = true;
+                                        }
+                                        Ok(())
+                                    }
+                                    RetxAdmit::Defer(wait) => {
+                                        deferred = true;
+                                        Err(wait)
+                                    }
+                                    RetxAdmit::SkipProbe => Err(Duration::ZERO),
+                                }
+                            })
+                        };
                         // Extract (idx, packet) from the resend action, applying
                         // action-specific side effects (congestion notification, logging).
                         // Abandon releases flight size and is handled inline (it neither
                         // re-sends nor re-registers). See #4345.
-                        let (idx, packet) = match maybe_resend {
-                            ResendAction::WaitUntil(deadline_nanos) => {
-                                self.recv_timers.resend.arm_at(deadline_nanos);
+                        #[cfg(test)]
+                        if uncapped {
+                            self.telemetry_test_counts.retransmits_uncapped += 1;
+                        }
+                        let (idx, packet, is_rto) = match maybe_resend {
+                            ResendAction::Idle => {
+                                // Nothing in flight: disarm the resend timer
+                                // completely until `NewFlightSignal` fires.
+                                self.retx_deferral.end_run(cap);
+                                self.recv_timers.resend.disarm();
+                                self.resend_needs_rearm = false;
                                 break;
                             }
+                            // Also where the cap deferred a resend: it keeps its
+                            // place, and the timer brings the arm back when the
+                            // rate has made room. The loop never waits here.
+                            ResendAction::WaitUntil(deadline_nanos) => {
+                                if deferred {
+                                    #[cfg(test)]
+                                    {
+                                        self.telemetry_test_counts.retransmits_deferred += 1;
+                                    }
+                                } else {
+                                    // Nothing due was refused: a run of
+                                    // refusals, if any, is over.
+                                    self.retx_deferral.end_run(cap);
+                                }
+                                self.recv_timers.resend.arm_at(deadline_nanos);
+                                self.resend_needs_rearm = false;
+                                break;
+                            }
+
                             ResendAction::Abandon { packet_id, payload_len } => {
                                 // The packet was retransmitted MAX_PACKET_RETRANSMITS times
                                 // with no ACK and is now permanently lost. Release its bytes
@@ -1973,7 +2681,13 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                                 );
                                 resend_count += 1;
                                 if resend_count >= MAX_RESENDS_PER_ITERATION {
-                                    self.recv_timers.resend.arm_at(self.time_source.now_nanos() + resend_yield.as_nanos() as u64);
+                                    let yield_at = self
+                                        .time_source
+                                        .now_nanos()
+                                        .saturating_add(resend_yield.as_nanos() as u64);
+                                    self.resend_yield_until = Some(yield_at);
+                                    self.recv_timers.resend.arm_at(yield_at);
+                                    self.resend_needs_rearm = false;
                                     break;
                                 }
                                 continue;
@@ -1985,7 +2699,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                                 // is unchanged; on_timeout only applies the cwnd loss response.
                                 self.remote_conn.congestion_controller.on_timeout();
                                 super::TRANSPORT_METRICS.record_rto_expiry();
-                                (idx, packet)
+                                (idx, packet, true)
                             }
                             ResendAction::TlpProbe(idx, packet) => {
                                 // TLP (Tail Loss Probe) - send probe to detect tail loss earlier.
@@ -1997,22 +2711,50 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                                     "Sending TLP probe"
                                 );
                                 super::TRANSPORT_METRICS.record_tlp_probe();
-                                (idx, packet)
+                                (idx, packet, false)
                             }
                         };
 
+                        if is_rto {
+                            Self::maybe_update_pacing_rate_fields(
+                                &self.remote_conn,
+                                &self.time_source,
+                                &mut self.last_rate_update_nanos,
+                                &mut self.last_applied_global_limit,
+                                &mut self.recv_timers.rate_update,
+                            );
+                        }
+
                         // Common path for both Resend and TlpProbe: send the packet,
                         // re-register for ACK tracking, and enforce per-iteration limit.
-                        match self.remote_conn
-                            .socket
-                            .send_to(&packet, self.remote_conn.remote_addr)
-                            .await
-                        {
+                        // Mark `resend_needs_rearm` before awaiting `send_to` so if
+                        // `recv()` is cancelled mid-send, the next `recv()` entry
+                        // re-arms `resend` rather than stranding in-flight packets.
+                        self.resend_needs_rearm = true;
+                        // Charged once: by the cap's take when there is one,
+                        // else as an unpaced send by the socket.
+                        let sent = match take {
+                            Some(take) => {
+                                self.remote_conn
+                                    .socket
+                                    .send_to_paced(&packet, self.remote_conn.remote_addr, take)
+                                    .await
+                            }
+                            None => {
+                                self.remote_conn
+                                    .socket
+                                    .send_to(&packet, self.remote_conn.remote_addr)
+                                    .await
+                            }
+                        };
+                        match sent {
                             Ok(_) => {
-                                super::TRANSPORT_METRICS.record_retransmission_sent();
+                                let resent_bytes = packet.len() as u64;
+                                super::TRANSPORT_METRICS.record_retransmission_sent(resent_bytes);
                                 #[cfg(test)]
                                 {
                                     self.telemetry_test_counts.retransmissions += 1;
+                                    self.telemetry_test_counts.retransmitted_bytes += resent_bytes;
                                 }
                                 // Refresh the packet's send timestamp to the actual
                                 // post-send instant. Since #4345 get_resend KEEPS the
@@ -2063,91 +2805,53 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                                     .sent_tracker
                                     .lock()
                                     .refresh_sent_packet(idx, packet, None);
+                                let yield_at = self
+                                    .time_source
+                                    .now_nanos()
+                                    .saturating_add(resend_yield.as_nanos() as u64);
+                                self.resend_yield_until = Some(yield_at);
+                                self.recv_timers.resend.arm_at(yield_at);
+                                self.resend_needs_rearm = false;
                                 break;
                             }
                         }
                         resend_count += 1;
                         if resend_count >= MAX_RESENDS_PER_ITERATION {
-                            self.recv_timers.resend.arm_at(self.time_source.now_nanos() + resend_yield.as_nanos() as u64);
+                            let yield_at = self
+                                .time_source
+                                .now_nanos()
+                                .saturating_add(resend_yield.as_nanos() as u64);
+                            self.resend_yield_until = Some(yield_at);
+                            self.recv_timers.resend.arm_at(yield_at);
+                            self.resend_needs_rearm = false;
                             break;
                         }
                     }
                 },
-                // Background ACK timer - proactively send pending ACKs
-                // This prevents ACK delays when there's no outgoing traffic to piggyback on
-                _ = self.recv_timers.ack_check.tick() => {
+                // Event-driven ACK deadline: armed only while pending receipts
+                // exist, so idle connections do zero ACK timer wakeups.
+                _ = std::future::poll_fn(|cx| self.recv_timers.ack_deadline.poll_fire(cx)) => {
                     self.flush_receipts_now().await?;
                 },
-                // Rate update timer - update TokenBucket rate based on BBR cwnd
-                // RTT-adaptive: only update if at least one RTT has elapsed since last update
-                _ = self.recv_timers.rate_update_check.tick() => {
-                    let now_nanos = self.time_source.now_nanos();
-
-                    // Use congestion controller's base delay for rate calculation
-                    // Fallback to min_rtt only if base_delay is not yet established
-                    let base_delay = self.remote_conn.congestion_controller.base_delay();
-                    let rtt = if base_delay.is_zero() {
-                        self.remote_conn.sent_tracker.lock().min_rtt()
-                    } else {
-                        base_delay
-                    };
-
-                    // RTT-adaptive update: only update if at least one RTT has elapsed since last update
-                    // This prevents updating too frequently at high RTT or too slowly at low RTT
-                    let should_update = match self.last_rate_update_nanos {
-                        None => true, // First update
-                        Some(last_update_nanos) => {
-                            let elapsed_nanos = now_nanos.saturating_sub(last_update_nanos);
-                            // Update if at least one RTT has passed, with bounds (50ms min, 500ms max)
-                            let min_interval = rtt.max(Duration::from_millis(50)).min(Duration::from_millis(500));
-                            elapsed_nanos >= min_interval.as_nanos() as u64
-                        }
-                    };
-
-                    if should_update {
-                        let cc_rate = self.remote_conn.congestion_controller.current_rate(rtt) as u64;
-                        let cwnd = self.remote_conn.congestion_controller.current_cwnd();
-                        let queuing_delay = self.remote_conn.congestion_controller.queuing_delay();
-
-                        // Apply global bandwidth limit if configured
-                        // Take minimum of congestion controller rate and global fair-share rate
-                        let (new_rate, global_limit) = if let Some(ref global) =
-                            self.remote_conn.global_bandwidth
-                        {
-                            let global_rate = global.current_per_connection_rate() as u64;
-                            (cc_rate.min(global_rate), Some(global_rate))
-                        } else {
-                            (cc_rate, None)
-                        };
-
-                        // Calculate time since last update for debugging RTT-adaptive timing
-                        let since_last_update_ms = self.last_rate_update_nanos
-                            .map(|last| Duration::from_nanos(now_nanos.saturating_sub(last)).as_millis())
-                            .unwrap_or(0);
-
-                        self.remote_conn.token_bucket.set_rate(new_rate as usize);
-                        self.last_rate_update_nanos = Some(now_nanos);
-
-                        tracing::debug!(
-                            peer_addr = %self.remote_conn.remote_addr,
-                            // Rate control
-                            new_rate_bytes_per_sec = new_rate,
-                            new_rate_mbps = (new_rate as f64) / 1_000_000.0,
-                            cc_rate_mbps = (cc_rate as f64) / 1_000_000.0,
-                            global_limit_mbps = global_limit.map(|r| (r as f64) / 1_000_000.0),
-                            // Congestion controller state
-                            cwnd_bytes = cwnd,
-                            cwnd_packets = cwnd / MAX_DATA_SIZE,
-                            // Delay measurements
-                            base_delay_ms = base_delay.as_millis(),
-                            rtt_ms = rtt.as_millis(),
-                            queuing_delay_ms = queuing_delay.as_millis(),
-                            // Derived metrics
-                            since_last_update_ms = since_last_update_ms,
-                            "Congestion control metrics (RTT-adaptive rate update)"
-                        );
+                // Event-driven rate update: fires once at startup for initial
+                // pacing alignment and thereafter only when an ACK/timeout
+                // update is deferred by the RTT-adaptive throttle.
+                _ = std::future::poll_fn(|cx| self.recv_timers.rate_update.poll_fire(cx)) => {
+                    self.maybe_update_pacing_rate();
+                },
+                // Cancel-safe, and nothing here waits: `mpsc::recv` loses nothing when
+                // `recv` is cancelled, and each body returns or loops at once. A Short
+                // or a Stream moves neither of the UDP session's clocks.
+                short = next_on(&mut self.quic_shorts), if self.quic_shorts.is_some() => {
+                    let msg = self.take_quic_short(short);
+                    super::TRANSPORT_METRICS.record_inbound_completed(msg.len() as u64);
+                    return Ok(msg);
+                },
+                arrival = next_on(&mut self.quic_streams), if self.quic_streams.is_some() => {
+                    if let Some(msg) = self.take_quic_stream(arrival) {
+                        return Ok(msg);
                     }
-                }
+                },
             }
         }
     }
@@ -2162,7 +2866,23 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         self.remote_conn.remote_addr
     }
 
-    /// Remote peer's negotiated protocol version, if known (None on joiner->gateway connections).
+    /// The per-connection `bandwidth-limit` this connection applies on every
+    /// rate update, for tests that check the listener hands it on (#6047).
+    #[cfg(test)]
+    pub(crate) fn bandwidth_limit(&self) -> Option<usize> {
+        self.remote_conn.bandwidth_limit
+    }
+
+    /// The token bucket's burst capacity, fixed when the connection was set up
+    /// from its initial rate, for tests of that initial rate (#6047).
+    #[cfg(test)]
+    pub(crate) fn pacing_capacity(&self) -> usize {
+        self.remote_conn.token_bucket.capacity()
+    }
+
+    /// Remote peer's negotiated protocol version, if the handshake carried it.
+    /// `None` when it did not: a joiner's connection to a gateway below the
+    /// version-carrying ack floor (#5161).
     pub fn remote_version(&self) -> Option<(u8, u8, u16)> {
         self.remote_conn.remote_protoc_version
     }
@@ -2190,7 +2910,25 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             rto_expiries: tracker.rto_expiries(),
             abandoned_packets: self.telemetry_test_counts.abandoned,
             outbound_streams_failed: self.telemetry_test_counts.outbound_streams_failed,
+            retransmissions: self.telemetry_test_counts.retransmissions,
+            retransmits_deferred: self.telemetry_test_counts.retransmits_deferred,
+            retransmits_uncapped: self.telemetry_test_counts.retransmits_uncapped,
+            pending_packets: tracker.pending_len(),
+            probe_timeout: tracker.probe_timeout(),
         }
+    }
+
+    /// The counters of the node-wide egress cap on this connection's socket,
+    /// if it has one.
+    #[cfg(test)]
+    pub(crate) fn egress_stats(&self) -> Option<super::egress_cap::EgressStats> {
+        self.egress_cap().map(|cap| cap.stats())
+    }
+
+    /// The node-wide egress cap on this connection's socket, if it has one.
+    #[cfg(test)]
+    pub(crate) fn egress_cap(&self) -> Option<&super::egress_cap::EgressCap> {
+        self.remote_conn.socket.egress_cap()
     }
 
     /// Returns a handle for accessing an inbound stream incrementally.
@@ -2281,7 +3019,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         }
         // A late retransmission of a stream that already completed and was
         // released must not start it again.
-        if self.completed_inbound_streams.contains(&stream_id) {
+        if self.dispatch.completed_inbound_streams.contains(&stream_id) {
             return Err(InboundStreamRejection::AlreadyCompleted);
         }
         streaming::check_declared_stream_length(total_length_bytes)
@@ -2537,7 +3275,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         // Phase 4: Register with orphan stream registry for race condition handling.
         // This allows operations layer to claim the stream when metadata arrives,
         // even if the stream fragments arrived first.
-        if let Some(registry) = &self.inbound_stream_registry {
+        if let Some(registry) = &self.dispatch.inbound_stream_registry {
             registry.register_inbound_stream(
                 self.remote_conn.remote_addr,
                 stream_id,
@@ -2580,7 +3318,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             self.inbound_budget
                 .lock()
                 .release_if_gone(InboundKey::Udp(stream_id));
-            self.completed_inbound_streams.put(stream_id, ());
+            self.dispatch.completed_inbound_streams.put(stream_id, ());
         }
     }
 
@@ -2627,9 +3365,16 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             );
         }
         // Gone QUIC charges too (see `inbound_budget::Releaser::Udp`).
-        self.inbound_budget
-            .lock()
-            .release_gone(inbound_budget::Releaser::Udp);
+        let held_past_age = {
+            let mut budget = self.inbound_budget.lock();
+            budget.release_gone(inbound_budget::Releaser::Udp);
+            budget.take_complete_past_age(now_nanos)
+        };
+        for _ in 0..held_past_age {
+            self.record_inbound_outcome(
+                super::metrics::InboundStreamOutcome::CompleteChargePastAge,
+            );
+        }
         self.flush_refusal_log(now_nanos);
     }
 
@@ -2704,32 +3449,54 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                 // embedded in a stream fragment, it will be suppressed as a duplicate.
                 // We always dispatch ShortMessages — dedup only suppresses the
                 // redundant embedded-metadata copy, never the ShortMessage itself.
-                self.dispatched_msg_hashes.put(Self::msg_hash(&bytes), ());
+                self.dispatch
+                    .dispatched_msg_hashes
+                    .put(inbound_dispatch::InboundDispatch::msg_hash(&bytes), ());
                 self.sample_inbound_concurrency(true, queued_nanos);
+                self.note_udp_data("a short");
                 Ok(Some(bytes))
             }
             AckConnection { result: Err(cause) } => {
                 Err(TransportError::ConnectionEstablishmentFailure { cause })
             }
-            // QUIC upgrade control (#5940). Decode-only in this release:
-            // count it and ignore it. Never reply and never close: a newer
-            // peer may offer an upgrade this node does not perform, and the
-            // UDP session must carry on exactly as before. Reached only once
-            // per packet id, after dedup, so the count is of distinct messages.
-            // The global counter is checked by
-            // `upgrade_control_is_counted_and_ignored_without_reply` through
-            // the delta of its never-reset twin.
+            // QUIC upgrade control (#5940). Reached only once per packet id,
+            // after dedup, so the count is of distinct messages. The global
+            // counter is checked by
+            // `upgrade_control_with_quic_off_is_counted_and_only_an_offer_is_answered` through
+            // the delta of its never-reset twin. It never closes the
+            // connection: the UDP session carries on whatever the message says.
             Upgrade(control) => {
                 super::TRANSPORT_METRICS.record_upgrade_control_received();
+                #[cfg(any(test, feature = "testing"))]
+                if let Some(trace) = &self.upgrade_trace {
+                    trace.record(
+                        self.remote_conn.remote_addr,
+                        0,
+                        format!("received {control:?}"),
+                    );
+                }
                 #[cfg(test)]
                 {
                     self.telemetry_test_counts.upgrade_controls_ignored += 1;
                 }
-                tracing::debug!(
-                    peer_addr = %self.remote_conn.remote_addr,
-                    ?control,
-                    "Ignoring QUIC upgrade control message"
-                );
+                // `try_send` to the session's driver, which never waits here.
+                if let Some(quic_path) = &self.quic_path {
+                    quic_path.on_upgrade(control);
+                    return Ok(None);
+                }
+                // QUIC is off here, so an Offer can only be refused. A reply to
+                // a received Offer needs no version gate. Accept and Decline
+                // answer offers this node never made. The reply is sent at the
+                // top of `recv`'s loop: this Offer is already in the dedup
+                // window, so a send cancelled here would lose it for good.
+                match control {
+                    UpgradeControl::Offer { attempt, .. } => {
+                        if self.decline_gate.admit(self.time_source.now_nanos()) {
+                            self.pending_decline = Some(attempt);
+                        }
+                    }
+                    UpgradeControl::Accept { .. } | UpgradeControl::Decline { .. } => {}
+                }
                 Ok(None)
             }
             // A duplicate success ack on an ESTABLISHED connection, in either
@@ -2745,8 +3512,9 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                 // the dedup window stopped that by accident (every connection
                 // ack has id 0, so the second one was dropped as a duplicate);
                 // connection acks are no longer recorded for dedup, so the
-                // limit is explicit. The remote's tracked handshake ack is
-                // still acked by receipt on every arrival (`receipt_policy`).
+                // limit is explicit. An earlier-release remote's tracked
+                // handshake ack is still acked by receipt on every arrival
+                // (`receipt_policy`).
                 if self.answered_connection_ack {
                     return Ok(None);
                 }
@@ -2777,6 +3545,9 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                 payload,
                 metadata_bytes,
             } => {
+                if fragment_number == 1 {
+                    self.note_udp_data("a stream");
+                }
                 let now_nanos = self.time_source.now_nanos();
                 if stream_id.is_caller_named() {
                     let accepted = self.process_operations_fragment(
@@ -2798,7 +3569,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     // message was lost over UDP.
                     if let Some(meta) = metadata_bytes {
                         let bytes = meta.to_vec();
-                        if self.is_duplicate_dispatch(&bytes) {
+                        if self.dispatch.is_duplicate_dispatch(&bytes) {
                             tracing::debug!(
                                 peer_addr = %self.remote_conn.remote_addr,
                                 stream_id = %stream_id,
@@ -2916,7 +3687,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                         fragment_number,
                         "Stream finished"
                     );
-                    self.completed_inbound_streams.put(stream_id, ());
+                    self.dispatch.completed_inbound_streams.put(stream_id, ());
                     // Whole on arrival and never charged: on QUIC it would
                     // hold its stream about as long as a short message.
                     self.sample_inbound_concurrency(true, queued_nanos);
@@ -2966,6 +3737,104 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         Ok(())
     }
 
+    /// Current node-wide per-connection bandwidth share, if a cap is active.
+    fn current_global_limit(&self) -> Option<usize> {
+        self.remote_conn
+            .global_bandwidth
+            .as_ref()
+            .and_then(|global| global.effective_per_connection_rate())
+    }
+
+    /// Sync the token bucket pacing rate with the congestion controller and
+    /// configured bandwidth limits, subject to the `[50 ms, 500 ms]`
+    /// RTT-adaptive throttle.
+    ///
+    /// If the throttle window has not yet elapsed, arms the one-shot
+    /// `rate_update` deadline for the end of the window so the pending change
+    /// is still applied without polling continuously while idle.
+    fn maybe_update_pacing_rate(&mut self) {
+        Self::maybe_update_pacing_rate_fields(
+            &self.remote_conn,
+            &self.time_source,
+            &mut self.last_rate_update_nanos,
+            &mut self.last_applied_global_limit,
+            &mut self.recv_timers.rate_update,
+        );
+    }
+
+    fn maybe_update_pacing_rate_fields(
+        remote_conn: &RemoteConnection<S, T>,
+        time_source: &T,
+        last_rate_update_nanos: &mut Option<u64>,
+        last_applied_global_limit: &mut Option<usize>,
+        rate_update: &mut DeadlineSleep<T>,
+    ) {
+        let now_nanos = time_source.now_nanos();
+
+        // Use congestion controller's base delay for rate calculation.
+        // Fallback to min_rtt only if base_delay is not yet established.
+        let base_delay = remote_conn.congestion_controller.base_delay();
+        let rtt = if base_delay.is_zero() {
+            remote_conn.sent_tracker.lock().min_rtt()
+        } else {
+            base_delay
+        };
+
+        let min_interval_nanos = rtt
+            .clamp(Duration::from_millis(50), Duration::from_millis(500))
+            .as_nanos() as u64;
+
+        if let Some(last_update_nanos) = *last_rate_update_nanos {
+            let next_allowed = last_update_nanos.saturating_add(min_interval_nanos);
+            if now_nanos < next_allowed {
+                rate_update.arm_no_later_than(next_allowed);
+                return;
+            }
+        }
+
+        let cc_rate = remote_conn.congestion_controller.current_rate(rtt);
+        let cwnd = remote_conn.congestion_controller.current_cwnd();
+        let queuing_delay = remote_conn.congestion_controller.queuing_delay();
+
+        let global_limit = remote_conn
+            .global_bandwidth
+            .as_ref()
+            .and_then(|global| global.effective_per_connection_rate());
+        let new_rate = paced_rate(cc_rate, global_limit, remote_conn.bandwidth_limit);
+
+        let since_last_update_ms = last_rate_update_nanos
+            .map(|last| Duration::from_nanos(now_nanos.saturating_sub(last)).as_millis())
+            .unwrap_or(0);
+
+        remote_conn.token_bucket.set_rate(new_rate);
+        remote_conn.token_bucket.set_capacity(
+            (new_rate / 10).max(crate::transport::connection_handler::MIN_BUCKET_CAPACITY_BYTES),
+        );
+        *last_rate_update_nanos = Some(now_nanos);
+        *last_applied_global_limit = global_limit;
+        rate_update.disarm();
+
+        tracing::debug!(
+            peer_addr = %remote_conn.remote_addr,
+            // Rate control
+            new_rate_bytes_per_sec = new_rate,
+            new_rate_mbps = (new_rate as f64) / 1_000_000.0,
+            cc_rate_mbps = (cc_rate as f64) / 1_000_000.0,
+            global_limit_mbps = global_limit.map(|r| (r as f64) / 1_000_000.0),
+            bandwidth_limit = ?remote_conn.bandwidth_limit,
+            // Congestion controller state
+            cwnd_bytes = cwnd,
+            cwnd_packets = cwnd / MAX_DATA_SIZE,
+            // Delay measurements
+            base_delay_ms = base_delay.as_millis(),
+            rtt_ms = rtt.as_millis(),
+            queuing_delay_ms = queuing_delay.as_millis(),
+            // Derived metrics
+            since_last_update_ms = since_last_update_ms,
+            "Congestion control metrics (RTT-adaptive rate update)"
+        );
+    }
+
     /// Drain every pending receipt into ack-only NoOps right now.
     ///
     /// A transient send failure is logged and swallowed (the drained receipts
@@ -2973,6 +3842,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
     /// see `noop`); any other error is returned so `recv` tears down.
     async fn flush_receipts_now(&mut self) -> Result<()> {
         let receipts = self.received_tracker.get_receipts();
+        self.recv_timers.ack_deadline.disarm();
         if receipts.is_empty() {
             return Ok(());
         }
@@ -3109,6 +3979,8 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
     #[inline]
     pub(crate) async fn outbound_short_message(&mut self, data: SerializedMessage) -> Result<()> {
         let receipts = self.received_tracker.get_receipts();
+        self.recv_timers.ack_deadline.disarm();
+        self.receipts_flush_due = false;
         let packet_id = self
             .remote_conn
             .last_packet_id
@@ -3137,10 +4009,50 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         Ok(())
     }
 
-    async fn outbound_stream(&mut self, data: SerializedMessage) {
+    /// A message past one packet. On a path it is a Short, and only on UDP a
+    /// stream of its own, so the id is taken here for the UDP form either way.
+    /// Returns how it was carried: only the UDP stream reports its fate on
+    /// `completion_tx`; the path drops it.
+    async fn outbound_stream(
+        &mut self,
+        data: SerializedMessage,
+        completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
+    ) -> super::ObservedSend {
+        if self.current_global_limit() != self.last_applied_global_limit {
+            self.maybe_update_pacing_rate();
+        }
         let stream_id = StreamId::next_transport_internal();
-        self.outbound_stream_with_id(stream_id, data.into(), None, None, None)
-            .await;
+        let Some(route) = self.quic_data_route() else {
+            self.outbound_stream_with_id(stream_id, data.into(), None, completion_tx, None)
+                .await;
+            return super::ObservedSend::Stream;
+        };
+        drop(completion_tx);
+        let task = GlobalExecutor::spawn(
+            quic_send::send_large_short_on_path(
+                route,
+                stream_id,
+                data.into(),
+                self.udp_stream_sender(),
+            )
+            .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
+        );
+        self.outbound_stream_futures.push(task);
+        super::ObservedSend::Unobserved
+    }
+
+    /// What starts a stream on the UDP session.
+    fn udp_stream_sender(&self) -> quic_send::UdpStreamSender<S, T> {
+        quic_send::UdpStreamSender {
+            last_packet_id: self.remote_conn.last_packet_id.clone(),
+            socket: self.remote_conn.socket.clone(),
+            remote_addr: self.remote_conn.remote_addr,
+            outbound_symmetric_key: self.remote_conn.outbound_symmetric_key.clone(),
+            sent_tracker: self.remote_conn.sent_tracker.clone(),
+            token_bucket: self.remote_conn.token_bucket.clone(),
+            congestion_controller: self.remote_conn.congestion_controller.clone(),
+            time_source: self.time_source.clone(),
+        }
     }
 
     /// Send stream data with a caller-provided StreamId.
@@ -3159,32 +4071,66 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
         progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
     ) {
-        let task = GlobalExecutor::spawn(
-            outbound_stream::send_stream(
-                stream_id,
-                self.remote_conn.last_packet_id.clone(),
-                self.remote_conn.socket.clone(),
-                self.remote_conn.remote_addr,
-                data,
-                self.remote_conn.outbound_symmetric_key.clone(),
-                self.remote_conn.sent_tracker.clone(),
-                self.remote_conn.token_bucket.clone(),
-                self.remote_conn.congestion_controller.clone(),
-                self.time_source.clone(),
-                metadata,
-                completion_tx,
-                progress,
-            )
-            .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
-        );
+        self.outbound_stream_with_id_observed(
+            stream_id,
+            data,
+            metadata,
+            completion_tx,
+            progress,
+            None,
+        )
+        .await;
+    }
+
+    /// Spawn an outbound stream transfer with an optional transport-level
+    /// delivery callback invoked only upon acknowledged completion.
+    async fn outbound_stream_with_id_observed(
+        &mut self,
+        stream_id: StreamId,
+        data: bytes::Bytes,
+        metadata: Option<bytes::Bytes>,
+        completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
+        progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+        on_delivered: Option<super::StreamDeliveryCallback>,
+    ) {
+        if self.current_global_limit() != self.last_applied_global_limit {
+            self.maybe_update_pacing_rate();
+        }
+        let udp = self.udp_stream_sender();
+        let allow_zstd =
+            crate::transport::wire_compression::version_supports_wire_zstd(self.remote_version());
+        let task = match self.quic_data_route() {
+            Some(route) => GlobalExecutor::spawn(
+                quic_send::send_stream_on_path(
+                    route,
+                    stream_id,
+                    data,
+                    metadata,
+                    completion_tx,
+                    progress,
+                    udp,
+                    allow_zstd,
+                    on_delivered,
+                )
+                .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
+            ),
+            None => GlobalExecutor::spawn(
+                async move {
+                    let result = udp
+                        .send_stream(stream_id, data, metadata, completion_tx, progress)
+                        .await;
+                    if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                        cb(stats.bytes_transferred);
+                    }
+                    result
+                }
+                .instrument(span!(tracing::Level::DEBUG, "outbound_stream")),
+            ),
+        };
         self.outbound_stream_futures.push(task);
     }
 
-    /// Pipe an inbound stream to an outbound connection.
-    ///
-    /// This forwards fragments from `inbound_handle` to the remote peer as they arrive,
-    /// without waiting for full reassembly. Used by intermediate nodes for low-latency
-    /// stream forwarding.
+    #[cfg(test)]
     async fn pipe_stream_to_remote(
         &mut self,
         outbound_stream_id: StreamId,
@@ -3192,23 +4138,59 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         metadata: Option<bytes::Bytes>,
         progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
     ) {
-        let task = GlobalExecutor::spawn(
-            outbound_stream::pipe_stream(
-                inbound_handle,
-                outbound_stream_id,
-                self.remote_conn.last_packet_id.clone(),
-                self.remote_conn.socket.clone(),
-                self.remote_conn.remote_addr,
-                self.remote_conn.outbound_symmetric_key.clone(),
-                self.remote_conn.sent_tracker.clone(),
-                self.remote_conn.token_bucket.clone(),
-                self.remote_conn.congestion_controller.clone(),
-                self.time_source.clone(),
-                metadata,
-                progress,
-            )
-            .instrument(span!(tracing::Level::DEBUG, "pipe_stream")),
-        );
+        self.pipe_stream_to_remote_observed(
+            outbound_stream_id,
+            inbound_handle,
+            metadata,
+            progress,
+            None,
+        )
+        .await;
+    }
+
+    /// Pipe an inbound stream to an outbound connection.
+    ///
+    /// This forwards fragments from `inbound_handle` to the remote peer as they arrive,
+    /// without waiting for full reassembly. Used by intermediate nodes for low-latency
+    /// stream forwarding. Invokes `on_delivered` only upon acknowledged completion.
+    async fn pipe_stream_to_remote_observed(
+        &mut self,
+        outbound_stream_id: StreamId,
+        inbound_handle: super::IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+        on_delivered: Option<super::StreamDeliveryCallback>,
+    ) {
+        if self.current_global_limit() != self.last_applied_global_limit {
+            self.maybe_update_pacing_rate();
+        }
+        let udp = self.udp_stream_sender();
+        let task = match self.quic_data_route() {
+            Some(route) => GlobalExecutor::spawn(
+                quic_send::pipe_stream_on_path(
+                    route,
+                    outbound_stream_id,
+                    inbound_handle,
+                    metadata,
+                    progress,
+                    udp,
+                    on_delivered,
+                )
+                .instrument(span!(tracing::Level::DEBUG, "pipe_stream")),
+            ),
+            None => GlobalExecutor::spawn(
+                async move {
+                    let result = udp
+                        .pipe_stream(outbound_stream_id, inbound_handle, metadata, progress)
+                        .await;
+                    if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                        cb(stats.bytes_transferred);
+                    }
+                    result
+                }
+                .instrument(span!(tracing::Level::DEBUG, "pipe_stream")),
+            ),
+        };
         self.outbound_stream_futures.push(task);
     }
 }
@@ -3247,6 +4229,90 @@ fn report_sent_tagged<T: crate::simulation::TimeSource>(
                 packet_size,
             );
         }
+    }
+}
+
+/// Sends one tracked packet on one UDP session from outside the connection's
+/// task: an upgrade message, or a short message a QUIC path could not carry.
+/// Holds only what a send needs, so what holds it can reach nothing of the
+/// session's receive state, its liveness included.
+pub(in crate::transport) struct UdpSender<S, T: TimeSource> {
+    remote_addr: SocketAddr,
+    socket: Arc<S>,
+    outbound_symmetric_key: Aes128Gcm,
+    sent_tracker: Arc<parking_lot::Mutex<SentPacketTracker<T>>>,
+    last_packet_id: Arc<AtomicU32>,
+    congestion_controller: Arc<CongestionController<T>>,
+}
+
+impl<S: super::Socket, T: TimeSource> UdpSender<S, T> {
+    /// Send `control`.
+    pub(in crate::transport) async fn send_upgrade(&self, control: UpgradeControl) -> Result<()> {
+        /// A small upgrade message, with its packet overhead.
+        const PACKET_SIZE: usize = 64;
+        self.send_tracked(SymmetricMessagePayload::Upgrade(control), PACKET_SIZE)
+            .await
+    }
+
+    /// Send a short message of one packet (`fits_one_packet`), as
+    /// `outbound_short_message` does.
+    async fn send_short(&self, data: SerializedMessage) -> Result<()> {
+        let packet_size = data.len() + 40; // ShortMessage header overhead
+        self.send_tracked(
+            symmetric_message::ShortMessage(data.into()).into(),
+            packet_size,
+        )
+        .await
+    }
+
+    /// Send `payload` as one tracked packet. Its receipts go on the receive
+    /// path's own packets.
+    ///
+    /// Cancellation safe: flight size is charged and the packet tracked only
+    /// after the socket took it, with no await between, so a send that fails or
+    /// is dropped leaves nothing in flight (#4345).
+    async fn send_tracked(
+        &self,
+        payload: SymmetricMessagePayload,
+        packet_size: usize,
+    ) -> Result<()> {
+        let packet_id = self
+            .last_packet_id
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let outbound_class = super::shadow_demand::classify(&payload);
+        let packet = SymmetricMessage::serialize_msg_to_packet_data(
+            packet_id,
+            payload,
+            &self.outbound_symmetric_key,
+            Vec::new(),
+        )?
+        .prepared_send();
+        self.socket
+            .send_to(&packet, self.remote_addr)
+            .await
+            .map_err(|e| TransportError::send_failed(self.remote_addr, e.kind()))?;
+        super::shadow_demand::record_outbound(outbound_class, packet.len());
+        let token = self.congestion_controller.on_send_with_token(packet_size);
+        report_sent_tagged(
+            &mut self.sent_tracker.lock(),
+            packet_id,
+            packet,
+            packet_size,
+            token,
+            PacketStream::Control,
+        );
+        Ok(())
+    }
+}
+
+impl<S: super::Socket, T: TimeSource> super::quic::upgrade::data_route::UdpShorts
+    for UdpSender<S, T>
+{
+    fn send_short(
+        &self,
+        payload: SerializedMessage,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(UdpSender::send_short(self, payload))
     }
 }
 
@@ -3498,6 +4564,14 @@ impl<S: super::Socket> super::PeerConnectionApi for PeerConnection<S> {
         close_reason_from_flags(self.closed_by_idle_timeout, self.closed_by_stream_refusals)
     }
 
+    // The stamp is advanced by authenticated packets on this UDP session and
+    // by frames on its active QUIC path, or a live upgraded connection would look
+    // quiet and lose its key to a newer claim
+    // (`node::network_bridge::p2p_protoc::identity::HOLD_WINDOW`).
+    fn receipt_stamp(&self) -> Option<super::ReceiptStamp> {
+        Some(self.receipt_stamp_handle())
+    }
+
     fn send_bytes(
         &mut self,
         data: Vec<u8>,
@@ -3505,6 +4579,20 @@ impl<S: super::Socket> super::PeerConnectionApi for PeerConnection<S> {
         Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
     > {
         Box::pin(async move { self.send_serialized(data).await })
+    }
+
+    fn send_bytes_observed(
+        &mut self,
+        data: Vec<u8>,
+        completion_tx: tokio::sync::oneshot::Sender<super::StreamSendOutcome>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn futures::Future<Output = Result<super::ObservedSend, super::TransportError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move { self.send_serialized_observed(data, completion_tx).await })
     }
 
     fn recv(
@@ -3522,6 +4610,10 @@ impl<S: super::Socket> super::PeerConnectionApi for PeerConnection<S> {
         PeerConnection::set_inbound_stream_registry(self, registry);
     }
 
+    fn set_peer_identity(&mut self, key: super::TransportPublicKey) {
+        PeerConnection::set_peer_identity(self, key);
+    }
+
     fn send_stream_data(
         &mut self,
         stream_id: StreamId,
@@ -3532,9 +4624,37 @@ impl<S: super::Socket> super::PeerConnectionApi for PeerConnection<S> {
     ) -> std::pin::Pin<
         Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
     > {
+        self.send_stream_data_with_delivery(
+            stream_id,
+            data,
+            metadata,
+            completion_tx,
+            progress,
+            None,
+        )
+    }
+
+    fn send_stream_data_with_delivery(
+        &mut self,
+        stream_id: StreamId,
+        data: bytes::Bytes,
+        metadata: Option<bytes::Bytes>,
+        completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
+        progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+        on_delivered: Option<super::StreamDeliveryCallback>,
+    ) -> std::pin::Pin<
+        Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
+    > {
         Box::pin(async move {
-            self.outbound_stream_with_id(stream_id, data, metadata, completion_tx, progress)
-                .await;
+            self.outbound_stream_with_id_observed(
+                stream_id,
+                data,
+                metadata,
+                completion_tx,
+                progress,
+                on_delivered,
+            )
+            .await;
             Ok(())
         })
     }
@@ -3548,9 +4668,34 @@ impl<S: super::Socket> super::PeerConnectionApi for PeerConnection<S> {
     ) -> std::pin::Pin<
         Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
     > {
+        self.pipe_stream_data_with_delivery(
+            outbound_stream_id,
+            inbound_handle,
+            metadata,
+            progress,
+            None,
+        )
+    }
+
+    fn pipe_stream_data_with_delivery(
+        &mut self,
+        outbound_stream_id: StreamId,
+        inbound_handle: super::IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
+        on_delivered: Option<super::StreamDeliveryCallback>,
+    ) -> std::pin::Pin<
+        Box<dyn futures::Future<Output = Result<(), super::TransportError>> + Send + '_>,
+    > {
         Box::pin(async move {
-            self.pipe_stream_to_remote(outbound_stream_id, inbound_handle, metadata, progress)
-                .await;
+            self.pipe_stream_to_remote_observed(
+                outbound_stream_id,
+                inbound_handle,
+                metadata,
+                progress,
+                on_delivered,
+            )
+            .await;
             Ok(())
         })
     }
@@ -4226,9 +5371,9 @@ mod tests {
         // neither can gate a fragment.
         //
         // This budget is a belt, not a guarantee: today's default congestion
-        // algorithm is `FixedRate`, whose `current_cwnd()` returns
-        // `usize::MAX / 2`, so the cwnd gate is a no-op and liveness here is
-        // partly accidental. Should the default become BBR or LEDBAT, a
+        // algorithm is `FixedRate`, which ignores these settings: its window
+        // is its own flight-size ceiling (seconds of data at its rate, far
+        // above the payloads here), so liveness here is partly accidental. Should the default become BBR or LEDBAT, a
         // shortfall would park the sender forever on a clock that never
         // advances. `CAPTURE_TIMEOUT` below turns that into a named failure
         // instead of a CI run that hangs with no diagnostic.
@@ -5108,7 +6253,7 @@ mod tests {
                 ResendAction::TlpProbe(_id, _packet) => {
                     // Speculative probe — no flight-size effect.
                 }
-                ResendAction::WaitUntil(_) => {
+                ResendAction::Idle | ResendAction::WaitUntil(_) => {
                     if abandoned >= num_packets {
                         break; // every packet abandoned
                     }
@@ -5313,7 +6458,7 @@ mod tests {
             outbound_symmetric_key: cipher.clone(),
             remote_addr,
             sent_tracker,
-            last_packet_id: Arc::new(AtomicU32::new(0)),
+            last_packet_id: crate::transport::connection_handler::data_packet_ids(),
             inbound_packet_recv: inbound_rx,
             inbound_symmetric_key: cipher.clone(),
             inbound_symmetric_key_bytes: key,
@@ -5324,6 +6469,7 @@ mod tests {
             token_bucket,
             socket,
             global_bandwidth: None,
+            bandwidth_limit: None,
             rolling_rtt_stats,
             time_source,
         };
@@ -5443,7 +6589,7 @@ mod tests {
             outbound_symmetric_key: cipher.clone(),
             remote_addr,
             sent_tracker,
-            last_packet_id: Arc::new(AtomicU32::new(0)),
+            last_packet_id: crate::transport::connection_handler::data_packet_ids(),
             inbound_packet_recv: inbound_rx,
             inbound_symmetric_key: cipher,
             inbound_symmetric_key_bytes: key,
@@ -5454,6 +6600,7 @@ mod tests {
             token_bucket,
             socket,
             global_bandwidth: None,
+            bandwidth_limit: None,
             rolling_rtt_stats,
             time_source: time_source.clone(),
         };
@@ -5536,7 +6683,7 @@ mod tests {
             outbound_symmetric_key: cipher.clone(),
             remote_addr,
             sent_tracker,
-            last_packet_id: Arc::new(AtomicU32::new(0)),
+            last_packet_id: crate::transport::connection_handler::data_packet_ids(),
             inbound_packet_recv: inbound_rx,
             inbound_symmetric_key: cipher.clone(),
             inbound_symmetric_key_bytes: key,
@@ -5547,6 +6694,7 @@ mod tests {
             token_bucket,
             socket,
             global_bandwidth: None,
+            bandwidth_limit: None,
             rolling_rtt_stats,
             time_source,
         };
@@ -5619,6 +6767,226 @@ mod tests {
         crate::transport::TRANSPORT_METRICS.remove_peer(remote_addr);
     }
 
+    /// The receipt stamp the bridge reads (`receipt_stamp`) advances only on
+    /// a packet that authenticates: a packet that fails decryption leaves it
+    /// where it was, and an authenticated one moves it to now.
+    // Two worker threads: `recv` runs in its own task, and while it has
+    // nothing to return it does not yield to the runtime (measured: on a
+    // `current_thread` runtime the test's own task never runs again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receipt_stamp_advances_only_on_an_authenticated_packet() {
+        use crate::transport::crypto::TransportKeypair;
+        use crate::transport::packet_data::PacketData;
+        use crate::transport::symmetric_message::SymmetricMessagePayload;
+        use crate::util::time_source::SharedMockTimeSource;
+        use bytes::Bytes;
+
+        let time_source = SharedMockTimeSource::new();
+        let (inbound_tx, inbound_rx) = mpsc::channel(16);
+        let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 2).into(), 50002);
+        let mut key = [0u8; 16];
+        crate::config::GlobalRng::fill_bytes(&mut key);
+        let cipher = Aes128Gcm::new(&key.into());
+        let keypair = TransportKeypair::new();
+        let remote_conn = RemoteConnection {
+            outbound_symmetric_key: cipher.clone(),
+            remote_addr,
+            sent_tracker: Arc::new(parking_lot::Mutex::new(
+                SentPacketTracker::new_with_time_source(time_source.clone()),
+            )),
+            last_packet_id: Arc::new(AtomicU32::new(0)),
+            inbound_packet_recv: inbound_rx,
+            inbound_symmetric_key: cipher.clone(),
+            inbound_symmetric_key_bytes: key,
+            my_address: None,
+            remote_protoc_version: None,
+            transport_secret_key: keypair.secret,
+            congestion_controller:
+                crate::transport::congestion_control::CongestionControlConfig::default()
+                    .build_arc_with_time_source(time_source.clone()),
+            token_bucket: Arc::new(TokenBucket::new_with_time_source(
+                10_000,
+                10_000_000,
+                time_source.clone(),
+            )),
+            socket: Arc::new(TestSocket::new(
+                mpsc::channel::<(SocketAddr, Arc<[u8]>)>(16).0,
+            )),
+            global_bandwidth: None,
+            bandwidth_limit: None,
+            rolling_rtt_stats: crate::transport::rolling_rtt_stats::RollingRttStatsHandle::new(
+                remote_addr,
+                time_source.clone(),
+            ),
+            time_source: time_source.clone(),
+        };
+        let mut conn = PeerConnection::new(remote_conn);
+        let stamp = conn.receipt_stamp_handle();
+        assert_eq!(stamp.since_last_receipt(), Duration::ZERO);
+
+        // A packet under another key does not authenticate.
+        time_source.advance_time(Duration::from_secs(10));
+        let mut other_key = [0u8; 16];
+        crate::config::GlobalRng::fill_bytes(&mut other_key);
+        let other_cipher = Aes128Gcm::new(&other_key.into());
+        let undecryptable = SymmetricMessage::serialize_msg_to_packet_data(
+            1,
+            SymmetricMessagePayload::ShortMessage {
+                payload: Bytes::from_static(b"not under the session key"),
+            },
+            &other_cipher,
+            vec![],
+        )
+        .expect("encrypt");
+        inbound_tx
+            .send(InboundPacket::unstamped(PacketData::<
+                crate::transport::packet_data::UnknownEncryption,
+            >::from_buf(
+                undecryptable.data()
+            )))
+            .await
+            .expect("send");
+        let receiver = tokio::spawn(async move { conn.recv().await.map(|_| ()) });
+        // The channel is back to full capacity once `recv` has taken the
+        // packet off it; it then fails to decrypt it, drops it and waits for
+        // the next one, so it has not returned.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while inbound_tx.capacity() < inbound_tx.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recv takes the packet off the channel");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !receiver.is_finished(),
+            "premise: the packet was not accepted"
+        );
+        assert_eq!(
+            stamp.since_last_receipt(),
+            Duration::from_secs(10),
+            "a packet that does not authenticate must not advance the stamp"
+        );
+
+        // An authenticated packet moves it to now.
+        time_source.advance_time(Duration::from_secs(5));
+        let genuine = SymmetricMessage::serialize_msg_to_packet_data(
+            2,
+            SymmetricMessagePayload::ShortMessage {
+                payload: Bytes::from_static(b"under the session key"),
+            },
+            &cipher,
+            vec![],
+        )
+        .expect("encrypt");
+        inbound_tx
+            .send(InboundPacket::unstamped(PacketData::<
+                crate::transport::packet_data::UnknownEncryption,
+            >::from_buf(
+                genuine.data()
+            )))
+            .await
+            .expect("send");
+        tokio::time::timeout(Duration::from_secs(10), receiver)
+            .await
+            .expect("recv returns on the authenticated packet")
+            .expect("recv task")
+            .expect("recv");
+        assert_eq!(stamp.since_last_receipt(), Duration::ZERO);
+        crate::transport::TRANSPORT_METRICS.remove_peer(remote_addr);
+    }
+
+    /// #6143: `send_serialized_observed` reports how a message was carried.
+    /// A message that fits one packet is a `Short` and leaves as one packet;
+    /// a larger one is a `Stream` whose completion sender reports
+    /// `Delivered` once its last fragment has left the socket.
+    #[tokio::test]
+    async fn observed_send_reports_short_and_stream_and_the_streams_fate() {
+        use crate::transport::crypto::TransportKeypair;
+        use crate::util::time_source::SharedMockTimeSource;
+
+        let time_source = SharedMockTimeSource::new();
+        let (_inbound_tx, inbound_rx) = mpsc::channel(16);
+        let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 61).into(), 50061);
+        let mut key = [0u8; 16];
+        crate::config::GlobalRng::fill_bytes(&mut key);
+        let cipher = Aes128Gcm::new(&key.into());
+        let keypair = TransportKeypair::new();
+        let sent_tracker = Arc::new(parking_lot::Mutex::new(
+            SentPacketTracker::new_with_time_source(time_source.clone()),
+        ));
+        let congestion_controller =
+            crate::transport::congestion_control::CongestionControlConfig::default()
+                .build_arc_with_time_source(time_source.clone());
+        let token_bucket = Arc::new(TokenBucket::new_with_time_source(
+            10_000_000,
+            10_000_000,
+            time_source.clone(),
+        ));
+        let (sock_tx, mut sock_rx) = mpsc::channel::<(SocketAddr, Arc<[u8]>)>(64);
+        let fail_sends = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let socket = Arc::new(FailableTestSocket::new(sock_tx, fail_sends));
+        let rolling_rtt_stats = crate::transport::rolling_rtt_stats::RollingRttStatsHandle::new(
+            remote_addr,
+            time_source.clone(),
+        );
+        let remote_conn = RemoteConnection {
+            outbound_symmetric_key: cipher.clone(),
+            remote_addr,
+            sent_tracker,
+            last_packet_id: crate::transport::connection_handler::data_packet_ids(),
+            inbound_packet_recv: inbound_rx,
+            inbound_symmetric_key: cipher,
+            inbound_symmetric_key_bytes: key,
+            my_address: None,
+            remote_protoc_version: None,
+            transport_secret_key: keypair.secret,
+            congestion_controller,
+            token_bucket,
+            socket,
+            global_bandwidth: None,
+            bandwidth_limit: None,
+            rolling_rtt_stats,
+            time_source,
+        };
+        let mut conn = PeerConnection::new(remote_conn);
+        if let Some(handle) = conn.keep_alive_handle.take() {
+            handle.abort();
+        }
+
+        // One packet.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let short = conn
+            .send_serialized_observed(vec![7u8; 100], tx)
+            .await
+            .expect("short send");
+        assert_eq!(short, crate::transport::ObservedSend::Short);
+        assert!(rx.await.is_err(), "a short message reports no fate");
+        sock_rx
+            .recv()
+            .await
+            .expect("the short message left as one packet");
+        assert!(sock_rx.try_recv().is_err(), "exactly one packet");
+
+        // Several packets: a stream, reported delivered once it has left.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = conn
+            .send_serialized_observed(vec![9u8; 4 * MAX_DATA_SIZE], tx)
+            .await
+            .expect("stream send");
+        assert_eq!(stream, crate::transport::ObservedSend::Stream);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            .await
+            .expect("the stream reports its fate")
+            .expect("the completion sender is signalled, not dropped");
+        assert_eq!(outcome, crate::transport::StreamSendOutcome::Delivered);
+        let mut packets = 0;
+        while sock_rx.try_recv().is_ok() {
+            packets += 1;
+        }
+        assert!(packets >= 4, "the stream's fragments left: {packets}");
+    }
+
     /// Outbound-`send` burst coverage related to #3321 (Gap 3 of #3367): a
     /// *burst* of consecutive UDP send failures on a live `PeerConnection`'s
     /// public `send` path must each surface as a *transient* error and must NOT
@@ -5663,10 +7031,11 @@ mod tests {
     /// `recv_records_packet_metrics_post_authentication` test below already
     /// builds a `PeerConnection` and drives `recv()` to completion with a
     /// hand-crafted encrypted inbound packet, which is the same machinery a
-    /// recv-loop swallow-guard test would need. Site ~1428 is gated on the
-    /// `ack_check` interval timer, which never fires under this module's no-op
-    /// mock clock, so that one is genuinely not drivable here. A recv-loop
-    /// swallow-guard test for site ~1091 is the natural follow-up to this PR.
+    /// recv-loop swallow-guard test would need. The `ack_deadline` arm uses
+    /// the one-shot receipt deadline timer, which resolves immediately when
+    /// armed under this module's no-op mock clock rather than simulating the
+    /// production `ACK_CHECK_INTERVAL` delay. A recv-loop swallow-guard test
+    /// for site ~1091 is the natural follow-up to this PR.
     #[tokio::test]
     async fn connection_survives_burst_of_transient_send_failures() {
         use crate::transport::crypto::TransportKeypair;
@@ -5708,7 +7077,7 @@ mod tests {
             outbound_symmetric_key: cipher.clone(),
             remote_addr,
             sent_tracker,
-            last_packet_id: Arc::new(AtomicU32::new(0)),
+            last_packet_id: crate::transport::connection_handler::data_packet_ids(),
             inbound_packet_recv: inbound_rx,
             inbound_symmetric_key: cipher,
             inbound_symmetric_key_bytes: key,
@@ -5719,6 +7088,7 @@ mod tests {
             token_bucket,
             socket,
             global_bandwidth: None,
+            bandwidth_limit: None,
             rolling_rtt_stats,
             time_source,
         };
@@ -5785,15 +7155,10 @@ mod tests {
     /// connection's `TimeSource`, and a mock clock whose `sleep` is a no-op
     /// would spin those arms hot.
     ///
-    /// The other arms DO fire within the bounded wait these tests use — only
-    /// `timeout_check` (5s) does not. `ack_interval` is picked by
-    /// `SimulationTransportOpt::is_enabled()` (false here), so `ack_check` and
-    /// `rate_update_check` tick at `ACK_CHECK_INTERVAL` (100ms) and the resend
-    /// arm first fires at 10ms, then every 2ms. They are harmless because they
-    /// are no-ops on an idle fixture: nothing was sent, so there is nothing to
-    /// resend and `ack_check` returns early on `receipts.is_empty()`. The
-    /// outbound-stream arm is the only one that observes anything — not the
-    /// only one that runs.
+    /// `rate_update` fires once at `ACK_CHECK_INTERVAL` (100 ms) for the
+    /// initial pacing sync and then disarms; `ack_deadline` and `resend` remain
+    /// disarmed while the fixture is idle, and `timeout_check` (5 s) does not
+    /// fire within the bounded wait these tests use.
     ///
     /// Returns the inbound sender alongside the connection: it MUST be held
     /// alive by the caller. Dropping it closes `inbound_packet_recv`, and the
@@ -5802,6 +7167,21 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn test_conn_for_outbound_stream_arm(
         remote_addr: SocketAddr,
+    ) -> (
+        PeerConnection<TestSocket, crate::simulation::RealTime>,
+        mpsc::Sender<InboundPacket>,
+    ) {
+        test_conn_with_bandwidth_limit(remote_addr, None)
+    }
+
+    /// [`test_conn_for_outbound_stream_arm`] with a configured per-connection
+    /// `bandwidth-limit`. The token bucket starts at 10 MB/s, above both the
+    /// default FixedRate rate and any limit the tests use, so a rate below that
+    /// can only come from a rate update.
+    #[allow(clippy::type_complexity)]
+    fn test_conn_with_bandwidth_limit(
+        remote_addr: SocketAddr,
+        bandwidth_limit: Option<usize>,
     ) -> (
         PeerConnection<TestSocket, crate::simulation::RealTime>,
         mpsc::Sender<InboundPacket>,
@@ -5840,7 +7220,7 @@ mod tests {
             outbound_symmetric_key: cipher.clone(),
             remote_addr,
             sent_tracker,
-            last_packet_id: Arc::new(AtomicU32::new(0)),
+            last_packet_id: crate::transport::connection_handler::data_packet_ids(),
             inbound_packet_recv: inbound_rx,
             inbound_symmetric_key: cipher,
             inbound_symmetric_key_bytes: key,
@@ -5851,23 +7231,192 @@ mod tests {
             token_bucket,
             socket,
             global_bandwidth: None,
+            bandwidth_limit,
             rolling_rtt_stats,
             time_source,
         });
         (conn, inbound_tx)
     }
 
-    /// Serializes the #4827 `transfers_failed` tests. `TRANSPORT_METRICS` is a
-    /// process-wide global and these tests assert an EXACT +1 delta, so they
-    /// must not observe each other's increment. An exact delta (rather than a
-    /// weaker `>=`) is what makes them fail on a double-count as well as on the
+    /// A connection paces its QUIC data at a limit only when one is set
+    /// (`bandwidth-limit`, or `total-bandwidth-limit`), and at that limit, not
+    /// at the UDP bucket's rate: 5 MB/s is above FixedRate's 1.25 MB/s.
+    #[tokio::test]
+    async fn quic_data_is_paced_only_under_a_limit_and_at_that_limit() {
+        let addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let (unlimited, _tx) = test_conn_with_bandwidth_limit(addr, None);
+        assert!(unlimited.path_rate_limit().is_none(), "no limit, no pacing");
+        let (zero, _tx) = test_conn_with_bandwidth_limit(addr, Some(0));
+        assert!(zero.path_rate_limit().is_none(), "0 is unset");
+        let (limited, _tx) = test_conn_with_bandwidth_limit(addr, Some(5_000_000));
+        assert_eq!(
+            limited.path_rate_limit().and_then(|limit| limit.rate()),
+            Some(5_000_000)
+        );
+        let (mut shared, _tx) = test_conn_with_bandwidth_limit(addr, None);
+        shared.remote_conn.global_bandwidth =
+            Some(Arc::new(GlobalBandwidthManager::new(500_000, Some(1000))));
+        assert_eq!(
+            shared.path_rate_limit().and_then(|limit| limit.rate()),
+            Some(500_000),
+            "total-bandwidth-limit paces at the connection's share"
+        );
+        // A total of 0 builds no manager, so it reaches no connection
+        // (config::tests::a_total_of_zero_paces_neither_transport).
+    }
+
+    /// Runs `conn`'s real `recv()` loop until its token bucket's rate is
+    /// `expected` or `limit` passes, and returns the rate it ended at.
+    /// `rate_update` first fires after `ACK_CHECK_INTERVAL` (100 ms) on this
+    /// fixture; `limit` is a generous upper bound for a loaded machine, and
+    /// the wait ends as soon as the rate is reached.
+    async fn rate_after_updates(
+        conn: &mut PeerConnection<TestSocket, crate::simulation::RealTime>,
+        expected: usize,
+        limit: Duration,
+    ) -> usize {
+        let token_bucket = conn.remote_conn.token_bucket.clone();
+        let reached = async {
+            while token_bucket.rate() != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = conn.recv() => panic!("recv() ended on an idle connection: {:?}", result.err()),
+            _ = reached => {}
+            _ = tokio::time::sleep(limit) => {}
+        }
+        token_bucket.rate()
+    }
+
+    /// Regression test for #6047: a configured `bandwidth-limit` must hold for
+    /// the life of the connection. Before the fix the first rate update replaced
+    /// it with the congestion controller's rate (1.25 MB/s for FixedRate), so the
+    /// flag only set the initial rate. Fails without the fix: the rate settles at
+    /// 1.25 MB/s, never at the limit.
+    #[tokio::test]
+    async fn rate_update_keeps_the_configured_bandwidth_limit() {
+        const LIMIT: usize = 200_000;
+        let fixed_rate = crate::transport::fixed_rate::DEFAULT_RATE_BYTES_PER_SEC;
+        assert!(LIMIT < fixed_rate, "test premise: the limit must bind");
+
+        let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 60).into(), 50060);
+        let (mut conn, _inbound_tx) = test_conn_with_bandwidth_limit(remote_addr, Some(LIMIT));
+
+        let rate = rate_after_updates(&mut conn, LIMIT, Duration::from_secs(5)).await;
+        assert_eq!(
+            rate, LIMIT,
+            "the rate update must keep the configured per-connection limit (#6047)"
+        );
+    }
+
+    /// The other side of #6047: with no `bandwidth-limit`, a rate update still
+    /// paces at the congestion controller's rate, and a limit above that rate
+    /// does not raise it.
+    #[tokio::test]
+    async fn rate_update_uses_the_controller_rate_when_the_limit_does_not_bind() {
+        let fixed_rate = crate::transport::fixed_rate::DEFAULT_RATE_BYTES_PER_SEC;
+        for (port, limit) in [(50061, None), (50062, Some(fixed_rate * 4))] {
+            let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 61).into(), port);
+            let (mut conn, _inbound_tx) = test_conn_with_bandwidth_limit(remote_addr, limit);
+
+            let rate = rate_after_updates(&mut conn, fixed_rate, Duration::from_secs(5)).await;
+            assert_eq!(
+                rate, fixed_rate,
+                "with bandwidth_limit = {limit:?}, the rate update must pace at the \
+                 congestion controller's rate"
+            );
+        }
+    }
+
+    /// `paced_rate` caps the controller's rate by the node's fair share when
+    /// `total-bandwidth-limit` is set (the per-connection limit is then ignored,
+    /// even when it is lower), otherwise by `bandwidth-limit`. No limit raises
+    /// the rate.
+    #[test]
+    fn paced_rate_applies_the_configured_limit() {
+        const CC: usize = 1_250_000;
+        let cases = [
+            (None, None, CC),
+            (None, Some(200_000), 200_000),
+            (None, Some(10_000_000), CC),
+            (Some(500_000), None, 500_000),
+            (Some(500_000), Some(100_000), 500_000),
+            (Some(5_000_000), Some(100_000), CC),
+        ];
+        for (global_rate, bandwidth_limit, expected) in cases {
+            assert_eq!(
+                paced_rate(CC, global_rate, bandwidth_limit),
+                expected,
+                "paced_rate({CC}, {global_rate:?}, {bandwidth_limit:?})"
+            );
+        }
+    }
+
+    /// `effective_bandwidth_limit` turns the configured `bandwidth-limit` into
+    /// the one the transport applies: ignored under `total-bandwidth-limit`, 0
+    /// is unset, and a value below `MIN_BANDWIDTH_LIMIT` is raised to it, so a
+    /// stray small value cannot make every long stream fail.
+    #[test]
+    fn effective_bandwidth_limit_sanitizes_the_configured_value() {
+        let floor = MIN_BANDWIDTH_LIMIT;
+        assert!(
+            floor > streaming::MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC as usize,
+            "the floor must leave margin over the receiver's slowest accepted rate"
+        );
+        let cases = [
+            (None, false, None),
+            (Some(0), false, None),
+            (Some(1), false, Some(floor)),
+            (Some(floor - 1), false, Some(floor)),
+            (Some(floor), false, Some(floor)),
+            (Some(500_000), false, Some(500_000)),
+            (Some(500_000), true, None),
+            (Some(1), true, None),
+            (None, true, None),
+        ];
+        for (configured, total_limit_set, expected) in cases {
+            assert_eq!(
+                effective_bandwidth_limit(configured, total_limit_set),
+                expected,
+                "effective_bandwidth_limit({configured:?}, total set: {total_limit_set})"
+            );
+        }
+    }
+
+    /// `initial_paced_rate`: the global share is taken as is (main's behaviour),
+    /// otherwise a per-connection limit can lower the controller's rate but not
+    /// raise it, and 0 is unset.
+    #[test]
+    fn initial_paced_rate_never_raises_the_controller_rate() {
+        const CC: usize = 1_250_000;
+        let cases = [
+            (None, None, CC),
+            (None, Some(200_000), 200_000),
+            (None, Some(10_000_000), CC),
+            (None, Some(0), CC),
+            (Some(5_000_000), Some(200_000), 5_000_000),
+            (Some(300_000), None, 300_000),
+        ];
+        for (global_share, bandwidth_limit, expected) in cases {
+            assert_eq!(
+                initial_paced_rate(global_share, bandwidth_limit, CC),
+                expected,
+                "initial_paced_rate({global_share:?}, {bandwidth_limit:?}, {CC})"
+            );
+        }
+    }
+
+    /// The #4827 `transfers_failed` tests assert an EXACT +1 delta, so they
+    /// read the per-thread counter (`thread_transfers_failed`), not the
+    /// process-wide `TRANSPORT_METRICS` one: any other test whose connection
+    /// fails a stream bumps the global, and a lock shared by only these two
+    /// tests cannot stop that (#6365). An exact delta (rather than a weaker
+    /// `>=`) is what makes them fail on a double-count as well as on the
     /// original never-counts bug.
-    ///
-    /// `tokio::sync::Mutex` (not `parking_lot`/`std`): the guard is held across
-    /// an `.await`, which `clippy::await_holding_lock` rightly rejects for a
-    /// sync guard.
-    static TRANSFERS_FAILED_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+    fn failed_transfers_on_this_thread() -> u64 {
+        crate::transport::metrics::thread_transfers_failed()
+    }
 
     /// Regression test for #4827: a failed outbound stream must increment
     /// `transfers_failed`.
@@ -5889,15 +7438,12 @@ mod tests {
     /// classifies connection liveness, not the transfer's fate.
     #[tokio::test]
     async fn recv_records_transfer_failed_on_transient_stream_failure() {
-        let _guard = TRANSFERS_FAILED_TEST_LOCK.lock().await;
         let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 4).into(), 50004);
         // `_inbound_tx` must stay alive: dropping it closes the inbound channel
         // and recv() returns before the outbound-stream arm is polled.
         let (mut conn, _inbound_tx) = test_conn_for_outbound_stream_arm(remote_addr);
 
-        let before = crate::transport::TRANSPORT_METRICS
-            .read_snapshot()
-            .transfers_failed;
+        let before = failed_transfers_on_this_thread();
 
         // `OutboundStreamFailed` is what send_stream/pipe_stream's stream-scoped
         // error sites return (cwnd-wait timeout, pipe inactivity stall,
@@ -5923,9 +7469,7 @@ mod tests {
              survives and only the stream fails (#4345)"
         );
 
-        let after = crate::transport::TRANSPORT_METRICS
-            .read_snapshot()
-            .transfers_failed;
+        let after = failed_transfers_on_this_thread();
         assert_eq!(
             after,
             before + 1,
@@ -5958,14 +7502,11 @@ mod tests {
     /// the test asserts directly.
     #[tokio::test]
     async fn recv_records_transfer_failed_on_terminal_stream_failure() {
-        let _guard = TRANSFERS_FAILED_TEST_LOCK.lock().await;
         let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 5).into(), 50005);
         // `_inbound_tx` must stay alive — see the transient test above.
         let (mut conn, _inbound_tx) = test_conn_for_outbound_stream_arm(remote_addr);
 
-        let before = crate::transport::TRANSPORT_METRICS
-            .read_snapshot()
-            .transfers_failed;
+        let before = failed_transfers_on_this_thread();
 
         const SENTINEL: &str = "4827-terminal-stream-failure-sentinel";
         let err = TransportError::ConnectionEstablishmentFailure {
@@ -5995,9 +7536,7 @@ mod tests {
             ),
         }
 
-        let after = crate::transport::TRANSPORT_METRICS
-            .read_snapshot()
-            .transfers_failed;
+        let after = failed_transfers_on_this_thread();
         assert_eq!(
             after,
             before + 1,
@@ -6057,7 +7596,7 @@ mod tests {
             outbound_symmetric_key: cipher.clone(),
             remote_addr,
             sent_tracker,
-            last_packet_id: Arc::new(AtomicU32::new(0)),
+            last_packet_id: crate::transport::connection_handler::data_packet_ids(),
             inbound_packet_recv: inbound_rx,
             inbound_symmetric_key: cipher.clone(),
             inbound_symmetric_key_bytes: key,
@@ -6068,6 +7607,7 @@ mod tests {
             token_bucket,
             socket,
             global_bandwidth: None,
+            bandwidth_limit: None,
             rolling_rtt_stats,
             time_source: time_source.clone(),
         };
@@ -6186,8 +7726,10 @@ mod tests {
         // cancelled by the sweep (push_fragment must return Cancelled after).
         let stale_clone = stale_handle.clone();
 
-        let mut streaming_handles: HashMap<StreamId, (streaming::StreamHandle, u64)> =
-            HashMap::new();
+        let mut streaming_handles: crate::util::DecisionHashMap<
+            StreamId,
+            (streaming::StreamHandle, u64),
+        > = Default::default();
         streaming_handles.insert(stale_id, (stale_handle, stale_nanos));
         streaming_handles.insert(fresh_id, (fresh_handle, fresh_nanos));
 
@@ -6246,8 +7788,10 @@ mod tests {
         let last_activity_nanos =
             now_nanos.saturating_sub(STREAMING_HANDLE_IDLE_TIMEOUT_PROD.as_nanos() as u64) + 1;
 
-        let mut streaming_handles: HashMap<StreamId, (streaming::StreamHandle, u64)> =
-            HashMap::new();
+        let mut streaming_handles: crate::util::DecisionHashMap<
+            StreamId,
+            (streaming::StreamHandle, u64),
+        > = Default::default();
         streaming_handles.insert(id, (handle.clone(), last_activity_nanos));
 
         let peer_addr = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 9001);
@@ -6296,8 +7840,10 @@ mod tests {
         // idle = threshold + 1 ns -> DROP
         let past_last_activity = now_nanos - threshold_nanos - 1;
 
-        let mut streaming_handles: HashMap<StreamId, (streaming::StreamHandle, u64)> =
-            HashMap::new();
+        let mut streaming_handles: crate::util::DecisionHashMap<
+            StreamId,
+            (streaming::StreamHandle, u64),
+        > = Default::default();
         streaming_handles.insert(exact_id, (exact_handle, exact_last_activity));
         streaming_handles.insert(past_id, (past_handle, past_last_activity));
 
@@ -6332,8 +7878,10 @@ mod tests {
         let handle = registry.register(id, 64 * 1024);
         let now_nanos = STREAMING_HANDLE_IDLE_TIMEOUT_PROD.as_nanos() as u64 * 4;
 
-        let mut streaming_handles: HashMap<StreamId, (streaming::StreamHandle, u64)> =
-            HashMap::new();
+        let mut streaming_handles: crate::util::DecisionHashMap<
+            StreamId,
+            (streaming::StreamHandle, u64),
+        > = Default::default();
         streaming_handles.insert(id, (handle, 0));
 
         let peer_addr = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 9003);
@@ -6384,8 +7932,10 @@ mod tests {
             "registry + local handle = 2 buffer clones at start"
         );
 
-        let mut streaming_handles: HashMap<StreamId, (streaming::StreamHandle, u64)> =
-            HashMap::new();
+        let mut streaming_handles: crate::util::DecisionHashMap<
+            StreamId,
+            (streaming::StreamHandle, u64),
+        > = Default::default();
         streaming_handles.insert(id, (handle.clone(), 0));
         // Now: registry + local handle + map = 3 Arc clones of the buffer.
         assert_eq!(handle.buffer_strong_count(), 3);
@@ -6422,8 +7972,10 @@ mod tests {
         let threshold_nanos = STREAMING_HANDLE_IDLE_TIMEOUT_PROD.as_nanos() as u64;
         let now_nanos = threshold_nanos * 100;
 
-        let mut streaming_handles: HashMap<StreamId, (streaming::StreamHandle, u64)> =
-            HashMap::new();
+        let mut streaming_handles: crate::util::DecisionHashMap<
+            StreamId,
+            (streaming::StreamHandle, u64),
+        > = Default::default();
         let mut expected_to_keep = Vec::new();
         let mut expected_to_drop = Vec::new();
         for i in 0..10u64 {

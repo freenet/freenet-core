@@ -4,53 +4,77 @@
 > remain are historical incident records (notably the v0.2.71 half-applied
 > rollout that motivated the post-deploy verify) and are kept deliberately —
 > they explain why a check exists. It is no longer a rollout target: the release
-> matrix, the manual SSH driver in `release.sh`, and `RELEASE_AGENT_HMAC_VEGA`
-> have all been removed. nova now runs two gateway processes; the second,
-> `freenet-gateway-2`, has no release-agent of its own and is brought up by the
-> primary's stop/start cycle, with `gateway-auto-update.sh` verifying it via the
-> `.wants` symlinks so a companion that fails to start is not reported as a
-> successful update.
+> matrix, the AWS entry in `release.sh`'s legacy SSH driver (which now targets
+> nova only), and `RELEASE_AGENT_HMAC_VEGA` have all been removed. nova now runs two gateway processes; the second,
+> `freenet-gateway-2`, has no release-agent of its own. It is deliberately not
+> tied to the primary's stop/start (#6336: restarting both together doubled the
+> share of subscribes needing extra hops for 10+ hours). After the primary is
+> updated, `gateway-auto-update.sh` queues `freenet-gateway-stagger.service`,
+> which restarts gw2 once the primary has been active for 10 minutes and exits
+> non-zero (unit `failed`, crit-priority journal line) if gw2 does not come up
+> on the new binary.
 
 
-The release pipeline is fully automated. Any maintainer with workflow-run access
-can cut a release by triggering one workflow; everything else cascades:
-crates.io publish, GitHub release with binaries, gateway updates, and the
-Matrix/River announcements.
+The release pipeline is fully automated: one workflow trigger cascades into
+the crates.io publish, the GitHub release with binaries, gateway updates, and
+the Matrix/River announcements.
 
-This doc covers the developer-facing happy path and the few places things can
-go wrong.
+> **Cut releases only via the `freenet:release` skill.** Its mandatory
+> preconditions come first: the auto-update canaries, a 30-minute real-NAT
+> soak of the exact SHA, and a telemetry baseline. CI exercises neither a real
+> NATed peer nor the shipping binary's own updater. The trigger commands below
+> are the step that skill runs after its gates pass; they are not a standalone
+> procedure. A `dry_run=true` dispatch pushes nothing, because the workflow
+> file comes from the dispatched ref and every ref with this flow has the
+> #5939 dry-run guard. Do not dispatch a dry run with `--ref` pointing at a
+> tag or branch from before #5939 (v0.2.147 and older): there it still pushes,
+> opens and auto-merges a version-bump PR (#5936).
+
+**A release ships an exact commit.** `release.yml` takes a `ship_sha` input
+(required for a live run): the commit that was soaked. It commits the version
+bump on top of that commit (the release commit, B), pushes B as branch
+`release/vX.Y.Z`, waits for ci.yml's full suite on that push, and tags B. It
+never reads `main`'s tip, so **`main` stays open during a cut**: whatever
+merges meanwhile is simply not in this release. `main` gets the same version
+bump afterwards, from `release-sync.yml`, when the release is published (see
+"Merge-back").
+
+This doc covers how the pipeline works once triggered, and the few places
+things can go wrong.
 
 ## Quickstart
 
-For a routine patch release, just run the workflow with no input — it
-auto-bumps the patch from the latest crates.io version:
-
-```bash
-gh workflow run release.yml --repo freenet/freenet-core
-```
-
-For a minor or major bump (or to pin a specific version), pass `version`:
+Only after the `freenet:release` preconditions have passed (see above), the
+skill triggers the workflow, always with an explicit version:
 
 ```bash
 gh workflow run release.yml \
     --repo freenet/freenet-core \
-    --field version=0.3.0
+    --field version=X.Y.Z \
+    --field ship_sha=<full 40-character SHA of the soaked commit on main>
 ```
 
-That's it. Watch progress at <https://github.com/freenet/freenet-core/actions/workflows/release.yml>.
+`ship_sha` must be a full SHA (not a branch or tag name, which could move
+between the soak and the cut), on `main`, and must contain the commit the
+previous release shipped. The `validate` job refuses anything else before
+creating anything (`scripts/resolve_release_ship.sh`).
 
-The auto-bump reads `https://crates.io/api/v1/crates/freenet` to find the
-highest released version and increments the patch. So after `0.2.59` ships,
-the next bare run cuts `0.2.60`. Minor / major bumps are intentionally
+Watch progress at <https://github.com/freenet/freenet-core/actions/workflows/release.yml>.
+
+Do not leave `version` blank. A blank input auto-bumps instead: it reads
+`https://crates.io/api/v1/crates/freenet` to find the highest released
+version and increments the patch, ignoring `Cargo.toml`. So after `0.2.59`
+ships, the next bare run cuts `0.2.60`. Minor / major bumps are intentionally
 explicit — they're not auto-decidable from commit history.
 
 Within ~30–60 minutes you should see:
 
-1. The `Release` workflow's `validate` → `update_versions` → `wait_for_pr` →
+1. The `Release` workflow's `validate` → `update_versions` → `wait_for_ci` →
    `verify_publishable` → `create_release` jobs complete.
-2. An auto-created bump PR titled `build: release X.Y.Z` that merges itself.
-3. A `vX.Y.Z` git tag pushed and a **draft** GitHub release created, which
-   triggers `Build and Cross-Compile`.
+2. Branch `release/vX.Y.Z` pushed at the release commit (ship_sha plus the
+   version bump), and ci.yml's full suite running on that push. No PR.
+3. A `vX.Y.Z` git tag pushed on the release commit and a **draft** GitHub
+   release created, which triggers `Build and Cross-Compile`.
 4. Cross-compile builds Linux musl + macOS (Intel + arm64) + Windows
    (Authenticode-signed) + signed DMG and attaches all 14 artifacts to the
    draft release.
@@ -63,23 +87,26 @@ Within ~30–60 minutes you should see:
    workflow polling `/version` after the update).
 8. A Matrix message lands in `#freenet-locutus:matrix.org`. A River chat
    announcement is sent via nova's release-agent.
+9. `Release sync` opens `build: sync main to X.Y.Z after release`, which
+   merges itself through the queue (see "Merge-back").
 
 ## Prerequisites
 
 These repo secrets must be configured under
-**Settings → Secrets and variables → Actions**. The workflow degrades
-gracefully when any are missing — it just won't auto-cascade and you'll get
-a `::warning::` annotation telling you what to fix.
+**Settings → Secrets and variables → Actions**. What a missing one costs
+differs per secret (table below): some only skip a notification, and the ones
+whose absence would leave a release half-done fail the run before anything is
+published.
 
 | Secret | Used by | Failure mode if missing |
 |---|---|---|
-| `RELEASE_PAT` | release.yml, cross-compile.yml | Bump PR has no CI; `release.published` doesn't auto-fire downstream workflows. The workflows emit a `::warning::` on every run. |
-| `CARGO_REGISTRY_TOKEN` | release.yml `validate` (checks it), cross-compile.yml `attach-to-release` (uses it) | **`validate` fails first**, before the bump PR exists — that is the intended place to find out, and where to look when a release dies immediately. If `validate` is bypassed (a bare tag push, or a manual `cross-compile.yml` dispatch), `attach-to-release` fails after the binaries are uploaded and the release stays a draft. The actual publish lives in cross-compile.yml, not release.yml, because it is deliberately downstream of Gate A — see "The crates.io publish is downstream of Gate A" below. |
+| `RELEASE_PAT` | release.yml, cross-compile.yml, release-sync.yml | A LIVE `release.yml` run fails in `validate`, before anything is created: without it the release-branch push gets no CI, the tag push does not start cross-compile.yml and `release.published` does not fire the downstream workflows, so the release would stall half-done. A dry run only warns. |
+| `CARGO_REGISTRY_TOKEN` | release.yml `validate` (checks it), cross-compile.yml `attach-to-release` (uses it) | **`validate` fails first**, before the release branch exists — that is the intended place to find out, and where to look when a release dies immediately. If `validate` is bypassed (a bare tag push, or a manual `cross-compile.yml` dispatch), `attach-to-release` fails after the binaries are uploaded and the release stays a draft. The actual publish lives in cross-compile.yml, not release.yml, because it is deliberately downstream of Gate A — see "The crates.io publish is downstream of Gate A" below. |
 | `MATRIX_HOMESERVER_URL` | release-announce.yml | Matrix job warns + skips (success, no post). |
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
-| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | Releases are UNSIGNED (no `SHA256SUMS.txt.sig` attached). Clients accept unsigned releases during the transition window (`REQUIRE_RELEASE_SIGNATURE = false`), but once that flag is flipped to `true` in a future release, unsigned releases are REFUSED by the auto-updater. PEM-encoded ed25519 private key whose public half is baked into the updater (`update.rs` `FREENET_RELEASE_PUBKEY`). |
+| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has seven in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), `docker/freenet-node/release-signing-key.der` and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
@@ -332,16 +359,136 @@ Current wire-gated floors:
   a companion: it catches the floor being *lowered*, which the marker test does
   not.
 
+- `ANTI_ENTROPY_DIGEST_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (digest-first
+  `NeighborHosting` and `InterestSync` heartbeats, #5157).
+
+  Set to **`(0, 2, 168)`** and FROZEN (shipping `NeighborHostingMessage::HostingStateDigestRequest` /
+  `HostingStateUnchanged` and `InterestMessage::InterestsDigest` / `InterestsRequest`
+  in `v0.2.168`).
+
+  Guarded by the marker `ANTI_ENTROPY_DIGEST_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 168))`), checked by
+  `connection_manager.rs::anti_entropy_digest_floor_tracks_the_shipping_release`.
+
+  `anti_entropy_digest_floor_stays_above_every_release_without_the_variants` is
+  the companion catching the floor being lowered onto a pre-variant release.
+
+- `HASH_BEFORE_STREAM_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (hash-before-send
+  `UpdateMsg::OfferState` / `UpdateMsg::OfferResponse` for full-state
+  broadcasts at or above `OFFER_STATE_MIN_SIZE` (8 KiB) or above
+  `streaming_threshold`).
+
+  Set to **`(0, 2, 168)`** and FROZEN (shipping `UpdateMsg::OfferState` and
+  `UpdateMsg::OfferResponse` in `v0.2.168`).
+
+  Guarded by the marker `HASH_BEFORE_STREAM_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 168))`), checked by
+  `connection_manager.rs::hash_before_stream_floor_tracks_the_shipping_release`.
+
+  `hash_before_stream_floor_stays_above_every_release_without_the_variants` is
+  the companion catching the floor being lowered onto a pre-variant release.
+
+- `WIRE_ZSTD_MIN_VERSION` in
+  `crates/core/src/transport/wire_compression.rs` (transparent zstd wire
+  compression for `NetMessage` envelopes `>= 1200` bytes and QUIC
+  `FrameKind::StreamZstd` caller-named streams).
+
+  Set to **`(0, 2, 169)`**, the release that first shipped `[1, 0, 0, 0]`
+  zstd-compressed `NetMessage` decoding and QUIC `FrameKind::StreamZstd`
+  decoding.
+
+  Guarded by the marker `WIRE_ZSTD_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 169))`: 0.2.169 shipped wire zstd), checked by
+  `wire_compression.rs::wire_zstd_floor_tracks_the_shipping_release`. When a
+  release bump raises `Cargo.toml` to `(0, 2, 169)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries wire zstd** -> set
+    `WIRE_ZSTD_SHIPPED_IN = Some((0, 2, 169))` and freeze both; or
+  - **it does not** -> raise `WIRE_ZSTD_MIN_VERSION` to the release that will.
+
+  `wire_zstd_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `CODE_HASH_FIRST_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (code-hash-first GET and
+  PUT, #5707: `GetMsg::ResponseCodeHash`, `ResponseCodeHashStreaming`,
+  `FetchCode`, `CodeResponse`, `CodeResponseStreaming`, `PutMsg::RequestCodeHash`,
+  and `PutMsg::NeedCode`).
+
+  Set to **`(0, 2, 170)`**, the release that first shipped the appended
+  `GetMsg` (indices 5..=9) and `PutMsg` (indices 9..=10) variants and their
+  handlers (`v0.2.169` shipped from `023ddfb50` prior to `#6468`).
+
+  Guarded by the marker `CODE_HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 170))`: 0.2.170 ships code-hash-first), checked by
+  `connection_manager.rs::code_hash_first_floor_tracks_the_shipping_release`.
+  When a release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails
+  until the releaser explicitly chooses:
+
+  - **this release carries code-hash-first** -> set
+    `CODE_HASH_FIRST_SHIPPED_IN = Some((0, 2, 170))` and freeze both; or
+  - **it does not** -> raise `CODE_HASH_FIRST_MIN_VERSION` to the release that
+    will.
+
+  `code_hash_first_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `PLUMTREE_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (Plumtree eager/lazy
+  broadcast tree pruning via `UpdateMsg::BroadcastPrune` and
+  `UpdateMsg::BroadcastGraft`, indices 8 and 9).
+
+  Set to **`(0, 2, 170)`**, the release that first shipped the variants
+  (`v0.2.169` shipped from `023ddfb50` prior to `#6471`).
+
+  Guarded by the marker `PLUMTREE_SHIPPED_IN: Option<(u8, u8, u16)>`
+  (set to `Some((0, 2, 170))`: 0.2.170 ships Plumtree), checked by
+  `connection_manager.rs::plumtree_floor_tracks_the_shipping_release`. When a
+  release bump raises `Cargo.toml` to `(0, 2, 170)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries Plumtree** -> set
+    `PLUMTREE_SHIPPED_IN = Some((0, 2, 170))` and freeze both; or
+  - **it does not** -> raise `PLUMTREE_MIN_VERSION` to the release that will.
+
+  `plumtree_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
+- `STREAM_DELTA_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (streamed large broadcast
+  deltas via `UpdateMsg::BroadcastToDeltaStreaming`, index 10).
+
+  Set to **`(0, 2, 171)`**, the first release that shipped
+  `UpdateMsg::BroadcastToDeltaStreaming`. Below this floor, a peer cannot decode
+  variant index 10 and would close the connection; senders fall back to
+  streaming full state (`FullLargeDeltaStreamed`) or inline `BroadcastTo[V2]`.
+
+  Guarded by `STREAM_DELTA_SHIPPED_IN: Option<(u8, u8, u16)>` (set to
+  `Some((0, 2, 171))`: 0.2.171 ships streamed large broadcast deltas), checked by
+  `connection_manager.rs::stream_delta_floor_tracks_the_shipping_release`. When
+  a release bump raises `Cargo.toml` to `(0, 2, 171)`, that test fails until the
+  releaser explicitly chooses:
+
+  - **this release carries streamed broadcast deltas** -> set
+    `STREAM_DELTA_SHIPPED_IN = Some((0, 2, 171))` and freeze both; or
+  - **it does not** -> raise `STREAM_DELTA_MIN_VERSION` to the release that will.
+
+  `stream_delta_floor_stays_above_every_release_without_the_variants` is the
+  companion catching the floor being lowered onto a pre-variant release.
+
 - `GATEWAY_ACK_VERSION_MIN_VERSION` in
   `crates/core/src/transport/connection_handler/version_cmp.rs` — **a different
-  file and a different layer from the three above** (version-carrying connection
+  file and a different layer from the nine above** (version-carrying connection
   ack, #5161).
 
   Set to **`(0, 2, 120)`**, the release intended to first ship the
   `SymmetricMessagePayload::AckConnectionV2` variant.
 
   **Its failure mode is more severe than the others', so bias high if in
-  doubt.** The three floors above gate application messages: a peer that cannot
+  doubt.** The nine floors above gate application messages: a peer that cannot
   decode one drops the connection. This one gates the connection ACK itself, so
   a peer that cannot decode it never completes the handshake at all — a floor
   set too low means every pre-floor node fails to connect to any upgraded
@@ -382,6 +529,29 @@ Current wire-gated floors:
   times. Bias high.
   `untracked_noop_floor_stays_above_every_release_that_tracks_noops` catches
   the floor being lowered.
+
+- `REPAIRED_INDICES_MIN_VERSION` in
+  `crates/core/src/operations/visited_peers.rs` (visited-peers bloom
+  index repair, #5994). Not a wire variant and not a per-peer gate: peers mark
+  the repaired bloom indices (a superset of the old ones) from this release on,
+  and switch their CHECK to them only once this node's handshake floor
+  (`min-compatible-version`) reaches it, because a filter mixes bits from every
+  release on the path.
+
+  Set to **`(0, 2, 151)`** and guarded by `REPAIRED_INDICES_SHIPPED_IN`,
+  now `Some((0, 2, 151))` (the repaired marking shipped in 0.2.151), checked by
+  `visited_peers::tests::repaired_indices_floor_tracks_the_shipping_release`.
+  When the 0.2.151 bump fails that test, set the marker to
+  `Some(REPAIRED_INDICES_MIN_VERSION)` if the release carries #5994's fix,
+  otherwise raise the floor. Failure mode of a floor that is too LOW: once the
+  handshake floor passes it, peers test bloom bits that the release just
+  below never set, read visited peers as unvisited and route requests back to
+  them. Bias high. If you raise it, move `LAST_RELEASE_WITHOUT` in
+  `repaired_indices_floor_stays_above_every_release_without_it` (which catches
+  the floor being lowered) to the release that lacked the fix. The repaired
+  check took effect when `min-compatible-version` was raised to `0.2.157`
+  (`REPAIRED_CHECK_FLOOR_CONFIRMED = true`); see "Check what the raise switches
+  on" below.
 
 - `BROADCAST_TARGET_LIST_MIN_VERSION` in
   `crates/core/src/node/network_bridge/p2p_protoc.rs` — the originator target
@@ -434,8 +604,8 @@ Current wire-gated floors:
   message `SymmetricMessagePayload::Upgrade`, #5940 step e1).
 
   Set to **`(0, 2, 149)`**, the release intended to first ship the decoder.
-  Nothing sends the message yet; a later step sends it only to peers that pass
-  `may_send_upgrade`, which reads this floor. Guarded by
+  The negotiation (e5a-5b) sends it only to peers that pass `may_send_upgrade`,
+  which reads this floor, or in reply to one they sent. Guarded by
   `QUIC_UPGRADE_SHIPPED_IN`, checked by
   `symmetric_message.rs::upgrade_floor_tracks_the_shipping_release`. It is set
   to `Some((0, 2, 149))` ahead of the 0.2.149 cut, because the decoder (#5970)
@@ -448,25 +618,224 @@ Current wire-gated floors:
   `upgrade_floor_stays_above_every_release_without_the_decoder` catches the
   floor being lowered.
 
+- `QUIC_UPGRADE_NEGOTIATES_IN` in the same file (the first release that answers
+  a QUIC upgrade `Offer`, #5940 step e5a).
+
+  Frozen at **`(0, 2, 154)`**, the release that first ships the negotiation
+  (e5a-5b), recorded in `QUIC_UPGRADE_NEGOTIATES_SHIPPED_IN`, checked by
+  `symmetric_message.rs::negotiation_floor_tracks_the_shipping_release`. Too high
+  only delays upgrades; too low makes offers to peers that ignore them, which
+  time out and count against the upgrade success rate.
+  `negotiation_floor_stays_above_every_release_that_ignores_an_offer` catches the
+  floor being lowered. The simulation test
+  `test_quic_shadow_real_version_offers_only_from_the_first_negotiating_release`
+  requires real upgrades once the crate reaches 0.2.154, so raising the floor also
+  means moving `QUIC_FIRST_NEGOTIATING_RELEASE` beside it.
+
+- `QUIC_NATIVE_MIN_VERSION` in
+  `crates/core/src/node/network_bridge/p2p_protoc.rs` (the QUIC-native connect
+  offer and decision, the appended `ConnectMsg` wire variants `RequestNative`
+  and `ResponseNative` at indices 5 and 6 of
+  `operations/connect/wire.rs::ConnectMsgWire`, #5940).
+
+  Set to **`(0, 2, 163)`**, the release that first ships the variants on the
+  wire, and frozen there: `QUIC_NATIVE_SHIPPED_IN` is `Some((0, 2, 163))`,
+  checked by
+  `p2p_protoc::quic_native_floor_tests::quic_native_floor_tracks_the_shipping_release`
+  (which accepts the marker one release ahead of the crate version, so it
+  holds on 0.2.162 main and on 0.2.163). 0.2.157 to 0.2.162 carry the decoder
+  but were cut with the floor raised past them, so they never emitted the
+  native variants. In 0.2.163 every offer carries percent 0.
+  A+ step 1 (0.2.164) sets `NATIVE_DIAL_READY` true and
+  `QUIC_NATIVE_PERCENT` 25 and does not touch the floor. The floor release sets
+  `QUIC_NATIVE_PERCENT` 100, `GATEWAY_NATIVE_JOIN_PERCENT` 100 and
+  `GATEWAY_NATIVE_ADMISSION` true, also without touching the wire floor.
+  Every gateway configured `transport-quic = "prefer"` (the default) admits
+  unknown-source native joins from release day, marked in the index or not;
+  a `shadow` or `off` gateway does not. The operator emergency lever for a
+  quinn or rustls advisory is `transport-quic = "off"` in that gateway's
+  config (no QUIC endpoint is built; the gateway serves UDP as before). It
+  works only while UDP exists (`breaker::UDP_FALLBACK` is true); the
+  UDP-removal release drops it. Reversing the constants for everyone takes a
+  release. The
+  acceptor decides on `min(offered, own)`, so a reversal takes effect for a
+  pair once either the acceptor or the joiner has updated; there is no
+  runtime kill switch. Do not raise the floor again unless the V2 layout
+  itself has to change. Same failure mode as the
+  application-message floors above: a peer at
+  or above the floor without the decoder closes the connection on the variant,
+  so bias high. Only `connect::wire::encode_for_peer`, at the one peer-bound
+  serialize in `handle_peer_channel_message`, emits the variants; every other
+  encode emits today's bytes.
+  `quic_native_floor_stays_above_every_release_without_the_decoder` catches the
+  floor being lowered.
+
+- `QUIC_DATA_RAMP_START` (T0) and `QUIC_DATA_RAMP_RELEASE` in
+  `crates/core/src/transport/quic/upgrade/policy.rs` (#5940): set for the
+  0.2.158 ramp (#6224: T0 `1_794_796_200`, 2026-11-16 02:30 UTC, and
+  `Some("0.2.158")`), and they stay set; only an emergency stop returns T0 to
+  `None`. The reviewed PR for a QUIC data ramp release sets T0 to the planned
+  publish time, in Unix seconds, and `QUIC_DATA_RAMP_RELEASE` to that release's
+  version. `scripts/check_quic_data_ramp_t0.sh` then refuses a live cut of
+  that version when the clock is more than 3 h from T0 either side (a dry run
+  only warns). It runs at dispatch (release.yml's validate job), again in
+  cross-compile.yml's attach-to-release job just before the crates.io publish
+  and the un-draft (so "re-run failed jobs" checks the clock it publishes at),
+  and in `scripts/release.sh` at its start and before each publish. What it
+  measures is the publish time; nodes take the release over the 0-4 h
+  auto-update stagger on top of it. Both constants stay set afterwards: a later
+  version passes with a warning. A version that would ship the ramp unchecked
+  fails closed: one before `QUIC_DATA_RAMP_RELEASE`, one that skips it while
+  the tree has not reached it (an auto-bump past a taken number), one cut
+  while `v<QUIC_DATA_RAMP_RELEASE>` is not a published (non-draft) GitHub
+  release, GitHub's latest release is before it, or `freenet` at that version
+  is not on crates.io, or any of these gives no clear answer (the ramp
+  release's bump merged but its publish or un-draft failed or was cancelled,
+  or "latest" stayed pinned to an older build; nodes update from GitHub's
+  latest release, so a crates.io publish alone did not reach them), or one
+  cut more than 3 h
+  before T0, and T0 set with no ramp release named. The check reads the
+  GitHub API with `GH_TOKEN` (the workflow token in CI, `gh auth token`
+  locally) when it has one. Cut the ramp release with `--field version=X.Y.Z` set to
+  `QUIC_DATA_RAMP_RELEASE`, not the auto-bump. If that version is already
+  taken, change the constant in the same reviewed PR as T0. A later re-ramp
+  must set a new T0 and a new `QUIC_DATA_RAMP_RELEASE` together: a new T0 with
+  a stale release name is not caught when the cut comes more than 3 h after
+  the new T0. If the publish slips more than about 3 h past T0, re-set T0 in a
+  new reviewed PR before publishing.
+
+  Which check guards which side. The dispatch check (release.yml) reads the
+  tree before the version bump, so it is the one that sees a cut version
+  skipping or preceding the ramp release. At the tag the tree is already the
+  cut version, so the attach-to-release check sees only the clock and the
+  publication of the ramp release, not a skip. One case neither sees at cut
+  time: `QUIC_DATA_RAMP_RELEASE` naming a version that ships before the ramp
+  PR merges. CI covers it: `scripts/check_quic_data_ramp_t0_test.sh` fails a
+  tree where T0 is more than 3 h away and `QUIC_DATA_RAMP_RELEASE` is not
+  above the `crates/core` version. The same test requires each state the
+  constants pass through to pass CI, including the emergency stop (T0 back to
+  `None` with the release left named: a later version passes, the named one is
+  refused). A stop taken before the ramp release ships leaves the next
+  auto-bump equal to the named version, which is then refused: cut another
+  version, or set `QUIC_DATA_RAMP_RELEASE` to `None` in the stop PR.
+
+  The attach-to-release check reads the version from the tag and accepts only
+  `X.Y.Z`. A pre-release tag (`v0.2.157-rc1`) exits 2 there and stops the
+  publish. The project tags no pre-releases; one would need the check taught
+  its form first.
+
+- `QUIC_DATA_PERCENT` in `crates/core/src/transport/quic/upgrade/policy.rs` (the
+  share of pairs that carry data on QUIC, #5940). It stays at its value unless
+  this release is a rollout step (0, 5, 25, 100), changed in its own PR. That PR also edits the expectations that pin 0:
+  `assert_eq!(QUIC_DATA_PERCENT, 0, ...)` in `policy.rs` and the
+  `quic-data-release-share` case in `simulation_integration.rs`.
+
+- `QUIC_DATA_RAMP_START` in `crates/core/src/transport/quic/upgrade/policy.rs`
+  (#5940): when the QUIC data ramp starts, in Unix seconds, or `None` (no pair
+  carries data). It is set for the 0.2.158 ramp (#6224) and stays set; only an
+  emergency stop returns it to `None`. For a ramp release, a small reviewed PR
+  sets it to the planned publish time (T0) just before the soak, and it stays set
+  afterwards: from T0 the share of pairs carrying data is 5% for 6 h, then rises
+  to 25% at 12 h and 100% at 24 h, and stays at 100% (see "Data slice" in
+  `.claude/rules/transport.md`). T0 is fixed in the binary, so a publish later
+  than T0 starts every node that updates part-way along the curve: a node that
+  updates 12 h after T0 starts at 25%, and one that updates 24 h or more after
+  T0 starts at 100%, skipping the ramp. **If the publish slips more than about
+  3 h past T0, re-set T0 in a new reviewed PR before publishing.** The same PR
+  sets `QUIC_DATA_RAMP_RELEASE` (see the entry above for the release-time check). A node whose
+  clock reads before T0 gets 5%. The soak runs before T0, so it exercises only
+  the 5% share. That PR also updates the expectations that read the
+  constant: the `quic-data-release-share` case in `simulation_integration.rs`;
+  in `policy.rs` the tests that branch on `QUIC_DATA_RAMP_START`
+  (`own_caps_needs_prefer_and_the_peer_in_the_slice` asserts "no ramp, no
+  data" only while it is `None`; `startup_reports_prefer_and_max_paths`
+  expects a different line once it is set); and in `driver/tests.rs` the
+  `RECYCLES` expectation, which reads the production constant. Run the
+  `transport::quic::upgrade` tests with T0 set before the PR merges, so each
+  branch that only runs then has run.
+
+  Release notes. The release that sets T0 must say in its notes that `prefer`
+  nodes, which is every node on any platform that did not set `transport-quic`,
+  start carrying data with a growing share of their pairs. A release cut from
+  main between the ramp code (#6138) and the T0 PR (0.2.157 was one) also
+  changed something: it made `prefer` the default on Linux, macOS and Windows,
+  at a share of 0. Its nodes then behave as shadow nodes (no pair carries
+  data, no path is recycled), but its notes should still say that the default
+  mode changed.
+
+  Reading the ramp: each node logs at INFO when its share enters a new band
+  ("QUIC data: this node offers data to this share of its pairs", with
+  `data_percent`; at 0% it logs "offers data to none of its pairs"). With no
+  ramp start and `QUIC_DATA_PERCENT` at 0 (before the ramp, or after an
+  emergency stop), a `prefer` node logs at startup that it has no data share
+  and keeps every pair's data on UDP. In telemetry, `quic_enabled_data_paths` and
+  `quic_live_data_paths` count paths carrying data, the
+  `quic_close_sent_recycle_for_data` / `quic_close_received_recycle_for_data`
+  counts are paths recycled to take data as the share reaches them (expected,
+  not a fault), and the `quic_loss_rate_*` families give per-path loss over
+  every path. The loss of the paths that carry data alone is in
+  `quic_carrying_loss_rate_*` (live), `quic_carrying_ended_loss_rate_*` (ended),
+  `quic_carried_packets_sent` / `quic_carried_packets_lost`, and
+  `quic_carried_paths_ended_below_floor`; read these, not the all-path
+  families, to judge data on QUIC. Two known sources of noise: a recycle whose
+  close frame is lost reaches the peer as a lost connection, so it counts as a
+  charged fallback (`quic_fallback_reset`) instead of a recycle; and a backward
+  step of a node's wall clock lowers its share, after which the step forward
+  can turn a pair's bit on a second time and recycle it again.
+
+  Emergency stop: a parked release, built and soaked before the ramp release is
+  cut, is published through the normal auto-update stagger (0 to 4 h). It
+  restores the pre-ramp state with two changes, and needs both. It sets
+  `QUIC_DATA_RAMP_START` back to `None` and keeps `QUIC_DATA_PERCENT` at 0
+  (both: with no ramp start the fixed share applies), which gives every
+  `prefer` node a share of 0, so none of its pairs carries data; only a node
+  that set `quic-data-percent` keeps a share.
+  `the_constants_are_in_a_shape_a_release_ships` fails a build whose default
+  mode is not `prefer` unless both are so, on every platform.
+  The stop release also changes `QuicMode::default_mode` back to 0.2.156's
+  per-platform shape: shadow on Linux and macOS, off on Windows and on every
+  other platform. `default_mode` is `prefer` everywhere in the tree, so that
+  change goes with an edit of `the_default_mode_is_prefer` (in
+  `transport/quic/tests.rs`), which would otherwise fail; there is no compile
+  guard on the default, so the stop release needs no extra step to build. An
+  emergency release should only go back to states the field has run, and
+  every release through 0.2.156 ran those. So a Linux or macOS node that did
+  not set `transport-quic` keeps its endpoint with shadow paths (off would
+  tear down every endpoint mid-incident), and a node on any other platform
+  turns QUIC off (the default is read, never written to `config.toml`). A node that set
+  `transport-quic = "prefer"` itself stays in prefer at a share of 0, which
+  acts as shadow on the wire.
+  A node takes either change only when it restarts into the release (an
+  auto-update restarts it, 0 to 4 h after publish). Until then its paths with
+  data keep carrying data: a path with data is never rechecked.
+  Per-path fallback to UDP needs no release.
+
 When a NEW wire-gated feature first ships (not this one), set its floor to
 **exactly that release version** and freeze it, as described above.
 
 ## Dry run
 
 `gh workflow run release.yml --field dry_run=true` rehearses a cut without
-making one. It resolves the version, commits the bump on the runner, and runs
-the checkout verifier and `cargo publish -p freenet --dry-run` against that
-commit in a read-only `dry_run_rehearsal` job. It prints the branch, PR title
-and body a live run would open, and an approximate changelog. It pushes no
-branch, opens and merges no PR, and creates no tag or release, so `main` does
-not move.
+making one. `ship_sha` is optional in a dry run and defaults to the dispatch
+commit; pass it to rehearse the exact commit you mean to ship. It resolves the
+version and the ship commit, commits the bump on top of the ship commit on the
+runner, and runs the checkout verifier and `cargo publish -p freenet --dry-run`
+against that commit in a read-only `dry_run_rehearsal` job. It prints the
+branch a live run would push and an approximate changelog. It pushes no
+branch, opens no PR, and creates no tag or release.
+
+The ship-commit checks (on `main`, contains the previous release's ship
+commit) only warn in a dry run, so a dry run dispatched from a feature branch
+to rehearse a `release.yml` change still runs to the end. A live run refuses
+on them.
 
 Every mutating step is gated on the single `needs.validate.outputs.live`
 value and refuses in its own script when that is not `true`. No step that
 runs in a dry run is passed `RELEASE_PAT`. The only job that runs in a dry run
 holding a write-capable token is the bump job (`update_versions`), and the
 only step given that token is its checkout, which uses it to fetch and
-persists nothing. `validate` is read-only, `summary` has no permissions, and
+persists nothing. `validate` is read-only (it reads Actions runs and PRs for
+the live pre-flight below), `summary` has no permissions, and
 the rehearsal job is read-only. A presence test such as
 `secrets.RELEASE_PAT != ''` passes no credential and is allowed. Rule Lint's
 `.github/scripts/check_release_dry_run.py` and the CI self-test
@@ -479,33 +848,91 @@ Caveats:
   the branch and auto-merged the bump PR, so `--ref` pointing at an older tag
   or branch still does.
 - **It does not exercise the live-only half:** the `CARGO_REGISTRY_TOKEN`
-  presence check, waiting for the bump PR's merge queue (`wait_for_pr`,
-  `resolve_release_sha.sh`), GitHub's generated release notes, the tag push
+  presence check, the pre-flight below, the release-branch push and the wait
+  for its CI (`wait_for_ci`, `scripts/wait_for_release_ci.sh`), GitHub's
+  generated release notes, the tag push
   and the release creation, and everything the tag triggers in
   `cross-compile.yml` (binaries, Gate A, the crates.io publish). A green dry
   run says the bump and the packaging are sound, not that a cut will ship.
 - Whether a dry run needs the pre-cut preconditions is decided by the
   `freenet:release` skill, not here.
 
+## Live pre-flight
+
+A live run's `validate` job runs `scripts/check_release_preflight.sh` before
+anything is created, and refuses when:
+
+- **another `release.yml` run is queued or in progress** (a dry run counts; a
+  run stuck waiting counts too, so cancel it), or **a legacy version-bump PR is
+  open** (head `release/v*` or title `build: release`, from the older
+  `scripts/release.sh` flow; see `scripts/RELEASE_RECOVERY.md` Step 1). An
+  open `release-sync/v*` merge-back PR does not block a cut. It does not check for a
+  previous tag's still-running `cross-compile.yml` run; the `freenet:release`
+  skill's P0 still does;
+- **tag `vX.Y.Z` already exists**, or **freenet X.Y.Z is already on crates.io**
+  (an unreadable answer refuses too);
+- **X.Y.Z is not above `crates/core/Cargo.toml` at the ship commit**, or **not
+  above the latest published release**. The second matters because `main`'s
+  version lags a release until its merge-back PR lands, so a ship commit can
+  still say an older version than what is already out.
+  Always pass the version explicitly, as the `freenet:release` skill does;
+- **another release is unfinished**: a `vY` tag, or a `release/vY` branch
+  with no tag yet, for a Y above the latest published release and other
+  than X.Y.Z. Finish that release, or abandon it by deleting its tag and
+  branch, and its draft too so a later re-cut does not meet it
+  (`scripts/RELEASE_RECOVERY.md`, "Cleaning up release branches").
+  X.Y.Z's own branch is exempt on purpose: a same-version re-cut reuses it
+  (`update_versions` replaces it), and its tag must be gone first. Drafts are
+  not checked here (`validate`'s read-only token is not shown them); every
+  cut pushes its tag before its draft, and `create_release`'s tag step
+  refuses, before pushing the tag, a same-version draft older than its own
+  run. That refusal comes after the release branch's CI wait, so delete a
+  stale draft before dispatching.
+
+"The latest published release" is always the highest-semver published,
+non-prerelease release (`scripts/release_lib.sh`), never GitHub's
+`/releases/latest` marker, which can be moved by hand and which a recovery
+un-draft of an older tag deliberately leaves alone.
+
+Before it, `scripts/resolve_release_ship.sh` refuses a live run with no
+`ship_sha`, a `ship_sha` that is not a full SHA, not on `main`, that does not
+contain the previous release's ship commit (the latest published tag's commit
+if that is on `main`, else its first parent, which is the previous
+`ship_sha`), or whose tree predates this flow (no `release-sync.yml`, or a
+`ci.yml` push trigger without `release/v*`; see "Which tree runs what"). It
+also picks fdev's version: one patch above the highest of fdev at `ship_sha`,
+fdev at the highest-version release TAG (drafts and unfinished cuts
+included), and fdev's newest version on crates.io, so neither a cut made
+before the previous merge-back landed nor one made beside an unfinished
+release reuses an fdev version. Every lookup fails closed.
+
+Each of these used to fail later, after something had been created.
+
 ## What fires when
 
 ```
 gh workflow run release.yml
-    └─→ release.yml: validate   (resolves dry_run → outputs.live)
+    └─→ release.yml: validate   (resolves dry_run → outputs.live, checks
+                                 ship_sha, live pre-flight)
     └─→ release.yml: update_versions
-            └─→ dry run: commits the bump locally, prints what it would
-                push and bundles the commit; dry_run_rehearsal then verifies
-                and packages it. Of what follows, only the summary runs
-            └─→ (live only) creates "build: release X.Y.Z" PR
-            └─→ (live only) ci.yml runs on PR (using RELEASE_PAT scope)
-            └─→ (live only) PR auto-merges to main
-    └─→ release.yml: wait_for_pr   (this and everything below: live only)
-            └─→ resolves the bump PR's merge commit -> RELEASE_SHA
+            └─→ checks out ship_sha, applies scripts/apply_version_bump.sh,
+                refreshes the lockfiles, commits B (parent = ship_sha)
+            └─→ dry run: prints what it would push and bundles B;
+                dry_run_rehearsal then verifies and packages it. Of what
+                follows, only the summary runs
+            └─→ (live only) pushes branch release/vX.Y.Z at B (deleting
+                an older release/vX.Y.Z first, so the push is a new branch)
+                    └─→ ci.yml runs its FULL suite on the push (RELEASE_PAT)
+    └─→ release.yml: wait_for_ci   (this and everything below: live only)
+            └─→ checks B = ship_sha + version files only, then waits for
+                ci.yml's push run on B to succeed with every required job
+                passed -> RELEASE_SHA = B
                 (everything below checks out that exact commit; see #5233)
     └─→ release.yml: verify_publishable
             └─→ cargo publish -p freenet --dry-run   (packaging check only —
                 nothing is uploaded here; see the section below)
     └─→ release.yml: create_release
+            └─→ refuses a same-version draft older than this run
             └─→ git tag -a vX.Y.Z; git push
                     └─→ tag push triggers cross-compile.yml
             └─→ gh release create --draft (release exists but draft)
@@ -523,7 +950,81 @@ gh workflow run release.yml
                                     └─→ Matrix message
                                     └─→ POST /announce/river to nova
                                             └─→ nova runs riverctl locally
+                            └─→ release-sync.yml fires (merge-back)
+                                    └─→ PR "build: sync main to X.Y.Z after
+                                        release" on release-sync/vX.Y.Z,
+                                        auto-merge through the queue
 ```
+
+The un-draft makes the release latest only when it is the highest published
+non-prerelease version; an older tag un-drafted during a recovery stays
+non-latest, so nodes are not pointed back at it. On a release event,
+release-announce.yml likewise skips a prerelease or a release older than one
+already published, while a manual `workflow_dispatch` always posts. Gate B
+(the self-update canary) is skipped for such a non-latest un-draft: nodes follow
+`/releases/latest`, so there is no transition to check.
+
+## Which tree runs what
+
+`release.yml` itself, and every script it runs, come from the ref you
+dispatch (normally `main`). Everything after the tag does not:
+`cross-compile.yml` runs on the tag push, and `release-announce.yml`,
+`gateway-update.yml` and `release-sync.yml` run on `release: published`, and
+GitHub runs all of them from the TAG's tree, which is `ship_sha` plus the
+version bump. The push CI on `release/vX` likewise runs `ci.yml` as it is at
+`ship_sha`. So a release ships with the cascade and the CI gate of its own
+`ship_sha`, and a fix to those workflows reaches a release only once
+`ship_sha` contains it. `validate` refuses a `ship_sha` that predates this flow
+for exactly that reason.
+
+### First release under this flow
+
+- `ship_sha` contains the release-tooling audit (#6361) and this flow (#6362);
+  `validate` refuses one that does not carry `release-sync.yml` and the
+  `release/v*` push trigger.
+- `RELEASE_PAT` is set and current. The release-branch push, the tag push and
+  the merge-back PR all need it; `release-sync.yml` refuses without it.
+- The `freenet:release` skill passes `ship_sha` (the soaked commit) to the
+  dispatch, and the soak-marker hook keys on that `ship_sha`, not on
+  `origin/main`. Both live outside this repo.
+- The previous release was cut with the PR flow, so its tag is on `main`;
+  `validate` then takes the tag's commit itself as the previous ship commit.
+  `main` already carries that version, so pick the next one.
+
+## Merge-back
+
+The release commit lives only on `release/vX.Y.Z` and its tag, so `main`'s
+version files do not change during a cut. `release-sync.yml` brings them up
+when the release is **published** (`release: published`, or
+`gh workflow run release-sync.yml --field version=X.Y.Z` by hand). It runs
+`scripts/release_sync.sh`, which:
+
+- does nothing when `main`'s `crates/core` version is already X.Y.Z or above
+  (a later release synced first);
+- otherwise regenerates the bump on the CURRENT `main` with the same
+  `scripts/apply_version_bump.sh` that `release.yml` uses (fdev's version is
+  read from the tag's tree), refreshes the lockfiles, and force-pushes branch
+  `release-sync/vX.Y.Z`. Regenerating rather than cherry-picking means it
+  cannot conflict, and a re-run simply rebuilds the branch on the `main` it
+  now sees;
+- opens `build: sync main to X.Y.Z after release` (or reuses the open one)
+  and enables auto-merge. The title must not start with `build: release`,
+  which ci.yml's merge-group tiering still treats as a release entry;
+- closes open `release-sync/v*` PRs for lower versions as superseded, and
+  does nothing (closing its own PR) when a sync PR for a HIGHER version is
+  already open. Syncs for different versions run in separate concurrency
+  groups, so a newer one is never cancelled while an older one runs; the
+  superseding pass runs again after the PR is opened, so of two overlapping
+  syncs the lower one ends up closed;
+- refuses, with an error, when `RELEASE_PAT` is not configured: a PR opened
+  with `GITHUB_TOKEN` would get no CI and could never merge.
+
+It fires on publish, not on the tag, so a cut blocked at Gate A never moves
+`main` to a version that did not ship. Until the sync PR merges, `main`'s
+`Cargo.toml` says the previous version. That is expected; the pre-flight and
+fdev selection above account for it. Tags are no longer on `main`'s
+first-parent history (`git log main` shows no `vX.Y.Z` decorations; `git log
+vX.Y.Z` works), and nothing in the repo uses `git describe`.
 
 ## How to monitor
 
@@ -533,9 +1034,11 @@ gh workflow run release.yml
   show up here in rough chronological order.
 - **Gateway versions**:
   - `curl https://nova.locut.us/release-agent/version`
-- **Bump PR**:
-  `gh pr list --repo freenet/freenet-core --search "build: release"` —
-  there should be exactly one open per release, gone within a few minutes.
+- **Release-branch CI**:
+  `gh run list --repo freenet/freenet-core --workflow ci.yml --branch release/vX.Y.Z`.
+- **Merge-back PR** (after publish):
+  `gh pr list --repo freenet/freenet-core --search "build: sync main to"` —
+  normally one per release, merged within the queue's usual time.
 - **crates.io propagation**:
   <https://crates.io/crates/freenet> and <https://crates.io/crates/fdev>.
 
@@ -544,18 +1047,48 @@ gh workflow run release.yml
 The workflow's failure annotations point to the broken step. The most common
 failure modes seen so far:
 
-### `wait_for_pr` timed out
+### `wait_for_ci` failed
 
-The bump PR is stuck in CI or the merge queue. Open the PR (linked from the
-release.yml run), unblock it (push a fix to the branch if needed), let it
-merge, then **re-run only the failed jobs** in the release.yml workflow:
+Nothing has been tagged and `main` is untouched. The annotation says which:
 
-```bash
-gh run rerun --failed <RUN_ID> --repo freenet/freenet-core
-```
+- **ci.yml failed on the release commit.** The run is linked. A real failure
+  means the ship commit is not releasable: fix it on `main` through a normal
+  PR, soak the new commit, and dispatch again with the new `ship_sha` (the same
+  version is fine; the release branch is replaced). A failure you have
+  shown is not caused by the commit (a runner outage) can be re-run in the
+  ci.yml run, then `gh run rerun --failed <RELEASE_RUN_ID>` re-runs
+  `wait_for_ci`, which picks up the newest run on B.
+- **No CI run appeared.** The push was made without RELEASE_PAT, or ci.yml no
+  longer triggers on `release/v*`. Fix that, then re-dispatch.
+- **A required job did not pass although the run succeeded.** A ci.yml `if:`
+  skipped part of the release gate. That is a ci.yml bug; do not tag around
+  it. `scripts/wait_for_release_ci_test.sh` should have caught it.
+- **The release commit is not ship_sha + version files.** Something other
+  than `update_versions` moved `release/vX.Y.Z`. Find out what before
+  re-dispatching.
+- **Timeout** (75 min). Check the ci.yml run; re-run the failed job once it
+  concludes.
 
-The re-run picks up where it left off — `wait_for_pr` will see the merged
-state and proceed to `verify_publishable`.
+### `Check sampled C code for instructions above baseline x86-64` failed
+
+Do not publish that build. It fails in one of two ways, and
+`scripts/check-x86-64-baseline.sh` explains both in its header:
+
+- **`uses instructions above baseline`:** the C compiler built for a newer CPU
+  than we support, as happened in 0.2.152, whose binaries crashed on every CPU
+  without AVX2. Check the job's `runs-on`, its `CFLAGS_*` variables and the
+  compiler in the log.
+- **`no symbol matches`:** a dependency update renamed or removed a sampled
+  function, or the release profile now strips symbols. Replace the name in
+  `DEFAULT_SENTINELS`.
+
+To stop a bad build that has already been published from reaching more nodes,
+mark the previous release as latest with `gh release edit <tag> --latest`.
+Without `--force`, nodes and gateways only move to a strictly newer version, so
+this does not downgrade anyone. It does not change the Docker `latest` tag. The
+next release takes the marker back automatically. While a bad build is demoted
+this way, do not re-run its `attach-to-release` job: that marks the highest
+version latest again.
 
 ### `verify_publishable` failed
 
@@ -658,7 +1191,15 @@ invisible to every test in the repo.
 
 ### `create_release` failed
 
-Most likely cause: tag push failed because git identity wasn't configured on
+**"Stale release vX.Y.Z"**: a release for this version, created before this
+run started, already exists: a draft left by an earlier cut. The tag step
+refuses before pushing, so cross-compile.yml has not started (the release
+branch's CI wait has already been spent; delete stale drafts before
+dispatching next time). Check crates.io
+(`scripts/RELEASE_RECOVERY.md`), delete the draft
+(`gh release delete vX.Y.Z --yes`), and re-run the job.
+
+Otherwise, the most likely cause: tag push failed because git identity wasn't configured on
 the runner. Fixed by [PR #4135] — if it recurs, check that the
 `Create and push tag` step still has `git config user.name` /
 `git config user.email`.
@@ -666,17 +1207,16 @@ the runner. Fixed by [PR #4135] — if it recurs, check that the
 To unblock manually:
 
 Tag the **release commit**, not `main`. The release is cut from one pinned
-commit — the version-bump PR's merge commit — and `main` may have moved past
-it since (that is #5233; tagging `main` reintroduces exactly the bug the
-pipeline now prevents). Resolve it the same way the workflow does:
+commit, the tip of `release/vX.Y.Z` that `wait_for_ci` passed, and `main` never
+contains it (that is #5233; tagging `main` reintroduces exactly the bug the
+pipeline now prevents). The run's `wait_for_ci` log names it:
 
 ```bash
-# The bump PR is the "build: release X.Y.Z" one; the run log also prints
-# "📌 Release pinned to <sha>".
-RELEASE_SHA=$(gh pr view <BUMP_PR> --repo freenet/freenet-core \
-  --json mergeCommit --jq '.mergeCommit.oid')
-
-# Sanity-check it really is the bump commit before tagging it.
+# "✅ ci.yml passed on <sha> with every required job" in wait_for_ci's log.
+RELEASE_SHA=<that sha>
+# It must still be the branch tip, and carry the version.
+git ls-remote origin refs/heads/release/vX.Y.Z
+git fetch origin "$RELEASE_SHA"
 git show "$RELEASE_SHA:crates/core/Cargo.toml" | grep '^version'
 
 git tag -a vX.Y.Z "$RELEASE_SHA" -m "Release vX.Y.Z"
@@ -733,9 +1273,14 @@ Recovery:
    --since "10 min ago"'`
 2. If the agent is fine but the service is down, restart it directly:
    `ssh ian@<host> 'sudo systemctl restart freenet-gateway'` (then confirm
-   `systemctl is-active freenet-gateway`). If the script itself failed, the
-   manual fix is `ssh ian@<host> 'sudo /usr/local/bin/gateway-auto-update.sh
-   --force'`.
+   `systemctl is-active freenet-gateway`). If the script itself failed, check
+   `sudo grep -E 'Release verification|Refusing to downgrade' /var/log/freenet-auto-update.log`
+   first: a "Release verification FAILED" line means the download did not
+   match the release's signed `SHA256SUMS.txt` (or the signature or manifest
+   was missing), and the gateway deliberately stayed on its old binary. Gateway
+   rollouts require a signed release; do not work around this, find out why
+   the release's signature or checksums are wrong. Otherwise the manual fix is
+   `ssh ian@<host> 'sudo /usr/local/bin/gateway-auto-update.sh --force'`.
 3. Re-run the gateway-update workflow against just the failed gateway:
    `gh workflow run gateway-update.yml --field version=X.Y.Z --field
    gateways=nova`.
@@ -772,15 +1317,26 @@ above: it refuses the connection outright, rather than deciding which message
 variants a peer can receive.
 
 `release.yml` ships the committed value unchanged, so raising it is its own
-reviewed PR, never a side effect of a release. (`scripts/release.sh` still
-rewrites it; see #5833.) `build.rs` requires an `X.Y.Z` value with the same
-major.minor as the package and no higher than the package version. The
-handshake carries only the patch component. A minor or major version bump
-therefore has to reset the floor in the same PR, or the build fails.
+reviewed PR, never a side effect of a release. `scripts/release.sh` also
+ships it unchanged and refuses `--min-compatible` (#5833). To raise it, change
+`min-compatible-version` in `crates/core/Cargo.toml` in a PR that goes through
+the checklist below; the next release from `main` ships it. `build.rs` requires
+an `X.Y.Z` value no higher than the package version. A floor in the same
+major.minor series is carried as a patch number (wire format 1). A floor in a different series (for example a
+1.0.0 build keeping floor 0.2.N) uses wire format 2 and is accepted only if
+its major is at most one below the package's, its minor is below 64, its
+patch is below 256, and it is at least `0.2.157` (`FORMAT_2_BRIDGE_MIN_FLOOR`,
+the first release that decodes wire format 2); `build.rs` fails the build
+otherwise. Releases before the version-floor bridge (0.2.156 and earlier)
+cannot read format 2: they reject such a peer and take the update path, so a
+cross-series floor only becomes safe once the bridge release is on the fleet.
 
-Raise it only to cut off versions that cannot rejoin by themselves, such as
-0.2.120 and 0.2.121, which cannot detect updates (#5221). Set it to the first
-release after the broken ones, and no higher.
+Raise it only when required by compatibility or network health: either to cut
+off versions that cannot rejoin by themselves (such as 0.2.120 and 0.2.121,
+which cannot detect updates, #5221) or to establish a protocol-bridge floor once
+the fleet has moved past it (such as 0.2.157, `FORMAT_2_BRIDGE_MIN_FLOOR`,
+required before shipping 1.0.0 with wire format 2). Set it to the lowest release
+that satisfies the requirement, and no higher.
 
 Before raising it:
 
@@ -795,24 +1351,33 @@ Before raising it:
 - **Expect a gradual effect.** Peers still on older releases keep accepting
   the refused versions until they update, so the refusal reaches the whole
   network only as the release spreads.
+- **Check what the raise switches on.** Verify whether raising the floor crosses
+  any floor-gated behavior switch. For example, crossing
+  `REPAIRED_INDICES_MIN_VERSION` (`0.2.151`) switches visited-peers lookups to
+  the repaired bloom indices (confirmed via `REPAIRED_CHECK_FLOOR_CONFIRMED =
+  true` when `min-compatible-version` was raised to `0.2.157`; enforced by
+  `visited_peers::tests::repaired_check_is_a_decision_not_a_side_effect`).
 
 ## Rollback
 
 The release-agent refuses downgrades by design (`X.Y.Z < installed` returns
-403). To recover from a botched release, cut a new patch with the fix:
-
-```bash
-gh workflow run release.yml --field version=X.Y.Z+1
-```
+403). To recover from a botched release, cut a new patch with the fix,
+through the `freenet:release` skill. Its preconditions still apply to a
+fix-forward release.
 
 For a serious regression that needs immediate rollback, the operator path
 is `ssh ian@<host> 'sudo gateway-auto-update.sh --force --target-version
-vX.Y.Z'` against the previous good version — the script accepts a downgrade
-when invoked directly, the agent doesn't.
+vX.Y.Z --allow-downgrade'` against the previous good version. The script
+refuses any downgrade without `--allow-downgrade` (even with `--force`, which
+only permits reinstalling the same version), and refuses that flag when sudo
+reports the caller as the release-agent account; the agent itself answers 403
+to a downgrade. The rolled-back release is still signature-checked.
 
 ## Skip mechanisms
 
-`scripts/release.sh` (the legacy local release script) honors two env vars:
+`scripts/release.sh` (the legacy local release script) now refuses a live
+cut, since its bump-PR flow no longer matches `release.yml`; only `--dry-run`
+runs. It honors two env vars:
 
 - `FREENET_RELEASE_SKIP_ANNOUNCEMENTS=1` — skip the local Matrix + River
   posts (the workflow handles them).
@@ -1050,8 +1615,12 @@ curl -sS -o /dev/null -w '%{http_code}\n' -A 'freenet-release-driver' \
 ```
 
 - **404 — the normal case after a Gate A block.** Nothing irreversible has
-  happened. Delete the tag and the draft, fix, and re-cut the SAME version on
-  the corrected commit.
+  happened. Delete the tag and the draft, fix on `main`, soak the fixed
+  commit, and dispatch `release.yml` again with the SAME version and the new
+  `ship_sha`. Nothing reached `main` (the merge-back fires only on publish), so
+  the pre-flight accepts it and `release/vX.Y.Z` is replaced with the new
+  release commit. `scripts/RELEASE_RECOVERY.md`, "Re-cutting the same
+  version", has the commands.
 - **200 — the version really is spent.** Only reachable if the publish step ran
   and something later failed. Do not re-tag it; cut the next patch instead, and
   note that `cargo binstall freenet` will 404 and the nightly
@@ -1079,7 +1648,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' -A 'freenet-release-driver' \
    (`crates/core/src/bin/commands/auto_update.rs`). Then, per the check above:
 
    - **crates absent (404, the normal case)** — delete the tag and the draft and
-     re-cut the SAME version on the corrected commit. Nothing was published, so
+     re-cut the SAME version: dispatch `release.yml` again with the corrected
+     commit as `ship_sha`. Nothing was published, so
      the version number is not spent, and burning one here would be conceding
      the loss this ordering exists to prevent.
    - **crates present (200)** — the version is spent; cut the next patch and
@@ -1232,10 +1802,13 @@ verification skill if you have it):
    published (not draft) with 14 assets.
 3. `curl https://nova.locut.us/release-agent/version` returns the new version,
    and `systemctl is-active freenet-gateway freenet-gateway-2` on nova reports
-   both units `active`. These are two separate checks: the first confirms the
-   binary was swapped, the second that BOTH gateway processes came back up —
-   the second gateway follows the first via `WantedBy=`, and a companion that
-   fails to start is the case `verify_service_active` now catches.
+   both units `active`. These are separate checks: the first confirms the
+   binary was swapped and the primary is up. The second gateway restarts about
+   10-12 minutes after the primary (`freenet-gateway-stagger.service`), so check
+   it after that: `systemctl show freenet-gateway-stagger -p Result` is
+   `success` and `readlink /proc/<gw2 MainPID>/exe` does not end in
+   `(deleted)`. If gw2 is stuck on the old binary, run
+   `sudo systemctl start freenet-gateway-stagger`; do not restart the primary.
 4. Matrix room shows the announcement.
 5. `sudo journalctl -u freenet-gateway --since "30 min ago"` on each
    gateway shows no errors.

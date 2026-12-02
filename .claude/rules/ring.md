@@ -49,15 +49,22 @@ WHEN accepting a new connection (should_accept):
      CONNECT path, not just should_accept. See connection_manager.rs.
      MINIMUM-DEGREE FLOOR: the whole lattice feature (this exception, the
      per-side acceptance clause, the route-to-self discovery probe, and the
-     topology.rs retention exemption) is GATED OFF when this peer's CONFIGURED
-     max_connections is below NN_LATTICE_MIN_MAX_CONNECTIONS (= 25 =
+     topology.rs retention exemption) is GATED OFF when the max_connections
+     this peer is built with is below NN_LATTICE_MIN_MAX_CONNECTIONS (= 25 =
      DEFAULT_MIN_CONNECTIONS). Two-tier routing needs enough long links left
      after the 2-slot base-lattice reserve; below the network's own
      minimum-degree target a node can't sustain the structure. The gate reads
-     CONFIGURED max (200 in production), NOT the live connection count, so
-     production peers are always active and the floor's real job is to keep the
-     sparse simulation suite (configs top out at max=16) at its pre-lattice
-     baseline — only the production-scale max=200 sim tests exercise the lattice.
+     the built max (NetworkApiConfig::connection_limit().max: 64 by default
+     for regular peers, 200 for gateways, lowered to the QUIC connection cap
+     while the node may carry QUIC data, but never below
+     min-number-of-connections), NOT the live connection count. On defaults
+     that is at least 25, so production peers are active. The exception: an
+     operator who set min-number-of-connections below 25 on a host under about
+     530 MiB (QUIC cap 24) runs below the floor with data on, and the lattice
+     turns itself off there. Otherwise the floor's job is to keep the sparse
+     simulation suite (configs top out at max=16) at its pre-lattice baseline;
+     production-scale sim tests (max=64 or gateway max=200) exercise the
+     lattice.
      The single activation gate is nn_lattice_active_for(max_connections) /
      ConnectionManager::nn_lattice_active(); the test-only override that flips
      the stock/fix validation arm also force-activates below the floor (so the
@@ -461,8 +468,9 @@ WHEN exchanging peer lists in sync protocols (e.g., interest sync):
   → Stale peer entries cause operations to be sent to dead nodes
 
 WHEN summarizing contracts in the InterestSync heartbeat handlers
-(handle_interest_sync_message: Interests / Summaries / SummaryDigests /
-SummaryRequest / ChangeInterests):
+(handle_interest_sync_message: Interests / InterestsDigest / InterestsRequest /
+Summaries / SummaryDigests / SummaryRequest / ChangeInterests, including the
+shared handle_peer_interests_hashes helper):
   → ONLY call get_contract_summary for contracts we host OR actively serve
     AND for which we actually hold state:
     (is_hosting_contract || contract_in_use) && contract_state_present — go
@@ -484,6 +492,14 @@ SummaryRequest / ChangeInterests):
     state store so an evicted-but-on-disk contract (state present, not in the
     hosting cache, still in_use) keeps summarizing — keying on is_hosting_contract
     there would wrongly drop it.
+  → #5212: `summary_if_hosted_or_in_use` returns a three-way
+    `SummaryProbeOutcome` (`NotHeld` / `Available` / `ShedOrFailed`). Reply
+    producers (`Interests`, `InterestsDigest`, `SummaryRequest`,
+    `ChangeInterests`) MUST match exhaustively and omit `ShedOrFailed` entries
+    rather than shipping `None` (which clears good cached summaries at
+    neighbors), while still charging the `#5338` summarize budget and passing
+    covered window positions to `record_summary_cursor`. Never call
+    `into_local_summary()` in a reply producer.
   → #4612 (root fix for the phantoms the #4610 gate only filters): the 30s
     recovery loop reconciles the downstream-driven in-use set against the
     state store (HostingManager::reconcile_phantom_in_use). A contract in_use

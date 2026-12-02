@@ -394,8 +394,12 @@ impl RequestRouter {
                 // No existing operation - create new transaction atomically
                 let new_tx = self.create_transaction_for_request(&request);
 
-                // Insert the resource -> transaction mapping
-                entry.insert(new_tx);
+                // Keep the `resource_to_transaction` shard write lock held while
+                // inserting the reverse mapping and waiters list, matching
+                // `Entry::Occupied`'s lock order and closing the TOCTOU window
+                // where a racing caller could observe `new_tx` before
+                // `transaction_to_resource` is populated and treat it as completed.
+                let _entry_guard = entry.insert(new_tx);
 
                 // Insert reverse mapping for O(1) cleanup
                 self.state
@@ -406,6 +410,8 @@ impl RequestRouter {
                 self.state
                     .transaction_waiters
                     .insert(new_tx, vec![(client_id, request_id)]);
+
+                drop(_entry_guard);
 
                 info!(
                     transaction = %new_tx,
@@ -447,10 +453,23 @@ impl RequestRouter {
     /// This method is idempotent - calling it multiple times for the same transaction
     /// is safe and has no effect after the first call.
     pub fn complete_operation(&self, tx: Transaction) {
-        // Use reverse mapping for O(1) lookup instead of O(n) iteration
-        if let Some((_, resource)) = self.state.transaction_to_resource.remove(&tx) {
-            // Remove the resource -> transaction mapping
-            self.state.resource_to_transaction.remove(&resource);
+        // Look up the resource via the reverse map first, then remove the
+        // forward mapping conditionally (`remove_if`) BEFORE deleting the
+        // reverse entry. Using `remove_if(..., *current_tx == tx)` ensures a
+        // delayed completion of an older transaction can never clobber a newer
+        // transaction's entry for the same resource, and removing the forward
+        // entry first closes the TOCTOU window with concurrent `route_request`.
+        let resource = self
+            .state
+            .transaction_to_resource
+            .get(&tx)
+            .map(|r| r.value().clone());
+
+        if let Some(resource) = resource {
+            self.state
+                .resource_to_transaction
+                .remove_if(&resource, |_, current_tx| *current_tx == tx);
+            self.state.transaction_to_resource.remove(&tx);
 
             debug!(
                 transaction = %tx,
@@ -1271,5 +1290,91 @@ mod tests {
             *router.state.resource_to_transaction.get(&resource).unwrap(),
             tx2
         );
+    }
+
+    /// Completing an older transaction whose `resource_to_transaction` slot was
+    /// already overwritten by a newer transaction must NOT clobber the newer
+    /// transaction's mapping.
+    #[tokio::test]
+    async fn complete_operation_does_not_clobber_newer_transaction_for_same_resource() {
+        let router = RequestRouter::new();
+        let instance_id = create_test_instance_id();
+
+        let (tx1, started1) = router
+            .route_request(DeduplicatedRequest::Get {
+                key: instance_id,
+                return_contract_code: true,
+                subscribe: false,
+                blocking_subscribe: false,
+                client_id: ClientId::next(),
+                request_id: RequestId::new(),
+            })
+            .await
+            .unwrap();
+        assert!(started1);
+
+        let resource = RequestResource::Get {
+            key: instance_id,
+            return_contract_code: true,
+            subscribe: false,
+        };
+
+        // Suppose a newer tx2 now owns `resource` in resource_to_transaction
+        // while tx1's reverse entry is still present when complete_operation(tx1)
+        // runs (for example, a racing replacement).
+        let tx2 = Transaction::new::<crate::operations::get::GetMsg>();
+        let client2 = ClientId::next();
+        let req2 = RequestId::new();
+        router
+            .state
+            .resource_to_transaction
+            .insert(resource.clone(), tx2);
+        router
+            .state
+            .transaction_to_resource
+            .insert(tx2, resource.clone());
+        router
+            .state
+            .transaction_waiters
+            .insert(tx2, vec![(client2, req2)]);
+
+        router.complete_operation(tx1);
+
+        assert_eq!(
+            router
+                .state
+                .resource_to_transaction
+                .get(&resource)
+                .map(|r| *r),
+            Some(tx2),
+            "complete_operation(tx1) must not remove newer tx2 from resource_to_transaction"
+        );
+        assert!(
+            !router.state.transaction_to_resource.contains_key(&tx1),
+            "tx1 reverse entry must still be cleaned up"
+        );
+        assert!(
+            !router.state.transaction_waiters.contains_key(&tx1),
+            "tx1 waiters entry must be cleaned up"
+        );
+        assert!(
+            router.state.transaction_to_resource.contains_key(&tx2),
+            "tx2 reverse entry must remain intact"
+        );
+        assert_eq!(
+            router
+                .state
+                .transaction_waiters
+                .get(&tx2)
+                .map(|w| w.clone()),
+            Some(vec![(client2, req2)]),
+            "tx2 waiters must remain intact"
+        );
+
+        // Completing tx2 removes the mapping cleanly.
+        router.complete_operation(tx2);
+        assert!(router.state.resource_to_transaction.is_empty());
+        assert!(router.state.transaction_to_resource.is_empty());
+        assert!(router.state.transaction_waiters.is_empty());
     }
 }

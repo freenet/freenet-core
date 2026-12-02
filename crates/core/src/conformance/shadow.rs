@@ -1,5 +1,9 @@
 //! Shadow mode: the peer checks contracts it has sampled, and records what it
-//! *would* remove.
+//! finds.
+//!
+//! The results are diagnostics recorded locally. Nodes do not remove contracts for
+//! breaking a merge law (see `policy`'s module docs and
+//! <https://github.com/freenet/freenet-core/issues/5906#issuecomment-6677346389>).
 //!
 //! Everything else in this module tree is reachable only from `fdev` and from tests.
 //! `decide` has been fully specified and tested since #5344 and has never once been
@@ -11,11 +15,11 @@
 //!
 //! # What this deliberately does NOT do
 //!
-//! No removal, in any configuration reachable from here. No evidence propagation, no
-//! author diagnostics, no network traffic of any kind. Those are the RFC's Phase 4;
-//! this is Phase 3, "single/live peer shadow validation", whose whole job is to prove
-//! that focus selection, sampling and local discovery behave on a real peer before
-//! anything is shipped fleet-wide.
+//! No action on any contract. No evidence propagation, no author diagnostics, no
+//! network traffic of any kind. Under the RFC's numbering those were Phase 4 and
+//! this was Phase 3, "single/live peer shadow validation", whose job was to prove
+//! that focus selection, sampling and local discovery behave on a real peer. This
+//! loop is a local diagnostic and nothing further is planned on top of it.
 //!
 //! It also generates no synchronization traffic to manufacture samples. It reads what
 //! capture has already observed from ordinary traffic, which is the RFC's explicit
@@ -44,9 +48,9 @@ use super::activity::MergeActivity;
 use super::bundle::ReplayBundle;
 use super::capture::RecordOutcome;
 use super::focus::{FocusSelector, FocusSlot};
-use super::generator::{GeneratorConfig, generate_cases};
-use super::policy::{ConformanceAction, EnforcementMode, decide};
-use super::property::{ConformanceProperty, PropertyOutcome};
+use super::generator::{GeneratedCases, GeneratorConfig, generate_cases_counted};
+use super::policy::{ConformanceAction, EnforcementMode, FindingClass, decide, finding_class};
+use super::property::{ConformanceProperty, PropertyOutcome, Severity};
 use super::runtime_oracle::RuntimeOracle;
 use super::verifier::verify_case;
 
@@ -95,7 +99,9 @@ const MAX_CASES_PER_PROBE: usize = 64;
 /// each WASM call traps at the runtime's epoch deadline (`max_execution_seconds`,
 /// 5s by default), and a reconciliation case drives up to `MAX_RECONCILIATION_ROUNDS`
 /// rounds of them, so a deliberately-slow contract can hold one case for far longer
-/// than ten seconds. It cannot run unbounded.
+/// than ten seconds. It cannot run unbounded. A commutativity case whose merge the
+/// contract refuses is the other long case: the refusal exchange (#5725) adds up to
+/// `MAX_REFUSAL_EXCHANGE_ROUNDS` rounds of at most ten contract calls each.
 ///
 /// Two reasons this is left as it is rather than tightened. The probe runs on a
 /// blocking thread, so an overshoot costs CPU rather than event-loop latency, which is
@@ -133,46 +139,35 @@ pub struct ShadowReport {
     pub cases: usize,
     /// Outcomes that reached no verdict.
     pub inconclusive: usize,
-    /// Violations that would have caused a removal, had enforcement been on. The
-    /// number the RFC's Phase 5 gate is judged on.
+    /// Findings of [`FindingClass::Persistent`] (`policy::finding_class`): on its
+    /// own, each shows a contract that does not converge or is not deterministic.
+    /// Logged as `persistent`; it was logged as `would_remove` before the removal
+    /// plan's code was deleted, and the two are the same series.
     ///
-    /// Read it together with `would_remove_settled`. Since #5462 this total includes
-    /// contracts that DO converge — a canonicalizing contract breaks idempotence by
-    /// rewriting a non-canonical stored state once, and is reported honestly rather
-    /// than suppressed. Comparing this number across that change, or against a
-    /// future where the PUT install path canonicalizes, compares different
-    /// populations.
-    pub would_remove: usize,
-    /// The subset of `would_remove` whose finding says the state SETTLED.
+    /// A report-only finding is counted in `reported` instead, so findings anyone
+    /// can produce on demand cannot move this number.
+    /// That includes a `state_idempotence` finding whose state settled after a
+    /// rewrite: before the report-only class this total included that converging
+    /// class, so comparing it across that change compares different populations.
     ///
-    /// Carried as its own counter because `would_remove` is a bare `usize` with
-    /// nowhere to record that a finding is benign, and this is the number Phase 5
-    /// is judged on. Leaving the distinction out would pre-filter the corpus by
-    /// omission — the same move as the fixpoint gate #5462 removed, one layer up:
-    /// the population would look uniformly removal-worthy when a large and
-    /// knowable part of it is waiting on an install-path fix instead.
+    /// `Indeterminate` idempotence findings are still in it. That is the
+    /// conservative default (an unknown class must not be counted benign), and
+    /// `Indeterminate` is adversarially reachable (see its rustdoc), so this total
+    /// can still include findings that a proof of non-settling would clear.
+    pub persistent: usize,
+    /// Findings of [`FindingClass::ReportOnly`]: diagnostics, and report-only
+    /// violations.
     ///
-    /// Deliberately additive rather than subtracted from `would_remove`: the
-    /// finding IS removal-eligible, and netting it off would be the severity fork
-    /// the #5462 decision rejected, hidden in a metric.
-    ///
-    /// Read it as a CASE count, not a contract count, and do not read the ratio
-    /// against `would_remove` as "the benign fraction of contracts". Idempotence
-    /// draws a fixed handful of cases per probe while a contract breaking several
-    /// properties feeds the total from each, so the multiplier is not equal across
-    /// the two populations and the ratio systematically misstates the fraction. It
-    /// tells you the class is present and roughly how loud, which is what it is
-    /// for.
-    ///
-    /// `Indeterminate` findings are in `would_remove` and in NEITHER subset. That
-    /// is the conservative default — an unknown class must not be counted benign —
-    /// but it means a residual exists that this pair of numbers cannot show, and
-    /// `Indeterminate` is adversarially reachable (see its rustdoc), so a nonzero
-    /// gap between the total and the sum of what you can classify is itself worth
-    /// looking at.
-    pub would_remove_settled: usize,
-    /// Diagnostic-severity findings, which never propose removal in any mode.
+    /// The population changed with the report-only class. Before it, this counted
+    /// diagnostics only; it now also holds every report-only `Violation`,
+    /// including the settled idempotence class that used to be counted in
+    /// `would_remove` (this series' former name). `report_only_violations` is that
+    /// second part on its own, so `reported - report_only_violations` is the old
+    /// series.
     pub reported: usize,
+    /// The subset of `reported` that are `Severity::Violation`s of the report-only
+    /// class: real law breaks that are not counted as persistent.
+    pub report_only_violations: usize,
     /// Probes cut short by [`PROBE_TIME_BUDGET`].
     pub timed_out: usize,
     /// Focus contracts that reached a verdict: at least one case came back `Holds` or
@@ -186,11 +181,77 @@ pub struct ShadowReport {
     pub judged: Vec<JudgedContract>,
     /// Focus contracts we formed NO opinion about: skipped before probing (no code, no
     /// samples), a probe whose blocking task died or whose time budget was exhausted
-    /// before any case ran, or a probe that ran cases but every one came back
-    /// `Inconclusive`. Complements `judged` over the focus set — every focus contract
-    /// lands in exactly one of the two, which is what makes them checkable against
-    /// each other.
+    /// before any case ran, a probe whose every case was over the size limit, or a
+    /// probe that ran cases but every one came back `Inconclusive`.
+    /// Complements `judged` over the focus set — every focus contract lands in exactly
+    /// one of the two, which is what makes them checkable against each other.
     pub without_verdict: usize,
+    /// Cases this tick's probes left out, summed over them. A law that held did so on
+    /// the cases that ran, so these say how much that claim leaves out.
+    pub skips: ProbeSkips,
+    /// Probes that ran nothing because every case was over the size limit, with none
+    /// left unsampled or cut by the budget. Also counted in `without_verdict`; this
+    /// says why. A probe that ran nothing for a mix of reasons is not counted here.
+    pub probed_all_oversized: usize,
+    /// Observations the SAMPLER refused for exceeding its per-state ceiling, summed
+    /// over the contracts probed this tick. Each contract's figure is a running count
+    /// since capture began, so this is a standing total and not a per-tick rate, and a
+    /// contract probed on two ticks contributes to both. These states never reach the
+    /// generator, so a law that held on the survivors says nothing about them and
+    /// [`Self::skips`] cannot count them. Also covers a contract whose states were all
+    /// refused (no samples, so `skipped_no_samples`).
+    pub refused_too_large: u64,
+}
+
+/// One contract's share of a tick: its bundle, plus the count of observations the
+/// sampler refused as too large, which the bundle does not carry.
+pub(crate) type ProbeWork = (ContractInstanceId, ReplayBundle, u64);
+
+/// Whether the size limit is the whole reason a probe ran nothing: no case was
+/// produced, some were over the limit, and none were left unsampled or cut by the
+/// budget. Otherwise "every case was over the size limit" would be untrue.
+fn ran_nothing_but_oversized(no_cases: bool, skips: ProbeSkips) -> bool {
+    no_cases && skips.oversized > 0 && skips.not_sampled == 0 && skips.budget_cut == 0
+}
+
+/// The cases one probe's generator left out, taken from the generator's own counts
+/// rather than worked out from what ran. Reporting only: nothing here affects which
+/// cases run or what is decided about them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeSkips {
+    /// Over `max_case_bytes`. See [`GeneratedCases::oversized`] for what this means
+    /// for associativity. With the default sampler ceilings no case can reach the
+    /// limit, so this is non-zero only when `FREENET_CONFORMANCE_CAPTURE_MAX_BYTES`
+    /// raises them.
+    pub oversized: usize,
+    /// Within the size limit, but past [`MAX_CASES_PER_PROBE`].
+    pub budget_cut: usize,
+    /// Never offered: left out by the state or transition sample, or by the
+    /// associativity cap. See [`GeneratedCases::not_sampled`].
+    pub not_sampled: usize,
+}
+
+impl ProbeSkips {
+    fn of(generated: &GeneratedCases) -> Self {
+        Self {
+            oversized: generated.oversized_total(),
+            budget_cut: generated.budget_cut_total(),
+            not_sampled: generated.not_sampled_total(),
+        }
+    }
+
+    /// Add `other`, saturating: these accumulate over a contract's residency in the
+    /// checked window, and `not_sampled` is large on a big corpus.
+    pub(crate) fn accumulate(&mut self, other: ProbeSkips) {
+        self.oversized = self.oversized.saturating_add(other.oversized);
+        self.budget_cut = self.budget_cut.saturating_add(other.budget_cut);
+        self.not_sampled = self.not_sampled.saturating_add(other.not_sampled);
+    }
+
+    /// Whether anything was left out.
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
 }
 
 /// Fold the focus contracts that had no samples yet into a tick's counts.
@@ -233,6 +294,11 @@ pub struct JudgedContract {
     pub verdicts: usize,
     /// Cases that came back `Inconclusive` for this contract this tick.
     pub inconclusive: usize,
+    /// Cases this contract's probe left out this tick.
+    pub skips: ProbeSkips,
+    /// Observations the sampler has refused for this contract as too large, since
+    /// capture began. See [`ShadowReport::refused_too_large`].
+    pub refused_too_large: u64,
 }
 
 impl ShadowReport {
@@ -593,11 +659,11 @@ pub struct ShadowRunner {
     ticks: u32,
     /// Capture directory, so a rotation can persist the new epoch beside the salt.
     dir: PathBuf,
-    /// `(contract, property)` pairs already logged this epoch, so a contract that
-    /// fails the same law in forty cases produces one line rather than forty. Cleared
-    /// on rotation, which is also what makes the log a per-epoch summary rather than
-    /// an ever-growing set.
-    logged: HashSet<(ContractInstanceId, ConformanceProperty)>,
+    /// `(contract, property)` pairs already logged this epoch, and the most serious
+    /// finding logged for each, so a contract that fails the same law in forty
+    /// cases produces one line rather than forty. Cleared on rotation, which is also
+    /// what makes the log a per-epoch summary rather than an ever-growing set.
+    logged: HashMap<(ContractInstanceId, ConformanceProperty), LoggedSeverity>,
     /// State-changing merges observed per contract, decayed once per period and
     /// read CURRENT at every draw (#5913, #5914 review D1).
     ///
@@ -654,7 +720,7 @@ impl ShadowRunner {
             selector: FocusSelector::resuming_at(salt, MAX_FOCUS_CONTRACTS, epoch),
             ticks,
             dir: dir.to_path_buf(),
-            logged: HashSet::new(),
+            logged: HashMap::new(),
             activity: MergeActivity::new(super::activity::MAX_TRACKED_ACTIVITY, salt),
             period,
             period_complete,
@@ -935,7 +1001,7 @@ impl ShadowRunner {
         &self,
         focus: &FocusTick,
         samplers: &HashMap<ContractInstanceId, super::capture::TrackedContract>,
-    ) -> (Vec<(ContractInstanceId, ReplayBundle)>, usize) {
+    ) -> (Vec<ProbeWork>, usize) {
         if self.mode == EnforcementMode::Disabled {
             return (Vec::new(), 0);
         }
@@ -944,7 +1010,11 @@ impl ShadowRunner {
             .iter()
             .filter_map(|instance| {
                 let tracked = samplers.get(instance)?;
-                Some((*instance, super::capture::bundle_for(*instance, tracked)))
+                Some((
+                    *instance,
+                    super::capture::bundle_for(*instance, tracked),
+                    tracked.refused_too_large,
+                ))
             })
             .collect();
         let awaiting_samples = focus.selected.len().saturating_sub(work.len());
@@ -962,23 +1032,66 @@ impl ShadowRunner {
     /// not need `&mut self` to do its work.
     pub(crate) fn record(&mut self, findings: &[Finding]) {
         for finding in findings {
-            // One line per (contract, property) per epoch: a contract that fails the
-            // same law in forty cases is one finding reported forty times, and a log
-            // that says so forty times is harder to read, not more informative.
-            if !self
-                .logged
-                .insert((finding.contract, finding.violation.property))
-            {
+            if !self.should_log(finding) {
                 continue;
             }
             tracing::info!(
                 contract = %finding.contract,
                 property = ?finding.violation.property,
                 epoch = self.selector.epoch(),
-                would_remove = finding.would_remove,
+                persistent = finding.persistent,
                 detail = %finding.violation.detail,
                 "conformance shadow finding"
             );
+        }
+    }
+
+    /// Whether `finding` gets a log line, recording it if so.
+    ///
+    /// One line per (contract, property) per epoch: a contract that fails the same
+    /// law in forty cases is one finding reported forty times, and a log that says
+    /// so forty times is harder to read, not more informative. The exception is a
+    /// MORE serious finding for a key already logged. A `state_idempotence` finding
+    /// that settled (report-only) and one that did not (persistent) share a
+    /// key, so keeping only the first arrival would log `persistent=false` for a
+    /// contract the tick's `persistent` count includes. Same rule as
+    /// `status::CheckedContract::note_finding`.
+    fn should_log(&mut self, finding: &Finding) -> bool {
+        let seen = LoggedSeverity::of(finding);
+        match self
+            .logged
+            .entry((finding.contract, finding.violation.property))
+        {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(seen);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if seen > *slot.get() {
+                    slot.insert(seen);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// How serious a logged finding was, ordered so a larger value is the one a reader
+/// most needs to see: a persistent finding outranks a report-only one, then the settling
+/// class orders findings with the same decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LoggedSeverity {
+    persistent: bool,
+    settling_rank: u8,
+}
+
+impl LoggedSeverity {
+    fn of(finding: &Finding) -> Self {
+        Self {
+            persistent: finding.persistent,
+            settling_rank: super::status::settling_rank(finding.violation.settling),
         }
     }
 }
@@ -988,7 +1101,7 @@ impl ShadowRunner {
 pub(crate) struct Finding {
     pub contract: ContractInstanceId,
     pub violation: super::property::Violation,
-    pub would_remove: bool,
+    pub persistent: bool,
 }
 
 /// Run one probe over bundles already copied out of the sampler.
@@ -998,7 +1111,7 @@ pub(crate) struct Finding {
 /// which is also what makes it structurally impossible for a probe to change what the
 /// peer would have captured.
 pub(crate) async fn probe(
-    work: Vec<(ContractInstanceId, ReplayBundle)>,
+    work: Vec<ProbeWork>,
     store: Option<PathBuf>,
     mode: EnforcementMode,
 ) -> (ShadowReport, Vec<Finding>) {
@@ -1013,7 +1126,7 @@ pub(crate) async fn probe(
 /// seconds. Injecting it lets a test prove the check fires and stops the probe,
 /// which is the part that can regress; the constant itself is a tuning choice.
 pub(crate) async fn probe_with_budget(
-    work: Vec<(ContractInstanceId, ReplayBundle)>,
+    work: Vec<ProbeWork>,
     store: Option<PathBuf>,
     mode: EnforcementMode,
     budget: Duration,
@@ -1024,6 +1137,12 @@ pub(crate) async fn probe_with_budget(
     };
     let mut findings = Vec::new();
 
+    // Counted before any early return, so a probe that cannot start (no store) and a
+    // contract whose every state was refused (an empty bundle, no cases) still count.
+    report.refused_too_large = work
+        .iter()
+        .fold(0u64, |total, (_, _, n)| total.saturating_add(*n));
+
     let Some(store) = store else {
         // No store means no code, and no code means no question was asked. Recorded as
         // a skip rather than returned as an empty report, which would read as a clean
@@ -1033,10 +1152,11 @@ pub(crate) async fn probe_with_budget(
         return (report, findings);
     };
 
-    for (instance, bundle) in work {
+    for (instance, bundle, refused_too_large) in work {
         probe_one(
             &instance,
             &bundle,
+            refused_too_large,
             &store,
             mode,
             budget,
@@ -1048,27 +1168,11 @@ pub(crate) async fn probe_with_budget(
     (report, findings)
 }
 
-/// Count a removal-proposing decision, and whether its finding is the class that
-/// converges.
-///
-/// One function for BOTH `WouldRemove` and `Remove` deliberately. The comment
-/// between those two arms says they are handled together precisely so shadow and
-/// enforcement cannot drift — counting the settled subset in only one of them
-/// would have introduced that drift while the comment claimed otherwise.
-fn count_would_remove(report: &mut ShadowReport, violation: &super::property::Violation) {
-    report.would_remove += 1;
-    if matches!(
-        violation.settling,
-        Some(crate::conformance::IdempotenceSettling::SettledAfter(_))
-    ) {
-        report.would_remove_settled += 1;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn probe_one(
     instance: &ContractInstanceId,
     bundle: &ReplayBundle,
+    refused_too_large: u64,
     store: &Path,
     mode: EnforcementMode,
     budget: Duration,
@@ -1121,7 +1225,18 @@ async fn probe_one(
         max_cases: MAX_CASES_PER_PROBE,
         ..Default::default()
     };
-    let cases = generate_cases(&corpus, &config);
+    let generated = generate_cases_counted(&corpus, &config);
+    // Counted here, from the generator's own counts, for reporting only: the cases are
+    // exactly what the uncounted form returned. Without this a law held on the cases
+    // that ran reads the same as one with nothing left out (#6044).
+    let skips = ProbeSkips::of(&generated);
+    report.skips.accumulate(skips);
+    // Only when the size limit is the whole reason nothing ran: a probe that also had
+    // cases left unsampled or cut by the budget did not have "every case" over the limit.
+    if ran_nothing_but_oversized(generated.cases.is_empty(), skips) {
+        report.probed_all_oversized += 1;
+    }
+    let cases = generated.cases;
     report.probed += 1;
 
     // The WASM runs here, on a blocking thread.
@@ -1196,41 +1311,46 @@ async fn probe_one(
             contract: instance_copy,
             verdicts: outcome.cases.saturating_sub(outcome.inconclusive),
             inconclusive: outcome.inconclusive,
+            skips,
+            refused_too_large,
         });
     } else {
         report.without_verdict += 1;
     }
 
-    for action in outcome.decisions {
+    tally_decisions(report, findings, instance_copy, outcome.decisions);
+}
+
+/// Fold one probe's decisions into the tick's counters and findings.
+///
+/// Split out of [`probe_one`] so the mapping from [`ConformanceAction`] to counters
+/// can be tested without running WASM: it is where a report-only finding has to land
+/// in `reported` rather than `persistent`.
+fn tally_decisions(
+    report: &mut ShadowReport,
+    findings: &mut Vec<Finding>,
+    contract: ContractInstanceId,
+    decisions: Vec<ConformanceAction>,
+) {
+    for action in decisions {
         match action {
             ConformanceAction::Nothing => {}
             ConformanceAction::Report(violation) => {
-                report.reported += 1;
+                let persistent = finding_class(&violation) == FindingClass::Persistent;
+                if persistent {
+                    report.persistent += 1;
+                } else {
+                    report.reported += 1;
+                    // Severity from the property, not from the `Violation`'s own
+                    // field, as `PropertyOutcome::is_enforceable_violation` reads it.
+                    if violation.property.severity() == Severity::Violation {
+                        report.report_only_violations += 1;
+                    }
+                }
                 findings.push(Finding {
-                    contract: instance_copy,
+                    contract,
                     violation,
-                    would_remove: false,
-                });
-            }
-            ConformanceAction::WouldRemove(violation) => {
-                count_would_remove(report, &violation);
-                findings.push(Finding {
-                    contract: instance_copy,
-                    violation,
-                    would_remove: true,
-                });
-            }
-            // Unreachable while nothing constructs `EnforcementMode::Enforce`, and
-            // deliberately still handled: the point of routing shadow through the same
-            // `decide` enforcement will use is that the two cannot drift. Counting a
-            // removal as a would-remove keeps this honest if a future caller reaches
-            // it before the removal path exists.
-            ConformanceAction::Remove(violation) => {
-                count_would_remove(report, &violation);
-                findings.push(Finding {
-                    contract: instance_copy,
-                    violation,
-                    would_remove: true,
+                    persistent,
                 });
             }
         }
@@ -1491,7 +1611,7 @@ pub(crate) async fn probe_fixture_contract(
 
     use crate::conformance::capture::{Observation, SamplingScope, TrackedContract, record};
 
-    let wasm = crate::wasm_runtime::tests::get_test_module("test_contract_conformance")?;
+    let wasm = crate::wasm_runtime::tests::get_test_module_release("test_contract_conformance")?;
     let code_hash = *blake3::hash(&wasm).as_bytes();
     let store_dir = crate::util::tests::get_temp_dir();
     std::fs::create_dir_all(store_dir.path())?;
@@ -1562,134 +1682,200 @@ pub(crate) async fn probe_fixture_contract(
 mod settled_counter_tests {
     use super::*;
     use crate::conformance::{
-        ConformanceProperty, IdempotenceSettling, OutputDigest, Severity, Violation,
+        ConformanceProperty, IdempotenceSettling, OutputDigest, PropertyOutcome, Violation, decide,
     };
 
-    fn violation_with(settling: Option<IdempotenceSettling>) -> Violation {
-        Violation {
-            property: ConformanceProperty::StateIdempotence,
-            severity: Severity::Violation,
+    fn violation_of(
+        property: ConformanceProperty,
+        settling: Option<IdempotenceSettling>,
+    ) -> PropertyOutcome {
+        PropertyOutcome::Violated(Violation {
+            property,
+            severity: property.severity(),
             left: OutputDigest::of(&[1u8]),
             right: OutputDigest::of(&[2u8]),
             detail: "test".to_string(),
             settling,
-        }
+        })
     }
 
-    /// The settled subset is counted, and is ADDITIVE rather than netted off.
-    ///
-    /// `would_remove` is documented as the number Phase 5 is judged on, and since
-    /// #5462 it includes contracts that converge. Subtracting the settled ones
-    /// would be the severity fork the decision rejected, hidden in a metric; the
-    /// finding really is removal-eligible. So the total must stay whole and the
-    /// subset must be reported beside it.
-    #[test]
-    fn settled_findings_are_counted_beside_the_total_not_deducted_from_it() {
+    /// A violation of `property` whose carried severity field says `severity`.
+    fn forged(property: ConformanceProperty, severity: Severity) -> PropertyOutcome {
+        let PropertyOutcome::Violated(violation) = violation_of(property, None) else {
+            unreachable!("violation_of builds a violation")
+        };
+        PropertyOutcome::Violated(Violation {
+            severity,
+            ..violation
+        })
+    }
+
+    fn tally(outcomes: &[PropertyOutcome]) -> (ShadowReport, Vec<Finding>) {
         let mut report = ShadowReport::default();
-
-        count_would_remove(
+        let mut findings = Vec::new();
+        let decisions = outcomes
+            .iter()
+            .map(|o| decide(EnforcementMode::Shadow, o))
+            .collect();
+        tally_decisions(
             &mut report,
-            &violation_with(Some(IdempotenceSettling::SettledAfter(1))),
+            &mut findings,
+            ContractInstanceId::new([9u8; 32]),
+            decisions,
         );
-        count_would_remove(
-            &mut report,
-            &violation_with(Some(IdempotenceSettling::NeverSettled)),
-        );
-        count_would_remove(
-            &mut report,
-            &violation_with(Some(IdempotenceSettling::Indeterminate)),
-        );
-        count_would_remove(&mut report, &violation_with(None));
-
-        assert_eq!(
-            report.would_remove, 4,
-            "every removal-proposing decision counts toward the total exactly ONCE, \
-             including the settled ones: they are removal-eligible findings"
-        );
-        assert_eq!(
-            report.would_remove_settled, 1,
-            "only the SETTLED class is in the subset. `Indeterminate` must not be: \
-             it is an unknown class, and counting an unknown as benign asserts the \
-             very thing that variant exists to refuse. `NeverSettled` and the \
-             properties carrying no settling data are excluded too"
-        );
+        (report, findings)
     }
 
-    /// Each decision increments the total exactly once.
-    ///
-    /// Added after mutation: incrementing `would_remove` again alongside the shared
-    /// helper survived, because the test above asserted a total that happened to
-    /// match the doubled count. A drifting total is the specific thing the shared
-    /// helper exists to prevent.
+    /// Report-only findings land in `reported` and never in `persistent`, through
+    /// the same `decide` and tally the probe uses. `persistent` is the diagnostic
+    /// count of serious findings, and a finding anyone can produce on demand must
+    /// not be able to move it, so this is the property the class exists for.
     #[test]
-    fn a_single_decision_increments_the_total_exactly_once() {
-        let mut report = ShadowReport::default();
-        count_would_remove(&mut report, &violation_with(None));
-        assert_eq!(report.would_remove, 1);
-        assert_eq!(report.would_remove_settled, 0);
+    fn report_only_findings_never_reach_persistent_in_shadow() {
+        let report_only = [
+            violation_of(
+                ConformanceProperty::StateIdempotence,
+                Some(IdempotenceSettling::SettledAfter(1)),
+            ),
+            violation_of(ConformanceProperty::TransitionPathAgreement, None),
+            violation_of(ConformanceProperty::DeltaPermutationInvariance, None),
+            violation_of(ConformanceProperty::PathAgreement, None),
+            violation_of(ConformanceProperty::DeltaIdempotence, None),
+            violation_of(ConformanceProperty::SelfDeltaEmpty, None),
+            violation_of(ConformanceProperty::WholeStateSelfDelta, None),
+        ];
+        let (report, findings) = tally(&report_only);
+        assert_eq!(report.persistent, 0, "{findings:?}");
+        assert_eq!(report.reported, report_only.len());
+        // The first four are report-only law breaks, the last three
+        // diagnostics: only the four are report-only violations.
+        assert_eq!(report.report_only_violations, 4, "{findings:?}");
+
+        // Forged severity fields, each direction tallied ON ITS OWN (together,
+        // reading the field would lose one and gain one, and the total would not
+        // move). `report_only_violations` reads severity from the property, as
+        // `decide` does.
+        let (report, _) = tally(&[forged(
+            ConformanceProperty::PathAgreement,
+            Severity::Diagnostic,
+        )]);
+        assert_eq!(
+            report.report_only_violations, 1,
+            "a law break whose field says Diagnostic"
+        );
+        let (report, _) = tally(&[forged(
+            ConformanceProperty::DeltaIdempotence,
+            Severity::Violation,
+        )]);
+        assert_eq!(
+            report.report_only_violations, 0,
+            "a diagnostic whose field says Violation"
+        );
+        assert!(findings.iter().all(|f| !f.persistent));
     }
 
-    /// Pin: BOTH removal-proposing arms route through the one counter.
-    ///
-    /// The comment between them says they are handled together so shadow and
-    /// enforcement cannot drift. A test of `count_would_remove` alone cannot see an
-    /// arm that stopped calling it, which is exactly how the settled subset would
-    /// silently start under-counting the moment enforcement became reachable.
+    /// The counterpart: persistent findings still reach `persistent`, an
+    /// idempotence finding not shown to settle included. Without it, a tally that
+    /// counted everything as reported would pass the test above.
     #[test]
-    fn both_removal_arms_route_through_the_counter() {
-        // Bounded by brace-counting to `probe_one`'s OWN body, not by splitting on
-        // its signature and reading to end-of-file. An unbounded region silently
-        // widens to swallow unrelated code — including this test module — and then
-        // passes for the wrong reason. That is the trap the repo documents on its
-        // other scrapes, and my first version of this pin walked into it.
-        let src = include_str!("shadow.rs");
-        let start = src
-            .find("async fn probe_one(")
-            .expect("probe_one not found");
-        let after = &src[start..];
-        let open = after.find('{').expect("probe_one has no body");
-        let mut depth = 0usize;
-        let mut end = open;
-        for (i, c) in after[open..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = open + i;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        assert!(end > open, "could not bound probe_one's body");
-        let body = &after[open..end];
+    fn persistent_findings_still_reach_persistent_in_shadow() {
+        let persistent = [
+            violation_of(
+                ConformanceProperty::StateIdempotence,
+                Some(IdempotenceSettling::NeverSettled),
+            ),
+            violation_of(
+                ConformanceProperty::StateIdempotence,
+                Some(IdempotenceSettling::Indeterminate),
+            ),
+            violation_of(ConformanceProperty::StateCommutativity, None),
+        ];
+        let (report, findings) = tally(&persistent);
+        assert_eq!(report.persistent, persistent.len(), "{findings:?}");
+        assert_eq!(report.reported, 0);
+        assert_eq!(report.report_only_violations, 0);
+        assert!(findings.iter().all(|f| f.persistent));
+    }
 
-        for arm in [
-            "ConformanceAction::WouldRemove(violation) => {",
-            "ConformanceAction::Remove(violation) => {",
-        ] {
-            let at = body
-                .find(arm)
-                .unwrap_or_else(|| panic!("arm missing: {arm}"));
-            let window = &body[at..at + 200.min(body.len() - at)];
-            assert!(
-                window.contains("count_would_remove("),
-                "{arm} must count through the shared helper, or the two counters \
-                 drift while the comment beside them claims they cannot"
-            );
-            // And ONLY through it. Calling the helper does not stop an arm also
-            // incrementing on its own, which double-counts the number Phase 5 is
-            // judged on — and a test that calls the helper directly cannot see a
-            // second increment at the call site.
-            assert!(
-                !window.contains("report.would_remove"),
-                "{arm} touches the counters directly as well as through the shared \
-                 helper; that double-counts `would_remove` and no helper-level test \
-                 can observe it"
-            );
+    fn finding(settling: IdempotenceSettling, persistent: bool) -> Finding {
+        let PropertyOutcome::Violated(violation) =
+            violation_of(ConformanceProperty::StateIdempotence, Some(settling))
+        else {
+            unreachable!("violation_of builds a violation")
+        };
+        Finding {
+            contract: ContractInstanceId::new([9u8; 32]),
+            violation,
+            persistent,
         }
+    }
+
+    /// The finding log keeps one line per (contract, property) per epoch, but a
+    /// later, more serious finding for the same key is logged too. Otherwise a
+    /// settled (report-only) finding arriving first hides a non-settling
+    /// (persistent) one, and the log says `persistent=false` for a contract
+    /// the tick's `persistent` count includes. With the decision equal, the
+    /// higher settling rank wins, as in `status::CheckedContract::note_finding`.
+    #[test]
+    fn the_finding_log_does_not_let_a_report_only_finding_hide_a_persistent_one() {
+        let settled = finding(IdempotenceSettling::SettledAfter(1), false);
+        let never = finding(IdempotenceSettling::NeverSettled, true);
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut runner = ShadowRunner::new(dir.path(), EnforcementMode::Shadow);
+        assert!(runner.should_log(&settled), "first finding for the key");
+        assert!(
+            runner.should_log(&never),
+            "a persistent finding after a report-only one must be logged"
+        );
+        assert!(!runner.should_log(&never), "a repeat is not logged again");
+        assert!(
+            !runner.should_log(&settled),
+            "a less serious finding after a more serious one is not logged"
+        );
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut runner = ShadowRunner::new(dir.path(), EnforcementMode::Shadow);
+        assert!(runner.should_log(&never));
+        assert!(
+            !runner.should_log(&settled),
+            "arriving second, the settled finding adds nothing to the log"
+        );
+
+        // Same decision, higher settling rank: an `Indeterminate` line must not
+        // hide a later `NeverSettled` one, the more specific class.
+        let indeterminate = finding(IdempotenceSettling::Indeterminate, true);
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut runner = ShadowRunner::new(dir.path(), EnforcementMode::Shadow);
+        assert!(runner.should_log(&indeterminate));
+        assert!(
+            runner.should_log(&never),
+            "a higher settling rank with the same decision must be logged"
+        );
+        assert!(!runner.should_log(&indeterminate));
+    }
+
+    /// The same rule through the shipping entry point, `record`, read off the log
+    /// lines it emits: a test of `should_log` alone passes if `record` stops
+    /// consulting it.
+    #[test]
+    fn record_logs_a_later_persistent_finding_after_a_report_only_one() {
+        let settled = finding(IdempotenceSettling::SettledAfter(1), false);
+        let never = finding(IdempotenceSettling::NeverSettled, true);
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut runner = ShadowRunner::new(dir.path(), EnforcementMode::Shadow);
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        runner.record(&[settled.clone(), never.clone(), never, settled]);
+        drop(guard);
+        let logs = logs.lock().unwrap().clone();
+        let lines: Vec<&String> = logs
+            .iter()
+            .filter(|l| l.contains("conformance shadow finding"))
+            .collect();
+        assert_eq!(lines.len(), 2, "one line per first-seen severity: {logs:?}");
+        assert!(lines[0].contains("persistent=false"), "{lines:?}");
+        assert!(lines[1].contains("persistent=true"), "{lines:?}");
     }
 }
 
@@ -1707,6 +1893,15 @@ mod tests {
         samplers: &HashMap<ContractInstanceId, TrackedContract>,
         store: Option<&Path>,
     ) -> ShadowReport {
+        tick_with_findings(runner, samplers, store).await.0
+    }
+
+    /// [`tick`], also returning the findings the probe handed to `record`.
+    async fn tick_with_findings(
+        runner: &mut ShadowRunner,
+        samplers: &HashMap<ContractInstanceId, TrackedContract>,
+        store: Option<&Path>,
+    ) -> (ShadowReport, Vec<Finding>) {
         runner.advance();
         // No hosted-contract source is registered in unit tests, so focus falls back
         // to the sampler keys - which is exactly the fallback path production reports
@@ -1719,7 +1914,7 @@ mod tests {
         // it: a report that skipped it is one no live peer publishes.
         count_awaiting_samples(&mut report, awaiting);
         runner.record(&findings);
-        report
+        (report, findings)
     }
 
     /// The warm-up fold has to reach all three counters.
@@ -2350,11 +2545,15 @@ mod tests {
                 contract: a,
                 verdicts: 3,
                 inconclusive: 0,
+                skips: Default::default(),
+                refused_too_large: 0,
             },
             JudgedContract {
                 contract: b,
                 verdicts: 1,
                 inconclusive: 0,
+                skips: Default::default(),
+                refused_too_large: 0,
             },
         ]);
         assert_eq!(runner.focus_without_new_samples(), 1, "b has nothing new");
@@ -2400,6 +2599,8 @@ mod tests {
             contract,
             verdicts: 1,
             inconclusive: 0,
+            skips: Default::default(),
+            refused_too_large: 0,
         }
     }
 
@@ -2661,6 +2862,8 @@ mod tests {
             contract: focus[0],
             verdicts: 1,
             inconclusive: 0,
+            skips: Default::default(),
+            refused_too_large: 0,
         }]);
         drop(first);
 
@@ -2804,6 +3007,8 @@ mod tests {
             contract: focus[0],
             verdicts: 1,
             inconclusive: 0,
+            skips: Default::default(),
+            refused_too_large: 0,
         }]);
         assert!(
             runner.period_dirty,
@@ -2855,6 +3060,8 @@ mod tests {
                 contract: weighted,
                 verdicts: 1,
                 inconclusive: 0,
+                skips: Default::default(),
+                refused_too_large: 0,
             }]);
             let without_uniform: Vec<_> =
                 hosted.iter().copied().filter(|c| *c != uniform).collect();
@@ -3302,7 +3509,7 @@ mod tests {
             report.cases, 0,
             "cases were checked without any contract code"
         );
-        assert_eq!(report.would_remove, 0);
+        assert_eq!(report.persistent, 0);
         // The #5403 review defect: a contract skipped before probing must not be
         // recorded as judged, and must count toward `without_verdict` — otherwise the
         // dashboard's `recently_checked` would carry a contract nothing looked at, and
@@ -3375,7 +3582,8 @@ mod tests {
         };
         use std::sync::Arc;
 
-        let wasm = crate::wasm_runtime::tests::get_test_module("test_contract_conformance")?;
+        let wasm =
+            crate::wasm_runtime::tests::get_test_module_release("test_contract_conformance")?;
         let code_hash = *blake3::hash(&wasm).as_bytes();
         let store_dir = crate::util::tests::get_temp_dir();
         std::fs::create_dir_all(store_dir.path())?;
@@ -3421,6 +3629,290 @@ mod tests {
         Ok(())
     }
 
+    /// A probe of the conformance fixture contract over a bundle with `adjust` applied,
+    /// so a test can put states over the size limit without the sampler's ceilings.
+    async fn probe_adjusted(
+        adjust: impl FnOnce(&mut ReplayBundle),
+    ) -> Result<(ContractInstanceId, ShadowReport, ReplayBundle), Box<dyn std::error::Error>> {
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        };
+        use std::sync::Arc;
+
+        let wasm =
+            crate::wasm_runtime::tests::get_test_module_release("test_contract_conformance")?;
+        let code_hash = *blake3::hash(&wasm).as_bytes();
+        let store_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(store_dir.path())?;
+        let db = crate::contract::storages::Storage::new(store_dir.path()).await?;
+        let mut store =
+            crate::wasm_runtime::ContractStore::new(store_dir.path().into(), 10_000_000, db)?;
+        let parameters: Parameters<'static> = Parameters::from(vec![0u8]);
+        let contract = WrappedContract::new(Arc::new(ContractCode::from(wasm)), parameters.clone());
+        let id = *contract.key().id();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            contract,
+        )))?;
+
+        let samplers = samplers_for(
+            id,
+            vec![0],
+            code_hash,
+            &[
+                (vec![1], vec![1, 2]),
+                (vec![2], vec![2, 3]),
+                (vec![3], vec![3, 4]),
+            ],
+        );
+        let dir = tempfile::TempDir::new()?;
+        let mut runner = ShadowRunner::new(dir.path(), EnforcementMode::Shadow);
+        let focus = runner.focus(None, &samplers.keys().copied().collect::<Vec<_>>());
+        let (mut work, _awaiting) = runner.select(&focus, &samplers);
+        assert_eq!(work.len(), 1, "the fixture contract was not selected");
+        adjust(&mut work[0].1);
+        let bundle = work[0].1.clone();
+        let (report, _) = probe(
+            work,
+            Some(store_dir.path().to_path_buf()),
+            EnforcementMode::Shadow,
+        )
+        .await;
+        Ok((id, report, bundle))
+    }
+
+    /// What the generator says this bundle's probe leaves out: the counts the report
+    /// has to carry, computed here from the generator directly.
+    fn expected_skips(bundle: &ReplayBundle) -> ProbeSkips {
+        let config = GeneratorConfig {
+            max_cases: MAX_CASES_PER_PROBE,
+            ..Default::default()
+        };
+        ProbeSkips::of(&generate_cases_counted(&bundle.to_corpus(), &config))
+    }
+
+    /// #6044: a contract judged clean on the cases that ran must not read the same as
+    /// one with nothing left out. The generator's counts reach the tick's totals and
+    /// the contract's own record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_reports_the_cases_it_left_out() -> Result<(), Box<dyn std::error::Error>> {
+        let over_the_limit = vec![9u8; 5 * 1024 * 1024];
+        let (id, report, bundle) =
+            probe_adjusted(|bundle| bundle.states.push(over_the_limit)).await?;
+        let expected = expected_skips(&bundle);
+        assert!(
+            expected.oversized > 0,
+            "fixture: nothing was over the limit"
+        );
+        assert!(
+            expected.budget_cut > 0,
+            "fixture: the case cap did not bind"
+        );
+        assert!(
+            expected.not_sampled > 0,
+            "fixture: nothing was left unsampled"
+        );
+
+        assert_eq!(report.skips, expected, "{report:?}");
+        let judged = report
+            .judged
+            .iter()
+            .find(|j| j.contract == id)
+            .expect("the small states' cases reach a verdict");
+        assert_eq!(judged.skips, expected);
+        assert_eq!(report.probed_all_oversized, 0);
+        Ok(())
+    }
+
+    /// #6044: a probe whose every case was over the size limit ran nothing. It forms no
+    /// opinion, and the report says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_with_every_case_over_the_limit_says_so()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_, report, bundle) = probe_adjusted(|bundle| {
+            bundle.transitions.clear();
+            bundle.deltas.clear();
+            bundle.summaries.clear();
+            bundle.states = (0..3u8).map(|i| vec![i; 5 * 1024 * 1024]).collect();
+        })
+        .await?;
+        let expected = expected_skips(&bundle);
+        assert!(
+            expected.oversized > 0,
+            "fixture: nothing was over the limit"
+        );
+
+        assert_eq!(report.probed, 1);
+        assert_eq!(report.cases, 0);
+        assert!(report.judged.is_empty(), "{report:?}");
+        assert_eq!(report.without_verdict, 1);
+        assert_eq!(report.skips, expected);
+        assert_eq!(report.probed_all_oversized, 1);
+        Ok(())
+    }
+
+    /// "Every case was over the size limit" must be true: a probe that also left cases
+    /// unsampled, or cut by the budget, is not counted as one.
+    #[test]
+    fn all_oversized_requires_nothing_else_left_out() {
+        let skips = |oversized, budget_cut, not_sampled| ProbeSkips {
+            oversized,
+            budget_cut,
+            not_sampled,
+        };
+        assert!(ran_nothing_but_oversized(true, skips(3, 0, 0)));
+        assert!(
+            !ran_nothing_but_oversized(true, skips(3, 0, 1)),
+            "unsampled"
+        );
+        assert!(
+            !ran_nothing_but_oversized(true, skips(3, 1, 0)),
+            "budget cut"
+        );
+        assert!(
+            !ran_nothing_but_oversized(true, skips(0, 0, 0)),
+            "nothing oversized"
+        );
+        assert!(
+            !ran_nothing_but_oversized(false, skips(3, 0, 0)),
+            "cases ran"
+        );
+    }
+
+    /// A probe that left nothing out reports zero: the counts are not noise on a small
+    /// corpus the probe covers in full.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_with_nothing_left_out_reports_zero() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (id, report, bundle) = probe_adjusted(|bundle| {
+            bundle.transitions.clear();
+            bundle.deltas.clear();
+            bundle.summaries.clear();
+            bundle.states = vec![vec![1], vec![1, 2]];
+        })
+        .await?;
+        assert!(
+            !expected_skips(&bundle).any(),
+            "fixture: something was left out"
+        );
+        assert!(!report.skips.any(), "{report:?}");
+        let judged = report
+            .judged
+            .iter()
+            .find(|j| j.contract == id)
+            .expect("judged");
+        assert!(!judged.skips.any());
+        Ok(())
+    }
+
+    /// Push one observation whose result state is `size` bytes through the real
+    /// admission path, so the sampler refuses it the way capture would.
+    fn observe_sized(
+        samplers: &mut HashMap<ContractInstanceId, TrackedContract>,
+        id: ContractInstanceId,
+        code_hash: [u8; 32],
+        size: usize,
+    ) {
+        let _evicted = record(
+            samplers,
+            &crate::conformance::capture::SamplingScope::Wide,
+            Observation {
+                contract: id,
+                code_hash,
+                parameters: vec![0],
+                base_state: vec![1],
+                incoming_state: Some(vec![7u8; size]),
+                delta: None,
+                result_state: vec![7u8; size],
+                related: Vec::new(),
+            },
+        );
+    }
+
+    /// #6044: states the sampler refused never reach the generator, so only the
+    /// sampler's own count can say they were left out. It must reach the tick's
+    /// report, the contract's judged record, the status snapshot and the view.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sampler_refusals_reach_the_report_and_the_status()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        };
+        use std::sync::Arc;
+
+        let wasm =
+            crate::wasm_runtime::tests::get_test_module_release("test_contract_conformance")?;
+        let code_hash = *blake3::hash(&wasm).as_bytes();
+        let store_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(store_dir.path())?;
+        let db = crate::contract::storages::Storage::new(store_dir.path()).await?;
+        let mut store =
+            crate::wasm_runtime::ContractStore::new(store_dir.path().into(), 10_000_000, db)?;
+        let parameters: Parameters<'static> = Parameters::from(vec![0u8]);
+        let contract = WrappedContract::new(Arc::new(ContractCode::from(wasm)), parameters);
+        let id = *contract.key().id();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            contract,
+        )))?;
+
+        let mut samplers = samplers_for(
+            id,
+            vec![0],
+            code_hash,
+            &[(vec![1], vec![1, 2]), (vec![2], vec![2, 3])],
+        );
+        let over_the_ceiling = 2 * 1024 * 1024;
+        for _ in 0..3 {
+            observe_sized(&mut samplers, id, code_hash, over_the_ceiling);
+        }
+        assert_eq!(samplers[&id].refused_too_large, 3, "fixture");
+
+        let dir = tempfile::TempDir::new()?;
+        let mut runner = ShadowRunner::new(dir.path(), EnforcementMode::Shadow);
+        let (report, findings) =
+            tick_with_findings(&mut runner, &samplers, Some(store_dir.path())).await;
+        assert_eq!(report.refused_too_large, 3, "{report:?}");
+        let judged = report
+            .judged
+            .iter()
+            .find(|j| j.contract == id)
+            .expect("the surviving states reach a verdict");
+        assert_eq!(judged.refused_too_large, 3);
+
+        let mut status = crate::conformance::status::MergeCheckStatus::default();
+        status.record(
+            crate::conformance::status::checked_contracts(&report.judged, &findings),
+            report.judged.len(),
+            report.without_verdict,
+            Instant::now(),
+        );
+        status.skipped_last_tick = crate::conformance::status::TickSkips::of(&report);
+        let view = status.view_for(Some(&id), Instant::now());
+        assert_eq!(view.skipped_last_tick.refused_too_large, 3);
+        assert_eq!(view.contract.expect("in the window").refused_too_large, 3);
+        Ok(())
+    }
+
+    /// A contract whose every observation was refused has no bundle states, reaches
+    /// no case, and has no record of its own. The tick's total is the only place its
+    /// refusals can show.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_contract_with_every_state_refused_still_counts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = instance(1);
+        let mut samplers = HashMap::new();
+        for _ in 0..2 {
+            observe_sized(&mut samplers, id, [0u8; 32], 2 * 1024 * 1024);
+        }
+        let dir = tempfile::TempDir::new()?;
+        let mut runner = ShadowRunner::new(dir.path(), EnforcementMode::Shadow);
+        let report = tick(&mut runner, &samplers, Some(dir.path())).await;
+        assert_eq!(report.focused, 1, "{report:?}");
+        assert!(report.judged.is_empty(), "{report:?}");
+        assert_eq!(report.without_verdict, 1, "{report:?}");
+        assert_eq!(report.refused_too_large, 2, "{report:?}");
+        Ok(())
+    }
+
     /// Rotation only means anything if it accumulates across restarts.
     ///
     /// A peer that reset to epoch zero on every restart would re-select the same first
@@ -3450,14 +3942,14 @@ mod tests {
 
     /// The end-to-end proof: a real contract with a real defect, resolved from a real
     /// contract store, driven through focus selection and the probe loop, comes out as
-    /// `would_remove` — and a conforming contract through the identical path does not.
+    /// `persistent`, and a conforming contract through the identical path does not.
     ///
     /// Both halves are needed. Without the conforming half this test would pass for a
     /// runner that flagged everything, which is the failure mode that matters most
-    /// here: the RFC's whole deployment plan turns on shadow mode producing few enough
-    /// prospective removals that every one can be understood.
+    /// here: a diagnostic that flags conforming contracts tells their authors about
+    /// defects that do not exist, and buries the real findings.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_real_defect_reaches_would_remove_and_a_conforming_contract_does_not()
+    async fn a_real_defect_reaches_persistent_and_a_conforming_contract_does_not()
     -> Result<(), Box<dyn std::error::Error>> {
         use freenet_stdlib::prelude::{
             ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
@@ -3470,7 +3962,8 @@ mod tests {
         const LAST_WRITE_WINS: u8 = 1;
         const CONFORMING: u8 = 0;
 
-        let wasm = crate::wasm_runtime::tests::get_test_module("test_contract_conformance")?;
+        let wasm =
+            crate::wasm_runtime::tests::get_test_module_release("test_contract_conformance")?;
         let code_hash = *blake3::hash(&wasm).as_bytes();
 
         // A real store, written the way the node writes it. Reading it back is the
@@ -3548,15 +4041,80 @@ mod tests {
         }
 
         assert!(
-            broken.would_remove > 0,
-            "a contract that provably breaks commutativity produced no prospective \
-             removal: {broken:?}"
+            broken.persistent > 0,
+            "a contract that provably breaks commutativity produced no persistent \
+             finding: {broken:?}"
         );
         assert_eq!(
-            honest.would_remove, 0,
-            "a conforming contract produced a prospective removal, which is the false \
-             positive the whole deployment plan is gated on not happening: {honest:?}"
+            honest.persistent, 0,
+            "a conforming contract produced a persistent finding, a false positive \
+             that would tell its author about a defect that does not exist: {honest:?}"
         );
+        Ok(())
+    }
+
+    /// The real-WASM counterpart of the class tests: a contract whose ONLY defect is
+    /// a report-only law produces findings, every one of them reported, and no
+    /// persistent finding.
+    ///
+    /// Mode 8 of the shared fixture takes the last write on a key collision on its
+    /// delta path and the first on its merge path. Every other law holds on these
+    /// states (pinned in `wasm_tests`), so the only finding available is
+    /// `path_agreement`, which is report-only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_only_defect_is_reported_and_never_persistent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+        };
+        use std::sync::Arc;
+
+        // Keep in sync with `tests/test-contract-conformance/src/lib.rs`.
+        const PATH_DISAGREEMENT: u8 = 8;
+
+        let wasm =
+            crate::wasm_runtime::tests::get_test_module_release("test_contract_conformance")?;
+        let code_hash = *blake3::hash(&wasm).as_bytes();
+        let store_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(store_dir.path())?;
+        let db = crate::contract::storages::Storage::new(store_dir.path()).await?;
+        let mut store =
+            crate::wasm_runtime::ContractStore::new(store_dir.path().into(), 10_000_000, db)?;
+
+        let parameters: Parameters<'static> = Parameters::from(vec![PATH_DISAGREEMENT]);
+        let contract = WrappedContract::new(Arc::new(ContractCode::from(wasm)), parameters.clone());
+        let id = *contract.key().id();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
+            contract,
+        )))?;
+
+        // Two writes to key 5 with different values, each reached from the same
+        // base: the collision the two paths resolve differently.
+        let states = vec![
+            (vec![0x10u8], vec![0x10u8, 0x51]),
+            (vec![0x10u8], vec![0x10u8, 0x52]),
+        ];
+        let samplers = samplers_for(id, vec![PATH_DISAGREEMENT], code_hash, &states);
+
+        let dir = tempfile::TempDir::new()?;
+        let mut runner = ShadowRunner::new(dir.path(), EnforcementMode::Shadow);
+        let (report, findings) =
+            tick_with_findings(&mut runner, &samplers, Some(store_dir.path())).await;
+
+        assert_eq!(report.probed, 1, "the contract was not probed: {report:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.violation.property == ConformanceProperty::PathAgreement),
+            "the path disagreement produced no path_agreement finding, so the zero \
+             below proves nothing: {findings:?}"
+        );
+        assert!(report.report_only_violations > 0, "{report:?}");
+        assert_eq!(
+            report.persistent, 0,
+            "a report-only finding reached persistent in shadow: {report:?}"
+        );
+        assert!(findings.iter().all(|f| !f.persistent), "{findings:?}");
         Ok(())
     }
 
@@ -3594,7 +4152,8 @@ mod tests {
         const CONFORMING: u8 = 0;
         const REQUIRES_RELATED: u8 = 7;
 
-        let wasm = crate::wasm_runtime::tests::get_test_module("test_contract_conformance")?;
+        let wasm =
+            crate::wasm_runtime::tests::get_test_module_release("test_contract_conformance")?;
         let code_hash = *blake3::hash(&wasm).as_bytes();
 
         let store_dir = crate::util::tests::get_temp_dir();

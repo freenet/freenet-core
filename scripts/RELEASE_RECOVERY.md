@@ -1,20 +1,25 @@
 # Freenet Release Recovery Guide
 
-When the release script fails mid-process, use this guide to complete the release manually.
+When a release fails mid-process (a `release.yml` run; the legacy
+`scripts/release.sh` driver now refuses live cuts), use this guide to complete it.
 
 ## Read this before running anything
 
 **Publication is gated, and the gate is not optional.** The order is:
 
 ```
-bump PR merges
-  -> tag vX.Y.Z pushed          (this is what triggers cross-compile.yml)
+release commit B (ship_sha + version bump) pushed as release/vX.Y.Z
+  -> ci.yml full suite passes on B   (release.yml's wait_for_ci)
+  -> tag vX.Y.Z pushed on B     (this is what triggers cross-compile.yml)
   -> DRAFT GitHub release created
   -> cross-compile.yml:  build -> attach binaries
                          -> Gate A: auto-update pre-flight   BLOCKING
                          -> cargo publish (crates.io)        IRREVERSIBLE
-                         -> gh release edit --draft=false
+                         -> gh release edit --draft=false --latest=<newest?>
+  -> release-sync.yml:   PR "build: sync main to X.Y.Z after release"
 ```
+
+`main` is not touched until that last step, which fires only on publish.
 
 Two consequences for anyone recovering by hand. Both are about ORDER, not about
 never touching these commands — **Step 4 is the sanctioned way to do both by
@@ -66,11 +71,39 @@ git push --delete origin vX.Y.Z
 git tag -d vX.Y.Z
 ```
 
+### Re-cutting the same version
+
+`release.yml` does this natively. A blocked cut never reached `main` (the
+merge-back in `release-sync.yml` fires only when a release is published), so
+after deleting the tag and the draft as above:
+
+1. Land the fix on `main` through a normal PR.
+2. Soak the fixed commit (the `freenet:release` skill's gates apply as for any
+   cut).
+3. Dispatch `release.yml` with the SAME `version` and the fixed commit as
+   `ship_sha`. The pre-flight accepts it (no tag, not on crates.io, above the
+   latest published release), `update_versions` replaces
+   `release/vX.Y.Z` with the new release commit, and the full suite runs on it
+   as for any cut.
+
+Delete the old draft before step 3. If it is still there, the run refuses at
+`create_release`'s tag step with "Stale release vX.Y.Z", before the tag is
+pushed, so cross-compile.yml has not started; but by then the release
+branch's whole CI wait has been spent. Delete the draft (after the crates.io
+check above) and re-run that job.
+
+A release cut with the older PR flow (a `build: release X.Y.Z` PR merged into
+`main`) left `main` at X.Y.Z, so a ship commit after it says X.Y.Z too and the
+pre-flight refuses that version ("The ship commit is already at X.Y.Z"). Cut
+the next patch in that case.
+
 ## Quick Reference
 
 ```bash
 # Check current state
-gh pr view <PR_NUMBER> --json state,mergedAt
+git ls-remote origin 'refs/heads/release/v*' | tail -5     # release commits
+gh run list --workflow ci.yml --branch release/vX.Y.Z --limit 3
+gh pr list --search "build: sync main to" --state all --limit 5   # merge-back
 git tag -l "v*" | tail -5
 gh release list --limit 5
 gh release view vX.Y.Z --json isDraft,assets --jq '{isDraft, assets: [.assets[].name]}'
@@ -96,42 +129,92 @@ gh run list --workflow=cross-compile.yml --branch vX.Y.Z --limit 3
 
 ## Release Steps & Recovery
 
-### Step 1: PR Created but Not Merged
+### Step 1: Release branch pushed, CI not passed
 
 **Symptoms:**
-- PR exists but isn't merged
-- CI may be failing
+- `release/vX.Y.Z` exists; `wait_for_ci` failed or timed out
+- No tag
 
 **Recovery:**
-1. Fix any CI failures
-2. If conventional commits check failed:
-   ```bash
-   gh pr edit <PR_NUMBER> --title "chore: release X.Y.Z"
-   ```
-3. If other CI failures, fix code and push to release branch
-4. Wait for PR to auto-merge or merge manually
 
-### Step 2: PR Merged but Tag Not Created
+Nothing has been tagged and `main` is untouched, so this is cheap.
+
+1. Read `wait_for_ci`'s annotation (docs/RELEASING.md, "`wait_for_ci`
+   failed", lists the cases).
+2. A real test failure means the ship commit is not releasable. Fix it on
+   `main` through a normal PR, soak the new commit, and dispatch again with
+   the new `ship_sha` (same version is fine; the branch is replaced).
+3. A red job that is not the commit's fault (a runner outage, a flake you
+   have diagnosed and filed): `wait_for_ci` has already failed, because it
+   stops at the first non-success conclusion. Re-run the failed jobs of the
+   ci.yml run on `release/vX.Y.Z`, wait for that run to conclude success,
+   then re-run `wait_for_ci`, which reads the newest run on B and its jobs
+   again:
+   ```bash
+   gh run list --repo freenet/freenet-core --workflow ci.yml --branch release/vX.Y.Z --limit 1
+   gh run rerun --failed <CI_RUN_ID> --repo freenet/freenet-core
+   gh run watch <CI_RUN_ID> --repo freenet/freenet-core
+   gh run rerun --failed <RELEASE_RUN_ID> --repo freenet/freenet-core
+   ```
+   Flaky tests are broken tests: do not use this to wave a real failure
+   through.
+4. Do not push anything else to `release/vX.Y.Z` by hand. `wait_for_ci`
+   refuses a branch tip that is not exactly ship_sha plus version files.
+
+A same-version re-cut on the SAME `ship_sha` (say, after an infrastructure
+failure past the tag) makes a release commit with the same tree as the old
+branch tip. `update_versions` deletes the old `release/vX.Y.Z` and pushes it
+fresh, so the push is a new branch diffed against `ship_sha` and ci.yml's
+`paths-ignore` filter always sees a changed Cargo manifest. Do not replace
+the branch by force-pushing it by hand: a force-push with an identical tree
+changes no file, and whether GitHub then runs ci.yml at all is not something
+this flow relies on. If no CI run appears, `wait_for_ci` fails after 15
+minutes saying so; delete the branch and re-dispatch.
+
+### Cleaning up release branches
+
+`release/vX.Y.Z` branches are not deleted automatically: the branch is the
+only ref besides the tag that points at the release commit, and it is
+harmless once the release is published. One case needs action:
+
+- **An abandoned cut** (you decided to cut the next version instead): its
+  branch and its tag, if they exist, block every later live dispatch (the
+  pre-flight's "Another release is unfinished"). Its draft does not block a
+  dispatch for another version, but delete it too, so a later re-cut of that
+  version does not meet it. Delete them:
+  ```bash
+  gh release delete vX.Y.Z --repo freenet/freenet-core --yes   # only if a draft exists
+  git push --delete origin vX.Y.Z                              # only if the tag exists
+  git push --delete origin release/vX.Y.Z
+  ```
+  Check crates.io first (top of this file): a version already on crates.io
+  is spent, and its tag and draft stay.
+- **Old published releases**: optional housekeeping. Delete
+  `release/vX.Y.Z` for any published X.Y.Z if the branch list gets long;
+  the tag keeps the commit.
+
+A legacy `build: release X.Y.Z` PR (from `scripts/release.sh`) left open
+blocks every later live `release.yml` dispatch; merge or close it first.
+
+### Step 2: CI Passed but Tag Not Created
 
 **Symptoms:**
-- PR is merged to main
+- `wait_for_ci` succeeded
 - No git tag exists for version
 
 **Recovery:**
 
-Tag the **release commit**, not `main`. The release is cut from one pinned
-commit (the version-bump PR's merge commit), and `main` may have moved past it
-while the workflow was waiting on the merge queue. Tagging `main` by hand
-reintroduces #5233 — the bug the pipeline now prevents.
+Tag the **release commit**, not `main`. It is the tip of `release/vX.Y.Z` that
+`wait_for_ci` passed; `main` never contains it. Tagging `main` by hand
+reintroduces #5233, the bug the pipeline now prevents.
 
 ```bash
 cd ~/code/freenet/freenet-core/main
-git fetch origin
+git fetch origin release/vX.Y.Z
 
-# The bump PR is the "build: release X.Y.Z" one. The release.yml run log also
-# prints "📌 Release pinned to <sha>".
-RELEASE_SHA=$(gh pr view <BUMP_PR> --repo freenet/freenet-core \
-  --json mergeCommit --jq '.mergeCommit.oid')
+# wait_for_ci's log prints "ci.yml passed on <sha> with every required job".
+RELEASE_SHA=<that sha>
+git ls-remote origin refs/heads/release/vX.Y.Z   # must still be this sha
 
 # Confirm it really is the bump commit before tagging it.
 git show "$RELEASE_SHA:crates/core/Cargo.toml" | grep '^version'
@@ -169,13 +252,11 @@ against the tag; `attach-to-release` requires a `refs/tags/v*` ref, so the
 `--ref` must be the tag, not a branch:
 
 **Check nothing is already running for this tag first.** `cross-compile.yml`
-sets `cancel-in-progress` for any ref that is not `main`, so dispatching against
-a tag **cancels the in-flight run for that same tag**. The moment you reach for
-this command — "did it start? is it stuck?" — is exactly when a run may be in
-flight, and a cancellation can now land between the two crate publishes, or
-between the publish and the un-draft. Both states are recoverable (Step 4
-re-runs safely, skipping whatever already published), but do not create them for
-no reason.
+never cancels a tag run (it used to, which could land a cancellation between
+the two crate publishes, or between the publish and the un-draft), so a second
+dispatch now QUEUES behind the in-flight one and repeats its work once it
+finishes. That is safe, since the publish and the un-draft skip what is already
+done, but it is an hour of runners for nothing.
 
 ```bash
 # Is one already running? If so, watch it instead of dispatching.
@@ -299,13 +380,26 @@ gh run view "$RUN_ID" --repo "$REPO" --json jobs --jq '
 
 **That must print `success`.** `failure`, `cancelled`, `skipped` — or no line
 at all, which means the step never ran — all mean Gate A did not pass. Stop and
-go to Step 4b. Only continue past this point on `success`:
+go to Step 4b. Only continue past this point on `success`.
+
+Gate A is not the only step that leaves a release in this state. The QUIC data
+ramp start check (`Check the QUIC data ramp start is near now (before
+publishing)`, just before the crates.io publish) refuses a release that would
+ship the ramp at the wrong time, and its refusal also leaves Gate A passed, the
+crates absent and the release a draft. So the publish below runs that check
+first, on the clock you publish at, and stops if it refuses. Do not publish
+around a refusal; follow the remedy it prints (docs/RELEASING.md).
 
 ```bash
 cd ~/code/freenet/freenet-core/main
 git fetch origin
 # Publish from the release commit, not from whatever main is now (see Step 2).
 git checkout "$RELEASE_SHA"
+
+# The QUIC data ramp start check, as attach-to-release runs it.
+if ! bash scripts/check_quic_data_ramp_t0.sh --version 0.1.X --live true; then
+  echo "STOP: the QUIC data ramp start check refused 0.1.X; do not publish"; exit 1
+fi
 
 # Per crate, because a partial publish is the usual reason to be here:
 # RELEASING.md routes "fdev failed but freenet succeeded" to this step, and an
@@ -360,8 +454,16 @@ for c in "freenet 0.1.X" "fdev 0.Y.Z"; do
   esac
 done
 
-# ONLY now, and only if Gate A reported success above, un-draft:
-gh release edit "$TAG" --repo "$REPO" --draft=false
+# ONLY now, and only if Gate A reported success above, un-draft. Decide
+# `--latest` in the same call, as cross-compile.yml's "Publish release" does:
+# a bare un-draft is made latest by GitHub, which for a tag older than a
+# published release moves the marker backwards, and nodes update from it.
+PUBLISHED=$(gh release list --repo "$REPO" --limit 30 --exclude-drafts \
+  --json tagName,isPrerelease --jq '.[] | select(.isPrerelease | not) | .tagName') \
+  || { echo "STOP: could not list releases"; exit 1; }
+HIGHEST=$(printf '%s\n%s\n' "$PUBLISHED" "$TAG" | sed '/^$/d' | sort -V | tail -1)
+if [ "$HIGHEST" = "$TAG" ]; then MAKE_LATEST=true; else MAKE_LATEST=false; fi
+gh release edit "$TAG" --repo "$REPO" --draft=false --latest="$MAKE_LATEST"
 ```
 
 ### Step 4b: Gate A blocked the release
@@ -400,41 +502,34 @@ no verdict inside its window), that is infrastructure, not a bug in the binary.
 Re-run the job. An unverified gate is still not a passed gate — do not
 un-draft to work around it.
 
-### Step 5: Crates Published but Local Not Deployed
+### Step 5: Published but Gateways Not Updated
 
 **Symptoms:**
-- Everything published
-- Local gateway not updated
+- Release published (not a draft)
+- The gateways are still on the previous version
 
-**Recovery:**
+**Recovery:** the `release.published` event normally starts
+`gateway-update.yml`. If it did not (RELEASE_PAT missing or expired), dispatch
+it. Do not build from source and copy a binary onto a gateway: the gateways run
+the exact released binary, installed by their release-agent.
 ```bash
-cd ~/code/freenet/freenet-core/main
-cargo build --release --bin freenet
-
-# Deploy to gateway only
-./scripts/deploy-local-gateway.sh
-
-# Deploy to all instances (gateway + 10 peers)
-./scripts/deploy-local-gateway.sh --all-instances
+gh workflow run gateway-update.yml --repo freenet/freenet-core \
+  --field version=X.Y.Z --field gateways=all
 ```
 
-### Step 6: Deployed but Matrix Not Announced
+### Step 6: Published but Not Announced
 
 **Symptoms:**
 - Release complete
-- No Matrix announcement
+- No Matrix or River announcement
 
-**Recovery:**
+**Recovery:** `release-announce.yml` normally runs on `release.published`.
+It deliberately posts nothing for a prerelease or for a release older than one
+already published (a recovery un-draft of an old tag), so silence there is
+expected. Otherwise dispatch it by hand; a dispatch always posts, and re-running
+it is idempotent for Matrix.
 ```bash
-matrix-commander -r '#freenet-locutus:matrix.org' -m "🎉 **Freenet v0.1.X Released!**
-
-📦 Published to crates.io:
-  • freenet v0.1.X
-  • fdev v0.Y.Z
-
-🔗 Release: https://github.com/freenet/freenet-core/releases/tag/v0.1.X
-
-[AI-assisted release announcement]"
+gh workflow run release-announce.yml --repo freenet/freenet-core --field version=X.Y.Z
 ```
 
 ## Common Issues
@@ -461,19 +556,30 @@ sudo systemctl enable freenet-gateway freenet-peer-{01..10}
 sudo systemctl start freenet-gateway freenet-peer-{01..10}
 ```
 
-### Issue: Conventional Commits CI failure
+### Issue: Merge-back PR stuck (or missing)
 
-**Cause:** PR title doesn't follow conventional commit format
+**Symptoms:** vX.Y.Z is published, but `main`'s `crates/core/Cargo.toml`
+still says the previous version, and `build: sync main to X.Y.Z after release`
+is open, failing, or absent.
 
-**Solution:**
-```bash
-gh pr edit <PR_NUMBER> --title "chore: release X.Y.Z"
+This does not block the next release: the pre-flight compares against the
+latest published release, and fdev's next version is taken from the higher of
+the ship commit and the latest tag. It does leave `main` reporting an old
+version, so fix it rather than leave it.
 
-# Trigger CI rerun
-git checkout release/vX.Y.Z
-git commit --allow-empty -m "chore: trigger CI rerun"
-git push origin release/vX.Y.Z
-```
+- **Absent**: `release-sync.yml` did not run (the publish was made without
+  RELEASE_PAT, or the run failed). Run it by hand:
+  ```bash
+  gh workflow run release-sync.yml --repo freenet/freenet-core --field version=X.Y.Z
+  ```
+- **Open and failing CI, or conflicting**: `main` moved after the PR was made
+  (usually a lockfile change). Re-run the workflow as above. It regenerates the
+  bump on the current `main` and force-pushes `release-sync/vX.Y.Z`; the open
+  PR picks it up. Do not edit that branch by hand.
+- **Superseded**: a later release's sync closes it, and a no-op run closes it
+  once `main` already has the version. Nothing to do.
+- The PR title must not start with `build: release`: ci.yml's merge-group
+  tiering would treat it as a legacy release entry and run the full suite.
 
 ### Issue: Crates.io publishing fails
 
@@ -510,21 +616,23 @@ release as a DRAFT, and let `cross-compile.yml` do the rest — it is the only
 path that runs Gate A before the irreversible publish.
 
 ```bash
-# 1. Create PR and merge
+# 1. Commit the bump on the soaked commit, push it as the release branch
 cd ~/code/freenet/freenet-core/main
-# Edit Cargo.toml versions manually
-git checkout -b release/v0.1.X
-git add -A
-git commit -m "chore: release 0.1.X"
-git push origin release/v0.1.X
-gh pr create --title "chore: release 0.1.X" --body "Release v0.1.X" --base main
-
-# 2. Wait for CI and merge (or use gh pr merge --auto)
-
-# 3. Create tag — on the bump PR's merge commit, NOT on main (see Step 2)
 git fetch origin
-RELEASE_SHA=$(gh pr view <BUMP_PR> --repo freenet/freenet-core \
-  --json mergeCommit --jq '.mergeCommit.oid')
+git checkout --detach <SHIP_SHA>
+bash scripts/apply_version_bump.sh 0.1.X <FDEV_VERSION>
+cargo update --workspace
+cargo metadata --format-version 1 --manifest-path apps/freenet-ping/Cargo.toml > /dev/null
+git checkout -b release/v0.1.X
+git add -u
+git commit -m "chore: bump versions to 0.1.X"
+git push origin release/v0.1.X   # ci.yml runs its full suite on this push
+
+# 2. Wait for that ci.yml push run to pass, every job (not just the run)
+gh run list --workflow ci.yml --branch release/v0.1.X --limit 1
+
+# 3. Create tag on the release commit, NOT on main (see Step 2)
+RELEASE_SHA=$(git rev-parse HEAD)
 git tag -a v0.1.X "$RELEASE_SHA" -m "Release v0.1.X"
 git push origin v0.1.X          # this is what triggers cross-compile.yml
 
@@ -545,12 +653,10 @@ gh release view v0.1.X --json isDraft --jq '.isDraft'   # must be false
 # published?" (see Step 4b and the Quick Reference).
 cargo search freenet --limit 1
 
-# 7. Deploy locally
-cargo build --release --bin freenet
-./scripts/deploy-local-gateway.sh --all-instances
-
-# 8. Announce to Matrix
-matrix-commander -r '#freenet-locutus:matrix.org' -m "..."
+# 7. Gateways and announcements fire on the un-draft (release.published). If
+#    they did not, dispatch them (Steps 5 and 6 above):
+gh workflow run gateway-update.yml --repo freenet/freenet-core --field version=0.1.X --field gateways=all
+gh workflow run release-announce.yml --repo freenet/freenet-core --field version=0.1.X
 ```
 
 ## Rollback

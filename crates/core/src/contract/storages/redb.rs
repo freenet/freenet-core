@@ -175,7 +175,7 @@ pub(crate) const DELEGATE_INDEX_TABLE: TableDefinition<&[u8], &[u8]> =
 
 /// Per-contract record of detected CRDT-invariant violations (e.g. a
 /// non-idempotent `update_state`). One row per offending contract; presence
-/// alone is the gate signal. See `ring::broken_invariants` for the in-memory
+/// alone is the flag (diagnostic only since #6190). See `ring::broken_invariants` for the in-memory
 /// tracker that hydrates from this table at startup.
 ///
 /// Key: ContractInstanceId (32 bytes)
@@ -281,6 +281,15 @@ pub(crate) const DELEGATE_CAPABILITY_RECORDS_TABLE: TableDefinition<&[u8], &[u8]
 /// app identity (tag byte || id bytes) || capability code (u16 BE)
 pub(crate) const APP_CAPABILITY_GRANTS_TABLE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("app_capability_grants");
+
+/// User-approved grants letting a native (non-browser) client act as a web
+/// app's identity (#5264). Encoding is owned by
+/// `contract::delegate_capabilities::native_grants`.
+///
+/// Key: SHA-256 of the grant token (32 bytes). The token itself is never
+/// stored.
+pub(crate) const NATIVE_APP_GRANTS_TABLE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("native_app_grants");
 
 /// Durable half of the delegate contract-subscription registry
 /// (`wasm_runtime::delegate_subscriptions`), so a delegate's subscriptions
@@ -1138,6 +1147,7 @@ impl ReDb {
                     "DELEGATE_CAPABILITY_RECORDS_TABLE",
                 ),
                 (APP_CAPABILITY_GRANTS_TABLE, "APP_CAPABILITY_GRANTS_TABLE"),
+                (NATIVE_APP_GRANTS_TABLE, "NATIVE_APP_GRANTS_TABLE"),
             ] {
                 txn.open_table(table).map_err(|e| {
                     tracing::error!(
@@ -1637,6 +1647,50 @@ impl ReDb {
         })
     }
 
+    /// The code hashes recorded for the 32-byte delegate key `key` in the
+    /// secrets index: in the single-user table when `user` is `None`, else in
+    /// the per-user table, keeping only `user`'s rows. A prefix range scan
+    /// over this key's rows: in the per-user table that visits the key's rows
+    /// for EVERY user and filters them, so the cost is all of this key's rows,
+    /// never the whole table.
+    /// Used by the secrets export to recover a delegate's real code hash
+    /// (`SecretsStore::walk_scope_secrets_on_disk`).
+    pub fn code_hashes_for_delegate(
+        &self,
+        key: &[u8; 32],
+        user: Option<&[u8; 32]>,
+    ) -> Result<Vec<[u8; 32]>, redb::Error> {
+        let suffix = if user.is_some() { 64 } else { 32 };
+        let mut lo = vec![0u8; 32 + suffix];
+        let mut hi = vec![0xffu8; 32 + suffix];
+        lo[..32].copy_from_slice(key);
+        hi[..32].copy_from_slice(key);
+        let table = if user.is_some() {
+            USER_SECRETS_INDEX_TABLE
+        } else {
+            SECRETS_INDEX_TABLE
+        };
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(table)?;
+            let mut out = Vec::new();
+            for entry in tbl.range(lo.as_slice()..=hi.as_slice())? {
+                let (k, _) = entry?;
+                let k = k.value();
+                if k.len() != 32 + suffix {
+                    continue;
+                }
+                if let Some(user) = user
+                    && &k[64..] != user.as_slice()
+                {
+                    continue;
+                }
+                let code_hash: [u8; 32] = k[32..64].try_into().unwrap();
+                out.push(code_hash);
+            }
+            Ok(out)
+        })
+    }
+
     // ============== Per-User Secrets Index Methods (P1 of #4381) ==============
     // SEPARATE table from the single-user index above; the DelegateKey is
     // suffixed with the 32-byte UserId so each user's set is independent. The
@@ -2018,6 +2072,112 @@ impl ReDb {
             for entry in tbl.iter()? {
                 let (key, value) = entry?;
                 out.push((key.value().to_vec(), value.value().to_vec()));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Insert unless the table already holds `max` rows; count and insert in
+    /// one write transaction. `Ok(false)` when refused. A key already present
+    /// is left as it is and reported `Ok(true)`.
+    pub(crate) fn insert_native_app_grant_capped(
+        &self,
+        token_hash: &[u8; 32],
+        value: &[u8],
+        max: usize,
+    ) -> Result<bool, redb::Error> {
+        let txn = self.begin_write()?;
+        let (stored, wrote) = {
+            let mut tbl = txn.open_table(NATIVE_APP_GRANTS_TABLE)?;
+            if tbl.get(token_hash.as_slice())?.is_some() {
+                // Idempotent: already stored, not counted against the cap.
+                (true, false)
+            } else if tbl.len()? >= max as u64 {
+                (false, false)
+            } else {
+                tbl.insert(token_hash.as_slice(), value)?;
+                (true, true)
+            }
+        };
+        if wrote {
+            Self::commit_guarded(txn)?;
+        } else {
+            txn.abort()?;
+        }
+        Ok(stored)
+    }
+
+    /// Rewrite an existing row with `update(old)` in one write transaction;
+    /// never recreates an absent (revoked) row.
+    pub(crate) fn update_native_app_grant_if_present(
+        &self,
+        token_hash: &[u8; 32],
+        update: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<(), redb::Error> {
+        let txn = self.begin_write()?;
+        let changed = {
+            let mut tbl = txn.open_table(NATIVE_APP_GRANTS_TABLE)?;
+            let new = tbl
+                .get(token_hash.as_slice())?
+                .and_then(|old| update(old.value()));
+            match new {
+                Some(new) => {
+                    tbl.insert(token_hash.as_slice(), new.as_slice())?;
+                    true
+                }
+                None => false,
+            }
+        };
+        if changed {
+            Self::commit_guarded(txn)?;
+        } else {
+            txn.abort()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_native_app_grant(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, redb::Error> {
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(NATIVE_APP_GRANTS_TABLE)?;
+            Ok(tbl.get(token_hash.as_slice())?.map(|v| v.value().to_vec()))
+        })
+    }
+
+    /// `true` if a row was removed.
+    pub(crate) fn remove_native_app_grant(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<bool, redb::Error> {
+        let txn = self.begin_write()?;
+        let removed = {
+            let mut tbl = txn.open_table(NATIVE_APP_GRANTS_TABLE)?;
+            tbl.remove(token_hash.as_slice())?.is_some()
+        };
+        if removed {
+            Self::commit_guarded(txn)?;
+        } else {
+            txn.abort()?;
+        }
+        Ok(removed)
+    }
+
+    /// Every native grant, skipping rows whose key is not 32 bytes.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn load_all_native_app_grants(
+        &self,
+    ) -> Result<Vec<([u8; 32], Vec<u8>)>, redb::Error> {
+        self.read_guarded(|txn| {
+            let tbl = txn.open_table(NATIVE_APP_GRANTS_TABLE)?;
+            let mut out = Vec::new();
+            for entry in tbl.iter()? {
+                let (key, value) = entry?;
+                let Ok(hash) = <[u8; 32]>::try_from(key.value()) else {
+                    continue;
+                };
+                out.push((hash, value.value().to_vec()));
             }
             Ok(out)
         })
@@ -2599,18 +2759,29 @@ impl StateStorage for ReDb {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
-            // Default to PUT access type (1) since we're storing state
-            // Store the code hash so we can reconstruct ContractKey on load
             let code_hash: [u8; 32] = **key.code_hash();
-            // Preserve existing local_client_access flag on update
-            let existing_local = tbl
+            // When updating an already-stored contract (such as UPDATE merges),
+            // preserve existing `last_access_ms`, `access_type`, and
+            // `local_client_access` so background UPDATE churn does not reset
+            // persisted idle age or overwrite an `AccessType::Get` marker
+            // across restarts. Real GET/PUT/SUBSCRIBE accesses refresh metadata
+            // via `store_hosting_metadata`.
+            let existing = tbl
                 .get(key.as_bytes())
                 .ok()
                 .flatten()
-                .and_then(|v| HostingMetadata::from_bytes(v.value()))
-                .map(|m| m.local_client_access)
-                .unwrap_or(false);
-            let metadata = HostingMetadata::new(now_ms, 1, state_size, code_hash, existing_local);
+                .and_then(|v| HostingMetadata::from_bytes(v.value()));
+            let (last_access_ms, access_type, existing_local) = match existing {
+                Some(m) => (m.last_access_ms, m.access_type, m.local_client_access),
+                None => (now_ms, 1, false),
+            };
+            let metadata = HostingMetadata::new(
+                last_access_ms,
+                access_type,
+                state_size,
+                code_hash,
+                existing_local,
+            );
             tbl.insert(key.as_bytes(), metadata.to_bytes().as_slice())?;
         }
 
@@ -3253,6 +3424,42 @@ mod tests {
     fn test_hosting_metadata_too_short() {
         assert!(HostingMetadata::from_bytes(&[0u8; 48]).is_none());
         assert!(HostingMetadata::from_bytes(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_store_preserves_existing_last_access_ms_and_access_type() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = ReDb::new(temp_dir.path()).await.unwrap();
+        let key = make_test_key();
+        let code_hash: [u8; 32] = **key.code_hash();
+
+        // 1. Storing a brand-new key (`existing == None`) initializes metadata
+        //    with fresh `last_access_ms > 0`, `access_type == 1` (Put),
+        //    matching `size_bytes` and `code_hash`, and `local_client_access == false`.
+        db.store(key, WrappedState::new(vec![0x11u8; 32]))
+            .await
+            .unwrap();
+        let fresh = db.get_hosting_metadata(&key).unwrap().unwrap();
+        assert!(fresh.last_access_ms > 0);
+        assert_eq!(fresh.access_type, 1);
+        assert_eq!(fresh.size_bytes, 32);
+        assert_eq!(fresh.code_hash, code_hash);
+        assert!(!fresh.local_client_access);
+
+        // 2. Seed existing metadata as a genuine GET from long ago with local_client_access = true.
+        let seeded = HostingMetadata::new(42_000, 0, 16, code_hash, true);
+        db.store_hosting_metadata(&key, seeded).unwrap();
+
+        // 3. A subsequent state write (e.g. UPDATE merge) updates size_bytes
+        //    without clobbering last_access_ms, access_type, or local_client_access.
+        db.store(key, WrappedState::new(vec![0xAAu8; 128]))
+            .await
+            .unwrap();
+        let after = db.get_hosting_metadata(&key).unwrap().unwrap();
+        assert_eq!(after.last_access_ms, 42_000);
+        assert_eq!(after.access_type, 0);
+        assert_eq!(after.size_bytes, 128);
+        assert!(after.local_client_access);
     }
 
     fn make_test_key() -> ContractKey {

@@ -35,6 +35,8 @@ pub struct FailureConfig {
     pub fail_next_gets: usize,
     /// Fail the next N get_params operations
     pub fail_next_get_params: usize,
+    /// Fail the next N remove operations
+    pub fail_next_removes: usize,
     /// Fail only for specific keys
     pub fail_for_keys: Vec<ContractKey>,
 }
@@ -104,6 +106,12 @@ impl MockStateStorage {
     pub fn fail_next_get_params(&self, count: usize) {
         let mut inner = self.inner.lock().unwrap();
         inner.failure_config.fail_next_get_params = count;
+    }
+
+    /// Set to fail the next N remove operations.
+    pub fn fail_next_removes(&self, count: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.failure_config.fail_next_removes = count;
     }
 
     /// Add a key that should always fail.
@@ -300,6 +308,18 @@ impl StateStorage for MockStateStorage {
 
     async fn remove(&self, key: &ContractKey) -> Result<(), Self::Error> {
         let mut inner = self.inner.lock().unwrap();
+        if Self::should_fail_for_key(&inner, key) {
+            return Err(MockStorageError::InjectedFailure(format!(
+                "remove failed for key {}",
+                key
+            )));
+        }
+        if inner.failure_config.fail_next_removes > 0 {
+            inner.failure_config.fail_next_removes -= 1;
+            return Err(MockStorageError::InjectedFailure(
+                "remove operation failed (injected)".to_string(),
+            ));
+        }
         // HashMap::remove on an absent key is fine, so this is idempotent.
         inner.states.remove(key);
         inner.params.remove(key);

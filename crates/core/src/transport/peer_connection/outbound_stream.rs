@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     simulation::TimeSource,
-    tracing::TransferDirection,
+    tracing::{TransferDirection, TransferTransport},
     transport::{
         TransferStats, TransportError,
         congestion_control::{CongestionControl, CongestionController},
@@ -121,6 +121,7 @@ fn abandon_for_egress_wait<T: TimeSource>(
         reason,
         elapsed.as_millis() as u64,
         TransferDirection::Send,
+        TransferTransport::Udp,
     );
     release_aborted_stream_flightsize(stream_id, sent_packet_tracker, congestion_controller);
     TransportError::OutboundStreamFailed(destination_addr)
@@ -169,6 +170,35 @@ enum CappedAttempt<'a> {
     Abandon { gap: Duration, refused: bool },
 }
 
+/// Reserve connection-bucket tokens on the uncapped path (or when the node-wide
+/// cap was disabled mid-attempt). If `capped_attempt` already paid the
+/// connection bucket before the cap was disabled, consume that existing payment
+/// (`paid.spent()`) so the connection bucket is charged exactly once.
+async fn reserve_when_uncapped<T: TimeSource>(
+    token_bucket: &super::super::token_bucket::TokenBucket<T>,
+    time_source: &T,
+    payment: &mut Option<ConnectionPayment<'_, T>>,
+    packet_size: usize,
+    stream_id: Option<StreamId>,
+) {
+    if let Some(paid) = payment.take() {
+        paid.spent();
+        return;
+    }
+    let wait_time = token_bucket.reserve(packet_size);
+    if !wait_time.is_zero() {
+        if let Some(stream_id) = stream_id {
+            tracing::trace!(
+                stream_id = %stream_id.0,
+                wait_time_ms = wait_time.as_millis(),
+                packet_size,
+                "Rate limiting stream transmission"
+            );
+        }
+        time_source.sleep(wait_time).await;
+    }
+}
+
 /// One admission attempt under the node-wide cap, right after the cwnd
 /// check. The fragment pays its connection's bucket once, with `reserve`,
 /// and sleeps for the deficit: the connection's fragments are admitted in
@@ -185,9 +215,15 @@ enum CappedAttempt<'a> {
 /// wait is checked: a fragment can still fail on the node cap at the
 /// deadline. If it had to sleep, the attempt ends (`Retry`),
 /// so the cwnd check and the node-wide take of the next attempt are back to
-/// back. Then it takes from the node-wide cap with `try_take`: on a refusal
-/// it sleeps for the jittered deficit and retries, keeping the connection
-/// payment. Nothing is reserved on the node-wide cap.
+/// back. Then it waits in the node-wide cap's admission queue, the one the
+/// QUIC endpoint waits in (`StreamPacing::wait_for_admission`), racing the
+/// stream's deadline; if it had to wait the attempt ends (`Retry`) so the
+/// cwnd check comes again right before the take. Then it takes with
+/// `try_take`; a take that still fails (another sender took the refill
+/// first) retries, keeping the connection payment and its place in the
+/// queue. Nothing is reserved on the node-wide cap while the fragment waits:
+/// the queue holds a waker and a place, not bytes. Once admitted, the fragment
+/// holds one datagram until its take, at most `ADMISSION_PASS` (1 ms).
 async fn capped_attempt<'a, S: super::super::Socket, T: TimeSource>(
     socket: &'a S,
     cap: &'a super::super::egress_cap::EgressCap,
@@ -227,20 +263,28 @@ async fn capped_attempt<'a, S: super::super::Socket, T: TimeSource>(
             };
         }
     }
-    match super::super::egress_cap::try_take(socket, pacing.slept()) {
+    match pacing
+        .wait_for_admission(time_source, cap, super::super::egress_cap::PACED_TAKE_BYTES)
+        .await
+    {
+        Ok(super::super::egress_cap::Admission::Now) => {}
+        Ok(super::super::egress_cap::Admission::Waited) => return CappedAttempt::Retry,
+        Err(gap) => {
+            return CappedAttempt::Abandon {
+                gap,
+                refused: false,
+            };
+        }
+    }
+    match super::super::egress_cap::try_take(socket, pacing) {
         Ok(take) => {
             if let Some(payment) = payment.take() {
                 payment.spent();
             }
             CappedAttempt::Send(take)
         }
-        Err(deficit) => match pacing.sleep(time_source, cap, deficit).await {
-            Ok(()) => CappedAttempt::Retry,
-            Err(gap) => CappedAttempt::Abandon {
-                gap,
-                refused: false,
-            },
-        },
+        // Another sender took the refill first: queue again.
+        Err(_) => CappedAttempt::Retry,
     }
 }
 
@@ -270,8 +314,9 @@ pub(in crate::transport) fn embeds_metadata(len: usize) -> bool {
 }
 
 /// A congestion window as reported in transfer telemetry: `None` when the
-/// controller has no bounded window. FixedRate outside a loss pause reports
-/// `usize::MAX / 2`, which used to surface as `u32::MAX` after truncation.
+/// controller has no bounded window. An effectively infinite window
+/// (`usize::MAX / 2`, which FixedRate reported before it had a flight-size
+/// ceiling) used to surface as `u32::MAX` after truncation.
 fn reported_cwnd(cwnd: usize) -> Option<u32> {
     if cwnd >= usize::MAX / 2 {
         return None;
@@ -382,6 +427,7 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
         destination_addr,
         bytes_to_send,
         TransferDirection::Send,
+        TransferTransport::Udp,
     );
 
     tracing::debug!(
@@ -430,13 +476,15 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
         // `capped_attempt`: the fragment pays the per-connection bucket once,
         // in order (reserve and sleep), and keeps that payment; then each
         // attempt checks cwnd and takes from the node-wide bucket back to
-        // back, with no await between them and the send. A refused node-wide
-        // take sleeps for the deficit with jitter and starts again from the
-        // cwnd check. Nothing is held on the node-wide bucket while waiting.
+        // back, with no await between them and the send. Before each take the
+        // fragment waits its turn in the node-wide admission queue
+        // (`StreamPacing::wait_for_admission`), and a take that fails queues
+        // again at its place. Nothing is held on the node-wide bucket while
+        // waiting; an admitted fragment holds its datagram for at most 1 ms.
         // `CWND_WAIT_TIMEOUT` counts only time spent waiting for cwnd, summed
         // over the attempts.
         let mut cwnd_waited = Duration::ZERO;
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let egress_take = loop {
             // BBR congestion control - wait until cwnd has space for this packet.
             // This enforces the congestion window calculated by BBR's state machine.
@@ -482,6 +530,10 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
                 // is noticed at the deadline). The time counts as `other`.
                 if let (Some(cap), Some(pacing)) = (socket.egress_cap(), pacing.as_mut()) {
                     if let Err(gap) = pacing.check(&time_source, cap) {
+                        if let Some(tx) = completion_tx {
+                            let _ignored =
+                                tx.send(crate::transport::StreamSendOutcome::EgressAbandoned);
+                        }
                         return Err(abandon_for_egress_wait(
                             stream_id,
                             destination_addr,
@@ -522,6 +574,7 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
                         ),
                         elapsed.as_millis() as u64,
                         TransferDirection::Send,
+                        TransferTransport::Udp,
                     );
                     // Aggregate sender-abort counter (Group B telemetry): the
                     // cwnd-wait timed out (ACKs stopped arriving) and this stream is
@@ -576,16 +629,15 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
 
             // Token bucket rate limiting - reserve tokens and wait if needed
             let Some(cap) = socket.egress_cap() else {
-                let wait_time = token_bucket.reserve(packet_size);
-                if !wait_time.is_zero() {
-                    tracing::trace!(
-                        stream_id = %stream_id.0,
-                        wait_time_ms = wait_time.as_millis(),
-                        packet_size,
-                        "Rate limiting stream transmission"
-                    );
-                    time_source.sleep(wait_time).await;
-                }
+                pacing = None;
+                reserve_when_uncapped(
+                    &token_bucket,
+                    &time_source,
+                    &mut payment,
+                    packet_size,
+                    Some(stream_id),
+                )
+                .await;
                 break None;
             };
 
@@ -611,6 +663,11 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
                 CappedAttempt::Send(take) => break take,
                 CappedAttempt::Retry => {}
                 CappedAttempt::Abandon { gap, refused } => {
+                    // Named, so the node can attribute the abandon (#6143).
+                    if let Some(tx) = completion_tx {
+                        let _ignored =
+                            tx.send(crate::transport::StreamSendOutcome::EgressAbandoned);
+                    }
                     return Err(abandon_for_egress_wait(
                         stream_id,
                         destination_addr,
@@ -700,6 +757,7 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
                 e.to_string(),
                 elapsed.as_millis() as u64,
                 TransferDirection::Send,
+                TransferTransport::Udp,
             );
             // Release this stream's in-flight bytes (#4345). Two parts:
             // (1) drop_stream releases the already-sent, tracked fragments;
@@ -802,6 +860,7 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
         end.min_rtt_ms,
         Some(peak_flightsize.min(u32::MAX as usize) as u32),
         TransferDirection::Send,
+        TransferTransport::Udp,
     );
 
     // Signal completion (success path) so broadcast queue can release the
@@ -1034,6 +1093,7 @@ where
         destination_addr,
         total_bytes,
         TransferDirection::Send,
+        TransferTransport::Udp,
     );
 
     tracing::debug!(
@@ -1091,6 +1151,7 @@ where
                     ),
                     elapsed.as_millis() as u64,
                     TransferDirection::Send,
+                    TransferTransport::Udp,
                 );
                 // Stall is in the UPSTREAM inbound feed, not the downstream
                 // connection — fail only this stream so other ops multiplexed
@@ -1117,6 +1178,7 @@ where
                     format!("inbound stream error: {e}"),
                     elapsed.as_millis() as u64,
                     TransferDirection::Send,
+                    TransferTransport::Udp,
                 );
                 // Error is on the UPSTREAM inbound stream, not the downstream
                 // connection — fail only this stream (#4345), same rationale as
@@ -1134,7 +1196,7 @@ where
 
         // Admission as in `send_stream`; see there.
         let mut cwnd_waited = Duration::ZERO;
-        let mut payment = None;
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
         let egress_take = loop {
             // BBR congestion control - wait until cwnd has space for this packet.
             //
@@ -1223,6 +1285,7 @@ where
                         ),
                         elapsed.as_millis() as u64,
                         TransferDirection::Send,
+                        TransferTransport::Udp,
                     );
                     // Fail only this stream, not the connection (#4345). See the
                     // matching site in send_stream for the rationale. Release the
@@ -1249,10 +1312,9 @@ where
 
             // Token bucket rate limiting
             let Some(cap) = socket.egress_cap() else {
-                let wait_time = token_bucket.reserve(packet_size);
-                if !wait_time.is_zero() {
-                    time_source.sleep(wait_time).await;
-                }
+                pacing = None;
+                reserve_when_uncapped(&token_bucket, &time_source, &mut payment, packet_size, None)
+                    .await;
                 break None;
             };
 
@@ -1365,6 +1427,7 @@ where
                 e.to_string(),
                 elapsed.as_millis() as u64,
                 TransferDirection::Send,
+                TransferTransport::Udp,
             );
             // Release this stream's in-flight bytes (#4345): drop_stream for the
             // already-forwarded tracked fragments, plus packet_size for the
@@ -1427,6 +1490,7 @@ where
             format!("inbound stream ended short: forwarded {sent_so_far}/{total_bytes} bytes"),
             elapsed.as_millis() as u64,
             TransferDirection::Send,
+            TransferTransport::Udp,
         );
         release_aborted_stream_flightsize(
             outbound_stream_id,
@@ -1476,6 +1540,7 @@ where
         end.min_rtt_ms,
         Some(peak_flightsize.min(u32::MAX as usize) as u32),
         TransferDirection::Send,
+        TransferTransport::Udp,
     );
 
     Ok(TransferStats {
@@ -1506,7 +1571,7 @@ mod telemetry_tests {
     use super::*;
     use crate::simulation::VirtualTime;
 
-    /// FixedRate's unbounded window (`usize::MAX / 2`) is not a measurement
+    /// An unbounded window (`usize::MAX / 2`) is not a measurement
     /// and must not surface as `u32::MAX`.
     #[test]
     fn reported_cwnd_hides_unbounded_window() {
@@ -1547,7 +1612,8 @@ mod telemetry_tests {
                 match action {
                     ResendActionForTest::Resend(..) => break,
                     ResendActionForTest::TlpProbe(..) => continue,
-                    other @ (ResendActionForTest::WaitUntil(_)
+                    other @ (ResendActionForTest::Idle
+                    | ResendActionForTest::WaitUntil(_)
                     | ResendActionForTest::Abandon { .. }) => {
                         panic!("expected a resend, got {other:?}")
                     }
@@ -2451,6 +2517,188 @@ mod tests {
         Ok(())
     }
 
+    /// Sends `len` bytes with the default controller (FixedRate at its
+    /// default rate, paced by a token bucket at that rate) to a receiver that
+    /// confirms every packet `receipt_delay` after it arrives, the way a peer
+    /// does across a round trip plus its receipt delay. Returns the result and
+    /// the largest flight size seen.
+    async fn stream_with_delayed_receipts(
+        len: usize,
+        receipt_delay: Duration,
+    ) -> (
+        Result<crate::transport::TransferStats, TransportError>,
+        usize,
+    ) {
+        use crate::transport::fixed_rate::DEFAULT_RATE_BYTES_PER_SEC;
+        use std::collections::VecDeque;
+        let (outbound_sender, mut outbound_receiver) =
+            mpsc::channel::<(SocketAddr, Arc<[u8]>)>(1024);
+        let remote_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080);
+        let cipher = random_cipher();
+        let congestion_controller = CongestionControlConfig::default().build_arc();
+        let sent_tracker = Arc::new(parking_lot::Mutex::new(SentPacketTracker::new()));
+        let token_bucket = Arc::new(TokenBucket::new(
+            DEFAULT_RATE_BYTES_PER_SEC / 10,
+            DEFAULT_RATE_BYTES_PER_SEC,
+        ));
+
+        let receiver = {
+            let (cipher, tracker, cc) = (
+                cipher.clone(),
+                sent_tracker.clone(),
+                congestion_controller.clone(),
+            );
+            GlobalExecutor::spawn(async move {
+                let mut arrived: VecDeque<(tokio::time::Instant, u32)> = VecDeque::new();
+                let mut peak = 0usize;
+                loop {
+                    peak = peak.max(cc.flightsize());
+                    let due = arrived.front().map(|(at, _)| *at + receipt_delay);
+                    tokio::select! {
+                        packet = outbound_receiver.recv() => {
+                            let Some((_, packet)) = packet else { break };
+                            let decrypted = PacketData::<_, MAX_PACKET_SIZE>::from_buf(packet.as_ref())
+                                .try_decrypt_sym(&cipher)
+                                .expect("decrypt");
+                            let message = SymmetricMessage::deser(decrypted.data()).expect("deser");
+                            arrived.push_back((tokio::time::Instant::now(), message.packet_id));
+                        }
+                        _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                            let now = tokio::time::Instant::now();
+                            let mut ids = Vec::new();
+                            while arrived.front().is_some_and(|(at, _)| *at + receipt_delay <= now) {
+                                ids.push(arrived.pop_front().expect("checked").1);
+                            }
+                            let (acks, _) = tracker.lock().report_received_receipts(&ids);
+                            for (rtt, size, token) in acks {
+                                cc.on_ack_with_token(rtt.unwrap_or(receipt_delay), size, token);
+                            }
+                        }
+                    }
+                }
+                peak
+            })
+        };
+        let result = send_stream(
+            StreamId::next_transport_internal(),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(TestSocket::new(outbound_sender)),
+            remote_addr,
+            Bytes::from(vec![7u8; len]),
+            cipher,
+            sent_tracker,
+            token_bucket,
+            congestion_controller,
+            RealTime::new(),
+            None,
+            None,
+            None,
+        )
+        .await;
+        let peak = tokio::time::timeout(Duration::from_secs(60), receiver)
+            .await
+            .expect("the socket is dropped when send_stream returns")
+            .expect("join error");
+        (result, peak)
+    }
+
+    /// The flight-size ceiling never stops a stream to a peer that sends
+    /// receipts (#6284 measured 64 KiB to 4 MiB sends failing on the cwnd
+    /// wait). At the default rate a peer confirming each packet 1 s after it
+    /// arrives keeps about 1.25 MB in flight against a ceiling of 10 MB, and a
+    /// whole 4 MiB stream fits under the ceiling even with no receipts at all.
+    /// A 32 MiB stream, longer than the ceiling, completes too.
+    #[tokio::test(start_paused = true)]
+    async fn streams_with_receipts_complete_under_the_flight_ceiling() {
+        let ceiling = crate::transport::fixed_rate::MAX_FLIGHT_SECS
+            * crate::transport::fixed_rate::DEFAULT_RATE_BYTES_PER_SEC;
+        assert!(4 * 1024 * 1024 < ceiling, "a 4 MiB stream fits outright");
+        for len in [4 * 1024 * 1024, 32 * 1024 * 1024] {
+            let (result, peak) = stream_with_delayed_receipts(len, Duration::from_secs(1)).await;
+            let stats = result.unwrap_or_else(|e| panic!("{len} B stream failed: {e:?}"));
+            assert_eq!(stats.bytes_transferred, len as u64);
+            assert!(
+                peak < ceiling / 4,
+                "{len} B: flight reached {peak} of the {ceiling} ceiling"
+            );
+        }
+    }
+
+    /// A peer that confirms nothing cannot make `send_stream` send more than
+    /// the default controller's flight-size ceiling: the stream stops at the
+    /// ceiling, waits for receipts, and fails after `CWND_WAIT_TIMEOUT`.
+    ///
+    /// Under the default `FixedRate` controller cwnd used to be
+    /// `usize::MAX / 2`, so the whole 32 MiB went out and every packet stayed
+    /// in the sent-packet tracker.
+    #[tokio::test(start_paused = true)]
+    async fn send_stream_stops_at_the_default_flight_ceiling_without_receipts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (outbound_sender, mut outbound_receiver) =
+            mpsc::channel::<(SocketAddr, Arc<[u8]>)>(1024);
+        let remote_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080);
+        let message = vec![0u8; 32 * 1024 * 1024];
+
+        let congestion_controller = CongestionControlConfig::default().build_arc();
+        // The default controller is FixedRate at its default rate.
+        let ceiling = crate::transport::fixed_rate::MAX_FLIGHT_SECS
+            * crate::transport::fixed_rate::DEFAULT_RATE_BYTES_PER_SEC;
+        assert!(
+            ceiling < message.len() / 2,
+            "premise: the ceiling ({ceiling}) is well below the message"
+        );
+        let sent_tracker = Arc::new(parking_lot::Mutex::new(SentPacketTracker::new()));
+        // Never the limit: the window alone decides how much is sent.
+        let token_bucket = Arc::new(TokenBucket::new(1 << 30, 1 << 30));
+
+        let drained = GlobalExecutor::spawn(async move {
+            let mut bytes = 0usize;
+            while let Some((_, packet)) = outbound_receiver.recv().await {
+                bytes += packet.len();
+            }
+            bytes
+        });
+        let result = send_stream(
+            StreamId::next_transport_internal(),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(TestSocket::new(outbound_sender)),
+            remote_addr,
+            Bytes::from(message),
+            random_cipher(),
+            sent_tracker.clone(),
+            token_bucket,
+            congestion_controller.clone(),
+            RealTime::new(),
+            None,
+            None,
+            None,
+        )
+        .await;
+        // The socket, and with it the channel's sender, went with send_stream.
+        let sent_bytes = tokio::time::timeout(Duration::from_secs(60), drained)
+            .await
+            .expect("the socket is dropped when send_stream returns")
+            .expect("join error");
+
+        assert!(
+            matches!(result, Err(TransportError::OutboundStreamFailed(_))),
+            "a stream nobody confirms fails at the ceiling, got: {result:?}"
+        );
+        // Wire bytes carry each packet's header and authentication tag on
+        // top of what flight size counts, well under a tenth.
+        assert!(
+            sent_bytes <= ceiling + ceiling / 10,
+            "sent {sent_bytes} bytes without a receipt; the ceiling is {ceiling}"
+        );
+        assert!(
+            sent_bytes + 2 * MAX_PACKET_SIZE > ceiling,
+            "premise: the window filled ({sent_bytes} of {ceiling})"
+        );
+        // The abort released what it had in flight (#4345).
+        assert_eq!(congestion_controller.flightsize(), 0);
+        Ok(())
+    }
+
     fn big_cwnd() -> Arc<CongestionController<RealTime>> {
         CongestionControlConfig::from_ledbat_config(LedbatConfig {
             initial_cwnd: 1_000_000,
@@ -3283,6 +3531,67 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// A relay piping a QUIC-fed inbound stream onward over UDP keeps the UDP
+    /// 5 s source gap, however long the source path's own gap is: the UDP
+    /// receiver downstream gives up after 5 s, so waiting longer would only
+    /// keep sending to a peer that has gone. A 6 s gap fails the pipe even
+    /// though the source path's gap (24 x 800 ms) would allow it.
+    #[tokio::test(start_paused = true)]
+    async fn a_udp_pipe_keeps_five_seconds_for_a_quic_fed_source() {
+        use crate::transport::peer_connection::streaming::{PathRtt, QuicSourcePath, StreamHandle};
+        use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+
+        let (outbound_sender, mut outbound_receiver) = mpsc::channel(1000);
+        let drain = tokio::spawn(async move { while outbound_receiver.recv().await.is_some() {} });
+        let remote_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080);
+        let total = FRAGMENT_PAYLOAD_SIZE * 2;
+        let source = StreamHandle::new_quic(StreamId::next(), total as u64);
+        source
+            .quic_source()
+            .expect("QUIC-fed")
+            .set_path(QuicSourcePath {
+                rtt: Arc::new(PathRtt::new(Duration::from_millis(800))),
+                idle: Duration::from_secs(30),
+                throttle: None,
+            });
+        assert!(source.fragment_gap_limit() > Duration::from_secs(6));
+        let piped_id = StreamId::next();
+        let pipe_task = GlobalExecutor::spawn(pipe_stream(
+            source.fork().into(),
+            piped_id,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(TestSocket::new(outbound_sender)),
+            remote_addr,
+            random_cipher(),
+            Arc::new(parking_lot::Mutex::new(SentPacketTracker::new())),
+            Arc::new(TokenBucket::new(1_000_000, 100_000_000)),
+            big_cwnd(),
+            RealTime::new(),
+            None,
+            None,
+        ));
+        source
+            .push_fragment(1, Bytes::from(vec![1u8; FRAGMENT_PAYLOAD_SIZE]))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        source
+            .push_fragment(2, Bytes::from(vec![2u8; FRAGMENT_PAYLOAD_SIZE]))
+            .unwrap();
+        pipe_task
+            .await
+            .expect("join error")
+            .expect_err("a 6 s gap fails a UDP pipe whatever its source");
+        drain.abort();
+        // Reported as a UDP transfer, though its source is QUIC-fed.
+        assert_eq!(
+            crate::transport::metrics::transfer_events_of(piped_id.0 as u64),
+            [
+                ("transfer_started", crate::tracing::TransferTransport::Udp),
+                ("transfer_failed", crate::tracing::TransferTransport::Udp)
+            ]
+        );
     }
 
     /// Regression test for #4345 (relay-pipe inbound-stream-error path,
@@ -4120,6 +4429,55 @@ mod egress_cap_tests {
         );
     }
 
+    /// #6143: a stream failed at the egress deadline names that cause on its
+    /// completion sender, so the node can attribute the abandon to a
+    /// contract. The transport itself logs it per stream at debug only.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_egress_abandon_is_reported_on_the_completion_sender() {
+        let _seed = GlobalRng::seed_guard(10);
+        let time = VirtualTime::new();
+        let socket = Arc::new(DemuxSocket::wrap(
+            RecordingSocket::new(&time, None),
+            Some(EgressCap::new(100, time.clone())),
+        ));
+        let (congestion, bucket) = own_connection(&time);
+        let payload = Sender::Send.fragment_payload();
+        let (completion_tx, mut completion_rx) = oneshot::channel();
+        let task = GlobalExecutor::spawn(send_stream(
+            StreamId::next_transport_internal(),
+            Arc::new(AtomicU32::new(0)),
+            socket.clone(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000)),
+            Bytes::from(vec![0u8; 10 * payload]),
+            Aes128Gcm::new_from_slice(&[7u8; 16]).unwrap(),
+            Arc::new(parking_lot::Mutex::new(
+                SentPacketTracker::new_with_time_source(time.clone()),
+            )),
+            bucket,
+            congestion,
+            time.clone(),
+            None,
+            Some(completion_tx),
+            None,
+        ));
+        let results = drive_results(&time, vec![task]).await;
+        assert!(
+            matches!(results[0], Err(TransportError::OutboundStreamFailed(_))),
+            "premise: the stream is failed at the deadline: {:?}",
+            results[0]
+        );
+        let stats = socket.egress_cap().expect("cap").stats();
+        assert_eq!(
+            stats.streams_abandoned,
+            [1, 0, 0],
+            "premise: blamed on the cap"
+        );
+        assert_eq!(
+            completion_rx.try_recv(),
+            Ok(crate::transport::StreamSendOutcome::EgressAbandoned)
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn send_stream_fails_when_a_fragment_waits_past_the_deadline() {
         a_stream_fails_when_a_fragment_waits_past_the_deadline(Sender::Send).await;
@@ -4349,6 +4707,87 @@ mod egress_cap_tests {
             let stats = socket.egress_cap().expect("cap").stats();
             assert_eq!(stats.streams_abandoned.iter().sum::<u64>(), 1);
         }
+    }
+
+    /// #6143: the abandon in the cwnd wait (the scenario above) names its
+    /// cause on the completion sender too, not only the one at the capped
+    /// take (`an_egress_abandon_is_reported_on_the_completion_sender`). Only
+    /// `send_stream` takes a completion sender. Failing at the 5 s deadline
+    /// is what shows the cwnd wait's check fired: the capped take is never
+    /// reached while the window is full, and the generic cwnd timeout fires
+    /// later and reports no egress abandon.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cwnd_wait_abandon_is_reported_on_the_completion_sender() {
+        const DEADLINE: Duration = crate::transport::egress_cap::PACED_WAIT_DEADLINE;
+        let _seed = GlobalRng::seed_guard(15);
+        let time = VirtualTime::new();
+        let cap = EgressCap::new(500, time.clone());
+        cap.charge_unpaced(cap.burst_bytes() as usize - 1_200);
+        let socket = Arc::new(DemuxSocket::wrap(
+            RecordingSocket::new(&time, None),
+            Some(cap),
+        ));
+        let congestion = window(20 * MAX_DATA_SIZE, &time);
+        let filler = {
+            let (congestion, time) = (congestion.clone(), time.clone());
+            GlobalExecutor::spawn(async move {
+                time.sleep(Duration::from_secs(1)).await;
+                let filled = 20 * MAX_DATA_SIZE;
+                let _token = congestion.on_send_with_token(filled);
+                for _ in 0..10_000 {
+                    time.sleep(Duration::from_millis(1)).await;
+                }
+                congestion.release_flightsize(filled);
+                Err::<TransferStats, _>(TransportError::ChannelClosed)
+            })
+        };
+        let payload = Sender::Send.fragment_payload();
+        let (completion_tx, mut completion_rx) = oneshot::channel();
+        let stream = GlobalExecutor::spawn(send_stream(
+            StreamId::next_transport_internal(),
+            Arc::new(AtomicU32::new(0)),
+            socket.clone(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000)),
+            Bytes::from(vec![0u8; 3 * payload]),
+            Aes128Gcm::new_from_slice(&[7u8; 16]).unwrap(),
+            Arc::new(parking_lot::Mutex::new(
+                SentPacketTracker::new_with_time_source(time.clone()),
+            )),
+            own_connection(&time).1,
+            congestion,
+            time.clone(),
+            None,
+            Some(completion_tx),
+            None,
+        ));
+        let start = time.now_nanos();
+        let results = drive_results(&time, vec![stream]).await;
+        let elapsed = Duration::from_nanos(time.now_nanos() - start);
+        filler.abort();
+        assert!(
+            matches!(results[0], Err(TransportError::OutboundStreamFailed(_))),
+            "premise: the stream is failed at the deadline: {:?}",
+            results[0]
+        );
+        assert!(
+            elapsed >= DEADLINE && elapsed < DEADLINE + Duration::from_millis(100),
+            "failed at {elapsed:?}, expected the cwnd wait's 5 s deadline"
+        );
+        assert_eq!(
+            socket
+                .egress_cap()
+                .expect("cap")
+                .stats()
+                .streams_abandoned
+                .iter()
+                .sum::<u64>(),
+            1,
+            "premise: blamed on the cap"
+        );
+        assert_eq!(
+            completion_rx.try_recv(),
+            Ok(crate::transport::StreamSendOutcome::EgressAbandoned)
+        );
     }
 
     /// The check before the take is the one that fires when the window is
@@ -4656,9 +5095,9 @@ mod egress_cap_tests {
         // A round holds ROUND_LIMIT reservations, so at most about
         // ROUND_LIMIT streams can keep a reservation within the deadline at
         // once; streams admitted past that are refused at a later fragment.
-        // Measured: 20 of 30, send and pipe. The run draws no randomness
-        // (the node cap never refuses, so no jittered sleep happens; checked
-        // below), so the count does not vary with the seed. The floor leaves
+        // Measured: 20 of 30, send and pipe. The node cap never binds here
+        // (checked below), so the count does not vary with the seed. The
+        // floor leaves
         // 4 streams for rounding at the round boundary.
         const MIN_SURVIVORS: usize = ROUND_LIMIT - 4;
         const FRAGMENTS: usize = 8;
@@ -5195,6 +5634,309 @@ mod egress_cap_tests {
         }
     }
 
+    /// Several streams sharing one connection's window under a binding cap,
+    /// beside many streams on other connections. The window holds one fragment
+    /// and an ACK takes 30 ms, so a stream the queue admits usually finds the
+    /// window full and waits past `ADMISSION_PASS` before its take. It keeps
+    /// its place in the queue meanwhile, so its worst gap between fragments is
+    /// about one turn of the queue (34 senders at 50 kB/s: 0.82 s; measured
+    /// 0.86 s). Before, it went to the back each time and lost a whole turn:
+    /// the worst gap was 1.61 s, two turns. At a queue turn of 3 s, two turns
+    /// miss the 5 s deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn streams_sharing_a_window_keep_their_turn_under_a_binding_cap() {
+        const RATE: u64 = 50_000;
+        const SHARED: u16 = 4;
+        const OTHERS: u16 = 30;
+        let _seed = GlobalRng::seed_guard(8);
+        let time = VirtualTime::new();
+        let sender = Sender::Send;
+        let payload = sender.fragment_payload();
+        let congestion = window(payload, &time);
+        let socket = Arc::new(DemuxSocket::wrap(
+            RecordingSocket::new(
+                &time,
+                Some(Acks {
+                    congestion: congestion.clone(),
+                    per_fragment: payload,
+                    timing: AckTiming::After(Duration::from_millis(30)),
+                    ports: 20_000..20_000 + SHARED,
+                }),
+            ),
+            Some(EgressCap::new(RATE, time.clone())),
+        ));
+        let shared_bucket = Arc::new(TokenBucket::new_with_time_source(
+            PER_CONNECTION_BURST,
+            PER_CONNECTION,
+            time.clone(),
+        ));
+        let mut tasks: Vec<_> = (0..SHARED)
+            .map(|i| {
+                spawn_stream(
+                    StreamSpec {
+                        sender,
+                        fragments: 12,
+                        port: 20_000 + i,
+                        congestion: congestion.clone(),
+                        bucket: shared_bucket.clone(),
+                    },
+                    &socket,
+                    &time,
+                )
+            })
+            .collect();
+        tasks.extend((0..OTHERS).map(|i| {
+            let (congestion, bucket) = own_connection(&time);
+            spawn_stream(
+                StreamSpec {
+                    sender,
+                    fragments: 12,
+                    port: 30_000 + i,
+                    congestion,
+                    bucket,
+                },
+                &socket,
+                &time,
+            )
+        }));
+        let results = drive_results(&time, tasks).await;
+        let stats = socket.egress_cap().expect("cap").stats();
+        let failed = results.iter().filter(|r| r.is_err()).count();
+        let sent = sent(&socket);
+        let worst_shared_gap = (0..SHARED)
+            .map(|i| {
+                let times: Vec<u64> = sent
+                    .iter()
+                    .filter(|s| s.2 == 20_000 + i)
+                    .map(|s| s.0)
+                    .collect();
+                times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            stats.packets[EgressDecision::Waited as usize] > 0,
+            "premise: the cap binds"
+        );
+        assert_eq!(
+            failed,
+            0,
+            "every stream sent; abandoned {:?}, worst gap on the shared window {} ms",
+            stats.streams_abandoned,
+            worst_shared_gap / 1_000_000
+        );
+        let turn = u64::from(SHARED + OTHERS) * 1_200 * 1_000_000_000 / RATE;
+        assert!(
+            worst_shared_gap < turn * 3 / 2,
+            "a stream on the shared window waited {} ms between fragments, \
+             a turn of the queue is {} ms",
+            worst_shared_gap / 1_000_000,
+            turn / 1_000_000
+        );
+    }
+
+    /// Poll `fut` to its end, moving `time` to its next wakeup whenever it
+    /// waits. For a future that borrows, which `drive` cannot spawn.
+    async fn run_virtual<F: std::future::Future>(time: &VirtualTime, fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        for _ in 0..1_000_000 {
+            if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+            tokio::task::yield_now().await;
+            time.advance_to_next_wakeup();
+        }
+        panic!("the future never finished");
+    }
+
+    /// A socket with an empty node cap of `rate`, a connection bucket that
+    /// never binds, and a fresh stream's pacing.
+    fn capped_fixture(
+        rate: u64,
+    ) -> (
+        VirtualTime,
+        DemuxSocket<RecordingSocket>,
+        TokenBucket<VirtualTime>,
+        crate::transport::egress_cap::StreamPacing,
+    ) {
+        let time = VirtualTime::new();
+        let socket = DemuxSocket::wrap(
+            RecordingSocket::new(&time, None),
+            Some(EgressCap::new(rate, time.clone())),
+        );
+        let cap = socket.egress_cap().expect("cap");
+        cap.charge_unpaced(cap.burst_bytes() as usize);
+        let bucket = TokenBucket::new_with_time_source(1_000_000, 100_000_000, time.clone());
+        let pacing = crate::transport::egress_cap::StreamPacing::new(&time);
+        (time, socket, bucket, pacing)
+    }
+
+    /// `capped_attempt` on a saturated cap: the fragment waits its turn in the
+    /// queue, and the attempt ends `Retry` so the caller re-checks cwnd right
+    /// before the take. The next attempt, with a second sender now queued
+    /// behind it, takes its turn and sends. A cwnd wait past the pass (5 ms
+    /// here) does not cost it that turn: it queues again at the place it was
+    /// admitted from, ahead of the sender that queued after it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn capped_attempt_retries_after_a_queue_wait_and_keeps_its_turn() {
+        use crate::transport::egress_cap::AdmissionWaiter;
+        use futures::FutureExt;
+        for cwnd_wait in [Duration::ZERO, Duration::from_millis(5)] {
+            let (time, socket, bucket, mut pacing) = capped_fixture(100_000);
+            let cap = socket.egress_cap().expect("cap");
+            let mut payment: Option<ConnectionPayment<'_, _>> = None;
+            let first = run_virtual(
+                &time,
+                capped_attempt(
+                    &socket,
+                    cap,
+                    &bucket,
+                    &time,
+                    &mut pacing,
+                    &mut payment,
+                    1_000,
+                ),
+            )
+            .await;
+            assert!(
+                matches!(first, CappedAttempt::Retry),
+                "{cwnd_wait:?}: waited"
+            );
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut other = AdmissionWaiter::default();
+            assert!(
+                cap.poll_admit(1_200, &mut other, &mut cx).is_pending(),
+                "premise: another sender queued behind"
+            );
+            time.advance(cwnd_wait);
+            let second = capped_attempt(
+                &socket,
+                cap,
+                &bucket,
+                &time,
+                &mut pacing,
+                &mut payment,
+                1_000,
+            )
+            .now_or_never();
+            assert!(
+                matches!(second, Some(CappedAttempt::Send(Some(_)))),
+                "{cwnd_wait:?}: its turn, at once"
+            );
+        }
+    }
+
+    /// A take that fails after the queue admitted the fragment (an unpaced send
+    /// took the datagram) ends the attempt `Retry`, and the fragment then sends
+    /// once the bucket refills, ahead of a sender that queued after it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn capped_attempt_retries_a_failed_take_at_its_place() {
+        use crate::transport::egress_cap::AdmissionWaiter;
+        use futures::FutureExt;
+        let (time, socket, bucket, mut pacing) = capped_fixture(100_000);
+        let cap = socket.egress_cap().expect("cap");
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
+        let first = run_virtual(
+            &time,
+            capped_attempt(
+                &socket,
+                cap,
+                &bucket,
+                &time,
+                &mut pacing,
+                &mut payment,
+                1_000,
+            ),
+        )
+        .await;
+        assert!(matches!(first, CappedAttempt::Retry));
+        cap.charge_unpaced(1_200);
+        let failed = capped_attempt(
+            &socket,
+            cap,
+            &bucket,
+            &time,
+            &mut pacing,
+            &mut payment,
+            1_000,
+        )
+        .now_or_never();
+        assert!(
+            matches!(failed, Some(CappedAttempt::Retry)),
+            "the take failed and the fragment goes round again"
+        );
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut other = AdmissionWaiter::default();
+        assert!(cap.poll_admit(1_200, &mut other, &mut cx).is_pending());
+        let sent = run_virtual(
+            &time,
+            capped_attempt(
+                &socket,
+                cap,
+                &bucket,
+                &time,
+                &mut pacing,
+                &mut payment,
+                1_000,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(sent, CappedAttempt::Retry),
+            "it waited for the refill at its place, then re-checks cwnd"
+        );
+        let sent = capped_attempt(
+            &socket,
+            cap,
+            &bucket,
+            &time,
+            &mut pacing,
+            &mut payment,
+            1_000,
+        )
+        .now_or_never();
+        assert!(matches!(sent, Some(CappedAttempt::Send(Some(_)))));
+        assert!(
+            cap.poll_admit(1_200, &mut other, &mut cx).is_pending(),
+            "the later sender is still behind"
+        );
+    }
+
+    /// A fragment still waiting in the queue when its gap reaches
+    /// `PACED_WAIT_DEADLINE` fails its stream as abandoned, not refused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn capped_attempt_abandons_a_fragment_that_waits_past_the_deadline() {
+        // 1 kB/s: a datagram takes 1.2 s, and the gap is 4.5 s in.
+        let (time, socket, bucket, mut pacing) = capped_fixture(1_000);
+        let cap = socket.egress_cap().expect("cap");
+        time.advance(Duration::from_millis(4_500));
+        cap.charge_unpaced(cap.level_bytes().max(0) as usize);
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
+        let attempt = run_virtual(
+            &time,
+            capped_attempt(
+                &socket,
+                cap,
+                &bucket,
+                &time,
+                &mut pacing,
+                &mut payment,
+                1_000,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(attempt, CappedAttempt::Abandon { refused: false, gap }
+                if gap >= crate::transport::egress_cap::PACED_WAIT_DEADLINE),
+            "abandoned at the deadline"
+        );
+        assert_eq!(cap.stats().streams_abandoned.iter().sum::<u64>(), 1);
+    }
+
     /// The fail-fast boundary, on `capped_attempt` itself: a reservation
     /// whose wait equals the time left in the gap (here 3 s, the gap already
     /// 2 s into `PACED_WAIT_DEADLINE`) is refused (the stream fails as
@@ -5217,7 +5959,7 @@ mod egress_cap_tests {
             // waits (1 000 + owed) / 1 000 s.
             bucket.reserve(1_000 + owed_bytes);
             let owed = bucket.reserve(0);
-            let mut payment = None;
+            let mut payment: Option<ConnectionPayment<'_, _>> = None;
             let attempt = capped_attempt(
                 &socket,
                 cap,
@@ -5247,5 +5989,90 @@ mod egress_cap_tests {
                 drop(payment);
             }
         }
+    }
+
+    /// Disabling the node-wide egress cap mid-attempt after `capped_attempt`
+    /// already paid the connection bucket must consume that payment without
+    /// reserving a second time (and without refunding it on drop).
+    #[tokio::test(flavor = "current_thread")]
+    async fn disabling_cap_mid_attempt_spends_existing_payment_without_double_reserve() {
+        let time = VirtualTime::new();
+        let socket = DemuxSocket::wrap(
+            RecordingSocket::new(&time, None),
+            Some(EgressCap::new(10_000, time.clone())),
+        );
+        let cap_handle = socket.egress_cap_handle().expect("cap handle").clone();
+        // Empty the node-wide cap so `capped_attempt` queues and returns Retry
+        // while keeping its `ConnectionPayment` alive across the retry loop.
+        cap_handle.charge_unpaced(cap_handle.level_bytes().max(0) as usize);
+
+        // Connection bucket at 10 KB/s with 1 KB capacity: a single 1 000-byte
+        // payment leaves 0 bytes; a second 1 000-byte reserve would add 100 ms debt.
+        let bucket = TokenBucket::new_with_time_source(1_000, 10_000, time.clone());
+        let mut pacing = crate::transport::egress_cap::StreamPacing::new(&time);
+        let mut payment: Option<ConnectionPayment<'_, _>> = None;
+
+        let cap = socket.egress_cap().expect("cap enabled");
+        let attempt = run_virtual(
+            &time,
+            capped_attempt(
+                &socket,
+                cap,
+                &bucket,
+                &time,
+                &mut pacing,
+                &mut payment,
+                1_000,
+            ),
+        )
+        .await;
+        assert!(matches!(attempt, CappedAttempt::Retry));
+        assert!(
+            payment.is_some(),
+            "capped_attempt must hold the connection payment across Retry"
+        );
+
+        // Put the connection bucket into observable 100 ms debt (-1 000 bytes
+        // at 10 KB/s) so both bugs become immediately detectable:
+        // - double-reserving 1 000 bytes would push debt from 100 ms to 200 ms;
+        // - dropping `payment` without `paid.spent()` would refund 1 000 bytes
+        //   and drop debt from 100 ms down to 0 ms.
+        let debt_before = bucket.reserve(2_000);
+        assert_eq!(debt_before, Duration::from_millis(100));
+        assert_eq!(bucket.reserve(0), Duration::from_millis(100));
+
+        // Live-disable the cap while `payment` is still pending, then execute
+        // the uncapped branch that `send_stream` and `pipe_stream` take.
+        cap_handle.set_rate(0);
+        assert!(socket.egress_cap().is_none(), "cap disabled live");
+
+        let t_paid = time.now();
+        reserve_when_uncapped(&bucket, &time, &mut payment, 1_000, None).await;
+        assert!(payment.is_none(), "existing payment must be consumed");
+        assert_eq!(
+            time.now(),
+            t_paid,
+            "spending an already-paid reservation must not sleep"
+        );
+        assert_eq!(
+            bucket.reserve(0),
+            Duration::from_millis(100),
+            "connection bucket must be charged once, neither double-reserved nor refunded"
+        );
+
+        // Without a carried payment, `reserve_when_uncapped` reserves 1 000
+        // bytes on top of the 100 ms debt and sleeps the exact 200 ms wait.
+        let t_before = time.now();
+        run_virtual(
+            &time,
+            reserve_when_uncapped(&bucket, &time, &mut payment, 1_000, None),
+        )
+        .await;
+        assert_eq!(
+            time.now(),
+            t_before + Duration::from_millis(200),
+            "fresh uncapped reserve must wait exact deficit (100 ms existing debt + 100 ms for 1 000 B)"
+        );
+        assert_eq!(bucket.reserve(0), Duration::ZERO);
     }
 }

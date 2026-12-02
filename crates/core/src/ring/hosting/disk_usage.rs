@@ -444,6 +444,12 @@ impl DiskUsageTracker {
         self.refresh_webapp_cache();
     }
 
+    /// The size last recorded for `key` by [`Self::record_state_write`] (or
+    /// the seed), or `None` if none is recorded.
+    pub(crate) fn committed_state_size(&self, key: &ContractKey) -> Option<u64> {
+        self.state_sizes.lock().get(key)
+    }
+
     /// Apply a state-write at a chokepoint: set `key`'s tracked size to
     /// `new_size` and adjust `state_bytes` by the signed delta against the
     /// previous size for that key (0 if unseen).
@@ -782,9 +788,9 @@ impl DiskUsageTracker {
     }
 
     /// Re-measure the unpacked-webapp cache (#5007), recursively. REPORTED
-    /// ONLY: the result never enters [`Self::total_bytes`]. #5012 already caps
-    /// this cache at 64 MiB with its own LRU, and hosting eviction has no lever
-    /// on it.
+    /// ONLY: the result never enters [`Self::total_bytes`]. The cache has its own
+    /// LRU bound (`WEBAPP_CACHE_MAX_BYTES` in `server/path_handlers.rs`), and
+    /// hosting eviction has no lever on it.
     pub(crate) fn refresh_webapp_cache(&self) {
         self.store_measurement(
             &self.webapp_cache_bytes,

@@ -22,7 +22,9 @@ use super::evidence::{
     ConformanceEvidence, EvidenceError, EvidenceRejected, MAX_EVIDENCE_ENCODED_BYTES,
     MAX_EVIDENCE_INPUT_BYTES, MAX_EVIDENCE_RELATED, MAX_EVIDENCE_TEXT_BYTES,
 };
-use super::generator::{Corpus, GeneratorConfig, generate_cases};
+use super::generator::{
+    Corpus, GeneratedCases, GeneratorConfig, generate_cases, generate_cases_counted,
+};
 use super::oracle::{ConformanceOracle, OracleError};
 use super::property::{
     ConformanceProperty, IdempotenceSettling, Inconclusive, OutputDigest, PremiseSource,
@@ -43,6 +45,7 @@ struct Fake {
     apply: BinaryFn,
     summarize: UnaryFn,
     delta: BinaryFn,
+    reads_clock: bool,
 }
 
 impl Fake {
@@ -61,7 +64,20 @@ impl Fake {
             apply: Box::new(|a, d| Ok(union(a, d))),
             summarize: Box::new(|a| Ok(a.to_vec())),
             delta: Box::new(|a, summary| Ok(difference(a, summary))),
+            reads_clock: false,
         }
+    }
+
+    /// No usable delta path, so every update in a refusal exchange travels as a whole
+    /// state. Tests of the exchange's merge logic use this to keep the default
+    /// union delta from carrying the states together.
+    fn full_state_only(self) -> Self {
+        self.deltaing(|_, _| Ok(Vec::new()))
+    }
+
+    fn reading_clock(mut self) -> Self {
+        self.reads_clock = true;
+        self
     }
 
     fn merging(
@@ -147,6 +163,10 @@ impl ConformanceOracle for Fake {
 
     fn get_state_delta(&mut self, state: &[u8], summary: &[u8]) -> Result<Vec<u8>, OracleError> {
         (self.delta)(state, summary)
+    }
+
+    fn reads_host_clock(&self) -> bool {
+        self.reads_clock
     }
 }
 
@@ -893,7 +913,7 @@ fn wide_averaging_and_climbing_are_reported_at_any_width() {
 /// A merge that keeps moving without repeating a state and without settling within
 /// the pass budget, while absorbing every re-delivery, is inconclusive rather than
 /// reported: running out of budget is not proof, and the bias is away from a false
-/// removal.
+/// finding.
 ///
 /// State `[counter, tag]`. Merging a state with a different tag bumps the counter
 /// past both and takes the incoming tag; merging one with the same tag keeps the
@@ -1111,7 +1131,7 @@ fn emitted_state_the_contract_would_reject_is_caught() {
 fn non_empty_self_delta_is_reported_but_only_as_a_diagnostic() {
     // A delta against an exact summary of the same state should be empty. Returning
     // the whole state instead is the #5072 shape: wasteful, but it still converges,
-    // so it must never be grounds for removal.
+    // so it must never be reported as a law break.
     let mut fake = Fake::conforming().deltaing(|state, _summary| Ok(state.to_vec()));
 
     let outcome = verify_case(
@@ -1121,7 +1141,7 @@ fn non_empty_self_delta_is_reported_but_only_as_a_diagnostic() {
     assert_violates(outcome.clone(), ConformanceProperty::SelfDeltaEmpty);
     assert!(
         !outcome.is_enforceable_violation(),
-        "a wasteful self-delta must not be eligible as removal evidence"
+        "a wasteful self-delta must not count as a law break"
     );
     assert_eq!(outcome.violation().unwrap().severity, Severity::Diagnostic);
 
@@ -1741,22 +1761,654 @@ fn an_intermediate_the_contract_rejects_is_inconclusive() {
     );
 }
 
-/// A contract that rejects an update it considers unauthorized (the River-style
-/// signature-chain case) returns an error. One rejection is not a merge-law failure.
+/// A contract that refuses to merge two states it validates, in both directions and
+/// by every route (whole state and delta), every time, leaves the two peers holding
+/// them apart for good (#5725, the freenet/river#423 class). Exchanging the states
+/// again changes nothing, so this is a stable disagreement and is reported under
+/// `StateCommutativity`.
+///
+/// Until #5725 this case was pinned as inconclusive ("one rejection is not a
+/// merge-law failure"). That holds for an update the other side can move past, and
+/// is covered below by `a_refusal_that_clears_on_the_next_exchange_is_not_reported`;
+/// it does not hold for a refusal between two valid states that never clears.
 #[test]
-fn a_rejected_update_is_inconclusive_not_a_violation() {
-    let mut fake = Fake::conforming().merging(|_a, _b| {
+fn a_refusal_that_leaves_the_peers_apart_is_a_violation() {
+    let refuse = |_: &[u8], _: &[u8]| -> Result<Vec<u8>, OracleError> {
         Err(OracleError::contract(
             "signature does not chain to the owner",
         ))
-    });
+    };
+    let mut fake = Fake::conforming().merging(refuse).applying(refuse);
+    let outcome = verify_case(
+        &mut fake,
+        &case(ConformanceProperty::StateCommutativity, &[&[1, 2], &[2, 3]]),
+    );
+    let violation = outcome.violation().cloned();
+    assert_violates(outcome, ConformanceProperty::StateCommutativity);
+    let violation = violation.expect("violation");
+    // The two sides of the finding are the states each peer ends up holding.
+    assert_eq!(violation.left, OutputDigest::of(&[1, 2]));
+    assert_eq!(violation.right, OutputDigest::of(&[2, 3]));
+    assert!(
+        violation
+            .detail
+            .contains("signature does not chain to the owner"),
+        "the finding must name the contract's own refusal: {}",
+        violation.detail
+    );
+}
+
+/// A contract that refuses the WHOLE state but accepts the delta computed from the
+/// receiver's summary converges on the network, because production sends the delta
+/// first. Not a finding: the exchange must follow the same order.
+#[test]
+fn a_refusal_of_the_whole_state_that_the_delta_gets_past_is_not_reported() {
+    let mut fake = Fake::conforming().merging(|_, _| Err(OracleError::contract("no whole states")));
     assert_inconclusive(
         verify_case(
             &mut fake,
             &case(ConformanceProperty::StateCommutativity, &[&[1, 2], &[2, 3]]),
         ),
-        Inconclusive::ContractError("signature does not chain to the owner".into()),
+        Inconclusive::ContractError("no whole states".into()),
     );
+}
+
+/// A refusal on one side where the other side moves, and the two then agree, is the
+/// honest transient case (River's ban-cap skew): not a finding. It stays
+/// inconclusive with the contract's own reason, as before #5725.
+///
+/// This test guards against OVER-reporting, so it passes with or without the
+/// exchange: what it pins is that the exchange does not turn a transient refusal
+/// into a finding.
+///
+/// Union, except that the holder of `[1]` refuses `[2]` alone. The holder of `[2]`
+/// accepts `[1]` and reaches `[1, 2]`, which the holder of `[1]` then accepts.
+#[test]
+fn a_refusal_that_clears_on_the_next_exchange_is_not_reported() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [1] && b == [2] {
+                return Err(OracleError::contract("ban cap skew"));
+            }
+            Ok(union(a, b))
+        })
+        .full_state_only();
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::ContractError("ban cap skew".into()),
+    );
+}
+
+/// The same transient shape with the refusal on the REVERSE merge, so the first
+/// merge succeeds and the second refuses. Also not a finding. Like the test above,
+/// this guards against over-reporting and passes with or without the exchange.
+#[test]
+fn a_reverse_refusal_that_clears_is_not_reported() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [2] && b == [1] {
+                return Err(OracleError::contract("ban cap skew"));
+            }
+            Ok(union(a, b))
+        })
+        .full_state_only();
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::ContractError("ban cap skew".into()),
+    );
+}
+
+fn single_byte_valid(state: &[u8]) -> Result<ValidateResult, OracleError> {
+    if state.len() == 1 {
+        Ok(ValidateResult::Valid)
+    } else {
+        Ok(ValidateResult::Invalid)
+    }
+}
+
+/// One side keeps its own state without an error (`merge(A, B) == A`) and the other
+/// refuses: neither ever moves. This is the Z32 shape from #5725,
+/// `merge(0, 20) = 0` and `merge(20, 0)` refused.
+#[test]
+fn a_one_sided_refusal_where_neither_side_moves_is_a_violation() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [20] && b == [0] {
+                return Err(OracleError::contract("refuses to wrap"));
+            }
+            Ok(a.to_vec())
+        })
+        .full_state_only()
+        .validating(single_byte_valid);
+    assert_violates(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[0], &[20]]),
+        ),
+        ConformanceProperty::StateCommutativity,
+    );
+}
+
+/// A stuck exchange on a contract that reads the host clock is not reported: a
+/// clock-gated refusal (a timestamp too far ahead, #5465) reproduces on the re-run
+/// and still clears as time passes. It stays inconclusive and says why.
+#[test]
+fn a_stuck_refusal_on_a_clock_reading_contract_is_not_reported() {
+    let refuse = |_: &[u8], _: &[u8]| -> Result<Vec<u8>, OracleError> {
+        Err(OracleError::contract("timestamp in the future"))
+    };
+    let mut fake = Fake::conforming()
+        .merging(refuse)
+        .applying(refuse)
+        .reading_clock();
+    match verify_case(
+        &mut fake,
+        &case(ConformanceProperty::StateCommutativity, &[&[1, 2], &[2, 3]]),
+    ) {
+        PropertyOutcome::Inconclusive(Inconclusive::ContractError(reason)) => {
+            assert!(reason.contains("timestamp in the future"), "{reason}");
+            assert!(reason.contains("reads the host clock"), "{reason}");
+        }
+        other @ (PropertyOutcome::Holds
+        | PropertyOutcome::Violated(_)
+        | PropertyOutcome::Inconclusive(_)) => {
+            panic!("expected an inconclusive contract error, got {other:?}")
+        }
+    }
+}
+
+/// A merged state the contract rejects, reached inside the exchange, is
+/// `InputNotValid`, as in `reconciliation_cycle`. The defect is
+/// `EmittedStateValidity`'s, and reporting it as a stuck exchange would accuse the
+/// right contract under the wrong law.
+#[test]
+fn an_invalid_state_reached_in_the_refusal_exchange_is_inconclusive() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [1] {
+                return Err(OracleError::contract("refused"));
+            }
+            // `[2, 1]`: not canonical, so `validate_state` rejects it.
+            Ok([a, b].concat())
+        })
+        .full_state_only();
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::InputNotValid,
+    );
+}
+
+/// A state reached inside the exchange that needs related-contract state is
+/// `RelatedRequired`, as anywhere else.
+#[test]
+fn related_state_needed_inside_the_refusal_exchange_is_inconclusive() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [1] {
+                return Err(OracleError::contract("refused"));
+            }
+            Ok(vec![a[0] + b[0]])
+        })
+        .full_state_only()
+        .validating(|state| {
+            if state == [3] {
+                Ok(ValidateResult::RequestRelated(Vec::new()))
+            } else {
+                Ok(ValidateResult::Valid)
+            }
+        });
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::RelatedRequired,
+    );
+}
+
+/// A refusal followed by an exchange that keeps moving without converging or
+/// stopping runs out of rounds, which is inconclusive: the exchange is bounded,
+/// and running out is not proof the peers never agree.
+#[test]
+fn a_refusal_whose_exchange_never_settles_is_inconclusive() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [0] && b == [1] {
+                return Err(OracleError::contract("refused"));
+            }
+            Ok(vec![a[0].max(b[0]).wrapping_add(1)])
+        })
+        .full_state_only()
+        .validating(single_byte_valid);
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[0], &[1]]),
+        ),
+        Inconclusive::RoundLimit,
+    );
+}
+
+/// An exchange that revisits a state pair is a true cycle under the one delivery
+/// order modelled. It is not reported: another order might converge, so it ends as
+/// `RoundLimit`, not as a finding.
+///
+/// After the refusal, each peer advances its own counter mod 4 on every receive, so
+/// the pair walks `(0, 2), (1, 3), (2, 0), (3, 1)` and repeats without ever meeting.
+#[test]
+fn a_refusal_whose_exchange_cycles_is_inconclusive() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [0] && b == [1] {
+                return Err(OracleError::contract("refused"));
+            }
+            Ok(vec![(a[0] + 1) % 4])
+        })
+        .full_state_only()
+        .validating(|state| {
+            if state.len() == 1 && state[0] < 4 {
+                Ok(ValidateResult::Valid)
+            } else {
+                Ok(ValidateResult::Invalid)
+            }
+        });
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[0], &[1]]),
+        ),
+        Inconclusive::RoundLimit,
+    );
+}
+
+/// The round bound, at its edge. `merge(K, 0)` is refused, so the exchange starts.
+/// Then the `[0]` peer climbs by one on every receive while the `[K]` peer keeps its
+/// state, so the two meet at the end of round `K`. Meeting on the last allowed round
+/// is convergence (this exercises the check after the loop); one round later is
+/// `RoundLimit`.
+#[test]
+fn the_refusal_exchange_round_bound_is_exact() {
+    use super::verifier::MAX_REFUSAL_EXCHANGE_ROUNDS;
+    let climbing = |k: u8| {
+        Fake::conforming()
+            .merging(move |a, b| {
+                if a == [k] && b == [0] {
+                    return Err(OracleError::contract("refused"));
+                }
+                Ok(if a[0] < b[0] {
+                    vec![a[0] + 1]
+                } else {
+                    a.to_vec()
+                })
+            })
+            .full_state_only()
+            .validating(single_byte_valid)
+    };
+    let last = MAX_REFUSAL_EXCHANGE_ROUNDS as u8;
+    assert_inconclusive(
+        verify_case(
+            &mut climbing(last),
+            &case(ConformanceProperty::StateCommutativity, &[&[0], &[last]]),
+        ),
+        Inconclusive::ContractError("refused".into()),
+    );
+    assert_inconclusive(
+        verify_case(
+            &mut climbing(last + 1),
+            &case(
+                ConformanceProperty::StateCommutativity,
+                &[&[0], &[last + 1]],
+            ),
+        ),
+        Inconclusive::RoundLimit,
+    );
+}
+
+/// The `A` peer receives first, and the `B` peer then receives from the `A` peer's
+/// NEW state. Pinned on the calls the exchange makes: the first summary is of `A`'s
+/// state (the receiver), the first delta is computed from `B`'s, and the second
+/// delta is computed from the state `A` moved to.
+#[test]
+fn the_refusal_exchange_starts_with_the_first_state_receiving() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let summaries: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let senders: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let (s, d) = (summaries.clone(), senders.clone());
+    let mut fake = Fake::conforming()
+        .merging(|a, b| match (a[0], b[0]) {
+            (1, 2) => Ok(vec![3]),
+            (2, 1) => Err(OracleError::contract("refused")),
+            (2, 3) => Ok(vec![3]),
+            _ => Ok(a.to_vec()),
+        })
+        .summarizing(move |state| {
+            s.borrow_mut().push(state.to_vec());
+            Ok(state.to_vec())
+        })
+        .deltaing(move |state, _| {
+            d.borrow_mut().push(state.to_vec());
+            Ok(Vec::new())
+        })
+        .validating(single_byte_valid);
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::ContractError("refused".into()),
+    );
+    assert_eq!(summaries.borrow()[..2], [vec![1], vec![2]]);
+    assert_eq!(senders.borrow()[..2], [vec![2], vec![3]]);
+}
+
+/// A stuck exchange whose peers MOVED before getting stuck reports the states they
+/// end on, and names the refusal seen in the last exchange, not the first one.
+#[test]
+fn a_stuck_exchange_reports_the_end_states_and_the_last_refusal() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| match (a[0], b[0]) {
+            (1, 5) => Err(OracleError::contract("first refusal")),
+            (5, 1) => Ok(vec![3]),
+            (1, 3) => Err(OracleError::contract("last refusal")),
+            _ => Ok(a.to_vec()),
+        })
+        .full_state_only()
+        .validating(single_byte_valid);
+    let outcome = verify_case(
+        &mut fake,
+        &case(ConformanceProperty::StateCommutativity, &[&[1], &[5]]),
+    );
+    let violation = outcome.violation().cloned().expect("a violation");
+    assert_violates(outcome, ConformanceProperty::StateCommutativity);
+    assert_eq!(violation.left, OutputDigest::of(&[1]));
+    assert_eq!(violation.right, OutputDigest::of(&[3]));
+    assert!(
+        violation.detail.contains("last refusal"),
+        "{}",
+        violation.detail
+    );
+    assert!(
+        !violation.detail.contains("first refusal"),
+        "{}",
+        violation.detail
+    );
+}
+
+/// A refusal that leaves the peers stuck on the first run and is gone on the re-run
+/// does not reproduce, so it is not reported.
+#[test]
+fn a_stuck_refusal_that_does_not_reproduce_is_not_reported() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    // The first run makes exactly two merge calls: the exchange reuses both refusals.
+    let calls = Rc::new(Cell::new(0u32));
+    let counter = calls.clone();
+    let mut fake = Fake::conforming()
+        .merging(move |a, b| {
+            counter.set(counter.get() + 1);
+            if counter.get() <= 2 {
+                return Err(OracleError::contract("refused once"));
+            }
+            Ok(union(a, b))
+        })
+        .full_state_only();
+    let outcome = verify_case(
+        &mut fake,
+        &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+    );
+    assert!(calls.get() > 2, "the re-run never happened");
+    assert!(!outcome.is_violation(), "reported {outcome:?}");
+}
+
+/// A runtime failure inside the exchange is ours, not the contract's: it stays
+/// inconclusive under its own label rather than becoming a finding (#5509).
+///
+/// The initial merges refuse and succeed; the trap is on `merge([1], [3])`, and
+/// `[3]` exists only once the `B` peer has moved inside the exchange.
+#[test]
+fn a_runtime_failure_during_the_refusal_exchange_is_inconclusive() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| match (a[0], b[0]) {
+            (1, 2) => Err(OracleError::contract("refused")),
+            (2, 1) => Ok(vec![3]),
+            (1, 3) => Err(OracleError::runtime("trap")),
+            _ => Ok(a.to_vec()),
+        })
+        .full_state_only()
+        .validating(single_byte_valid);
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::RuntimeError("trap".into()),
+    );
+}
+
+/// The same for `validate_state`: the runtime fails validating `[3]`, a state the
+/// commutativity check never validates outside the exchange.
+#[test]
+fn a_runtime_failure_validating_inside_the_refusal_exchange_is_inconclusive() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| match (a[0], b[0]) {
+            (1, 2) => Err(OracleError::contract("refused")),
+            (2, 1) => Ok(vec![3]),
+            _ => Ok(a.to_vec()),
+        })
+        .full_state_only()
+        .validating(|state| {
+            if state == [3] {
+                Err(OracleError::runtime("trap"))
+            } else {
+                single_byte_valid(state)
+            }
+        });
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::RuntimeError("trap".into()),
+    );
+}
+
+/// A delta whose result the contract does not validate is dropped, as production
+/// drops it, and the whole state is tried next. Here the whole state gets through,
+/// so the transient refusal clears.
+#[test]
+fn an_invalid_delta_result_falls_back_to_the_whole_state() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [1] && b == [2] {
+                return Err(OracleError::contract("refused"));
+            }
+            Ok(union(a, b))
+        })
+        // `[2, 1]` and the like: not canonical, so not valid.
+        .applying(|a, d| Ok([a, d].concat()));
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::ContractError("refused".into()),
+    );
+}
+
+/// A delta production would refuse to send (not meaningfully smaller than the
+/// sender's state) is never applied. Here applying it would carry both peers to
+/// `[9]`, while the whole state is refused, so the peers are stuck: only the gate
+/// keeps the oversized delta from hiding that.
+#[test]
+fn an_oversized_delta_is_not_applied_in_the_refusal_exchange() {
+    let oversized = crate::ring::interest::MIN_FULL_STATE_SAVING_BYTES + 1;
+    let mut fake = Fake::conforming()
+        .merging(|_, _| Err(OracleError::contract("refused")))
+        .deltaing(move |_, _| Ok(vec![0; oversized]))
+        .applying(|_, _| Ok(vec![9]))
+        .validating(single_byte_valid);
+    assert_violates(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        ConformanceProperty::StateCommutativity,
+    );
+}
+
+/// A delta that applies but moves nothing still falls back to the whole state,
+/// which here moves the peer, so the refusal clears.
+#[test]
+fn a_no_op_delta_falls_back_to_the_whole_state() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [1] && b == [2] {
+                return Err(OracleError::contract("refused"));
+            }
+            Ok(union(a, b))
+        })
+        .applying(|a, _| Ok(a.to_vec()));
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::ContractError("refused".into()),
+    );
+}
+
+/// A refused delta followed by a whole-state merge that succeeds moves the peer, so
+/// the refusal clears.
+#[test]
+fn a_refused_delta_falls_back_to_the_whole_state() {
+    let mut fake = Fake::conforming()
+        .merging(|a, b| {
+            if a == [1] && b == [2] {
+                return Err(OracleError::contract("refused"));
+            }
+            Ok(union(a, b))
+        })
+        .applying(|_, _| Err(OracleError::contract("no deltas")));
+    assert_inconclusive(
+        verify_case(
+            &mut fake,
+            &case(ConformanceProperty::StateCommutativity, &[&[1], &[2]]),
+        ),
+        Inconclusive::ContractError("refused".into()),
+    );
+}
+
+/// A refusal-derived case survives the evidence round trip (build, bounds check,
+/// back to a case) and a recipient re-running it reaches the same finding: the
+/// stuck exchange is re-derived from the two input states alone.
+#[test]
+fn a_stuck_refusal_case_survives_the_evidence_round_trip() {
+    let build = || {
+        let refuse = |_: &[u8], _: &[u8]| -> Result<Vec<u8>, OracleError> {
+            Err(OracleError::contract("refused"))
+        };
+        Fake::conforming().merging(refuse).applying(refuse)
+    };
+    let pair = case(ConformanceProperty::StateCommutativity, &[&[1, 2], &[2, 3]]);
+    let observed = verify_case(&mut build(), &pair);
+    assert_violates(observed.clone(), ConformanceProperty::StateCommutativity);
+    let evidence =
+        ConformanceEvidence::new(instance(7), vec![], &pair, observed.violation().cloned());
+    evidence.check_bounds().expect("bounds");
+    let replayed = verify_case(&mut build(), &evidence.to_case().expect("to_case"));
+    assert_eq!(replayed, observed);
+}
+
+/// A Z32 contract: merges and deltas both carry the whole state, so the delta path
+/// takes exactly the merge's decisions.
+fn z32_contract() -> Fake {
+    Fake::conforming()
+        .merging(|a, b| z32_merge(a[0], b[0]).map(|s| vec![s]))
+        .applying(|a, d| z32_merge(a[0], d[0]).map(|s| vec![s]))
+        .deltaing(|state, _| Ok(state.to_vec()))
+        .validating(|state| {
+            if state.len() == 1 && state[0] < 32 {
+                Ok(ValidateResult::Valid)
+            } else {
+                Ok(ValidateResult::Invalid)
+            }
+        })
+}
+
+/// The Z32 model from #5725, exhaustively: a cyclic pick-one merge that refuses only
+/// the step crossing the numeric wrap. Before #5725, the 240 pairs it refuses came
+/// back inconclusive and the commutativity check reported nothing, while the peers
+/// holding them stayed apart for good. Each of those pairs is now a finding, and
+/// every pair the merge accepts still holds.
+///
+/// The associativity check does not hide this either: a heal-step refusal there is
+/// already a violation (`a_contract_refusing_to_reconcile_its_own_groupings_is_reported`).
+/// Its count is pinned as measured on 2026-11-10.
+#[test]
+fn the_z32_selective_refusal_model_is_reported() {
+    let (mut holds, mut violations, mut other) = (0, 0, 0);
+    for a in 0..32u8 {
+        for b in 0..32u8 {
+            match verify_case(
+                &mut z32_contract(),
+                &case(ConformanceProperty::StateCommutativity, &[&[a], &[b]]),
+            ) {
+                PropertyOutcome::Holds => holds += 1,
+                PropertyOutcome::Violated(v) => {
+                    assert_eq!(v.property, ConformanceProperty::StateCommutativity);
+                    violations += 1;
+                }
+                PropertyOutcome::Inconclusive(_) => other += 1,
+            }
+        }
+    }
+    assert_eq!((holds, violations, other), (784, 240, 0));
+
+    let (mut holds, mut violations, mut other) = (0, 0, 0);
+    for a in 0..32u8 {
+        for b in 0..32u8 {
+            for c in 0..32u8 {
+                match verify_case(
+                    &mut z32_contract(),
+                    &case(ConformanceProperty::StateAssociativity, &[&[a], &[b], &[c]]),
+                ) {
+                    PropertyOutcome::Holds => holds += 1,
+                    PropertyOutcome::Violated(_) => violations += 1,
+                    PropertyOutcome::Inconclusive(_) => other += 1,
+                }
+            }
+        }
+    }
+    // 4080 is the heal-step refusal count #5725 measured; each is a violation here.
+    // The 9040 inconclusive triples are refusals while computing a grouping, which
+    // the triple check leaves to the commutativity cases of the same pairs.
+    assert_eq!((holds, violations, other), (19648, 4080, 9040));
+}
+
+/// The merge for [`the_z32_selective_refusal_model_is_reported`]: `b` beats `a` when
+/// it is 1..=15 steps ahead of it round the cycle, the numerically larger wins a tie
+/// at 16, and the holder refuses a winner that is ahead of it only by wrapping past
+/// 31. So `merge(0, 20) = 0` and `merge(20, 0)` is refused.
+fn z32_merge(a: u8, b: u8) -> Result<u8, OracleError> {
+    let ahead = (b.wrapping_sub(a)) % 32;
+    let b_wins = (1..16).contains(&ahead) || (ahead == 16 && b > a);
+    if !b_wins {
+        return Ok(a);
+    }
+    if b < a {
+        return Err(OracleError::contract("refuses a step across the wrap"));
+    }
+    Ok(b)
 }
 
 /// A host or WASM failure (a trap, a missing export, a store error) is not the
@@ -1779,7 +2431,7 @@ fn a_runtime_failure_is_inconclusive_not_a_contract_error() {
     );
 }
 
-/// Neither culprit is removal-eligible, whatever the label says: `Inconclusive`
+/// Neither culprit is a violation, whatever the label says: `Inconclusive`
 /// never reaches `PropertyOutcome::Violated`, so the split label above cannot make a
 /// runtime bug more actionable against the contract than it already wasn't.
 #[test]
@@ -1920,7 +2572,8 @@ fn resource_exhaustion_is_inconclusive() {
 /// both order-invariant and idempotent (union) or neither (append).
 ///
 /// Two things are asserted: the idempotence check fires, and it is a Diagnostic, so
-/// a counter-style contract cannot be removed for it while the question is open.
+/// a counter-style contract does not fail `fdev` for it. Deltas must be
+/// idempotent (settled 2026-11-06), but nodes act on no conformance verdict.
 #[test]
 fn a_commutative_but_non_idempotent_delta_is_a_diagnostic_not_a_violation() {
     let sum = |a: &[u8], d: &[u8]| -> Vec<u8> {
@@ -1946,11 +2599,12 @@ fn a_commutative_but_non_idempotent_delta_is_a_diagnostic_not_a_violation() {
     assert_eq!(outcome.violation().unwrap().severity, Severity::Diagnostic);
     assert!(
         !outcome.is_enforceable_violation(),
-        "a counter-style delta must not be removal-eligible while the question of \
-         whether any deployed contract relies on it is unanswered"
+        "a counter-style delta must not be a law-break finding: DeltaIdempotence is a \
+         diagnostic, and nodes act on no conformance verdict"
     );
 
-    // And the ordering property, which IS enforceable, must stay clean for it —
+    // And the ordering property, a `Severity::Violation` (now report-only, but
+    // still a law that fails `fdev`), must stay clean for it —
     // summing is order-invariant. If this fired, downgrading DeltaIdempotence would
     // have bought nothing, because the same contract would still be accused.
     let mut fake = Fake::conforming()
@@ -2399,7 +3053,7 @@ fn a_sound_bounded_collection_is_not_accused() {
 
 /// The same cap, evicting by something INDEPENDENT of the merge's own ordering, is
 /// caught — and that is correct rather than a false positive: such a contract is
-/// already removal-eligible under `StateAssociativity`, for the same underlying
+/// already has a persistent finding under `StateAssociativity`, for the same underlying
 /// reason (an entry dropped early destroys information a different merge order
 /// would have kept).
 ///
@@ -2462,7 +3116,7 @@ fn capped_collection_evicting_outside_the_merge_order_is_caught() {
 /// Brute-forced over its whole state space on 2026-08-23 (universe of five elements,
 /// `1` causally after `5`, N = 2, ties by keeping the largest: 15 valid states) it
 /// is commutative and idempotent with zero failures, and NOT associative — 532
-/// failing triples. So it is already removal-eligible under `StateAssociativity`
+/// failing triples. So it already has a persistent `StateAssociativity` finding
 /// before this property is consulted, which is what closes the gap: the transition
 /// law condemns no contract the settled algebra acquits. It fires here too, which is
 /// the consistency the semilattice argument in `TransitionPathAgreement`'s
@@ -2732,7 +3386,7 @@ fn a_corpus_of_steps_alone_is_not_empty() {
 /// one contract's step history crowd the interleave and decide which laws the case
 /// budget reaches — the thing the interleave exists to prevent.
 ///
-/// Strided, not truncated, for the same reason `paired_states` strides: steps arrive
+/// Strided, not truncated, for the same reason the state sample strides: steps arrive
 /// in time order, so the first N are all from the same few minutes.
 #[test]
 fn the_transition_branch_is_bounded_and_strided() {
@@ -2750,13 +3404,12 @@ fn the_transition_branch_is_bounded_and_strided() {
     assert_eq!(cases.len(), 4, "the cap must bind");
     // Strided over the whole history rather than the first four.
     //
-    // Say what this actually pins: the four selected steps are spread across the
-    // range, not the first four. Index 39 is NOT selected — a stride of 10 from 0
-    // reaches 30 — so this is not a claim that the newest step is reachable. What it
-    // rules out is truncation, under which the bases would be `[0, 1, 2, 3]` and a
-    // contract would only ever be checked against its own oldest few minutes.
+    // The four selected steps are spread across the range, not the first four, and
+    // include the newest step (39), not the stride's 30 (#5705). They are queued
+    // newest first (#6053). Truncation would give `[0, 1, 2, 3]` and check a
+    // contract only against its own oldest few minutes.
     let bases: Vec<u8> = cases.iter().map(|c| c.states[0][0]).collect();
-    assert_eq!(bases, vec![0, 10, 20, 30]);
+    assert_eq!(bases, vec![39, 20, 10, 0]);
     assert_ne!(
         bases,
         vec![0, 1, 2, 3],
@@ -3205,8 +3858,9 @@ fn evidence_at_the_related_contract_limit_is_accepted() {
 /// can only surface a real defect sooner. `TransitionPathAgreement` is a law only
 /// because the SENDER witnessed that `result` was reached from `base`, and that
 /// witness is not in the bytes — so a fabricated pair from a conforming grow-only
-/// contract would have every recipient independently confirm a removal-eligible
-/// violation against a correct contract.
+/// contract would have every recipient independently confirm a violation against a
+/// correct contract. The property is also report-only (`policy::finding_class`); the
+/// refusal is the first of the two guards.
 #[test]
 fn evidence_for_a_property_that_is_not_self_verifying_is_refused() {
     let case = case(
@@ -3317,9 +3971,10 @@ fn every_property_declares_whether_it_is_self_verifying() {
 /// and which does not tombstone a tag it has never seen. Sound in production, because
 /// a delta is always `get_state_delta(sender, recipient_summary)`. Fed the
 /// causally-sequenced pair `D1 = add A^t`, `D2 = remove t`, the two orders diverge —
-/// and this property is `Severity::Violation`, which `policy::decide` maps to
-/// `ConformanceAction::Remove` in Enforce mode. Every recipient would independently
-/// confirm a removal against a correct contract.
+/// and this property is `Severity::Violation`. It is also report-only now
+/// (`policy::finding_class`), so it would never be counted as persistent; the
+/// refusal is the first of two guards, and stays because a recipient would still confirm a
+/// violation against a correct contract.
 #[test]
 fn evidence_for_delta_permutation_invariance_is_refused() {
     let built = ConformanceCase::new(
@@ -3367,7 +4022,7 @@ fn evidence_for_delta_permutation_invariance_is_refused() {
 /// constrains their size and nothing else, and no `require_valid` analogue exists for
 /// a summary. So a property that reads a supplied summary is in the same hazard class
 /// as one that reads a delta, and
-/// [`no_shippable_removal_eligible_property_consumes_unvalidated_bytes`] must see it.
+/// [`no_shippable_persistent_property_consumes_unvalidated_bytes`] must see it.
 ///
 /// A local exhaustive match rather than a method on `ConformanceProperty`: this is a
 /// fact about `verify_case`'s branches, not part of the type's public contract, and
@@ -3432,15 +4087,22 @@ fn verdict_survives_fabricated_bytes(property: ConformanceProperty) -> bool {
 /// validates a delta or a supplied summary — there is no `require_valid` analogue for
 /// either, because a contract exposes no "is this delta/summary well-formed" entry
 /// point. So a property that (a) travels as evidence, (b) consumes delta or supplied
-/// summary bytes, and (c) is removal-eligible would let an attacker choose bytes that
-/// go straight into another peer's WASM and come back out as a removal verdict.
+/// summary bytes, and (c) is persistent would let an attacker choose bytes that go
+/// straight into another peer's WASM and come back out as a persistent finding
+/// against a correct contract.
 ///
 /// Two properties carry deltas. `DeltaPermutationInvariance` is `Violation` and is
-/// kept off the wire by `premise_source`. `DeltaIdempotence` ships, and is safe only
-/// because it is `Diagnostic`, which `policy::decide` never turns into a removal —
-/// so its severity is not independently adjustable, and its own documentation says
-/// so. This test is what makes that a rule rather than a note: promoting it without
-/// revisiting `premise_source` in the same change fails here.
+/// kept off the wire by `premise_source` (and is report-only besides).
+/// `DeltaIdempotence` ships, and is safe only because it is `Diagnostic` and
+/// report-only, so a fabricated delta buys an attacker a report-only finding and
+/// nothing else. Neither its severity nor its class is independently adjustable, and
+/// its own documentation says so. This test is what makes that a rule rather than a
+/// note: making it persistent without revisiting `premise_source` in the same change
+/// fails here.
+///
+/// "Persistent" here is a `Violation` whose `policy::property_class` is
+/// `Persistent`. The per-finding refinement in `policy::finding_class` can only
+/// lower that class, so the property level is the conservative question to ask.
 ///
 /// One property consumes a supplied SUMMARY: `DeltaDeterminism`, which both ships and
 /// is `Violation`. It is in scope here — the earlier version of this test filtered on
@@ -3452,9 +4114,13 @@ fn verdict_survives_fabricated_bytes(property: ConformanceProperty) -> bool {
 /// name in a list precisely so a NEW summary-consuming property has to answer the
 /// question rather than inherit the answer.
 #[test]
-fn no_shippable_removal_eligible_property_consumes_unvalidated_bytes() {
+fn no_shippable_persistent_property_consumes_unvalidated_bytes() {
     let consumes_unvalidated =
         |p: ConformanceProperty| p.delta_arity() > 0 || consumes_supplied_summary(p);
+    let persistent = |p: ConformanceProperty| {
+        p.severity() == Severity::Violation
+            && crate::conformance::property_class(p) == crate::conformance::FindingClass::Persistent
+    };
 
     let hazardous: Vec<ConformanceProperty> = ConformanceProperty::ALL
         .iter()
@@ -3462,17 +4128,18 @@ fn no_shippable_removal_eligible_property_consumes_unvalidated_bytes() {
         .filter(|p| {
             consumes_unvalidated(*p)
                 && p.is_self_verifying()
-                && p.severity() == Severity::Violation
+                && persistent(*p)
                 && !verdict_survives_fabricated_bytes(*p)
         })
         .collect();
     assert!(
         hazardous.is_empty(),
         "{hazardous:?}: a property that ships as evidence, runs attacker-chosen \
-         delta or summary bytes through the WASM, and is removal-eligible is the \
+         delta or summary bytes through the WASM, and is persistent is the \
          combination the evidence gate exists to prevent. Either mark it \
-         `PremiseSource::LocalProvenance`, or drop it to `Severity::Diagnostic`, or \
-         give those bytes a validity check first — do not simply update this test"
+         `PremiseSource::LocalProvenance`, or make it report-only \
+         (`policy::property_class`), or give those bytes a validity check first; do \
+         not simply update this test"
     );
 
     // The fixture must be able to fail: at least one property really does carry
@@ -3492,14 +4159,12 @@ fn no_shippable_removal_eligible_property_consumes_unvalidated_bytes() {
     let carried_only_by_the_exemption: Vec<ConformanceProperty> = ConformanceProperty::ALL
         .iter()
         .copied()
-        .filter(|p| {
-            consumes_unvalidated(*p) && p.is_self_verifying() && p.severity() == Severity::Violation
-        })
+        .filter(|p| consumes_unvalidated(*p) && p.is_self_verifying() && persistent(*p))
         .collect();
     assert_eq!(
         carried_only_by_the_exemption,
         vec![ConformanceProperty::DeltaDeterminism],
-        "the set of shippable removal-eligible properties consuming unvalidated \
+        "the set of shippable persistent properties consuming unvalidated \
          bytes has changed. `DeltaDeterminism` is here because a fabricated summary \
          cannot manufacture a nondeterminism verdict; anything joining it needs that \
          argument made for it in `verdict_survives_fabricated_bytes`, and anything \
@@ -4092,6 +4757,759 @@ fn a_tight_case_budget_still_covers_every_law() {
         seen.len(),
         ConformanceProperty::ALL.len(),
         "budget dropped whole properties instead of narrowing each one"
+    );
+}
+
+/// Regression (#5705): a case over `max_case_bytes` was dropped without a count.
+///
+/// The report counted only the cases that ran, so a property whose breaking cases
+/// were all too large read as held. The count must come from the filter itself and
+/// must equal exactly what the filter dropped: raising the limit must turn every
+/// counted case into a generated one, and no more.
+#[test]
+fn oversized_cases_are_counted_per_property_not_dropped_silently() {
+    // Three small states and one large one. Commutativity pairs all four: six pairs,
+    // three of which include the large state.
+    let corpus = Corpus::from_states(vec![vec![1, 1], vec![2, 2], vec![3, 3], vec![9; 64]]);
+    let limited = GeneratorConfig {
+        properties: vec![
+            ConformanceProperty::StateCommutativity,
+            ConformanceProperty::StateIdempotence,
+        ],
+        max_case_bytes: 16,
+        ..Default::default()
+    };
+    let generated = generate_cases_counted(&corpus, &limited);
+    assert_eq!(
+        generated.oversized,
+        vec![
+            (ConformanceProperty::StateCommutativity, 3),
+            (ConformanceProperty::StateIdempotence, 1),
+        ],
+        "every case dropped for size must be counted against its property"
+    );
+    assert_eq!(generated.oversized_total(), 4);
+    assert_eq!(generated.cases.len(), 3 + 3);
+
+    let unlimited = GeneratorConfig {
+        max_case_bytes: usize::MAX,
+        ..limited.clone()
+    };
+    let all = generate_cases_counted(&corpus, &unlimited);
+    assert_eq!(all.oversized_total(), 0);
+    assert_eq!(
+        all.cases.len(),
+        generated.cases.len() + generated.oversized_total(),
+        "the count must be exactly the cases the size limit removed"
+    );
+
+    // A property every one of whose cases is too large produces no case at all, and
+    // the count is the only thing that says why.
+    let huge = Corpus::from_states(vec![vec![7; 64], vec![8; 64]]);
+    let none = generate_cases_counted(&huge, &limited);
+    assert!(none.cases.is_empty());
+    assert_eq!(
+        none.oversized,
+        vec![
+            (ConformanceProperty::StateCommutativity, 1),
+            (ConformanceProperty::StateIdempotence, 2),
+        ]
+    );
+    // The uncounted wrapper still returns the same cases.
+    assert_eq!(
+        generate_cases(&corpus, &limited).len(),
+        generated.cases.len()
+    );
+}
+
+/// Every property's size count is exactly what the size limit removed.
+///
+/// One corpus that feeds every generator branch (pairs, triples, deltas with a shared
+/// base, summaries, a recorded transition), run over every property. Raising the size
+/// limit must turn each property's counted cases into generated ones and no more, so
+/// a branch that dropped a case without counting it fails here.
+#[test]
+fn every_property_counts_exactly_the_cases_the_size_limit_removed() {
+    let big = vec![9u8; 64];
+    let base = bytes(&[1, 1]);
+    let corpus = Corpus {
+        deltas: vec![bytes(&[5]), bytes(&[6]), bytes(&big)],
+        delta_bases: vec![Some(base.clone()), Some(base.clone()), Some(base)],
+        summaries: vec![bytes(&[7]), bytes(&big)],
+        transitions: vec![
+            (bytes(&[1, 1]), bytes(&[1, 1, 2])),
+            (bytes(&[2]), bytes(&big)),
+        ],
+        ..Corpus::from_states(vec![vec![1, 1], vec![2, 2], vec![3, 3], big.clone()])
+    };
+    let limited = GeneratorConfig {
+        properties: ConformanceProperty::ALL.to_vec(),
+        max_cases: usize::MAX,
+        max_case_bytes: 16,
+        ..Default::default()
+    };
+    let unlimited = GeneratorConfig {
+        max_case_bytes: usize::MAX,
+        ..limited.clone()
+    };
+    let small = generate_cases_counted(&corpus, &limited);
+    let all = generate_cases_counted(&corpus, &unlimited);
+    assert_eq!(all.oversized_total(), 0);
+    for (property, skipped) in &small.oversized {
+        let count = |g: &GeneratedCases| g.cases.iter().filter(|c| c.property == *property).count();
+        assert_eq!(
+            *skipped,
+            count(&all) - count(&small),
+            "{property:?}: the size count must equal the cases the limit removed"
+        );
+        if count(&all) > 0 {
+            assert!(
+                *skipped > 0,
+                "{property:?}: fixture must push some cases over the limit"
+            );
+        }
+    }
+    assert_eq!(small.budget_cut_total(), 0, "max_cases is unbounded here");
+}
+
+/// Cases the `max_cases` budget leaves out are counted per property, separately from
+/// the size count, and the two together cover every built case that did not run.
+#[test]
+fn cases_the_budget_cuts_are_counted_per_property() {
+    let corpus = Corpus::from_states(vec![vec![1], vec![2], vec![3], vec![4]]);
+    let config = GeneratorConfig {
+        properties: vec![
+            ConformanceProperty::StateCommutativity,
+            ConformanceProperty::StateIdempotence,
+        ],
+        max_cases: 5,
+        ..Default::default()
+    };
+    // 6 commutativity pairs and 4 idempotence cases, interleaved: the budget of 5
+    // takes 3 of the first and 2 of the second.
+    let generated = generate_cases_counted(&corpus, &config);
+    assert_eq!(generated.cases.len(), 5);
+    assert_eq!(
+        generated.budget_cut,
+        vec![
+            (ConformanceProperty::StateCommutativity, 3),
+            (ConformanceProperty::StateIdempotence, 2),
+        ]
+    );
+    assert_eq!(generated.oversized_total(), 0);
+}
+
+/// The newest state is always sampled for pairing, however many states there are.
+///
+/// The plain stride `floor(i * n / 24)` never reaches index `n - 1` once `n > 24`,
+/// and for a growing contract the newest state is the near-cap one #5705 is about,
+/// so it was never built, never run and never counted.
+#[test]
+fn the_newest_state_is_always_sampled_for_pairing() {
+    for n in [25usize, 30, 47, 100] {
+        let states: Vec<Vec<u8>> = (0..n).map(|i| (i as u32).to_be_bytes().to_vec()).collect();
+        let newest = Bytes::from(states[n - 1].clone());
+        let config = GeneratorConfig {
+            properties: vec![ConformanceProperty::StateIdempotence],
+            ..Default::default()
+        };
+        let generated = generate_cases_counted(&Corpus::from_states(states), &config);
+        assert_eq!(generated.states_paired, config.max_states_paired);
+        assert!(
+            generated.cases.iter().any(|c| c.states[0] == newest),
+            "n = {n}: the newest state was not sampled"
+        );
+    }
+}
+
+/// The state sample is distinct, spread over the whole corpus, and always includes
+/// the last-supplied and the largest state.
+///
+/// Idempotence builds one case per sampled state, so its cases are the sample.
+#[test]
+fn the_state_sample_is_distinct_spread_and_keeps_the_largest() {
+    let n = 100usize;
+    // Off the plain stride (`i * 100 / 24` gives 91, 95), and nearest to the slot the
+    // last-supplied state takes, so the largest state is only sampled if it is kept
+    // on purpose and without evicting the last-supplied one.
+    let largest_at = 97usize;
+    let states: Vec<Vec<u8>> = (0..n)
+        .map(|i| {
+            let mut s = (i as u32).to_be_bytes().to_vec();
+            if i == largest_at {
+                s.extend_from_slice(&[0; 64]);
+            }
+            s
+        })
+        .collect();
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateIdempotence],
+        ..Default::default()
+    };
+    let cap = config.max_states_paired;
+    let generated = generate_cases_counted(&Corpus::from_states(states), &config);
+    let mut picked: Vec<usize> = generated
+        .cases
+        .iter()
+        .map(|c| u32::from_be_bytes(c.states[0][..4].try_into().unwrap()) as usize)
+        .collect();
+    picked.sort_unstable();
+    let len = picked.len();
+    picked.dedup();
+    assert_eq!(picked.len(), len, "the sample must not repeat a state");
+    assert_eq!(picked.len(), cap);
+    assert!(
+        picked.contains(&(n - 1)),
+        "the last-supplied state must be sampled"
+    );
+    assert!(
+        picked.contains(&largest_at),
+        "the largest state must be sampled"
+    );
+    assert_eq!(picked[0], 0, "the sample must start at the oldest state");
+    let widest = picked.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+    assert!(
+        widest <= 2 * n.div_ceil(cap),
+        "the sample must be spread across the corpus, widest gap {widest}: {picked:?}"
+    );
+}
+
+/// Pairs keep time order: the later state is the right-hand input, the incoming
+/// side of the merge, which is the direction the network uses and the only one
+/// `EmittedStateValidity` and `UpdateDeterminism` check. Sampling the last-supplied
+/// and largest states must not change that.
+#[test]
+fn the_newest_state_is_the_incoming_side_of_its_pairs() {
+    let mut states: Vec<Vec<u8>> = (0..30u8).map(|i| vec![i]).collect();
+    states[10] = vec![10; 8];
+    let newest = Bytes::from(states[29].clone());
+    let largest = Bytes::from(states[10].clone());
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateCommutativity],
+        max_cases: usize::MAX,
+        ..Default::default()
+    };
+    let cases = generate_cases_counted(&Corpus::from_states(states), &config).cases;
+    let with_newest: Vec<_> = cases
+        .iter()
+        .filter(|c| c.states.contains(&newest))
+        .collect();
+    assert_eq!(with_newest.len(), config.max_states_paired - 1);
+    assert!(
+        with_newest.iter().all(|c| c.states[1] == newest),
+        "the newest state must be the right-hand input of every pair containing it"
+    );
+    // The largest state is older than some sampled states and newer than others.
+    let with_largest: Vec<_> = cases
+        .iter()
+        .filter(|c| c.states.contains(&largest))
+        .collect();
+    assert!(with_largest.iter().any(|c| c.states[0] == largest));
+    assert!(with_largest.iter().any(|c| c.states[1] == largest));
+}
+
+/// `sample_indices` at the edges: below the cap it takes everything; at caps of
+/// 1 and 2 and below the number of kept indices, the earlier kept indices win, and
+/// the result stays ascending and distinct.
+#[test]
+fn sample_indices_edges() {
+    use super::generator::sample_indices;
+    assert_eq!(sample_indices(5, 10, &[4, 2]), vec![0, 1, 2, 3, 4]);
+    assert_eq!(sample_indices(10, 1, &[9, 4]), vec![9]);
+    // A kept index already on the stride stays, even when it is not first.
+    assert_eq!(sample_indices(10, 1, &[9, 0]), vec![0]);
+    assert_eq!(sample_indices(10, 2, &[9, 4]), vec![4, 9]);
+    assert_eq!(sample_indices(10, 2, &[9, 9]), vec![0, 9]);
+    assert_eq!(sample_indices(10, 0, &[9, 4]), Vec::<usize>::new());
+    // Fewer slots than kept indices: the first two of three win.
+    assert_eq!(sample_indices(10, 2, &[9, 4, 7]), vec![4, 9]);
+}
+
+/// When several states share the largest size, the latest of them is kept.
+#[test]
+fn a_size_tie_keeps_the_later_largest_state() {
+    let mut states: Vec<Vec<u8>> = (0..30u8).map(|i| vec![i]).collect();
+    // Indices 9 and 14 tie for largest; neither is on the stride (`i * 30 / 24`).
+    states[9] = vec![9; 8];
+    states[14] = vec![14; 8];
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateIdempotence],
+        ..Default::default()
+    };
+    let picked: Vec<Bytes> = generate_cases_counted(&Corpus::from_states(states.clone()), &config)
+        .cases
+        .into_iter()
+        .map(|c| c.states[0].clone())
+        .collect();
+    assert!(picked.contains(&Bytes::from(states[14].clone())));
+    assert!(!picked.contains(&Bytes::from(states[9].clone())));
+}
+
+/// The budget cuts older cases first (#6053): every property queues the cases
+/// of the last-supplied and the largest state ahead of the rest, so a budget
+/// smaller than the queue still runs them. Orientation is unchanged: every pair is
+/// still `(earlier, later)`.
+#[test]
+fn a_tight_budget_runs_the_newest_and_largest_pairs_first() {
+    let mut states: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i]).collect();
+    states[3] = vec![3; 8];
+    let index = |s: &Bytes| {
+        states
+            .iter()
+            .position(|x| x.as_slice() == s.as_ref())
+            .unwrap()
+    };
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateCommutativity],
+        // The newest state's 9 pairs plus the largest state's other 8, out of 45.
+        max_cases: 17,
+        ..Default::default()
+    };
+    let generated = generate_cases_counted(&Corpus::from_states(states.clone()), &config);
+    assert_eq!(generated.budget_cut_total(), 45 - 17);
+    let with = |i: usize| {
+        generated
+            .cases
+            .iter()
+            .filter(|c| c.states.iter().any(|s| index(s) == i))
+            .count()
+    };
+    assert_eq!(with(9), 9, "every pair with the newest state must run");
+    assert_eq!(with(3), 9, "every pair with the largest state must run");
+    for c in &generated.cases {
+        assert!(
+            index(&c.states[0]) < index(&c.states[1]),
+            "pairs must stay (earlier, later)"
+        );
+    }
+}
+
+/// The last-supplied transition is queued first.
+#[test]
+fn a_tight_budget_runs_the_last_transition_first() {
+    let corpus = Corpus {
+        transitions: (0..5u8).map(|i| (bytes(&[i]), bytes(&[i, 1]))).collect(),
+        ..Corpus::from_states(vec![vec![1]])
+    };
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::TransitionPathAgreement],
+        max_cases: 1,
+        ..Default::default()
+    };
+    let cases = generate_cases_counted(&corpus, &config).cases;
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0].states[0], bytes(&[4]));
+}
+
+/// Delta laws queue the newest state first and, for it, the newest delta first.
+#[test]
+fn a_tight_budget_runs_the_newest_state_and_delta_first() {
+    let corpus = Corpus {
+        deltas: vec![bytes(&[50]), bytes(&[51]), bytes(&[52])],
+        ..Corpus::from_states(vec![vec![1], vec![2], vec![3]])
+    };
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::DeltaIdempotence],
+        max_cases: 1,
+        ..Default::default()
+    };
+    let cases = generate_cases_counted(&corpus, &config).cases;
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0].states, vec![bytes(&[3])]);
+    assert_eq!(cases[0].deltas, vec![bytes(&[52])]);
+}
+
+/// Associativity queues triples containing the newest state first; element order
+/// within a triple follows the existing `(i, j, (i + j + 1 + seed) % n)` rule, under
+/// which the newest state can only be the third element.
+#[test]
+fn a_tight_budget_runs_triples_with_the_newest_state_first() {
+    let states: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i]).collect();
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateAssociativity],
+        max_cases: 3,
+        ..Default::default()
+    };
+    let cases = generate_cases_counted(&Corpus::from_states(states), &config).cases;
+    assert_eq!(cases.len(), 3);
+    for c in &cases {
+        assert!(c.states.contains(&bytes(&[9])), "{:?}", c.states);
+        let k = (c.states[0][0] as usize + c.states[1][0] as usize + 1) % 10;
+        assert_eq!(
+            c.states[2][0] as usize, k,
+            "the element order rule must hold"
+        );
+    }
+}
+
+/// The work done tracks the case budget, not the size of the queue: with a large
+/// state sample, building every pair up front would be quadratic in the sample.
+/// The counts of cut cases stay exact.
+#[test]
+fn a_large_sample_builds_only_the_cases_that_run() {
+    use super::generator::CASES_BUILT;
+    let states: Vec<Vec<u8>> = (0..200u32).map(|i| i.to_be_bytes().to_vec()).collect();
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateCommutativity],
+        max_states_paired: 200,
+        max_cases: 10,
+        ..Default::default()
+    };
+    CASES_BUILT.with(|n| n.set(0));
+    let generated = generate_cases_counted(&Corpus::from_states(states), &config);
+    let built = CASES_BUILT.with(|n| n.get());
+    assert_eq!(generated.cases.len(), 10);
+    assert_eq!(generated.budget_cut_total(), 200 * 199 / 2 - 10);
+    assert_eq!(built, 10, "only the cases that run may be constructed");
+}
+
+/// Every distinct triple the `(i, j, (i + j + 1 + seed) % n)` rule yields over `n`
+/// states, by brute force: an enumeration independent of the generator's own count.
+fn rule_triples(n: usize, seed: usize) -> std::collections::HashSet<[usize; 3]> {
+    let mut out = std::collections::HashSet::new();
+    for i in 0..n {
+        for j in 0..n {
+            let k = (i + j + 1 + seed) % n;
+            if i != j && k != i && k != j {
+                out.insert([i, j, k]);
+            }
+        }
+    }
+    out
+}
+
+/// Cases the samplers and the associativity cap never build are counted per
+/// property: what the property would have had over the whole corpus, minus what it
+/// was offered.
+#[test]
+fn cases_left_out_by_sampling_are_counted_per_property() {
+    use ConformanceProperty::*;
+    // 30 states and 30 transitions against caps of 24; two summaries; three deltas
+    // with no recorded base, so no delta pairs.
+    let corpus = Corpus {
+        summaries: vec![bytes(&[200]), bytes(&[201])],
+        deltas: vec![bytes(&[100]), bytes(&[101]), bytes(&[102])],
+        transitions: (0..30u8).map(|i| (bytes(&[i]), bytes(&[i, 1]))).collect(),
+        ..Corpus::from_states((0..30u8).map(|i| vec![i]).collect())
+    };
+    let config = GeneratorConfig {
+        max_cases: usize::MAX,
+        ..Default::default()
+    };
+    let generated = generate_cases_counted(&corpus, &config);
+    let count = |p| {
+        generated
+            .not_sampled
+            .iter()
+            .find(|(q, _)| *q == p)
+            .unwrap()
+            .1
+    };
+    assert_eq!(count(StateIdempotence), 30 - 24);
+    assert_eq!(count(StateCommutativity), 30 * 29 / 2 - 24 * 23 / 2);
+    assert_eq!(count(DeltaDeterminism), (30 - 24) * (1 + 2));
+    assert_eq!(count(DeltaIdempotence), (30 - 24) * 3);
+    assert_eq!(count(DeltaPermutationInvariance), 0);
+    assert_eq!(count(TransitionPathAgreement), 30 - 24);
+    // Every triple the associativity rule can yield over all 30 states, counted by
+    // brute force, minus the `2n` the capped walk over the 24-state sample offers.
+    assert_eq!(
+        count(StateAssociativity),
+        rule_triples(30, 0).len() - 2 * 24
+    );
+    // Nothing else was skipped here, so the run and unsampled pairs make up the
+    // corpus's pairs.
+    let ran = generated
+        .cases
+        .iter()
+        .filter(|c| c.property == StateCommutativity)
+        .count();
+    assert_eq!(ran + count(StateCommutativity), 30 * 29 / 2);
+}
+
+/// After the last-supplied and the largest state, the rest are queued newest first.
+#[test]
+fn the_remaining_states_are_queued_newest_first() {
+    // Equal sizes, so the largest is the last-supplied one (ties go to the later).
+    let states: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i]).collect();
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateIdempotence],
+        max_cases: 3,
+        ..Default::default()
+    };
+    let cases = generate_cases_counted(&Corpus::from_states(states), &config).cases;
+    let order: Vec<u8> = cases.iter().map(|c| c.states[0][0]).collect();
+    assert_eq!(order, vec![9, 8, 7]);
+}
+
+/// The last-supplied state is queued before the largest when they differ, so a
+/// budget that ends inside the first state's queue runs only its cases.
+#[test]
+fn the_last_supplied_state_is_queued_before_the_largest() {
+    let mut states: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i]).collect();
+    states[3] = vec![3; 8];
+    let newest = bytes(&[9]);
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateCommutativity],
+        // Inside the newest state's 9 pairs.
+        max_cases: 5,
+        ..Default::default()
+    };
+    let cases = generate_cases_counted(&Corpus::from_states(states), &config).cases;
+    assert_eq!(cases.len(), 5);
+    for c in &cases {
+        assert!(c.states.contains(&newest), "{:?}", c.states);
+    }
+}
+
+/// Uncapped, the triple walk yields exactly the triples the rule allows, once each,
+/// for any seed and any queue order; capped, the leading state appears in every
+/// slot the rule lets it hold.
+#[test]
+fn the_triple_walk_yields_the_rule_and_respects_the_queue() {
+    use super::generator::triple_walk;
+    for n in 3..=12usize {
+        // Newest first, oldest first, and a scrambled order.
+        let mut scrambled: Vec<usize> = (0..n).collect();
+        scrambled.sort_by_key(|&i| ((i * 7 + 3) % n, i));
+        let orders = [(0..n).rev().collect(), (0..n).collect(), scrambled];
+        for seed in 0..(2 * n as u64) {
+            for priority in &orders {
+                let walked = triple_walk(priority, seed, usize::MAX);
+                let set: std::collections::HashSet<[usize; 3]> = walked.iter().copied().collect();
+                assert_eq!(
+                    set.len(),
+                    walked.len(),
+                    "n={n} seed={seed}: a triple repeated"
+                );
+                assert_eq!(set, rule_triples(n, seed as usize), "n={n} seed={seed}");
+            }
+        }
+    }
+    // With a non-zero seed the newest state can hold every slot, and the capped
+    // walk leads with triples containing it, in each of those slots.
+    let n = 10;
+    let priority: Vec<usize> = (0..n).rev().collect();
+    let led = triple_walk(&priority, 1, 2 * n);
+    let newest = n - 1;
+    let led_by_newest: Vec<_> = led.iter().take_while(|t| t.contains(&newest)).collect();
+    for slot in 0..3 {
+        assert!(
+            led_by_newest.iter().any(|t| t[slot] == newest),
+            "slot {slot}: {led_by_newest:?}"
+        );
+    }
+}
+
+/// `delta_determinism` takes the newest summary first.
+#[test]
+fn delta_determinism_takes_the_newest_summary_first() {
+    let corpus = Corpus {
+        summaries: vec![bytes(&[200]), bytes(&[201]), bytes(&[202])],
+        ..Corpus::from_states(vec![vec![1], vec![2]])
+    };
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::DeltaDeterminism],
+        max_cases: 2,
+        ..Default::default()
+    };
+    let cases = generate_cases_counted(&corpus, &config).cases;
+    assert_eq!(cases[0].states, vec![bytes(&[2])]);
+    assert_eq!(cases[0].summary, None);
+    assert_eq!(cases[1].summary, Some(bytes(&[202])));
+}
+
+/// Delta pairs are queued newest first, and each keeps the order its deltas were
+/// observed in.
+#[test]
+fn delta_pairs_are_queued_newest_first_in_observed_order() {
+    let base = bytes(&[0xb0]);
+    let corpus = Corpus {
+        deltas: (0..4u8).map(|i| bytes(&[i])).collect(),
+        delta_bases: (0..4).map(|_| Some(base.clone())).collect(),
+        ..Corpus::from_states(vec![vec![1]])
+    };
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::DeltaPermutationInvariance],
+        max_cases: usize::MAX,
+        ..Default::default()
+    };
+    let pairs: Vec<Vec<u8>> = generate_cases_counted(&corpus, &config)
+        .cases
+        .iter()
+        .map(|c| c.deltas.iter().map(|d| d[0]).collect())
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            vec![2, 3],
+            vec![1, 3],
+            vec![0, 3],
+            vec![1, 2],
+            vec![0, 2],
+            vec![0, 1]
+        ]
+    );
+}
+
+/// Every case a property was offered counts against `not_sampled`, whether it ran,
+/// was too large, or was cut by the budget: with no sampling and no triple cap,
+/// nothing is left out.
+#[test]
+fn not_sampled_subtracts_size_and_budget_skips() {
+    let corpus = Corpus::from_states(vec![vec![1], vec![2], vec![3], vec![4], vec![9; 64]]);
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateCommutativity],
+        max_case_bytes: 16,
+        max_cases: 2,
+        ..Default::default()
+    };
+    let generated = generate_cases_counted(&corpus, &config);
+    // 10 pairs: 4 with the large state are over the limit, 2 run, 4 are cut.
+    assert_eq!(generated.oversized_total(), 4);
+    assert_eq!(generated.budget_cut_total(), 4);
+    assert_eq!(generated.not_sampled_total(), 0);
+}
+
+/// Oversized triples must not use up the associativity cap. They head the queue when
+/// the last-supplied and largest states are the big ones, so counting them against
+/// the cap would leave the law with no case at all.
+#[test]
+fn oversized_triples_do_not_consume_the_associativity_cap() {
+    use ConformanceProperty::StateAssociativity;
+    // 24 states, the last two far over the limit.
+    let mut states: Vec<Vec<u8>> = (0..22u8).map(|i| vec![i]).collect();
+    states.push(vec![22; 64]);
+    states.push(vec![23; 64]);
+    let n = states.len();
+    let config = GeneratorConfig {
+        properties: vec![StateAssociativity],
+        max_case_bytes: 16,
+        ..Default::default()
+    };
+    let generated = generate_cases_counted(&Corpus::from_states(states), &config);
+    assert_eq!(
+        generated.cases.len(),
+        2 * n,
+        "the law must run its full cap"
+    );
+    // `not_sampled` is defined by subtraction, so this sum cannot catch a miscount
+    // between it and `oversized`; it pins that the two do not exceed the total.
+    assert!(generated.oversized_total() > 0);
+    assert_eq!(generated.budget_cut_total(), 0);
+    assert_eq!(
+        generated.cases.len() + generated.oversized_total() + generated.not_sampled_total(),
+        rule_triples(n, 0).len()
+    );
+}
+
+/// When every triple is over the limit, the walk ends at the reachable total and
+/// counts them all.
+#[test]
+fn an_all_oversized_associativity_walk_is_bounded_and_counted() {
+    use ConformanceProperty::StateAssociativity;
+    let states: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i; 64]).collect();
+    let config = GeneratorConfig {
+        properties: vec![StateAssociativity],
+        max_case_bytes: 16,
+        ..Default::default()
+    };
+    let generated = generate_cases_counted(&Corpus::from_states(states), &config);
+    assert!(generated.cases.is_empty());
+    assert_eq!(generated.oversized_total(), rule_triples(10, 0).len());
+    assert_eq!(generated.not_sampled_total(), 0);
+}
+
+/// A triple exactly at the size limit fits: it runs and it counts toward the cap.
+/// The walk's size check and the filter's must agree on the boundary.
+#[test]
+fn a_triple_exactly_at_the_limit_runs_and_counts_toward_the_cap() {
+    use ConformanceProperty::StateAssociativity;
+    // Six states of 5 bytes, so every triple is exactly 15. 20 are reachable, and
+    // the cap is 12.
+    let states: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i; 5]).collect();
+    let corpus = Corpus::from_states(states);
+    let at_limit = GeneratorConfig {
+        properties: vec![StateAssociativity],
+        max_case_bytes: 15,
+        ..Default::default()
+    };
+    let generated = generate_cases_counted(&corpus, &at_limit);
+    assert_eq!(generated.cases.len(), 12);
+    assert_eq!(generated.oversized_total(), 0);
+    assert_eq!(generated.not_sampled_total(), 20 - 12);
+
+    let below = GeneratorConfig {
+        max_case_bytes: 14,
+        ..at_limit
+    };
+    let generated = generate_cases_counted(&corpus, &below);
+    assert!(generated.cases.is_empty());
+    assert_eq!(generated.oversized_total(), 20);
+}
+
+/// Every queue follows the priority order when the largest state is not the newest:
+/// the last-supplied state, then the largest, then the rest newest first.
+#[test]
+fn every_queue_puts_the_largest_state_second() {
+    use ConformanceProperty::{
+        DeltaDeterminism, DeltaIdempotence, StateAssociativity, StateIdempotence,
+    };
+    let mut states: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i]).collect();
+    states[3] = vec![3; 8];
+    let corpus = Corpus {
+        deltas: vec![bytes(&[100])],
+        ..Corpus::from_states(states)
+    };
+    let run = |property, max_cases| {
+        let config = GeneratorConfig {
+            properties: vec![property],
+            max_cases,
+            ..Default::default()
+        };
+        generate_cases_counted(&corpus, &config).cases
+    };
+    let first_bytes = |cases: Vec<super::verifier::ConformanceCase>| -> Vec<u8> {
+        cases.iter().map(|c| c.states[0][0]).collect()
+    };
+    assert_eq!(first_bytes(run(StateIdempotence, 3)), vec![9, 3, 8]);
+    assert_eq!(first_bytes(run(DeltaIdempotence, 3)), vec![9, 3, 8]);
+    assert_eq!(first_bytes(run(DeltaDeterminism, 3)), vec![9, 3, 8]);
+    // At seed 0 the newest state is in 8 triples, all queued first; the largest
+    // state's come next, and they do not contain the newest.
+    let triples = run(StateAssociativity, 9);
+    let holds =
+        |c: &super::verifier::ConformanceCase, state: u8| c.states.iter().any(|s| s[0] == state);
+    assert_eq!(triples.len(), 9);
+    assert!(triples[..8].iter().all(|c| holds(c, 9)), "{triples:?}");
+    assert!(
+        holds(&triples[8], 3) && !holds(&triples[8], 9),
+        "{triples:?}"
+    );
+}
+
+/// Both counts at once: the size limit drops some cases and the budget cuts some
+/// of the rest, and neither count absorbs the other.
+#[test]
+fn size_and_budget_counts_are_both_reported() {
+    let corpus = Corpus::from_states(vec![vec![1], vec![2], vec![3], vec![9; 64]]);
+    let config = GeneratorConfig {
+        properties: vec![ConformanceProperty::StateCommutativity],
+        max_case_bytes: 16,
+        max_cases: 2,
+        ..Default::default()
+    };
+    // 6 pairs: the 3 with the large state are over the limit, and the budget runs
+    // 2 of the other 3.
+    let generated = generate_cases_counted(&corpus, &config);
+    assert_eq!(generated.cases.len(), 2);
+    assert_eq!(
+        generated.oversized,
+        vec![(ConformanceProperty::StateCommutativity, 3)]
+    );
+    assert_eq!(
+        generated.budget_cut,
+        vec![(ConformanceProperty::StateCommutativity, 1)]
     );
 }
 

@@ -300,7 +300,8 @@ pub fn contract_detail_html_from(
 ///    explicitly NOT reported as fine.
 /// 3. Checked, no findings for this contract.
 /// 4. Checked, with one or more findings, each carrying the property that
-///    broke, its severity, and whether enforcement would remove it.
+///    broke, its severity, and whether it is report-only (the finding's
+///    `persistent` class, inverted).
 ///
 /// `without_verdict_last_tick` — focus contracts the checker formed no opinion
 /// about in its most recent tick — is surfaced
@@ -356,6 +357,52 @@ fn merge_law_card(merge_enabled: bool, merge_view: Option<&status::MergeCheckVie
             r#"<p class="empty" style="margin-top:0.5rem">In its most recent tick the checker judged {judged} contract(s) and could not reach a verdict on {n} — most often because there was nothing yet to check (no samples collected for them, or no contract code on this node), and sometimes because every case it did try came back inconclusive. Those contracts are neither clean nor flagged; they simply were not judged.</p>"#,
             judged = view.judged_last_tick,
             n = view.without_verdict_last_tick,
+        ));
+    }
+    let tick = view.skipped_last_tick;
+    // Each clause only when non-zero. The refused figure is a running total, so it can
+    // stay non-zero indefinitely and must not drag a string of zero counts along.
+    if tick.any() {
+        let mut left_out = Vec::new();
+        if tick.skips.oversized > 0 {
+            left_out.push(format!(
+                "{} case(s) over the size limit",
+                tick.skips.oversized
+            ));
+        }
+        if tick.skips.budget_cut > 0 {
+            left_out.push(format!(
+                "{} past the per-probe case cap",
+                tick.skips.budget_cut
+            ));
+        }
+        if tick.skips.not_sampled > 0 {
+            left_out.push(format!(
+                "{} that sampling never offered",
+                tick.skips.not_sampled
+            ));
+        }
+        let mut text = String::new();
+        if !left_out.is_empty() {
+            text.push_str(&format!(
+                "In its most recent tick the checker's probes left out {}. ",
+                left_out.join(", ")
+            ));
+        }
+        if tick.probed_all_oversized > 0 {
+            text.push_str(&format!(
+                "{} probe(s) ran nothing because every case was over the size limit. ",
+                tick.probed_all_oversized
+            ));
+        }
+        if tick.refused_too_large > 0 {
+            text.push_str(&format!(
+                "Since capture began the sampler has refused {} state(s) as too large, summed across the contracts checked in that tick. ",
+                tick.refused_too_large
+            ));
+        }
+        note.push_str(&format!(
+            r#"<p class="empty" style="margin-top:0.5rem">{text}A law that held did so on the cases that ran.</p>"#
         ));
     }
     if view.stale {
@@ -418,6 +465,29 @@ fn merge_law_card(merge_enabled: bool, merge_view: Option<&status::MergeCheckVie
         ago = format_duration(view.published_secs_ago),
     );
 
+    // What this contract's probes left out, beside the cases they ran. Shown only when
+    // something was, so a contract covered in full reads the same as before. Cases over
+    // the size limit and states the sampler refused are the ones that mean the result
+    // does not cover the contract's largest states; the case cap and sampling are
+    // routine, so they get the count without the warning.
+    let mut cases_row = cases_row;
+    if record.skips.any() || record.refused_too_large > 0 {
+        cases_row.push_str(&format!(
+            r#"
+                    <div class="info-label" title="Cases the case generator left out of the checker's latest probe of THIS contract. These counts come from case generation and do not include cases cut by the probe's time budget. A law that held did so on the cases that ran.">Cases left out</div><div class="info-value">{oversized} over the size limit, {budget_cut} past the per-probe case cap, {not_sampled} not sampled</div>
+                    <div class="info-label" title="States the sampler refused to keep because they exceed its per-state ceiling (FREENET_CONFORMANCE_CAPTURE_MAX_BYTES), counted since capture began. They never reach the checker.">States too large to sample</div><div class="info-value">{refused}</div>"#,
+            oversized = record.skips.oversized,
+            budget_cut = record.skips.budget_cut,
+            not_sampled = record.skips.not_sampled,
+            refused = record.refused_too_large,
+        ));
+        if record.skips.oversized > 0 || record.refused_too_large > 0 {
+            note.push_str(
+                r#"<p class="empty" style="margin-top:0.5rem">Some of this contract's states were too large to check, so this result does not cover its largest states.</p>"#,
+            );
+        }
+    }
+
     if record.findings().is_empty() {
         format!(
             r#"<div class="card">
@@ -442,10 +512,15 @@ fn merge_law_card(merge_enabled: bool, merge_view: Option<&status::MergeCheckVie
             // from "genuinely non-convergent", and showing the first as though it
             // were the second is the misreading this whole change exists to
             // prevent.
+            //
+            // A `Violation` is not persistent just for being one: some laws are
+            // report-only (`conformance::policy::finding_class`). The class that
+            // was actually assigned travels as `persistent`, so the generic label
+            // reads that rather than restating a rule the policy owns.
             let (pill_class, label) = match (f.severity, f.settling) {
                 (Severity::Violation, Some(IdempotenceSettling::SettledAfter(_))) => (
                     "fresh-stale",
-                    "Violation — settles after a rewrite (converges)",
+                    "Violation — settles after a rewrite (converges, report-only)",
                 ),
                 (Severity::Violation, Some(IdempotenceSettling::NeverSettled)) => {
                     ("fresh-stale", "Violation — never settles")
@@ -453,23 +528,26 @@ fn merge_law_card(merge_enabled: bool, merge_view: Option<&status::MergeCheckVie
                 (Severity::Violation, Some(IdempotenceSettling::Indeterminate)) => {
                     ("fresh-stale", "Violation — settling unknown")
                 }
-                (Severity::Violation, _) => ("fresh-stale", "Violation — removal-eligible"),
+                (Severity::Violation, _) if f.persistent => ("fresh-stale", "Violation"),
+                (Severity::Violation, _) => ("fresh-stale", "Violation (report-only)"),
                 (Severity::Diagnostic, _) => ("use-idle", "Diagnostic — legal but wasteful"),
             };
             rows.push_str(&format!(
-                r#"<tr><td>{property}</td><td><span class="fresh-pill {pill_class}">{label}</span></td><td class="right">{would_remove}</td></tr>"#,
+                r#"<tr><td>{property}</td><td><span class="fresh-pill {pill_class}">{label}</span></td><td class="right">{report_only}</td></tr>"#,
                 property = html_escape(f.property),
-                would_remove = if f.would_remove { "yes" } else { "no" },
+                // `persistent` is the finding's class: false for every
+                // report-only law and every diagnostic.
+                report_only = if f.persistent { "no" } else { "yes" },
             ));
         }
         format!(
             r#"<div class="card">
                 <h2>Merge laws</h2>
-                <div class="table-wrap"><table><thead><tr><th>Property</th><th>Severity</th><th class="right">Would remove</th></tr></thead><tbody>{rows}</tbody></table></div>
+                <div class="table-wrap"><table><thead><tr><th>Property</th><th>Severity</th><th class="right">Report-only</th></tr></thead><tbody>{rows}</tbody></table></div>
                 <div class="info-grid" style="margin-top:0.75rem">
                     {cases_row}
                 </div>
-                <p class="empty" style="margin-top:0.75rem"><strong>Violation</strong> means the contract broke an algebraic law and is removal-eligible under enforcement. Most do not converge, but not all: a contract that normalises a stored state once and then holds still breaks idempotence and still agrees with its peers — those rows say <em>settles after a rewrite</em>. <strong>Diagnostic</strong> is legal but wasteful — it never justifies removal on its own.</p>
+                <p class="empty" style="margin-top:0.75rem"><strong>Violation</strong> means the contract broke a law a contract must satisfy for its state to converge across peers. Nothing is removed for a violation. Some laws are <em>report-only</em> (the column says which): their findings can be produced by inputs anyone may supply, or describe a contract that converges after a bounded cost. A report-only violation is still a broken law. A contract that normalises a stored state once and then holds still breaks idempotence and still agrees with its peers; those rows say <em>settles after a rewrite</em> and are report-only. <strong>Diagnostic</strong> is legal but wasteful.</p>
                 {note}
             </div>"#,
             rows = rows,
@@ -556,7 +634,7 @@ mod tests {
             property: PROPERTY,
             severity: Severity::Violation,
             settling: None,
-            would_remove: false,
+            persistent: false,
         });
         status::publish([record], 1, 0, tokio::time::Instant::now());
 

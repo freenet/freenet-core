@@ -69,14 +69,15 @@ const MAX_PENDING_RESULTS: usize = 2048;
 /// For production use, see the type alias [`SessionActorImpl`] which uses real time.
 pub struct SessionActor<T: TimeSource> {
     message_rx: mpsc::Receiver<SessionMessage>,
-    client_transactions: HashMap<Transaction, HashSet<ClientId>>,
+    client_transactions:
+        crate::util::DecisionHashMap<Transaction, crate::util::DecisionHashSet<ClientId>>,
     // Track RequestId correlation for each (Transaction, ClientId) pair
     client_request_ids: HashMap<(Transaction, ClientId), RequestId>,
     /// Cache of pending results for late-arriving subscribers.
     ///
     /// Uses lazy evaluation for cleanup - entries are pruned only during message processing.
     /// See module-level documentation for detailed cache eviction strategy and limitations.
-    pending_results: HashMap<Transaction, PendingResult>,
+    pending_results: crate::util::DecisionHashMap<Transaction, PendingResult>,
     client_responses: ClientResponsesSender,
     /// Time source for cache TTL calculations.
     time_source: T,
@@ -131,9 +132,9 @@ impl<T: TimeSource> SessionActor<T> {
     ) -> Self {
         Self {
             message_rx,
-            client_transactions: HashMap::new(),
+            client_transactions: Default::default(),
             client_request_ids: HashMap::new(),
-            pending_results: HashMap::new(),
+            pending_results: Default::default(),
             client_responses,
             time_source,
         }
@@ -421,18 +422,21 @@ impl<T: TimeSource> SessionActor<T> {
 
     /// Clean up client from all transaction mappings on disconnect
     fn cleanup_client_transactions(&mut self, client_id: ClientId) {
-        // Remove client from all transaction mappings
+        // Remove the client from every transaction, remembering the
+        // transactions nobody else waits for.
+        let mut emptied: HashSet<Transaction> = HashSet::new();
         self.client_transactions.retain(|tx, clients| {
             clients.remove(&client_id);
-            // If no clients left for this transaction, also clean up RequestId mappings
             if clients.is_empty() {
-                self.client_request_ids.retain(|(t, _), _| t != tx);
+                emptied.insert(*tx);
             }
             !clients.is_empty()
         });
 
-        // Clean up RequestId mappings for this client across all transactions
-        self.client_request_ids.retain(|(_, c), _| *c != client_id);
+        // One pass over the RequestId mappings: this client's, and those of
+        // transactions that no client waits for any more.
+        self.client_request_ids
+            .retain(|(t, c), _| *c != client_id && !emptied.contains(t));
     }
 
     /// Prune stale pending results based on TTL and enforce capacity limits.

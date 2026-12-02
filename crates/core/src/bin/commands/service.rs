@@ -152,14 +152,33 @@ pub enum ServiceCommand {
 }
 
 impl ServiceCommand {
+    /// Whether this service subcommand reads node `ConfigPaths` directories.
+    /// Subcommands that return `false` (notably `Install`, which may run as
+    /// root via `sudo`) must never eagerly call `ConfigPathsArgs::build`, which
+    /// creates node data directories under `umask(0o077)`.
+    pub(crate) fn needs_config_paths(&self) -> bool {
+        matches!(
+            self,
+            ServiceCommand::Status { .. }
+                | ServiceCommand::Disable { .. }
+                | ServiceCommand::Enable { .. }
+                | ServiceCommand::Report(_)
+        )
+    }
+
     pub fn run(
         &self,
         version: &str,
         git_commit: &str,
         git_dirty: &str,
         build_timestamp: &str,
-        config_dirs: Arc<ConfigPaths>,
+        build_config_dirs: impl FnOnce() -> Result<Arc<ConfigPaths>>,
     ) -> Result<()> {
+        let config_dirs = if self.needs_config_paths() {
+            Some(build_config_dirs()?)
+        } else {
+            None
+        };
         match self {
             ServiceCommand::Install { system, no_linger } => install_service(*system, *no_linger),
             ServiceCommand::Uninstall {
@@ -167,17 +186,36 @@ impl ServiceCommand {
                 purge,
                 keep_data,
             } => uninstall_service(*system, *purge, *keep_data),
-            ServiceCommand::Status { system } => service_status_reporting(*system, &config_dirs),
+            ServiceCommand::Status { system } => service_status_reporting(
+                *system,
+                config_dirs
+                    .as_ref()
+                    .expect("Status requires ConfigPaths per needs_config_paths"),
+            ),
             ServiceCommand::Start { system } => start_service(*system),
             ServiceCommand::Stop { system } => stop_service(*system),
             ServiceCommand::Restart { system } => restart_service(*system),
-            ServiceCommand::Disable { system } => disable_daemon(*system, &config_dirs),
-            ServiceCommand::Enable { system } => enable_daemon(*system, &config_dirs),
+            ServiceCommand::Disable { system } => disable_daemon(
+                *system,
+                config_dirs
+                    .as_ref()
+                    .expect("Disable requires ConfigPaths per needs_config_paths"),
+            ),
+            ServiceCommand::Enable { system } => enable_daemon(
+                *system,
+                config_dirs
+                    .as_ref()
+                    .expect("Enable requires ConfigPaths per needs_config_paths"),
+            ),
             ServiceCommand::Doctor { system } => service_doctor(*system),
             ServiceCommand::Logs { err } => service_logs(*err),
-            ServiceCommand::Report(cmd) => {
-                cmd.run(version, git_commit, git_dirty, build_timestamp, config_dirs)
-            }
+            ServiceCommand::Report(cmd) => cmd.run(
+                version,
+                git_commit,
+                git_dirty,
+                build_timestamp,
+                config_dirs.expect("Report requires ConfigPaths per needs_config_paths"),
+            ),
             ServiceCommand::UrlHandler(cmd) => cmd.run(),
             ServiceCommand::RunWrapper => run_wrapper(version),
         }
@@ -547,6 +585,11 @@ pub use linux::generate_system_service_file;
 pub use linux::generate_user_service_file;
 #[cfg(target_os = "linux")]
 pub use linux::stop_and_remove_service;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{
+    SYSTEM_UNIT_FILE_MODE, copy_regular_file_nofollow, ensure_regular_file_readable_for_euid,
+    write_regular_file_nofollow,
+};
 
 #[cfg(target_os = "macos")]
 pub use macos::generate_wrapper_script;
@@ -559,6 +602,8 @@ pub(crate) use launch_at_login::{
     ToggleLaunchAtLoginOutcome, disable_launch_at_login, enable_launch_at_login,
     is_launch_at_login_enabled, macos_app_bundle_path, toggle_launch_at_login_outcome,
 };
+// For freenet.rs, which has to run on every platform.
+pub(crate) use launch_at_login::is_macos_app_launch;
 
 // Re-exports for update.rs (macOS plist generation).
 #[cfg(target_os = "macos")]
@@ -618,6 +663,21 @@ fn service_logs(_error_only: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `OOMPolicy=continue` must sit inside `[Service]` (not `[Unit]` or
+    /// `[Install]`, where systemd would ignore it).
+    #[cfg(target_os = "linux")]
+    fn assert_oom_policy_in_service_section(unit: &str) {
+        let service_start = unit.find("\n[Service]\n").expect("[Service] section");
+        let install_start = unit.find("\n[Install]\n").expect("[Install] section");
+        let pos = unit
+            .find("\nOOMPolicy=continue\n")
+            .expect("unit must contain OOMPolicy=continue");
+        assert!(
+            service_start < pos && pos < install_start,
+            "OOMPolicy=continue must be inside [Service]"
+        );
+    }
 
     /// Regression guard for the service.rs submodule split: it dropped
     /// `spawn_first_run_dashboard_opener` entirely (only the call site
@@ -965,7 +1025,10 @@ mod tests {
     fn wrapper_single_instance_lock_is_exclusive() {
         let first = match acquire_wrapper_single_instance_lock() {
             AcquireWrapperLockOutcome::Acquired(guard) => guard,
-            other => panic!("first acquire must succeed on an unheld mutex, got {other:?}"),
+            other @ (AcquireWrapperLockOutcome::AnotherWrapperRunning
+            | AcquireWrapperLockOutcome::UnavailableSoProceed) => {
+                panic!("first acquire must succeed on an unheld mutex, got {other:?}")
+            }
         };
         assert!(
             matches!(
@@ -1058,21 +1121,129 @@ mod tests {
     }
 
     #[test]
-    fn launch_agent_program_arguments_for_bundle_points_at_wrapper() {
-        // Inside a .app bundle, ProgramArguments must be the CFBundleExecutable
-        // shell wrapper (Contents/MacOS/Freenet). Launching it re-enters the
-        // tray path via the `exec freenet-bin service run-wrapper` line in
-        // scripts/package-macos.sh. If this regresses and ProgramArguments
-        // becomes just `freenet-bin`, launchd runs bare freenet which
-        // defaults to Network mode and the tray never appears: the exact
-        // shipping bug that Codex P2 and the code-first/big-picture reviews
-        // flagged on the first round of this commit.
+    fn launch_agent_program_arguments_for_bundle_passes_the_wrapper_subcommand() {
+        // Inside a .app bundle launchd runs the bundle's executable with the
+        // explicit subcommand. There is no script to point at any more: the
+        // leader differs from what older installs wrote, which is what makes
+        // `refresh_launch_at_login_plist_if_stale` migrate their plist.
         let exe = PathBuf::from("/Applications/Freenet.app/Contents/MacOS/freenet-bin");
         let args = launch_agent_program_arguments(&exe);
         assert_eq!(
             args,
-            vec!["/Applications/Freenet.app/Contents/MacOS/Freenet".to_string()]
+            vec![
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin".to_string(),
+                "service".to_string(),
+                "run-wrapper".to_string(),
+            ]
         );
+    }
+
+    #[test]
+    fn an_old_launch_agent_plist_is_rewritten_once() {
+        // Older installs pointed launchd at Contents/MacOS/Freenet. The first
+        // run of a new version points them at the binary, and later runs
+        // leave the file alone.
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("agent.plist");
+        let old_args = vec!["/Applications/Freenet.app/Contents/MacOS/Freenet".to_string()];
+        write_launch_agent_plist_at(&plist, &old_args).unwrap();
+        let exe = PathBuf::from("/Applications/Freenet.app/Contents/MacOS/freenet-bin");
+
+        assert!(rewrite_launch_agent_plist_if_stale(&plist, &exe).unwrap());
+        let contents = std::fs::read_to_string(&plist).unwrap();
+        assert!(contents.contains(">/Applications/Freenet.app/Contents/MacOS/freenet-bin<"));
+        assert!(contents.contains(">run-wrapper<"));
+        assert!(!contents.contains("/MacOS/Freenet<"));
+
+        assert!(!rewrite_launch_agent_plist_if_stale(&plist, &exe).unwrap());
+    }
+
+    #[test]
+    fn a_failed_plist_rewrite_keeps_the_old_file() {
+        // The old file still works through the script, so it must survive.
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("agent.plist");
+        let old_args = vec!["/Applications/Freenet.app/Contents/MacOS/Freenet".to_string()];
+        write_launch_agent_plist_at(&plist, &old_args).unwrap();
+        let before = std::fs::read_to_string(&plist).unwrap();
+        // A directory where the temporary file goes makes the write fail.
+        std::fs::create_dir(plist.with_extension("plist.tmp")).unwrap();
+
+        let exe = PathBuf::from("/Applications/Freenet.app/Contents/MacOS/freenet-bin");
+        assert!(rewrite_launch_agent_plist_if_stale(&plist, &exe).is_err());
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), before);
+    }
+
+    #[test]
+    fn launchservices_argv_is_an_app_launch() {
+        let argv = |args: &[&str]| {
+            args.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        for path in [
+            "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+            "/Users/someone/Applications/Tools/Freenet.app/Contents/MacOS/freenet-bin",
+            "/private/var/folders/zz/abc/T/AppTranslocation/1-2/d/Freenet.app/Contents/MacOS/freenet-bin",
+        ] {
+            assert!(is_macos_app_launch(&argv(&[path])), "{path}");
+        }
+    }
+
+    #[test]
+    fn arguments_macos_adds_do_not_stop_an_app_launch() {
+        // The script this replaced dropped its arguments, so these never
+        // reached the parser. Rejecting one would silently fail to start.
+        let argv = |args: &[&str]| {
+            args.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        let bundled = "/Applications/Freenet.app/Contents/MacOS/freenet-bin";
+        for args in [
+            argv(&[bundled, "-psn_0_12345"]),
+            argv(&[bundled, "-ApplePersistenceIgnoreState", "YES"]),
+            argv(&[bundled, "-NSDocumentRevisionsDebugMode", "YES"]),
+            argv(&[bundled, "-psn_0_1", "-AppleLanguages", "(en)"]),
+            // A value is skipped even when it looks like one of ours.
+            argv(&[bundled, "-AppleLanguages", "network"]),
+        ] {
+            assert!(is_macos_app_launch(&args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_freenet_is_not_an_app_launch() {
+        // These must keep running the node: `freenet` with no subcommand is
+        // documented to, and the CLI symlink reaches this same binary.
+        let argv = |args: &[&str]| {
+            args.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        let bundled = "/Applications/Freenet.app/Contents/MacOS/freenet-bin";
+        for args in [
+            argv(&["freenet"]),
+            argv(&["/usr/local/bin/freenet"]),
+            argv(&["./freenet-bin"]),
+            argv(&["./Freenet.app/Contents/MacOS/freenet-bin"]),
+            argv(&["/Applications/Other.app/Contents/MacOS/other"]),
+            // Named freenet-bin under a `.app` directory, but not a bundle's
+            // executable, such as a build inside a directory ending in .app.
+            argv(&["/Users/me/work.app/target/debug/freenet-bin"]),
+            argv(&["/Applications/Freenet.app/freenet-bin"]),
+            argv(&["/Applications/Freenet/Contents/MacOS/freenet-bin"]),
+            argv(&["/Applications/Freenet.app/Contents/Resources/freenet-bin"]),
+            argv(&["/Applications/Freenet.app/Other/MacOS/freenet-bin"]),
+            argv(&[bundled, "--version"]),
+            argv(&[bundled, "network"]),
+            argv(&[bundled, "service", "run-wrapper"]),
+            argv(&[bundled, "-psn_0_1", "network"]),
+            argv(&[bundled, "-AppleLanguages", "(en)", "network"]),
+            argv(&[]),
+        ] {
+            assert!(!is_macos_app_launch(&args), "{args:?}");
+        }
     }
 
     #[test]
@@ -1083,10 +1254,8 @@ mod tests {
         );
         let args = launch_agent_program_arguments(&exe);
         assert_eq!(
-            args,
-            vec![
-                "/Users/someone/Applications/Tools/Freenet.app/Contents/MacOS/Freenet".to_string()
-            ]
+            args[0],
+            "/Users/someone/Applications/Tools/Freenet.app/Contents/MacOS/freenet-bin"
         );
     }
 
@@ -1481,6 +1650,7 @@ mod tests {
         assert!(service_content.contains("LimitNOFILE=65536"));
         assert!(service_content.contains("MemoryMax=2G"));
         assert!(service_content.contains("CPUQuota=200%"));
+        assert_oom_policy_in_service_section(&service_content);
 
         // Verify restart configuration (always restart for auto-update support)
         assert!(service_content.contains("Restart=always"));
@@ -1618,6 +1788,7 @@ mod tests {
 
         // Verify it still has all the standard settings
         assert!(service_content.contains("Restart=always"));
+        assert_oom_policy_in_service_section(&service_content);
         assert!(service_content.contains("StartLimitBurst=5"));
         assert!(service_content.contains("StartLimitIntervalSec=120"));
         // StartLimitBurst/IntervalSec [Unit] placement is asserted by #4570's linux.rs
@@ -3753,6 +3924,80 @@ echo "RC=$?"
         );
     }
 
+    /// The brace-matched body of the item that `opener` starts (from the
+    /// first `{` at or after it), with `//` comments dropped. Panics unless `opener` occurs
+    /// exactly once, so a moved or duplicated anchor fails instead of
+    /// widening the region.
+    fn quic_breaker_pin_body(src: &str, opener: &str) -> String {
+        assert_eq!(
+            src.matches(opener).count(),
+            1,
+            "expected exactly one `{opener}`"
+        );
+        let at = src.find(opener).expect("counted above");
+        let start = at + src[at..].find('{').expect("the item has no body") + 1;
+        let mut depth = 1usize;
+        for (i, c) in src[start..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return src[start..start + i]
+                            .lines()
+                            .filter(|line| !line.trim_start().starts_with("//"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("braces never balance after `{opener}`")
+    }
+
+    /// #5940: on macOS (Freenet.app) the run wrapper passes the QUIC
+    /// crash-loop breaker's stop note to its child, and records the child's
+    /// pid in it as the statement right before every kill of any form
+    /// (`child.kill()`, `start_kill`, a `taskkill` of `child.id()`), so a
+    /// tray Restart, Stop, Quit or update is not read as a crash. Windows has
+    /// no stop note: its breaker counts only runs that panicked in QUIC code.
+    #[test]
+    fn wrapper_records_every_deliberate_child_kill_for_the_quic_breaker() {
+        let body = quic_breaker_pin_body(
+            include_str!("service/wrapper.rs"),
+            // No newline in the anchor: a Windows checkout has CRLF endings.
+            "fn run_wrapper_loop(",
+        );
+        // Whitespace-free and without trailing argument commas, so rustfmt's
+        // line breaks do not matter.
+        let flat: String = body
+            .split_whitespace()
+            .collect::<String>()
+            .replace(",)", ")");
+        assert!(
+            flat.contains(
+                "#[cfg(target_os=\"macos\")]letquic_stop_note=log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE);"
+            ) && flat.contains(
+                "#[cfg(target_os=\"macos\")]cmd.env(freenet::QUIC_BREAKER_STOP_NOTE_ENV_VAR,&quic_stop_note);"
+            ),
+            "on macOS the child must be told where the stop note is"
+        );
+        let note = "#[cfg(target_os=\"macos\")]freenet::record_quic_breaker_deliberate_stop(&quic_stop_note,child.id());";
+        let mut kills = 0;
+        for (at, _) in flat.match_indices("kill(") {
+            kills += 1;
+            let before = &flat[..at];
+            let statement_start = before.rfind(';').map_or(0, |end| end + 1);
+            assert!(
+                before[..statement_start].ends_with(note),
+                "every kill must directly follow the stop note; found `...{}`",
+                &flat[at.saturating_sub(100)..at + 5]
+            );
+        }
+        assert!(kills > 0, "no kill found; the anchor moved");
+    }
+
     #[test]
     fn a_short_run_keeps_the_failure_streak() {
         // A tight crash loop must still reach the give-up limit.
@@ -3760,6 +4005,359 @@ echo "RC=$?"
         state.consecutive_failures = 7;
         note_child_runtime(&mut state, WRAPPER_MIN_HEALTHY_RUNTIME_SECS - 1);
         assert_eq!(state.consecutive_failures, 7);
+    }
+
+    /// #6152: a crash loop run to the wrapper's give-up limit tries an update
+    /// itself a bounded number of times, never before the third crash, never
+    /// twice for one failure count, and without resetting the count, so the
+    /// give-up limit still holds.
+    #[test]
+    fn a_crash_loop_triggers_a_bounded_update_attempt() {
+        let mut state = WrapperState::new();
+        let mut attempts_at = Vec::new();
+        let mut gave_up_at = None;
+        for crash in 1..=200u32 {
+            match next_wrapper_action(&mut state, 1, false, None) {
+                WrapperAction::BackoffAndRelaunch { .. } => {}
+                other @ (WrapperAction::Update
+                | WrapperAction::Exit
+                | WrapperAction::KillAndRetry) => {
+                    panic!("crash {crash}: {other:?}")
+                }
+            }
+            if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {
+                gave_up_at = Some(crash);
+                break;
+            }
+            if crash_update_due(state.consecutive_failures) {
+                attempts_at.push(state.consecutive_failures);
+            }
+        }
+        assert_eq!(attempts_at, vec![3, 6, 12, 24, 48]);
+        assert_eq!(gave_up_at, Some(WRAPPER_MAX_CONSECUTIVE_FAILURES));
+        assert!(!(0..3).any(crash_update_due), "not before the third crash");
+    }
+
+    /// #6157 review: the crash-loop update runs only after an ordinary crash.
+    /// Not after an exit 42 or a probation crash (each already ran an update
+    /// for this exit), and not after a port conflict: the attempt forwards the
+    /// exit code, which during probation `freenet update` would count as a
+    /// crash, so a stale process holding the port after an update could roll
+    /// back and pin a good release.
+    #[test]
+    fn the_crash_loop_update_skips_port_conflicts_and_exits_already_updated() {
+        assert!(
+            crash_update_wanted(1, false, false, 3),
+            "an ordinary crash at 3"
+        );
+        assert!(
+            !crash_update_wanted(1, true, false, 3),
+            "a port conflict must not reach `freenet update` as a crash"
+        );
+        assert!(!crash_update_wanted(1, false, true, 3), "a probation crash");
+        assert!(
+            !crash_update_wanted(WRAPPER_EXIT_UPDATE_NEEDED, false, false, 3),
+            "an exit 42 already ran an update"
+        );
+        assert!(!crash_update_wanted(1, false, false, 4), "not a due count");
+    }
+
+    /// #6157 review: on the macOS app, `freenet update` exits 44 after staging
+    /// the bundle updater, which waits for the wrapper to exit before it swaps
+    /// the bundle. The crash-loop update must exit the wrapper for it, as the
+    /// other wrapper update paths do; relaunching makes the updater time out
+    /// and delete the staged bundle. Only a replaced binary re-execs the
+    /// wrapper, and everything else (including a skipped or stopped attempt)
+    /// relaunches.
+    #[test]
+    fn a_crash_loop_update_that_stages_the_bundle_exits_for_the_updater() {
+        use crate::commands::update::UpdateSubprocessOutcome as O;
+        for (outcome, next) in [
+            (Some(O::BinaryReplaced), CrashLoopUpdateNext::RestartWrapper),
+            (
+                Some(O::BundleUpdateStaged),
+                CrashLoopUpdateNext::ExitForBundleUpdater,
+            ),
+            (Some(O::AlreadyUpToDate), CrashLoopUpdateNext::Relaunch),
+            (Some(O::OtherFailure), CrashLoopUpdateNext::Relaunch),
+            (Some(O::SpawnFailed), CrashLoopUpdateNext::Relaunch),
+            (None, CrashLoopUpdateNext::Relaunch),
+        ] {
+            assert_eq!(crash_loop_update_next(outcome), next, "{outcome:?}");
+        }
+    }
+
+    /// The crash-loop update is wired into the backoff branch: after the
+    /// give-up check, gated by `crash_update_wanted` with the real port-conflict
+    /// and probation flags, a replaced binary re-execs the wrapper and a staged
+    /// bundle exits it, and the remaining backoff is shortened by the time the
+    /// attempt took. Inside the attempt: the node's claim, a bounded
+    /// `freenet update`, the failure counter driven like every other wrapper
+    /// update, then the decision. Pinned from the source with comments
+    /// stripped, since the loop spawns processes.
+    #[test]
+    fn the_crash_loop_update_is_wired_into_the_backoff() {
+        let flat: String = include_str!("service/wrapper.rs")
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+        let arm = flat
+            .find("WrapperAction::BackoffAndRelaunch{secs}=>{")
+            .expect("the backoff arm");
+        let body = &flat[arm..];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("backoff arm is missing `{needle}`"))
+        };
+        let give_up = at("Givingupafter");
+        let gate = at(
+            "ifcrash_update_wanted(exit_code,is_port_conflict,probation_crash,state.consecutive_failures,){",
+        );
+        let call =
+            at("matchcrash_loop_update(&exe_path,log_dir,exit_code,state.consecutive_failures,){");
+        let restart = at("CrashLoopUpdateNext::RestartWrapper=>{");
+        let respawn = at("ifspawn_new_wrapper(&exe_path,log_dir){returnOk(());}");
+        let bundle = at("CrashLoopUpdateNext::ExitForBundleUpdater=>{");
+        let relaunch = at("CrashLoopUpdateNext::Relaunch=>{}");
+        let shorten = at("secs=secs.saturating_sub(attempt_clock.now().as_secs());");
+        let sleep = at("sleep_with_jitter_interruptible(secs");
+        assert!(
+            give_up < gate
+                && gate < call
+                && call < restart
+                && restart < respawn
+                && respawn < bundle
+                && bundle < relaunch
+                && relaunch < shorten
+                && shorten < sleep
+        );
+        let bundle_arm = &body[bundle..relaunch];
+        assert!(
+            bundle_arm.ends_with("returnOk(());}"),
+            "a staged bundle exits the wrapper: {bundle_arm}"
+        );
+
+        let f = flat
+            .find("fncrash_loop_update(")
+            .expect("crash_loop_update");
+        let f = &flat[f..];
+        let at = |needle: &str| {
+            f.find(needle)
+                .unwrap_or_else(|| panic!("crash_loop_update is missing `{needle}`"))
+        };
+        let claim = at("auto_update::claim_update_attempt()");
+        let spawn = at(
+            "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)",
+        );
+        let counter = at("update_counter_action(outcome)");
+        let stopped = at("BoundedUpdate::Stopped{replaced}=>{");
+        let after_stop = at("returncrash_loop_update_after_stop(replaced);");
+        let decide = at("letnext=crash_loop_update_next(Some(outcome));");
+        assert!(
+            claim < spawn
+                && spawn < stopped
+                && stopped < after_stop
+                && after_stop < counter
+                && counter < decide
+        );
+    }
+
+    /// #6157 review: the crash-loop update must never hold the relaunch
+    /// indefinitely, so its wait is bounded and an overrunning child is
+    /// killed and reaped. A child that finishes in time reports its status.
+    /// Runs on Windows too (the `windows_unit` job), where the kill is
+    /// `TerminateProcess`.
+    #[test]
+    fn a_bounded_update_wait_stops_a_child_that_overruns() {
+        let mut long = if cfg!(windows) {
+            let mut cmd = std::process::Command::new("ping");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        };
+        let child = long.stdout(std::process::Stdio::null()).spawn().unwrap();
+        let started = std::time::Instant::now();
+        let waited = wait_until(child, || {
+            started.elapsed() >= std::time::Duration::from_millis(300)
+        });
+        assert!(matches!(waited, BoundedWait::Stopped), "{waited:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "returned at the limit, not when the child exited"
+        );
+
+        let quick = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit 3"])
+                .spawn()
+                .unwrap()
+        } else {
+            std::process::Command::new("sh")
+                .args(["-c", "exit 3"])
+                .spawn()
+                .unwrap()
+        };
+        match wait_until(quick, || false) {
+            BoundedWait::Finished(Ok(status)) => assert_eq!(status.code(), Some(3)),
+            other @ (BoundedWait::Finished(Err(_))
+            | BoundedWait::Stopped
+            | BoundedWait::Unreaped) => {
+                panic!("finished in time: {other:?}")
+            }
+        }
+    }
+
+    /// #6157 re-check: `freenet update` replaces the binary before its slower
+    /// last steps, so a stop at the limit can come after a successful
+    /// install. The wrapper must then re-exec rather than relaunch under the
+    /// old wrapper, whose image on Windows is the moved-aside `freenet.old`.
+    #[test]
+    fn a_crash_loop_update_stopped_after_its_install_restarts_the_wrapper() {
+        assert_eq!(
+            crash_loop_update_after_stop(true),
+            CrashLoopUpdateNext::RestartWrapper
+        );
+        assert_eq!(
+            crash_loop_update_after_stop(false),
+            CrashLoopUpdateNext::Relaunch
+        );
+        let a = Some(blake3::hash(b"old"));
+        let b = Some(blake3::hash(b"new"));
+        assert!(binary_changed(a, b));
+        assert!(!binary_changed(a, a));
+        assert!(
+            !binary_changed(None, b),
+            "an unreadable reading is no evidence"
+        );
+        assert!(
+            !binary_changed(a, None),
+            "an unreadable reading is no evidence"
+        );
+    }
+
+    /// The bounded spawner end to end, with a stand-in `freenet` (a shell
+    /// script run as `<exe> update --quiet`) stopped in each place a stop can
+    /// land: after replacing itself, between the two renames, and before doing
+    /// anything. The stop is triggered by a marker the script writes once its
+    /// step is done, not by wall time, so a slow machine cannot change the
+    /// result (a bound of a minute only keeps a broken script from hanging the
+    /// test, and then the marker assertion fails).
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_update_reports_whether_it_had_replaced_the_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = |step: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let exe = tmp.path().join("freenet");
+            let marker = tmp.path().join("step-done");
+            std::fs::write(
+                &exe,
+                format!("#!/bin/sh\n{step}\n: > '{}'\nsleep 30\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let before = std::fs::read(&exe).unwrap();
+            // A file just written can fail to exec with ETXTBSY while another
+            // test thread forks with our write descriptor still open
+            // (rust-lang/rust#114554); the descriptor closes once that fork
+            // execs, so retry briefly.
+            let mut tries = 0;
+            let outcome = loop {
+                let started = std::time::Instant::now();
+                let outcome = spawn_update_command_until(&exe, tmp.path(), Some(1), || {
+                    marker.exists() || started.elapsed() > std::time::Duration::from_secs(60)
+                });
+                match &outcome {
+                    BoundedUpdate::Finished(Err(e))
+                        if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 =>
+                    {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    BoundedUpdate::Finished(_) | BoundedUpdate::Stopped { .. } => break outcome,
+                }
+            };
+            assert!(marker.exists(), "the script reached its stop point");
+            let after = std::fs::read(&exe).ok();
+            (outcome, before, after, tmp)
+        };
+
+        // Installed, then stopped during the slow last steps.
+        let (outcome, before, after, _tmp) =
+            run(r#"cp "$0" "$0.tmp"; echo '# new' >> "$0.tmp"; mv "$0.tmp" "$0""#);
+        assert!(
+            matches!(outcome, BoundedUpdate::Stopped { replaced: true }),
+            "{outcome:?}"
+        );
+        assert_ne!(after.as_deref(), Some(before.as_slice()));
+
+        // Stopped between the renames: the binary is put back, unchanged.
+        let (outcome, before, after, _tmp) = run(r#"mv "$0" "$0.old""#);
+        assert!(
+            matches!(outcome, BoundedUpdate::Stopped { replaced: false }),
+            "{outcome:?}"
+        );
+        assert_eq!(after.as_deref(), Some(before.as_slice()));
+
+        // Stopped before anything happened.
+        let (outcome, before, after, _tmp) = run(":");
+        assert!(
+            matches!(outcome, BoundedUpdate::Stopped { replaced: false }),
+            "{outcome:?}"
+        );
+        assert_eq!(after.as_deref(), Some(before.as_slice()));
+    }
+
+    /// Stopping `freenet update` between `replace_binary`'s two renames leaves
+    /// no binary in place. The wrapper puts the moved-aside one back, and
+    /// touches nothing when the binary is in place.
+    #[test]
+    fn a_stopped_update_never_leaves_the_install_without_a_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join(if cfg!(windows) {
+            "freenet.exe"
+        } else {
+            "freenet"
+        });
+        let backup = crate::commands::update::binary_backup_path(&exe);
+        std::fs::write(&backup, b"previous").unwrap();
+        restore_binary_after_stop(&exe, tmp.path(), None);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
+        assert!(!backup.exists());
+
+        // Binary in place (the stop came before or after the renames): keep it.
+        std::fs::write(&backup, b"older").unwrap();
+        restore_binary_after_stop(&exe, tmp.path(), None);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"older");
+
+        // When a stale rotated backup AND a newer primary freenet.old coexist,
+        // matching `expected_before` restores the exact pre-update binary even
+        // if timestamps are older or equal.
+        std::fs::remove_file(&exe).unwrap();
+        let rotated = tmp.path().join("freenet.old.4242");
+        std::fs::write(&rotated, b"stale-rotated-v1").unwrap();
+        std::fs::write(&backup, b"current-v2-before-stop").unwrap();
+        filetime::set_file_mtime(&backup, filetime::FileTime::from_unix_time(1000, 0)).unwrap();
+        filetime::set_file_mtime(&rotated, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
+        let v2_hash = blake3::hash(b"current-v2-before-stop");
+        restore_binary_after_stop(&exe, tmp.path(), Some(v2_hash));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"current-v2-before-stop");
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"stale-rotated-v1");
+
+        // Without a hash, newest mtime wins (and rotated wins on equal mtime).
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::write(&backup, b"older-primary").unwrap();
+        filetime::set_file_mtime(&backup, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
+        restore_binary_after_stop(&exe, tmp.path(), None);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"stale-rotated-v1");
+        assert!(!rotated.exists());
     }
 
     #[test]
@@ -4384,7 +4982,19 @@ echo "RC=$?"
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let spawn = body_of("pub(super) fn spawn_update_command(");
+        // Every wrapper update path builds its command in `update_command`.
+        for spawner in [
+            "pub(super) fn spawn_update_command(",
+            "fn spawn_update_command_until(",
+        ] {
+            let body = body_of(spawner);
+            assert!(
+                body.contains("update_command(exe_path, log_dir, post_stop_exit_code)")
+                    && !body.contains("Command::new"),
+                "`{spawner}` must build its command with `update_command`"
+            );
+        }
+        let spawn = body_of("\nfn update_command(");
         for pattern in [
             "let (stdout, stderr) = update_output_stdio(log_dir);",
             ".stdin(std::process::Stdio::null())",
@@ -4393,7 +5003,7 @@ echo "RC=$?"
         ] {
             assert!(
                 spawn.contains(pattern),
-                "spawn_update_command must contain `{pattern}` — a standard handle \
+                "update_command must contain `{pattern}` — a standard handle \
                  left to be inherited makes Windows autostart fire a silent spawn \
                  failure with os error 6 (#3933 / #3934)."
             );
@@ -4618,7 +5228,25 @@ echo "RC=$?"
         assert_eq!(
             src.matches("spawn_update_command(").count(),
             2 + 3 + 1,
-            "every call site is one of the two forms above (plus the definition)"
+            "every call site is one of the forms above (plus the definition)"
+        );
+        // The crash-loop update (#6152) is post-stop too: it runs because the
+        // node crashed, so it passes the crash's exit code (which also keeps
+        // `freenet update`'s supervised download budget). It is bounded in
+        // time, so it uses its own spawner.
+        let flat: String = src.split_whitespace().collect();
+        assert_eq!(
+            flat.matches(
+                "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)"
+            )
+            .count(),
+            1,
+            "the crash-loop update must pass Some(exit_code) (#6152)"
+        );
+        assert_eq!(
+            src.matches("spawn_update_command_bounded(").count(),
+            1 + 1,
+            "the bounded spawner has one call site (plus the definition)"
         );
         assert!(
             src.contains("POST_STOP_EXIT_CODE_ENV_VAR"),
@@ -4905,5 +5533,34 @@ echo "RC=$?"
             "graceful child must be gone after SIGTERM"
         );
         child.wait().ok();
+    }
+
+    #[test]
+    fn service_command_needs_config_paths_matches_variants() {
+        assert!(
+            !ServiceCommand::Install {
+                system: true,
+                no_linger: false,
+            }
+            .needs_config_paths()
+        );
+        assert!(
+            !ServiceCommand::Uninstall {
+                system: true,
+                purge: false,
+                keep_data: true,
+            }
+            .needs_config_paths()
+        );
+        assert!(!ServiceCommand::Start { system: false }.needs_config_paths());
+        assert!(!ServiceCommand::Stop { system: false }.needs_config_paths());
+        assert!(!ServiceCommand::Restart { system: false }.needs_config_paths());
+        assert!(!ServiceCommand::Doctor { system: true }.needs_config_paths());
+        assert!(!ServiceCommand::Logs { err: false }.needs_config_paths());
+        assert!(!ServiceCommand::RunWrapper.needs_config_paths());
+
+        assert!(ServiceCommand::Status { system: false }.needs_config_paths());
+        assert!(ServiceCommand::Disable { system: false }.needs_config_paths());
+        assert!(ServiceCommand::Enable { system: false }.needs_config_paths());
     }
 }

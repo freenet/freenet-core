@@ -35,18 +35,18 @@
 //!
 //! It deliberately does NOT count as a crash:
 //!   * exit 0 (graceful shutdown), 43 (another instance already running),
-//!   * exit 42. On a systemd unit (which sets [`SYSTEMD_FAST_CRASH_ENV_VAR`])
-//!     a real sub-60s crash uses 45, so a 42 is the node *voluntarily*
-//!     stepping forward to a newer release — counting it would cause a
-//!     spurious backward rollback during a release+hotfix cascade. On the
-//!     macOS/in-process wrappers (no fast-crash marker) the node emits 42 for
-//!     *both* a fatal-listener boot-wedge and a voluntary update, so 42 is
-//!     irreducibly ambiguous there; we treat it as NOT-a-crash to avoid the
-//!     spurious rollback, accepting that a fatal-listener boot-wedge under
-//!     those wrappers is bounded by the wrapper's own consecutive-failure cap
-//!     rather than auto-rolled-back (unchanged from pre-#4073). Panics /
-//!     signals / early errors under those wrappers DO roll back, since they
-//!     use unambiguous crash codes.
+//!   * exit 42. Under a systemd unit or the macOS launchd CLI wrapper (both set
+//!     [`SYSTEMD_FAST_CRASH_ENV_VAR`]) a real sub-60s crash uses 45, so a 42 is
+//!     the node *voluntarily* stepping forward to a newer release: counting it
+//!     would cause a spurious backward rollback during a release+hotfix cascade.
+//!     Under the in-process DMG/Windows run-wrapper (no fast-crash marker) the
+//!     node emits 42 for *both* a fatal-listener boot-wedge and a voluntary
+//!     update, so 42 is irreducibly ambiguous there; we treat it as NOT-a-crash
+//!     to avoid the spurious rollback, accepting that a fatal-listener
+//!     boot-wedge under the in-process wrapper is bounded by the wrapper's own
+//!     consecutive-failure cap rather than auto-rolled-back (unchanged from
+//!     pre-#4073). Panics / signals / early errors under those wrappers DO roll
+//!     back, since they use unambiguous crash codes.
 //!
 //! Every supervisor that runs `freenet update` after the node stops forwards
 //! the node's exit status via [`POST_STOP_EXIT_CODE_ENV_VAR`]; `freenet update`
@@ -2021,6 +2021,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_quic_restart_exit_is_not_a_crash() {
+        // #5940 / #6184: a gateway's restart for QUIC, including the exit a
+        // quinn driver panic takes (the endpoint death, or a monitored task the
+        // panic killed, `liveness::driver_death_restart`), must never count
+        // toward a post-update rollback: several early quinn panics would roll
+        // a good release back. The crash breaker bounds those restarts instead.
+        let code = freenet::QUIC_RESTART_EXIT_CODE.to_string();
+        assert_eq!(classify_stop(&code), StopClass::NotCrash, "exit {code}");
+    }
+
+    #[test]
     fn classify_stop_crash_vs_not() {
         // Clean / voluntary-update / already-running: never a crash.
         for s in ["0", "2", "42", "43", "44", " 42 ", "0\n"] {
@@ -2701,6 +2712,47 @@ pub(crate) mod tests {
         assert!(read_probation_at(dir).is_none());
     }
 
+    /// A rollback that could not run for a transient reason (here the retained
+    /// known-good binary cannot be read) leaves the probation marker, so a
+    /// later crash retries it and succeeds once the cause is gone. Pinned
+    /// because the QUIC crash-loop backoff (#6151) must not clear the marker
+    /// meanwhile (`freenet.rs`'s `wait_for_healthy_window`): this is the case
+    /// a commit during the backoff's wait would have destroyed.
+    #[test]
+    fn a_rollback_that_could_not_run_is_retried_by_a_later_crash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let live = setup_probation(dir, "0.2.84", "0.2.83");
+        let known_good = known_good_path(dir);
+        let blob = std::fs::read(&known_good).unwrap();
+        // A directory where the blob should be: opening it works, reading fails.
+        std::fs::remove_file(&known_good).unwrap();
+        std::fs::create_dir(&known_good).unwrap();
+
+        for _ in 0..ROLLBACK_CRASH_THRESHOLD - 1 {
+            handle_post_stop_at(dir, "101", "0.2.84");
+        }
+        for attempt in 0..2 {
+            let PostStopOutcome::RollbackUnavailable { reason } =
+                handle_post_stop_at(dir, "101", "0.2.84")
+            else {
+                panic!("expected RollbackUnavailable at attempt {attempt}");
+            };
+            assert!(reason.contains("cannot read known-good"), "{reason}");
+            assert!(
+                read_probation_at(dir).is_some(),
+                "the marker must stay for a later crash to retry (attempt {attempt})"
+            );
+        }
+        std::fs::remove_dir(&known_good).unwrap();
+        std::fs::write(&known_good, &blob).unwrap();
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84"),
+            PostStopOutcome::RolledBack { .. }
+        ));
+        assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
+    }
+
     #[test]
     fn prepare_known_good_preserves_blob_and_label_for_genuine_chained_install() {
         // Genuine chained install (existing marker is for the running version,
@@ -3028,6 +3080,7 @@ pub(crate) mod tests {
     /// Turns [`lock_helper_subprocess`] from a no-op test into a helper
     /// process: `probe:<path>` or `hold:<ms>:<path>` (`ms` empty: until
     /// stdin closes).
+    #[cfg(unix)]
     const LOCK_HELPER_ENV: &str = "FREENET_TEST_LOCK_HELPER";
 
     /// Not a test of its own: a no-op unless [`LockHelper`] re-executes this

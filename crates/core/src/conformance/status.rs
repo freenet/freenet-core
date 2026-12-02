@@ -5,13 +5,11 @@
 //! not enumerated event kinds, so they never reach the telemetry collector either. The
 //! one place an operator would look shows nothing.
 //!
-//! That matters more than a missing view usually would. Removal is not enabled yet,
-//! and the RFC's gate for enabling it requires that every prospective deletion "has
-//! been understood" — a statement about what a human has been able to inspect. If the
-//! only route to that is grepping a peer's log files before they rotate, the gate is
-//! being argued from evidence most operators cannot reach, and an operator whose
-//! contract is about to be deleted has no way to find out why, or to disagree, before
-//! it happens. **Visibility has to precede automatic deletion.**
+//! These findings are diagnostics recorded locally. Nodes do not remove contracts for
+//! breaking a merge law (see `policy`'s module docs). The view still matters: the
+//! findings are only useful to an operator or a contract author who can read them,
+//! and grepping a peer's log files before they rotate is evidence most of them
+//! cannot reach.
 //!
 //! # Shape
 //!
@@ -79,7 +77,7 @@ use parking_lot::RwLock;
 use tokio::time::Instant;
 
 use super::property::{IdempotenceSettling, Severity};
-use super::shadow::{Finding, JudgedContract};
+use super::shadow::{Finding, JudgedContract, ProbeSkips, ShadowReport};
 
 /// How many recently-checked contracts to remember.
 ///
@@ -121,7 +119,9 @@ pub struct MergeFinding {
     /// The law that was broken, e.g. `state_commutativity`.
     pub property: &'static str,
     /// `Diagnostic` means the contract is legal but wasteful. `Violation` means it
-    /// broke an algebraic law and would be removal-eligible under enforcement.
+    /// broke an algebraic law. How serious the finding is on its own is a separate
+    /// question (`policy::finding_class`), and its answer for this finding is
+    /// `persistent`.
     ///
     /// It does NOT mean "cannot converge". That was true when every `Violation` was
     /// a divergence, and `state_idempotence` now reports a class that converges: a
@@ -133,12 +133,15 @@ pub struct MergeFinding {
     /// property.
     ///
     /// Carried here and not only in `fdev` because this is the path that generates
-    /// the shadow corpus, and `ConformanceAction::WouldRemove` is documented as the
-    /// number the enforcement gate is judged on. A distinction that exists only in
-    /// the offline tool is a distinction the policy it was collected for never sees.
+    /// the shadow corpus, and `ShadowReport::persistent` is the diagnostic count of
+    /// serious findings. A distinction that exists only in the offline
+    /// tool is a distinction the shadow diagnostics never see.
     pub settling: Option<IdempotenceSettling>,
-    /// Whether enforcement, were it enabled, would have removed the contract for this.
-    pub would_remove: bool,
+    /// Whether the finding is [`FindingClass::Persistent`] (`policy::finding_class`).
+    /// Diagnostic only: nodes act on no conformance finding.
+    ///
+    /// [`FindingClass::Persistent`]: super::policy::FindingClass::Persistent
+    pub persistent: bool,
 }
 
 /// Everything the checker knows about ONE contract.
@@ -158,6 +161,17 @@ pub struct CheckedContract {
     pub verdicts: usize,
     /// Cases that came back `Inconclusive`, accumulated the same way.
     pub inconclusive: usize,
+    /// Cases this contract's latest probe left out (the newest replaces the last, as
+    /// each probe recounts the same states). A contract whose states were all
+    /// refused has no record, so only the node-wide counts show it. A clean
+    /// result is a statement about the cases that ran, so a page saying "no violation
+    /// found" needs this beside it (#6044).
+    pub skips: ProbeSkips,
+    /// Observations the sampler has refused for this contract as over its per-state
+    /// ceiling, since capture began. The latest figure, not a sum: each probe reports
+    /// a running total, so adding them would count the same refusals once per tick.
+    /// Those states never reached the generator, so [`Self::skips`] cannot count them.
+    pub refused_too_large: u64,
     /// Findings for THIS contract, newest first. Deduplicated on the property that
     /// broke, so the length is bounded by the property count.
     ///
@@ -208,6 +222,8 @@ impl CheckedContract {
             contract,
             verdicts,
             inconclusive,
+            skips: ProbeSkips::default(),
+            refused_too_large: 0,
             findings: Vec::new(),
             checked_at,
         }
@@ -250,21 +266,36 @@ impl CheckedContract {
             // Deduplicating on the property alone would silently pick whichever
             // classification arrived first. Since #5462 two `state_idempotence`
             // findings on one contract can carry DIFFERENT settling classes, and
-            // they are not equally important: `NeverSettled` is the one an
-            // enforcement policy can act on, while `SettledAfter` is waiting on the
+            // they are not equally important: `NeverSettled` is the persistent
+            // (most serious) class, while `SettledAfter` is waiting on the
             // install-path fix. Keeping the first would let a benign case mask a
             // non-convergent one on the same contract — the operator would read
             // "settles after a rewrite" for a contract that also never settles.
             //
-            // So the SERIOUS classification wins the slot, and an unknown one
-            // outranks a benign one because it has not been shown to be benign.
-            if settling_rank(finding.settling) > settling_rank(existing.settling) {
+            // So the SERIOUS finding wins the slot: a persistent one outranks a
+            // report-only one, then the settling class decides, and an unknown
+            // class outranks a benign one because it has not been shown to be
+            // benign. Same order as `shadow::LoggedSeverity`, so the log and the
+            // dashboard name the same finding.
+            //
+            // The winner supplies BOTH fields. Taking the decision from one finding
+            // and the class from another could render "settles after a rewrite
+            // (report-only)" beside "Report-only: no". Since `persistent` leads
+            // the order, the kept decision is still true if any finding's was.
+            if slot_rank(&finding) > slot_rank(existing) {
                 existing.settling = finding.settling;
+                existing.persistent = finding.persistent;
             }
             return;
         }
         self.findings.insert(0, finding);
     }
+}
+
+/// The order in which [`CheckedContract::note_finding`] picks the finding that
+/// keeps a slot: the decision first, then [`settling_rank`].
+fn slot_rank(finding: &MergeFinding) -> (bool, u8) {
+    (finding.persistent, settling_rank(finding.settling))
 }
 
 /// How much a settling classification should outrank another for the one slot a
@@ -274,14 +305,46 @@ impl CheckedContract {
 /// partly to keep it that way. This orders how much a reader NEEDS to see it when
 /// two findings for one property must collapse to one: an unknown class outranks a
 /// benign one because it has not been shown benign, and a never-settling class
-/// outranks both because it is the case enforcement can act on without waiting for
-/// the install path.
-fn settling_rank(settling: Option<IdempotenceSettling>) -> u8 {
+/// outranks both because it is the persistent (most serious) class. The benign class,
+/// `SettledAfter`, is report-only (`policy::finding_class`).
+pub(crate) fn settling_rank(settling: Option<IdempotenceSettling>) -> u8 {
     match settling {
         Some(IdempotenceSettling::NeverSettled) => 3,
         Some(IdempotenceSettling::Indeterminate) => 2,
         Some(IdempotenceSettling::SettledAfter(_)) => 1,
         None => 0,
+    }
+}
+
+/// What the most recent tick's probes left out, node-wide. Reporting only.
+///
+/// Beside `judged_last_tick` and `without_verdict_last_tick` for the same reason they
+/// are there: a clean result is a statement about the cases that ran, and the page
+/// cannot say how much that leaves out from per-contract records that may be hours old.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TickSkips {
+    /// See [`ShadowReport::skips`].
+    pub skips: ProbeSkips,
+    /// See [`ShadowReport::refused_too_large`].
+    pub refused_too_large: u64,
+    /// See [`ShadowReport::probed_all_oversized`].
+    pub probed_all_oversized: usize,
+}
+
+impl TickSkips {
+    /// Taken from the report as it stands, so a count added to the report has one
+    /// place to be added here.
+    pub(crate) fn of(report: &ShadowReport) -> Self {
+        Self {
+            skips: report.skips,
+            refused_too_large: report.refused_too_large,
+            probed_all_oversized: report.probed_all_oversized,
+        }
+    }
+
+    /// Whether the tick left anything out.
+    pub fn any(&self) -> bool {
+        *self != Self::default()
     }
 }
 
@@ -302,6 +365,9 @@ pub struct MergeCheckStatus {
     /// would be actively misleading — on the live capture peer 17% of hosted contracts
     /// could not be judged at all and nothing said so.
     pub without_verdict_last_tick: usize,
+    /// What the most recent tick's probes left out. Zero until a probing tick
+    /// publishes it, and reset by every other publish.
+    pub skipped_last_tick: TickSkips,
     /// Contracts checked, newest first, capped at [`MAX_REMEMBERED_CHECKED`].
     ///
     /// Without this a per-contract view cannot tell "checked, and clean" from "never
@@ -325,6 +391,7 @@ impl Default for MergeCheckStatus {
         Self {
             judged_last_tick: 0,
             without_verdict_last_tick: 0,
+            skipped_last_tick: TickSkips::default(),
             checked: Vec::new(),
             // Overwritten by the first `record`; a default-constructed status has
             // published nothing, and the global is only created by `publish`.
@@ -345,6 +412,8 @@ pub struct MergeCheckView {
     pub judged_last_tick: usize,
     /// See [`MergeCheckStatus::without_verdict_last_tick`].
     pub without_verdict_last_tick: usize,
+    /// See [`MergeCheckStatus::skipped_last_tick`].
+    pub skipped_last_tick: TickSkips,
     /// How long ago the checker last published a tick.
     pub published_secs_ago: u64,
     /// Whether that is long enough ago to distrust — see [`STALE_AFTER`].
@@ -405,6 +474,7 @@ impl MergeCheckStatus {
         MergeCheckView {
             judged_last_tick: self.judged_last_tick,
             without_verdict_last_tick: self.without_verdict_last_tick,
+            skipped_last_tick: self.skipped_last_tick,
             published_secs_ago: age.as_secs(),
             stale: age >= STALE_AFTER,
             contract: record,
@@ -462,6 +532,9 @@ impl MergeCheckStatus {
     ) {
         self.judged_last_tick = judged_last_tick;
         self.without_verdict_last_tick = without_verdict_last_tick;
+        // Cleared here so a publish that does not probe (a barren tick) cannot leave
+        // the previous tick's counts standing beside this tick's zero judged.
+        self.skipped_last_tick = TickSkips::default();
         self.published_at = published_at;
         for record in checked {
             // Move to the FRONT and merge, never dedup-and-leave-in-place. The old
@@ -481,6 +554,12 @@ impl MergeCheckStatus {
                 Some(mut prev) => {
                     prev.verdicts = prev.verdicts.saturating_add(record.verdicts);
                     prev.inconclusive = prev.inconclusive.saturating_add(record.inconclusive);
+                    // The latest probe's, not a sum: the same oversized states are
+                    // counted again by every probe, so a sum grows with time in the
+                    // window and says nothing about the contract.
+                    prev.skips = record.skips;
+                    // A running total on the sampler's side, so the newest wins.
+                    prev.refused_too_large = record.refused_too_large;
                     // Through `note_finding`, the same call `checked_contracts` makes.
                     // Open-coding the deduplication here and not there is #5403 H1:
                     // this arm cannot run until the contract is already in the window,
@@ -519,7 +598,13 @@ pub(crate) fn checked_contracts(
     let checked_at = Instant::now();
     let mut out: Vec<CheckedContract> = judged
         .iter()
-        .map(|j| CheckedContract::new(j.contract, j.verdicts, j.inconclusive, checked_at))
+        .map(|j| {
+            let mut record =
+                CheckedContract::new(j.contract, j.verdicts, j.inconclusive, checked_at);
+            record.skips = j.skips;
+            record.refused_too_large = j.refused_too_large;
+            record
+        })
         .collect();
     for finding in findings {
         let merge = MergeFinding {
@@ -527,7 +612,7 @@ pub(crate) fn checked_contracts(
             property: finding.violation.property.as_str(),
             severity: finding.violation.property.severity(),
             settling: finding.violation.settling,
-            would_remove: finding.would_remove,
+            persistent: finding.persistent,
         };
         match out.iter_mut().find(|c| c.contract == finding.contract) {
             // Through `note_finding`, which deduplicates on the property. `probe_one`
@@ -600,6 +685,22 @@ pub(crate) fn publish(
         );
 }
 
+/// Attach the tick's skip counts to the snapshot [`publish`] just wrote.
+///
+/// Separate from [`publish`] so that function's shape, which source pins in `capture`
+/// anchor on, does not change. It must follow `publish` for the same tick.
+pub(crate) fn publish_skips(skipped: TickSkips) {
+    publish_skips_to(&STATUS, skipped);
+}
+
+/// [`publish_skips`] against a given slot, so a test can prove the write without
+/// sharing the process-global snapshot with every other test that publishes.
+fn publish_skips_to(slot: &RwLock<Option<MergeCheckStatus>>, skipped: TickSkips) {
+    if let Some(status) = slot.write().as_mut() {
+        status.skipped_last_tick = skipped;
+    }
+}
+
 /// What the contract-detail page needs about ONE contract, or `None` if the checker
 /// has not published on this node.
 ///
@@ -625,7 +726,7 @@ mod tests {
             property,
             severity: Severity::Violation,
             settling: None,
-            would_remove: true,
+            persistent: true,
         }
     }
 
@@ -651,7 +752,7 @@ mod tests {
                 detail: "merge(A, A) != A".to_string(),
                 settling: Some(IdempotenceSettling::NeverSettled),
             },
-            would_remove: true,
+            persistent: true,
         }];
 
         let out = checked_contracts(&[], &findings);
@@ -701,12 +802,25 @@ mod tests {
                 Some(IdempotenceSettling::Indeterminate),
                 Some(IdempotenceSettling::Indeterminate),
             ),
+            // Same decision: the settling class alone decides.
+            (
+                Some(IdempotenceSettling::Indeterminate),
+                Some(IdempotenceSettling::NeverSettled),
+                Some(IdempotenceSettling::NeverSettled),
+            ),
         ] {
             let mut record = CheckedContract::new(instance(1), 1, 0, Instant::now());
+            // Each fixture carries the decision `policy::finding_class` gives its
+            // class: a settled finding is report-only.
+            let settled = |s: Option<IdempotenceSettling>| {
+                matches!(s, Some(IdempotenceSettling::SettledAfter(_)))
+            };
             let mut a = finding(1, "state_idempotence");
             a.settling = first;
+            a.persistent = !settled(first);
             let mut b = finding(1, "state_idempotence");
             b.settling = second;
+            b.persistent = !settled(second);
             record.note_finding(a);
             record.note_finding(b);
 
@@ -715,6 +829,87 @@ mod tests {
             assert_eq!(
                 kept[0].settling, expected,
                 "arrived {first:?} then {second:?}; the slot must hold {expected:?}"
+            );
+        }
+    }
+
+    /// The kept slot is persistent if ANY finding for that property was.
+    ///
+    /// A settled idempotence finding is report-only and a never-settling one is
+    /// not, so the two arrive with different `persistent`. Keeping the first
+    /// arrival's value would render a never-settling contract as "report-only:
+    /// yes" next to a "never settles" label whenever the settled case came first.
+    #[test]
+    fn deduplication_keeps_persistent_if_any_finding_persistent() {
+        for settled_first in [true, false] {
+            let mut record = CheckedContract::new(instance(1), 1, 0, Instant::now());
+            let mut settled = finding(1, "state_idempotence");
+            settled.settling = Some(IdempotenceSettling::SettledAfter(1));
+            settled.persistent = false;
+            let mut never = finding(1, "state_idempotence");
+            never.settling = Some(IdempotenceSettling::NeverSettled);
+            never.persistent = true;
+            if settled_first {
+                record.note_finding(settled);
+                record.note_finding(never);
+            } else {
+                record.note_finding(never);
+                record.note_finding(settled);
+            }
+            let kept = record.findings();
+            assert_eq!(kept.len(), 1);
+            assert!(
+                kept[0].persistent,
+                "settled_first={settled_first}: the never-settling finding's decision was lost"
+            );
+            assert_eq!(
+                kept[0].settling,
+                Some(IdempotenceSettling::NeverSettled),
+                "settled_first={settled_first}: the slot must describe the finding \
+                 whose decision it shows"
+            );
+        }
+        // And report-only findings alone stay report-only.
+        let mut record = CheckedContract::new(instance(1), 1, 0, Instant::now());
+        for _ in 0..2 {
+            let mut f = finding(1, "path_agreement");
+            f.persistent = false;
+            record.note_finding(f);
+        }
+        assert!(!record.findings()[0].persistent);
+    }
+
+    /// The kept slot takes its decision AND its settling class from one finding,
+    /// so a row can never pair "settles after a rewrite (report-only)" with
+    /// "report-only: no".
+    ///
+    /// Not reachable from today's policy, which never classes a settled finding as
+    /// persistent; the mixed pair here is a persistent finding
+    /// with no settling class against a settled report-only one. Under the old
+    /// rule (class by settling rank, decision by OR) the slot read SettledAfter
+    /// with persistent = true in both orders.
+    #[test]
+    fn deduplication_takes_the_decision_and_class_from_the_same_finding() {
+        for settled_first in [true, false] {
+            let mut record = CheckedContract::new(instance(1), 1, 0, Instant::now());
+            let mut settled = finding(1, "state_idempotence");
+            settled.settling = Some(IdempotenceSettling::SettledAfter(1));
+            settled.persistent = false;
+            let mut unclassified = finding(1, "state_idempotence");
+            unclassified.settling = None;
+            unclassified.persistent = true;
+            if settled_first {
+                record.note_finding(settled);
+                record.note_finding(unclassified);
+            } else {
+                record.note_finding(unclassified);
+                record.note_finding(settled);
+            }
+            let kept = &record.findings()[0];
+            assert_eq!(
+                (kept.persistent, kept.settling),
+                (true, None),
+                "settled_first={settled_first}"
             );
         }
     }
@@ -961,7 +1156,7 @@ mod tests {
                 detail: "synthesised for the unreachable branch".to_string(),
                 settling: None,
             },
-            would_remove: true,
+            persistent: true,
         };
 
         // Deliberately empty: that is what makes this the branch under test.
@@ -1095,6 +1290,110 @@ mod tests {
             .record_for(&instance(1))
             .expect("contract is in the window");
         assert_eq!((record.verdicts, record.inconclusive), (5, 6));
+    }
+
+    /// The skip counts travel from the probe to the record in both of `record`'s arms,
+    /// so the page can say what a clean result leaves out (#6044). The newest probe's
+    /// counts replace the last: each probe recounts the same oversized states, so a sum
+    /// would grow with time in the window. The sampler's refusal count is a running
+    /// total, so the same applies to it.
+    #[test]
+    fn probe_skips_reach_the_record_and_the_latest_replaces_the_last() {
+        let skips = |oversized, budget_cut, not_sampled| ProbeSkips {
+            oversized,
+            budget_cut,
+            not_sampled,
+        };
+        let judged = |s, refused_too_large| JudgedContract {
+            contract: instance(1),
+            verdicts: 1,
+            inconclusive: 0,
+            skips: s,
+            refused_too_large,
+        };
+        let mut status = MergeCheckStatus::default();
+        status.record(
+            checked_contracts(&[judged(skips(1, 2, 3), 4)], &[]),
+            1,
+            0,
+            Instant::now(),
+        );
+        let first = status.record_for(&instance(1)).expect("in the window");
+        assert_eq!(first.skips, skips(1, 2, 3), "the insert arm");
+        assert_eq!(first.refused_too_large, 4, "the insert arm");
+
+        status.record(
+            checked_contracts(&[judged(skips(10, 20, 30), 6)], &[]),
+            1,
+            0,
+            Instant::now(),
+        );
+        let second = status.record_for(&instance(1)).expect("in the window");
+        assert_eq!(
+            second.skips,
+            skips(10, 20, 30),
+            "the merge arm: the latest probe's counts, not 1 + 10"
+        );
+        assert_eq!(
+            second.refused_too_large, 6,
+            "a running total: the newest, not 4 + 6"
+        );
+    }
+
+    /// `publish_skips` writes the counts into the snapshot, and the view the page reads
+    /// carries them. Without a published snapshot it writes nothing.
+    #[test]
+    fn publish_skips_reaches_the_view() {
+        let slot = RwLock::new(None);
+        let counts = TickSkips {
+            skips: ProbeSkips {
+                oversized: 1,
+                budget_cut: 2,
+                not_sampled: 3,
+            },
+            refused_too_large: 4,
+            probed_all_oversized: 5,
+        };
+        publish_skips_to(&slot, counts);
+        assert!(
+            slot.read().is_none(),
+            "nothing published, nothing to attach to"
+        );
+
+        *slot.write() = Some(MergeCheckStatus::default());
+        publish_skips_to(&slot, counts);
+        let view = slot
+            .read()
+            .as_ref()
+            .map(|s| s.view_for(None, Instant::now()))
+            .expect("published");
+        assert_eq!(view.skipped_last_tick, counts);
+    }
+
+    /// The tick-wide counts are cleared by the next publish, so a barren tick cannot
+    /// leave the previous tick's skips standing beside its own zero judged.
+    #[test]
+    fn a_later_publish_clears_the_tick_skip_counts() {
+        let mut status = MergeCheckStatus {
+            skipped_last_tick: TickSkips {
+                skips: ProbeSkips {
+                    oversized: 1,
+                    budget_cut: 0,
+                    not_sampled: 0,
+                },
+                refused_too_large: 2,
+                probed_all_oversized: 3,
+            },
+            ..Default::default()
+        };
+        assert!(
+            status
+                .view_for(None, Instant::now())
+                .skipped_last_tick
+                .any()
+        );
+        status.record([], 0, 0, Instant::now());
+        assert!(!status.skipped_last_tick.any());
     }
 
     /// The unjudgeable count is carried, not inferred.

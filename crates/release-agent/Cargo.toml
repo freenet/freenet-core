@@ -2,7 +2,7 @@
 name = "freenet-release-agent"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 publish = false
 description = "HTTP agent that lets the freenet-core release pipeline trigger gateway updates"
 repository = "https://github.com/freenet/freenet-core"
@@ -37,3 +37,10 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "test-util"] }
+
+[lints.clippy]
+# Bumping rust-version from 1.85 to 1.95 activates Clippy's 1.87+
+# `manual_is_multiple_of` and 1.88+ let-chain `collapsible_if` suggestions on
+# pre-existing sites across all targets.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"

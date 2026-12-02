@@ -79,7 +79,14 @@ pub(super) const LINK_USE_EXEMPT_PER_IP_CAP: usize = 2;
 /// Divisor of `max_connections` giving the most transports, across all remotes,
 /// that may be kept alive by recent requests alone. See
 /// [`link_use_exempt_global_cap`].
-const LINK_USE_EXEMPT_MAX_CONNECTIONS_DIVISOR: usize = 4;
+const LINK_USE_EXEMPT_MAX_CONNECTIONS_DIVISOR: usize = 2;
+
+/// A transport whose remote sent a ConnectRequest within this long is not
+/// evicted by the global cap (see [`plan_zombie_sweep`]): it is mid-join, and
+/// an eviction would end the join. Twice the 60s pending-reservation window.
+/// The protection is bounded to half the global cap, so links in use always
+/// keep the other half.
+pub(super) const CONNECT_REQUEST_PROTECTION: Duration = Duration::from_secs(120);
 
 /// Most zombie transports dropped in one sweep slice. Each drop involves
 /// topology pruning and orphaned-transaction handling, and its final send to
@@ -97,6 +104,12 @@ pub(super) const ZOMBIE_BACKLOG_SWEEP_INTERVAL: Duration = Duration::from_secs(1
 /// The next slice waits at least this many times as long as the previous slice
 /// took. See [`slice_spacing`].
 const ZOMBIE_BACKLOG_IDLE_FACTOR: u32 = 4;
+
+/// Detailed cap-eviction info lines allowed per [`EVICTION_LOG_WINDOW`].
+const EVICTION_LOG_LINES_PER_WINDOW: usize = 10;
+
+/// The window [`EVICTION_LOG_LINES_PER_WINDOW`] is counted in.
+const EVICTION_LOG_WINDOW: Duration = Duration::from_secs(60);
 
 /// How long the event loop waits after a slice that took `last_slice_took`
 /// before starting a spaced slice (see [`ZombieSweepState::slice_due`]): the
@@ -127,15 +140,18 @@ pub(super) fn slice_spacing(last_slice_took: Duration) -> Duration {
 }
 
 /// The most transports, across all remotes, that may be kept alive by recent
-/// requests alone: a quarter of `max_connections`, and never fewer than
+/// requests alone: half of `max_connections`, and never fewer than
 /// [`LINK_USE_EXEMPT_PER_IP_CAP`].
 ///
 /// Such a transport is a route for a peer that is not in this node's ring, so
 /// its cost is ordinary per-connection work. Deriving the cap from
 /// `max_connections` ties it to the load the operator configured this node to
-/// carry, and a quarter keeps that extra load well below the ring's own budget
-/// (50 at the production default of 200). The floor keeps the exemption usable
-/// on the small `max_connections` values used in simulation and tests.
+/// carry. It was a quarter (50 at the production default of 200), and both
+/// production gateways sat at that cap, evicting 480-620 links an hour, while
+/// the demand the cap was cutting off measured about 55 on average and 63 at
+/// the peak. Half (100) leaves about 1.6x headroom over the peak. The floor
+/// keeps the exemption usable on the small `max_connections` values used in
+/// simulation and tests.
 pub(super) fn link_use_exempt_global_cap(max_connections: usize) -> usize {
     (max_connections / LINK_USE_EXEMPT_MAX_CONNECTIONS_DIVISOR).max(LINK_USE_EXEMPT_PER_IP_CAP)
 }
@@ -169,9 +185,9 @@ pub(super) fn link_use_exemption_key(addr: SocketAddr) -> (IpAddr, u16) {
 /// keeps a transport that was never promoted to the ring alive (#5654).
 ///
 /// Only request-initiating operation messages count: CONNECT `Request`, GET
-/// `Request`, SUBSCRIBE `Request`, PUT `Request`/`RequestStreaming`/
-/// `ProbeRequest`/`ProbeReconcile`, and UPDATE `RequestUpdate`/
-/// `RequestUpdateStreaming`. Everything else is excluded:
+/// `Request`/`FetchCode`, SUBSCRIBE `Request`, PUT `Request`/`RequestStreaming`/
+/// `RequestCodeHash`/`ProbeRequest`/`ProbeReconcile`, and UPDATE
+/// `RequestUpdate`/`RequestUpdateStreaming`. Everything else is excluded:
 ///
 /// - Responses, acks, errors and rejections answer something this node sent,
 ///   so they are not the remote starting new work over this link.
@@ -215,19 +231,25 @@ pub(super) fn is_link_use_request(msg: &NetMessage) -> bool {
                 PutMsg::Request { .. }
                 | PutMsg::RequestStreaming { .. }
                 | PutMsg::ProbeRequest { .. }
-                | PutMsg::ProbeReconcile { .. } => true,
+                | PutMsg::ProbeReconcile { .. }
+                | PutMsg::RequestCodeHash { .. } => true,
                 PutMsg::Response { .. }
                 | PutMsg::ResponseStreaming { .. }
                 | PutMsg::ForwardingAck { .. }
                 | PutMsg::Error { .. }
-                | PutMsg::ProbeResponse { .. } => false,
+                | PutMsg::ProbeResponse { .. }
+                | PutMsg::NeedCode { .. } => false,
             },
             NetMessageV1::Get(m) => match m {
-                GetMsg::Request { .. } => true,
+                GetMsg::Request { .. } | GetMsg::FetchCode { .. } => true,
                 GetMsg::Response { .. }
                 | GetMsg::ResponseStreaming { .. }
                 | GetMsg::ResponseStreamingAck { .. }
-                | GetMsg::ForwardingAck { .. } => false,
+                | GetMsg::ForwardingAck { .. }
+                | GetMsg::ResponseCodeHash { .. }
+                | GetMsg::ResponseCodeHashStreaming { .. }
+                | GetMsg::CodeResponse { .. }
+                | GetMsg::CodeResponseStreaming { .. } => false,
             },
             NetMessageV1::Subscribe(m) => match m {
                 SubscribeMsg::Request { .. } => true,
@@ -240,7 +262,12 @@ pub(super) fn is_link_use_request(msg: &NetMessage) -> bool {
                 UpdateMsg::BroadcastTo { .. }
                 | UpdateMsg::BroadcastToStreaming { .. }
                 | UpdateMsg::BroadcastToV2 { .. }
-                | UpdateMsg::BroadcastToStreamingV2 { .. } => false,
+                | UpdateMsg::BroadcastToStreamingV2 { .. }
+                | UpdateMsg::OfferState { .. }
+                | UpdateMsg::OfferResponse { .. }
+                | UpdateMsg::BroadcastPrune { .. }
+                | UpdateMsg::BroadcastGraft { .. }
+                | UpdateMsg::BroadcastToDeltaStreaming { .. } => false,
             },
             NetMessageV1::Aborted(_)
             | NetMessageV1::NeighborHosting { .. }
@@ -266,10 +293,17 @@ pub(super) fn is_link_use_request(msg: &NetMessage) -> bool {
 /// the simulation's paused runtime). Zero means no request yet. Writes use
 /// `fetch_max`, so the stamp never moves backwards. A request costs one
 /// classification match, one clock read and one atomic write.
+///
+/// It also records whether a ConnectRequest has arrived, which a gateway's
+/// native join must send in time (`connection_lifecycle::watch_native_join`,
+/// #5940 phase B).
 #[derive(Clone, Debug)]
 pub(super) struct LinkUseStamp {
     base: Instant,
     micros_since_base: Arc<std::sync::atomic::AtomicU64>,
+    /// Microseconds after `base` of the latest ConnectRequest, plus one, so
+    /// that zero means none has arrived.
+    connect_micros_plus_one: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LinkUseStamp {
@@ -277,10 +311,39 @@ impl LinkUseStamp {
         Self {
             base,
             micros_since_base: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            connect_micros_plus_one: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
-    fn record(&self, now: Instant) {
+    /// Records that a ConnectRequest arrived at `now`.
+    pub(super) fn record_connect_request(&self, now: Instant) {
+        let micros = u64::try_from(now.saturating_duration_since(self.base).as_micros())
+            .unwrap_or(u64::MAX - 1);
+        self.connect_micros_plus_one
+            .fetch_max(micros + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether a ConnectRequest has arrived over the transport.
+    pub(super) fn connect_requested(&self) -> bool {
+        self.connect_micros_plus_one
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+    }
+
+    /// The instant of the most recent ConnectRequest, if any has arrived.
+    pub(super) fn last_connect_request(&self) -> Option<Instant> {
+        let stored = self
+            .connect_micros_plus_one
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let micros = stored.checked_sub(1)?;
+        Some(
+            self.base
+                .checked_add(Duration::from_micros(micros))
+                .unwrap_or(self.base),
+        )
+    }
+
+    pub(super) fn record(&self, now: Instant) {
         let micros =
             u64::try_from(now.saturating_duration_since(self.base).as_micros()).unwrap_or(u64::MAX);
         self.micros_since_base
@@ -312,6 +375,12 @@ pub(super) fn record_link_use_request(
 ) -> bool {
     if !is_link_use_request(msg) {
         return false;
+    }
+    if matches!(
+        msg,
+        NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+    ) {
+        stamp.record_connect_request(now);
     }
     stamp.record(now);
     true
@@ -443,7 +512,18 @@ pub(super) struct SweepCandidate {
     /// Time since its remote last sent a request over it (see
     /// [`TransportActivity::idle`]); orders cap eviction.
     pub(super) idle: Duration,
+    /// Time since its remote last sent a ConnectRequest, if it ever did.
+    pub(super) connect_idle: Option<Duration>,
     pub(super) verdict: ZombieVerdict,
+}
+
+impl SweepCandidate {
+    /// Whether the remote sent a ConnectRequest recently enough that the
+    /// global cap must not evict this transport ([`CONNECT_REQUEST_PROTECTION`]).
+    fn connect_protected(&self) -> bool {
+        self.connect_idle
+            .is_some_and(|d| d <= CONNECT_REQUEST_PROTECTION)
+    }
 }
 
 /// Which transports one sweep slice drops, and why.
@@ -541,22 +621,50 @@ pub(super) fn plan_zombie_sweep(
             .then_with(|| a.addr.cmp(&b.addr))
     });
 
+    // Mid-join transports (a ConnectRequest within
+    // [`CONNECT_REQUEST_PROTECTION`]) are admitted first, in recency order, but
+    // only into `protected_slots`: half the global cap. A slot counts only
+    // when the candidate passes the per-IP cap, so many ports on one IP (each
+    // refused after the per-IP cap) cannot use up slots that joiners on other
+    // IPs need. A protected transport beyond the slots is an ordinary
+    // candidate in recency order, ranked no lower than one that never sent a
+    // ConnectRequest.
+    let protected_slots = (global_cap / 2).max(1).min(global_cap);
     let mut per_key: HashMap<(IpAddr, u16), usize> = HashMap::new();
     let mut over_cap: Vec<SweepCandidate> = Vec::new();
-    for candidate in exempt {
+    // Returns whether the candidate was kept. The per-IP cap applies to every
+    // transport, protected or not.
+    let mut admit = |plan: &mut ZombieSweepPlan, candidate: SweepCandidate| -> bool {
         let held = per_key
             .entry(link_use_exemption_key(candidate.addr))
             .or_insert(0);
         if *held >= per_ip_cap {
             plan.over_per_ip_cap += 1;
             over_cap.push(candidate);
+            false
         } else if plan.kept_for_link_use.len() >= global_cap {
             plan.over_global_cap += 1;
             over_cap.push(candidate);
+            false
         } else {
             *held += 1;
             plan.kept_for_link_use.push(candidate.addr);
+            true
         }
+    };
+    let mut protected_kept = 0;
+    let mut rest = Vec::new();
+    for candidate in exempt {
+        if candidate.connect_protected() && protected_kept < protected_slots {
+            if admit(&mut plan, candidate) {
+                protected_kept += 1;
+            }
+        } else {
+            rest.push(candidate);
+        }
+    }
+    for candidate in rest {
+        admit(&mut plan, candidate);
     }
 
     // Least recently used first, then oldest.
@@ -587,6 +695,10 @@ pub(super) fn plan_sweep(
             let is_gateway = gateways.iter().any(|gw| gw.socket_addr() == Some(*addr));
             let age = now.saturating_duration_since(entry.created_at);
             let idle = now.saturating_duration_since(entry.link_use.last_use());
+            let connect_idle = entry
+                .link_use
+                .last_connect_request()
+                .map(|at| now.saturating_duration_since(at));
             let verdict = zombie_verdict(
                 TransportActivity { age, idle },
                 connection_manager.is_in_ring(*addr),
@@ -598,6 +710,7 @@ pub(super) fn plan_sweep(
                 addr: *addr,
                 age,
                 idle,
+                connect_idle,
                 verdict,
             }
         })
@@ -641,6 +754,13 @@ pub(super) struct ZombieSweepState {
     last_slice_global_cap: usize,
     dropped_since_report: u64,
     cap_evictions_at_last_report: u64,
+    /// Start of the current eviction-log window, and the detailed eviction
+    /// lines logged in it (see [`ZombieSweepState::should_log_eviction`]).
+    eviction_log_window_start: Option<Instant>,
+    eviction_lines_in_window: usize,
+    /// Detailed eviction lines logged, and suppressed, since the last report.
+    eviction_lines_logged_total: u64,
+    eviction_lines_suppressed_since_report: u64,
 }
 
 impl ZombieSweepState {
@@ -658,6 +778,38 @@ impl ZombieSweepState {
             last_slice_global_cap: 0,
             dropped_since_report: 0,
             cap_evictions_at_last_report: 0,
+            eviction_log_window_start: None,
+            eviction_lines_in_window: 0,
+            eviction_lines_logged_total: 0,
+            eviction_lines_suppressed_since_report: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn eviction_lines_logged_total(&self) -> u64 {
+        self.eviction_lines_logged_total
+    }
+
+    /// Whether a cap eviction at `now` may log its own info line: at most
+    /// [`EVICTION_LOG_LINES_PER_WINDOW`] per [`EVICTION_LOG_WINDOW`]. A
+    /// backlog slice can evict 64 transports a second, so the rest are counted
+    /// (`eviction_lines_suppressed_since_last_report` in the stats report)
+    /// instead of logged.
+    pub(super) fn should_log_eviction(&mut self, now: Instant) -> bool {
+        match self.eviction_log_window_start {
+            Some(start) if now.saturating_duration_since(start) < EVICTION_LOG_WINDOW => {}
+            _ => {
+                self.eviction_log_window_start = Some(now);
+                self.eviction_lines_in_window = 0;
+            }
+        }
+        if self.eviction_lines_in_window < EVICTION_LOG_LINES_PER_WINDOW {
+            self.eviction_lines_in_window += 1;
+            self.eviction_lines_logged_total += 1;
+            true
+        } else {
+            self.eviction_lines_suppressed_since_report += 1;
+            false
         }
     }
 
@@ -763,11 +915,14 @@ impl ZombieSweepState {
                 zombies_dropped_since_last_report = self.dropped_since_report,
                 cap_evictions_since_last_report = cap_evictions,
                 cap_evictions_total = self.cap_evictions_total,
+                eviction_lines_suppressed_since_last_report =
+                    self.eviction_lines_suppressed_since_report,
                 backlog = self.backlog,
                 "Zombie transport sweep (not promoted to ring)"
             );
         }
         self.dropped_since_report = 0;
+        self.eviction_lines_suppressed_since_report = 0;
         self.cap_evictions_at_last_report = self.cap_evictions_total;
     }
 }
@@ -776,11 +931,21 @@ impl ZombieSweepState {
 pub(super) enum LoopWake<T> {
     /// The event stream yielded (or ended, with `None`).
     Event(Option<T>),
-    /// A backlog sweep slice is due and no event arrived first.
-    ZombieSweepDue,
+    /// The timer deadline passed (a backlog sweep slice or the pending-claim
+    /// retry is due) and no event arrived first.
+    TimerDue,
 }
 
-/// Wait for the next event from `stream`, or, while a backlog exists, for its
+/// The earlier of two optional timer deadlines.
+pub(super) fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Wait for the next event from `stream`, or, while a backlog exists (or the
+/// caller passes another deadline, such as the pending-claim retry), for that
 /// deadline. This drains an EXISTING backlog on a quiet node, which would
 /// otherwise wait for some unrelated event. It does not start sweeping on a
 /// quiet node that has no backlog: that node still runs its first sweep of an
@@ -794,19 +959,16 @@ pub(super) enum LoopWake<T> {
 ///
 /// Cancellation-safe: dropping this future drops a `StreamExt::next` future,
 /// which is cancellation-safe, and a `Sleep`, which holds no state.
-pub(super) async fn next_wake<S>(
-    stream: &mut S,
-    backlog_deadline: Option<Instant>,
-) -> LoopWake<S::Item>
+pub(super) async fn next_wake<S>(stream: &mut S, deadline: Option<Instant>) -> LoopWake<S::Item>
 where
     S: futures::Stream + Unpin,
 {
-    match backlog_deadline {
+    match deadline {
         None => LoopWake::Event(StreamExt::next(stream).await),
         Some(deadline) => tokio::select! {
             biased;
             item = StreamExt::next(stream) => LoopWake::Event(item),
-            () = tokio::time::sleep_until(deadline) => LoopWake::ZombieSweepDue,
+            () = tokio::time::sleep_until(deadline) => LoopWake::TimerDue,
         },
     }
 }
@@ -819,7 +981,18 @@ impl P2pConnManager {
     /// it.
     ///
     /// Per-slice logging is at debug; the info-level summary is emitted once per
-    /// stats tick by [`ZombieSweepState::report`].
+    /// stats tick by [`ZombieSweepState::report`]. A cap eviction also logs one
+    /// info line with the address, age and idle time, at most
+    /// [`EVICTION_LOG_LINES_PER_WINDOW`] per [`EVICTION_LOG_WINDOW`]
+    /// ([`ZombieSweepState::should_log_eviction`]); the lines suppressed beyond
+    /// that are counted in the next stats-tick summary.
+    ///
+    /// What the remote sees: dropping a QUIC-native transport ends its task,
+    /// which drops the connection and sends CONNECTION_CLOSE
+    /// (`NODE_DROPPED_PEER`), so the remote learns at once (pinned by
+    /// `zombie_sweep_reap_of_a_native_transport_closes_it_for_the_remote`). A
+    /// legacy UDP transport has no close message, so its remote learns only
+    /// from its own idle timeout; that path is being removed and gets none.
     ///
     /// Uses `drop_zombie_connection` (non-blocking `try_send`) rather than
     /// `drop_connection_by_addr` to avoid a circular deadlock with the handshake
@@ -853,6 +1026,19 @@ impl P2pConnManager {
 
         let slice = plan.slice(MAX_ZOMBIE_CLEANUP_PER_CYCLE);
         for addr in &slice.reap {
+            if plan.over_cap.contains(addr) {
+                if let Some(c) = candidates.iter().find(|c| c.addr == *addr) {
+                    if state.should_log_eviction(started) {
+                        tracing::info!(
+                            evicted_addr = %addr,
+                            age_secs = c.age.as_secs(),
+                            idle_secs = c.idle.as_secs(),
+                            connect_idle_secs = ?c.connect_idle.map(|d| d.as_secs()),
+                            "Zombie sweep cap eviction of a transport still in use"
+                        );
+                    }
+                }
+            }
             self.drop_zombie_connection(*addr, handshake_cmd_sender)
                 .await;
         }
@@ -1072,16 +1258,178 @@ mod tests {
             addr: addr(a),
             age: Duration::from_secs(age_secs),
             idle: Duration::from_secs(idle_secs),
+            connect_idle: None,
             verdict: ZombieVerdict::KeepForLinkUse,
         }
     }
 
     #[test]
     fn global_cap_derives_from_max_connections() {
-        assert_eq!(link_use_exempt_global_cap(200), 50);
-        assert_eq!(link_use_exempt_global_cap(25), 6);
+        // Half of max_connections: production gateways measured ~55 average
+        // and ~63 peak uncapped demand, which a cap of 50 truncated.
+        assert_eq!(link_use_exempt_global_cap(200), 100);
+        assert!(link_use_exempt_global_cap(200) >= 63 + 63 / 2);
+        assert_eq!(link_use_exempt_global_cap(25), 12);
         assert_eq!(link_use_exempt_global_cap(5), LINK_USE_EXEMPT_PER_IP_CAP);
         assert_eq!(link_use_exempt_global_cap(0), LINK_USE_EXEMPT_PER_IP_CAP);
+    }
+
+    fn mid_join(a: &str, idle_secs: u64, connect_idle_secs: u64) -> SweepCandidate {
+        SweepCandidate {
+            connect_idle: Some(Duration::from_secs(connect_idle_secs)),
+            ..exempt(a, idle_secs)
+        }
+    }
+
+    /// A transport that sent a ConnectRequest within the protection window is
+    /// not cap-evicted, even when it is the least recently used; one whose
+    /// ConnectRequest is older, or that never sent one, still is.
+    #[test]
+    fn global_cap_spares_a_transport_mid_join() {
+        let plan = plan_zombie_sweep(
+            [
+                exempt("198.51.100.1:1", 10),
+                exempt("198.51.100.2:1", 20),
+                mid_join("198.51.100.3:1", 80, 100),
+                mid_join("198.51.100.4:1", 85, 121),
+            ],
+            2,
+            2,
+        );
+        assert!(
+            plan.kept_for_link_use.contains(&addr("198.51.100.3:1")),
+            "mid-join transport must be kept: {plan:?}"
+        );
+        assert_eq!(plan.kept_for_link_use.len(), 2);
+        assert!(
+            plan.over_cap.contains(&addr("198.51.100.4:1")),
+            "a ConnectRequest older than the window gives no protection: {plan:?}"
+        );
+        assert_eq!(plan.over_cap.len(), 2);
+    }
+
+    /// The protection is bounded to half the cap: 40 transports from distinct
+    /// IPs, each refreshing a ConnectRequest but less recently used than the
+    /// 10 real links, hold at most half the cap; the real links keep the rest.
+    #[test]
+    fn mid_join_protection_takes_at_most_half_the_cap() {
+        let cap = 10;
+        let mut candidates: Vec<_> = (1..=40)
+            .map(|i| mid_join(&format!("203.0.113.{i}:1"), 80, 1))
+            .collect();
+        candidates.extend((1..=10).map(|i| exempt(&format!("198.51.100.{i}:1"), 4 + i)));
+        let plan = plan_zombie_sweep(candidates, 2, cap);
+        assert_eq!(plan.kept_for_link_use.len(), cap);
+        let legit_kept = plan
+            .kept_for_link_use
+            .iter()
+            .filter(|a| a.ip().to_string().starts_with("198.51.100."))
+            .count();
+        assert_eq!(legit_kept, cap / 2, "kept: {:?}", plan.kept_for_link_use);
+    }
+
+    /// Many ports on one IP, all refreshing ConnectRequests, do not use up the
+    /// protected slots: only the per-IP cap's worth are admitted, and joiners
+    /// on other IPs still get their slots (5 slots, 2 taken by the one IP).
+    #[test]
+    fn many_ports_on_one_ip_cannot_exhaust_the_protected_slots() {
+        let cap = 10;
+        let mut candidates: Vec<_> = (1..=30)
+            .map(|port| mid_join(&format!("203.0.113.9:{port}"), 1, 1))
+            .collect();
+        let joiners: Vec<_> = (1..=3)
+            .map(|i| mid_join(&format!("192.0.2.{i}:1"), 60, 5))
+            .collect();
+        candidates.extend(joiners.iter().copied());
+        candidates.extend((1..=10).map(|i| exempt(&format!("198.51.100.{i}:1"), 10 + i)));
+        let plan = plan_zombie_sweep(candidates, 2, cap);
+        for joiner in &joiners {
+            assert!(
+                plan.kept_for_link_use.contains(&joiner.addr),
+                "joiner {} must keep its slot: {:?}",
+                joiner.addr,
+                plan.kept_for_link_use
+            );
+        }
+        let one_ip = plan
+            .kept_for_link_use
+            .iter()
+            .filter(|a| a.ip().to_string() == "203.0.113.9")
+            .count();
+        assert_eq!(one_ip, 2, "the per-IP cap still holds");
+    }
+
+    /// A protected transport beyond the slots is ranked by recency like any
+    /// other, not below transports that never sent a ConnectRequest.
+    #[test]
+    fn overflow_protected_transport_ranks_by_recency() {
+        // cap 4, so 2 protected slots.
+        let plan = plan_zombie_sweep(
+            [
+                mid_join("198.51.100.1:1", 1, 1),
+                mid_join("198.51.100.2:1", 2, 1),
+                mid_join("198.51.100.3:1", 35, 1),
+                exempt("198.51.100.4:1", 30),
+                exempt("198.51.100.5:1", 40),
+            ],
+            2,
+            4,
+        );
+        assert!(plan.kept_for_link_use.contains(&addr("198.51.100.3:1")));
+        assert_eq!(plan.over_cap, vec![addr("198.51.100.5:1")]);
+    }
+
+    /// Cap-eviction info lines are limited per window; the rest are counted.
+    #[test]
+    fn eviction_log_lines_are_rate_limited() {
+        let t0 = Instant::now();
+        let mut state = ZombieSweepState::new(t0);
+        let logged = (0..64).filter(|_| state.should_log_eviction(t0)).count();
+        assert_eq!(logged, EVICTION_LOG_LINES_PER_WINDOW);
+        assert_eq!(
+            state.eviction_lines_suppressed_since_report,
+            64 - EVICTION_LOG_LINES_PER_WINDOW as u64
+        );
+        assert!(state.should_log_eviction(t0 + EVICTION_LOG_WINDOW));
+    }
+
+    /// At the node's own connection limit the sweep cap is at most half the
+    /// limit (pins the divisor) and within the QUIC connection cap. Holds from
+    /// 1 GiB up; below that `connection_limit_for` never lowers the limit under
+    /// `min_connections`, so the sweep cap can exceed the QUIC cap there, as
+    /// the ring's own limit can.
+    #[test]
+    fn global_cap_is_half_the_limit_and_within_the_quic_connection_cap() {
+        for gib in [1usize, 2, 4, 8] {
+            let memory = gib << 30;
+            let limit = crate::config::connection_limit_for(200, 10, true, memory);
+            let cap = link_use_exempt_global_cap(limit.max);
+            assert!(
+                cap * 2 <= limit.max,
+                "{gib} GiB: sweep cap {cap} over half the limit {}",
+                limit.max
+            );
+            assert!(
+                cap <= crate::transport::quic::config::quic_connection_cap(memory),
+                "{gib} GiB: sweep cap {cap} over the QUIC cap"
+            );
+        }
+    }
+
+    /// `plan_sweep` fills `connect_idle` from the stamp the listener writes.
+    #[test]
+    fn plan_sweep_reads_connect_recency_from_the_stamp() {
+        let now = Instant::now() + Duration::from_secs(10_000);
+        let cm = crate::ring::ConnectionManager::test_default();
+        let a = addr("198.51.100.9:5000");
+        let mut connections = BTreeMap::new();
+        let e = entry_at(now, 400, 10);
+        e.link_use
+            .record_connect_request(now - Duration::from_secs(30));
+        connections.insert(a, e);
+        let (candidates, _) = plan_sweep(&connections, &[], &cm, now);
+        assert_eq!(candidates[0].connect_idle, Some(Duration::from_secs(30)));
+        assert!(candidates[0].connect_protected());
     }
 
     #[test]
@@ -1292,6 +1640,7 @@ mod tests {
             addr: addr("192.0.2.1:1"),
             age: Duration::from_secs(1000),
             idle: Duration::from_secs(1000),
+            connect_idle: None,
             verdict: ZombieVerdict::Reap,
         }];
         candidates.push(exempt("198.51.100.1:1", 500));
@@ -1300,6 +1649,7 @@ mod tests {
             addr: addr("192.0.2.2:1"),
             age: Duration::from_secs(60),
             idle: Duration::from_secs(60),
+            connect_idle: None,
             verdict: ZombieVerdict::Keep,
         });
         let plan = plan_zombie_sweep(candidates, 2, 1);
@@ -1320,6 +1670,7 @@ mod tests {
                 addr: SocketAddr::from(([192, 0, 2, 1], i + 1)),
                 age: Duration::from_secs(1000),
                 idle: Duration::from_secs(1000),
+                connect_idle: None,
                 verdict: ZombieVerdict::Reap,
             })
             .collect();
@@ -1380,6 +1731,7 @@ mod tests {
                     addr: addr("192.0.2.1:1"),
                     age: Duration::from_secs(900),
                     idle: Duration::from_secs(900),
+                    connect_idle: None,
                     verdict: ZombieVerdict::Reap,
                 },
                 exempt("198.51.100.1:1", 100),
@@ -1635,11 +1987,14 @@ mod tests {
                 SocketAddr::from(([192, 0, 2, 1], port)),
                 ConnectionEntry {
                     sender,
-                    pub_key: None,
+                    identity: Default::default(),
+                    receipt: None,
                     connection_id: 1,
                     created_at: created,
                     link_use: LinkUseStamp::new(created),
                     remote_version: None,
+                    native: false,
+                    frame_seen: true,
                 },
             );
         }
@@ -1672,7 +2027,7 @@ mod tests {
         let drained = tokio::time::timeout(Duration::from_secs(600), async {
             while !connections.is_empty() {
                 match next_wake(&mut events, state.backlog_deadline()).await {
-                    LoopWake::ZombieSweepDue => {
+                    LoopWake::TimerDue => {
                         if state.slice_due(Instant::now(), false) {
                             slices.push(run_slice(&mut connections, &mut state, &cm, false));
                         }
@@ -1702,23 +2057,26 @@ mod tests {
         }
         ConnectionEntry {
             sender,
-            pub_key: None,
+            identity: Default::default(),
+            receipt: None,
             connection_id: 1,
             created_at,
             link_use,
             remote_version: None,
+            native: false,
+            frame_seen: true,
         }
     }
 
     /// The caps `plan_sweep` applies come from the connection manager: with
-    /// `max_connections` 8 the global cap is 2, and the per-IP cap is 2. This
+    /// `max_connections` 4 the global cap is 2, and the per-IP cap is 2. This
     /// fails if `plan_sweep` stops passing either cap.
     #[test]
     fn plan_sweep_applies_both_caps_from_the_connection_manager() {
         let now = Instant::now() + Duration::from_secs(10_000);
         let mut cm = crate::ring::ConnectionManager::test_default();
         // test_default: transient_ttl 60s, so a zombie by age after 180s.
-        cm.max_connections = 8;
+        cm.max_connections = 4;
 
         let mut connections = BTreeMap::new();
         // Three transports from one IP, all past the 180s age threshold and in
@@ -1859,7 +2217,9 @@ mod tests {
             "the connection entry must hold the stamp"
         );
         assert!(
-            squashed.contains("conn_id,outbound_mix,link_use)"),
+            squashed.contains(
+                "conn_id,outbound_mix,propagation,link_use,native_wire,report_first_frame)"
+            ),
             "the listener must be given the same stamp"
         );
         assert!(
@@ -1939,11 +2299,12 @@ mod tests {
         const BACKLOG: &str = "} else if zombie_sweep_state.slice_due(Instant::now(), false) {";
 
         // The wake, then the event binding, then the sweep check, then dispatch.
-        let wake = find_unique(
-            SRC,
-            "zombie_sweep::next_wake(&mut select_stream, zombie_sweep_state.backlog_deadline())",
-        );
+        let wake = find_unique(SRC, "wake = zombie_sweep::next_wake(");
         let bind = find_unique(SRC, "let event = if let Some(result) = result {");
+        assert!(
+            SRC[wake..bind].contains("zombie_sweep_state.backlog_deadline()"),
+            "the loop's timer wake-up must include the backlog deadline"
+        );
         let (_, then_close) = block_span(SRC, bind);
         let after_then = &SRC[then_close + 1..];
         assert!(
@@ -2032,6 +2393,7 @@ mod tests {
                         ttl: 4,
                         visited: VisitedPeers::new(&tx),
                         uphill_budget: 8,
+                        native_offer: None,
                     },
                 })),
                 true,
@@ -2042,6 +2404,7 @@ mod tests {
                     id: tx,
                     payload: ConnectResponse {
                         acceptor: PeerKeyLocation::random(),
+                        native_decision: None,
                     },
                 })),
                 false,
@@ -2160,9 +2523,30 @@ mod tests {
                     key,
                     delta: StateDelta::from(vec![1]),
                     htl: 3,
+                    skip_list: skip.clone(),
+                })),
+                true,
+            ),
+            (
+                "Put::RequestCodeHash",
+                v1(NetMessageV1::Put(PutMsg::RequestCodeHash {
+                    id: tx,
+                    key,
+                    params: freenet_stdlib::prelude::Parameters::from(vec![]),
+                    related_contracts: RelatedContracts::new(),
+                    value: WrappedState::new(vec![1]),
+                    htl: 3,
                     skip_list: skip,
                 })),
                 true,
+            ),
+            (
+                "Put::NeedCode",
+                v1(NetMessageV1::Put(PutMsg::NeedCode {
+                    id: tx,
+                    code_hash: *key.code_hash(),
+                })),
+                false,
             ),
             (
                 "Get::Request",
@@ -2211,6 +2595,57 @@ mod tests {
                 v1(NetMessageV1::Get(GetMsg::ForwardingAck {
                     id: tx,
                     instance_id: id,
+                })),
+                false,
+            ),
+            (
+                "Get::ResponseCodeHash",
+                v1(NetMessageV1::Get(GetMsg::ResponseCodeHash {
+                    id: tx,
+                    instance_id: id,
+                    key,
+                    state: WrappedState::new(vec![1]),
+                    params: freenet_stdlib::prelude::Parameters::from(vec![]),
+                    hop_count: 0,
+                })),
+                false,
+            ),
+            (
+                "Get::ResponseCodeHashStreaming",
+                v1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+                    id: tx,
+                    instance_id: id,
+                    stream_id,
+                    key,
+                    total_size: 1,
+                    hop_count: 0,
+                })),
+                false,
+            ),
+            (
+                "Get::FetchCode",
+                v1(NetMessageV1::Get(GetMsg::FetchCode {
+                    id: tx,
+                    code_hash: *key.code_hash(),
+                })),
+                true,
+            ),
+            (
+                "Get::CodeResponse",
+                v1(NetMessageV1::Get(GetMsg::CodeResponse {
+                    id: tx,
+                    code_hash: *key.code_hash(),
+                    code: None,
+                })),
+                false,
+            ),
+            (
+                "Get::CodeResponseStreaming",
+                v1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
+                    id: tx,
+                    code_hash: *key.code_hash(),
+                    stream_id,
+                    total_size: 1,
                 })),
                 false,
             ),
@@ -2313,6 +2748,52 @@ mod tests {
                 })),
                 false,
             ),
+            (
+                "Update::OfferState",
+                v1(NetMessageV1::Update(UpdateMsg::OfferState {
+                    id: tx,
+                    key,
+                    state_hash: [0u8; 32],
+                    total_size: 65_537,
+                })),
+                false,
+            ),
+            (
+                "Update::OfferResponse",
+                v1(NetMessageV1::Update(UpdateMsg::OfferResponse {
+                    id: tx,
+                    key,
+                    decision: crate::operations::update::stream_offer::OfferDecision::AlreadyHave,
+                })),
+                false,
+            ),
+            (
+                "Update::BroadcastPrune",
+                v1(NetMessageV1::Update(UpdateMsg::BroadcastPrune {
+                    id: tx,
+                    key,
+                })),
+                false,
+            ),
+            (
+                "Update::BroadcastGraft",
+                v1(NetMessageV1::Update(UpdateMsg::BroadcastGraft {
+                    id: tx,
+                    key,
+                })),
+                false,
+            ),
+            (
+                "Update::BroadcastToDeltaStreaming",
+                v1(NetMessageV1::Update(UpdateMsg::BroadcastToDeltaStreaming {
+                    id: tx,
+                    stream_id: StreamId::next(),
+                    key,
+                    total_size: 1,
+                    covered: crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                })),
+                false,
+            ),
             ("Aborted", v1(NetMessageV1::Aborted(tx)), false),
             (
                 "NeighborHosting",
@@ -2351,11 +2832,32 @@ mod tests {
         ]
     }
 
+    /// Only a ConnectRequest marks the stamp `connect_requested`, which a
+    /// gateway's native join must earn (#5940, phase B); every other request
+    /// still stamps link use.
+    #[test]
+    fn only_a_connect_request_marks_connect_requested() {
+        let now = Instant::now();
+        for (name, msg, link_use) in &every_variant() {
+            let stamp = LinkUseStamp::new(now);
+            assert_eq!(
+                record_link_use_request(&stamp, msg, now),
+                *link_use,
+                "{name}"
+            );
+            assert_eq!(
+                stamp.connect_requested(),
+                *name == "Connect::Request",
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn classifies_every_wire_variant() {
         let table = every_variant();
-        // 5 Connect + 9 Put + 5 Get + 4 Subscribe + 6 Update + 5 non-op.
-        assert_eq!(table.len(), 34, "table must list every wire variant");
+        // 5 Connect + 11 Put + 10 Get + 4 Subscribe + 11 Update + 5 non-op.
+        assert_eq!(table.len(), 46, "table must list every wire variant");
         for (name, msg, expected) in &table {
             assert_eq!(
                 is_link_use_request(msg),
@@ -2418,6 +2920,8 @@ mod tests {
     }
 
     impl PeerConnectionApi for QueuedConnection {
+        fn set_peer_identity(&mut self, _key: crate::transport::TransportPublicKey) {}
+
         fn remote_addr(&self) -> SocketAddr {
             self.addr
         }
@@ -2474,6 +2978,82 @@ mod tests {
         }
     }
 
+    /// Option (b): a native connection's listener reports its first decoded
+    /// message once, BEFORE queueing it, and a UDP one (`report_first_frame`
+    /// false) never does. The event loop's hold of a native connection beside a
+    /// UDP entry (`HeldNative`) depends on exactly this.
+    #[tokio::test(start_paused = true)]
+    async fn listener_reports_the_first_frame_once_and_only_when_asked() {
+        let remote = addr("198.51.100.10:4000");
+        for report in [true, false] {
+            let (_commands_tx, commands_rx) = mpsc::channel(10);
+            let (bytes_tx, bytes_rx) = mpsc::channel(4);
+            let (events_tx, mut events_rx) = mpsc::channel(8);
+            let listener = tokio::spawn(super::super::peer_connection_listener(
+                commands_rx,
+                Box::new(QueuedConnection {
+                    addr: remote,
+                    inbound: bytes_rx,
+                }),
+                remote,
+                events_tx,
+                7,
+                Arc::new(crate::node::network_bridge::outbound_message_mix::OutboundMix::new()),
+                crate::operations::update::propagation_stats::PropagationSink::for_test().0,
+                LinkUseStamp::new(Instant::now()),
+                crate::operations::connect::native::NativeWire::new(None, false),
+                report,
+            ));
+            let request = every_variant()
+                .into_iter()
+                .find(|(name, _, _)| *name == "Get::Request")
+                .map(|(_, msg, _)| msg)
+                .unwrap();
+            for _ in 0..2 {
+                bytes_tx
+                    .send(bincode::serialize(&request).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let mut kinds = Vec::new();
+            while kinds.len() < if report { 3 } else { 2 } {
+                let event = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("no event after {kinds:?} (report = {report})"));
+                match event.expect("listener alive") {
+                    ConnEvent::NativeFirstFrame {
+                        remote_addr,
+                        connection_id,
+                    } => {
+                        assert_eq!((remote_addr, connection_id), (remote, 7));
+                        kinds.push("first");
+                    }
+                    ConnEvent::InboundMessage(_) => kinds.push("message"),
+                    other @ (ConnEvent::OutboundMessage(_)
+                    | ConnEvent::OutboundMessageWithTarget { .. }
+                    | ConnEvent::NodeAction(_)
+                    | ConnEvent::ClosedChannel(_)
+                    | ConnEvent::TransportClosed { .. }
+                    | ConnEvent::StreamSend { .. }
+                    | ConnEvent::PipeStream { .. }
+                    | ConnEvent::SetPeerIdentity(_)
+                    | ConnEvent::Barrier(_)) => panic!("unexpected event {other:?}"),
+                }
+            }
+            let expected: &[&str] = if report {
+                &["first", "message", "message"]
+            } else {
+                &["message", "message"]
+            };
+            assert_eq!(kinds, expected, "report_first_frame = {report}");
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert!(events_rx.try_recv().is_err(), "no later first-frame event");
+            listener.abort();
+        }
+    }
+
     /// A request that the transport's listener has received and queued for the
     /// event loop, but that the loop has not yet dequeued (it is busy with
     /// higher-priority work), must already protect its transport from a sweep
@@ -2491,11 +3071,14 @@ mod tests {
             remote,
             ConnectionEntry {
                 sender,
-                pub_key: None,
+                identity: Default::default(),
+                receipt: None,
                 connection_id: 7,
                 created_at: created,
                 link_use: link_use.clone(),
                 remote_version: None,
+                native: false,
+                frame_seen: true,
             },
         );
 
@@ -2517,7 +3100,10 @@ mod tests {
             events_tx,
             7,
             Arc::new(crate::node::network_bridge::outbound_message_mix::OutboundMix::new()),
+            crate::operations::update::propagation_stats::PropagationSink::for_test().0,
             link_use,
+            crate::operations::connect::native::NativeWire::new(None, false),
+            false,
         ));
 
         let request = every_variant()

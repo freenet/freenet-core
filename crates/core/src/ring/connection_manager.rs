@@ -28,6 +28,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::config::GlobalRng;
+use crate::operations::put::stream_admission::Source as TransientSource;
 use crate::topology::{Limits, TopologyManager};
 use crate::util::backoff::{ExponentialBackoff, TrackedBackoff};
 
@@ -41,6 +42,53 @@ pub(crate) struct TransientEntry {
     pub location: Option<Location>,
     /// When this transient entry was created (for expiration cleanup).
     pub created_at: Instant,
+    /// Set once an open connection kept outside the ring owns the entry
+    /// (`ConnectionManager::hold_transient`). Such an entry is exempt from
+    /// age expiry: it is given back only when the connection is promoted
+    /// (`drop_transient`, `add_connection`) or closed
+    /// (`Ring::prune_connection`, which every teardown path calls). Its life
+    /// is bounded ONLY by its connection closing, through the zombie sweep or
+    /// the transport idle timeout; nothing guarantees that a connection held
+    /// open indefinitely is ever closed, which is the known gap in #5922 (no
+    /// time bound on such a connection yet). Eviction at the budget
+    /// (`oldest_held_transient`) limits how many slots such entries can take.
+    pub held: bool,
+    /// Distinguishes this entry from earlier and later ones at the same
+    /// address (`ConnectionManager::transient_generation`).
+    pub generation: u64,
+}
+
+/// What became of a transient entry when its TTL elapsed
+/// (`ConnectionManager::transient_ttl_outcome`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransientTtlOutcome {
+    /// Promoted into the ring before the TTL (or never registered).
+    Promoted,
+    /// Still held by its open, unpromoted connection.
+    StillHeld,
+    /// Its connection closed without being promoted.
+    Closed,
+}
+
+/// Why a transient registration was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransientRefusal {
+    /// The node-wide transient budget is spent.
+    Budget,
+    /// The address's source already holds its share of the budget.
+    SourceShare,
+}
+
+/// A source's share of the transient budget is at least this many slots, so
+/// many joiners behind one carrier-grade NAT still fit on a small budget.
+const MIN_TRANSIENT_SOURCE_SHARE: usize = 16;
+/// A source holds at most this fraction (1/N) of the transient budget: 128 of
+/// the default 2048.
+const TRANSIENT_SOURCE_SHARE_DIVISOR: usize = 16;
+
+/// The most transient slots one source may hold under `budget`.
+fn transient_source_share(budget: usize) -> usize {
+    (budget / TRANSIENT_SOURCE_SHARE_DIVISOR).max(MIN_TRANSIENT_SOURCE_SHARE)
 }
 
 /// Maximum time a pending reservation can remain before being considered stale.
@@ -162,13 +210,19 @@ pub(crate) fn nn_lattice_enabled() -> bool {
 /// lattice (mechanisms 1-4) activates. Below this floor the feature disables
 /// itself. Anchored to [`Ring::DEFAULT_MIN_CONNECTIONS`].
 ///
-/// This is keyed on the CONFIGURED `max_connections` (the cap a node is built
-/// with — 200 by default in production via `DEFAULT_MAX_CONNECTIONS`), NOT the
-/// live connection count. So in PRODUCTION every node is above the floor and the
-/// feature is always active; the floor's only real effect is to disable the
-/// feature at the sparse scales used by the simulation harness. The gate is
-/// therefore production-neutral: any value in `(max sim config, 200)` behaves
-/// identically in production.
+/// This is keyed on the `max_connections` a node is built with (64 by
+/// default for regular peers via `DEFAULT_MAX_CONNECTIONS`, 200 for gateways
+/// via `DEFAULT_GATEWAY_MAX_CONNECTIONS`), NOT the live
+/// connection count. While a node may carry QUIC data, that limit is lowered
+/// to the QUIC connection cap (`NetworkApiConfig::connection_limit`), but never
+/// below min-number-of-connections (default 25, this floor), so on defaults
+/// every production node stays at or above the floor and the feature is
+/// active. The exception: an operator who set min-number-of-connections below
+/// 25 on a host under about 530 MiB (QUIC cap 24) runs below the floor with
+/// data on, and the lattice switches itself off there. Otherwise the floor's
+/// only effect is to disable the feature at the sparse scales used by the
+/// simulation harness: any value in `(max sim config, 25]` behaves identically
+/// for a production node on defaults.
 ///
 /// Two-tier routing (2 reserved base-lattice edges + `k - 2` Kleinberg long
 /// links) needs enough long links to keep the O(log^2 n) structure; below a
@@ -437,6 +491,16 @@ impl PeerHealthTracker {
     }
 }
 
+/// Result of [`ConnectionManager::apply_observed_address`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservedAddrOutcome {
+    /// A private observation was refused because a public address is held.
+    Ignored,
+    /// `own_addr` was replaced. `location_changed` is false when the ring
+    /// location was left as it was (configured, or already set).
+    Applied { location_changed: bool },
+}
+
 #[derive(Clone)]
 pub(crate) struct ConnectionManager {
     /// Pending connection reservations, keyed by socket address.
@@ -455,6 +519,13 @@ pub(crate) struct ConnectionManager {
     own_location: Arc<AtomicU64>,
     /// Our own socket address, set once we know it (e.g., from gateway observation).
     own_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Mirror of `own_addr` that telemetry emitters read at emit time (see
+    /// `TelemetryPeerId`). Written under the `own_addr` lock at every write of
+    /// `own_addr`. Per node, shared with that node's `NodeConfig`.
+    telemetry_learned_addr: crate::tracing::telemetry::TelemetryAddrCell,
+    /// Whether `own_location` was set from an observed address, as opposed to
+    /// configuration (#6378).
+    location_from_observation: Arc<std::sync::atomic::AtomicBool>,
     is_gateway: bool,
     /// Test-only override for the placement-migration version floor. `None` in
     /// production (the real `SUBSCRIBE_HINT_MIN_VERSION` applies); `Some(floor)`
@@ -511,6 +582,12 @@ pub(crate) struct ConnectionManager {
     /// exercises the hash-first path before the crate version reaches the
     /// production floor. See `NodeConfig`.
     hash_first_summaries_floor_override: Option<(u8, u8, u16)>,
+    /// How this node encodes and decodes the QUIC-native connect variants:
+    /// the floor (`NodeConfig::quic_native_floor_override` or the production
+    /// one) and the simulation's pre-floor decoder mode.
+    native_wire: crate::operations::connect::native::NativeWire,
+    /// This node's QUIC-native connect state: readiness.
+    native_connect: Arc<crate::operations::connect::native::NativeConnectState>,
     /// Version-gate refusal counters (#5156). Both `supports_hash_first_summaries`
     /// and `supports_summary_first_put` fail closed to the full-bytes fallback
     /// for two causes with opposite implications — a pre-floor peer self-heals
@@ -535,6 +612,21 @@ pub(crate) struct ConnectionManager {
     /// BEHAVIOUR, not just an encoding — so a sim opts in explicitly via
     /// `SimNetwork::enable_broadcast_target_list`. See `NodeConfig`.
     broadcast_target_list_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the digest-first anti-entropy version floor
+    /// (#5157). `None` in production (`ANTI_ENTROPY_DIGEST_MIN_VERSION`).
+    anti_entropy_digest_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the hash-before-stream version floor. `None` in
+    /// production (`HASH_BEFORE_STREAM_MIN_VERSION`).
+    hash_before_stream_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the code-hash-first GET/PUT version floor. `None`
+    /// in production (`CODE_HASH_FIRST_MIN_VERSION`).
+    code_hash_first_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the Plumtree broadcast-tree version floor. `None`
+    /// in production (`PLUMTREE_MIN_VERSION`).
+    plumtree_floor_override: Option<(u8, u8, u16)>,
+    /// Test-only override for the streamed large broadcast delta version floor.
+    /// `None` in production (`STREAM_DELTA_MIN_VERSION`).
+    stream_delta_floor_override: Option<(u8, u8, u16)>,
     /// Rotating start offset for the per-new-peer migration scan. The scan
     /// examines at most `MIGRATION_SCAN_CAP_PER_NEW_PEER` hosted contracts per
     /// event; advancing this cursor each event makes successive events cover
@@ -544,8 +636,33 @@ pub(crate) struct ConnectionManager {
     migration_scan_cursor: Arc<AtomicUsize>,
     /// Transient connections keyed by socket address.
     transient_connections: Arc<DashMap<SocketAddr, TransientEntry>>,
+    /// Addresses of the transports the network bridge holds open, whether or
+    /// not they are ring connections or still tracked as transient (a
+    /// transient entry expires while its transport can stay open). Written by
+    /// the bridge's `ConnectionMap::insert` / `remove`, the only ways that
+    /// map's keys change, so it holds exactly those keys; bounded by it.
+    open_transports: Arc<dashmap::DashSet<SocketAddr>>,
+    /// Configured remote gateway addresses (excluding this node's own public
+    /// key). Used by `apply_observed_address` to reject peer-reported external
+    /// addresses that collide with a configured remote gateway.
+    remote_gateway_addrs: Arc<HashSet<SocketAddr>>,
     transient_in_use: Arc<AtomicUsize>,
     transient_budget: usize,
+    /// Transient entries per source (IPv4 address or IPv6 /64), each at most
+    /// `transient_source_share`. Kept equal to the sources of
+    /// `transient_connections`: every insert counts, every removal releases.
+    transient_per_source: Arc<DashMap<TransientSource, usize>>,
+    /// `max(MIN_TRANSIENT_SOURCE_SHARE, transient_budget / TRANSIENT_SOURCE_SHARE_DIVISOR)`.
+    transient_source_share: usize,
+    transient_source_refusals: Arc<AtomicU64>,
+    transient_evictions: Arc<AtomicU64>,
+    /// Transient entries in registration order, as `(addr, generation)`;
+    /// entries no longer in the map are skipped and dropped lazily.
+    transient_order: Arc<Mutex<std::collections::VecDeque<(SocketAddr, u64)>>>,
+    transient_generation: Arc<AtomicU64>,
+    /// Generations of held entries promoted before their TTL, until their
+    /// TTL timer asks (`take_promoted_within_ttl`), with when.
+    transient_promoted_within_ttl: Arc<DashMap<u64, Instant>>,
     transient_ttl: Duration,
     pub min_connections: usize,
     pub max_connections: usize,
@@ -633,12 +750,13 @@ impl ConnectionManager {
 
         let max_connections = if let Some(v) = config.max_number_conn {
             v
+        } else if config.is_gateway {
+            // Gateways keep a higher connection cap (200) for bootstrap and
+            // routing diversity while regular peers stay in the small-world
+            // degree range (64).
+            Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS.max(min_connections)
         } else {
-            // Previously gateways were hardcoded to 20 here, which artificially capped
-            // them at ~19 ring peers and contributed to CONNECT exclusion death spirals.
-            // Gateways now use the same default (200) as regular peers since they need
-            // MORE connections for routing diversity, not fewer.
-            Ring::DEFAULT_MAX_CONNECTIONS
+            Ring::DEFAULT_MAX_CONNECTIONS.max(min_connections)
         };
 
         let max_upstream_bandwidth = if let Some(v) = config.max_upstream_bandwidth {
@@ -691,10 +809,45 @@ impl ConnectionManager {
         // Set after init (rather than threading through init's many call sites):
         // None for all the test-helper constructions, Some(floor) only when a
         // sim opted into the migration cascade.
+        cm.telemetry_learned_addr = config.telemetry_learned_addr.clone();
+        *cm.telemetry_learned_addr.write() = config.own_addr;
         cm.subscribe_hint_floor_override = config.subscribe_hint_floor_override;
         cm.summary_first_put_floor_override = config.summary_first_put_floor_override;
         cm.hash_first_summaries_floor_override = config.hash_first_summaries_floor_override;
+        cm.native_wire = crate::operations::connect::native::NativeWire::new(
+            config.quic_native_floor_override,
+            config.native_wire_pre_floor,
+        );
+        let native_connect = crate::operations::connect::native::NativeConnectState::new(
+            config.native_connect_override,
+        )
+        .with_gateway_join_override(config.native_gateway_join_override)
+        .with_joiner_off(config.native_joiner_off)
+        .with_refuses_decisions(config.native_refuses_decisions)
+        .with_acceptor_setup_limit(cm.max_connections);
+        native_connect.set_native_gateways(
+            config
+                .gateways
+                .iter()
+                .filter_map(crate::node::InitPeerNode::native_addr),
+        );
+        cm.native_connect = Arc::new(native_connect);
+        let own_pub_key = config.key_pair.public();
+        cm.remote_gateway_addrs = Arc::new(
+            config
+                .gateways
+                .iter()
+                .filter(|gw| &gw.peer_key_location().pub_key != own_pub_key)
+                .filter_map(|gw| gw.peer_key_location().socket_addr())
+                .map(crate::transport::normalize_mapped_addr)
+                .collect(),
+        );
         cm.broadcast_target_list_floor_override = config.broadcast_target_list_floor_override;
+        cm.anti_entropy_digest_floor_override = config.anti_entropy_digest_floor_override;
+        cm.hash_before_stream_floor_override = config.hash_before_stream_floor_override;
+        cm.code_hash_first_floor_override = config.code_hash_first_floor_override;
+        cm.plumtree_floor_override = config.plumtree_floor_override;
+        cm.stream_delta_floor_override = config.stream_delta_floor_override;
         cm
     }
 
@@ -725,6 +878,8 @@ impl ConnectionManager {
             topology_manager,
             own_location: own_location.into(),
             own_addr: Arc::new(Mutex::new(own_addr)),
+            telemetry_learned_addr: Arc::new(parking_lot::RwLock::new(own_addr)),
+            location_from_observation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_gateway,
             // Default off; `new(config)` overrides from config after init.
             subscribe_hint_floor_override: None,
@@ -732,15 +887,33 @@ impl ConnectionManager {
             // Default off; `new(config)` overrides from config after init.
             summary_first_put_floor_override: None,
             hash_first_summaries_floor_override: None,
+            native_wire: crate::operations::connect::native::NativeWire::new(None, false),
+            native_connect: Arc::new(crate::operations::connect::native::NativeConnectState::new(
+                None,
+            )),
             hash_first_declined_unknown_version: Arc::new(AtomicU64::new(0)),
             hash_first_declined_pre_floor: Arc::new(AtomicU64::new(0)),
             summary_first_put_declined_unknown_version: Arc::new(AtomicU64::new(0)),
             summary_first_put_declined_pre_floor: Arc::new(AtomicU64::new(0)),
             broadcast_target_list_floor_override: None,
+            anti_entropy_digest_floor_override: None,
+            hash_before_stream_floor_override: None,
+            code_hash_first_floor_override: None,
+            plumtree_floor_override: None,
+            stream_delta_floor_override: None,
             migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
             transient_connections: Arc::new(DashMap::new()),
+            open_transports: Arc::new(dashmap::DashSet::new()),
+            remote_gateway_addrs: Arc::new(HashSet::new()),
             transient_in_use: Arc::new(AtomicUsize::new(0)),
             transient_budget,
+            transient_per_source: Arc::new(DashMap::new()),
+            transient_source_share: transient_source_share(transient_budget),
+            transient_source_refusals: Arc::new(AtomicU64::new(0)),
+            transient_evictions: Arc::new(AtomicU64::new(0)),
+            transient_order: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            transient_generation: Arc::new(AtomicU64::new(0)),
+            transient_promoted_within_ttl: Arc::new(DashMap::new()),
             transient_ttl,
             min_connections,
             max_connections,
@@ -1045,7 +1218,7 @@ impl ConnectionManager {
                 let score = self.compute_kleinberg_score(me, location);
                 self.topology_manager
                     .write()
-                    .evaluate_new_connection_with_score(score, Instant::now())
+                    .evaluate_new_connection_with_score(addr, score, Instant::now())
             } else {
                 true
             };
@@ -1589,6 +1762,23 @@ impl ConnectionManager {
         self.subscribe_hint_floor_override
     }
 
+    /// How this node encodes and decodes the QUIC-native connect variants.
+    pub(crate) fn native_wire(&self) -> crate::operations::connect::native::NativeWire {
+        self.native_wire
+    }
+
+    /// [`Self::native_connect`], shared, for a task that outlives the borrow.
+    pub(crate) fn native_connect_shared(
+        &self,
+    ) -> Arc<crate::operations::connect::native::NativeConnectState> {
+        Arc::clone(&self.native_connect)
+    }
+
+    /// This node's QUIC-native connect state.
+    pub(crate) fn native_connect(&self) -> &crate::operations::connect::native::NativeConnectState {
+        &self.native_connect
+    }
+
     /// Record (or CLEAR) the negotiated protocol version for a peer at `addr`,
     /// mirroring `P2pConnManager.connections[addr].remote_version` so op
     /// drivers can read it via `op_manager.ring.connection_manager`.
@@ -1631,6 +1821,26 @@ impl ConnectionManager {
                 self.remote_version.write().remove(&addr);
             }
         }
+    }
+
+    /// The recorded protocol version of each live ring connection, one entry
+    /// per connection (`None` where none was recorded), for `join_versions`.
+    /// Reads the live set, so a stale mirror entry for an address no longer
+    /// connected is never counted. The two locks are taken one after the
+    /// other, never together.
+    pub(crate) fn live_neighbour_versions(&self) -> Vec<Option<(u8, u8, u16)>> {
+        let addrs: Vec<Option<SocketAddr>> = self
+            .connections_by_location
+            .read()
+            .values()
+            .flatten()
+            .map(|conn| conn.location.socket_addr())
+            .collect();
+        let versions = self.remote_version.read();
+        addrs
+            .into_iter()
+            .map(|addr| addr.and_then(|addr| versions.get(&addr).copied()))
+            .collect()
     }
 
     /// Look up the negotiated protocol version recorded for `addr` via
@@ -1779,6 +1989,62 @@ impl ConnectionManager {
         crate::node::version_supports_broadcast_target_list(self.remote_version(addr), floor)
     }
 
+    /// Whether the peer at `addr` supports digest-first `NeighborHosting` and
+    /// `Interests` heartbeat anti-entropy (#5157). Fail-closed on unknown or
+    /// pre-floor versions; fallback is legacy full `HostingStateRequest` and
+    /// `Interests`.
+    pub(crate) fn supports_anti_entropy_digests(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .anti_entropy_digest_floor_override
+            .unwrap_or(crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION);
+        crate::node::version_supports_anti_entropy_digests(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports hash-before-send (`OfferState` /
+    /// `OfferResponse`) for full-state broadcasts (`>= 8 KiB` or
+    /// `> streaming_threshold`). Fail-closed on unknown or pre-floor versions;
+    /// fallback is direct inline `BroadcastTo`/`BroadcastToV2` or
+    /// `BroadcastToStreaming`/`BroadcastToStreamingV2`.
+    pub(crate) fn supports_hash_before_stream(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .hash_before_stream_floor_override
+            .unwrap_or(crate::node::HASH_BEFORE_STREAM_MIN_VERSION);
+        crate::node::version_supports_hash_before_stream(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports code-hash-first GET and PUT (#5707).
+    /// Fail-closed on unknown or pre-floor versions; fallback is legacy
+    /// full-contract `GetMsg::Response`/`ResponseStreaming` and
+    /// `PutMsg::Request`/`RequestStreaming`.
+    pub(crate) fn supports_code_hash_first(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .code_hash_first_floor_override
+            .unwrap_or(crate::node::CODE_HASH_FIRST_MIN_VERSION);
+        crate::node::version_supports_code_hash_first(self.remote_version(addr), floor)
+    }
+
+    /// Whether the peer at `addr` supports Plumtree broadcast-tree pruning
+    /// (`BroadcastPrune` / `BroadcastGraft`) AND `OfferState` / `OfferResponse`
+    /// lazy offers. Fail-closed on unknown or pre-floor versions; fallback is
+    /// eager mesh broadcast.
+    pub(crate) fn supports_plumtree(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .plumtree_floor_override
+            .unwrap_or(crate::node::PLUMTREE_MIN_VERSION);
+        crate::node::version_supports_plumtree(self.remote_version(addr), floor)
+            && self.supports_hash_before_stream(addr)
+    }
+
+    /// Whether the peer at `addr` supports streamed large broadcast deltas
+    /// (`UpdateMsg::BroadcastToDeltaStreaming`). Fail-closed on unknown or
+    /// pre-floor versions; fallback is streaming full state or inline deltas.
+    pub(crate) fn supports_stream_delta(&self, addr: SocketAddr) -> bool {
+        let floor = self
+            .stream_delta_floor_override
+            .unwrap_or(crate::node::STREAM_DELTA_MIN_VERSION);
+        crate::node::version_supports_stream_delta(self.remote_version(addr), floor)
+    }
+
     /// Reserve the next `window`-sized slice of the hosting set for a migration
     /// scan and advance the rotating cursor by `window`. Returns the start
     /// offset (callers should take it modulo the current hosting-set size). Over
@@ -1922,34 +2188,281 @@ impl ConnectionManager {
     /// Attempts to register a transient connection, enforcing the configured budget.
     /// Returns `false` when the budget is exhausted, leaving the map unchanged.
     pub fn try_register_transient(&self, addr: SocketAddr, location: Option<Location>) -> bool {
-        if self.transient_connections.contains_key(&addr) {
-            if let Some(mut entry) = self.transient_connections.get_mut(&addr) {
-                entry.location = location;
+        self.register_transient(addr, location).is_ok()
+    }
+
+    /// As [`Self::try_register_transient`], saying why a registration was
+    /// refused: the node-wide budget is spent, or the address's source (its
+    /// IPv4 address or IPv6 /64, `stream_admission::Source`) already holds its
+    /// share of the budget (`transient_source_share`). The share keeps one
+    /// host from holding every slot, which would refuse every other joiner.
+    pub(crate) fn register_transient(
+        &self,
+        addr: SocketAddr,
+        location: Option<Location>,
+    ) -> Result<(), TransientRefusal> {
+        use dashmap::mapref::entry::Entry as MapEntry;
+        // The whole check-and-insert runs under the entry's shard lock, so two
+        // registrations of one address cannot both count, and the budget slot
+        // is taken by compare-and-swap, so concurrent registrations of
+        // different addresses cannot pass it together.
+        let generation = match self.transient_connections.entry(addr) {
+            MapEntry::Occupied(mut entry) => {
+                entry.get_mut().location = location;
+                return Ok(());
             }
-            return true;
+            MapEntry::Vacant(vacant) => {
+                let reserve_slot = || {
+                    self.transient_in_use
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                            (current < self.transient_budget).then_some(current + 1)
+                        })
+                        .is_ok()
+                };
+                // No entry is created for a source that is refused, so
+                // refused sources leave nothing behind.
+                match self.transient_per_source.entry(TransientSource::of(addr)) {
+                    MapEntry::Occupied(mut held) => {
+                        if *held.get() >= self.transient_source_share {
+                            drop(held);
+                            self.record_source_refusal(addr);
+                            return Err(TransientRefusal::SourceShare);
+                        }
+                        if !reserve_slot() {
+                            return Err(TransientRefusal::Budget);
+                        }
+                        *held.get_mut() += 1;
+                    }
+                    // A source's share is at least MIN_TRANSIENT_SOURCE_SHARE.
+                    MapEntry::Vacant(source) => {
+                        if !reserve_slot() {
+                            return Err(TransientRefusal::Budget);
+                        }
+                        source.insert(1);
+                    }
+                }
+                let generation = self.transient_generation.fetch_add(1, Ordering::Relaxed);
+                vacant.insert(TransientEntry {
+                    location,
+                    created_at: Instant::now(),
+                    held: false,
+                    generation,
+                });
+                generation
+            }
+        };
+        // Taken after the entry's shard lock is released: `oldest_held_transient`
+        // takes the queue first and then reads the map.
+        let mut order = self.transient_order.lock();
+        order.push_back((addr, generation));
+        if order.len() > 2 * self.transient_connections.len() + 64 {
+            order.retain(|(addr, generation)| {
+                self.transient_connections
+                    .get(addr)
+                    .is_some_and(|entry| entry.generation == *generation)
+            });
         }
+        Ok(())
+    }
 
-        let current = self.transient_in_use.load(Ordering::Acquire);
-        if current >= self.transient_budget {
-            return false;
+    fn record_source_refusal(&self, addr: SocketAddr) {
+        crate::node::network_status::record_transient_source_refused();
+        let refused = self
+            .transient_source_refusals
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if refused.is_power_of_two() {
+            tracing::info!(
+                remote = %addr,
+                share = self.transient_source_share,
+                refused_total = refused,
+                "Transient connection refused: its source holds its share of the budget"
+            );
         }
+    }
 
-        self.transient_connections.insert(
-            addr,
-            TransientEntry {
-                location,
-                created_at: Instant::now(),
-            },
-        );
-        let prev = self.transient_in_use.fetch_add(1, Ordering::SeqCst);
-        if prev >= self.transient_budget {
-            // Undo if we raced past the budget.
-            self.transient_connections.remove(&addr);
-            self.transient_in_use.fetch_sub(1, Ordering::SeqCst);
-            return false;
+    /// The transient entry to close when the budget is spent: among entries
+    /// an open connection holds (`hold_transient`), the oldest one of the
+    /// source that holds the most slots. Closing it gives its slot back for
+    /// the newcomer. A host filling the budget from one source is the source
+    /// with the most slots, so it mostly evicts its own connections and has
+    /// to keep opening new ones to keep the budget full. A host spread over
+    /// many sources that hold one slot each (many IPv6 /64s, say) ties with
+    /// every honest joiner, and then the oldest held entry overall is
+    /// evicted, which can be an honest joiner's.
+    ///
+    /// Cost: a scan of the registration queue (at most about twice the
+    /// budget plus 64 entries) under its lock, once per arrival at the
+    /// budget.
+    ///
+    /// `exclude` names addresses that are never victims (the bridge's native
+    /// legs).
+    pub(crate) fn oldest_held_transient(
+        &self,
+        exclude: impl Fn(SocketAddr) -> bool,
+    ) -> Option<SocketAddr> {
+        let mut order = self.transient_order.lock();
+        // Entries that were removed or replaced are dropped from the front.
+        while let Some((addr, generation)) = order.front().copied() {
+            let live = self
+                .transient_connections
+                .get(&addr)
+                .is_some_and(|entry| entry.generation == generation);
+            if live {
+                break;
+            }
+            order.pop_front();
         }
+        // One pass, oldest first: the first held entry of the largest
+        // source wins (a later one replaces it only from a larger source).
+        let mut best: Option<(usize, SocketAddr)> = None;
+        for (addr, generation) in order.iter() {
+            let held = self
+                .transient_connections
+                .get(addr)
+                .is_some_and(|entry| entry.generation == *generation && entry.held);
+            if !held || exclude(*addr) {
+                continue;
+            }
+            let slots = self
+                .transient_per_source
+                .get(&TransientSource::of(*addr))
+                .map_or(0, |count| *count);
+            if best.is_none_or(|(most, _)| slots > most) {
+                best = Some((slots, *addr));
+            }
+        }
+        best.map(|(_, addr)| addr)
+    }
 
-        true
+    /// Counts a transient entry closed to admit a newcomer.
+    pub(crate) fn record_transient_eviction(&self, victim: SocketAddr) {
+        crate::node::network_status::record_transient_evicted();
+        let evicted = self.transient_evictions.fetch_add(1, Ordering::Relaxed) + 1;
+        if evicted.is_power_of_two() {
+            tracing::info!(
+                %victim,
+                budget = self.transient_budget,
+                evicted_total = evicted,
+                "Transient budget spent: closed the oldest unpromoted connection"
+            );
+        }
+    }
+
+    /// The generation of the transient entry at `addr`: a new one for every
+    /// registration of an address that was not tracked, so a timer started
+    /// for one entry can tell a later entry at the same address apart.
+    pub(crate) fn transient_generation(&self, addr: SocketAddr) -> Option<u64> {
+        self.transient_connections
+            .get(&addr)
+            .map(|entry| entry.generation)
+    }
+
+    /// What became of the entry of `generation` (read when its connection
+    /// registered) when its TTL elapses: promoted into the ring before then,
+    /// still held by its open connection, or closed without promotion. Asked
+    /// once per entry, by its TTL timer.
+    pub(crate) fn transient_ttl_outcome(
+        &self,
+        addr: SocketAddr,
+        generation: Option<u64>,
+    ) -> TransientTtlOutcome {
+        let Some(generation) = generation else {
+            return TransientTtlOutcome::Promoted;
+        };
+        if self.take_promoted_within_ttl(generation) {
+            TransientTtlOutcome::Promoted
+        } else if self.still_the_transient(addr, Some(generation)) {
+            TransientTtlOutcome::StillHeld
+        } else {
+            TransientTtlOutcome::Closed
+        }
+    }
+
+    /// Whether the transient entry whose generation was `generation` (read
+    /// when its connection registered) is still the one at `addr`: false once
+    /// it was promoted or closed, and for a later entry at the address.
+    pub(crate) fn still_the_transient(&self, addr: SocketAddr, generation: Option<u64>) -> bool {
+        generation.is_some() && self.transient_generation(addr) == generation
+    }
+
+    /// Notes that a held entry, whose connection's TTL timer is running, was
+    /// promoted into the ring before its TTL, so the timer does not count
+    /// it as expired (`take_promoted_within_ttl`).
+    fn note_transient_promoted(&self, entry: &TransientEntry) {
+        let now = Instant::now();
+        if entry.held && now.duration_since(entry.created_at) <= self.transient_ttl {
+            self.transient_promoted_within_ttl
+                .insert(entry.generation, now);
+        }
+    }
+
+    /// Whether the entry of `generation` was promoted into the ring before
+    /// its TTL elapsed. Asked once, by that entry's TTL timer: a connection
+    /// that was not is counted as expired, whether it is still open (and
+    /// holding its slot) or has closed.
+    pub(crate) fn take_promoted_within_ttl(&self, generation: u64) -> bool {
+        self.transient_promoted_within_ttl
+            .remove(&generation)
+            .is_some()
+    }
+
+    /// The transient entry at `addr`, left in place.
+    pub(crate) fn transient_entry(&self, addr: SocketAddr) -> Option<TransientEntry> {
+        self.transient_connections
+            .get(&addr)
+            .map(|entry| entry.clone())
+    }
+
+    /// Gives back the share slot of `addr`'s source; called once for every
+    /// entry removed from `transient_connections`.
+    fn release_transient_source(&self, addr: SocketAddr) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut held) =
+            self.transient_per_source.entry(TransientSource::of(addr))
+        {
+            *held.get_mut() = held.get().saturating_sub(1);
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+
+    /// The most transient slots any one source holds now (a gauge for
+    /// telemetry, against `transient_source_share`).
+    pub fn transient_largest_source(&self) -> usize {
+        self.transient_per_source
+            .iter()
+            .map(|held| *held.value())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Transient registrations refused because their source held its share.
+    #[cfg(test)]
+    pub fn transient_source_refusals(&self) -> u64 {
+        self.transient_source_refusals.load(Ordering::Relaxed)
+    }
+
+    /// Transient connections closed to admit a newcomer at the budget.
+    #[cfg(test)]
+    pub fn transient_evictions(&self) -> u64 {
+        self.transient_evictions.load(Ordering::Relaxed)
+    }
+
+    /// Most transient slots one source may hold.
+    #[cfg(test)]
+    pub fn transient_source_share(&self) -> usize {
+        self.transient_source_share
+    }
+
+    /// Keeps the transient entry at `addr`, and with it its slot in the
+    /// transient budget, until it is dropped: the entry belongs to an open
+    /// connection, so `cleanup_expired_transients` does not release it by age
+    /// (see `TransientEntry::held`). Does nothing when `addr` is not tracked.
+    pub fn hold_transient(&self, addr: SocketAddr) {
+        if let Some(mut entry) = self.transient_connections.get_mut(&addr) {
+            entry.held = true;
+        }
     }
 
     /// Drops a transient connection and returns its metadata, if it existed.
@@ -1961,8 +2474,36 @@ impl ConnectionManager {
             .map(|(_, entry)| entry);
         if removed.is_some() {
             self.transient_in_use.fetch_sub(1, Ordering::SeqCst);
+            self.release_transient_source(addr);
         }
         removed
+    }
+
+    /// The bridge opened a transport to `addr`.
+    pub(crate) fn note_transport_open(&self, addr: SocketAddr) {
+        self.open_transports.insert(addr);
+    }
+
+    /// The bridge closed its transport to `addr`.
+    pub(crate) fn note_transport_closed(&self, addr: SocketAddr) {
+        self.open_transports.remove(&addr);
+    }
+
+    /// How many addresses the open-transport set holds.
+    pub(crate) fn open_transport_count(&self) -> usize {
+        self.open_transports.len()
+    }
+
+    /// Whether the bridge holds an open transport to `addr`.
+    pub(crate) fn has_open_transport(&self, addr: SocketAddr) -> bool {
+        self.open_transports.contains(&addr)
+    }
+
+    /// The addresses in the open-transport set, for tests that check it
+    /// against the bridge's connection map.
+    #[cfg(test)]
+    pub(crate) fn open_transport_addrs(&self) -> std::collections::BTreeSet<SocketAddr> {
+        self.open_transports.iter().map(|addr| *addr).collect()
     }
 
     /// Check whether a peer is currently tracked as transient.
@@ -1990,6 +2531,7 @@ impl ConnectionManager {
         let mut own_addr = self.own_addr.lock();
         if own_addr.is_none() {
             *own_addr = Some(addr);
+            *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             tracing::info!(
                 addr = %addr,
@@ -2006,8 +2548,9 @@ impl ConnectionManager {
         }
     }
 
-    /// Sets the own address unconditionally.
-    /// Used when a peer behind NAT learns their external address from ObservedAddress.
+    /// Sets the own address unconditionally. Production code goes through
+    /// `apply_observed_address`, which guards against private overwrites (#6378).
+    #[cfg(test)]
     pub fn set_own_addr(&self, addr: SocketAddr) {
         // Hold the `own_addr` mutex across the `network_status::set_external_address`
         // call so the two state writes are atomic with respect to each other.
@@ -2031,6 +2574,7 @@ impl ConnectionManager {
             let mut own_addr = self.own_addr.lock();
             let old = *own_addr;
             *own_addr = Some(addr);
+            *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             old
         };
@@ -2041,6 +2585,111 @@ impl ConnectionManager {
             new_addr = %addr,
             "set_own_addr called"
         );
+    }
+
+    /// Applies an address a gateway observed for us (`ObservedAddress`) to
+    /// `own_addr` and the ring location, unless that would replace a public
+    /// address with a private one.
+    ///
+    /// A joiner behind the same NAT as a gateway is told its LAN-side address
+    /// (e.g. `192.168.1.1:60454`) by that gateway, and its public address by
+    /// every other gateway. A private or loopback observation is therefore
+    /// accepted only while no public address is known; otherwise `own_addr`
+    /// and the location would flip with whichever gateway answered last
+    /// (#6378). All-LAN and loopback networks never see a public address, so
+    /// they still adopt the private one.
+    ///
+    /// Known limit: a node that moves from a public network to a LAN-only one
+    /// keeps its public `own_addr` until restart. A time-based switch was
+    /// rejected because public observations only arrive with a direct join
+    /// through a gateway's first hop, so a stable public node would see none
+    /// for long stretches and then flip on its next same-NAT join.
+    ///
+    /// When the address changes between private and public (either way), a
+    /// location that an observation set follows it. A configured location, or
+    /// one set by an earlier observation of the same kind, is left alone (as
+    /// `update_location` always did).
+    ///
+    /// "Public" means "not [`crate::server::is_private_ip`]". That treats
+    /// CGNAT (100.64/10) as public, and does not compare an IPv4 with an IPv6
+    /// public address, so two differing public observations (CGNAT vs the
+    /// real public address, v4 vs v6) still replace each other in arrival
+    /// order, as before #6378. `is_private_ip` is shared with other callers
+    /// and is not widened here.
+    ///
+    /// Observations are canonicalized via [`crate::transport::normalize_mapped_addr`]
+    /// and ignored if they are non-unicast/invalid (port 0, unspecified,
+    /// multicast, or IPv4 broadcast) or match a known remote address
+    /// (connected peer, pending peer location/reservation, transient
+    /// connection, open transport, or configured remote gateway).
+    pub fn apply_observed_address(&self, addr: SocketAddr) -> ObservedAddrOutcome {
+        let addr = crate::transport::normalize_mapped_addr(addr);
+        let is_broadcast = match addr.ip() {
+            std::net::IpAddr::V4(v4) => v4.is_broadcast(),
+            std::net::IpAddr::V6(_) => false,
+        };
+        if addr.port() == 0
+            || addr.ip().is_unspecified()
+            || addr.ip().is_multicast()
+            || is_broadcast
+        {
+            tracing::warn!(
+                observed_address = %addr,
+                "ignoring invalid ObservedAddress (port 0, unspecified, multicast, or broadcast)"
+            );
+            return ObservedAddrOutcome::Ignored;
+        }
+        // Reject any peer-reported address matching a connected ring peer,
+        // pending location/reservation, transient connection, open transport,
+        // or configured remote gateway before taking `own_addr.lock()`
+        // (preserving lock ordering).
+        let is_known_remote = self.get_peer_by_addr(addr).is_some()
+            || self.location_for_peer.read().contains_key(&addr)
+            || self.pending_reservations.read().contains_key(&addr)
+            || self.transient_connections.contains_key(&addr)
+            || self.open_transports.contains(&addr)
+            || self.remote_gateway_addrs.contains(&addr);
+        if is_known_remote {
+            tracing::warn!(
+                observed_address = %addr,
+                "ignoring ObservedAddress matching a remote peer, pending reservation, \
+                 transient connection, open transport, or configured gateway"
+            );
+            return ObservedAddrOutcome::Ignored;
+        }
+        let is_public = |a: &SocketAddr| !crate::server::is_private_ip(&a.ip());
+        let mut own_addr = self.own_addr.lock();
+        let previous = *own_addr;
+        if !is_public(&addr) && previous.as_ref().is_some_and(is_public) {
+            return ObservedAddrOutcome::Ignored;
+        }
+        // Same atomicity discipline as `set_own_addr`: hold the lock across
+        // the mirror write.
+        *own_addr = Some(addr);
+        *self.telemetry_learned_addr.write() = Some(addr);
+        crate::node::network_status::set_external_address(addr);
+        let before = self.get_stored_location();
+        let new_location = Location::from_address(&addr);
+        // Only a location that an observation set may follow a change between
+        // public and private; a configured location never moves, and a second
+        // observation of the same kind keeps the first location
+        // (`update_location`).
+        let crossed = previous.is_some_and(|p| is_public(&p) != is_public(&addr));
+        if crossed && self.location_from_observation.load(Ordering::Acquire) {
+            self.own_location.store(
+                u64::from_le_bytes(new_location.as_f64().to_le_bytes()),
+                Ordering::Release,
+            );
+        } else {
+            self.update_location(Some(new_location));
+            if before.is_none() && self.get_stored_location().is_some() {
+                self.location_from_observation
+                    .store(true, Ordering::Release);
+            }
+        }
+        ObservedAddrOutcome::Applied {
+            location_changed: self.get_stored_location() != before,
+        }
     }
 
     /// Outbound requests the topology manager recorded for `peer`. Test-only.
@@ -2070,12 +2719,14 @@ impl ConnectionManager {
     #[cfg(test)]
     pub(crate) fn set_own_addr_local_for_test(&self, addr: SocketAddr) {
         *self.own_addr.lock() = Some(addr);
+        *self.telemetry_learned_addr.write() = Some(addr);
     }
 
     /// Forgets this node's address, as for a fresh joiner (test-only).
     #[cfg(test)]
     pub(crate) fn clear_own_addr_for_test(&self) {
         *self.own_addr.lock() = None;
+        *self.telemetry_learned_addr.write() = None;
     }
 
     pub fn prune_alive_connection(&self, addr: SocketAddr) -> Option<Location> {
@@ -2223,8 +2874,24 @@ impl ConnectionManager {
             was_reserved = %was_reserved,
             "Adding connection to ring topology"
         );
-        // Verify we're not adding a connection to ourselves (if we know our own address)
-        debug_assert!(self.get_own_addr().map(|own| own != addr).unwrap_or(true));
+        // Reject adding a connection matching our own address cleanly instead
+        // of panicking on a debug_assert! if an ObservedAddress race set
+        // `own_addr` to `addr`.
+        let norm_addr = crate::transport::normalize_mapped_addr(addr);
+        if self
+            .get_own_addr()
+            .map(crate::transport::normalize_mapped_addr)
+            == Some(norm_addr)
+        {
+            tracing::warn!(
+                addr = %addr,
+                "Refusing to add ring connection matching own_addr"
+            );
+            if was_reserved {
+                self.pending_reservations.write().remove(&addr);
+            }
+            return false;
+        }
         if was_reserved {
             self.pending_reservations.write().remove(&addr);
         }
@@ -2378,11 +3045,23 @@ impl ConnectionManager {
                 connection_count = count_after,
                 "add_connection: successfully added to ring"
             );
+            #[cfg(any(test, feature = "testing"))]
+            if let Some(own) = self.get_own_addr() {
+                crate::operations::connect::native_wire_trace::record_at(
+                    addr,
+                    crate::operations::connect::native_wire_trace::NativeWireEvent::Ring {
+                        own,
+                        member: true,
+                    },
+                );
+            }
         }
 
         // Remove from transient connections if present, since we're now a full ring connection.
-        if self.transient_connections.remove(&addr).is_some() {
+        if let Some((_, entry)) = self.transient_connections.remove(&addr) {
             self.transient_in_use.fetch_sub(1, Ordering::SeqCst);
+            self.release_transient_source(addr);
+            self.note_transient_promoted(&entry);
         }
 
         // Track connection time for optimistic readiness timeout.
@@ -2390,82 +3069,6 @@ impl ConnectionManager {
 
         // Initialize health tracking for the new peer.
         self.peer_health.lock().init_peer(addr);
-
-        true
-    }
-
-    pub fn update_peer_identity(
-        &self,
-        old_addr: SocketAddr,
-        new_addr: SocketAddr,
-        new_pub_key: TransportPublicKey,
-    ) -> bool {
-        if old_addr == new_addr {
-            tracing::debug!(
-                addr = %old_addr,
-                "update_peer_identity: same address; skipping"
-            );
-            return false;
-        }
-
-        let mut loc_for_peer = self.location_for_peer.write();
-        let Some(loc) = loc_for_peer.remove(&old_addr) else {
-            tracing::debug!(
-                old_addr = %old_addr,
-                new_addr = %new_addr,
-                "update_peer_identity: old peer entry not found"
-            );
-            return false;
-        };
-
-        tracing::debug!(
-            old_addr = %old_addr,
-            new_addr = %new_addr,
-            peer_location = %loc,
-            "Updating peer identity for active connection"
-        );
-        loc_for_peer.insert(new_addr, loc);
-        drop(loc_for_peer);
-
-        // Hold the cbl write lock for the mutation (including the
-        // placeholder-creation warning, emitted before the push it describes),
-        // then drop it before acquiring connected_since / peer_health
-        // (clippy: `significant_drop_tightening`).
-        {
-            let mut cbl = self.connections_by_location.write();
-            let entry = cbl.entry(loc).or_default();
-            if let Some(conn) = entry
-                .iter_mut()
-                .find(|conn| conn.location.socket_addr() == Some(old_addr))
-            {
-                // Update the public key and address to match the new peer
-                conn.location.pub_key = new_pub_key;
-                conn.location.set_addr(new_addr);
-            } else {
-                // Warn before push to preserve pre-#4129 ordering
-                // (observational only, but the order was intentional).
-                tracing::warn!(
-                    old_addr = %old_addr,
-                    peer_location = %loc,
-                    "update_peer_identity: connection entry missing; creating placeholder"
-                );
-                entry.push(Connection::new(PeerKeyLocation::new(new_pub_key, new_addr)));
-            }
-        }
-
-        // Migrate connected_since and peer_health to the new address.
-        {
-            let mut cs = self.connected_since.write();
-            if let Some(since) = cs.remove(&old_addr) {
-                cs.insert(new_addr, since);
-            }
-        }
-        {
-            let mut health = self.peer_health.lock();
-            if let Some(stats) = health.stats.remove(&old_addr) {
-                health.stats.insert(new_addr, stats);
-            }
-        }
 
         true
     }
@@ -2548,6 +3151,16 @@ impl ConnectionManager {
     /// shared by the normal path and the no-mapping (ghost) path so they
     /// cannot drift apart.
     fn forget_pruned_peer(&self, addr: SocketAddr) {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(own) = self.get_own_addr() {
+            crate::operations::connect::native_wire_trace::record_at(
+                addr,
+                crate::operations::connect::native_wire_trace::NativeWireEvent::Ring {
+                    own,
+                    member: false,
+                },
+            );
+        }
         // Readiness state
         self.ready_peers.remove(&addr);
         // Connection timestamp for optimistic readiness
@@ -2563,8 +3176,8 @@ impl ConnectionManager {
     /// This is the ONLY way to stage an ADDRESSLESS ([`PeerAddr::Unknown`])
     /// connection, and that is precisely because production cannot: every
     /// other write to `connections_by_location` stores a known addr
-    /// (`add_connection` and `update_peer_identity` both take a
-    /// `SocketAddr`; `prune_connection` only removes), and the getter hands
+    /// (`add_connection` takes a `SocketAddr`; `prune_connection` only
+    /// removes), and the getter hands
     /// back a clone so no caller can mutate a stored entry back to
     /// `Unknown`. `Ring::k_closest_potentially_hosting` nonetheless carries
     /// an addressless-candidate branch, and the GET retry driver a matching
@@ -2678,7 +3291,8 @@ impl ConnectionManager {
         stale_reservations + orphaned_locations
     }
 
-    /// Remove transient connection entries that have exceeded `transient_ttl`.
+    /// Remove transient connection entries that have exceeded `transient_ttl`,
+    /// except those an open connection holds (`hold_transient`).
     /// Returns the number of expired entries removed.
     ///
     /// Concurrency safety: `DashMap::retain` holds shard-level write locks during
@@ -2690,16 +3304,22 @@ impl ConnectionManager {
     pub(crate) fn cleanup_expired_transients(&self) -> usize {
         let now = Instant::now();
         let ttl = self.transient_ttl;
+        // A promotion noted for a TTL timer that will never ask (one that was
+        // not started) is forgotten after two TTLs.
+        self.transient_promoted_within_ttl
+            .retain(|_, promoted_at| now.duration_since(*promoted_at) <= ttl * 2);
         let mut removed = 0;
+        let mut removed_addrs = Vec::new();
         self.transient_connections.retain(|addr, entry| {
             let age = now.duration_since(entry.created_at);
-            if age > ttl {
+            if age > ttl && !entry.held {
                 tracing::debug!(
                     addr = %addr,
                     age_secs = age.as_secs(),
                     "Removing expired transient connection"
                 );
                 removed += 1;
+                removed_addrs.push(*addr);
                 false
             } else {
                 true
@@ -2707,6 +3327,9 @@ impl ConnectionManager {
         });
         if removed > 0 {
             self.transient_in_use.fetch_sub(removed, Ordering::SeqCst);
+        }
+        for addr in removed_addrs {
+            self.release_transient_source(addr);
         }
         removed
     }
@@ -2762,6 +3385,27 @@ impl ConnectionManager {
 
     pub(crate) fn get_connections_by_location(&self) -> BTreeMap<Location, Vec<Connection>> {
         self.connections_by_location.read().clone()
+    }
+
+    /// Snapshot `(Location, TransportPublicKey)` for all currently ring-connected
+    /// peers, deduplicated by public key and excluding self.
+    ///
+    /// Takes a single brief read lock on `connections_by_location` so callers
+    /// can evaluate ring proximity without holding any `ConnectionManager` lock
+    /// across downstream locks (such as `hosting_cache.write()`).
+    pub(crate) fn connected_peer_locations_and_keys(&self) -> Vec<(Location, TransportPublicKey)> {
+        let conns = self.connections_by_location.read();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (loc, list) in conns.iter() {
+            for conn in list {
+                let pk = conn.location.pub_key();
+                if pk != self.pub_key.as_ref() && seen.insert(pk.clone()) {
+                    out.push((*loc, pk.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Route an op to the most optimal target.
@@ -3080,6 +3724,19 @@ impl ConnectionManager {
         self.ready_peers.remove(&addr);
     }
 
+    /// Whether the peer at `addr` sent a ReadyState (not the optimistic
+    /// timeout `is_peer_ready` also applies).
+    #[cfg(test)]
+    pub(crate) fn is_marked_ready(&self, addr: SocketAddr) -> bool {
+        self.ready_peers.contains(&addr)
+    }
+
+    /// When the connection to `addr` was added to the ring, if it is there.
+    #[cfg(test)]
+    pub(crate) fn connected_since(&self, addr: SocketAddr) -> Option<Instant> {
+        self.connected_since.read().get(&addr).copied()
+    }
+
     /// Duration after which a connected peer is optimistically treated as ready,
     /// even if no ReadyState message was received (handles lost messages).
     const OPTIMISTIC_READY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -3173,6 +3830,574 @@ mod tests {
 
     fn make_addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// Applies an observation under `TEST_GLOBAL_STATE_LOCK`:
+    /// `apply_observed_address` writes the process-global
+    /// `network_status::external_address` mirror, which races
+    /// `test_set_own_addr_atomic_with_network_status` under plain `cargo test`
+    /// (#4918).
+    fn observe(cm: &ConnectionManager, addr: SocketAddr) -> ObservedAddrOutcome {
+        let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // GLOBAL-ADDR-WRITE-OK: test helper, holds TEST_GLOBAL_STATE_LOCK (#4918).
+        cm.apply_observed_address(addr)
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
+        SocketAddr::from(([a, b, c, d], 60454))
+    }
+
+    fn loc(a: &SocketAddr) -> Option<Location> {
+        Some(Location::from_address(a))
+    }
+
+    const APPLIED_MOVED: ObservedAddrOutcome = ObservedAddrOutcome::Applied {
+        location_changed: true,
+    };
+
+    /// #6378: a joiner behind the same NAT as a gateway is told its LAN-side
+    /// address by that gateway and its public address by the others. The
+    /// private answer must not replace the public one or move the location,
+    /// whichever order they arrive in. Fails without the guard.
+    #[test]
+    fn private_observed_address_never_displaces_a_public_one() {
+        let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
+        assert_ne!(loc(&public), loc(&private));
+
+        // Public first, private later (and repeatedly, a flapping gateway).
+        let cm = ConnectionManager::test_default();
+        assert_eq!(observe(&cm, public), APPLIED_MOVED);
+        for _ in 1..4 {
+            let out = observe(&cm, private);
+            assert_eq!(out, ObservedAddrOutcome::Ignored);
+            assert_eq!(cm.get_own_addr(), Some(public));
+            assert_eq!(cm.get_stored_location(), loc(&public));
+        }
+
+        // Private first, public later: public wins and the location follows it.
+        let cm = ConnectionManager::test_default();
+        assert_eq!(observe(&cm, private), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(private));
+        assert_eq!(observe(&cm, public), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+        assert_eq!(observe(&cm, private), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(public));
+    }
+
+    /// All-LAN and loopback networks never see a public address, so a private
+    /// observation must still be adopted there. NOTE: this passes without the
+    /// guard; it pins the "no public address known" half of the contract, it
+    /// is not the regression test.
+    #[test]
+    fn private_observed_address_is_adopted_when_no_public_one_exists() {
+        let v6 = |s: &str| SocketAddr::new(s.parse().unwrap(), 60454);
+        for addr in [
+            v4(192, 168, 1, 1),
+            v4(127, 0, 0, 1),
+            v4(10, 0, 0, 7),
+            v4(169, 254, 3, 4),
+            v6("fd12:3456::1"),
+            v6("fe80::1"),
+            v6("::1"),
+        ] {
+            let cm = ConnectionManager::test_default();
+            assert_eq!(observe(&cm, addr), APPLIED_MOVED);
+            assert_eq!(cm.get_own_addr(), Some(addr));
+            assert_eq!(cm.get_stored_location(), loc(&addr));
+        }
+    }
+
+    /// IPv6 private ranges are guarded like IPv4 ones. Fails without the guard.
+    #[test]
+    fn private_ipv6_observed_address_never_displaces_a_public_one() {
+        let v6 = |s: &str| SocketAddr::new(s.parse().unwrap(), 60454);
+        let public = v6("2001:db8::7");
+        for private in [v6("fd12:3456::1"), v6("fe80::1"), v6("::1")] {
+            let cm = ConnectionManager::test_default();
+            observe(&cm, public);
+            assert_eq!(observe(&cm, private), ObservedAddrOutcome::Ignored);
+            assert_eq!(cm.get_own_addr(), Some(public));
+        }
+    }
+
+    /// A flapping gateway that keeps reporting the private address never
+    /// displaces a public `own_addr`, however many times it does so. There is
+    /// deliberately no time-based switch (see `apply_observed_address`).
+    /// Fails without the guard.
+    #[test]
+    fn repeated_private_observations_never_displace_a_public_one() {
+        let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
+        let cm = ConnectionManager::test_default();
+        observe(&cm, public);
+        for _ in 0..1000 {
+            assert_eq!(observe(&cm, private), ObservedAddrOutcome::Ignored);
+        }
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+    }
+
+    /// A configured public `own_addr` (never observed) is not replaced by
+    /// private observations, however late they arrive.
+    #[test]
+    fn configured_public_address_is_kept_against_private_observations() {
+        let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
+        let cm = make_connection_manager(Some(public), 1, 10, false);
+        assert_eq!(observe(&cm, private), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(public));
+    }
+
+    /// A configured location is never overwritten, including when a public
+    /// observation replaces a private `own_addr`. `update_location` keeps the
+    /// first location set, so a second differing PUBLIC observation also
+    /// changes the address but not the location.
+    #[test]
+    fn observed_addresses_keep_a_configured_or_existing_location() {
+        let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
+        let other_public = v4(8, 8, 8, 8);
+        let configured = Location::new(0.123);
+
+        let cm = ConnectionManager::test_default();
+        cm.update_location(Some(configured));
+        assert_eq!(
+            observe(&cm, private),
+            ObservedAddrOutcome::Applied {
+                location_changed: false
+            }
+        );
+        assert_eq!(
+            observe(&cm, public),
+            ObservedAddrOutcome::Applied {
+                location_changed: false
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), Some(configured));
+
+        // public -> a different public: the address follows the latest
+        // observation (unchanged behaviour), the location keeps the first.
+        let cm = ConnectionManager::test_default();
+        observe(&cm, public);
+        assert_eq!(
+            observe(&cm, other_public),
+            ObservedAddrOutcome::Applied {
+                location_changed: false
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(other_public));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+    }
+
+    /// Documents what the guard does NOT cover (#6378 follow-up): CGNAT
+    /// (100.64/10) and an IPv6 address count as "public" for
+    /// `is_private_ip`, so they replace one another and a real public
+    /// address in arrival order, as before the fix.
+    #[test]
+    fn public_vs_public_observations_still_replace_each_other() {
+        let cgnat = v4(100, 64, 1, 2);
+        let public = v4(136, 62, 52, 28);
+        let public_v6 = SocketAddr::new("2001:db8::7".parse().unwrap(), 60454);
+        let cm = ConnectionManager::test_default();
+        observe(&cm, public);
+        observe(&cm, cgnat);
+        assert_eq!(cm.get_own_addr(), Some(cgnat));
+        observe(&cm, public_v6);
+        assert_eq!(cm.get_own_addr(), Some(public_v6));
+        observe(&cm, public);
+        assert_eq!(cm.get_own_addr(), Some(public));
+    }
+
+    /// `apply_observed_address` must ignore any address that matches a
+    /// connected ring peer, a transient connection, or an open transport so a
+    /// remote peer cannot set this node's `own_addr` to its own socket address.
+    #[test]
+    fn observed_address_matching_peer_transient_or_open_transport_is_ignored() {
+        let initial_public = v4(136, 62, 52, 28);
+        let peer_addr = v4(198, 51, 100, 10);
+        let transient_addr = v4(198, 51, 100, 11);
+        let open_transport_addr = v4(198, 51, 100, 12);
+
+        let cm = ConnectionManager::test_default();
+        assert_eq!(observe(&cm, initial_public), APPLIED_MOVED);
+
+        let kp1 = TransportKeypair::new();
+        assert!(cm.add_connection(Location::new(0.4), peer_addr, kp1.public().clone(), false));
+        assert!(cm.register_transient(transient_addr, None).is_ok());
+        cm.note_transport_open(open_transport_addr);
+
+        assert_eq!(observe(&cm, peer_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, transient_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(
+            observe(&cm, open_transport_addr),
+            ObservedAddrOutcome::Ignored
+        );
+        assert_eq!(
+            cm.get_own_addr(),
+            Some(initial_public),
+            "own_addr must remain unchanged after ignoring remote peer addresses"
+        );
+    }
+
+    /// `ConnectionManager::new` records configured remote gateway addresses
+    /// (excluding gateways matching our own public key) so
+    /// `apply_observed_address` ignores a remote gateway's socket address even
+    /// before/after it is in the active connection table, while a gateway node
+    /// may still observe its own configured public address.
+    #[tokio::test]
+    async fn observed_address_matching_remote_gateway_is_ignored_but_own_gateway_is_allowed() {
+        let remote_gw_addr = v4(198, 51, 100, 20);
+        let own_gw_addr = v4(198, 51, 100, 21);
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("cm-remote-gw-observed-addr".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+
+        let own_pub = node_config.key_pair.public().clone();
+        let remote_kp = TransportKeypair::new();
+        node_config.gateways = vec![
+            crate::node::InitPeerNode::new(
+                PeerKeyLocation::new(remote_kp.public().clone(), remote_gw_addr),
+                Location::new(0.2),
+            ),
+            crate::node::InitPeerNode::new(
+                PeerKeyLocation::new(own_pub, own_gw_addr),
+                Location::new(0.6),
+            ),
+        ];
+
+        let cm = ConnectionManager::new(&node_config);
+        assert_eq!(
+            observe(&cm, remote_gw_addr),
+            ObservedAddrOutcome::Ignored,
+            "a configured remote gateway's socket address must never be accepted as own_addr"
+        );
+        assert_eq!(cm.get_own_addr(), None);
+
+        assert_eq!(
+            observe(&cm, own_gw_addr),
+            APPLIED_MOVED,
+            "a gateway's own configured address (matching own pubkey) must still be accepted"
+        );
+        assert_eq!(cm.get_own_addr(), Some(own_gw_addr));
+
+        // IPv4-mapped IPv6 form of a remote gateway must also be ignored.
+        let mapped_remote_gw: SocketAddr =
+            format!("[::ffff:{}]:{}", remote_gw_addr.ip(), remote_gw_addr.port())
+                .parse()
+                .unwrap();
+        assert_eq!(
+            observe(&cm, mapped_remote_gw),
+            ObservedAddrOutcome::Ignored,
+            "IPv4-mapped IPv6 representation of a remote gateway must be ignored"
+        );
+        assert_eq!(cm.get_own_addr(), Some(own_gw_addr));
+    }
+
+    /// `apply_observed_address` must canonicalize IPv4-mapped IPv6 addresses,
+    /// ignore pending reservations / pending locations, and reject invalid
+    /// non-unicast addresses (port 0, unspecified, multicast, broadcast).
+    #[test]
+    fn observed_address_rejects_mapped_peer_pending_and_invalid_addrs() {
+        let initial_public = v4(136, 62, 52, 28);
+        let peer_addr = v4(198, 51, 100, 30);
+        let reserved_addr = v4(198, 51, 100, 31);
+        let pending_loc_addr = v4(198, 51, 100, 32);
+
+        let cm = ConnectionManager::test_default();
+
+        // Even while own_addr is unset, invalid addresses must be ignored.
+        let invalid_addrs: [SocketAddr; 6] = [
+            SocketAddr::new("203.0.113.5".parse().unwrap(), 0),
+            "0.0.0.0:31337".parse().unwrap(),
+            "[::]:31337".parse().unwrap(),
+            "224.0.0.1:31337".parse().unwrap(),
+            "[ff02::1]:31337".parse().unwrap(),
+            "255.255.255.255:31337".parse().unwrap(),
+        ];
+        for bad in invalid_addrs {
+            assert_eq!(
+                observe(&cm, bad),
+                ObservedAddrOutcome::Ignored,
+                "invalid address {bad} must be ignored when own_addr is unset"
+            );
+        }
+        assert_eq!(cm.get_own_addr(), None);
+
+        // A valid IPv4-mapped IPv6 observation is canonicalized to plain IPv4.
+        let mapped_initial: SocketAddr = "[::ffff:136.62.52.28]:60454".parse().unwrap();
+        assert_eq!(observe(&cm, mapped_initial), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(initial_public));
+
+        // Invalid addresses (including multicast/broadcast/port 0) must not
+        // overwrite an established public own_addr either.
+        for bad in invalid_addrs {
+            assert_eq!(
+                observe(&cm, bad),
+                ObservedAddrOutcome::Ignored,
+                "invalid address {bad} must not overwrite public own_addr"
+            );
+        }
+        assert_eq!(cm.get_own_addr(), Some(initial_public));
+
+        // Connected peer (via IPv4-mapped IPv6), pending reservation, and
+        // pending location must all be ignored.
+        let kp = TransportKeypair::new();
+        assert!(cm.add_connection(Location::new(0.4), peer_addr, kp.public().clone(), false));
+        cm.inject_reservation(reserved_addr, Location::new(0.5), Instant::now());
+        cm.record_pending_location(pending_loc_addr, Location::new(0.6));
+
+        let mapped_peer: SocketAddr = "[::ffff:198.51.100.30]:60454".parse().unwrap();
+        assert_eq!(observe(&cm, mapped_peer), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, reserved_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, pending_loc_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(initial_public));
+
+        // `add_connection` matching `own_addr` must fail cleanly without
+        // panicking and must clear any pending reservation.
+        cm.inject_reservation(initial_public, Location::new(0.7), Instant::now());
+        assert!(
+            !cm.add_connection(
+                Location::new(0.7),
+                initial_public,
+                kp.public().clone(),
+                true
+            ),
+            "add_connection matching own_addr must return false instead of panicking"
+        );
+        assert!(
+            !cm.pending_reservations.read().contains_key(&initial_public),
+            "rejected self-connection must clear its pending reservation"
+        );
+    }
+
+    fn make_connection_manager_with_transient_budget(budget: usize) -> ConnectionManager {
+        let keypair = TransportKeypair::new();
+        ConnectionManager::init(
+            Rate::new_per_second(1_000_000.0),
+            Rate::new_per_second(1_000_000.0),
+            1,
+            10,
+            7,
+            (
+                keypair.public().clone(),
+                None,
+                AtomicU64::new(u64::from_le_bytes((-1f64).to_le_bytes())),
+            ),
+            true,
+            budget,
+            Duration::from_secs(60),
+            0,
+        )
+    }
+
+    /// Concurrent registrations, many of them of the same addresses, take
+    /// exactly the budget, count each source's entries exactly, and give
+    /// every slot back when dropped.
+    #[test]
+    fn concurrent_transient_registrations_count_exactly() {
+        let cm = make_connection_manager_with_transient_budget(64);
+        let addrs: Vec<SocketAddr> = (0..256u16)
+            .map(|n| SocketAddr::from(([10, 77, (n % 8) as u8, (n / 8) as u8], 9000)))
+            .collect();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let (cm, addrs) = (&cm, &addrs);
+                scope.spawn(move || {
+                    // Every thread walks every address, from its own start.
+                    for i in 0..addrs.len() {
+                        let _outcome =
+                            cm.register_transient(addrs[(i + t * 31) % addrs.len()], None);
+                    }
+                });
+            }
+        });
+        let tracked = cm.transient_connections.len();
+        assert_eq!(tracked, 64, "exactly the budget is taken");
+        assert_eq!(cm.transient_count(), tracked);
+        let per_source: usize = cm.transient_per_source.iter().map(|e| *e.value()).sum();
+        assert_eq!(
+            per_source, tracked,
+            "each entry counted once for its source"
+        );
+        for addr in &addrs {
+            let _dropped = cm.drop_transient(*addr);
+        }
+        assert_eq!(cm.transient_count(), 0);
+        assert!(cm.transient_per_source.is_empty());
+    }
+
+    /// The oldest entry an open connection holds is the eviction candidate;
+    /// entries nothing holds, and removed or replaced ones, are passed over.
+    #[test]
+    fn the_oldest_held_transient_is_the_eviction_candidate() {
+        let cm = make_connection_manager_with_transient_budget(64);
+        let a = |n: u8| SocketAddr::from(([10, 78, 0, n], 1));
+        assert_eq!(cm.oldest_held_transient(|_| false), None);
+        for n in 1..=4 {
+            assert_eq!(cm.register_transient(a(n), None), Ok(()));
+        }
+        assert_eq!(cm.oldest_held_transient(|_| false), None, "nothing is held");
+        cm.hold_transient(a(2));
+        cm.hold_transient(a(3));
+        assert_eq!(cm.oldest_held_transient(|_| false), Some(a(2)));
+        assert!(cm.drop_transient(a(2)).is_some());
+        assert_eq!(cm.oldest_held_transient(|_| false), Some(a(3)));
+        // A later entry at a dropped address is new, not the old one.
+        assert!(cm.drop_transient(a(3)).is_some());
+        assert_eq!(cm.register_transient(a(3), None), Ok(()));
+        cm.hold_transient(a(3));
+        cm.hold_transient(a(4));
+        assert_eq!(cm.oldest_held_transient(|_| false), Some(a(4)));
+    }
+
+    /// A TTL timer started for one entry does not count a later entry at the
+    /// same address as its own.
+    #[test]
+    fn a_ttl_timer_recognises_only_its_own_entry() {
+        let cm = make_connection_manager_with_transient_budget(64);
+        let addr = SocketAddr::from(([10, 79, 0, 1], 1));
+        assert_eq!(cm.register_transient(addr, None), Ok(()));
+        let first = cm.transient_generation(addr);
+        assert!(cm.still_the_transient(addr, first));
+        // Re-registering the tracked address keeps the entry.
+        assert_eq!(cm.register_transient(addr, None), Ok(()));
+        assert!(cm.still_the_transient(addr, first));
+        assert!(cm.drop_transient(addr).is_some());
+        assert!(!cm.still_the_transient(addr, first), "gone");
+        assert_eq!(cm.register_transient(addr, None), Ok(()));
+        assert!(!cm.still_the_transient(addr, first), "a later entry");
+        assert!(cm.still_the_transient(addr, cm.transient_generation(addr)));
+        assert!(!cm.still_the_transient(addr, None));
+    }
+
+    /// The #4787 expired series counts a registration whose TTL elapsed
+    /// before promotion, whether its connection is still open or closed, as
+    /// it did before slots were held; a promotion before the TTL is not
+    /// counted, and is asked for only once.
+    #[test]
+    fn a_ttl_outcome_tells_promoted_from_held_from_closed() {
+        let cm = make_connection_manager_with_transient_budget(64);
+        let a = |n: u8| SocketAddr::from(([10, 80, 0, n], 1));
+        for n in 1..=3 {
+            assert_eq!(cm.register_transient(a(n), None), Ok(()));
+            cm.hold_transient(a(n));
+        }
+        let generation = |n: u8| cm.transient_generation(a(n));
+        let (promoted, held, closed) = (generation(1), generation(2), generation(3));
+        assert!(cm.add_connection(
+            Location::from_address(&a(1)),
+            a(1),
+            TransportKeypair::new().public().clone(),
+            false
+        ));
+        assert!(cm.drop_transient(a(3)).is_some());
+
+        assert_eq!(
+            cm.transient_ttl_outcome(a(1), promoted),
+            TransientTtlOutcome::Promoted
+        );
+        assert_eq!(
+            cm.transient_ttl_outcome(a(1), promoted),
+            TransientTtlOutcome::Closed,
+            "asked once: the note is taken"
+        );
+        assert_eq!(
+            cm.transient_ttl_outcome(a(2), held),
+            TransientTtlOutcome::StillHeld
+        );
+        assert_eq!(
+            cm.transient_ttl_outcome(a(3), closed),
+            TransientTtlOutcome::Closed
+        );
+        assert!(cm.transient_promoted_within_ttl.is_empty());
+    }
+
+    #[test]
+    fn transient_source_share_is_a_sixteenth_of_the_budget_and_at_least_16() {
+        assert_eq!(transient_source_share(2048), 128);
+        assert_eq!(transient_source_share(256), 16);
+        assert_eq!(transient_source_share(64), 16);
+        assert_eq!(transient_source_share(0), 16);
+    }
+
+    /// One source (an IPv4 address, or an IPv6 /64 with v4-mapped addresses
+    /// counted as IPv4) holds at most its share of the transient budget, on
+    /// as many ports or addresses as it likes; another source is still
+    /// admitted, and a slot the source gives back is its own again.
+    #[test]
+    fn one_source_holds_at_most_its_share_of_the_transient_budget() {
+        let cm = make_connection_manager_with_transient_budget(64);
+        let share = cm.transient_source_share();
+        assert_eq!(share, 16);
+        let a = |port: u16| SocketAddr::from(([203, 0, 113, 7], port));
+        for port in 0..share as u16 {
+            assert_eq!(cm.register_transient(a(port), None), Ok(()));
+        }
+        assert_eq!(
+            cm.register_transient(a(999), None),
+            Err(TransientRefusal::SourceShare)
+        );
+        // The v4-mapped form of the same address is the same source.
+        let mapped: SocketAddr = "[::ffff:203.0.113.7]:1000".parse().unwrap();
+        assert_eq!(
+            cm.register_transient(mapped, None),
+            Err(TransientRefusal::SourceShare)
+        );
+        assert_eq!(cm.transient_source_refusals(), 2);
+        assert_eq!(cm.transient_count(), share, "refusals take no slot");
+        assert_eq!(cm.transient_largest_source(), share, "the gauge");
+
+        // Another address is admitted.
+        let b = SocketAddr::from(([203, 0, 113, 8], 1));
+        assert_eq!(cm.register_transient(b, None), Ok(()));
+
+        // An IPv6 /64 is one source, whatever its lower bits.
+        for n in 0..share as u16 {
+            let v6 = SocketAddr::new(
+                std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, n, 0, 0, 1).into(),
+                1,
+            );
+            assert_eq!(cm.register_transient(v6, None), Ok(()));
+        }
+        let v6_more = SocketAddr::new(
+            std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0xffff, 1, 2, 3).into(),
+            1,
+        );
+        assert_eq!(
+            cm.register_transient(v6_more, None),
+            Err(TransientRefusal::SourceShare)
+        );
+
+        // Dropping one gives the source its slot back; so do promotion into
+        // the ring and expiry.
+        assert!(cm.drop_transient(a(0)).is_some());
+        assert_eq!(cm.register_transient(a(999), None), Ok(()));
+        assert!(cm.add_connection(
+            Location::from_address(&a(2)),
+            a(2),
+            TransportKeypair::new().public().clone(),
+            false
+        ));
+        assert!(
+            !cm.is_transient(a(2)),
+            "premise: promotion removed the entry"
+        );
+        assert_eq!(cm.register_transient(a(998), None), Ok(()));
+        age_transient(&cm, a(1), Duration::from_secs(61));
+        assert_eq!(cm.cleanup_expired_transients(), 1);
+        assert_eq!(cm.register_transient(a(1000), None), Ok(()));
+        assert_eq!(
+            cm.register_transient(a(1001), None),
+            Err(TransientRefusal::SourceShare)
+        );
     }
 
     /// A reservation promoted to an established connection between the two
@@ -3324,6 +4549,25 @@ mod tests {
         );
         assert!(!cm.supports_summary_first_put(addr));
         assert!(!cm.supports_hash_first_summaries(addr));
+    }
+
+    /// `join_versions` reads live connections only: a version recorded for an
+    /// address with no ring connection is not a neighbour.
+    #[test]
+    fn live_neighbour_versions_counts_live_connections_only() {
+        let cm = make_connection_manager(Some(make_addr(9000)), 1, 10, false);
+        let live = make_addr(9011);
+        let unknown = make_addr(9012);
+        let gone = make_addr(9013);
+        for (port, addr) in [(1, live), (2, unknown)] {
+            let peer = PeerKeyLocation::new(TransportKeypair::new().public().clone(), addr);
+            cm.insert_raw_connection_for_test(Location::new(0.1 * port as f64), peer);
+        }
+        cm.record_remote_version(live, Some((0, 2, 150)));
+        cm.record_remote_version(gone, Some((0, 2, 140)));
+        let mut versions = cm.live_neighbour_versions();
+        versions.sort();
+        assert_eq!(versions, vec![None, Some((0, 2, 150))]);
     }
 
     /// The other half of the same rule: a `Some` at a reused address overwrites
@@ -3849,6 +5093,513 @@ mod tests {
         );
     }
 
+    #[test]
+    fn supports_anti_entropy_digests_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9300)), 1, 10, false);
+
+        let unknown = make_addr(9301);
+        assert!(
+            !cm.supports_anti_entropy_digests(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9302);
+        cm.record_remote_version(pre_floor, Some((0, 2, 167)));
+        assert!(
+            !cm.supports_anti_entropy_digests(pre_floor),
+            "0.2.167 does not carry anti-entropy digest variants and must fail closed"
+        );
+
+        let at_floor = make_addr(9303);
+        cm.record_remote_version(at_floor, Some(crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION));
+        assert!(
+            cm.supports_anti_entropy_digests(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9304);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_anti_entropy_digests(newer),
+            "versions above floor must be accepted"
+        );
+
+        // Floor override raises/lowers the effective cutoff per node config.
+        let mut cm_override = make_connection_manager(Some(make_addr(9310)), 1, 10, false);
+        cm_override.anti_entropy_digest_floor_override = Some((0, 2, 170));
+        let below_override = make_addr(9311);
+        cm_override.record_remote_version(below_override, Some((0, 2, 169)));
+        assert!(
+            !cm_override.supports_anti_entropy_digests(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9312);
+        cm_override.record_remote_version(at_override, Some((0, 2, 170)));
+        assert!(
+            cm_override.supports_anti_entropy_digests(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn anti_entropy_digest_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::ANTI_ENTROPY_DIGEST_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "ANTI_ENTROPY_DIGEST_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and ANTI_ENTROPY_DIGEST_SHIPPED_IN is None. Set ANTI_ENTROPY_DIGEST_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "ANTI_ENTROPY_DIGEST_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     ANTI_ENTROPY_DIGEST_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "ANTI_ENTROPY_DIGEST_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anti_entropy_digest_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 167);
+        assert!(
+            crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "ANTI_ENTROPY_DIGEST_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::ANTI_ENTROPY_DIGEST_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_hash_before_stream_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9400)), 1, 10, false);
+
+        let unknown = make_addr(9401);
+        assert!(
+            !cm.supports_hash_before_stream(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9402);
+        cm.record_remote_version(pre_floor, Some((0, 2, 167)));
+        assert!(
+            !cm.supports_hash_before_stream(pre_floor),
+            "0.2.167 does not carry OfferState/OfferResponse and must fail closed"
+        );
+
+        let at_floor = make_addr(9403);
+        cm.record_remote_version(at_floor, Some(crate::node::HASH_BEFORE_STREAM_MIN_VERSION));
+        assert!(
+            cm.supports_hash_before_stream(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9404);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_hash_before_stream(newer),
+            "versions above floor must be accepted"
+        );
+
+        let mut cm_override = make_connection_manager(Some(make_addr(9410)), 1, 10, false);
+        cm_override.hash_before_stream_floor_override = Some((0, 2, 170));
+        let below_override = make_addr(9411);
+        cm_override.record_remote_version(below_override, Some((0, 2, 169)));
+        assert!(
+            !cm_override.supports_hash_before_stream(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9412);
+        cm_override.record_remote_version(at_override, Some((0, 2, 170)));
+        assert!(
+            cm_override.supports_hash_before_stream(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn hash_before_stream_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::HASH_BEFORE_STREAM_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::HASH_BEFORE_STREAM_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "HASH_BEFORE_STREAM_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and HASH_BEFORE_STREAM_SHIPPED_IN is None. Set HASH_BEFORE_STREAM_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "HASH_BEFORE_STREAM_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     HASH_BEFORE_STREAM_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "HASH_BEFORE_STREAM_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hash_before_stream_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 167);
+        assert!(
+            crate::node::HASH_BEFORE_STREAM_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "HASH_BEFORE_STREAM_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::HASH_BEFORE_STREAM_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_code_hash_first_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9410)), 1, 10, false);
+        let unknown = make_addr(9411);
+        let pre_floor = make_addr(9412);
+        let at_floor = make_addr(9413);
+        let newer = make_addr(9414);
+
+        assert!(
+            !cm.supports_code_hash_first(unknown),
+            "unknown version must fail closed"
+        );
+        let floor = crate::node::CODE_HASH_FIRST_MIN_VERSION;
+        cm.record_remote_version(pre_floor, Some((floor.0, floor.1, floor.2 - 1)));
+        assert!(
+            !cm.supports_code_hash_first(pre_floor),
+            "pre-floor peer must stay on legacy full-contract variants"
+        );
+        cm.record_remote_version(at_floor, Some(floor));
+        assert!(
+            cm.supports_code_hash_first(at_floor),
+            "peer at floor must be eligible for code-hash-first"
+        );
+        cm.record_remote_version(newer, Some((floor.0, floor.1, floor.2 + 1)));
+        assert!(
+            cm.supports_code_hash_first(newer),
+            "peer above floor must be eligible for code-hash-first"
+        );
+
+        let mut cm_override = make_connection_manager(Some(make_addr(9415)), 1, 10, false);
+        cm_override.code_hash_first_floor_override = Some((0, 0, 0));
+        cm_override.record_remote_version(pre_floor, Some((0, 2, 168)));
+        assert!(
+            cm_override.supports_code_hash_first(pre_floor),
+            "override must allow tests to enable code-hash-first before Cargo.toml reaches the floor"
+        );
+    }
+
+    #[test]
+    fn code_hash_first_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let mut parts = env!("CARGO_PKG_VERSION").split('.');
+            let major: u8 = parts.next().unwrap().parse().expect("major");
+            let minor: u8 = parts.next().unwrap().parse().expect("minor");
+            let patch: u16 = parts
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::CODE_HASH_FIRST_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::CODE_HASH_FIRST_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "CODE_HASH_FIRST_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and CODE_HASH_FIRST_SHIPPED_IN is None. Set CODE_HASH_FIRST_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "CODE_HASH_FIRST_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     CODE_HASH_FIRST_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "CODE_HASH_FIRST_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn code_hash_first_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 169);
+        assert!(
+            crate::node::CODE_HASH_FIRST_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "CODE_HASH_FIRST_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::CODE_HASH_FIRST_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_plumtree_gate_discriminates_by_version() {
+        let cm = make_connection_manager(Some(make_addr(9420)), 1, 10, false);
+
+        let unknown = make_addr(9421);
+        assert!(
+            !cm.supports_plumtree(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9422);
+        cm.record_remote_version(pre_floor, Some((0, 2, 169)));
+        assert!(
+            !cm.supports_plumtree(pre_floor),
+            "0.2.169 does not carry BroadcastPrune/BroadcastGraft and must fail closed"
+        );
+
+        let at_floor = make_addr(9423);
+        cm.record_remote_version(at_floor, Some(crate::node::PLUMTREE_MIN_VERSION));
+        assert!(
+            cm.supports_plumtree(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9424);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_plumtree(newer),
+            "versions above floor must be accepted"
+        );
+
+        let floor = crate::node::PLUMTREE_MIN_VERSION;
+        let override_floor = (floor.0, floor.1, floor.2 + 1);
+        let mut cm_override = make_connection_manager(Some(make_addr(9430)), 1, 10, false);
+        cm_override.plumtree_floor_override = Some(override_floor);
+        let below_override = make_addr(9431);
+        cm_override.record_remote_version(below_override, Some(floor));
+        assert!(
+            !cm_override.supports_plumtree(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9432);
+        cm_override.record_remote_version(at_override, Some(override_floor));
+        assert!(
+            cm_override.supports_plumtree(at_override),
+            "version at floor override must be accepted"
+        );
+
+        // Even if plumtree_floor_override is lowered, supports_plumtree must still
+        // require supports_hash_before_stream so lazy OfferState is never sent to
+        // a peer that cannot decode OfferState.
+        let mut cm_low_override = make_connection_manager(Some(make_addr(9435)), 1, 10, false);
+        cm_low_override.plumtree_floor_override = Some((0, 2, 165));
+        let pre_offer = make_addr(9436);
+        cm_low_override.record_remote_version(pre_offer, Some((0, 2, 167)));
+        assert!(
+            !cm_low_override.supports_plumtree(pre_offer),
+            "peer below HASH_BEFORE_STREAM_MIN_VERSION must fail closed even with low plumtree override"
+        );
+    }
+
+    #[test]
+    fn plumtree_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::PLUMTREE_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::PLUMTREE_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "PLUMTREE_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and PLUMTREE_SHIPPED_IN is None. Set PLUMTREE_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "PLUMTREE_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     PLUMTREE_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "PLUMTREE_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plumtree_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 169);
+        assert!(
+            crate::node::PLUMTREE_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "PLUMTREE_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::PLUMTREE_MIN_VERSION,
+        );
+    }
+
+    #[test]
+    fn supports_stream_delta_is_fail_closed_and_respects_floor_override() {
+        let cm = make_connection_manager(Some(make_addr(9440)), 1, 10, false);
+
+        let unknown = make_addr(9441);
+        assert!(
+            !cm.supports_stream_delta(unknown),
+            "unknown peer version must fail closed"
+        );
+
+        let pre_floor = make_addr(9442);
+        cm.record_remote_version(pre_floor, Some((0, 2, 170)));
+        assert!(
+            !cm.supports_stream_delta(pre_floor),
+            "0.2.170 does not carry BroadcastToDeltaStreaming and must fail closed"
+        );
+
+        let at_floor = make_addr(9443);
+        cm.record_remote_version(at_floor, Some(crate::node::STREAM_DELTA_MIN_VERSION));
+        assert!(
+            cm.supports_stream_delta(at_floor),
+            "floor release must be accepted"
+        );
+
+        let newer = make_addr(9444);
+        cm.record_remote_version(newer, Some((0, 3, 0)));
+        assert!(
+            cm.supports_stream_delta(newer),
+            "versions above floor must be accepted"
+        );
+
+        let floor = crate::node::STREAM_DELTA_MIN_VERSION;
+        let override_floor = (floor.0, floor.1, floor.2 + 1);
+        let mut cm_override = make_connection_manager(Some(make_addr(9450)), 1, 10, false);
+        cm_override.stream_delta_floor_override = Some(override_floor);
+        let below_override = make_addr(9451);
+        cm_override.record_remote_version(below_override, Some(floor));
+        assert!(
+            !cm_override.supports_stream_delta(below_override),
+            "version below floor override must fail closed"
+        );
+        let at_override = make_addr(9452);
+        cm_override.record_remote_version(at_override, Some(override_floor));
+        assert!(
+            cm_override.supports_stream_delta(at_override),
+            "version at floor override must be accepted"
+        );
+    }
+
+    #[test]
+    fn stream_delta_floor_tracks_the_shipping_release() {
+        fn crate_version() -> (u8, u8, u16) {
+            let v = env!("CARGO_PKG_VERSION");
+            let mut it = v.split('.');
+            let major = it.next().unwrap().parse().expect("major");
+            let minor = it.next().unwrap().parse().expect("minor");
+            let patch = it
+                .next()
+                .unwrap()
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .parse()
+                .expect("patch");
+            (major, minor, patch)
+        }
+
+        let floor = crate::node::STREAM_DELTA_MIN_VERSION;
+        let current = crate_version();
+
+        match crate::node::STREAM_DELTA_SHIPPED_IN {
+            None => assert!(
+                floor > current,
+                "STREAM_DELTA_MIN_VERSION is {floor:?} but crate is at {current:?} \
+                 and STREAM_DELTA_SHIPPED_IN is None. Set STREAM_DELTA_SHIPPED_IN \
+                 = Some({floor:?}) if shipping in this release, or raise the floor."
+            ),
+            Some(shipped) => {
+                assert_eq!(
+                    shipped, floor,
+                    "STREAM_DELTA_SHIPPED_IN ({shipped:?}) must EQUAL \
+                     STREAM_DELTA_MIN_VERSION ({floor:?})"
+                );
+                let next = (current.0, current.1, current.2 + 1);
+                assert!(
+                    shipped <= next,
+                    "STREAM_DELTA_SHIPPED_IN {shipped:?} is beyond the next release {next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_delta_floor_stays_above_every_release_without_the_variants() {
+        const LAST_RELEASE_WITHOUT_VARIANTS: (u8, u8, u16) = (0, 2, 170);
+        assert!(
+            crate::node::STREAM_DELTA_MIN_VERSION > LAST_RELEASE_WITHOUT_VARIANTS,
+            "STREAM_DELTA_MIN_VERSION ({:?}) must stay strictly above {LAST_RELEASE_WITHOUT_VARIANTS:?}",
+            crate::node::STREAM_DELTA_MIN_VERSION,
+        );
+    }
+
     /// Companion to the marker guard: the floor must never drop to or below a
     /// release known NOT to carry the variants.
     ///
@@ -3903,6 +5654,29 @@ mod tests {
         assert!(!cm.is_transient(make_addr(8001)));
     }
 
+    /// An entry an open connection holds keeps its budget slot past the TTL
+    /// until it is dropped; an entry nothing holds still expires beside it.
+    #[test]
+    fn test_cleanup_expired_transients_spares_held() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, true);
+        assert!(cm.try_register_transient(make_addr(8001), None));
+        assert!(cm.try_register_transient(make_addr(8002), None));
+        cm.hold_transient(make_addr(8001));
+        // Holding an address that is not tracked registers nothing.
+        cm.hold_transient(make_addr(8003));
+        assert_eq!(cm.transient_count(), 2);
+        age_transient(&cm, make_addr(8001), Duration::from_secs(61));
+        age_transient(&cm, make_addr(8002), Duration::from_secs(61));
+        assert_eq!(cm.cleanup_expired_transients(), 1);
+        assert_eq!(cm.transient_count(), 1);
+        assert!(cm.is_transient(make_addr(8001)));
+        // Registering the address again keeps the hold.
+        assert!(cm.try_register_transient(make_addr(8001), None));
+        assert_eq!(cm.cleanup_expired_transients(), 0);
+        assert!(cm.drop_transient(make_addr(8001)).is_some());
+        assert_eq!(cm.transient_count(), 0);
+    }
+
     // ============ Basic ConnectionManager tests ============
 
     #[test]
@@ -3920,6 +5694,33 @@ mod tests {
     fn test_connection_manager_gateway_mode() {
         let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, true);
         assert!(cm.is_gateway());
+    }
+
+    #[tokio::test]
+    async fn connection_manager_default_max_connections_splits_peer_and_gateway() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("cm-default-max-conns-split".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let cfg = config_args.build().await.expect("build Config");
+        let mut peer_nc = crate::node::NodeConfig::new(cfg.clone())
+            .await
+            .expect("build peer NodeConfig");
+        peer_nc.max_number_conn = None;
+        peer_nc.is_gateway = false;
+        let peer_cm = ConnectionManager::new(&peer_nc);
+        assert_eq!(peer_cm.max_connections, Ring::DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(peer_cm.max_connections, 64);
+
+        let mut gw_nc = crate::node::NodeConfig::new(cfg)
+            .await
+            .expect("build gateway NodeConfig");
+        gw_nc.max_number_conn = None;
+        gw_nc.is_gateway = true;
+        let gw_cm = ConnectionManager::new(&gw_nc);
+        assert_eq!(gw_cm.max_connections, Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS);
+        assert_eq!(gw_cm.max_connections, 200);
     }
 
     /// Test that should_accept rejects connections from own address
@@ -4145,6 +5946,37 @@ mod tests {
         // `_nn_guard` restores the production default (flag ON, floor RE-ARMED) on
         // drop — even on panic — so this test's `set_nn_lattice_enabled(false)`
         // cannot leak to a later same-thread test.
+    }
+
+    /// `should_accept` must name the candidate to the evaluator. With a
+    /// constant (or no) address every candidate would share one entry, and
+    /// the window would stop rate-limiting arrivals; with no identity at all,
+    /// a candidate's retry competes with its own earlier score and is refused
+    /// for as long as it keeps retrying (the stranded-holder simulation).
+    #[test]
+    fn should_accept_names_the_candidate_to_the_evaluator() {
+        let source = include_str!("connection_manager.rs");
+        let production = &source[..source
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("the test module")];
+        let start = production
+            .find("pub fn should_accept(&self, location: Location, addr: SocketAddr)")
+            .expect("should_accept");
+        let end = start
+            + production[start..]
+                .find("\n    }\n")
+                .expect("the end of should_accept");
+        let code: String = production[start..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split_whitespace()
+            .collect();
+        assert!(
+            code.contains(".evaluate_new_connection_with_score(addr,score,"),
+            "should_accept passes the candidate's address to the evaluator"
+        );
     }
 
     #[test]
@@ -4885,9 +6717,10 @@ mod tests {
     /// Source-scrape pin (B1 regression guard, extended for #5827): EACH
     /// connection-lifecycle cap gate must refuse at the cap through the shared
     /// `refuses_connection_at_cap`, which carries the lattice exemption. The
-    /// gates are the transient-promotion gate and the outbound pre-flight check
-    /// in `handle_connect_peer`, and the promotion gate in
-    /// `handle_successful_connection`. Without the exemption a lattice edge is
+    /// gates are the transient-promotion gate in `promote_existing_connection`
+    /// (which `handle_connect_peer` calls for an existing connection), the
+    /// outbound pre-flight check in `handle_connect_peer`, and the promotion
+    /// gate in `handle_successful_connection`. Without the exemption a lattice edge is
     /// silently dropped at the cap on the real CONNECT path and mechanism 3's
     /// at-capacity displacement is inert: the exact defect the external review
     /// caught for the promotion gates (the over-max unit test passed only
@@ -4967,13 +6800,20 @@ mod tests {
 
         const CALL: &str = "connection_manager.refuses_connection_at_cap(loc)";
         let connect_peer = fn_body(LIFECYCLE_SRC, "async fn handle_connect_peer(");
+        let promote = fn_body(LIFECYCLE_SRC, "async fn promote_existing_connection(");
         let successful = fn_body(LIFECYCLE_SRC, "async fn handle_successful_connection(");
+        assert!(
+            // Without `self`: rustfmt may break the call before the dot.
+            code_calls(connect_peer, ".promote_existing_connection(peer_addr"),
+            "handle_connect_peer must promote an existing connection through \
+             promote_existing_connection, which holds the transient-promotion gate"
+        );
         let gates = [
             (
-                "handle_connect_peer transient-promotion gate",
+                "promote_existing_connection transient-promotion gate",
                 region(
-                    connect_peer,
-                    "connection_manager.drop_transient(peer_addr)",
+                    promote,
+                    "connection_manager.transient_entry(peer_addr)",
                     "connect_peer: rejecting transient promotion to enforce cap",
                 ),
             ),
@@ -5182,7 +7022,7 @@ mod tests {
         // tests concurrent). See `TEST_GLOBAL_STATE_LOCK` rustdoc.
         let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
             .lock()
-            .expect("TEST_GLOBAL_STATE_LOCK poisoned by an earlier test panic");
+            .unwrap_or_else(|p| p.into_inner());
         let cm = make_connection_manager(None, 1, 10, false);
 
         let addr = make_addr(8000);
@@ -5264,7 +7104,7 @@ mod tests {
         // even if another test already initialized the global.
         let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
             .lock()
-            .expect("TEST_GLOBAL_STATE_LOCK poisoned by an earlier test panic");
+            .unwrap_or_else(|p| p.into_inner());
         crate::node::network_status::init(0, HashSet::new(), "test".to_string());
 
         // Use a single ConnectionManager across all rounds: the bug is a
@@ -5332,6 +7172,37 @@ mod tests {
         }
     }
 
+    /// Every production write of `own_addr` must also update the telemetry
+    /// address cell, or telemetry from that node keeps the old (listener)
+    /// address in its peer id. Covers all three writers: `try_set_own_addr`
+    /// (first learn), `set_own_addr` (explicit change) and
+    /// `apply_observed_address` (the path a peer normally learns its address
+    /// on). Dropping the cell write from any one of them fails this test.
+    #[test]
+    fn every_own_addr_write_updates_the_telemetry_cell() {
+        let first: SocketAddr = "203.0.113.7:41000".parse().unwrap();
+        let changed: SocketAddr = "198.51.100.9:42000".parse().unwrap();
+        let observed: SocketAddr = "192.0.2.33:43000".parse().unwrap();
+
+        let cm = make_connection_manager(None, 1, 10, false);
+        assert_eq!(*cm.telemetry_learned_addr.read(), None);
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(first);
+            assert_eq!(*cm.telemetry_learned_addr.read(), Some(first));
+            // GLOBAL-ADDR-WRITE-OK: holds TEST_GLOBAL_STATE_LOCK (#4918).
+            cm.set_own_addr(changed);
+            assert_eq!(*cm.telemetry_learned_addr.read(), Some(changed));
+        }
+        assert!(matches!(
+            observe(&cm, observed),
+            ObservedAddrOutcome::Applied { .. }
+        ));
+        assert_eq!(*cm.telemetry_learned_addr.read(), Some(observed));
+    }
+
     /// Guard for #4918: tests that only need routing to know their address
     /// must NOT call the mirroring [`ConnectionManager::set_own_addr`], which
     /// writes the process-global `network_status::external_address` and races
@@ -5359,6 +7230,7 @@ mod tests {
         // Built at runtime so this file's own source does not contain the
         // literal being searched for (which would match the guard itself).
         let bare = format!(".set_own_addr{}", "(");
+        let bare_observed = format!(".apply_observed_address{}", "(");
         // An annotation on the call line, or anywhere in the comment block
         // immediately above it, marks a write to the process-global mirror as
         // deliberate and justified. The whole block is searched so a
@@ -5366,7 +7238,7 @@ mod tests {
         // naturally.
         const MARKER: &str = "GLOBAL-ADDR-WRITE-OK";
 
-        fn visit(dir: &Path, out: &mut Vec<(String, usize, String)>, bare: &str) {
+        fn visit(dir: &Path, out: &mut Vec<(String, usize, String)>, bare: &[&str]) {
             let entries = std::fs::read_dir(dir).expect("read crate source dir");
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -5376,7 +7248,7 @@ mod tests {
                     let src = std::fs::read_to_string(&path).expect("read source file");
                     let lines: Vec<&str> = src.lines().collect();
                     for (i, line) in lines.iter().enumerate() {
-                        if !line.contains(bare) {
+                        if !bare.iter().any(|b| line.contains(b)) {
                             continue;
                         }
                         // Walk back over the contiguous comment block directly
@@ -5403,7 +7275,7 @@ mod tests {
 
         let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut unannotated = Vec::new();
-        visit(&src_root, &mut unannotated, &bare);
+        visit(&src_root, &mut unannotated, &[&bare, &bare_observed]);
 
         assert!(
             unannotated.is_empty(),
@@ -5432,119 +7304,6 @@ mod tests {
                  (see #4918)"
             );
         }
-    }
-
-    // ============ update_peer_identity tests ============
-
-    #[test]
-    fn test_update_peer_identity() {
-        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
-        let keypair = TransportKeypair::new();
-        let new_keypair = TransportKeypair::new();
-
-        let old_addr = make_addr(8001);
-        let new_addr = make_addr(8002);
-        let loc = Location::new(0.5);
-
-        // Add initial connection
-        cm.add_connection(loc, old_addr, keypair.public().clone(), false);
-        assert_eq!(cm.connection_count(), 1);
-
-        // Update peer identity
-        let updated = cm.update_peer_identity(old_addr, new_addr, new_keypair.public().clone());
-        assert!(updated);
-        assert_eq!(cm.connection_count(), 1);
-
-        // Old address should no longer be connected
-        let connections = cm.get_connections_by_location();
-        let conns = connections.get(&loc).unwrap();
-        assert_eq!(conns[0].location.socket_addr(), Some(new_addr));
-    }
-
-    #[test]
-    fn test_update_peer_identity_same_addr() {
-        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
-        let keypair = TransportKeypair::new();
-
-        let addr = make_addr(8001);
-        let loc = Location::new(0.5);
-
-        cm.add_connection(loc, addr, keypair.public().clone(), false);
-
-        // Same address should return false
-        let updated = cm.update_peer_identity(addr, addr, keypair.public().clone());
-        assert!(!updated);
-    }
-
-    #[test]
-    fn test_update_peer_identity_nonexistent() {
-        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
-        let keypair = TransportKeypair::new();
-
-        let old_addr = make_addr(9999);
-        let new_addr = make_addr(9998);
-
-        let updated = cm.update_peer_identity(old_addr, new_addr, keypair.public().clone());
-        assert!(!updated);
-    }
-
-    #[test]
-    fn test_update_peer_identity_migrates_health_and_connected_since() {
-        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
-        let keypair = TransportKeypair::new();
-        let new_keypair = TransportKeypair::new();
-
-        let old_addr = make_addr(8001);
-        let new_addr = make_addr(8002);
-        let loc = Location::new(0.5);
-
-        // Add connection (this sets connected_since and init_peer)
-        cm.add_connection(loc, old_addr, keypair.public().clone(), false);
-
-        // Record some health events on old address
-        cm.peer_health.lock().record_success(old_addr);
-        cm.peer_health.lock().record_failure(old_addr);
-        cm.peer_health.lock().record_success(old_addr);
-
-        // Verify old address has data
-        assert!(cm.connected_since.read().contains_key(&old_addr));
-        assert_eq!(
-            cm.peer_health
-                .lock()
-                .stats
-                .get(&old_addr)
-                .unwrap()
-                .successes,
-            2
-        );
-        assert_eq!(
-            cm.peer_health.lock().stats.get(&old_addr).unwrap().failures,
-            1
-        );
-
-        // Update identity
-        let updated = cm.update_peer_identity(old_addr, new_addr, new_keypair.public().clone());
-        assert!(updated);
-
-        // Old address should have no data
-        assert!(!cm.connected_since.read().contains_key(&old_addr));
-        assert!(!cm.peer_health.lock().stats.contains_key(&old_addr));
-
-        // New address should have migrated data
-        assert!(cm.connected_since.read().contains_key(&new_addr));
-        assert_eq!(
-            cm.peer_health
-                .lock()
-                .stats
-                .get(&new_addr)
-                .unwrap()
-                .successes,
-            2
-        );
-        assert_eq!(
-            cm.peer_health.lock().stats.get(&new_addr).unwrap().failures,
-            1
-        );
     }
 
     // ============ routing tests ============
@@ -5639,10 +7398,10 @@ mod tests {
     //
     // The fix involves multiple defense layers:
     // 1. should_accept() rejects connection attempts from own address
-    // 2. add_connection() has a debug_assert to catch violations in development
+    // 2. add_connection() refuses own_addr cleanly in both debug and release builds
     // 3. routing_candidates() filters out the requester to prevent echo routing
 
-    /// Test that add_connection rejects own address (debug mode only)
+    /// Test that add_connection rejects own address cleanly in all builds
     ///
     /// **Bug scenario prevented (#1806, #1781, #1827):**
     /// A node could accidentally add itself to its own connection list, typically
@@ -5650,25 +7409,21 @@ mod tests {
     /// This caused infinite routing loops where a node would route to itself,
     /// then route again to itself, consuming CPU and blocking real operations.
     ///
-    /// **Why debug-only is acceptable:**
-    /// This test verifies a debug_assert that catches programming errors during
-    /// development. In release builds, the should_accept() check (which IS tested
-    /// in release mode) provides the primary defense. The debug_assert is a
-    /// secondary safety net for catching bugs that bypass should_accept().
-    ///
-    /// **Note:** The should_accept() guard is tested in `rejects_self_connection`
-    /// which runs in both debug and release modes.
+    /// `add_connection` rejects a connection matching `own_addr` cleanly in
+    /// both debug and release builds (returning `false` without panicking or
+    /// inserting a ring entry).
     #[test]
-    #[should_panic(expected = "assertion failed")]
-    #[cfg(debug_assertions)]
     fn test_add_connection_rejects_own_address() {
         let own_addr = make_addr(8000);
         let cm = make_connection_manager(Some(own_addr), 1, 10, false);
         let keypair = TransportKeypair::new();
         let own_loc = Location::new(0.5);
 
-        // This should panic in debug mode due to the debug_assert
-        cm.add_connection(own_loc, own_addr, keypair.public().clone(), false);
+        assert!(
+            !cm.add_connection(own_loc, own_addr, keypair.public().clone(), false),
+            "add_connection must refuse own_addr cleanly"
+        );
+        assert_eq!(cm.connection_count(), 0);
     }
 
     /// Test that routing_candidates() respects requester parameter

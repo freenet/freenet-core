@@ -38,10 +38,11 @@ use crate::{
 
 pub(super) mod init_tracker;
 pub(super) mod mock_runtime;
-pub(super) mod mock_wasm_runtime;
+pub(crate) mod mock_wasm_runtime;
 #[cfg(test)]
 mod pool_tests;
 pub(super) mod runtime;
+pub(crate) use runtime::MAX_RELATED_CONTRACTS_PER_REQUEST;
 
 /// Notification sent when a subscribed contract's state changes.
 ///
@@ -706,6 +707,32 @@ impl ExecutorError {
         }
     }
 
+    /// Returns true if this error is the typed `MissingRelated` request error:
+    /// related contract state the operation needs is not available here.
+    pub fn is_missing_related(&self) -> bool {
+        matches!(
+            &self.inner,
+            Either::Left(req)
+                if matches!(
+                    req.as_ref(),
+                    RequestError::ContractError(StdContractError::MissingRelated { .. })
+                )
+        )
+    }
+
+    /// The id named by a typed `MissingRelated` request error, if this is one.
+    pub(crate) fn missing_related_id(&self) -> Option<ContractInstanceId> {
+        let Either::Left(req) = &self.inner else {
+            return None;
+        };
+        if let RequestError::ContractError(StdContractError::MissingRelated { key }) = req.as_ref()
+        {
+            Some(*key)
+        } else {
+            None
+        }
+    }
+
     /// Returns true if this error is the typed [`ExportTooLarge`] marker (a
     /// hosted-mode export rejected for exceeding the per-user export bound).
     /// The hosted-export HTTP handler gates a 413 response on this. See #4381 P5.
@@ -1009,6 +1036,15 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// Returns None if the contract is not known to this node.
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey>;
 
+    /// Look up verified WASM bytes directly by `CodeHash` across any stored
+    /// contract instance (#5707).
+    fn fetch_code_by_hash(
+        &self,
+        _code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        None
+    }
+
     fn fetch_contract(
         &mut self,
         key: ContractKey,
@@ -1220,9 +1256,10 @@ pub(crate) trait ContractExecutor: Send + 'static {
     }
 
     /// Import delegate secrets from an encrypted `bundle` into the node's secrets
-    /// store at `target_scope`, LIVE (#4592). Runs ON the contract loop
-    /// (serialized with delegate `store_secret`) — DELIBERATELY not off-loop like
-    /// the export, because the import WRITES and the store write path assumes
+    /// store at `target_scope`, LIVE (#4592). Awaited on the contract loop and
+    /// serialized with delegate `store_secret` (the pool runs it under the
+    /// delegate executor's lock), DELIBERATELY not off-loop like the export,
+    /// because the import WRITES and the store write path assumes
     /// node-wide write serialization (see `RuntimePool::import_secrets` and the
     /// `ImportSecrets` arm in `contract.rs`).
     ///
@@ -1330,6 +1367,14 @@ pub(crate) trait ContractExecutor: Send + 'static {
         None
     }
 
+    /// The runner every delegate `process()` of this executor goes through,
+    /// shared with the delegate lane (`contract::delegate_lane`). `None`
+    /// keeps every delegate run on the contract loop, as before the lane
+    /// existed; mock executors answer `None` unless a test opts in.
+    fn delegate_runner(&self) -> Option<Arc<dyn crate::contract::delegate_lane::DelegateRunner>> {
+        None
+    }
+
     /// The raw WASM of a delegate this node stores, if it has it. Used at
     /// start-up to re-read manifests (`refresh_capability_manifests`); `None`
     /// for executors without a delegate store.
@@ -1374,6 +1419,76 @@ pub(crate) trait ContractExecutor: Send + 'static {
 /// Entries are removed on subsequent successful updates, allowing future recovery
 /// if corruption happens again later.
 pub(crate) type CorruptedStateRecoveryGuard = Arc<std::sync::Mutex<HashSet<ContractKey>>>;
+
+/// Records, per contract key, the hash of the stored state that this process
+/// has already checked with the contract's own `validate_state`, or that came
+/// out of an update the contract vouches for.
+///
+/// A contract that exports `__frnt__update_validates` has its stored state
+/// reused as a starting point without re-validating every incoming state and
+/// every result. That is only done for a stored state recorded here, so the
+/// stored state is validated at most once per (key, stored-state hash) instead
+/// of on every update. A changed stored state has a different hash and is
+/// verified again.
+///
+/// Bounded by entry count; each value is a fixed 32-byte hash, so the count is
+/// also a memory bound.
+pub(crate) struct StoredStateVerified {
+    verified: HashMap<ContractKey, [u8; 32]>,
+    capacity: usize,
+}
+
+impl Default for StoredStateVerified {
+    fn default() -> Self {
+        Self {
+            verified: HashMap::new(),
+            capacity: Self::MAX_ENTRIES,
+        }
+    }
+}
+
+impl StoredStateVerified {
+    /// Upper bound on the number of keys tracked.
+    pub(crate) const MAX_ENTRIES: usize = 8192;
+
+    pub(crate) fn is_verified(&self, key: &ContractKey, state_hash: &[u8; 32]) -> bool {
+        self.verified.get(key) == Some(state_hash)
+    }
+
+    pub(crate) fn record(&mut self, key: ContractKey, state_hash: [u8; 32]) {
+        if !self.verified.contains_key(&key) && self.verified.len() >= self.capacity {
+            if let Some(victim) = self.verified.keys().next().copied() {
+                self.verified.remove(&victim);
+            }
+        }
+        self.verified.insert(key, state_hash);
+    }
+
+    /// Forget `key`. Called when the stored state is replaced by a path that
+    /// did not go through an update the contract vouches for.
+    pub(crate) fn invalidate(&mut self, key: &ContractKey) {
+        self.verified.remove(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.verified.len()
+    }
+
+    /// A record that holds at most `capacity` keys, so tests can reach the
+    /// eviction branch without recording [`Self::MAX_ENTRIES`] keys.
+    #[cfg(test)]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            verified: HashMap::new(),
+            capacity,
+        }
+    }
+}
+
+/// Shared by every executor of a pool, so a stored state is verified once per
+/// process rather than once per executor.
+pub(crate) type SharedStoredStateVerified = Arc<std::sync::Mutex<StoredStateVerified>>;
 
 // Type alias for shared notification storage (used by RuntimePool).
 // Uses DashMap for fine-grained per-key locking instead of a global RwLock.
@@ -1767,8 +1882,11 @@ pub(crate) fn declared_cache_ceiling_terms(
     let summary = summary_budget_for(memory_limit, pool_size);
     let delta = delta_budget_for(memory_limit, pool_size);
     // One wasmtime Store per executor, each holding retired-instance bytes up
-    // to its arena budget between refreshes.
+    // to its arena budget between refreshes. The node's ONE delegate executor
+    // (`runtime::pool::PooledDelegateRunner`), outside the pool, has its own
+    // Store with a fixed budget, summed below as a node-wide term.
     let arena = crate::wasm_runtime::engine::store_arena_budget_for(memory_limit, pool_size);
+    let delegate_arena = crate::wasm_runtime::DELEGATE_STORE_ARENA_BYTES;
 
     // NODE-WIDE — one of each, shared by every executor.
     let contract_modules = crate::wasm_runtime::budget_for_ram(memory_limit);
@@ -1803,10 +1921,13 @@ pub(crate) fn declared_cache_ceiling_terms(
     let quic_ingress = crate::transport::demux::QUIC_INGRESS_QUEUE_BYTES;
     // quinn's buffer for pending QUIC connection attempts (#5940): one
     // endpoint per node, and fixed. Summed whatever `transport-quic` says, as
-    // the ingress queue is. The QUIC flow-control windows and quinn's
-    // per-connection state are NOT summed, so this aggregate does not
-    // account a node's QUIC connections; see `NOT_SUMMED` and
-    // `quic::config::connection_window_bytes`.
+    // the ingress queue is. A node's QUIC connections (their flow-control
+    // windows and quinn's per-connection state) are NOT in this cache sum:
+    // they are the transport share, `quic::config::quic_memory_ceiling`
+    // (the buffer budget plus, at the QUIC connection cap, the fixed charge
+    // and the floor grant per connection), which
+    // `declared_caches_plus_hosting_budget_leave_room_for_the_runtime` adds
+    // to the caches and the hosting budget. See `NOT_SUMMED`.
     let quic_incoming = crate::transport::quic::config::INCOMING_BUFFER_TOTAL_BYTES as usize;
     // The delegate context cache (`ctx.write()` bytes). One per node, shared
     // by every executor, so NOT multiplied by the pool.
@@ -1827,6 +1948,7 @@ pub(crate) fn declared_cache_ceiling_terms(
         ("summary_budget_for", pool_size * summary),
         ("delta_budget_for", pool_size * delta),
         ("store_arena_budget_for", pool_size * arena),
+        ("DELEGATE_STORE_ARENA_BYTES", delegate_arena),
         ("budget_for_ram", contract_modules),
         // Labelled by the DIVISOR because the delegate module cache has no
         // budget function of its own: it is a fraction of the contract module
@@ -1932,6 +2054,13 @@ pub struct Executor<R = Runtime, S: StateStorage = Storage> {
     /// Shared guard for corrupted-state recovery, preventing infinite recovery loops.
     /// See [`CorruptedStateRecoveryGuard`] for details.
     pub(crate) recovery_guard: CorruptedStateRecoveryGuard,
+    /// Stored states already verified for contracts that opt in to
+    /// `__frnt__update_validates`. See [`StoredStateVerified`].
+    pub(crate) stored_state_verified: SharedStoredStateVerified,
+    /// Test hook: replace the stored state with these bytes right after the
+    /// one-time check, to model a write between the check and the merge.
+    #[cfg(test)]
+    pub(crate) test_replace_stored_after_gate: Option<Vec<u8>>,
 
     /// Cache of contract summaries keyed by ContractKey, storing (state_hash, summary).
     /// Avoids redundant WASM instantiations during the 5-minute interest heartbeat
@@ -2016,6 +2145,9 @@ where
             shared_summaries: None,
             shared_client_counts: None,
             recovery_guard: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            stored_state_verified: Arc::new(std::sync::Mutex::new(StoredStateVerified::default())),
+            #[cfg(test)]
+            test_replace_stored_after_gate: None,
             summary_cache,
             delta_cache,
             delegate_notification_tx: None,
@@ -2053,6 +2185,35 @@ where
         self.recovery_guard = guard;
     }
 
+    /// Test hook: applies [`Self::test_replace_stored_after_gate`], if set.
+    #[cfg(test)]
+    pub(crate) async fn apply_test_replace_after_gate(
+        &mut self,
+        key: &ContractKey,
+    ) -> Result<(), ExecutorError> {
+        if let Some(bytes) = self.test_replace_stored_after_gate.take() {
+            self.state_store
+                .update(key, WrappedState::new(bytes))
+                .await
+                .map_err(ExecutorError::other)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) async fn apply_test_replace_after_gate(
+        &mut self,
+        _key: &ContractKey,
+    ) -> Result<(), ExecutorError> {
+        Ok(())
+    }
+
+    /// Share the pool-wide record of verified stored states.
+    pub(crate) fn set_stored_state_verified(&mut self, shared: SharedStoredStateVerified) {
+        self.stored_state_verified = shared;
+    }
+
     /// Point this executor at the pool's shared summary and delta caches
     /// (#5795), replacing (and dropping) its private ones. Every executor of a
     /// pool, including replacements, must get the same pair, so a summary
@@ -2076,6 +2237,12 @@ where
     #[cfg(test)]
     pub(crate) fn delta_cache_handle(&self) -> &SharedDeltaCache {
         &self.delta_cache
+    }
+
+    /// The delegate notification sender, if one was installed (test introspection).
+    #[cfg(test)]
+    pub(crate) fn delegate_notification_tx_handle(&self) -> Option<&DelegateNotificationSender> {
+        self.delegate_notification_tx.as_ref()
     }
 
     /// Set the delegate notification sender for pool-based operation.
@@ -2143,6 +2310,7 @@ where
                     db.clone(),
                     shared.delegate_index,
                     shared.delegate_code,
+                    shared.clean_delegate_tmp_records,
                 )?,
             ),
             // Standalone / mock executors own their state.
@@ -2312,6 +2480,7 @@ mod tests {
             "delta_budget_for",
             "store_arena_budget_for",
             // node-wide
+            "DELEGATE_STORE_ARENA_BYTES",
             "budget_for_ram",
             "DELEGATE_MODULE_CACHE_BUDGET_DIVISOR",
             "SOURCE_CODE_CACHE_MAX_BYTES",
@@ -2361,23 +2530,37 @@ mod tests {
                 .map(|(_, bytes)| *bytes)
                 .unwrap_or_else(|| panic!("`{label}` must be a summed term"))
         };
-        for (label, per_executor) in [
-            ("summary_budget_for", summary_budget_for(ONE_GIB, POOL)),
-            ("delta_budget_for", delta_budget_for(ONE_GIB, POOL)),
+        // The delegate executor (`PooledDelegateRunner`) is outside the pool
+        // and has its own fixed arena, checked below.
+        for (label, per_executor, executors) in [
+            (
+                "summary_budget_for",
+                summary_budget_for(ONE_GIB, POOL),
+                POOL,
+            ),
+            ("delta_budget_for", delta_budget_for(ONE_GIB, POOL), POOL),
             (
                 "store_arena_budget_for",
                 crate::wasm_runtime::engine::store_arena_budget_for(ONE_GIB, POOL),
+                POOL,
             ),
         ] {
             assert_eq!(
                 value(&terms, label),
-                POOL * per_executor,
+                executors * per_executor,
                 "`{label}` is PER-EXECUTOR, so the aggregate must count \
-                 `pool_size` of them. Declaring one copy of a budget the node \
-                 commits {POOL} times is #5268's defect 3, and it hides memory \
-                 from the aggregate-safety checks"
+                 {executors} of them at pool size {POOL}. Declaring fewer copies \
+                 of a budget than the node commits is #5268's defect 3, and it \
+                 hides memory from the aggregate-safety checks"
             );
         }
+
+        assert_eq!(
+            value(&terms, "DELEGATE_STORE_ARENA_BYTES"),
+            crate::wasm_runtime::DELEGATE_STORE_ARENA_BYTES,
+            "the node's one delegate executor has its own Store, with a fixed \
+             arena budget outside the pool's; it must be counted once"
+        );
 
         // THE THREE TERMS NOTHING ELSE CHECKS. The non-zero check in the
         // sibling guard is a FLOOR, not a value: drop the `2 *` from
@@ -2501,6 +2684,45 @@ mod tests {
         );
     }
 
+    /// What follows `const ` in a module-scope constant declaration of any
+    /// visibility (`const`, `pub const`, `pub(crate)`, `pub(super)`,
+    /// `pub(in some::path)`), or `None` for any other line.
+    fn const_declaration(line: &str) -> Option<&str> {
+        let rest = match line.strip_prefix("pub") {
+            None => line,
+            Some(after) => match after.strip_prefix('(') {
+                Some(inner) => inner.split_once(')')?.1.strip_prefix(' ')?,
+                None => after.strip_prefix(' ')?,
+            },
+        };
+        rest.strip_prefix("const ")
+    }
+
+    #[test]
+    fn const_declaration_reads_every_visibility() {
+        for (line, want) in [
+            ("const A_BYTES: usize = 1;", Some("A_BYTES: usize = 1;")),
+            ("pub const A_BYTES: usize = 1;", Some("A_BYTES: usize = 1;")),
+            (
+                "pub(crate) const A_BYTES: usize = 1;",
+                Some("A_BYTES: usize = 1;"),
+            ),
+            (
+                "pub(super) const A_BYTES: usize = 1;",
+                Some("A_BYTES: usize = 1;"),
+            ),
+            (
+                "pub(in crate::transport) const A_BYTES: usize = 1;",
+                Some("A_BYTES: usize = 1;"),
+            ),
+            ("    const A_BYTES: usize = 1;", None),
+            ("pub fn a_bytes() -> usize {", None),
+            ("pub(crate) static A_BYTES: usize = 1;", None),
+        ] {
+            assert_eq!(const_declaration(line), want, "{line:?}");
+        }
+    }
+
     /// The other half of `declared_cache_ceiling_names_every_budget`, and the
     /// half that was missing: that one catches a summed budget being REMOVED;
     /// this one catches a new one being ADDED and not summed.
@@ -2592,6 +2814,18 @@ mod tests {
         const NOT_SUMMED: &[(&str, &str)] = &[
             // Clamps and fallbacks consumed INSIDE a summed budget function.
             // Summing them as well would double-count.
+            (
+                "ALLOWANCE_BYTES",
+                "rate limit on punch bytes sent per minute, not memory",
+            ),
+            (
+                "IP_ALLOWANCE_BYTES",
+                "rate limit on punch bytes sent per minute, not memory",
+            ),
+            (
+                "NODE_ALLOWANCE_BYTES",
+                "rate limit on punch bytes sent per minute, not memory",
+            ),
             ("SUMMARY_CACHE_MIN_BYTES", "clamp inside summary_budget_for"),
             ("SUMMARY_CACHE_MAX_BYTES", "clamp inside summary_budget_for"),
             (
@@ -2635,6 +2869,14 @@ mod tests {
                 "RAM fallback for interest_delta_budget_for",
             ),
             (
+                "PEER_INTEREST_HASH_CACHE_MAX_BYTES",
+                "digest-first Interests hash cache (#5157), flat 2 MiB ceiling at any host size (like VERDICT_CACHE_MAX_BYTES), so there is no host-size scaling to sum and LRU eviction fails safe to InterestsRequest",
+            ),
+            (
+                "BROADCAST_COALESCE_MAX_BYTES",
+                "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
+            ),
+            (
                 "MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES",
                 "clamp inside budget_for_ram",
             ),
@@ -2676,6 +2918,11 @@ mod tests {
                 "CGROUP_UNLIMITED_THRESHOLD_BYTES",
                 "sentinel for reading the cgroup limit, not a budget",
             ),
+            (
+                "contract_arena_envelope",
+                "consumed inside store_arena_budget_for (the RAM share less the \
+                 delegate executor's fixed arena), which is summed",
+            ),
             ("MAX_PARKED_BYTES", "clamp inside parked_budget_for"),
             ("MIN_PARKED_BYTES", "clamp inside parked_budget_for"),
             (
@@ -2687,6 +2934,102 @@ mod tests {
             // operation, so they are not memory the node holds resident.
             ("MAX_EVIDENCE_INPUT_BYTES", "per-request input limit"),
             ("MAX_IMPORT_BUNDLE_BYTES", "per-request import limit"),
+            (
+                "MAX_MODULE_BYTES",
+                "input size limit on WASM code offered for compilation, not retained \
+                 memory; the compiled result is held in the module caches, which are \
+                 budgeted",
+            ),
+            (
+                "MAX_FUNCTION_BODY_BYTES",
+                "input shape limit on one function in WASM code offered for compilation, \
+                 not retained memory",
+            ),
+            (
+                "MAX_DIAGNOSTIC_BYTES",
+                "length cut applied to a parser or compiler error text before it is kept \
+                 or logged; it bounds the entries of the compile-refusal cache, whose \
+                 total is the next two rows",
+            ),
+            (
+                "VERDICT_ENTRY_MAX_BYTES",
+                "largest entry of the compile-refusal cache (key, expiry, refusal, cut \
+                 text); with the entry capacity it gives the row below",
+            ),
+            (
+                "VERDICT_CACHE_MAX_BYTES",
+                "the compile-refusal cache at its entry capacity, under 2 MiB at any \
+                 host size (4,096 entries, each cut to a few hundred bytes), so there is \
+                 no host-size scaling to sum; pinned by \
+                 the_largest_entry_fits_the_byte_bound",
+            ),
+            (
+                "LEGACY_RECORD_BYTES",
+                "size of one record in the previous format of the compile-accepted file, \
+                 used to read it; not memory held",
+            ),
+            (
+                "DEFAULT_DATA_FLOOR_BYTES",
+                "memory limit given to a separate compile-check process, not node memory; the node-side figure is reserved from the service memory limit, less the node's current resident memory and the other reservations, by compile_worker::budget, which keeps the whole service under 90% of it",
+            ),
+            (
+                "DEFAULT_DATA_CEILING_BYTES",
+                "the most memory one compile-check process is given; see DEFAULT_DATA_FLOOR_BYTES",
+            ),
+            (
+                "usable",
+                "90% of the service memory limit: the share that the node and the compile-check processes together may reach (compile_worker::caps); the memory term for the compile-check processes, held by separate processes and not by node caches",
+            ),
+            (
+                "available",
+                "what a new compile-check reservation can still take: usable, less the node's resident memory and the reservations held (compile_worker::caps, enforced by compile_worker::budget); not a node cache budget",
+            ),
+            (
+                "MAX_REASON_BYTES",
+                "length cap on the reason text in one compile-check reply, not a memory budget",
+            ),
+            (
+                "MAX_REQUEST_WASM_BYTES",
+                "the node's module size limit applied to one compile-check request, not a memory budget",
+            ),
+            (
+                "MAX_RESPONSE_BYTES",
+                "largest compile-check reply frame, not a memory budget",
+            ),
+            (
+                "REQUEST_HEADER_BYTES",
+                "fixed size of a compile-check request header, not a memory budget",
+            ),
+            (
+                "STDERR_TAIL_BYTES",
+                "last bytes kept of a compile-check process's error output, per run",
+            ),
+            (
+                "MAX_PREFIX_BYTES",
+                "bytes skipped before a reply in test launchers only",
+            ),
+            (
+                "HEADER_BYTES",
+                "fixed size of the accepted-modules file header, not a memory budget",
+            ),
+            (
+                "RECORD_BYTES",
+                "fixed size of one accepted-modules file record, not a memory budget",
+            ),
+            (
+                "MAX_FILE_BYTES",
+                "largest accepted-modules file that is read (about 2 MiB), an on-disk bound",
+            ),
+            (
+                "MAX_HOP_REPLY_BYTES",
+                "size cap on one inter-delegate reply, held for one delegate \
+                 iteration (or charged to the park budget, which is summed, while \
+                 parked)",
+            ),
+            (
+                "MAX_GUEST_ERROR_TEXT_BYTES",
+                "length cap on one guest-supplied error or log string, not a memory budget",
+            ),
             // Inbound stream reassembly is bounded per peer (stream count,
             // bytes, eviction; one budget shared by a peer's UDP connection
             // and QUIC path), not by a node memory budget: an explicit
@@ -2727,6 +3070,14 @@ mod tests {
                 "PACED_TAKE_BYTES",
                 "egress-cap take per datagram (a rate charge), not memory",
             ),
+            (
+                "PUNCH_BUDGET_BYTES",
+                "native punch egress allowance per destination per minute (bytes sent), not memory",
+            ),
+            (
+                "NODE_PUNCH_BUDGET_BYTES",
+                "native punch egress allowance per node per minute (bytes sent), not memory",
+            ),
             ("BLOOM_BYTES", "fixed size of one bloom filter"),
             (
                 "CACHE_ENTRY_OVERHEAD_BYTES",
@@ -2735,6 +3086,55 @@ mod tests {
             (
                 "MAX_QUEUED_BYTES",
                 "conformance-capture harness, not a node budget",
+            ),
+            (
+                "MAX_BODY_BYTES",
+                "per-request body limit on the native app grant routes; a request body is \
+                 parsed and dropped, not retained",
+            ),
+            (
+                "MAX_CLIENT_NAME_BYTES",
+                "per-record length cap on a native app grant's display name, in a table \
+                 bounded at MAX_NATIVE_GRANTS (64) rows; not a cache budget",
+            ),
+            // Outbound GET responses in flight (`node::outbound_budget`). A
+            // node-wide bound on transfer memory, released as each stream
+            // ends, NOT a cache. A recorded exception, not summed here and
+            // not in `declared_caches_plus_hosting_budget_leave_room_for_the_runtime`
+            // either: it is transient send memory held only while a response
+            // is being sent, so the budget caps a worst case rather than
+            // adding to a committed total, and its floor, which keeps a
+            // multi-megabyte web app servable, does not fit the headroom of
+            // the smallest hosts those two tests cover. Same kind of
+            // exception as inbound reassembly (`MAX_STREAM_TOTAL_BYTES`
+            // below). The hosting budget is its own share of the memory limit
+            // and is not derived from this sum, so leaving this out does not
+            // enlarge it. The oversize slot sits outside the budget by design
+            // (`OVERSIZE_RESPONSE_MAX_BYTES`).
+            (
+                "outbound_payload_budget_for",
+                "node-wide bound on outbound GET responses in flight; transfer memory \
+                 released as streams end, not a cache (see comment)",
+            ),
+            (
+                "for_memory_limit",
+                "OutboundPayloadBudget constructor: outbound_payload_budget_for, see above",
+            ),
+            (
+                "OVERSIZE_RESPONSE_MAX_BYTES",
+                "size limit of the one oversize slot beside outbound_payload_budget_for, see above",
+            ),
+            (
+                "OUTBOUND_PAYLOAD_BUDGET_MIN_BYTES",
+                "clamp inside outbound_payload_budget_for",
+            ),
+            (
+                "OUTBOUND_PAYLOAD_BUDGET_MAX_BYTES",
+                "clamp inside outbound_payload_budget_for",
+            ),
+            (
+                "OUTBOUND_PAYLOAD_FALLBACK_TOTAL_RAM_BYTES",
+                "RAM fallback for outbound_payload_budget_for",
             ),
             // Functions.
             ("disk_budget_for", "DISK, not resident memory"),
@@ -2816,6 +3216,30 @@ mod tests {
                 "WEBAPP_CACHE_MAX_BYTES",
                 "unpacked-webapp cache under the XDG CACHE dir; on disk, and by its own \
                  doc outside the node's disk accounting too, so it is not resident memory",
+            ),
+            (
+                "MAX_UNPACKED_TOTAL_BYTES",
+                "per-archive limit on one web-app unpack, written to disk; not a standing cache",
+            ),
+            (
+                "MAX_UNPACKED_FILE_BYTES",
+                "per-file limit within one web-app unpack, written to disk; not a standing cache",
+            ),
+            (
+                "TAR_ENTRY_OVERHEAD_BYTES",
+                "per-entry allowance used to derive the web-app decompressed-stream cap",
+            ),
+            (
+                "MAX_DECOMPRESSED_STREAM_BYTES",
+                "per-unpack cap on a streaming decoder, transient and freed when the unpack ends",
+            ),
+            (
+                "MAX_XZ_DECODER_MEM_BYTES",
+                "per-unpack cap on liblzma decoder memory, transient and freed when the unpack ends",
+            ),
+            (
+                "MAX_REWRITTEN_ASSET_BYTES",
+                "per-request read bound for one .js or HTML file, transient",
             ),
             ("LOG_DIR_MAX_BYTES", "on-disk log rotation cap"),
             ("MIN_LOG_DIR_MAX_BYTES", "clamp for that log rotation cap"),
@@ -2919,29 +3343,59 @@ mod tests {
                 "WAKE_DATAGRAM_BYTES",
                 "egress-cap wake threshold for a QUIC datagram (a rate quantity), not memory",
             ),
-            // The QUIC flow-control windows are the same class of
-            // per-connection exception as inbound stream reassembly (see the
-            // MAX_STREAM_TOTAL_BYTES row). The memory one QUIC connection
-            // holds (some of its terms are measured in quic::config) is NOT
-            // accounted in this aggregate,
-            // and must be before QUIC is on by default (a gate in the #5940
-            // rollout plan). It is in addition to reassembly, not covered by
-            // it.
+            // A QUIC data path's flow-control windows are set per connection:
+            // at the floor windows a path is charged its floor grant
+            // (quic::budget::floor_grant), part of the path's fixed charge, and
+            // growth above that comes from the node's buffer budget
+            // (quic_buffer_budget_for, listed below). These are the bounds and
+            // terms inside the two, not budgets of their own.
             (
-                "connection_window_bytes",
-                "one QUIC connection's flow-control window W: a per-connection \
-                 exception like MAX_STREAM_TOTAL_BYTES; quinn holds received data \
-                 beyond W and state W does not limit (measured terms in \
-                 quic::config); not accounted here, and must be before QUIC is on \
-                 by default",
+                "floor_window_bytes",
+                "the floor window of one QUIC connection, inside each data path's \
+                 floor grant, which is per path and not in quic_buffer_budget_for",
+            ),
+            (
+                "STAGING_BUFFER_OVERHEAD_BYTES",
+                "the overhead charged per staging buffer of ONE QUIC stream \
+                 (quic::path::inbound), against its connection's staging cap, \
+                 inside the path's floor grant and its growth charged to \
+                 quic_buffer_budget_for",
+            ),
+            (
+                "INITIAL_RECEIVE_WINDOW_BYTES",
+                "the window ONE QUIC connection starts with before a data path's \
+                 meter raises it; part of the fixed charge per connection",
             ),
             (
                 "MIN_WINDOW_BYTES",
-                "clamp inside connection_window_bytes (per connection, not summed)",
+                "floor of one QUIC connection's window, inside each data path's \
+                 floor grant (per path, not in quic_buffer_budget_for)",
+            ),
+            (
+                "MIN_WINDOW_SMALL_HOST_BYTES",
+                "floor of one QUIC connection's window under 2 GiB, inside each \
+                 data path's floor grant (per path, not in quic_buffer_budget_for)",
             ),
             (
                 "MAX_WINDOW_BYTES",
-                "clamp inside connection_window_bytes (per connection, not summed)",
+                "the largest window one QUIC connection grows to; its growth above \
+                 the floor grant is charged to quic_buffer_budget_for (per \
+                 connection, not summed)",
+            ),
+            (
+                "GAP_BYTES",
+                "the charge per received gap of one QUIC connection, inside the \
+                 path's floor grant and its growth charged to quic_buffer_budget_for",
+            ),
+            (
+                "WAITING_SHORT_BYTES",
+                "one waiting one-packet Short body on ONE QUIC data path, inside \
+                 CONTROL_BUFFER_BYTES",
+            ),
+            (
+                "CONTROL_BUFFER_BYTES",
+                "the control and short buffers of one QUIC data path, inside its \
+                 floor grant (per path, not in quic_buffer_budget_for)",
             ),
             (
                 "INCOMING_BUFFER_BYTES",
@@ -2957,19 +3411,8 @@ mod tests {
                 "a measurement of one QUIC connection term (idle connection state, \
                  jemalloc-rounded on linux-gnu), not a ceiling; an input to the \
                  per-path ceiling (memory gate M2, #5940), plus the unmeasured terms \
-                 in the quic::config module doc; summed once a QUIC path cap exists \
-                 (M4, #5940)",
-            ),
-            // QUIC_ASSEMBLER_HOLD_WINDOW_MULTIPLE (a multiple of the window,
-            // so not a `_BYTES` name the discovery scan finds) is the other
-            // half of this term: streams x this + that multiple x W.
-            (
-                "QUIC_ASSEMBLER_HOLD_PER_STREAM_BYTES",
-                "a measurement of one QUIC connection term (received data per uni \
-                 stream, 1200-byte datagrams; with QUIC_ASSEMBLER_HOLD_WINDOW_MULTIPLE \
-                 x W), not a ceiling; an input to the per-path ceiling (memory gate \
-                 M2, #5940), plus the unmeasured terms in the quic::config module \
-                 doc; summed once a QUIC path cap exists (M4, #5940)",
+                 in the quic::config module doc; a term inside \
+                 QUIC_CONNECTION_CHARGE_BYTES, which the QUIC transport share sums",
             ),
             (
                 "QUIC_ACK_TAIL_BYTES",
@@ -2977,14 +3420,95 @@ mod tests {
                  the last ack-eliciting send), not a ceiling; the per-path ceiling \
                  (memory gate M2, #5940) must re-check it against quinn-proto's \
                  behaviour, plus the unmeasured terms in the quic::config module \
-                 doc; summed once a QUIC path cap exists (M4, #5940)",
+                 doc; a term inside QUIC_CONNECTION_CHARGE_BYTES, which the QUIC \
+                 transport share sums",
+            ),
+            // Buffer-budget terms (#5940): the fixed charge per QUIC connection
+            // and the node-wide budget for what scales with the windows. Both
+            // are summed in the QUIC transport share
+            // (`quic::config::quic_memory_ceiling_terms`, budget + cap x
+            // (charge + floor grant)), which the aggregate test adds to these
+            // caches and the hosting budget; the caches keep their own
+            // half-of-memory rule here.
+            (
+                "QUIC_OPEN_STREAM_BYTES",
+                "a measurement of one QUIC connection term (one open stream, both \
+                 sides), not a ceiling; a term inside QUIC_CONNECTION_CHARGE_BYTES",
             ),
             (
-                "READ_START_BYTES",
-                "initial allocation of ONE QUIC stream read (quic::path::inbound), \
-                 at most the stream's declared length, which is charged to the \
-                 per-connection inbound budget or held to a small per-message \
-                 bound; not a node budget",
+                "QUIC_HANDSHAKE_PHASE_CHARGE_BYTES",
+                "the charge one native joiner takes from the QUIC connection cap \
+                 (#6297), not a ceiling; joiners draw permit units from the same \
+                 cap total as paths, so their memory is inside the QUIC transport \
+                 share (cap x QUIC_CONNECTION_CHARGE_BYTES), which is summed",
+            ),
+            (
+                "PERMIT_UNIT_BYTES",
+                "the unit the QUIC connection cap counts in (#6297), not a budget; \
+                 the cap's total is limit x the path charge in these units, which \
+                 the QUIC transport share already sums",
+            ),
+            (
+                "QUIC_STOPPED_ENTRY_BYTES",
+                "a measurement of one QUIC connection term (one entry of quinn's \
+                 stopped map), not a ceiling; a term inside \
+                 QUIC_CONNECTION_CHARGE_BYTES",
+            ),
+            (
+                "QUIC_CRYPTO_BUFFER_BYTES",
+                "quinn's CRYPTO reassembly limit for ONE QUIC connection; a term \
+                 inside QUIC_CONNECTION_CHARGE_BYTES",
+            ),
+            (
+                "QUIC_CRYPTO_HOLD_BYTES",
+                "quinn's CRYPTO assembler worst case for ONE QUIC connection's \
+                 1-RTT space, derived; a term inside QUIC_CONNECTION_CHARGE_BYTES",
+            ),
+            (
+                "QUIC_CONNECTION_CHARGE_BYTES",
+                "the fixed charge per QUIC connection; summed at the QUIC connection \
+                 cap in the QUIC transport share (quic::config::quic_memory_ceiling), \
+                 which declared_caches_plus_hosting_budget_leave_room_for_the_runtime \
+                 adds to these caches and the hosting budget",
+            ),
+            (
+                "quic_buffer_budget_for",
+                "the node-wide QUIC buffer budget (memory / 16): the data paths' \
+                 window growth above their floor grants (quic::budget), which are \
+                 not in it; summed in the QUIC transport share \
+                 (quic::config::quic_memory_ceiling) with the fixed charge and floor \
+                 grant per connection at the QUIC connection cap",
+            ),
+            (
+                "QUIC_ACK_WAIT_BYTES",
+                "a measurement of one QUIC acknowledgement wait (task, boxed stopped() \
+                 future, stopped map entry); a term inside QUIC_CONNECTION_CHARGE_BYTES \
+                 and QUIC_SHADOW_CONNECTION_CHARGE_BYTES, which the QUIC transport share sums",
+            ),
+            (
+                "QUIC_SHADOW_CONNECTION_CHARGE_BYTES",
+                "what ONE shadow QUIC path may hold, from what it grants; summed at the \
+                 default connection limit in the QUIC transport share's data-off case \
+                 (quic::config::quic_shadow_memory_ceiling)",
+            ),
+            (
+                "quic_connection_cap",
+                "a COUNT of QUIC connections (how many fit an eighth of memory), not \
+                 bytes; the node's connection limit is lowered to it while it may \
+                 carry QUIC data, and quic_memory_ceiling sums the bytes at it",
+            ),
+            (
+                "quic_memory_ceiling_terms",
+                "the QUIC transport share itself (budget + cap x (charge + floor \
+                 grant)); summed with these caches and the hosting budget by \
+                 declared_caches_plus_hosting_budget_leave_room_for_the_runtime, \
+                 not in this cache sum, which keeps its own half-of-memory rule",
+            ),
+            (
+                "quic_memory_ceiling",
+                "the sum of quic_memory_ceiling_terms, the QUIC transport share; \
+                 summed with these caches and the hosting budget by \
+                 declared_caches_plus_hosting_budget_leave_room_for_the_runtime",
             ),
             (
                 "MAX_CONTROL_BYTES",
@@ -3000,6 +3524,76 @@ mod tests {
                 "MIN_FREE_BYTES",
                 "free-DISK threshold the state directory must have before the node stages \
                  a release (#5791), not memory",
+            ),
+            (
+                "SHARE_MIN_BYTES",
+                "QUIC loss gate: bytes a round trip must acknowledge or lose before its \
+                 loss share is sampled (quic::recycle::loss_gate), a threshold, not memory",
+            ),
+            (
+                "WIRE_ZSTD_MIN_BYTES",
+                "minimum payload length before attempting zstd wire compression \
+                 (transport::wire_compression), a threshold, not memory",
+            ),
+            (
+                "WIRE_ZSTD_MIN_SAVINGS_BYTES",
+                "minimum byte savings required to emit a zstd wire frame \
+                 (transport::wire_compression), a threshold, not memory",
+            ),
+            (
+                "STREAM_DECOMPRESS_SCRATCH_BYTES",
+                "64 KiB per-stream scratch buffer inside ZstdStreamDecompressor while an \
+                 active StreamZstd is reading (transport::wire_compression), bounded by \
+                 MAX_UNI_STREAMS and accounted under per-stream receive overhead",
+            ),
+            (
+                "STREAM_ZSTD_LEN_PREFIX_BYTES",
+                "8-byte big-endian uncompressed length prefix on QUIC StreamZstd frames \
+                 (transport::wire_compression), a wire header size, not memory",
+            ),
+            (
+                "MAX_ZSTD_PENDING_BYTES",
+                "per-stream cap on out-of-order compressed chunks inside \
+                 ZstdStreamDecompressor (transport::wire_compression), charged directly to \
+                 InboundStreamBudget alongside the stream's uncompressed length",
+            ),
+            (
+                "MAX_REQUEST_BYTES",
+                "4 KiB body limit on one local HTTP POST /v{1,2}/config/bandwidth-limit \
+                 request (server::client_api::bandwidth_limit), transient per-request bound, \
+                 not a node cache budget",
+            ),
+            (
+                "MAX_CONTRACT_RESULT_BYTES",
+                "per-call transient deserialization ceiling on a single contract WASM \
+                 export return (wasm_runtime::contract), not a resident cache",
+            ),
+            (
+                "MAX_BUNDLE_BYTES",
+                "per-file transient decode ceiling for offline conformance replay bundles \
+                 (conformance::bundle), not a resident node cache",
+            ),
+            (
+                "MAX_BROADCAST_STREAM_BYTES",
+                "per-stream wire admission ceiling on one BroadcastStreamingPayload \
+                 (operations::update::op_ctx_task), bounded in aggregate by \
+                 InboundStreamBudget, not a resident node cache",
+            ),
+            (
+                "MAX_ARCHIVE_BYTES",
+                "512 MiB per-file download cap for a single release archive in the \
+                 self-updater and pre-stager (bin::commands::update), streamed to disk, \
+                 not resident node memory",
+            ),
+            (
+                "MAX_RELEASE_JSON_BYTES",
+                "4 MiB transient body cap for one GitHub release API JSON response \
+                 during freenet update (bin::commands::update), not a resident node cache",
+            ),
+            (
+                "MAX_API_ERROR_BODY_BYTES",
+                "64 KiB transient body cap for one non-2xx GitHub API error response \
+                 during freenet update (bin::commands::update), not a resident node cache",
             ),
         ];
 
@@ -3083,11 +3677,11 @@ mod tests {
             for (i, line) in lines.iter().copied().enumerate() {
                 // Module scope only: an indented declaration is inside a
                 // function or a test module and cannot be a node-wide budget.
-                if let Some(rest) = line
-                    .strip_prefix("const ")
-                    .or_else(|| line.strip_prefix("pub const "))
-                    .or_else(|| line.strip_prefix("pub(crate) const "))
-                    .or_else(|| line.strip_prefix("pub(super) const "))
+                // Any visibility, `pub(in path)` included: a fixed list of
+                // prefixes dropped `MIN_BUCKET_CAPACITY_BYTES` from discovery
+                // when it became `pub(in crate::transport)`, leaving its
+                // `NOT_SUMMED` entry naming nothing.
+                if let Some(rest) = const_declaration(line)
                     && let Some((name, tail)) = rest.split_once(':')
                     // `ByteCount` as well as `usize`: a budget does not stop
                     // being a budget because its type became safer. This guard

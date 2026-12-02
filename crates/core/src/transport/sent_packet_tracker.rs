@@ -102,7 +102,7 @@ const MAX_RTO_BACKOFF: u32 = 512;
 /// A still-progressing transfer is never abandoned: any ACK for the stuck
 /// packet resets its count, and a 12-consecutive-RTO black hole on an otherwise
 /// healthy path is a genuinely dead fragment.
-const MAX_PACKET_RETRANSMITS: u32 = 12;
+pub(in crate::transport) const MAX_PACKET_RETRANSMITS: u32 = 12;
 
 /// Minimum RTO after RTT samples have been collected.
 ///
@@ -122,6 +122,10 @@ const MIN_RTO: Duration = Duration::from_millis(500);
 ///
 /// RFC 8985 suggests a minimum of 10ms to prevent excessive probing on very fast networks.
 const MIN_TLP_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// The largest effective RTO, base and backoff together (RFC 6298 Section
+/// 2.5 allows a cap of at least 60 s).
+pub(in crate::transport) const MAX_EFFECTIVE_RTO: Duration = Duration::from_secs(60);
 
 /// Determines the accuracy/sensitivity of the packet loss estimate. A lower value will result
 /// in a more accurate estimate, but it will take longer to converge to the true value.
@@ -267,15 +271,17 @@ struct StreamAckWatch {
 const MAX_STREAM_ACK_WATCHES: usize = 64;
 
 /// Wakes the recv loop's resend check when the tracker goes from nothing in
-/// flight to something in flight (#5795 review).
+/// flight to something in flight (#5795 review), or when `drop_stream` removes
+/// the head packet of `resend_queue` while other packets remain in flight.
 ///
-/// With nothing in flight the recv loop parks its resend check a full RTO
-/// out. Packets registered by the spawned `send_stream` task (or by `send`
-/// between `recv()` calls) would otherwise have their first TLP probe, which
-/// can be due after 2·SRTT (tens of ms), held back to that RTO (>= 500 ms):
-/// the per-hop stall shape of #2450/#3215. While packets are already in
-/// flight the armed deadline is the oldest packet's, which is no later than
-/// a newer packet's, so only the empty-to-non-empty transition needs a wake.
+/// With nothing in flight the recv loop disarms its resend timer completely so
+/// idle connections do zero resend wakeups. Packets registered by the spawned
+/// `send_stream` task (or by `send` between `recv()` calls) wake `recv()`
+/// immediately via this signal so TLP probes and RTO deadlines are armed on
+/// schedule. While packets are already in flight the armed deadline is the
+/// oldest packet's, which is no later than a newer packet's (and backoff-reset
+/// or first-SRTT ACKs tighten it via `next_deadlines_nanos`), so only
+/// empty-to-non-empty and head-removal transitions need a wake.
 #[derive(Default)]
 pub(super) struct NewFlightSignal {
     raised: std::sync::atomic::AtomicBool,
@@ -284,19 +290,21 @@ pub(super) struct NewFlightSignal {
 
 impl NewFlightSignal {
     fn raise(&self) {
-        self.raised
-            .store(true, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::{Ordering, fence};
+        self.raised.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         self.waker.wake();
     }
 
     /// Ready (and cleared) once raised since the last ready poll.
     pub(super) fn poll_take(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        use std::sync::atomic::Ordering;
-        if self.raised.swap(false, Ordering::AcqRel) {
+        use std::sync::atomic::{Ordering, fence};
+        if self.raised.swap(false, Ordering::SeqCst) {
             return std::task::Poll::Ready(());
         }
         self.waker.register(cx.waker());
-        if self.raised.swap(false, Ordering::AcqRel) {
+        fence(Ordering::SeqCst);
+        if self.raised.swap(false, Ordering::SeqCst) {
             std::task::Poll::Ready(())
         } else {
             std::task::Poll::Pending
@@ -308,6 +316,11 @@ impl<T: TimeSource> SentPacketTracker<T> {
     /// The signal raised when a packet is registered with nothing in flight.
     pub(super) fn new_flight_signal(&self) -> std::sync::Arc<NewFlightSignal> {
         self.new_flight.clone()
+    }
+
+    /// Returns true if any sent packets are still awaiting acknowledgement.
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending_receipts.is_empty()
     }
 
     /// Create a new SentPacketTracker with a custom time source.
@@ -416,7 +429,7 @@ impl<T: TimeSource> SentPacketTracker<T> {
     /// Calculate PTO (Probe Timeout) for TLP.
     /// PTO = max(2 * SRTT, MIN_TLP_TIMEOUT)
     /// Returns None if no RTT samples yet (TLP disabled).
-    fn probe_timeout(&self) -> Option<Duration> {
+    pub(super) fn probe_timeout(&self) -> Option<Duration> {
         self.srtt.map(|srtt| {
             let pto = srtt.saturating_mul(2);
             pto.max(MIN_TLP_TIMEOUT)
@@ -425,6 +438,10 @@ impl<T: TimeSource> SentPacketTracker<T> {
 }
 
 impl<T: TimeSource> SentPacketTracker<T> {
+    /// Test shorthand: production sends register through
+    /// [`Self::report_sent_packet_with_token_and_size`] or
+    /// [`Self::report_sent_stream_packet_with_size`].
+    #[cfg(test)]
     pub(super) fn report_sent_packet(&mut self, packet_id: PacketId, payload: Box<[u8]>) {
         let packet_size = payload.len();
         self.report_sent_packet_with_token_and_size(packet_id, payload, None, packet_size);
@@ -661,6 +678,17 @@ impl<T: TimeSource> SentPacketTracker<T> {
             return 0;
         }
 
+        // Prune already-acked stale entries at the front of `resend_queue`
+        // before removing `owned` so `removed_front` checks the true oldest
+        // live in-flight packet.
+        while self
+            .resend_queue
+            .front()
+            .is_some_and(|entry| !self.pending_receipts.contains_key(&entry.packet_id))
+        {
+            self.resend_queue.pop_front();
+        }
+
         let mut released_bytes: u64 = 0;
         for pid in &owned {
             // Sum the payload bytes still pending (i.e. counted in flight size).
@@ -681,10 +709,66 @@ impl<T: TimeSource> SentPacketTracker<T> {
         // required for correctness, but it keeps the queue from growing with
         // dead entries across many stream drops.
         let dropped: HashSet<PacketId> = owned.into_iter().collect();
+        let removed_front = self
+            .resend_queue
+            .front()
+            .is_some_and(|entry| dropped.contains(&entry.packet_id));
         self.resend_queue
             .retain(|entry| !dropped.contains(&entry.packet_id));
 
+        // If the dropped stream owned the oldest live packet, wake `recv()` so
+        // it immediately re-evaluates the new head's TLP/RTO deadline (or, if
+        // flight just emptied, hits `ResendAction::Idle` to refund any active
+        // `EgressCap` deferral booking and disarm `resend`).
+        if removed_front {
+            self.new_flight.raise();
+        }
+
         released_bytes
+    }
+
+    /// Peek the packet ID of the oldest still-pending packet, pruning any stale
+    /// (already-acked) entries from the front of `resend_queue`.
+    pub(super) fn front_pending_id(&mut self) -> Option<PacketId> {
+        while let Some(entry) = self.resend_queue.front() {
+            if self.pending_receipts.contains_key(&entry.packet_id) {
+                return Some(entry.packet_id);
+            }
+            self.resend_queue.pop_front();
+        }
+        None
+    }
+
+    /// Peek `(earliest_deadline, rto_deadline)` in nanoseconds since
+    /// `TimeSource` epoch for the oldest still-pending packet, or `None` when
+    /// nothing is in flight.
+    ///
+    /// `earliest_deadline` is `min(tlp_deadline, rto_deadline)` when a TLP
+    /// probe has not yet been sent for the head packet, or `rto_deadline`
+    /// otherwise. Prunes stale (already-acked) entries from the front of
+    /// `resend_queue` so the returned deadlines reflect the true oldest
+    /// unacknowledged packet under the current `srtt` and `rto_backoff`.
+    pub(super) fn next_deadlines_nanos(&mut self) -> Option<(u64, u64)> {
+        let pto_nanos = self
+            .probe_timeout()
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let effective_rto_nanos =
+            u64::try_from(self.effective_rto().as_nanos()).unwrap_or(u64::MAX);
+
+        while let Some(entry) = self.resend_queue.front() {
+            if let Some((_, sent_time_nanos, _, _)) = self.pending_receipts.get(&entry.packet_id) {
+                let rto_deadline = sent_time_nanos.saturating_add(effective_rto_nanos);
+                let tlp_deadline = pto_nanos.and_then(|pto| {
+                    (!self.tlp_sent_packets.contains(&entry.packet_id))
+                        .then(|| sent_time_nanos.saturating_add(pto))
+                });
+                let earliest_deadline =
+                    tlp_deadline.map_or(rto_deadline, |tlp| tlp.min(rto_deadline));
+                return Some((earliest_deadline, rto_deadline));
+            }
+            self.resend_queue.pop_front();
+        }
+        None
     }
 
     /// Whether `packet_id` is currently tracked (present in `pending_receipts`,
@@ -693,6 +777,12 @@ impl<T: TimeSource> SentPacketTracker<T> {
     /// before they explicitly release its `on_send` bytes (issue #4345) — which
     /// would otherwise double-release if a future multi-packet send path
     /// registered the packet and then failed.
+    /// Packets still tracked for a receipt.
+    #[cfg(test)]
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending_receipts.len()
+    }
+
     pub(super) fn contains_packet(&self, packet_id: PacketId) -> bool {
         self.pending_receipts.contains_key(&packet_id)
     }
@@ -872,8 +962,7 @@ impl<T: TimeSource> SentPacketTracker<T> {
     /// This is the actual timeout to use for retransmissions
     pub(super) fn effective_rto(&self) -> Duration {
         let backed_off = self.rto.saturating_mul(self.rto_backoff);
-        // Cap at 60 seconds (RFC 6298 Section 2.5)
-        backed_off.min(Duration::from_secs(60))
+        backed_off.min(MAX_EFFECTIVE_RTO)
     }
 
     /// Called on retransmission timeout - doubles the RTO backoff (RFC 6298 Section 5.5)
@@ -934,7 +1023,31 @@ impl<T: TimeSource> SentPacketTracker<T> {
     /// TLP (Tail Loss Probe) fires before RTO to detect tail loss earlier.
     /// - TLP returns TlpProbe action (no backoff applied, speculative)
     /// - RTO returns Resend action (backoff applied, definite loss)
+    #[cfg(test)]
     pub(super) fn get_resend(&mut self) -> ResendAction {
+        self.get_resend_admitted(|_, _| Ok(()))
+    }
+
+    /// [`Self::get_resend`], asking `admit` before a packet is resent or
+    /// probed, with the kind and its size in bytes, and before any of the
+    /// packet's state changes (`admit` is the node-wide egress cap's
+    /// retransmit decision, `EgressCap::admit_retransmit` through
+    /// `RetxDeferral`).
+    ///
+    /// - An RTO resend `admit` refuses (`Err(wait)`) keeps its place at the
+    ///   front of the queue with its retransmit count, its backoff and its
+    ///   send time unchanged, and the result is [`ResendAction::WaitUntil`]
+    ///   at `now + wait`. The count moves only when a resend goes, and a
+    ///   packet due for abandonment is abandoned without asking, since
+    ///   nothing is sent; so `admit` must let a resend go within a bounded
+    ///   time of falling due, or the packet is never abandoned.
+    /// - A tail-loss probe `admit` refuses is skipped: it is speculative, and
+    ///   the packet's RTO covers it. It is marked probed, as a sent probe is,
+    ///   so it does not ask again, and the entry is re-examined for its RTO.
+    pub(super) fn get_resend_admitted(
+        &mut self,
+        mut admit: impl FnMut(ResendKind, usize) -> Result<(), Duration>,
+    ) -> ResendAction {
         let now_nanos = self.time_source.now_nanos();
         let pto = self.probe_timeout();
         let effective_rto_nanos = self.effective_rto().as_nanos() as u64;
@@ -954,12 +1067,13 @@ impl<T: TimeSource> SentPacketTracker<T> {
 
             // Calculate RTO deadline from current sent_time (not stored value)
             // This handles re-registration after TLP correctly
-            let rto_deadline = sent_time_nanos + effective_rto_nanos;
+            let rto_deadline = sent_time_nanos.saturating_add(effective_rto_nanos);
 
             // Calculate TLP deadline (if TLP is enabled and not already sent)
             let tlp_deadline = if let Some(pto) = pto {
                 if !self.tlp_sent_packets.contains(&entry.packet_id) {
-                    Some(sent_time_nanos + pto.as_nanos() as u64)
+                    let pto_nanos = u64::try_from(pto.as_nanos()).unwrap_or(u64::MAX);
+                    Some(sent_time_nanos.saturating_add(pto_nanos))
                 } else {
                     None
                 }
@@ -972,6 +1086,16 @@ impl<T: TimeSource> SentPacketTracker<T> {
                 if now_nanos >= tlp_at && now_nanos < rto_deadline {
                     // TLP fires! Clone packet data for the probe
                     if let Some((packet, _, _, _)) = self.pending_receipts.get(&entry.packet_id) {
+                        if admit(ResendKind::Probe, packet.len()).is_err() {
+                            // Skipped: marked as probed so it does not ask
+                            // again, and its RTO still covers it. The entry
+                            // goes back to the front and is popped again,
+                            // now with no probe due, so it reaches the RTO
+                            // check or waits for its RTO deadline.
+                            self.tlp_sent_packets.insert(entry.packet_id);
+                            self.resend_queue.push_front(entry);
+                            continue;
+                        }
                         let packet_clone = packet.clone();
                         let packet_id = entry.packet_id;
 
@@ -993,6 +1117,27 @@ impl<T: TimeSource> SentPacketTracker<T> {
             // Check if RTO should fire (only for a still-tracked packet —
             // get_resend keeps resent packets in pending_receipts since #4345).
             if now_nanos >= rto_deadline && self.pending_receipts.contains_key(&entry.packet_id) {
+                // A resend that will go (not an abandonment) asks first, and
+                // changes nothing when refused.
+                let abandoning = self
+                    .retransmit_counts
+                    .get(&entry.packet_id)
+                    .copied()
+                    .unwrap_or(0)
+                    >= MAX_PACKET_RETRANSMITS;
+                if !abandoning {
+                    let len = self
+                        .pending_receipts
+                        .get(&entry.packet_id)
+                        .map_or(0, |(packet, _, _, _)| packet.len());
+                    if let Err(wait) = admit(ResendKind::Rto, len) {
+                        self.resend_queue.push_front(entry);
+                        return ResendAction::WaitUntil(
+                            now_nanos
+                                .saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX)),
+                        );
+                    }
+                }
                 // Update packet loss proportion for a lost packet
                 self.packet_loss_proportion = self.packet_loss_proportion
                     * (1.0 - PACKET_LOSS_DECAY_FACTOR)
@@ -1099,14 +1244,26 @@ impl<T: TimeSource> SentPacketTracker<T> {
             return ResendAction::WaitUntil(next_deadline);
         }
 
-        // No pending packets - use effective RTO for next check
-        let deadline_nanos = self.time_source.now_nanos() + self.effective_rto().as_nanos() as u64;
-        ResendAction::WaitUntil(deadline_nanos)
+        // No pending packets: disarm the resend timer until NewFlightSignal fires.
+        ResendAction::Idle
     }
+}
+
+/// What [`SentPacketTracker::get_resend_admitted`] asks to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResendKind {
+    /// An RTO resend: the packet is lost.
+    Rto,
+    /// A tail-loss probe: speculative.
+    Probe,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum ResendAction {
+    /// No packets are currently in flight awaiting acknowledgement. The caller
+    /// should disarm its resend timer and wait on [`NewFlightSignal`] instead
+    /// of waking on an idle RTO.
+    Idle,
     /// Wait until the given deadline (nanoseconds since TimeSource epoch) before checking again.
     WaitUntil(u64),
     /// Full RTO timeout - resend the packet and apply backoff
@@ -1228,7 +1385,8 @@ pub(in crate::transport) mod tests {
         // This should not trigger a resend yet (TLP fires at 10ms)
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => (),
-            ResendAction::Resend(..)
+            ResendAction::Idle
+            | ResendAction::Resend(..)
             | ResendAction::TlpProbe(..)
             | ResendAction::Abandon { .. } => {
                 panic!("Expected WaitUntil, got Resend/TlpProbe too early")
@@ -1243,6 +1401,7 @@ pub(in crate::transport) mod tests {
             ResendAction::TlpProbe(packet_id, _) => {
                 assert_eq!(packet_id, 2)
             }
+            ResendAction::Idle => panic!("Expected TlpProbe, got Idle"),
             ResendAction::Resend(_, _) => panic!("Expected TlpProbe, got Resend"),
             ResendAction::WaitUntil(_) => panic!("Expected TlpProbe, got WaitUntil"),
             ResendAction::Abandon { .. } => panic!("Expected TlpProbe, got Abandon"),
@@ -1273,7 +1432,8 @@ pub(in crate::transport) mod tests {
                     "Wait deadline should be in the future"
                 );
             }
-            ResendAction::Resend(..)
+            ResendAction::Idle
+            | ResendAction::Resend(..)
             | ResendAction::TlpProbe(..)
             | ResendAction::Abandon { .. } => {
                 panic!("Expected ResendAction::WaitUntil")
@@ -1441,6 +1601,7 @@ pub(in crate::transport) mod tests {
                     resends += 1;
                 }
                 ResendAction::WaitUntil(_) => {}
+                ResendAction::Idle => panic!("unexpected Idle with packet 1 in flight"),
                 ResendAction::Abandon { .. } => panic!("abandoned after {resends} resends"),
             }
         }
@@ -1810,7 +1971,8 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(39));
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => {} // Expected - still waiting
-            ResendAction::Resend(..)
+            ResendAction::Idle
+            | ResendAction::Resend(..)
             | ResendAction::TlpProbe(..)
             | ResendAction::Abandon { .. } => {
                 panic!("Should not fire before TLP timeout (40ms)")
@@ -1824,6 +1986,7 @@ pub(in crate::transport) mod tests {
             ResendAction::Resend(id, _) => {
                 assert_eq!(id, 2, "Or Resend if TLP not yet implemented")
             }
+            ResendAction::Idle => panic!("Should have triggered TLP after 40ms, got Idle"),
             ResendAction::WaitUntil(_) => panic!("Should have triggered TLP after 40ms"),
             ResendAction::Abandon { .. } => panic!("unexpected Abandon"),
         }
@@ -1844,6 +2007,7 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(999));
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => {} // Expected
+            ResendAction::Idle => panic!("unexpected Idle with packet 1 in flight"),
             ResendAction::TlpProbe(_, _) => panic!("TLP shouldn't fire without RTT samples"),
             ResendAction::Resend(_, _) => panic!("Should not resend before RTO expires"),
             ResendAction::Abandon { .. } => panic!("unexpected Abandon"),
@@ -1868,6 +2032,7 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(1999));
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => {} // Expected
+            ResendAction::Idle => panic!("unexpected Idle with packet 1 in flight"),
             ResendAction::TlpProbe(_, _) => panic!("TLP shouldn't fire without RTT samples"),
             ResendAction::Resend(_, _) => panic!("Should not resend before backed-off RTO (2s)"),
             ResendAction::Abandon { .. } => panic!("unexpected Abandon"),
@@ -1892,6 +2057,7 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(3999));
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => {} // Expected
+            ResendAction::Idle => panic!("unexpected Idle with packet 1 in flight"),
             ResendAction::TlpProbe(_, _) => panic!("TLP shouldn't fire without RTT samples"),
             ResendAction::Resend(_, _) => panic!("Should not resend before backed-off RTO (4s)"),
             ResendAction::Abandon { .. } => panic!("unexpected Abandon"),
@@ -2087,7 +2253,8 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(99));
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => {} // Expected
-            ResendAction::Resend(..)
+            ResendAction::Idle
+            | ResendAction::Resend(..)
             | ResendAction::TlpProbe(..)
             | ResendAction::Abandon { .. } => {
                 panic!("Should not fire before TLP timeout")
@@ -2098,6 +2265,7 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(2));
         match tracker.get_resend() {
             ResendAction::TlpProbe(id, _) => assert_eq!(id, 2, "TLP should probe packet 2"),
+            ResendAction::Idle => panic!("TLP should have fired at 2*SRTT, got Idle"),
             ResendAction::Resend(_, _) => panic!("Should be TLP probe, not full RTO resend"),
             ResendAction::WaitUntil(_) => panic!("TLP should have fired at 2*SRTT"),
             ResendAction::Abandon { .. } => panic!("unexpected Abandon"),
@@ -2121,7 +2289,8 @@ pub(in crate::transport) mod tests {
 
         match tracker.get_resend() {
             ResendAction::TlpProbe(_, _) => {}
-            ResendAction::WaitUntil(_)
+            ResendAction::Idle
+            | ResendAction::WaitUntil(_)
             | ResendAction::Resend(..)
             | ResendAction::Abandon { .. } => panic!("Expected TLP probe"),
         }
@@ -2151,7 +2320,8 @@ pub(in crate::transport) mod tests {
                 assert_eq!(id, 2);
                 payload
             }
-            ResendAction::WaitUntil(_)
+            ResendAction::Idle
+            | ResendAction::WaitUntil(_)
             | ResendAction::Resend(..)
             | ResendAction::Abandon { .. } => panic!("Expected TLP probe"),
         };
@@ -2164,7 +2334,8 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(499));
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => {} // Still waiting for RTO
-            ResendAction::Resend(..)
+            ResendAction::Idle
+            | ResendAction::Resend(..)
             | ResendAction::TlpProbe(..)
             | ResendAction::Abandon { .. } => {
                 panic!("Should still be waiting for RTO")
@@ -2202,7 +2373,8 @@ pub(in crate::transport) mod tests {
 
         // Now get_resend should just wait, not fire TLP
         match tracker.get_resend() {
-            ResendAction::WaitUntil(_) => {} // Good - no pending packets
+            ResendAction::Idle => {} // Good - no pending packets
+            ResendAction::WaitUntil(_) => panic!("Expected Idle when no packets are in flight"),
             ResendAction::TlpProbe(_, _) => panic!("TLP should be cancelled by ACK"),
             ResendAction::Resend(_, _) => panic!("No resend needed, packet was ACKed"),
             ResendAction::Abandon { .. } => panic!("unexpected Abandon"),
@@ -2226,7 +2398,8 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(9));
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => {}
-            ResendAction::Resend(..)
+            ResendAction::Idle
+            | ResendAction::Resend(..)
             | ResendAction::TlpProbe(..)
             | ResendAction::Abandon { .. } => {
                 panic!("Should not fire before minimum TLP timeout")
@@ -2237,7 +2410,8 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(2));
         match tracker.get_resend() {
             ResendAction::TlpProbe(id, _) => assert_eq!(id, 2),
-            ResendAction::WaitUntil(_)
+            ResendAction::Idle
+            | ResendAction::WaitUntil(_)
             | ResendAction::Resend(..)
             | ResendAction::Abandon { .. } => {
                 panic!("TLP should fire at minimum 10ms")
@@ -2258,6 +2432,7 @@ pub(in crate::transport) mod tests {
         tracker.time_source.advance(Duration::from_millis(500));
         match tracker.get_resend() {
             ResendAction::WaitUntil(_) => {}
+            ResendAction::Idle => panic!("unexpected Idle with packet 1 in flight"),
             ResendAction::TlpProbe(_, _) => panic!("TLP should not fire without RTT samples"),
             ResendAction::Resend(_, _) => panic!("RTO is 1s, should not fire at 500ms"),
             ResendAction::Abandon { .. } => panic!("unexpected Abandon"),
@@ -2293,7 +2468,8 @@ pub(in crate::transport) mod tests {
                 // Should probe the oldest unacked packet
                 assert_eq!(id, 2, "TLP should probe oldest unacked packet");
             }
-            ResendAction::WaitUntil(_)
+            ResendAction::Idle
+            | ResendAction::WaitUntil(_)
             | ResendAction::Resend(..)
             | ResendAction::Abandon { .. } => panic!("Expected TLP probe"),
         }
@@ -2304,6 +2480,81 @@ pub(in crate::transport) mod tests {
     /// `get_resend` returns `Abandon` and the packet is dropped from tracking,
     /// so it is no longer re-queued (which would otherwise pin flight size
     /// forever). An ACK before the limit resets the count.
+    /// Every way a packet leaves the tracker gives its bytes back to the
+    /// FixedRate controller, so after a cycle of receipts, a retransmitted
+    /// packet confirmed late, timeouts and abandonment, flight size is 0 and
+    /// the controller's whole window is open again. FixedRate's window is
+    /// bounded (`MAX_FLIGHT_SECS`), so a leak here would shrink it for the
+    /// rest of the connection.
+    #[test]
+    fn flight_size_returns_to_zero_after_a_loss_and_abandon_cycle() {
+        use crate::transport::fixed_rate::{FixedRateConfig, FixedRateController};
+        let controller = FixedRateController::new(FixedRateConfig::default());
+        let window = controller.current_cwnd();
+        let mut tracker = mock_sent_packet_tracker();
+        let packet_size = 1_000usize;
+        for packet_id in 0..20u32 {
+            tracker.report_sent_packet(packet_id, vec![0u8; packet_size].into());
+            controller.on_send(packet_size);
+        }
+        let apply = |ack_info: Vec<(Option<Duration>, usize, Option<_>)>| {
+            for (rtt, size, _token) in ack_info {
+                match rtt {
+                    Some(rtt) => controller.on_ack(rtt, size),
+                    None => controller.on_ack_without_rtt(size),
+                }
+            }
+        };
+        // Receipts for the first ten.
+        apply(
+            tracker
+                .report_received_receipts(&(0..10).collect::<Vec<_>>())
+                .0,
+        );
+
+        // The rest time out; packet 10 is confirmed after its first resend,
+        // the others never are.
+        let mut confirmed_late = false;
+        let mut abandoned = 0;
+        for _ in 0..10_000 {
+            tracker.time_source.advance(Duration::from_secs(120));
+            match tracker.get_resend() {
+                ResendAction::Resend(id, packet) => {
+                    controller.on_timeout();
+                    tracker.report_sent_packet(id, packet);
+                    if id == 10 && !confirmed_late {
+                        tracker.mark_retransmitted(id);
+                        apply(tracker.report_received_receipts(&[id]).0);
+                        confirmed_late = true;
+                    }
+                }
+                ResendAction::Abandon { payload_len, .. } => {
+                    controller.release_flightsize(payload_len);
+                    abandoned += 1;
+                }
+                ResendAction::TlpProbe(..) | ResendAction::Idle | ResendAction::WaitUntil(_) => {}
+            }
+            if tracker.pending_receipts.is_empty() {
+                break;
+            }
+        }
+        assert!(confirmed_late, "premise: a resent packet was confirmed");
+        assert_eq!(abandoned, 9, "premise: the others were abandoned");
+        assert!(tracker.pending_receipts.is_empty());
+        assert_eq!(controller.flightsize(), 0, "no byte stays in flight");
+        // The loss pause holds until the next receipt, and leaves room to
+        // send; the receipt for that send opens the whole window.
+        assert!(controller.current_cwnd() >= packet_size);
+        controller.on_send(packet_size);
+        controller.on_ack(Duration::from_millis(50), packet_size);
+        assert_eq!(controller.flightsize(), 0);
+        assert_eq!(
+            controller.current_cwnd(),
+            window,
+            "the whole window is open"
+        );
+    }
+
     #[test]
     fn test_issue_4345_packet_abandoned_after_max_retransmits() {
         let mut tracker = mock_sent_packet_tracker();
@@ -2333,7 +2584,7 @@ pub(in crate::transport) mod tests {
                     break;
                 }
                 ResendAction::TlpProbe(..) => {}
-                ResendAction::WaitUntil(_) => {}
+                ResendAction::Idle | ResendAction::WaitUntil(_) => {}
             }
         }
 
@@ -2357,7 +2608,7 @@ pub(in crate::transport) mod tests {
         );
         tracker.time_source.advance(Duration::from_secs(120));
         assert!(
-            matches!(tracker.get_resend(), ResendAction::WaitUntil(_)),
+            matches!(tracker.get_resend(), ResendAction::Idle),
             "abandoned packet must NOT be re-queued for resend"
         );
     }
@@ -2422,6 +2673,9 @@ pub(in crate::transport) mod tests {
                          cycle {cycle} — ACKs before the limit must keep it alive"
                     );
                 }
+                ResendAction::Idle => {
+                    panic!("unexpected Idle at cycle {cycle} with packet in flight")
+                }
                 ResendAction::TlpProbe(_, _) | ResendAction::WaitUntil(_) => {}
             }
         }
@@ -2439,7 +2693,7 @@ pub(in crate::transport) mod tests {
 
         // Drive RTOs (re-sending) until the packet is abandoned.
         let mut abandoned = false;
-        for _ in 0..1000 {
+        for cycle in 0..1000 {
             tracker.time_source.advance(Duration::from_secs(120));
             match tracker.get_resend() {
                 ResendAction::Resend(id, packet) => tracker.report_sent_packet(id, packet),
@@ -2447,6 +2701,9 @@ pub(in crate::transport) mod tests {
                     assert_eq!(packet_id, 7);
                     abandoned = true;
                     break;
+                }
+                ResendAction::Idle => {
+                    panic!("unexpected Idle at cycle {cycle} with packet in flight")
                 }
                 ResendAction::TlpProbe(_, _) | ResendAction::WaitUntil(_) => {}
             }
@@ -2500,7 +2757,7 @@ pub(in crate::transport) mod tests {
                     );
                     return payload_len;
                 }
-                ResendAction::TlpProbe(..) | ResendAction::WaitUntil(_) => {}
+                ResendAction::TlpProbe(..) | ResendAction::Idle | ResendAction::WaitUntil(_) => {}
             }
         }
         panic!("packet {packet_id} was never abandoned");
@@ -2693,7 +2950,7 @@ pub(in crate::transport) mod tests {
         for _ in 0..(MAX_PACKET_RETRANSMITS + 5) {
             tracker.time_source.advance(Duration::from_secs(120));
             match tracker.get_resend() {
-                ResendAction::WaitUntil(_) => {}
+                ResendAction::Idle => {}
                 other => {
                     panic!("issue #4345: a dropped packet must never resend/abandon; got {other:?}")
                 }
@@ -3038,7 +3295,7 @@ pub(in crate::transport) mod tests {
         for _ in 0..(MAX_PACKET_RETRANSMITS + 5) {
             tracker.time_source.advance(Duration::from_secs(120));
             match tracker.get_resend() {
-                ResendAction::WaitUntil(_) => {}
+                ResendAction::Idle => {}
                 other => panic!(
                     "dropped packet must never resend/abandon after refresh no-op; got {other:?}"
                 ),
@@ -3179,7 +3436,7 @@ pub(in crate::transport) mod tests {
                     abandoned = true;
                     break;
                 }
-                ResendAction::WaitUntil(_) => {
+                ResendAction::Idle | ResendAction::WaitUntil(_) => {
                     tracker.time_source.advance(Duration::from_secs(120));
                 }
             }
@@ -3210,7 +3467,7 @@ pub(in crate::transport) mod tests {
                     abandoned = true;
                     break;
                 }
-                ResendAction::WaitUntil(_) => {
+                ResendAction::Idle | ResendAction::WaitUntil(_) => {
                     tracker.time_source.advance(Duration::from_secs(120));
                 }
             }
@@ -3236,10 +3493,8 @@ pub(in crate::transport) mod tests {
                         tracker.refresh_sent_packet(id, packet, None);
                     }
                     ResendAction::TlpProbe(..) | ResendAction::Abandon { .. } => {}
+                    ResendAction::Idle => return,
                     ResendAction::WaitUntil(_) => {
-                        if tracker.pending_receipts.is_empty() {
-                            return;
-                        }
                         tracker.time_source.advance(Duration::from_secs(120));
                     }
                 }
@@ -3252,14 +3507,12 @@ pub(in crate::transport) mod tests {
         abandon_all(&mut tracker);
         assert_eq!(tracker.abandoned_streams.len(), 1);
         // Fill past the bound: the oldest id is evicted.
-        let mut id = 10;
-        for _ in 0..MAX_STREAM_ACK_WATCHES {
+        for id in (10..).take(MAX_STREAM_ACK_WATCHES) {
             send_stream_packets(
                 &mut tracker,
                 StreamId::next_transport_internal(),
                 id..id + 1,
             );
-            id += 1;
         }
         abandon_all(&mut tracker);
         assert_eq!(tracker.abandoned_streams.len(), MAX_STREAM_ACK_WATCHES);
@@ -3279,5 +3532,354 @@ pub(in crate::transport) mod tests {
             assert_eq!(tracker.watch_stream_ack(stream, 0), None);
         }
         assert_eq!(tracker.stream_ack_watches.len(), MAX_STREAM_ACK_WATCHES);
+    }
+
+    /// An RTO resend the cap refuses changes nothing: no resend, no count,
+    /// no backoff, no new send time, and the result is a wait of the cap's
+    /// length. Taken later, it is resent as if never refused.
+    #[test]
+    fn a_refused_rto_resend_keeps_its_state() {
+        let mut tracker = mock_sent_packet_tracker();
+        tracker.report_sent_packet(1, vec![1, 2, 3].into());
+        tracker.time_source.advance(tracker.effective_rto());
+        let sent_before = tracker.pending_receipts.get(&1).expect("tracked").1;
+        let now = tracker.time_source.now_nanos();
+        let wait = Duration::from_millis(7);
+        let mut asked = Vec::new();
+        let action = tracker.get_resend_admitted(|kind, len| {
+            asked.push((kind, len));
+            Err(wait)
+        });
+        assert_eq!(asked, vec![(ResendKind::Rto, 3)]);
+        assert!(
+            matches!(action, ResendAction::WaitUntil(at) if at == now + wait.as_nanos() as u64),
+            "{action:?}"
+        );
+        assert_eq!(tracker.rto_backoff(), 1, "no backoff");
+        assert_eq!(tracker.retransmit_counts.get(&1), None, "not counted");
+        assert_eq!(tracker.rto_expiries(), 0);
+        assert!(!tracker.retransmitted_packets.contains(&1));
+        assert_eq!(
+            tracker.pending_receipts.get(&1).expect("tracked").1,
+            sent_before
+        );
+        assert_eq!(tracker.resend_queue.front().map(|e| e.packet_id), Some(1));
+
+        tracker.time_source.advance(wait);
+        assert!(matches!(
+            tracker.get_resend_admitted(|_, _| Ok(())),
+            ResendAction::Resend(1, _)
+        ));
+        assert_eq!(tracker.retransmit_counts.get(&1), Some(&1));
+        assert_eq!(tracker.rto_backoff(), 2);
+    }
+
+    /// A probe the cap refuses is skipped and marked probed, so it does not
+    /// ask again; its RTO still resends it.
+    #[test]
+    fn a_refused_probe_is_skipped_and_the_rto_still_covers_it() {
+        let mut tracker = mock_sent_packet_tracker();
+        tracker.update_rtt(Duration::from_millis(100));
+        tracker.report_sent_packet(1, vec![1, 2, 3].into());
+        let pto = tracker.probe_timeout().expect("an RTT sample");
+        assert!(pto < tracker.effective_rto());
+        tracker.time_source.advance(pto);
+        let mut asked = Vec::new();
+        let action = tracker.get_resend_admitted(|kind, _| {
+            asked.push(kind);
+            Err(Duration::from_millis(1))
+        });
+        assert_eq!(asked, vec![ResendKind::Probe]);
+        assert!(matches!(action, ResendAction::WaitUntil(_)), "{action:?}");
+        assert!(tracker.tlp_sent_packets.contains(&1), "marked probed");
+        assert!(!tracker.retransmitted_packets.contains(&1), "nothing sent");
+
+        let mut asked = Vec::new();
+        let _ = tracker.get_resend_admitted(|kind, _| {
+            asked.push(kind);
+            Ok(())
+        });
+        assert!(asked.is_empty(), "the skipped probe does not ask again");
+
+        tracker.time_source.advance(tracker.effective_rto());
+        let action = tracker.get_resend_admitted(|kind, _| {
+            assert_eq!(kind, ResendKind::Rto);
+            Ok(())
+        });
+        assert!(matches!(action, ResendAction::Resend(1, _)), "{action:?}");
+    }
+
+    /// A packet due for abandonment is abandoned without asking the cap,
+    /// since nothing is sent: refusals cannot hold flight past
+    /// `MAX_PACKET_RETRANSMITS`.
+    #[test]
+    fn abandonment_does_not_ask_the_cap() {
+        let mut tracker = mock_sent_packet_tracker();
+        tracker.report_sent_packet(1, vec![1, 2, 3].into());
+        for _ in 0..MAX_PACKET_RETRANSMITS {
+            tracker.time_source.advance(tracker.effective_rto());
+            assert!(matches!(
+                tracker.get_resend_admitted(|_, _| Ok(())),
+                ResendAction::Resend(1, _)
+            ));
+        }
+        tracker.time_source.advance(tracker.effective_rto());
+        let action = tracker.get_resend_admitted(|_, _| panic!("asked the cap to abandon"));
+        assert!(
+            matches!(action, ResendAction::Abandon { packet_id: 1, .. }),
+            "{action:?}"
+        );
+    }
+
+    /// With the node-wide egress cap held in debt above the retransmit limit
+    /// for good (its clock never moves), the connection's resends are
+    /// deferred at most one effective RTO in a row (`RetxDeferral`) and then
+    /// go uncapped, so lost packets are still abandoned after
+    /// `MAX_PACKET_RETRANSMITS` and their flight released, within twice the
+    /// time it takes with no cap.
+    #[test]
+    fn held_cap_debt_cannot_stop_abandonment() {
+        use crate::transport::egress_cap::{EgressCap, RetxAdmit, RetxDeferral};
+        let cap = EgressCap::new(10_000, VirtualTime::new());
+        cap.charge_unpaced(1_000_000);
+        let mut tracker = mock_sent_packet_tracker();
+        // Twenty lost packets: only the queue's head is ever asked, so a
+        // per-packet limit would hold each behind the one before it.
+        const PACKETS: u32 = 20;
+        for id in 0..PACKETS {
+            tracker.report_sent_packet(id, vec![0u8; 1_000].into());
+        }
+        let mut abandoned = 0;
+        let start = tracker.time_source.now_nanos();
+        let (mut deferred, mut uncapped, mut taken) = (0u32, 0u32, 0u32);
+        let mut run = RetxDeferral::default();
+        let abandoned_at = loop {
+            let rto = tracker.effective_rto();
+            let now = tracker.time_source.now_nanos();
+            let mut refused = false;
+            let action = tracker.get_resend_admitted(|kind, len| {
+                match run.admit(&cap, kind, len, rto, now) {
+                    RetxAdmit::Take(_) => {
+                        taken += 1;
+                        Ok(())
+                    }
+                    RetxAdmit::Uncapped => {
+                        uncapped += 1;
+                        Ok(())
+                    }
+                    RetxAdmit::Defer(wait) => {
+                        deferred += 1;
+                        refused = true;
+                        Err(wait)
+                    }
+                    RetxAdmit::SkipProbe => Err(Duration::ZERO),
+                }
+            });
+            match action {
+                ResendAction::Idle => {
+                    run.end_run(Some(&cap));
+                    break tracker.time_source.now_nanos();
+                }
+                ResendAction::WaitUntil(at) => {
+                    if !refused {
+                        run.end_run(Some(&cap));
+                    }
+                    tracker
+                        .time_source
+                        .advance(Duration::from_nanos(at.saturating_sub(now).max(1)));
+                }
+                ResendAction::Resend(..) | ResendAction::TlpProbe(..) => {}
+                ResendAction::Abandon { .. } => {
+                    abandoned += 1;
+                    if tracker.pending_len() == 0 {
+                        break tracker.time_source.now_nanos();
+                    }
+                }
+            }
+            assert!(deferred < 1_000_000, "never abandoned");
+        };
+        assert_eq!(taken, 0, "nothing fits a bucket held in debt");
+        assert_eq!(abandoned, PACKETS);
+        assert_eq!(
+            uncapped,
+            MAX_PACKET_RETRANSMITS * PACKETS,
+            "every resend went uncapped"
+        );
+        assert!(deferred > 0);
+        let elapsed = Duration::from_nanos(abandoned_at - start);
+        let bound = MAX_EFFECTIVE_RTO * 2 * (MAX_PACKET_RETRANSMITS + 1);
+        assert!(
+            elapsed <= bound,
+            "abandoned after {elapsed:?}, bound {bound:?}"
+        );
+        assert_eq!(tracker.pending_len(), 0, "flight released");
+    }
+
+    /// A booking in the share is handed back when its packet is acked: the
+    /// resend arm then sees `ResendAction::Idle` (or `PeerConnection::recv`'s
+    /// ACK path ends the run immediately when flight empties), so the next
+    /// connection to book gets the acked packet's slot.
+    #[test]
+    fn an_acked_booking_is_handed_back() {
+        use crate::transport::egress_cap::{EgressCap, RetxAdmit, RetxDeferral};
+        let cap_time = VirtualTime::new();
+        let cap = EgressCap::new(1_000_000, cap_time.clone());
+        // Spend the share (500 kB in its 1 s window), keeping the bucket
+        // clear of its debt limit.
+        while let Ok(take) = cap.try_take_retransmit(1_200) {
+            take.sent(1_200);
+            cap_time.advance(Duration::from_millis(2));
+        }
+        let mut tracker = mock_sent_packet_tracker();
+        tracker.report_sent_packet(1, vec![0u8; 1_200].into());
+        tracker.time_source.advance(tracker.effective_rto());
+        let rto = tracker.effective_rto();
+        let mut run = RetxDeferral::default();
+        let arm = |tracker: &mut SentPacketTracker<VirtualTime>, run: &mut RetxDeferral| {
+            let now = tracker.time_source.now_nanos();
+            let mut refused = false;
+            let action = tracker.get_resend_admitted(|kind, len| {
+                match run.admit(&cap, kind, len, rto, now) {
+                    RetxAdmit::Defer(wait) => {
+                        refused = true;
+                        Err(wait)
+                    }
+                    other @ (RetxAdmit::Take(_) | RetxAdmit::Uncapped | RetxAdmit::SkipProbe) => {
+                        panic!("expected a deferral, got {other:?}")
+                    }
+                }
+            });
+            if matches!(action, ResendAction::Idle | ResendAction::WaitUntil(_)) && !refused {
+                run.end_run(Some(&cap));
+            }
+        };
+        arm(&mut tracker, &mut run);
+        let slot = run.booked_slot().expect("booked");
+        let _ = tracker.report_received_receipts(&[1]);
+        arm(&mut tracker, &mut run);
+        assert_eq!(run.booked_slot(), None, "the run ended with the ack");
+        let mut other = RetxDeferral::default();
+        let _ = other.admit(&cap, ResendKind::Rto, 1_200, rto, 0);
+        assert_eq!(other.booked_slot(), Some(slot), "its slot was handed back");
+    }
+
+    #[test]
+    fn empty_tracker_reports_idle_and_no_next_deadline() {
+        let mut tracker = mock_sent_packet_tracker();
+        assert!(!tracker.has_pending());
+        assert_eq!(tracker.next_deadlines_nanos(), None);
+        assert_eq!(tracker.get_resend(), ResendAction::Idle);
+
+        // Sending then ACKing leaves a stale resend_queue entry that
+        // `next_deadlines_nanos` must drain to None.
+        tracker.report_sent_packet(1, vec![1, 2, 3].into());
+        assert!(tracker.has_pending());
+        assert!(tracker.next_deadlines_nanos().is_some());
+
+        let _ = tracker.report_received_receipts(&[1]);
+        assert!(!tracker.has_pending());
+        assert_eq!(tracker.next_deadlines_nanos(), None);
+
+        // Send and ACK a second packet so `get_resend` independently drains a
+        // stale resend_queue entry to Idle.
+        tracker.report_sent_packet(2, vec![4, 5, 6].into());
+        let _ = tracker.report_received_receipts(&[2]);
+        assert_eq!(tracker.get_resend(), ResendAction::Idle);
+    }
+
+    #[test]
+    fn next_deadline_tightens_on_backoff_reset_and_first_rtt_sample() {
+        let mut tracker = mock_sent_packet_tracker();
+        tracker.report_sent_packet(1, vec![1].into());
+        // Back off packet 1 to 4 s RTO.
+        for _ in 0..2 {
+            tracker.time_source.advance(tracker.effective_rto());
+            let ResendAction::Resend(id, pkt) = tracker.get_resend() else {
+                panic!("expected Resend");
+            };
+            tracker.refresh_sent_packet(id, pkt, None);
+        }
+        assert_eq!(tracker.rto_backoff(), 4);
+        let p2_sent = tracker.time_source.now_nanos();
+        tracker.report_sent_packet(2, vec![2].into());
+
+        // Acking packet 1 resets backoff to 1 (and without RTT sample because
+        // packet 1 was retransmitted, effective_rto drops to 1 s).
+        let _ = tracker.report_received_receipts(&[1]);
+        assert_eq!(tracker.rto_backoff(), 1);
+        let (tightened, rto_deadline) = tracker
+            .next_deadlines_nanos()
+            .expect("packet 2 still pending");
+        assert_eq!(
+            tightened,
+            p2_sent + Duration::from_secs(1).as_nanos() as u64
+        );
+        assert_eq!(rto_deadline, tightened);
+
+        // Now establish a 20 ms RTT sample via packet 3 so TLP (PTO = 40 ms)
+        // becomes active for packet 4 while RTO stays at MIN_RTO (500 ms).
+        tracker.report_sent_packet(3, vec![3].into());
+        tracker.time_source.advance(Duration::from_millis(20));
+        let p4_sent = tracker.time_source.now_nanos();
+        tracker.report_sent_packet(4, vec![4].into());
+        let _ = tracker.report_received_receipts(&[2, 3]);
+        let (tlp_deadline, p4_rto_deadline) = tracker
+            .next_deadlines_nanos()
+            .expect("packet 4 still pending");
+        assert_eq!(
+            tlp_deadline,
+            p4_sent + Duration::from_millis(40).as_nanos() as u64,
+            "first RTT sample must tighten earliest deadline to TLP (2*SRTT)"
+        );
+        assert_eq!(
+            p4_rto_deadline,
+            p4_sent + Duration::from_millis(500).as_nanos() as u64,
+            "rto_deadline must remain separate from TLP deadline"
+        );
+    }
+
+    #[test]
+    fn drop_stream_removing_head_raises_new_flight_for_remaining_packets() {
+        let mut tracker = mock_sent_packet_tracker();
+        let signal = tracker.new_flight_signal();
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // Leave a stale (already-acked) packet 0 ahead of s1 in resend_queue.
+        tracker.report_sent_packet(0, vec![0].into());
+        let s1 = StreamId::next_transport_internal();
+        let s2 = StreamId::next_transport_internal();
+        let s3 = StreamId::next_transport_internal();
+        send_stream_packets(&mut tracker, s1, 1..2);
+        send_stream_packets(&mut tracker, s2, 2..3);
+        send_stream_packets(&mut tracker, s3, 3..4);
+        let _ = tracker.report_received_receipts(&[0]);
+        // Consume the initial empty->non-empty signal.
+        assert!(signal.poll_take(&mut cx).is_ready());
+        assert!(signal.poll_take(&mut cx).is_pending());
+
+        // Dropping a non-head stream (s3) must NOT raise new_flight.
+        assert!(tracker.drop_stream(s3) > 0);
+        assert!(
+            signal.poll_take(&mut cx).is_pending(),
+            "dropping a non-head stream must not raise new_flight"
+        );
+
+        // Dropping s1 removes the oldest *live* packet (behind stale packet 0)
+        // while s2 stays in flight: must prune stale front and raise new_flight.
+        assert!(tracker.drop_stream(s1) > 0);
+        assert!(
+            signal.poll_take(&mut cx).is_ready(),
+            "dropping oldest live head stream behind stale entry must raise new_flight"
+        );
+
+        // Dropping the last remaining stream (s2) also raises new_flight so
+        // recv() immediately hits ResendAction::Idle to disarm and refund any
+        // active EgressCap deferral booking.
+        assert!(tracker.drop_stream(s2) > 0);
+        assert!(
+            signal.poll_take(&mut cx).is_ready(),
+            "dropping the last remaining head stream must raise new_flight"
+        );
     }
 }

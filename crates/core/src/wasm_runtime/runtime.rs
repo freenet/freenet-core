@@ -363,10 +363,21 @@ pub(super) enum Key {
     Delegate(DelegateKey),
 }
 
+impl From<ContractError> for ContractExecError {
+    /// Contract WASM chooses the text of the error it returns; bound it here so
+    /// every log line and client reply built from this error is bounded.
+    fn from(err: ContractError) -> Self {
+        Self::ContractError(super::error::bound_contract_error(err))
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum ContractExecError {
+    /// Guest-returned errors reach this variant through the `From` impl, which
+    /// bounds the guest-supplied text. Constructing it directly (tests, mocks)
+    /// bypasses that bound, so only do so with host-authored text.
     #[error(transparent)]
-    ContractError(#[from] ContractError),
+    ContractError(ContractError),
 
     #[error("Attempted to perform a put for an already put contract ({0}), use update instead")]
     DoublePut(ContractKey),
@@ -376,6 +387,12 @@ pub enum ContractExecError {
 
     #[error("unexpected result from contract interface")]
     UnexpectedResult,
+
+    /// The module returned a buffer or result location that does not lie in
+    /// memory it owns, or a result descriptor of the wrong kind. Refused
+    /// before the host reads or writes through it; see `wasm_runtime::guest_mem`.
+    #[error("WASM module returned an invalid memory reference: {0}")]
+    InvalidGuestMemory(#[from] super::guest_mem::GuestMemoryError),
 
     #[error(
         "The operation ran out of gas. This might be caused by an infinite loop or an inefficient computation."
@@ -409,6 +426,13 @@ pub enum ContractExecError {
     /// difference matters to any caller that treats "could not judge" as benign.
     #[error("module is not a contract: missing required export(s): {missing}")]
     MissingContractExports { missing: String },
+
+    /// The module's code was refused before compilation (outside the shape
+    /// limits) or failed to compile. A property of the code, so permanent for
+    /// it. Produced only by the host's `classify_compile_result`; classification
+    /// is by typed provenance on `ExecutorError`, not by this text.
+    #[error("module rejected: {0}")]
+    InvalidModule(String),
 }
 
 pub struct RuntimeConfig {
@@ -452,6 +476,21 @@ pub struct RuntimeConfig {
     /// the memory the node may use AND the disk actually free on the cache's
     /// mount, instead of pinning a flat constant or a RAM-only figure.
     pub wasmtime_cache_size_bytes: Option<u64>,
+    /// How the node bounds the compile of contract code (config
+    /// `compile-isolation`). Default `off`: the compile path is unchanged.
+    pub compile_isolation: crate::config::CompileIsolationMode,
+    /// Whether delegate code is covered too when enforcing (set on hosted nodes).
+    pub compile_isolation_delegates: bool,
+    /// Where the compile counters are published; `None` keeps them private to
+    /// the engine.
+    pub(crate) compile_metrics:
+        Option<std::sync::Arc<super::engine::compile_worker::metrics::CompileMetrics>>,
+    /// Test seam: the process that plays the worker.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) compile_worker_test: Option<(
+        super::engine::compile_worker::supervisor::Launcher,
+        super::engine::compile_worker::caps::Policy,
+    )>,
 }
 
 /// Lower clamp for the node-relative wasmtime **on-disk compile cache** soft
@@ -954,6 +993,11 @@ impl Default for RuntimeConfig {
             // it, so tests and sims see unchanged wasmtime cache behavior.
             wasmtime_cache_dir: None,
             wasmtime_cache_size_bytes: None,
+            compile_isolation: crate::config::CompileIsolationMode::Off,
+            compile_isolation_delegates: false,
+            compile_metrics: None,
+            #[cfg(all(test, target_os = "linux"))]
+            compile_worker_test: None,
         }
     }
 }
@@ -987,7 +1031,7 @@ pub struct Runtime {
     pub(crate) contract_store: ContractStore,
     /// LRU cache of compiled contract modules (shared across pool executors),
     /// keyed by the CODE hash rather than the contract instance — see
-    /// [`SharedModuleCache`] and `prepare_contract_call_inner`.
+    /// [`SharedModuleCache`] and `contract_module_inner`.
     pub(super) contract_modules: SharedModuleCache<CodeHash>,
 
     /// Optional state storage backend, read by the delegate
@@ -1058,6 +1102,11 @@ impl Runtime {
         self.engine.is_healthy()
     }
 
+    /// See `WasmEngine::set_store_arena_budget_bytes`.
+    pub(crate) fn set_store_arena_budget_bytes(&mut self, bytes: u64) {
+        self.engine.set_store_arena_budget_bytes(bytes);
+    }
+
     /// Get a clone of the backend engine for sharing with other runtimes.
     pub(crate) fn clone_backend_engine(&self) -> BackendEngine {
         self.engine.clone_backend_engine()
@@ -1125,13 +1174,17 @@ impl Runtime {
     ///
     /// PERFORMANCE: this decrypts every entry AND writes each to disk (one ReDb
     /// index update + one file per secret), synchronously. The live-import caller
-    /// (`RuntimePool::import_secrets`) runs it ON the contract loop (serialized
-    /// with delegate `store_secret`) — DELIBERATELY on-loop, because the import
-    /// WRITES and the store write path assumes node-wide write serialization
-    /// (running it off-loop would let it race another writer on the same secret
-    /// file). The loop-block is acceptable: the endpoint is loopback +
-    /// dashboard-gated (a one-shot operator migration), not the authenticated-
-    /// remote DoS surface that justified moving the read-only EXPORT off-loop.
+    /// (`RuntimePool::import_secrets`) runs it on the node's delegate executor,
+    /// under that executor's lock (`PooledDelegateRunner::with_executor`), the
+    /// same lock every delegate `process()` and so every delegate
+    /// `store_secret` takes: the import WRITES and the store write path assumes
+    /// node-wide write serialization, so running it anywhere else would let it
+    /// race another writer on the same secret file. (Before the delegate lane
+    /// that serialization came from running on the contract loop; the loop
+    /// still handles the event and waits for the lock.) The wait is acceptable:
+    /// the endpoint is loopback + dashboard-gated (a one-shot operator
+    /// migration), not the authenticated-remote DoS surface that justified
+    /// moving the read-only EXPORT off-loop.
     pub(crate) fn import_secret_bundle(
         &mut self,
         bundle: &[u8],
@@ -1161,8 +1214,11 @@ impl Runtime {
     /// [`SecretsStore::migrate_secrets`] for the full contract (Local-only DEK
     /// carve-out, no-delete invariant, one-shot / anti-resurrection marker).
     ///
-    /// Runs ON the contract loop (serialized with delegate `store_secret`),
-    /// mirroring the on-loop write discipline of `import_secret_bundle`.
+    /// Must run serialized with delegate `store_secret`, as
+    /// `import_secret_bundle` does. That used to mean "on the contract loop";
+    /// since the delegate lane it means "under the delegate executor's lock"
+    /// (`PooledDelegateRunner`), which every delegate run and the live import
+    /// take. Re-wiring this must go through that lock too.
     ///
     /// HAS NO CALLER as of GHSA-824h-7x5x-wfmf. Its only one was the
     /// `DelegateRequest::RegisterDelegateWithPredecessors` handler in
@@ -1316,31 +1372,36 @@ impl Runtime {
         T: AsRef<[u8]>,
     {
         let data = data.as_ref();
-        // classify_result: a guest-entry epoch interrupt → Timeout class (#4864 round-5).
-        let builder_ptr =
-            super::classify_result(self.engine.initiate_buffer(handle, data.len() as u32))?;
-        let linear_mem = self.linear_mem(handle)?;
-        // SAFETY: `builder_ptr` is returned by the WASM allocator and points to a valid
-        // `BufferBuilder` within the instance's linear memory described by `linear_mem`.
-        unsafe {
-            Ok(BufferMut::from_ptr(
-                builder_ptr as *mut BufferBuilder,
-                linear_mem,
-            ))
-        }
+        self.init_buf_with_capacity(handle, data.len())
     }
 
+    /// Ask the guest to allocate a buffer of `capacity` bytes and return a
+    /// host view of it.
+    ///
+    /// The builder offset the guest returns, and every field inside the
+    /// builder, are guest-controlled. They are checked against the instance's
+    /// linear memory (`guest_mem::check_buffer_builder`) before stdlib's
+    /// `BufferMut::from_ptr` turns them into references; a value outside
+    /// memory is refused with `ContractExecError::InvalidGuestMemory`.
     pub(super) fn init_buf_with_capacity(
         &mut self,
         handle: &InstanceHandle,
         capacity: usize,
     ) -> RuntimeResult<BufferMut<'_>> {
+        let capacity =
+            u32::try_from(capacity).map_err(|_| ContractExecError::InvalidArrayLength(capacity))?;
         // classify_result: a guest-entry epoch interrupt → Timeout class (#4864 round-5).
-        let builder_ptr =
-            super::classify_result(self.engine.initiate_buffer(handle, capacity as u32))?;
+        let builder_ptr = super::classify_result(self.engine.initiate_buffer(handle, capacity))?;
+        // Fetched after the guest call: the allocator may have grown, and so
+        // moved, linear memory.
         let linear_mem = self.linear_mem(handle)?;
-        // SAFETY: `builder_ptr` is returned by the WASM allocator and points to a valid
-        // `BufferBuilder` within the instance's linear memory described by `linear_mem`.
+        super::guest_mem::check_buffer_builder(&linear_mem, builder_ptr)
+            .map_err(ContractExecError::from)?;
+        // SAFETY: `check_buffer_builder` verified that the builder, its two
+        // position counters and its data region all lie inside `linear_mem`,
+        // are suitably aligned and pairwise disjoint, and that both positions
+        // are within the capacity. `linear_mem` describes the live memory and
+        // no guest code runs while the returned `BufferMut` borrows `self`.
         unsafe {
             Ok(BufferMut::from_ptr(
                 builder_ptr as *mut BufferBuilder,
@@ -1507,6 +1568,16 @@ impl Runtime {
         self.prepare_contract_call_inner(key, parameters, req_bytes, Some(already_fetched))
     }
 
+    /// The compiled module for `key`'s code, from the shared cache or compiled
+    /// now. Does not create an instance.
+    pub(super) fn contract_module(
+        &mut self,
+        key: &ContractKey,
+        parameters: &Parameters,
+    ) -> RuntimeResult<<Engine as WasmEngine>::Module> {
+        self.contract_module_inner(key, parameters, None)
+    }
+
     fn prepare_contract_call_inner(
         &mut self,
         key: &ContractKey,
@@ -1514,6 +1585,21 @@ impl Runtime {
         req_bytes: usize,
         already_fetched: Option<&ContractContainer>,
     ) -> RuntimeResult<RunningInstance> {
+        let module = self.contract_module_inner(key, parameters, already_fetched)?;
+        RunningInstance::new(
+            &mut self.engine,
+            &module,
+            Key::Contract(*key.id()),
+            req_bytes,
+        )
+    }
+
+    fn contract_module_inner(
+        &mut self,
+        key: &ContractKey,
+        parameters: &Parameters,
+        already_fetched: Option<&ContractContainer>,
+    ) -> RuntimeResult<<Engine as WasmEngine>::Module> {
         // Resolve the CODE hash this instance runs, which is what the compiled
         // module is keyed by (issue #5268). Compilation only ever sees the WASM
         // code — parameters are written into linear memory at call time — so N
@@ -1593,7 +1679,7 @@ impl Runtime {
             // see `warn_on_host_clock_import` for why here and not
             // `store_contract`, and for the once-per-code-hash bound.
             warn_on_host_clock_import(key, &code_hash, &code);
-            let module = self.engine.compile(&code)?;
+            let module = super::classify_compile_result(self.engine.compile_contract(&code))?;
             let compiled_size = self.engine.module_compiled_size(&module);
             // Re-check cache: the lock was released before compilation, so
             // another executor may have compiled and cached this contract
@@ -1608,12 +1694,7 @@ impl Runtime {
                 module
             }
         };
-        RunningInstance::new(
-            &mut self.engine,
-            &module,
-            Key::Contract(*key.id()),
-            req_bytes,
-        )
+        Ok(module)
     }
 
     /// Refuse a run of `key` whose `params` do not derive it under
@@ -1676,7 +1757,7 @@ impl Runtime {
                 .fetch_delegate(key, params)
                 .ok_or_else(|| RuntimeInnerError::DelegateNotFound(key.clone()))?;
             let code = delegate.code().as_ref().to_vec();
-            let module = self.engine.compile(&code)?;
+            let module = super::classify_compile_result(self.engine.compile(&code))?;
             let compiled_size = self.engine.module_compiled_size(&module);
             // Re-check cache: the lock was released before compilation, so
             // another executor may have compiled and cached this delegate.
@@ -1713,6 +1794,13 @@ impl super::contract::ContractStoreBridge for Runtime {
 
     fn code_blob_stored(&self, code_hash: &CodeHash) -> bool {
         self.contract_store.code_blob_stored(code_hash)
+    }
+
+    fn fetch_code_by_hash(
+        &self,
+        code_hash: &CodeHash,
+    ) -> Option<std::sync::Arc<ContractCode<'static>>> {
+        self.contract_store.fetch_code_by_hash(code_hash)
     }
 
     fn store_contract(&mut self, contract: ContractContainer) -> Result<(), anyhow::Error> {
@@ -2853,7 +2941,7 @@ mod host_clock_warning_call_site_pin {
         out
     }
 
-    /// `prepare_contract_call_inner`'s body with whole-line comments stripped.
+    /// `contract_module_inner`'s body with whole-line comments stripped.
     ///
     /// Stripping is load-bearing: the call site carries a comment naming
     /// `warn_on_host_clock_import`, so a scrape over the raw body would be
@@ -2862,10 +2950,10 @@ mod host_clock_warning_call_site_pin {
     /// `fdev`'s `code_only`).
     fn call_site_code() -> String {
         let src = include_str!("runtime.rs");
-        let signature = "fn prepare_contract_call_inner(";
+        let signature = "fn contract_module_inner(";
         let start = src
             .find(signature)
-            .expect("prepare_contract_call_inner not found in runtime.rs");
+            .expect("contract_module_inner not found in runtime.rs");
         let first_test_mod = src
             .find("\n#[cfg(test)]")
             .expect("runtime.rs has no test module");
@@ -2926,8 +3014,8 @@ mod host_clock_warning_call_site_pin {
     fn the_scrape_sees_real_code() {
         let body = call_site_code();
         assert!(
-            body.contains("self.engine.compile(&code)?"),
-            "the scraped region is not prepare_contract_call_inner's body any more"
+            body.contains("self.engine.compile_contract(&code)"),
+            "the scraped region is not contract_module_inner's body any more"
         );
         assert!(
             !body.contains("// Deprecation notice for #5465"),

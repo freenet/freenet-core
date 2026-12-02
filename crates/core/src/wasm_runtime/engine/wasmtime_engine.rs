@@ -140,6 +140,14 @@
 //! ```
 //!
 //! We wrap with `block_on_async()` to maintain a synchronous interface for callers.
+//!
+//! That `block_on_async` call runs inside a job passed to
+//! `execute_wasm_blocking` / `execute_wasm_blocking_within`, not on the
+//! caller's thread: every production guest entry (the typed calls through
+//! `call_typed_blocking`, the allocator export, and instance setup in
+//! `create_instance`) runs off the calling thread under the wall-clock
+//! backstop, with a host-side panic returned as an error. `call_void`, used
+//! only by tests, is the exception.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -148,11 +156,27 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use wasmtime::{
-    Cache, CacheConfig, Caller, Config, Engine, EngineWeak, Error as WasmtimeError, Instance,
-    Linker, Module, OptLevel, ResourceLimiter, Store,
+    AsContextMut, Cache, CacheConfig, Caller, Config, Engine, EngineWeak, Error as WasmtimeError,
+    Instance, Linker, Module, OptLevel, ResourceLimiter, Store,
 };
 
+use super::compile_verdicts::CompileVerdictCache;
+use super::compile_worker::metrics::Outcome;
+use super::compile_worker::{CodeKind, Isolation};
+
+/// Identity of the compiler behind `engine`: wasmtime's own compatibility hash,
+/// which covers the wasmtime version, the compiler target and flags and the
+/// enabled WebAssembly features. Remembered compile refusals are keyed by it, so
+/// a wasmtime upgrade or a changed engine configuration never answers from a
+/// verdict another compiler recorded.
+pub(crate) fn engine_compat_id(engine: &Engine) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    engine.precompile_compatibility_hash().hash(&mut hasher);
+    hasher.finish()
+}
 use super::{InstanceHandle, WasmEngine, WasmError};
+use crate::util::time_source::{DynTimeSource, InstantTimeSrc};
 use crate::wasm_runtime::ContractError;
 use crate::wasm_runtime::native_api::{self, MEM_ADDR};
 use crate::wasm_runtime::runtime::RuntimeConfig;
@@ -170,6 +194,51 @@ use super::{DEFAULT_MAX_MEMORY_PAGES, WASM_PAGE_SIZE};
 ///
 /// Keyed by blake3 hash of the raw WASM bytes. Entries are removed after
 /// compilation when no other thread is waiting, preventing unbounded growth.
+/// RAII guard that removes a per-hash entry from `compile_coalesce_map()` when
+/// the last thread referencing it finishes compiling (whether compilation
+/// succeeds, is refused, or unwinds).
+///
+/// Must be declared BEFORE the `MutexGuard` so Rust unlocks the mutex FIRST and
+/// drops this guard SECOND. In `Drop`, we downgrade to a `Weak` (preventing ABA
+/// pointer reuse), drop our own `Arc` first, and then atomically remove the map
+/// entry under DashMap's shard write lock iff `strong_count == 1` (only the map
+/// still holds it). Whichever contending thread performs the final `2 -> 1`
+/// drop is guaranteed to run `remove_if` afterward and observe `strong_count == 1`.
+struct CoalesceEntryGuard<'a> {
+    map: &'a DashMap<[u8; 32], Arc<Mutex<()>>>,
+    hash: [u8; 32],
+    mutex: Option<Arc<Mutex<()>>>,
+}
+
+impl<'a> CoalesceEntryGuard<'a> {
+    fn acquire(map: &'a DashMap<[u8; 32], Arc<Mutex<()>>>, hash: [u8; 32]) -> Self {
+        let mutex = map.entry(hash).or_default().clone();
+        Self {
+            map,
+            hash,
+            mutex: Some(mutex),
+        }
+    }
+
+    fn mutex(&self) -> &Mutex<()> {
+        self.mutex
+            .as_deref()
+            .expect("CoalesceEntryGuard mutex is present until Drop")
+    }
+}
+
+impl Drop for CoalesceEntryGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mutex) = self.mutex.take() {
+            let weak = Arc::downgrade(&mutex);
+            drop(mutex);
+            self.map.remove_if(&self.hash, |_, v| {
+                std::sync::Weak::as_ptr(&weak) == Arc::as_ptr(v) && Arc::strong_count(v) == 1
+            });
+        }
+    }
+}
+
 fn compile_coalesce_map() -> &'static DashMap<[u8; 32], Arc<Mutex<()>>> {
     static MAP: OnceLock<DashMap<[u8; 32], Arc<Mutex<()>>>> = OnceLock::new();
     MAP.get_or_init(DashMap::new)
@@ -183,20 +252,333 @@ fn compile_coalesce_map() -> &'static DashMap<[u8; 32], Arc<Mutex<()>>> {
 /// then get a near-instant disk-cache hit from `Module::new()`. Runs
 /// synchronously on the calling thread — the offload decision is made one level
 /// up in `compile()`.
-fn compile_coalesced(engine: &Engine, code: &[u8]) -> Result<Module, WasmError> {
-    let hash = *blake3::hash(code).as_bytes();
-    let map = compile_coalesce_map();
-    let mutex = map.entry(hash).or_default().clone();
-    let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+fn compile_coalesced(
+    engine: &Engine,
+    verdicts: &CompileVerdictCache,
+    isolation: &Isolation,
+    kind: CodeKind,
+    code: &[u8],
+) -> Result<Module, WasmError> {
+    compile_coalesced_with(engine, verdicts, isolation, kind, code, &|engine, code| {
+        #[cfg(test)]
+        MODULE_NEW_CALLS.with(|calls| calls.set(calls.get() + 1));
+        run_in_compile_pool(|| {
+            #[cfg(test)]
+            POOL_THREADS_SEEN.store(rayon::current_num_threads(), Ordering::SeqCst);
+            Module::new(engine, code)
+        })
+        .and_then(|compiled| compiled)
+    })
+}
 
-    let result = Module::new(engine, code).map_err(|e| WasmError::Compile(e.to_string()));
+/// Threads of the pool every compile runs on: the cores, at most 4. wasmtime
+/// compiles a module's functions in parallel and each thread holds one
+/// function's compiler state, so the pool size, not the machine's core count,
+/// bounds the compiler's working memory.
+pub(crate) fn compile_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 4)
+}
 
-    // Clean up when no other thread holds or is waiting on this entry.
-    // If another thread grabbed a clone between our entry() and lock(),
-    // strong_count > 1 and we leave the entry for them to clean up.
-    if Arc::strong_count(&mutex) == 1 {
-        map.remove(&hash);
+/// The pool all compiles share, or why it could not be started.
+fn compile_pool() -> &'static Result<rayon::ThreadPool, String> {
+    static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(compile_threads())
+            .thread_name(|i| format!("wasm-compile-{i}"))
+            .build()
+            .map_err(|e| format!("the compile thread pool did not start: {e}"))
+    })
+}
+
+/// Run `f` on `pool`, or report why there is no pool.
+fn install_in<R: Send>(
+    pool: &Result<rayon::ThreadPool, String>,
+    f: impl FnOnce() -> R + Send,
+) -> wasmtime::Result<R> {
+    match pool {
+        Ok(pool) => Ok(pool.install(f)),
+        Err(reason) => Err(wasmtime::Error::msg(reason.clone())),
     }
+}
+
+/// Compile `code` on the shared compile pool, exactly as the node does.
+#[cfg(target_os = "linux")]
+pub(crate) fn compile_module_in_pool(engine: &Engine, code: &[u8]) -> wasmtime::Result<Module> {
+    run_in_compile_pool(|| Module::new(engine, code)).and_then(|compiled| compiled)
+}
+
+/// The engine the compile worker process uses (see
+/// [`WasmtimeEngine::create_worker_engine`]). Named here so code outside this
+/// file does not name the backend crate.
+#[cfg(target_os = "linux")]
+pub(crate) type WorkerEngine = Engine;
+
+/// How compiling one module on a [`WorkerEngine`] ended. The texts are bounded.
+#[cfg(target_os = "linux")]
+pub(crate) enum WorkerCompile {
+    /// The module compiled.
+    Compiled,
+    /// The system ran out of memory while compiling.
+    OutOfMemory(String),
+    /// The module is not valid WebAssembly.
+    Invalid(String),
+    /// Compiling failed although the module validates.
+    Internal(String),
+}
+
+/// Whether `error` (or anything in its chain) says the system ran out of memory.
+#[cfg(target_os = "linux")]
+fn is_out_of_memory(error: &wasmtime::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.raw_os_error() == Some(12) {
+                return true;
+            }
+        }
+        let text = cause.to_string();
+        text.contains("Cannot allocate memory")
+            || text.contains("out of memory")
+            || text.contains("memory allocation of")
+    })
+}
+
+/// Compile `code` on the shared compile pool and classify how it ended; the
+/// compiled module is dropped.
+#[cfg(target_os = "linux")]
+pub(crate) fn compile_and_classify(engine: &WorkerEngine, code: &[u8]) -> WorkerCompile {
+    use super::compile_limits::bounded_text;
+    match compile_module_in_pool(engine, code) {
+        Ok(module) => {
+            drop(module);
+            WorkerCompile::Compiled
+        }
+        Err(error) => {
+            if is_out_of_memory(&error) {
+                return WorkerCompile::OutOfMemory(bounded_text(&error));
+            }
+            match Module::validate(engine, code) {
+                Err(invalid) => WorkerCompile::Invalid(bounded_text(&invalid)),
+                Ok(()) => WorkerCompile::Internal(bounded_text(&error)),
+            }
+        }
+    }
+}
+
+/// Run `f` so that wasmtime's parallel compilation uses [`compile_pool`].
+fn run_in_compile_pool<R: Send>(f: impl FnOnce() -> R + Send) -> wasmtime::Result<R> {
+    install_in(compile_pool(), f)
+}
+
+// Test seam: the size of the pool the last compile ran in.
+#[cfg(test)]
+static POOL_THREADS_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Most Cranelift compiles allowed to run at once on this node: a quarter of
+/// the cores, at least 1 and at most 4. Each compile may itself use every core
+/// (wasmtime compiles a module's functions in parallel), so this bounds the
+/// node-wide CPU and memory that compiles use.
+pub(crate) fn compile_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get() / 4)
+        .clamp(1, 4)
+}
+
+/// A counting semaphore over compiles.
+pub(crate) struct CompileGate {
+    free: Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+/// Held while a compile runs; releases its slot on drop.
+pub(crate) struct CompilePermit<'a>(&'a CompileGate);
+
+impl CompileGate {
+    pub(crate) fn new(permits: usize) -> Self {
+        Self {
+            free: Mutex::new(permits),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Wait for a free slot.
+    pub(crate) fn acquire(&self) -> CompilePermit<'_> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        CompilePermit(self)
+    }
+
+    /// Take a free slot if there is one.
+    #[cfg(test)]
+    pub(crate) fn try_acquire(&self) -> Option<CompilePermit<'_>> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if *free == 0 {
+            return None;
+        }
+        *free -= 1;
+        Some(CompilePermit(self))
+    }
+}
+
+impl Drop for CompilePermit<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The node-wide compile gate.
+fn compile_gate() -> &'static CompileGate {
+    static GATE: OnceLock<CompileGate> = OnceLock::new();
+    GATE.get_or_init(|| CompileGate::new(compile_concurrency()))
+}
+
+/// How a failed compile of an accepted module is handled.
+enum CompileFailure {
+    /// The engine finds the module invalid: a property of the bytes.
+    Invalid(super::compile_limits::CompileRefusal),
+    /// Any other failure (an allocation or disk error while compiling).
+    Other(String),
+}
+
+/// `validated` is the engine's own validation of the module whose compile
+/// failed with `error`. Only an invalid module is a property of the bytes; every
+/// other failure may be transient and is not remembered.
+fn classify_compile_failure(
+    validated: wasmtime::Result<()>,
+    error: &wasmtime::Error,
+) -> CompileFailure {
+    use super::compile_limits::{CompileRefusal, bounded_text};
+    match validated {
+        Err(invalid) => CompileFailure::Invalid(CompileRefusal::Malformed(bounded_text(&invalid))),
+        Ok(()) => CompileFailure::Other(bounded_text(error)),
+    }
+}
+
+/// The counter a scan refusal falls under. The other forty-odd variants are
+/// structural limits and count together.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn prefilter_outcome(refusal: &super::compile_limits::CompileRefusal) -> Outcome {
+    use super::compile_limits::CompileRefusal as R;
+    match refusal {
+        R::ModuleTooLarge { .. } => Outcome::RefusedSize,
+        R::NotBinary(_) => Outcome::RefusedText,
+        R::Malformed(_) => Outcome::RefusedFeature,
+        _ => Outcome::RefusedLimit,
+    }
+}
+
+// Test seam: counts calls to the compiler on this thread.
+#[cfg(test)]
+thread_local! {
+    static MODULE_NEW_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`compile_coalesced`] with the compiler call supplied by the caller (the
+/// tests substitute a failing one).
+fn compile_coalesced_with(
+    engine: &Engine,
+    verdicts: &CompileVerdictCache,
+    isolation: &Isolation,
+    kind: CodeKind,
+    code: &[u8],
+    new_module: &dyn Fn(&Engine, &[u8]) -> wasmtime::Result<Module>,
+) -> Result<Module, WasmError> {
+    use super::compile_limits::{check_input_size, check_module};
+    // The coarse acceptance check covers contract code always and delegate code
+    // only on hosted nodes; any other delegate is compiled as it always was.
+    let checked = isolation.coarse_check_applies(kind);
+    // Bound the input before hashing or converting it.
+    if checked {
+        if let Err(refusal) = check_input_size(code) {
+            isolation.metrics().count(Outcome::RefusedSize);
+            return Err(refusal.into());
+        }
+    }
+    let input_hash = *blake3::hash(code).as_bytes();
+    // Refusals are remembered by code hash alone, and are recorded only for code
+    // the acceptance check covers. Code it does not cover (a delegate on a
+    // non-hosted node) must not be refused by a verdict a contract compile of
+    // the same bytes left behind.
+    if checked {
+        if let Some(refusal) = verdicts.get(&input_hash) {
+            isolation.metrics().count_cached_refusal(&refusal);
+            return Err(WasmError::CompileRefused(refusal));
+        }
+    }
+    // Refuse modules outside the acceptance rule before any compile work (see
+    // `compile_limits`). Only the binary format is accepted from here on: the
+    // text format is converted by a parser that runs before any limit, so it is
+    // not taken from this path. A caller that holds text converts it first.
+    let coarse = if checked {
+        check_module(code).map(Some)
+    } else {
+        Ok(None)
+    };
+    match coarse {
+        Ok(None) => {}
+        Ok(Some(shape)) => {
+            // Early warning, once per code hash: a module this close to a
+            // limit may be refused by a release that tightens it.
+            if let Some((limit_name, value, limit)) = super::compile_limits::nearest_limit(&shape) {
+                if verdicts.first_near_limit_report(&input_hash) {
+                    tracing::info!(
+                        code_hash = %blake3::Hash::from(input_hash),
+                        limit_name,
+                        value,
+                        limit,
+                        "WASM module is close to a compile limit"
+                    );
+                }
+            }
+        }
+        Err(refusal) => {
+            tracing::info!(reason = %refusal, "WASM module refused before compilation");
+            isolation.metrics().count(prefilter_outcome(&refusal));
+            verdicts.insert(input_hash, refusal.clone());
+            return Err(WasmError::CompileRefused(refusal));
+        }
+    }
+    // The input is the binary that is compiled, so one hash serves both the
+    // verdict cache and the coalescing map.
+    let hash = input_hash;
+    let map = compile_coalesce_map();
+    let coalesce = CoalesceEntryGuard::acquire(map, hash);
+    let _guard = coalesce.mutex().lock().unwrap_or_else(|e| e.into_inner());
+    // At most `compile_concurrency()` compiles run at once on this node, so they
+    // cannot take every core. The permit is
+    // taken after the per-hash mutex: a thread waiting on a sibling compile of
+    // the same bytes holds no permit, and a permit holder never waits on
+    // another, so the two cannot deadlock.
+    //
+    // The compile worker, when the node runs one, judges the module first and
+    // holds its own slot (taken before this one, always in this order) until the
+    // node's compile below has ended. It never changes what is compiled: a module
+    // it accepts is compiled here exactly as without it.
+    let ticket = isolation.admit(&hash, code, kind, verdicts)?;
+    let _permit = compile_gate().acquire();
+
+    let result = match new_module(engine, code) {
+        Ok(module) => Ok(module),
+        // Only a module the engine itself finds invalid is remembered: that is a
+        // property of the bytes. Any other failure is not, so a transient fault
+        // never refuses valid code.
+        Err(error) => match classify_compile_failure(Module::validate(engine, code), &error) {
+            CompileFailure::Invalid(refusal) => {
+                tracing::info!(reason = %refusal, "WASM module refused before compilation");
+                verdicts.insert(input_hash, refusal.clone());
+                Err(WasmError::CompileRefused(refusal))
+            }
+            CompileFailure::Other(message) => Err(WasmError::Compile(message)),
+        },
+    };
+
+    ticket.finish(result.is_ok());
 
     result
 }
@@ -236,14 +618,22 @@ fn compile_coalesced(engine: &Engine, code: &[u8]) -> Result<Module, WasmError> 
 /// The result is the same compiled `Module` regardless of which path runs; only
 /// *where* the Cranelift work happens differs. This means offload can never
 /// panic and is inherently inline off the multi-thread path.
-fn compile_offloaded(engine: Engine, code: Vec<u8>) -> Result<Module, WasmError> {
+fn compile_offloaded(
+    engine: Engine,
+    verdicts: Arc<CompileVerdictCache>,
+    isolation: Arc<Isolation>,
+    kind: CodeKind,
+    code: Vec<u8>,
+) -> Result<Module, WasmError> {
     use tokio::runtime::RuntimeFlavor;
 
     match tokio::runtime::Handle::try_current() {
         // Only a multi-threaded runtime can legally run `block_in_place`; it is
         // also the only context (production) where offloading actually helps.
         Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            let join = tokio::task::spawn_blocking(move || compile_coalesced(&engine, &code));
+            let join = tokio::task::spawn_blocking(move || {
+                compile_coalesced(&engine, &verdicts, &isolation, kind, &code)
+            });
             match tokio::task::block_in_place(|| handle.block_on(join)) {
                 Ok(result) => result,
                 Err(e) if e.is_panic() => {
@@ -256,7 +646,7 @@ fn compile_offloaded(engine: Engine, code: Vec<u8>) -> Result<Module, WasmError>
         // No runtime, or a current_thread runtime: compile inline on the calling
         // thread. block_in_place would PANIC on a current_thread runtime, and
         // both this and the no-runtime case want a deterministic inline compile.
-        _ => compile_coalesced(&engine, &code),
+        _ => compile_coalesced(&engine, &verdicts, &isolation, kind, &code),
     }
 }
 
@@ -367,13 +757,19 @@ const STORE_ARENA_MAX_BYTES: usize = 256 * 1024 * 1024;
 ///
 /// # Sizing
 ///
-/// `clamp(memory_limit / 8 / pool_size, 4 MiB, 256 MiB)`. It is divided by the
+/// `clamp((memory_limit / STORE_ARENA_RAM_DIVISOR - DELEGATE_STORE_ARENA_BYTES)
+/// / pool_size, 4 MiB, 256 MiB)`, with a divisor of 8. It is divided by the
 /// pool size because there is one Store PER pool worker (up to 16), so the
-/// node-wide arena slack is the product; the memory limit comes from
+/// node-wide arena slack is the product. The node's one delegate executor,
+/// outside the pool, has its own fixed budget,
+/// [`DELEGATE_STORE_ARENA_BYTES`](super::DELEGATE_STORE_ARENA_BYTES) (applied
+/// with `set_store_arena_budget_bytes`), set aside from the envelope first.
+/// The memory limit comes from
 /// [`read_total_ram_bytes`](crate::wasm_runtime::read_total_ram_bytes), which
 /// already resolves `min(MemTotal, cgroup limit)` and so honours the shipped
-/// `MemoryMax=2G`. A 2 GiB peer with 16 workers resolves to 16 MiB per Store
-/// (256 MiB node-wide) from the RAM-scaled share; an unconstrained gateway
+/// `MemoryMax=2G`. A 2 GiB peer with 16 workers resolves to 15 MiB per Store
+/// (240 MiB node-wide, plus the delegate executor's 16 MiB) from the
+/// RAM-scaled share; an unconstrained gateway
 /// saturates at [`STORE_ARENA_MAX_BYTES`].
 ///
 /// # When ONE instance is as large as the whole budget
@@ -409,8 +805,20 @@ fn store_arena_budget_bytes() -> usize {
 /// to include this term: there is one Store per pool worker, so the node-wide
 /// arena slack is `pool_size ×` this.
 pub(crate) fn store_arena_budget_for(total_ram: usize, pool_size: usize) -> usize {
-    (total_ram / STORE_ARENA_RAM_DIVISOR / pool_size.max(1))
+    (contract_arena_envelope(total_ram) / pool_size.max(1))
         .clamp(STORE_ARENA_MIN_BYTES, STORE_ARENA_MAX_BYTES)
+}
+
+/// The share of `total_ram / STORE_ARENA_RAM_DIVISOR` left for the contract
+/// pool's Stores after the delegate executor's fixed arena
+/// ([`DELEGATE_STORE_ARENA_BYTES`](super::DELEGATE_STORE_ARENA_BYTES)) is set
+/// aside, so adding that executor did not add an arena on top of the
+/// envelope. Applied before the per-Store clamp, so a clamp that binds (a
+/// very small or very large host) can still put the total above the envelope;
+/// `contract::executor::declared_cache_ceiling` sums the real terms either
+/// way.
+fn contract_arena_envelope(total_ram: usize) -> usize {
+    (total_ram / STORE_ARENA_RAM_DIVISOR).saturating_sub(super::DELEGATE_STORE_ARENA_BYTES)
 }
 
 /// Fallback total-RAM estimate (1 GiB) when the OS query fails, mirroring the
@@ -703,11 +1111,42 @@ fn epoch_deadline_ticks(max_execution_seconds: f64) -> u64 {
 /// backedges and function entries. A blocking HOST-function call in progress is
 /// never cut off mid-flight; the trap can only fire once control returns to
 /// guest code. So a slow host call completes normally.
-fn arm_epoch_deadline(store: &mut Store<HostState>, ticks: u64) {
+///
+/// It also records which instance the guest entry is for
+/// ([`HostState::calling_instance`]). That is done here, rather than in a
+/// separate call, so that every guest entry is forced to state it: the
+/// argument is not optional, and every guest entry is already pinned to be
+/// preceded by this call (`every_guest_entry_is_preceded_by_arm_epoch_deadline`).
+/// Pass `None` only where no guest code is about to run (store creation).
+fn arm_epoch_deadline(
+    store: &mut Store<HostState>,
+    ticks: u64,
+    calling_instance: Option<native_api::InstanceId>,
+) {
+    store.data_mut().calling_instance = calling_instance;
+    let meter = Arc::clone(&store.data().meter);
+    // `ticks` is `ceil(budget / tick) + 1`; the guest budget is the part
+    // before the phase-safety `+ 1`.
+    meter.arm(
+        EPOCH_TICK_PERIOD.saturating_mul(ticks.saturating_sub(1).try_into().unwrap_or(u32::MAX)),
+    );
     store.set_epoch_deadline(ticks);
-    store.epoch_deadline_trap();
+    // At the deadline, trap only if the guest has used its budget EXCLUDING
+    // time spent in host functions; otherwise extend (river#1017).
+    store.epoch_deadline_callback(move |_| Ok(meter.on_deadline()));
     // Piggyback a cheap dead-ticker health check on this already-per-call site.
     detect_stale_epoch_ticker();
+}
+
+/// The backend engine shared by every executor of a pool, with the cache of
+/// remembered refusals that goes with it. Compiled modules belong to the engine
+/// that compiled them, and a refusal is a property of the bytes, so both are
+/// shared: one compile, one refusal, one memory bound for the whole pool.
+#[derive(Clone)]
+pub(crate) struct SharedBackend {
+    engine: Engine,
+    verdicts: Arc<CompileVerdictCache>,
+    isolation: Arc<Isolation>,
 }
 
 /// Wasmtime 27.x backend implementation.
@@ -718,8 +1157,9 @@ pub(crate) struct WasmtimeEngine {
     /// Taken during blocking operations, restored after. Recreated on timeout/panic
     /// or when `lifetime_instances` exceeds `STORE_REFRESH_THRESHOLD`.
     store: Option<Store<HostState>>,
-    /// Linker pre-configured with all host functions.
-    linker: Linker<HostState>,
+    /// Linker pre-configured with all host functions. Shared (`Arc`) so the
+    /// blocking job that instantiates a module can own a handle to it.
+    linker: Arc<Linker<HostState>>,
     /// Map of instance ID to wasmtime Instance.
     instances: HashMap<i64, Instance>,
     /// Maximum execution time in seconds.
@@ -749,8 +1189,14 @@ pub(crate) struct WasmtimeEngine {
     /// stay covered by [`STORE_REFRESH_THRESHOLD`] and [`STORE_MAX_AGE`].
     retired_instance_bytes: u64,
     /// Retired-instance bytes this Store may hold before it is refreshed.
-    /// Resolved once per engine from the node's memory limit and pool size.
+    /// Resolved once per engine from the node's memory limit and pool size,
+    /// unless set to a fixed figure (the delegate executor).
     arena_budget_bytes: u64,
+    /// `arena_budget_bytes` was set to a fixed figure by
+    /// `set_store_arena_budget_bytes` (the node's delegate executor), so the
+    /// memory limit and pool size do not size it and the cadence warning must
+    /// not tell the operator to change them.
+    fixed_arena_budget: bool,
     /// Last time [`Self::note_refresh_cadence`] warned that refreshes are firing
     /// after a single instance. Real wall-clock `Instant` deliberately: it
     /// rate-limits an operator log line, not node behavior (same rationale as
@@ -767,18 +1213,321 @@ pub(crate) struct WasmtimeEngine {
     /// offload can never panic regardless of this flag. See
     /// `RuntimeConfig::offload_compilation`.
     offload_compilation: bool,
+    /// Remembered refusals and failures, so a repeat of the same code bytes is
+    /// answered without scanning again. Shared by every engine built on the
+    /// same backend (see [`SharedBackend`]).
+    verdicts: Arc<CompileVerdictCache>,
+    /// The compile worker of this node (see `compile_worker`).
+    isolation: Arc<Isolation>,
 }
 
 /// Host state for wasmtime Store, implementing ResourceLimiter for memory limits.
 pub(crate) struct HostState {
     memory_limit_bytes: usize,
+    /// The instance whose guest code this store is running, set by
+    /// [`arm_epoch_deadline`] at every guest entry. Host functions resolve
+    /// their instance from here and NEVER from a guest-supplied argument:
+    /// `MEM_ADDR` and `CONTRACT_IO` are process-global, so an id taken from
+    /// the guest would let one instance act on another's records.
+    ///
+    /// This relies on a store running ONE guest call at a time, with no host
+    /// function entering guest code again on the same store: then the last
+    /// entry is the caller. Both hold today (the store is `&mut`, or moved into
+    /// the blocking closure, for the whole call; no host function calls a
+    /// guest). A host function that re-entered a guest would have to restore
+    /// this value afterwards. A timed-out guest that keeps running on an
+    /// abandoned thread keeps its own store, so its value stays its own.
+    /// `None` until the first entry.
+    calling_instance: Option<native_api::InstanceId>,
+    /// Time this store's guest spends inside host functions, kept out of its
+    /// guest budget and bounded by its own cap. See [`HostCallMeter`].
+    meter: Arc<HostCallMeter>,
 }
 
 impl HostState {
+    /// A state with the default 5 s budget's host-call cap (tests that build
+    /// a store directly; the engine uses [`Self::with_meter`]).
+    #[cfg(test)]
     fn new(memory_limit_pages: u32) -> Self {
+        Self::with_meter(
+            memory_limit_pages,
+            HostCallMeter::new(host_call_cap_for(5.0)),
+        )
+    }
+
+    fn with_meter(memory_limit_pages: u32, meter: Arc<HostCallMeter>) -> Self {
         Self {
             memory_limit_bytes: memory_limit_pages as usize * WASM_PAGE_SIZE,
+            calling_instance: None,
+            meter,
         }
+    }
+}
+
+/// Host-call cap, as a multiple of the guest budget (`max_execution_seconds`).
+///
+/// The guest budget measures guest time only: wall time the guest spends INSIDE
+/// a blocking host function (a secret read, a contract-state read) is not
+/// charged to it (river#1017). So that a delegate cannot stall forever inside
+/// host calls, the time it spends in them is capped SEPARATELY, at this
+/// multiple of the budget (7.5 s for the default 5 s budget). Total wall time
+/// for one execution is therefore bounded by `budget + cap` plus trap/backstop
+/// slack, about 12.7 s at the default (about 5.15 s before river#1017).
+///
+/// RESIDUAL, stated honestly: the discount is of WALL time, and a "blocking"
+/// host function also does CPU with no I/O (`get_contract_state` copies the
+/// state, `get_secret` on a memo hit is a memcpy, `set_secret` encrypts). A
+/// guest that loops on those can spend up to the cap in node CPU without
+/// timing out, so the worst case is `budget + cap` of CPU per execution, not
+/// `budget`. Discounting only off-CPU time needs a per-thread CPU clock on
+/// Linux, macOS and Windows, which this crate does not have; the factor is
+/// kept small instead, so the exposure is 1.5x the budget in extra CPU.
+const HOST_CALL_CAP_FACTOR: f64 = 1.5;
+
+/// The host-call cap for a guest budget of `max_execution_seconds`.
+fn host_call_cap_for(max_execution_seconds: f64) -> Duration {
+    Duration::from_secs_f64(max_execution_seconds.max(0.0) * HOST_CALL_CAP_FACTOR)
+}
+
+/// Which of the two separate limits ended a guest execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeoutCause {
+    /// The guest ran past its CPU budget (wall time minus host-call time).
+    GuestBudget,
+    /// The guest spent more than the host-call cap inside host functions.
+    HostCallCap,
+}
+
+impl TimeoutCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            TimeoutCause::GuestBudget => "guest_budget",
+            TimeoutCause::HostCallCap => "host_call_cap",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MeterInner {
+    /// Cap on host-call time per guest entry; set per job by
+    /// [`HostCallMeter::reset`] from the engine's current budget.
+    cap: Duration,
+    /// Host-call time since [`HostCallMeter::reset`], completed calls only.
+    host_total: Duration,
+    host_calls: u64,
+    /// Start of the host call in flight, if any.
+    in_flight: Option<Instant>,
+    /// Wall time, host-call time and guest budget at the most recent
+    /// [`arm_epoch_deadline`].
+    armed_at: Instant,
+    armed_host: Duration,
+    armed_budget: Duration,
+    /// Set by whichever mechanism ended the execution.
+    fired: Option<TimeoutCause>,
+}
+
+impl MeterInner {
+    /// Host-call time so far, including a call still in flight.
+    fn host_time(&self, now: Instant) -> Duration {
+        self.host_total
+            + self
+                .in_flight
+                .map_or(Duration::ZERO, |t| now.saturating_duration_since(t))
+    }
+}
+
+/// Measures the wall time one store's guest spends inside host functions.
+///
+/// Shared (`Arc`) between the store's [`HostState`] (host functions and the
+/// epoch-deadline callback write it) and the wall-clock waiter (reads it), so
+/// the waiter can discount a host call still in flight. One meter per `Store`:
+/// a guest abandoned by the backstop keeps its own store, and its own meter,
+/// so it cannot disturb the replacement store's accounting.
+#[derive(Debug)]
+pub(crate) struct HostCallMeter {
+    inner: Mutex<MeterInner>,
+}
+
+/// Snapshot of a [`HostCallMeter`] for timeout diagnostics.
+#[derive(Debug, Clone, Copy)]
+struct MeterSnapshot {
+    host_time: Duration,
+    host_calls: u64,
+    cap: Duration,
+    fired: Option<TimeoutCause>,
+}
+
+impl HostCallMeter {
+    fn new(cap: Duration) -> Arc<Self> {
+        let now = Instant::now();
+        Arc::new(Self {
+            inner: Mutex::new(MeterInner {
+                cap,
+                host_total: Duration::ZERO,
+                host_calls: 0,
+                in_flight: None,
+                armed_at: now,
+                armed_host: Duration::ZERO,
+                armed_budget: Duration::ZERO,
+                fired: None,
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MeterInner> {
+        // Plain counters: a panic while holding the lock cannot leave them
+        // inconsistent, and a guest must not be able to wedge the meter.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Start accounting a new job (one `execute_wasm_blocking`) under `cap`.
+    fn reset(&self, cap: Duration) {
+        let mut g = self.lock();
+        g.cap = cap;
+        g.host_total = Duration::ZERO;
+        g.host_calls = 0;
+        g.in_flight = None;
+        g.fired = None;
+    }
+
+    /// Record the start of one guest entry with `budget` of guest time.
+    fn arm(&self, budget: Duration) {
+        self.arm_at(Instant::now(), budget);
+    }
+
+    fn arm_at(&self, now: Instant, budget: Duration) {
+        let mut g = self.lock();
+        g.armed_at = now;
+        g.armed_host = g.host_time(now);
+        g.armed_budget = budget;
+    }
+
+    /// Host-call time so far in this job, including a call in flight.
+    fn host_time(&self) -> Duration {
+        self.lock().host_time(Instant::now())
+    }
+
+    /// Whether the current guest entry has spent its host-call cap.
+    fn over_cap(&self) -> bool {
+        let g = self.lock();
+        g.host_time(Instant::now()).saturating_sub(g.armed_host) >= g.cap
+    }
+
+    fn snapshot(&self) -> MeterSnapshot {
+        let g = self.lock();
+        MeterSnapshot {
+            host_time: g.host_time(Instant::now()),
+            host_calls: g.host_calls,
+            cap: g.cap,
+            fired: g.fired,
+        }
+    }
+
+    fn record_fired(&self, cause: TimeoutCause) {
+        let mut g = self.lock();
+        g.fired.get_or_insert(cause);
+    }
+
+    /// The epoch deadline was reached. Decide between trapping and giving the
+    /// guest the budget it has not yet used: the deadline is wall-clock, but
+    /// the budget is guest time, so time spent in host functions extends it.
+    fn on_deadline(&self) -> wasmtime::UpdateDeadline {
+        self.on_deadline_at(Instant::now())
+    }
+
+    fn on_deadline_at(&self, now: Instant) -> wasmtime::UpdateDeadline {
+        let mut g = self.lock();
+        let host_since_arm = g.host_time(now).saturating_sub(g.armed_host);
+        if host_since_arm >= g.cap {
+            g.fired.get_or_insert(TimeoutCause::HostCallCap);
+            return wasmtime::UpdateDeadline::Interrupt;
+        }
+        let guest_used = now
+            .saturating_duration_since(g.armed_at)
+            .saturating_sub(host_since_arm);
+        if guest_used >= g.armed_budget {
+            g.fired.get_or_insert(TimeoutCause::GuestBudget);
+            return wasmtime::UpdateDeadline::Interrupt;
+        }
+        // No `+ 1` phase margin here, unlike `epoch_deadline_ticks`: this check
+        // is exact, so a deadline that lands early only comes back here and is
+        // extended again. Without the margin the trap lands at most one tick
+        // past the remaining budget, which `WallBounds::guest` (one tick plus
+        // the backstop margin past the budget) covers; with it, it could land
+        // two ticks past and the backstop would win the race and discard the
+        // store.
+        let remaining = g.armed_budget - guest_used;
+        let ticks = (remaining.as_secs_f64() / EPOCH_TICK_PERIOD.as_secs_f64()).ceil() as u64;
+        wasmtime::UpdateDeadline::Continue(ticks.max(1))
+    }
+}
+
+/// The guest has spent its host-call cap; see [`HostCallGuard::enter`].
+struct HostCapSpent;
+
+/// Evaluates to a [`HostCallGuard`], or returns `$refused` from the host
+/// function when the guest has spent its host-call cap.
+macro_rules! metered {
+    ($caller:expr, $refused:expr) => {
+        match HostCallGuard::enter($caller) {
+            Ok(guard) => guard,
+            Err(HostCapSpent) => return $refused,
+        }
+    };
+}
+
+/// Held for the duration of one host function that can BLOCK on I/O or a lock
+/// (secret store, contract-state reads, delegate creation). Its time is not
+/// charged to the guest budget (river#1017) and is capped separately. These
+/// functions also do some CPU work, which is discounted with it; see the
+/// residual described at [`HOST_CALL_CAP_FACTOR`].
+///
+/// Host functions that only compute (log, rand, time, context copies,
+/// `fill_buffer`) must NOT take one: they can run for a long time at the
+/// guest's request (`rand_bytes` over the whole memory), so their time stays
+/// charged to the guest budget. Pinned by
+/// `host_function_metering_matches_its_class`.
+struct HostCallGuard {
+    meter: Arc<HostCallMeter>,
+    started: Instant,
+}
+
+impl HostCallGuard {
+    /// Begin a metered host call. If this entry has already spent its
+    /// host-call cap, also expire the epoch deadline, so the guest traps at its
+    /// next epoch check (see [`HostCallMeter::on_deadline`]) instead of
+    /// running on until the original deadline.
+    ///
+    /// REFUSES (`Err`) in that case: the host function must return an error
+    /// code WITHOUT running its side effect, since the guest is already over
+    /// its limit and is about to be trapped. The trap lands at the next wasm
+    /// function entry (wasmtime reloads a moved deadline there, not at a loop
+    /// back-edge inside the same frame); a guest that stays in one frame is
+    /// still ended by the epoch tick or, at the latest, by its guest budget,
+    /// so refused calls cannot extend a guest past `budget + cap`.
+    fn enter(caller: &mut Caller<'_, HostState>) -> Result<Self, HostCapSpent> {
+        let meter = Arc::clone(&caller.data().meter);
+        if meter.over_cap() {
+            meter.record_fired(TimeoutCause::HostCallCap);
+            caller.as_context_mut().set_epoch_deadline(0);
+            return Err(HostCapSpent);
+        }
+        Ok(Self::begin(meter))
+    }
+
+    fn begin(meter: Arc<HostCallMeter>) -> Self {
+        let started = Instant::now();
+        meter.lock().in_flight = Some(started);
+        Self { meter, started }
+    }
+}
+
+impl Drop for HostCallGuard {
+    fn drop(&mut self) {
+        let mut g = self.meter.lock();
+        g.host_total += self.started.elapsed();
+        g.host_calls += 1;
+        g.in_flight = None;
     }
 }
 
@@ -832,60 +1581,14 @@ impl ResourceLimiter for HostState {
     }
 }
 
-impl WasmEngine for WasmtimeEngine {
-    type Module = Module;
-
-    fn new(config: &RuntimeConfig, host_mem: bool) -> Result<Self, ContractError> {
-        let (engine, max_fuel, enabled_metering) = Self::create_engine(config)?;
-        let mut linker = Linker::new(&engine);
-
-        // Register all host functions into the linker
-        Self::register_host_functions(&mut linker)?;
-
-        // Create the store with HostState
-        let epoch_deadline_ticks = epoch_deadline_ticks(config.max_execution_seconds);
-        let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
-        store.limiter(|state| state); // Enable ResourceLimiter
-        if enabled_metering {
-            store.set_fuel(max_fuel).map_err(|e| anyhow::anyhow!(e))?;
-        }
-        // Arm the initial deadline + select trap behavior; every guest call
-        // re-arms it (see `arm_epoch_deadline`).
-        arm_epoch_deadline(&mut store, epoch_deadline_ticks);
-
-        // Host memory sharing is not yet implemented in the wasmtime backend.
-        // Fail explicitly rather than silently degrading.
-        if host_mem {
-            return Err(anyhow::anyhow!(
-                "host_mem=true is not supported in wasmtime backend. \
-                 Set host_mem=false."
-            )
-            .into());
-        }
-
-        Ok(Self {
-            engine,
-            store: Some(store),
-            linker,
-            instances: HashMap::new(),
-            max_execution_seconds: config.max_execution_seconds,
-            enabled_metering,
-            max_fuel,
-            epoch_deadline_ticks,
-            lifetime_instances: 0,
-            retired_instance_bytes: 0,
-            arena_budget_bytes: store_arena_budget_bytes() as u64,
-            last_cadence_warn: None,
-            store_created_at: Instant::now(),
-            offload_compilation: config.offload_compilation,
-        })
+impl WasmtimeEngine {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn engine_identity_for_tests(&self) -> u64 {
+        engine_compat_id(&self.engine)
     }
 
-    fn is_healthy(&self) -> bool {
-        self.store.is_some()
-    }
-
-    fn compile(&mut self, code: &[u8]) -> Result<Module, WasmError> {
+    /// Compile `code` of `kind`; see `compile_worker` for what `kind` changes.
+    fn compile_kind(&mut self, code: &[u8], kind: CodeKind) -> Result<Module, WasmError> {
         if self.offload_compilation {
             // PRODUCTION opt-in: ask to offload the Cranelift compile to a
             // blocking thread. `compile_offloaded` itself decides whether that
@@ -910,19 +1613,120 @@ impl WasmEngine for WasmtimeEngine {
             // parallelism is a separate, deferred change (B2).
             let engine = self.engine.clone();
             let code = code.to_vec();
-            compile_offloaded(engine, code)
+            compile_offloaded(
+                engine,
+                self.verdicts.clone(),
+                self.isolation.clone(),
+                kind,
+                code,
+            )
         } else {
             // SIMULATION / TEST: compile inline (synchronously) on the caller's
             // thread. The direct sim runner is `current_thread` + paused-clock
             // and pins event traces for determinism; `spawn_blocking` would
             // introduce real-thread completion ordering that breaks those
             // determinism assertions. Inline compile is deterministic.
-            compile_coalesced(&self.engine, code)
+            compile_coalesced(&self.engine, &self.verdicts, &self.isolation, kind, code)
         }
+    }
+}
+
+impl WasmEngine for WasmtimeEngine {
+    type Module = Module;
+
+    fn new(config: &RuntimeConfig, host_mem: bool) -> Result<Self, ContractError> {
+        let (engine, max_fuel, enabled_metering) = Self::create_engine(config)?;
+        let verdicts = Arc::new(CompileVerdictCache::new(
+            Arc::new(InstantTimeSrc::new()),
+            engine_compat_id(&engine),
+        ));
+        let isolation = Self::create_isolation(config, &engine);
+        let mut linker = Linker::new(&engine);
+
+        // Register all host functions into the linker
+        Self::register_host_functions(&mut linker)?;
+
+        // Create the store with HostState
+        let epoch_deadline_ticks = epoch_deadline_ticks(config.max_execution_seconds);
+        let mut store = Store::new(
+            &engine,
+            HostState::with_meter(
+                DEFAULT_MAX_MEMORY_PAGES,
+                HostCallMeter::new(host_call_cap_for(config.max_execution_seconds)),
+            ),
+        );
+        store.limiter(|state| state); // Enable ResourceLimiter
+        if enabled_metering {
+            store.set_fuel(max_fuel).map_err(|e| anyhow::anyhow!(e))?;
+        }
+        // Arm the initial deadline + select trap behavior; every guest call
+        // re-arms it (see `arm_epoch_deadline`).
+        arm_epoch_deadline(&mut store, epoch_deadline_ticks, None);
+
+        // Host memory sharing is not yet implemented in the wasmtime backend.
+        // Fail explicitly rather than silently degrading.
+        if host_mem {
+            return Err(anyhow::anyhow!(
+                "host_mem=true is not supported in wasmtime backend. \
+                 Set host_mem=false."
+            )
+            .into());
+        }
+
+        Ok(Self {
+            engine,
+            store: Some(store),
+            linker: Arc::new(linker),
+            instances: HashMap::new(),
+            max_execution_seconds: config.max_execution_seconds,
+            enabled_metering,
+            max_fuel,
+            epoch_deadline_ticks,
+            lifetime_instances: 0,
+            retired_instance_bytes: 0,
+            arena_budget_bytes: store_arena_budget_bytes() as u64,
+            fixed_arena_budget: false,
+            last_cadence_warn: None,
+            store_created_at: Instant::now(),
+            offload_compilation: config.offload_compilation,
+            verdicts,
+            isolation,
+        })
+    }
+
+    fn set_store_arena_budget_bytes(&mut self, bytes: u64) {
+        self.arena_budget_bytes = bytes;
+        self.fixed_arena_budget = true;
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.store.is_some()
+    }
+
+    fn compile(&mut self, code: &[u8]) -> Result<Module, WasmError> {
+        self.compile_kind(code, CodeKind::Delegate)
+    }
+
+    fn compile_contract(&mut self, code: &[u8]) -> Result<Module, WasmError> {
+        self.compile_kind(code, CodeKind::Contract)
     }
 
     fn module_compiled_size(&self, module: &Module) -> usize {
         compiled_module_size(module)
+    }
+
+    fn module_declares_update_validates(&self, module: &Module) -> bool {
+        match module.get_export(super::UPDATE_VALIDATES_EXPORT) {
+            Some(wasmtime::ExternType::Func(ty)) => {
+                ty.params().len() == 0
+                    && ty.results().len() == 1
+                    && ty
+                        .results()
+                        .next()
+                        .is_some_and(|r| r.matches(&wasmtime::ValType::I32))
+            }
+            _ => false,
+        }
     }
 
     fn create_instance(
@@ -949,32 +1753,63 @@ impl WasmEngine for WasmtimeEngine {
         }
 
         // The guest-entry half (instantiate + __frnt_set_id + ensure_memory) is
-        // factored out so we can RECOVER THE STORE on ANY guest-entry
-        // timeout/error before returning (#4864 round-9 item 2). Previously an
-        // epoch interrupt during __frnt_set_id returned via `?` AFTER the module
-        // was instantiated but BEFORE `instances.insert` / `lifetime_instances += 1`,
-        // so the store-refresh accounting never counted it: wasmtime's Store arena
-        // retained the dropped instance's allocation, and repeated init timeouts
-        // across fresh contract ids accumulated untracked arena memory that never
-        // triggered a count-based refresh.
+        // factored out so the store is REPLACED on ANY guest-entry failure
+        // before returning (#4864 round-9 item 2). A failure after the module
+        // was instantiated leaves its allocation in the store's arena without an
+        // `instances` entry or a `lifetime_instances` count, so nothing else
+        // would ever trigger a refresh that reclaims it.
         let epoch_ticks = self.epoch_deadline_ticks;
-        let store = self
+        let mut store = self
             .store
-            .as_mut()
+            .take()
             .ok_or_else(|| WasmError::Other(anyhow::anyhow!("engine store not available")))?;
-        let instance = match Self::instantiate_and_init(
-            store,
-            &self.linker,
-            module,
-            id,
-            req_bytes,
-            epoch_ticks,
-        ) {
+        let linker = Arc::clone(&self.linker);
+        let module = module.clone();
+        let meter = Arc::clone(&store.data().meter);
+        meter.reset(host_call_cap_for(self.max_execution_seconds));
+
+        // A module's start function and `__frnt_set_id` are guest code, so they
+        // run off the calling thread under the wall-clock backstop, with a
+        // host-side panic captured as an error, like every other guest entry
+        // (see `call_typed_blocking`). They run as ONE job, and each gets its
+        // own freshly armed epoch budget, so the wall-clock bound allows
+        // `INSTANCE_SETUP_GUEST_ENTRIES` budgets (see `WallBounds::for_entries`).
+        let result = execute_wasm_blocking_within(
+            move || {
+                let instance = Self::instantiate_and_init(
+                    &mut store,
+                    &linker,
+                    &module,
+                    id,
+                    req_bytes,
+                    epoch_ticks,
+                );
+                (Ok(instance), store)
+            },
+            WallBounds::for_entries(self.max_execution_seconds, INSTANCE_SETUP_GUEST_ENTRIES),
+            self.max_execution_seconds,
+            Some(meter),
+        );
+        let outcome = match result {
+            BlockingResult::Ok(Ok(instance), store) => {
+                self.store = Some(store);
+                Ok(instance)
+            }
+            BlockingResult::Ok(Err(e), _failed_store) => Err(e),
+            // The job classifies its own errors, so it never returns this.
+            BlockingResult::WasmError(e, _failed_store) => {
+                Err(WasmError::Instantiation(e.to_string()))
+            }
+            BlockingResult::Timeout => Err(WasmError::Timeout),
+            BlockingResult::QueuedTimeout => Err(WasmError::SchedulerOverloaded),
+            BlockingResult::Panic(e) => Err(WasmError::Other(e)),
+        };
+        let instance = match outcome {
             Ok(instance) => instance,
             Err(e) => {
-                // The `store` borrow above ends with `match`, so recover_store
-                // (which reborrows &mut self) is free to replace the store and
-                // drop the failed instance's arena residue.
+                // The failed store came back with the instance's arena residue
+                // in it, or did not come back at all (the job was abandoned, or
+                // panicked). Either way the engine needs a fresh one.
                 self.recover_store();
                 return Err(e);
             }
@@ -1065,23 +1900,26 @@ impl WasmEngine for WasmtimeEngine {
     }
 
     fn initiate_buffer(&mut self, handle: &InstanceHandle, size: u32) -> Result<i64, WasmError> {
-        let store = self
-            .store
-            .as_mut()
-            .ok_or_else(|| WasmError::Other(anyhow::anyhow!("engine store not available")))?;
-        let instance = self
-            .instances
-            .get(&handle.id)
-            .ok_or_else(|| WasmError::Other(anyhow::anyhow!("instance {} not found", handle.id)))?;
-        let func = instance
-            .get_typed_func::<u32, i64>(&mut *store, "__frnt__initiate_buffer")
-            .map_err(|e| WasmError::Export(e.to_string()))?;
-        arm_epoch_deadline(store, self.epoch_deadline_ticks);
-        // CRITICAL: Must use call_async() because async_support(true) is enabled
-        // An epoch interrupt here (a runaway allocator) is classified as a
-        // timeout, not a generic Runtime error (#4864 review).
-        block_on_async(func.call_async(&mut *store, size))
-            .map_err(|e| classify_guest_entry_error(e, |e| WasmError::Runtime(e.to_string())))
+        // The allocator export is guest code like any other entry point, and
+        // runs before every one of them, so it goes through the same blocking
+        // helper: off the calling thread, under the wall-clock backstop, with
+        // a host-side panic captured as an error.
+        //
+        // `None`, for a delegate's allocator too: an allocator has no business
+        // with the delegate host functions, so it gets no `DelegateCallEnv`
+        // access, and there is no env for an allocator abandoned by the
+        // wall-clock backstop to outlive.
+        //
+        // Errors are classified as an allocator's always were: an epoch
+        // interrupt is `Timeout`, anything else is `Runtime`, with no error-level
+        // log per guest trap (`classify_allocator_error`).
+        self.call_typed_blocking(
+            handle,
+            "__frnt__initiate_buffer",
+            size,
+            None,
+            classify_allocator_error,
+        )
     }
 
     fn call_void(&mut self, handle: &InstanceHandle, name: &str) -> Result<(), WasmError> {
@@ -1098,7 +1936,7 @@ impl WasmEngine for WasmtimeEngine {
         let func = instance
             .get_typed_func::<(), ()>(&mut *store, name)
             .map_err(|e| WasmError::Export(e.to_string()))?;
-        arm_epoch_deadline(store, epoch_ticks);
+        arm_epoch_deadline(store, epoch_ticks, Some(handle.id));
         // Use call_async because async_support(true) is enabled in the engine Config
         block_on_async(func.call_async(&mut *store, ()))
             .map_err(|e| classify_runtime_error(enabled_metering, store, e))
@@ -1119,7 +1957,13 @@ impl WasmEngine for WasmtimeEngine {
         // it with no preemption at all) and no panic capture. `Some(handle.id)`
         // carries the delegate instance id onto the thread that runs the guest —
         // see `GuestDelegateInstance`.
-        self.call_typed_blocking(handle, name, (a, b, c), Some(handle.id))
+        self.call_typed_blocking(
+            handle,
+            name,
+            (a, b, c),
+            Some(handle.id),
+            classify_runtime_error,
+        )
     }
 
     fn call_2i64_blocking(
@@ -1129,7 +1973,7 @@ impl WasmEngine for WasmtimeEngine {
         a: i64,
         b: i64,
     ) -> Result<i64, WasmError> {
-        self.call_typed_blocking(handle, name, (a, b), None)
+        self.call_typed_blocking(handle, name, (a, b), None, classify_runtime_error)
     }
 
     fn call_3i64_blocking(
@@ -1140,12 +1984,12 @@ impl WasmEngine for WasmtimeEngine {
         b: i64,
         c: i64,
     ) -> Result<i64, WasmError> {
-        self.call_typed_blocking(handle, name, (a, b, c), None)
+        self.call_typed_blocking(handle, name, (a, b, c), None, classify_runtime_error)
     }
 }
 
-/// Refresh the cached MEM_ADDR entry for an instance using the current memory
-/// from the wasmtime `Caller`.
+/// Refresh the cached MEM_ADDR entry for the CALLING instance using the
+/// current memory from the wasmtime `Caller`, and return that instance's id.
 ///
 /// WASM linear memory can be relocated by `memory.grow`. The initial pointer
 /// stored in `MEM_ADDR` at instance creation may become stale. This function
@@ -1154,17 +1998,24 @@ impl WasmEngine for WasmtimeEngine {
 ///
 /// Called at the start of every host function to ensure `native_api` functions
 /// see the correct memory base pointer.
-fn refresh_mem_addr_from_caller(caller: &mut Caller<'_, HostState>, instance_id: i64) {
-    if instance_id < 0 {
-        return;
-    }
+///
+/// The instance is the one the store recorded at guest entry
+/// ([`HostState::calling_instance`]). There is deliberately no id parameter:
+/// this function writes the entry it refreshes, so an id from anywhere else
+/// (a guest argument, a thread-local) could point the write at another
+/// instance's record. Returns -1 when no guest entry has been recorded.
+fn refresh_mem_addr_from_caller(caller: &mut Caller<'_, HostState>) -> native_api::InstanceId {
+    let Some(instance_id) = caller.data().calling_instance else {
+        return -1;
+    };
     let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
-        tracing::warn!(
+        // Guest-triggerable (a module with no memory export), so not a warning.
+        tracing::debug!(
             instance_id,
             "refresh_mem_addr: no 'memory' export found — \
              stale pointer will persist until next successful refresh"
         );
-        return;
+        return instance_id;
     };
     let data = memory.data(&*caller);
     let new_ptr = data.as_ptr() as i64;
@@ -1183,12 +2034,41 @@ fn refresh_mem_addr_from_caller(caller: &mut Caller<'_, HostState>, instance_id:
             info.mem_size = new_size;
         }
     } else {
-        tracing::warn!(
+        // Expected while the instance is being created (a start function or
+        // `__frnt_set_id` runs before `RunningInstance::new` records it), and
+        // guest-triggerable, so not a warning.
+        tracing::debug!(
             instance_id,
-            "refresh_mem_addr: no MEM_ADDR entry for instance — \
-             native_api calls will fail"
+            "refresh_mem_addr: no MEM_ADDR entry for instance yet"
         );
     }
+    instance_id
+}
+
+/// Resolve the delegate instance for a delegate host function.
+///
+/// Delegate host functions find their `DELEGATE_ENV` through the
+/// `CURRENT_DELEGATE_INSTANCE` thread-local, which is per THREAD, while the
+/// guest making the call is per STORE. When they disagree (a guest entered on
+/// a thread that still carries some delegate's id), the call is refused with
+/// `ERR_NOT_IN_PROCESS`, so it can neither reach that delegate's env nor have
+/// `native_api` resolve that delegate's memory record. Returns `Err` with the
+/// code to hand back to the guest.
+///
+/// Every production delegate entry installs the thread-local on the thread that
+/// runs the guest (`GuestDelegateInstance`), and every other entry leaves it at
+/// -1 there. So a disagreement needs an entry that runs a guest on a thread
+/// carrying another delegate's id. The only such entry today is the inline
+/// `call_void`, which only tests use; this check keeps any future inline entry
+/// from opening one.
+fn delegate_caller(caller: &mut Caller<'_, HostState>) -> Result<(), i32> {
+    let calling = refresh_mem_addr_from_caller(caller);
+    let thread_delegate = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
+    // -1 is "not in process()"; `native_api` reports that itself, unchanged.
+    if thread_delegate != -1 && thread_delegate != calling {
+        return Err(native_api::error_codes::ERR_NOT_IN_PROCESS);
+    }
+    Ok(())
 }
 
 impl WasmtimeEngine {
@@ -1214,17 +2094,23 @@ impl WasmtimeEngine {
     /// delegates here and that the epoch arm lives inside this closure.
     ///
     /// `delegate_instance` is `Some(handle.id)` for a delegate `process()` call
-    /// and `None` for a contract. Delegate host functions locate their
+    /// and `None` for a contract, and for the allocator export of either (see
+    /// `initiate_buffer`). Delegate host functions locate their
     /// `native_api::DelegateCallEnv` through the `CURRENT_DELEGATE_INSTANCE`
     /// THREAD-LOCAL, so a guest running on a blocking-pool thread needs that id
     /// installed on the thread that actually executes it — see
     /// [`GuestDelegateInstance`].
+    ///
+    /// `classify` maps a guest error (a trap, an epoch interrupt) to a
+    /// [`WasmError`]: [`classify_runtime_error`] for contract and delegate
+    /// entry points, [`classify_allocator_error`] for the allocator export.
     fn call_typed_blocking<P>(
         &mut self,
         handle: &InstanceHandle,
         name: &str,
         args: P,
         delegate_instance: Option<i64>,
+        classify: GuestErrorClassifier,
     ) -> Result<i64, WasmError>
     where
         // `Sync` is REQUIRED and is not an over-claim, despite this change
@@ -1271,12 +2157,24 @@ impl WasmtimeEngine {
         // runaway synchronous guest. Capture the tick budget by value since the
         // closure can't borrow `self`.
         let epoch_ticks = self.epoch_deadline_ticks;
+        let calling_instance = handle.id;
 
         // Registered HERE, on the calling thread, not inside the closure: see
         // `native_api::LIVE_DELEGATE_GUESTS`. Registering inside would leave a
         // window on the `QueuedTimeout` path, where the abort can lose the race
         // and the closure runs after this call has already returned.
         let live_guest = delegate_instance.map(LiveGuestRegistration::register);
+
+        // Captured HERE, on the calling thread before the guest runs, and never
+        // looked up again: the timeout path must not touch `DELEGATE_ENV`, where
+        // a stuck host call's shard `Ref` can have a writer queued behind it.
+        let delegate_label = delegate_instance.and_then(native_api::delegate_key_for_log);
+
+        // This job's host-call accounting starts from zero. The meter belongs to
+        // the store, so it is the one the guest's host functions write.
+        let meter = Arc::clone(&store.data().meter);
+        meter.reset(host_call_cap_for(self.max_execution_seconds));
+        let meter_for_wait = Arc::clone(&meter);
 
         let result = execute_wasm_blocking(
             move || {
@@ -1290,25 +2188,59 @@ impl WasmtimeEngine {
                 // every exit path (including a panic), so a reused blocking-pool
                 // thread never carries a stale delegate id into the next job.
                 let _delegate = delegate_instance.map(GuestDelegateInstance::install);
-                arm_epoch_deadline(&mut store, epoch_ticks);
+                arm_epoch_deadline(&mut store, epoch_ticks, Some(calling_instance));
                 // Use call_async because async_support(true) is enabled in the engine Config
                 let r = block_on_async(func.call_async(&mut store, args));
                 (r, store)
             },
             self.max_execution_seconds,
+            Some(meter_for_wait),
         );
 
+        let identity = |entry: &str| {
+            log_guest_timeout_identity(
+                handle.id,
+                delegate_label.as_deref(),
+                &meter,
+                self.max_execution_seconds,
+                entry,
+            );
+        };
         match result {
+            // A refused host call (host-call cap spent) returns an error code that
+            // the stdlib reads as "absent" or "not found", and the guest may
+            // return normally before it is trapped. Anything it computed after
+            // that is built on false answers, so the whole execution is a
+            // timeout, not a result (`HostCallGuard::enter`).
+            //
+            // Only here, for guest entries made through `call_typed_blocking`.
+            // `create_instance` (module start function, `__frnt_set_id`) does
+            // not convert: a start function that returns normally after a
+            // refused host call is accepted. The cap still ends a start
+            // function that keeps calling, by trap or backstop.
+            BlockingResult::Ok(_, store) if cap_was_spent(&meter) => {
+                identity(name);
+                self.store = Some(store);
+                Err(WasmError::Timeout)
+            }
             BlockingResult::Ok(value, store) => {
                 self.store = Some(store);
                 Ok(value)
             }
             BlockingResult::WasmError(err, mut store) => {
-                let wasm_err = classify_runtime_error(enabled_metering, &mut store, err);
+                let wasm_err = if cap_was_spent(&meter) {
+                    WasmError::Timeout
+                } else {
+                    classify(enabled_metering, &mut store, err)
+                };
+                if matches!(wasm_err, WasmError::Timeout) {
+                    identity(name);
+                }
                 self.store = Some(store);
                 Err(wasm_err)
             }
             BlockingResult::Timeout => {
+                identity(name);
                 self.recover_store();
                 Err(WasmError::Timeout)
             }
@@ -1368,16 +2300,78 @@ impl WasmtimeEngine {
     }
 
     /// Create a new backend engine that can be shared across multiple Runtime instances.
-    pub(crate) fn create_backend_engine(config: &RuntimeConfig) -> Result<Engine, ContractError> {
+    ///
+    /// `time` drives the expiry of the refusals the backend remembers; the
+    /// executors sharing the backend share that one cache.
+    pub(crate) fn create_backend_engine(
+        config: &RuntimeConfig,
+        time: DynTimeSource,
+    ) -> Result<SharedBackend, ContractError> {
         let (engine, _, _) = Self::create_engine(config)?;
-        Ok(engine)
+        let engine_id = engine_compat_id(&engine);
+        let isolation = Self::create_isolation(config, &engine);
+        Ok(SharedBackend {
+            engine,
+            verdicts: Arc::new(CompileVerdictCache::new(time, engine_id)),
+            isolation,
+        })
+    }
+
+    /// The compile worker setup for `config` (inert unless the mode is on).
+    #[cfg(target_os = "linux")]
+    fn create_isolation(config: &RuntimeConfig, engine: &Engine) -> Arc<Isolation> {
+        use super::compile_worker::{IsolationConfig, metrics::CompileMetrics};
+        let metrics = config
+            .compile_metrics
+            .clone()
+            .unwrap_or_else(|| Arc::new(CompileMetrics::default()));
+        // The accepted-modules file sits beside the wasmtime cache directory.
+        let accepted_dir = config
+            .wasmtime_cache_dir
+            .as_ref()
+            .and_then(|d| d.parent())
+            .map(|p| p.join("compile-accepted"));
+        #[cfg(test)]
+        let test_seam = config.compile_worker_test.clone();
+        #[cfg(not(test))]
+        let test_seam = None;
+        Arc::new(Isolation::for_node(
+            test_seam,
+            &IsolationConfig {
+                mode: config.compile_isolation,
+                isolate_delegates: config.compile_isolation_delegates,
+                accepted_dir,
+                consume_fuel: config.enable_metering,
+            },
+            engine_compat_id(engine),
+            metrics,
+        ))
+    }
+
+    /// Other platforms have no compile worker.
+    #[cfg(not(target_os = "linux"))]
+    fn create_isolation(config: &RuntimeConfig, _engine: &Engine) -> Arc<Isolation> {
+        use super::compile_worker::metrics::CompileMetrics;
+        let metrics = config
+            .compile_metrics
+            .clone()
+            .unwrap_or_else(|| Arc::new(CompileMetrics::default()));
+        Arc::new(Isolation::inert(
+            config.compile_isolation,
+            config.compile_isolation_delegates,
+            metrics,
+        ))
     }
 
     /// Clone the backend engine for sharing with other runtimes.
     ///
     /// Wasmtime's Engine is Arc-wrapped internally, so this is a cheap refcount bump.
-    pub(crate) fn clone_backend_engine(&self) -> Engine {
-        self.engine.clone()
+    pub(crate) fn clone_backend_engine(&self) -> SharedBackend {
+        SharedBackend {
+            engine: self.engine.clone(),
+            verdicts: self.verdicts.clone(),
+            isolation: self.isolation.clone(),
+        }
     }
 
     /// Create a new WasmtimeEngine using a shared backend engine.
@@ -1387,8 +2381,13 @@ impl WasmtimeEngine {
     pub(crate) fn new_with_shared_backend(
         config: &RuntimeConfig,
         host_mem: bool,
-        backend: Engine,
+        backend: SharedBackend,
     ) -> Result<Self, ContractError> {
+        let SharedBackend {
+            engine: backend,
+            verdicts,
+            isolation,
+        } = backend;
         let max_fuel = Self::compute_max_fuel(config);
         let enabled_metering = config.enable_metering;
 
@@ -1396,12 +2395,18 @@ impl WasmtimeEngine {
         Self::register_host_functions(&mut linker)?;
 
         let epoch_deadline_ticks = epoch_deadline_ticks(config.max_execution_seconds);
-        let mut store = Store::new(&backend, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
+        let mut store = Store::new(
+            &backend,
+            HostState::with_meter(
+                DEFAULT_MAX_MEMORY_PAGES,
+                HostCallMeter::new(host_call_cap_for(config.max_execution_seconds)),
+            ),
+        );
         store.limiter(|state| state);
         if enabled_metering {
             store.set_fuel(max_fuel).map_err(|e| anyhow::anyhow!(e))?;
         }
-        arm_epoch_deadline(&mut store, epoch_deadline_ticks);
+        arm_epoch_deadline(&mut store, epoch_deadline_ticks, None);
 
         if host_mem {
             return Err(anyhow::anyhow!(
@@ -1415,7 +2420,7 @@ impl WasmtimeEngine {
         Ok(Self {
             engine: backend,
             store: Some(store),
-            linker,
+            linker: Arc::new(linker),
             instances: HashMap::new(),
             max_execution_seconds: config.max_execution_seconds,
             enabled_metering,
@@ -1424,17 +2429,22 @@ impl WasmtimeEngine {
             lifetime_instances: 0,
             retired_instance_bytes: 0,
             arena_budget_bytes: store_arena_budget_bytes() as u64,
+            fixed_arena_budget: false,
             last_cadence_warn: None,
             store_created_at: Instant::now(),
             offload_compilation: config.offload_compilation,
+            verdicts,
+            isolation,
         })
     }
 
-    fn create_engine(config: &RuntimeConfig) -> Result<(Engine, u64, bool), ContractError> {
+    /// The wasmtime configuration every engine of this node uses, without the
+    /// compile cache. The compile worker builds its engine from the same function,
+    /// so a module the worker accepts is judged by the engine that compiles it.
+    pub(crate) fn base_wasmtime_config(config: &RuntimeConfig) -> Config {
         let mut wasmtime_config = Config::new();
 
         // Enable fuel metering if requested
-        let max_fuel = Self::compute_max_fuel(config);
         if config.enable_metering {
             wasmtime_config.consume_fuel(true);
         }
@@ -1448,6 +2458,25 @@ impl WasmtimeEngine {
         // part of the engine's compile-cache key, so enabling it recompiles
         // cached modules once on upgrade.
         wasmtime_config.epoch_interruption(true);
+
+        // Accept exactly the WebAssembly proposals the scan accepts (see
+        // `compile_limits::accepted_features`); every other proposal is refused
+        // as invalid, both by the scan and by this engine.
+        wasmtime_config
+            .wasm_exceptions(false)
+            .wasm_gc(false)
+            .wasm_function_references(false)
+            .wasm_tail_call(false)
+            .wasm_threads(false)
+            .wasm_shared_everything_threads(false)
+            .wasm_memory64(false)
+            .wasm_multi_memory(false)
+            .wasm_relaxed_simd(false)
+            .wasm_extended_const(false)
+            .wasm_wide_arithmetic(false)
+            .wasm_stack_switching(false)
+            .wasm_custom_page_sizes(false)
+            .wasm_component_model(false);
 
         // Set memory limits via config
         // async_stack_size must exceed max_wasm_stack
@@ -1535,6 +2564,25 @@ impl WasmtimeEngine {
         #[cfg(not(target_os = "windows"))]
         wasmtime_config.native_unwind_info(false);
 
+        wasmtime_config
+    }
+
+    /// The engine of the compile worker: the node's configuration without the
+    /// compile cache (the worker must not write the node's cache directory) and
+    /// without epoch registration (it never runs guest code).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_worker_engine(enable_metering: bool) -> Result<Engine, String> {
+        let config = RuntimeConfig {
+            enable_metering,
+            ..RuntimeConfig::default()
+        };
+        Engine::new(&Self::base_wasmtime_config(&config)).map_err(|e| e.to_string())
+    }
+
+    fn create_engine(config: &RuntimeConfig) -> Result<(Engine, u64, bool), ContractError> {
+        let mut wasmtime_config = Self::base_wasmtime_config(config);
+        let max_fuel = Self::compute_max_fuel(config);
+
         // Enable disk-based compilation cache (#3456). Wasmtime caches compiled
         // modules keyed by (engine config + WASM bytes hash). On cache hit,
         // Module::new() skips compilation entirely and deserializes — ~100x faster.
@@ -1579,8 +2627,9 @@ impl WasmtimeEngine {
     /// Instantiate `module`, run its `__frnt_set_id`, and ensure request memory —
     /// the guest-entry half of [`create_instance`], factored out so the caller can
     /// RECOVER THE STORE on any guest-entry timeout/error before returning (#4864
-    /// round-9 item 2). Every guest entry here is immediately preceded by its own
-    /// `arm_epoch_deadline` (pinned by
+    /// round-9 item 2), and so it can run as ONE job under
+    /// [`execute_wasm_blocking`]. Every guest entry here is immediately preceded
+    /// by its own `arm_epoch_deadline` (pinned by
     /// `every_guest_entry_is_preceded_by_arm_epoch_deadline`, which now scrapes
     /// this method).
     fn instantiate_and_init(
@@ -1594,7 +2643,7 @@ impl WasmtimeEngine {
         // Arm the epoch deadline before instantiation runs any guest start
         // function (#4861); the store is reused across calls so a stale deadline
         // would otherwise trap here.
-        arm_epoch_deadline(store, epoch_deadline_ticks);
+        arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
 
         // Instantiate the module using the pre-configured linker.
         // CRITICAL: Must use instantiate_async() because async_support(true) is enabled.
@@ -1618,13 +2667,12 @@ impl WasmtimeEngine {
             // ran near the budget would leave set_id ~zero ticks and trap it
             // spuriously.
             //
-            // Adversarial ceiling (#4864 round-5 item 10): giving set_id a FRESH
-            // budget is correct per-call, but it means create_instance's worst-case
-            // GUEST CPU is ~2x max_execution_seconds (a start function running just
-            // under budget, then set_id running a fresh full budget). That is
-            // bounded at EXACTLY 2 guest entries — the pin enumerates every guest
-            // entry here, so the factor cannot silently grow.
-            arm_epoch_deadline(store, epoch_deadline_ticks);
+            // Ceiling (#4864 round-5 item 10): with a fresh budget per entry,
+            // create_instance's worst-case guest time is
+            // `INSTANCE_SETUP_GUEST_ENTRIES` (2) x max_execution_seconds, and the
+            // wall-clock bound `create_instance` passes is sized to match. Adding
+            // a third guest entry here means raising that constant too.
+            arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
             block_on_async(typed_func.call_async(&mut *store, id)).map_err(|e| {
                 classify_guest_entry_error(e, |e| WasmError::Runtime(e.to_string()))
             })?;
@@ -1656,7 +2704,15 @@ impl WasmtimeEngine {
     /// `lifetime_instances >= STORE_REFRESH_THRESHOLD` and no instances are live,
     /// and by `recover_store` after a timeout/panic.
     fn replace_store(&mut self) {
-        let mut store = Store::new(&self.engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
+        // A fresh meter too: a guest abandoned by the backstop keeps writing to
+        // the OLD store's meter, which must not leak into this store's accounting.
+        let mut store = Store::new(
+            &self.engine,
+            HostState::with_meter(
+                DEFAULT_MAX_MEMORY_PAGES,
+                HostCallMeter::new(host_call_cap_for(self.max_execution_seconds)),
+            ),
+        );
         store.limiter(|state| state);
         if self.enabled_metering {
             if let Err(e) = store.set_fuel(self.max_fuel) {
@@ -1666,7 +2722,7 @@ impl WasmtimeEngine {
         // Re-arm the epoch deadline on the fresh store; every guest call re-arms
         // again, but arming here keeps the invariant "a live store always has a
         // future deadline" (an un-armed epoch store traps immediately).
-        arm_epoch_deadline(&mut store, self.epoch_deadline_ticks);
+        arm_epoch_deadline(&mut store, self.epoch_deadline_ticks, None);
         self.instances.clear();
         self.store = Some(store);
         self.lifetime_instances = 0;
@@ -1701,6 +2757,20 @@ impl WasmtimeEngine {
             return;
         }
         self.last_cadence_warn = Some(now);
+        if self.fixed_arena_budget {
+            // The node's delegate executor: its arena is a fixed constant,
+            // which no operator setting changes.
+            tracing::warn!(
+                retired_instance_bytes = self.retired_instance_bytes,
+                arena_budget_bytes = self.arena_budget_bytes,
+                "A single delegate instance's memory fills the delegate \
+                 executor's fixed WASM arena budget (DELEGATE_STORE_ARENA_BYTES), \
+                 so its Store is being replaced on every call. Memory stays \
+                 bounded, but each delegate call pays an extra store rebuild. \
+                 No node setting changes this budget."
+            );
+            return;
+        }
         tracing::warn!(
             retired_instance_bytes = self.retired_instance_bytes,
             arena_budget_bytes = self.arena_budget_bytes,
@@ -1798,6 +2868,11 @@ impl WasmtimeEngine {
         // All host functions refresh the cached MEM_ADDR entry via the Caller
         // before calling into native_api. This prevents stale memory base
         // pointers after WASM memory.grow relocates linear memory (#3248).
+        //
+        // The instance a host function acts on is the CALLING instance
+        // (`HostState::calling_instance`), returned by the refresh. An id
+        // parameter in a signature below is part of the guest ABI and is
+        // ignored: never key a lookup by a guest-supplied id.
         // =====================================================================
 
         // Log namespace
@@ -1805,8 +2880,10 @@ impl WasmtimeEngine {
             .func_wrap(
                 "freenet_log",
                 "__frnt__logger__info",
-                |mut caller: Caller<'_, HostState>, id: i64, ptr: i64, len: i32| {
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                // The guest's id argument is part of the ABI and ignored; see
+                // `HostState::calling_instance`.
+                |mut caller: Caller<'_, HostState>, _guest_id: i64, ptr: i64, len: i32| {
+                    let id = refresh_mem_addr_from_caller(&mut caller);
                     native_api::log::info(id, ptr, len);
                 },
             )
@@ -1817,8 +2894,8 @@ impl WasmtimeEngine {
             .func_wrap(
                 "freenet_rand",
                 "__frnt__rand__rand_bytes",
-                |mut caller: Caller<'_, HostState>, id: i64, ptr: i64, len: u32| {
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                |mut caller: Caller<'_, HostState>, _guest_id: i64, ptr: i64, len: u32| {
+                    let id = refresh_mem_addr_from_caller(&mut caller);
                     native_api::rand::rand_bytes(id, ptr, len);
                 },
             )
@@ -1840,22 +2917,26 @@ impl WasmtimeEngine {
             .func_wrap(
                 crate::conformance::HOST_CLOCK_NAMESPACE,
                 crate::conformance::HOST_CLOCK_IMPORT,
-                |mut caller: Caller<'_, HostState>, id: i64, ptr: i64| {
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                |mut caller: Caller<'_, HostState>, _guest_id: i64, ptr: i64| {
+                    let id = refresh_mem_addr_from_caller(&mut caller);
                     native_api::time::utc_now(id, ptr);
                 },
             )
             .map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
 
         // Delegate context namespace (synchronous)
-        // These use the thread-local CURRENT_DELEGATE_INSTANCE for the instance ID.
+        // These use the thread-local CURRENT_DELEGATE_INSTANCE for the instance ID,
+        // after `delegate_caller` has checked it is the calling instance. Every
+        // `freenet_delegate_*` registration must go through `delegate_caller`
+        // (pinned by `every_delegate_host_function_checks_the_calling_instance`).
         linker
             .func_wrap(
                 "freenet_delegate_ctx",
                 "__frnt__delegate__ctx_len",
                 |mut caller: Caller<'_, HostState>| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_context::context_len()
                 },
             )
@@ -1866,8 +2947,9 @@ impl WasmtimeEngine {
                 "freenet_delegate_ctx",
                 "__frnt__delegate__ctx_read",
                 |mut caller: Caller<'_, HostState>, ptr: i64, len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_context::context_read(ptr, len)
                 },
             )
@@ -1878,8 +2960,9 @@ impl WasmtimeEngine {
                 "freenet_delegate_ctx",
                 "__frnt__delegate__ctx_write",
                 |mut caller: Caller<'_, HostState>, ptr: i64, len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_context::context_write(ptr, len)
                 },
             )
@@ -1895,8 +2978,11 @@ impl WasmtimeEngine {
                  key_len: i32,
                  out_ptr: i64,
                  out_len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call =
+                        metered!(&mut caller, native_api::error_codes::ERR_STORAGE_FAILED);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_secrets::get_secret(key_ptr, key_len, out_ptr, out_len)
                 },
             )
@@ -1907,8 +2993,11 @@ impl WasmtimeEngine {
                 "freenet_delegate_secrets",
                 "__frnt__delegate__get_secret_len",
                 |mut caller: Caller<'_, HostState>, key_ptr: i64, key_len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call =
+                        metered!(&mut caller, native_api::error_codes::ERR_STORAGE_FAILED);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_secrets::get_secret_len(key_ptr, key_len)
                 },
             )
@@ -1923,8 +3012,11 @@ impl WasmtimeEngine {
                  key_len: i32,
                  val_ptr: i64,
                  val_len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call =
+                        metered!(&mut caller, native_api::error_codes::ERR_STORAGE_FAILED);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_secrets::set_secret(key_ptr, key_len, val_ptr, val_len)
                 },
             )
@@ -1935,8 +3027,11 @@ impl WasmtimeEngine {
                 "freenet_delegate_secrets",
                 "__frnt__delegate__has_secret",
                 |mut caller: Caller<'_, HostState>, key_ptr: i64, key_len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call =
+                        metered!(&mut caller, native_api::error_codes::ERR_STORAGE_FAILED);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_secrets::has_secret(key_ptr, key_len)
                 },
             )
@@ -1947,8 +3042,11 @@ impl WasmtimeEngine {
                 "freenet_delegate_secrets",
                 "__frnt__delegate__remove_secret",
                 |mut caller: Caller<'_, HostState>, key_ptr: i64, key_len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call =
+                        metered!(&mut caller, native_api::error_codes::ERR_STORAGE_FAILED);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_secrets::remove_secret(key_ptr, key_len)
                 },
             )
@@ -1959,8 +3057,11 @@ impl WasmtimeEngine {
                 "freenet_delegate_secrets",
                 "__frnt__delegate__list_secrets_len",
                 |mut caller: Caller<'_, HostState>, prefix_ptr: i64, prefix_len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call =
+                        metered!(&mut caller, native_api::error_codes::ERR_STORAGE_FAILED);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_secrets::list_secrets_len(prefix_ptr, prefix_len)
                 },
             )
@@ -1975,8 +3076,11 @@ impl WasmtimeEngine {
                  prefix_len: i32,
                  out_ptr: i64,
                  out_len: i32| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call =
+                        metered!(&mut caller, native_api::error_codes::ERR_STORAGE_FAILED);
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
                     native_api::delegate_secrets::list_secrets(
                         prefix_ptr, prefix_len, out_ptr, out_len,
                     )
@@ -2008,8 +3112,13 @@ impl WasmtimeEngine {
                  out_ptr: i64,
                  out_len: i64|
                  -> i64 {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call = metered!(
+                        &mut caller,
+                        i64::from(crate::wasm_runtime::delegate_api::contract_error_codes::ERR_STORE_ERROR)
+                    );
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return i64::from(code);
+                    }
                     native_api::delegate_contracts::local_contract_state_impl(
                         id_ptr, id_len, out_ptr, out_len,
                     )
@@ -2022,8 +3131,13 @@ impl WasmtimeEngine {
                 "freenet_delegate_contracts",
                 "__frnt__delegate__get_contract_state_len",
                 |mut caller: Caller<'_, HostState>, id_ptr: i64, id_len: i32| -> i64 {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    let _host_call = metered!(
+                        &mut caller,
+                        i64::from(crate::wasm_runtime::delegate_api::contract_error_codes::ERR_STORE_ERROR)
+                    );
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return i64::from(code);
+                    }
                     native_api::delegate_contracts::local_contract_state_len_impl(id_ptr, id_len)
                 },
             )
@@ -2058,9 +3172,19 @@ impl WasmtimeEngine {
                     out_key_ptr,
                     out_hash_ptr,
                 ): (i64, i64, i64, i64, i64, i64, i64, i64)| {
-                    let id = native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.get());
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                    // Metered (it hashes and stores a module, which is I/O); moved into the
+                    // future so it is held for the whole of the creation. `None`
+                    // means the host-call cap is spent: refuse, run nothing.
+                    let host_call = HostCallGuard::enter(&mut caller).ok();
+                    let refused = delegate_caller(&mut caller).err();
                     Box::new(async move {
+                        if host_call.is_none() {
+                            return crate::wasm_runtime::delegate_api::delegate_mgmt_error_codes::ERR_STORE_FAILED;
+                        }
+                        let _host_call = host_call;
+                        if let Some(code) = refused {
+                            return code;
+                        }
                         native_api::delegate_management::create_delegate_impl(
                             wasm_ptr,
                             wasm_len,
@@ -2081,9 +3205,16 @@ impl WasmtimeEngine {
             .func_wrap(
                 "freenet_contract_io",
                 "__frnt__fill_buffer",
-                |mut caller: Caller<'_, HostState>, id: i64, buf_ptr: i64| -> u32 {
-                    refresh_mem_addr_from_caller(&mut caller, id);
+                |mut caller: Caller<'_, HostState>,
+                 _guest_id: i64,
+                 buf_ptr: i64|
+                 -> wasmtime::Result<u32> {
+                    let id = refresh_mem_addr_from_caller(&mut caller);
+                    // A builder that no longer lies in guest memory traps the
+                    // guest instead of reporting EOF, which would silently
+                    // truncate the input the contract is reading.
                     native_api::fill_buffer_impl(id, buf_ptr)
+                        .map_err(|e| wasmtime::Error::msg(format!("__frnt__fill_buffer: {e}")))
                 },
             )
             .map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
@@ -2120,14 +3251,12 @@ fn is_epoch_interrupt(error: &WasmtimeError) -> bool {
         .is_some_and(|t| matches!(t, wasmtime::Trap::Interrupt))
 }
 
-/// Map an error from a GUEST-ENTRY call — instantiation (module start
-/// function), `__frnt_set_id`, or `__frnt__initiate_buffer` — to a
+/// Map an error from a setup or allocator guest entry — instantiation (module
+/// start function), `__frnt_set_id`, or `__frnt__initiate_buffer` — to a
 /// [`WasmError`], routing an epoch-deadline interrupt to [`WasmError::Timeout`]
-/// (#4864 review). Without this, a runaway guest during the init/allocator phase
-/// would surface as `Instantiation`/`Runtime` — neither `is_wasm_timeout` (wrong
-/// merge-backoff cooldown class) nor even `is_contract_exec_rejection` (not
-/// recorded at all). Non-interrupt errors keep their original category via
-/// `otherwise`, preserving the existing error text.
+/// (#4864 review), so it is recognised by `is_wasm_timeout` and recorded by
+/// `is_contract_exec_rejection` like any other guest timeout. Non-interrupt
+/// errors keep their own category via `otherwise`, with their original text.
 fn classify_guest_entry_error(
     error: WasmtimeError,
     otherwise: impl FnOnce(WasmtimeError) -> WasmError,
@@ -2137,6 +3266,23 @@ fn classify_guest_entry_error(
         return WasmError::Timeout;
     }
     otherwise(error)
+}
+
+/// How [`WasmtimeEngine::call_typed_blocking`] maps a guest error to a
+/// [`WasmError`]. Arguments: whether metering is on, the store the guest ran
+/// on, and the error.
+type GuestErrorClassifier = fn(bool, &mut Store<HostState>, WasmtimeError) -> WasmError;
+
+/// Classify an error from the allocator export `__frnt__initiate_buffer`: an
+/// epoch interrupt is [`WasmError::Timeout`], anything else is
+/// [`WasmError::Runtime`]. No error-level log, since a guest trap here is the
+/// guest's failure and not a node fault; the caller reports it.
+fn classify_allocator_error(
+    _enabled_metering: bool,
+    _store: &mut Store<HostState>,
+    error: WasmtimeError,
+) -> WasmError {
+    classify_guest_entry_error(error, |e| WasmError::Runtime(e.to_string()))
 }
 
 /// Classify a wasmtime Error, checking fuel status.
@@ -2151,7 +3297,14 @@ fn classify_runtime_error(
     // `BlockingResult::Timeout` path. Checked first because it is a timeout
     // regardless of whether metering is on.
     if is_epoch_interrupt(&error) {
-        tracing::warn!("WASM execution timed out (epoch deadline exceeded)");
+        let snap = store.data().meter.snapshot();
+        tracing::warn!(
+            cause = snap.fired.map_or("epoch", TimeoutCause::as_str),
+            host_call_ms = snap.host_time.as_millis(),
+            host_calls = snap.host_calls,
+            host_cap_ms = snap.cap.as_millis(),
+            "WASM execution timed out (epoch deadline exceeded)"
+        );
         return WasmError::Timeout;
     }
     if enabled_metering {
@@ -2232,10 +3385,12 @@ impl Drop for LiveGuestRegistration {
 // Blocking execution with timeout
 // =============================================================================
 
-type WasmResult = (Result<i64, WasmtimeError>, Store<HostState>);
+/// What a blocking job hands back: the guest entry's result (`i64` for every
+/// typed call; instance creation returns its own type) and the store it ran on.
+type WasmResult<T = i64> = (Result<T, WasmtimeError>, Store<HostState>);
 
-enum BlockingResult {
-    Ok(i64, Store<HostState>),
+enum BlockingResult<T = i64> {
+    Ok(T, Store<HostState>),
     WasmError(WasmtimeError, Store<HostState>),
     /// Wall-clock deadline fired while the guest was RUNNING (`started == true`)
     /// — a real, contract-intrinsic timeout backing up the epoch trap. The
@@ -2264,7 +3419,17 @@ enum WallVerdict {
     /// — transient scheduler overload the guest never entered. NOT a contract
     /// fault; must not be charged to the contract.
     QueuedTooLong,
+    /// The guest spent its whole host-call cap inside host functions
+    /// (river#1017: host-call time is NOT charged to the guest budget, so it is
+    /// bounded separately). Raised by the waiter for a host call that cannot be
+    /// interrupted, where the epoch callback cannot run.
+    HostCapOverran,
 }
+
+/// Guest entries `instantiate_and_init` makes, each with its own freshly armed
+/// epoch budget: the module start function and `__frnt_set_id`. The wall-clock
+/// bound for instance setup allows this many budgets.
+const INSTANCE_SETUP_GUEST_ENTRIES: u32 = 2;
 
 /// Extra wall-clock time the backstop allows a RUNNING guest past the end of
 /// the epoch-trap window, so a live ticker's trap normally lands first.
@@ -2292,6 +3457,10 @@ struct WallBounds {
     /// How long a STARTED guest may run, measured from its own start, before
     /// the backstop abandons it.
     guest: Duration,
+    /// How long the guest may spend INSIDE host functions, in total, across the
+    /// job's guest entries. Host-call time is excluded from `guest`, so this is
+    /// what keeps total wall time bounded: `guest + host_cap` plus slack.
+    host_cap: Duration,
 }
 
 impl WallBounds {
@@ -2309,12 +3478,37 @@ impl WallBounds {
     /// that every race; this bound makes the trap win instead, as the comments
     /// around `arm_epoch_deadline` always described.
     fn for_budget(max_execution_seconds: f64) -> Self {
+        Self::for_entries(max_execution_seconds, 1)
+    }
+
+    /// The bounds for a job that runs `entries` guest entries in sequence,
+    /// each with its own freshly armed `max_execution_seconds` epoch budget
+    /// (instance setup: the module start function, then `__frnt_set_id`).
+    /// `queue` is the same as for one entry; `guest` allows each entry its
+    /// full per-entry window, so a job whose entries each stay within budget
+    /// is never cut off by the backstop.
+    fn for_entries(max_execution_seconds: f64, entries: u32) -> Self {
         let queue = Duration::from_secs_f64(max_execution_seconds);
         let ticks = u32::try_from(epoch_deadline_ticks(max_execution_seconds)).unwrap_or(u32::MAX);
         let epoch_window = EPOCH_TICK_PERIOD.saturating_mul(ticks);
         Self {
             queue,
-            guest: queue.max(epoch_window).saturating_add(WALL_BACKSTOP_MARGIN),
+            guest: queue
+                .max(epoch_window)
+                .saturating_mul(entries.max(1))
+                .saturating_add(WALL_BACKSTOP_MARGIN),
+            // The margin lets the in-guest check (see `HostCallGuard::enter`) end
+            // a guest that makes many short host calls cleanly, with its store
+            // kept. The backstop only decides WHEN the call is reported as a
+            // timeout. It does not stop a host call that never returns: a
+            // delegate host function holds a `DELEGATE_ENV` shard `Ref` for its
+            // whole body, and `DelegateEnvGuard::drop` waits on that shard for
+            // writing, so a stuck delegate host call still blocks the executor
+            // thread (see `native_api::LIVE_DELEGATE_GUESTS`). Do not read this
+            // cap as a bound on such a call.
+            host_cap: host_call_cap_for(max_execution_seconds)
+                .saturating_mul(entries.max(1))
+                .saturating_add(WALL_BACKSTOP_MARGIN),
         }
     }
 }
@@ -2388,14 +3582,16 @@ fn time_to_next_wall_bound(
 }
 
 /// Outcome of [`wait_for_guest`].
-enum GuestWait {
+enum GuestWait<T = i64> {
     /// The job ran to completion and sent its result.
-    Done(WasmResult),
+    Done(WasmResult<T>),
     /// The job ended without sending a result: it panicked, or it was dropped
     /// unrun (runtime shutdown). The caller joins the job to find out which.
     Ended,
     /// The guest ran past its budget: [`WallVerdict::GuestOverran`].
     GuestOverran,
+    /// The guest spent its host-call cap: [`WallVerdict::HostCapOverran`].
+    HostCapOverran,
     /// The job never left the queue: [`WallVerdict::QueuedTooLong`].
     QueuedTooLong,
 }
@@ -2413,30 +3609,50 @@ enum GuestWait {
 /// re-arms for the guest bound, so a late start still gets its full budget.
 /// When a bound passes at the same moment the result lands, the result wins,
 /// as it did when the old loop checked `is_finished()` before the deadline.
-fn wait_for_guest(
-    rx: &std::sync::mpsc::Receiver<WasmResult>,
+fn wait_for_guest<T>(
+    rx: &std::sync::mpsc::Receiver<WasmResult<T>>,
     start: std::time::Instant,
     bounds: WallBounds,
     read_started_at: &dyn Fn() -> Option<Duration>,
-) -> GuestWait {
+    read_host_time: &dyn Fn() -> Duration,
+) -> GuestWait<T> {
     use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     loop {
         let started_at = read_started_at();
+        // Time inside host functions (a call still in flight included) is not
+        // charged to the guest budget (river#1017), so classify on the elapsed
+        // time net of it. It has its own cap.
+        let host_time = read_host_time();
         let elapsed = start.elapsed();
-        match classify_wall_timeout(started_at, elapsed, bounds) {
+        let net_elapsed = elapsed.saturating_sub(host_time);
+        let verdict = if host_time >= bounds.host_cap {
+            WallVerdict::HostCapOverran
+        } else {
+            classify_wall_timeout(started_at, net_elapsed, bounds)
+        };
+        match verdict {
             WallVerdict::KeepWaiting => {}
-            verdict @ (WallVerdict::GuestOverran | WallVerdict::QueuedTooLong) => {
+            verdict @ (WallVerdict::GuestOverran
+            | WallVerdict::QueuedTooLong
+            | WallVerdict::HostCapOverran) => {
                 return match rx.try_recv() {
                     Ok(result) => GuestWait::Done(result),
                     Err(TryRecvError::Disconnected) => GuestWait::Ended,
-                    Err(TryRecvError::Empty) if verdict == WallVerdict::GuestOverran => {
-                        GuestWait::GuestOverran
-                    }
-                    Err(TryRecvError::Empty) => GuestWait::QueuedTooLong,
+                    Err(TryRecvError::Empty) => match verdict {
+                        WallVerdict::HostCapOverran => GuestWait::HostCapOverran,
+                        WallVerdict::GuestOverran => GuestWait::GuestOverran,
+                        WallVerdict::QueuedTooLong => GuestWait::QueuedTooLong,
+                        WallVerdict::KeepWaiting => unreachable!("handled by the arm above"),
+                    },
                 };
             }
         }
-        match rx.recv_timeout(time_to_next_wall_bound(started_at, elapsed, bounds)) {
+        // While a host call is in flight the guest bound stands still (host
+        // time grows as fast as the clock), so the host cap is the nearer one;
+        // otherwise the guest bound is. Waking early only re-evaluates.
+        let wait = time_to_next_wall_bound(started_at, net_elapsed, bounds)
+            .min(bounds.host_cap.saturating_sub(host_time));
+        match rx.recv_timeout(wait) {
             Ok(result) => return GuestWait::Done(result),
             Err(RecvTimeoutError::Disconnected) => return GuestWait::Ended,
             Err(RecvTimeoutError::Timeout) => {}
@@ -2444,14 +3660,102 @@ fn wait_for_guest(
     }
 }
 
-fn execute_wasm_blocking<F>(f: F, max_execution_seconds: f64) -> BlockingResult
+/// Whether the guest spent its host-call cap, so some of its host calls may
+/// have been refused. See [`HostCallGuard::enter`].
+fn cap_was_spent(meter: &HostCallMeter) -> bool {
+    meter.snapshot().fired == Some(TimeoutCause::HostCallCap)
+}
+
+/// Log a wall-clock backstop timeout with the numbers needed to tell a runaway
+/// guest from a slow host (river#1017): the budget, the host-call time and the
+/// cap. Fields are milliseconds. `cause` is which limit the backstop applied.
+fn log_backstop_timeout(
+    cause: TimeoutCause,
+    budget_secs: f64,
+    wall: Duration,
+    meter: Option<&HostCallMeter>,
+    message: &str,
+) {
+    if let Some(m) = meter {
+        m.record_fired(cause);
+    }
+    let snap = meter.map(HostCallMeter::snapshot);
+    let host = snap.map_or(Duration::ZERO, |s| s.host_time);
+    tracing::warn!(
+        cause = cause.as_str(),
+        timeout_secs = budget_secs,
+        elapsed_ms = wall.as_millis(),
+        host_call_ms = host.as_millis(),
+        guest_ms = wall.saturating_sub(host).as_millis(),
+        host_calls = snap.map_or(0, |s| s.host_calls),
+        host_cap_ms = snap.map_or(0, |s| s.cap.as_millis()),
+        "{message}"
+    );
+}
+
+/// Log, once per timed-out guest entry that has an identity, WHO timed out and
+/// which limit fired (river#1017). Complements the anonymous warnings from the
+/// epoch callback and the backstop, which do not know the delegate key.
+fn log_guest_timeout_identity(
+    instance_id: i64,
+    delegate: Option<&str>,
+    meter: &HostCallMeter,
+    budget_secs: f64,
+    entry: &str,
+) {
+    let snap = meter.snapshot();
+    tracing::warn!(
+        instance_id,
+        delegate_key = delegate.unwrap_or("<contract or allocator>"),
+        entry,
+        budget_secs,
+        host_call_ms = snap.host_time.as_millis(),
+        host_calls = snap.host_calls,
+        host_cap_ms = snap.cap.as_millis(),
+        cause = snap.fired.map_or("backstop", TimeoutCause::as_str),
+        "WASM guest timed out"
+    );
+}
+
+/// Run a job that makes ONE guest entry under the wall-clock backstop for
+/// `max_execution_seconds` of budget. See [`execute_wasm_blocking_within`].
+fn execute_wasm_blocking<T, F>(
+    f: F,
+    max_execution_seconds: f64,
+    meter: Option<Arc<HostCallMeter>>,
+) -> BlockingResult<T>
 where
-    F: FnOnce() -> WasmResult + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> WasmResult<T> + Send + 'static,
 {
-    // Bounds the queue wait (before the guest starts) and the guest's own run
-    // time (after it starts), SEPARATELY — see `WallBounds` and
-    // `classify_wall_timeout`.
-    let bounds = WallBounds::for_budget(max_execution_seconds);
+    execute_wasm_blocking_within(
+        f,
+        WallBounds::for_budget(max_execution_seconds),
+        max_execution_seconds,
+        meter,
+    )
+}
+
+/// Run `f` off the calling thread under `bounds`, which limit the queue wait
+/// (before the guest starts) and the guest's own run time (after it starts)
+/// SEPARATELY — see `WallBounds` and `classify_wall_timeout`. A panic in `f`
+/// is returned as [`BlockingResult::Panic`]. `max_execution_seconds` is only
+/// reported in the timeout logs.
+///
+/// `meter` is the store's [`HostCallMeter`]: host-call time it reports is not
+/// charged to the guest's bound, and is bounded by `bounds.host_cap` instead.
+/// `None` (stub jobs in tests) means no host calls. The caller must have
+/// `reset` it before this call.
+fn execute_wasm_blocking_within<T, F>(
+    f: F,
+    bounds: WallBounds,
+    max_execution_seconds: f64,
+    meter: Option<Arc<HostCallMeter>>,
+) -> BlockingResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> WasmResult<T> + Send + 'static,
+{
     let start = std::time::Instant::now();
 
     // #4864 round-6/7: distinguish a guest that RAN and blew its budget (a real,
@@ -2478,7 +3782,7 @@ where
     // moment it finishes. Capacity 1 and exactly one send, so the send never
     // blocks. A job that panics, or is dropped unrun, drops `result_tx` without
     // sending, which the waiter sees as a disconnect.
-    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<WasmResult>(1);
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<WasmResult<T>>(1);
     let job = move || {
         // Record started_at BEFORE flipping `started`, so a waiter that
         // observes started==true (SeqCst) is guaranteed to read a valid
@@ -2511,6 +3815,8 @@ where
             .load(Ordering::SeqCst)
             .then(|| Duration::from_nanos(started_at_ns.load(Ordering::SeqCst)))
     };
+    // Host-call time so far, including a call still in flight (river#1017).
+    let read_host_time = || meter.as_ref().map_or(Duration::ZERO, |m| m.host_time());
 
     // `block_in_place` (in the multi-thread arm below) is only legal on a
     // multi-threaded runtime; it PANICS on a current_thread runtime. Route a
@@ -2526,7 +3832,7 @@ where
             // poll slept on the worker itself, outside `block_in_place`, and so
             // took the core out of service without telling the runtime.
             tokio::task::block_in_place(|| {
-                match wait_for_guest(&result_rx, start, bounds, &read_started_at) {
+                match wait_for_guest(&result_rx, start, bounds, &read_started_at, &read_host_time) {
                     GuestWait::Done((Ok(value), store)) => BlockingResult::Ok(value, store),
                     GuestWait::Done((Err(err), store)) => BlockingResult::WasmError(err, store),
                     // The task is finishing or finished; join it for the cause.
@@ -2552,10 +3858,23 @@ where
                     },
                     GuestWait::GuestOverran => {
                         task_handle.abort();
-                        tracing::warn!(
-                            timeout_secs = max_execution_seconds,
-                            elapsed_ms = start.elapsed().as_millis(),
-                            "WASM execution timed out (guest running past its budget; epoch backstop)"
+                        log_backstop_timeout(
+                            TimeoutCause::GuestBudget,
+                            max_execution_seconds,
+                            start.elapsed(),
+                            meter.as_deref(),
+                            "WASM execution timed out (guest running past its budget; epoch backstop)",
+                        );
+                        BlockingResult::Timeout
+                    }
+                    GuestWait::HostCapOverran => {
+                        task_handle.abort();
+                        log_backstop_timeout(
+                            TimeoutCause::HostCallCap,
+                            max_execution_seconds,
+                            start.elapsed(),
+                            meter.as_deref(),
+                            "WASM execution timed out (guest spent its host-call cap inside host functions; backstop)",
                         );
                         BlockingResult::Timeout
                     }
@@ -2580,7 +3899,7 @@ where
             // Same wait and the same started-flag classification as the
             // multi-thread arm. On a deadline the detached thread is left to
             // finish and drop the store on its own (as before).
-            match wait_for_guest(&result_rx, start, bounds, &read_started_at) {
+            match wait_for_guest(&result_rx, start, bounds, &read_started_at, &read_host_time) {
                 GuestWait::Done((Ok(value), store)) => {
                     let _join = thread_handle.join();
                     BlockingResult::Ok(value, store)
@@ -2599,10 +3918,22 @@ where
                     )),
                 },
                 GuestWait::GuestOverran => {
-                    tracing::warn!(
-                        timeout_secs = max_execution_seconds,
-                        elapsed_ms = start.elapsed().as_millis(),
-                        "WASM execution timed out (guest running past its budget; epoch backstop, no tokio runtime)"
+                    log_backstop_timeout(
+                        TimeoutCause::GuestBudget,
+                        max_execution_seconds,
+                        start.elapsed(),
+                        meter.as_deref(),
+                        "WASM execution timed out (guest running past its budget; epoch backstop, no tokio runtime)",
+                    );
+                    BlockingResult::Timeout
+                }
+                GuestWait::HostCapOverran => {
+                    log_backstop_timeout(
+                        TimeoutCause::HostCallCap,
+                        max_execution_seconds,
+                        start.elapsed(),
+                        meter.as_deref(),
+                        "WASM execution timed out (guest spent its host-call cap inside host functions; backstop, no tokio runtime)",
                     );
                     BlockingResult::Timeout
                 }
@@ -2647,8 +3978,638 @@ mod tests {
     #[test]
     fn test_wasmtime_engine_creation() {
         let config = RuntimeConfig::default();
-        let result = WasmtimeEngine::create_backend_engine(&config);
+        let result = WasmtimeEngine::create_backend_engine(
+            &config,
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        );
         assert!(result.is_ok(), "Failed to create wasmtime engine");
+    }
+
+    fn module_new_calls() -> u64 {
+        MODULE_NEW_CALLS.with(|calls| calls.get())
+    }
+
+    /// A compile pool that did not start is an error for the compile, not a panic.
+    #[test]
+    fn a_compile_pool_that_did_not_start_is_a_compile_error() {
+        let failed: Result<rayon::ThreadPool, String> = Err("no threads".to_string());
+        let error = install_in(&failed, || 1).unwrap_err();
+        assert!(error.to_string().contains("no threads"));
+        assert_eq!(install_in(compile_pool(), || 7).unwrap(), 7);
+    }
+
+    /// The coarse acceptance check covers contract code on every node and
+    /// delegate code only on hosted nodes: a delegate over the size limit
+    /// compiles on a node that is not hosted, is refused on a hosted one, and a
+    /// contract of that size is refused on both.
+    #[test]
+    fn the_coarse_check_covers_delegates_only_on_hosted_nodes() {
+        use crate::wasm_runtime::engine::compile_limits::{
+            CompileRefusal, MAX_MODULE_BYTES, test_support::padded_to,
+        };
+        let big = padded_to(MAX_MODULE_BYTES + 1024);
+        let mut plain = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        plain
+            .compile(&big)
+            .expect("a delegate on a node that is not hosted is not checked");
+        assert!(matches!(
+            plain.compile_contract(&big),
+            Err(WasmError::CompileRefused(
+                CompileRefusal::ModuleTooLarge { .. }
+            ))
+        ));
+        let hosted_config = RuntimeConfig {
+            compile_isolation_delegates: true,
+            ..RuntimeConfig::default()
+        };
+        let mut hosted = WasmtimeEngine::new(&hosted_config, false).unwrap();
+        assert!(matches!(
+            hosted.compile(&big),
+            Err(WasmError::CompileRefused(
+                CompileRefusal::ModuleTooLarge { .. }
+            ))
+        ));
+        assert!(matches!(
+            hosted.compile_contract(&big),
+            Err(WasmError::CompileRefused(
+                CompileRefusal::ModuleTooLarge { .. }
+            ))
+        ));
+    }
+
+    /// Every limit is enforced by `compile`: the module at the limit compiles and
+    /// the first one past it is refused with that limit's variant, without the
+    /// compiler being called for it.
+    #[test]
+    fn every_limit_is_enforced_through_engine_compile() {
+        use crate::wasm_runtime::engine::compile_limits::test_support::limit_cases;
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        for case in limit_cases() {
+            let (name, at) = (case.name, case.at_limit());
+            let before = module_new_calls();
+            match &case.shadowed_by {
+                None => {
+                    engine
+                        .compile_contract(&(case.build)(at))
+                        .unwrap_or_else(|e| panic!("{name}: the limit itself must compile: {e}"));
+                    assert_eq!(module_new_calls(), before + 1, "{name}: compiled once");
+                }
+                Some(first) => {
+                    // Another limit refuses a module at this one first.
+                    match engine.compile_contract(&(case.build)(at)) {
+                        Err(WasmError::CompileRefused(got)) => assert_eq!(&got, first, "{name}"),
+                        other => panic!("{name}: expected a refusal, got {:?}", other.err()),
+                    }
+                    assert_eq!(module_new_calls(), before, "{name}: refused before compile");
+                }
+            }
+            let before = module_new_calls();
+            match engine.compile_contract(&(case.build)(at + 1)) {
+                Err(WasmError::CompileRefused(got)) => assert_eq!(got, case.refusal, "{name}"),
+                other => panic!("{name}: expected a refusal, got {:?}", other.err()),
+            }
+            assert_eq!(
+                module_new_calls(),
+                before,
+                "{name}: a refused module must not reach the compiler"
+            );
+        }
+    }
+
+    /// A remembered verdict is consulted before the scan: seeding the cache
+    /// for the hash of a valid module makes `compile` refuse it, and the compiler
+    /// is not called.
+    #[test]
+    fn a_remembered_refusal_is_returned_without_scanning_or_compiling() {
+        use crate::wasm_runtime::engine::compile_limits::CompileRefusal;
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let code = crate::wasm_runtime::engine::compile_limits::test_support::nested_blocks(3);
+        engine.verdicts.insert(
+            *blake3::hash(&code).as_bytes(),
+            CompileRefusal::NestingTooDeep { limit: 1 },
+        );
+        let before = module_new_calls();
+        assert!(matches!(
+            engine.compile_contract(&code),
+            Err(WasmError::CompileRefused(CompileRefusal::NestingTooDeep {
+                limit: 1
+            }))
+        ));
+        assert_eq!(module_new_calls(), before);
+    }
+
+    /// A refusal recorded for a contract compile of some bytes does not refuse
+    /// the same bytes compiled as a delegate on a node that is not hosted, which
+    /// does not check delegate code. On a hosted node the delegate is checked,
+    /// so the remembered refusal applies to it.
+    #[test]
+    fn a_contract_refusal_does_not_block_the_same_bytes_as_an_unchecked_delegate() {
+        use crate::wasm_runtime::engine::compile_limits::{
+            CompileRefusal, MAX_NESTING_DEPTH, test_support::nested_blocks,
+        };
+        let over = nested_blocks(MAX_NESTING_DEPTH as usize + 1);
+        let mut plain = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        assert!(matches!(
+            plain.compile_contract(&over),
+            Err(WasmError::CompileRefused(
+                CompileRefusal::NestingTooDeep { .. }
+            ))
+        ));
+        plain.compile(&over).expect(
+            "a delegate on a node that is not hosted is not checked, cached refusal or not",
+        );
+        let hosted_config = RuntimeConfig {
+            compile_isolation_delegates: true,
+            ..RuntimeConfig::default()
+        };
+        let mut hosted = WasmtimeEngine::new(&hosted_config, false).unwrap();
+        assert!(matches!(
+            hosted.compile_contract(&over),
+            Err(WasmError::CompileRefused(_))
+        ));
+        assert!(matches!(
+            hosted.compile(&over),
+            Err(WasmError::CompileRefused(_))
+        ));
+    }
+
+    /// A module that passes the scan but is past half of some limit is reported
+    /// once per code hash; an ordinary module is not reported at all.
+    #[test]
+    fn a_module_near_a_limit_is_reported_once_and_an_ordinary_one_not() {
+        use crate::wasm_runtime::engine::compile_limits::test_support::nested_blocks;
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        // 600 nested blocks is 59% of the nesting limit of 1,024.
+        let near = nested_blocks(600);
+        let near_hash = *blake3::hash(&near).as_bytes();
+        engine.compile_contract(&near).expect("inside every limit");
+        assert!(
+            !engine.verdicts.first_near_limit_report(&near_hash),
+            "compiling the module did not report it"
+        );
+        let ordinary = nested_blocks(3);
+        let ordinary_hash = *blake3::hash(&ordinary).as_bytes();
+        engine.compile_contract(&ordinary).expect("ordinary");
+        assert!(
+            engine.verdicts.first_near_limit_report(&ordinary_hash),
+            "an ordinary module was reported as near a limit"
+        );
+        // A second compile of the near module reports nothing new.
+        engine.compile_contract(&near).expect("inside every limit");
+        assert!(!engine.verdicts.first_near_limit_report(&near_hash));
+    }
+
+    /// A refusal is remembered, so the second request for the same bytes is
+    /// answered from the cache.
+    #[test]
+    fn a_refused_module_is_remembered() {
+        use crate::wasm_runtime::engine::compile_limits::test_support::nested_blocks;
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let code = nested_blocks(2_000);
+        let hash = *blake3::hash(&code).as_bytes();
+        assert!(engine.verdicts.get(&hash).is_none());
+        assert!(engine.compile_contract(&code).is_err());
+        assert!(
+            engine.verdicts.get(&hash).is_some(),
+            "the refusal was not remembered"
+        );
+    }
+
+    /// Repeated requests for refused bytes are counted, under the reason, not
+    /// only the first.
+    #[test]
+    fn repeated_requests_for_a_refused_module_are_counted() {
+        use crate::wasm_runtime::engine::compile_limits::test_support::nested_blocks;
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let code = nested_blocks(2_000);
+        let cached = |e: &WasmtimeEngine| {
+            let s = e.isolation.metrics().snapshot();
+            [
+                Outcome::CachedRefusedSize,
+                Outcome::CachedRefusedText,
+                Outcome::CachedRefusedFeature,
+                Outcome::CachedRefusedLimit,
+            ]
+            .iter()
+            .map(|o| s.outcome(*o))
+            .sum::<u64>()
+        };
+        assert!(engine.compile_contract(&code).is_err());
+        assert_eq!(cached(&engine), 0, "the first refusal is not a cached one");
+        for _ in 0..3 {
+            assert!(engine.compile_contract(&code).is_err());
+        }
+        assert_eq!(cached(&engine), 3);
+    }
+
+    /// A compile failure that is not a property of the bytes is reported but
+    /// never remembered, so valid code is not refused for the cache lifetime.
+    #[test]
+    fn a_transient_compile_failure_is_not_remembered() {
+        use crate::wasm_runtime::engine::compile_limits::test_support::nested_blocks;
+        let engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let code = nested_blocks(3);
+        let hash = *blake3::hash(&code).as_bytes();
+        let failing = |_: &Engine, _: &[u8]| -> wasmtime::Result<Module> {
+            Err(wasmtime::Error::msg("out of memory"))
+        };
+        let result = compile_coalesced_with(
+            &engine.engine,
+            &engine.verdicts,
+            &engine.isolation,
+            CodeKind::Contract,
+            &code,
+            &failing,
+        );
+        assert!(
+            matches!(result, Err(WasmError::Compile(_))),
+            "a failure of a valid module is a compile error, not a refusal"
+        );
+        assert!(
+            engine.verdicts.get(&hash).is_none(),
+            "a transient failure must not be remembered"
+        );
+        // The same bytes compile once the fault is gone.
+        let ok = |e: &Engine, c: &[u8]| Module::new(e, c);
+        assert!(
+            compile_coalesced_with(
+                &engine.engine,
+                &engine.verdicts,
+                &engine.isolation,
+                CodeKind::Contract,
+                &code,
+                &ok
+            )
+            .is_ok()
+        );
+    }
+
+    /// Only a module the engine finds invalid is classified as a refusal.
+    #[test]
+    fn compile_failures_are_classified_by_whether_the_module_is_invalid() {
+        use crate::wasm_runtime::engine::compile_limits::CompileRefusal;
+        let error = wasmtime::Error::msg("compile failed");
+        assert!(matches!(
+            classify_compile_failure(Err(wasmtime::Error::msg("bad function")), &error),
+            CompileFailure::Invalid(CompileRefusal::Malformed(_))
+        ));
+        assert!(matches!(
+            classify_compile_failure(Ok(()), &error),
+            CompileFailure::Other(_)
+        ));
+    }
+
+    /// The refusal text of a malformed text module is bounded whatever the input.
+    #[test]
+    fn a_huge_malformed_text_module_is_refused_with_a_small_message() {
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let input = format!("(module (x{}", "\t".repeat(1024 * 1024));
+        match engine.compile_contract(input.as_bytes()) {
+            Err(WasmError::CompileRefused(refusal)) => {
+                assert!(
+                    refusal.to_string().len() < 1024,
+                    "{}",
+                    refusal.to_string().len()
+                );
+            }
+            other => panic!("expected a refusal, got {:?}", other.err()),
+        }
+        let hash = *blake3::hash(input.as_bytes()).as_bytes();
+        let kept = engine
+            .verdicts
+            .get(&hash)
+            .expect("the refusal is remembered");
+        assert!(kept.to_string().len() < 1024);
+    }
+
+    /// A text module over a limit is refused after conversion through `compile`.
+    #[test]
+    fn a_text_module_over_a_limit_is_refused_by_compile() {
+        use crate::wasm_runtime::engine::compile_limits::{
+            CompileRefusal, MAX_FUNCTION_CONTROL_FRAMES, test_support::loops_text,
+        };
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let text = loops_text(MAX_FUNCTION_CONTROL_FRAMES as usize + 1);
+        assert!(matches!(
+            engine.compile_contract(&wat::parse_str(&text).unwrap()),
+            Err(WasmError::CompileRefused(
+                CompileRefusal::TooManyControlFrames { .. }
+            ))
+        ));
+    }
+
+    /// The offloaded compile path (multi-thread runtime, `spawn_blocking`)
+    /// refuses an over-limit module the same way, and remembers it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_over_limit_module_is_refused_on_the_offloaded_path() {
+        use crate::wasm_runtime::engine::compile_limits::{
+            CompileRefusal, test_support::nested_blocks,
+        };
+        let config = RuntimeConfig {
+            offload_compilation: true,
+            ..RuntimeConfig::default()
+        };
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        assert!(engine.offload_compilation);
+        let code = nested_blocks(2_000);
+        assert!(matches!(
+            engine.compile_contract(&code),
+            Err(WasmError::CompileRefused(
+                CompileRefusal::NestingTooDeep { .. }
+            ))
+        ));
+        assert!(
+            engine
+                .verdicts
+                .get(blake3::hash(&code).as_bytes())
+                .is_some()
+        );
+    }
+
+    /// Executors built on one shared backend (the pool constructor) share one
+    /// cache: a refusal found by one is answered by the others, and each
+    /// refusal is held once however many executors there are.
+    #[test]
+    fn executors_on_a_shared_backend_share_one_verdict_cache() {
+        use crate::wasm_runtime::engine::compile_limits::{
+            CompileRefusal, test_support::nested_blocks,
+        };
+        let config = RuntimeConfig::default();
+        let backend = WasmtimeEngine::create_backend_engine(
+            &config,
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        )
+        .unwrap();
+        let mut a =
+            WasmtimeEngine::new_with_shared_backend(&config, false, backend.clone()).unwrap();
+        let mut b = WasmtimeEngine::new_with_shared_backend(&config, false, backend).unwrap();
+        assert!(Arc::ptr_eq(&a.verdicts, &b.verdicts));
+        let code = nested_blocks(2_000);
+        assert!(matches!(
+            a.compile_contract(&code),
+            Err(WasmError::CompileRefused(
+                CompileRefusal::NestingTooDeep { .. }
+            ))
+        ));
+        let before = module_new_calls();
+        assert!(matches!(
+            b.compile_contract(&code),
+            Err(WasmError::CompileRefused(
+                CompileRefusal::NestingTooDeep { .. }
+            ))
+        ));
+        assert_eq!(module_new_calls(), before);
+        // A clone of an executor's backend carries the same cache.
+        assert!(Arc::ptr_eq(&a.clone_backend_engine().verdicts, &a.verdicts));
+    }
+
+    /// Remembered refusals expire on the clock the backend was built with.
+    #[test]
+    fn remembered_refusals_expire_on_the_injected_clock() {
+        use crate::util::time_source::SharedMockTimeSource;
+        use crate::wasm_runtime::engine::compile_limits::test_support::nested_blocks;
+        use crate::wasm_runtime::engine::compile_verdicts::VERDICT_TTL;
+        let config = RuntimeConfig::default();
+        let clock = SharedMockTimeSource::new();
+        let backend =
+            WasmtimeEngine::create_backend_engine(&config, Arc::new(clock.clone())).unwrap();
+        let mut engine = WasmtimeEngine::new_with_shared_backend(&config, false, backend).unwrap();
+        let code = nested_blocks(2_000);
+        let hash = *blake3::hash(&code).as_bytes();
+        assert!(engine.compile_contract(&code).is_err());
+        assert!(engine.verdicts.get(&hash).is_some());
+        clock.advance_time(VERDICT_TTL + Duration::from_secs(1));
+        assert!(
+            engine.verdicts.get(&hash).is_none(),
+            "the refusal must expire on the injected clock"
+        );
+    }
+
+    /// The engine identity that keys remembered refusals is stable for one
+    /// configuration and differs when the compiler configuration differs (the
+    /// same hash carries the wasmtime version, so a bump changes it too).
+    #[test]
+    fn the_engine_identity_follows_the_compiler_configuration() {
+        let a = RuntimeConfig::default();
+        let b = RuntimeConfig {
+            enable_metering: !a.enable_metering,
+            ..RuntimeConfig::default()
+        };
+        let id = |c: &RuntimeConfig| engine_compat_id(&WasmtimeEngine::create_engine(c).unwrap().0);
+        assert_eq!(id(&a), id(&a));
+        assert_ne!(id(&a), id(&b));
+    }
+
+    /// Text-format input is not accepted on the compile path: it is refused as
+    /// not binary before any conversion or compile, and remembered.
+    #[test]
+    fn text_format_input_is_refused_before_conversion() {
+        use crate::wasm_runtime::engine::compile_limits::CompileRefusal;
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let text = b"(module (func (export \"f\")))".to_vec();
+        let before = module_new_calls();
+        match engine.compile_contract(&text) {
+            Err(WasmError::CompileRefused(CompileRefusal::NotBinary(_))) => {}
+            other => panic!("expected a not-binary refusal, got {:?}", other.err()),
+        }
+        assert_eq!(module_new_calls(), before, "the compiler was called");
+        // The same module in binary form compiles.
+        let binary = wat::parse_bytes(&text).unwrap().into_owned();
+        engine
+            .compile_contract(&binary)
+            .expect("the binary form compiles");
+    }
+
+    /// The compile gate admits at most its capacity and releases a slot when a
+    /// permit is dropped.
+    #[test]
+    fn the_compile_gate_admits_only_its_capacity() {
+        let gate = CompileGate::new(2);
+        let a = gate.try_acquire().expect("first slot");
+        let b = gate.try_acquire().expect("second slot");
+        assert!(gate.try_acquire().is_none(), "a third slot was granted");
+        drop(a);
+        let c = gate.try_acquire().expect("the released slot");
+        assert!(gate.try_acquire().is_none());
+        drop((b, c));
+    }
+
+    /// A blocked `acquire` proceeds once a permit is dropped.
+    #[test]
+    fn a_waiting_compile_proceeds_when_a_permit_is_released() {
+        let gate = Arc::new(CompileGate::new(1));
+        let held = gate.try_acquire().expect("the only slot");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let _permit = gate.acquire();
+                tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "acquire returned while the only slot was held"
+        );
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("acquire did not proceed after the release");
+        waiter.join().unwrap();
+    }
+
+    /// Many distinct modules compiled at once never run more compiles than the
+    /// node-wide gate allows.
+    #[test]
+    fn concurrent_compiles_never_exceed_the_gate() {
+        use std::sync::atomic::AtomicUsize;
+        let capacity = compile_concurrency();
+        let backend = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let (wt_engine, verdicts) = (backend.engine.clone(), backend.verdicts.clone());
+        let isolation = backend.isolation.clone();
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..(capacity * 3).max(6))
+            .map(|i| {
+                let (wt_engine, verdicts) = (wt_engine.clone(), verdicts.clone());
+                let isolation = isolation.clone();
+                let (running, peak) = (running.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    // A distinct module per thread, so the compiles do not coalesce.
+                    let code = wat::parse_str(format!(
+                        "(module (func (export \"f\") (result i32) (i32.const {i})))"
+                    ))
+                    .unwrap();
+                    let result = compile_coalesced_with(
+                        &wt_engine,
+                        &verdicts,
+                        &isolation,
+                        CodeKind::Contract,
+                        &code,
+                        &|engine, code| {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(40));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            Module::new(engine, code)
+                        },
+                    );
+                    assert!(result.is_ok());
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak >= 1);
+        assert!(
+            peak <= capacity,
+            "{peak} compiles ran at once, the gate allows {capacity}"
+        );
+    }
+
+    /// Compiles run on the bounded pool, not on one thread per core.
+    #[test]
+    fn compiles_run_on_the_bounded_pool() {
+        assert_eq!(
+            compile_threads(),
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, 4)
+        );
+        assert_eq!(
+            run_in_compile_pool(rayon::current_num_threads).unwrap(),
+            compile_threads()
+        );
+        let backend = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let code = wat::parse_str("(module (func (export \"f\")))").unwrap();
+        POOL_THREADS_SEEN.store(0, Ordering::SeqCst);
+        compile_coalesced(
+            &backend.engine,
+            &backend.verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &code,
+        )
+        .expect("compiles");
+        assert_eq!(POOL_THREADS_SEEN.load(Ordering::SeqCst), compile_threads());
+    }
+
+    /// The capacity is a quarter of the cores, between 1 and 4.
+    #[test]
+    fn the_compile_capacity_is_a_quarter_of_the_cores_within_bounds() {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(compile_concurrency(), (cores / 4).clamp(1, 4));
+    }
+
+    /// Every proposal the scan refuses is refused by the engine itself too, so
+    /// the engine's feature set cannot drift wider than the scan's.
+    #[test]
+    fn the_engine_refuses_the_proposals_the_scan_refuses() {
+        let config = RuntimeConfig::default();
+        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        for (name, text) in [
+            (
+                "tail calls",
+                "(module (func $g) (func (export \"f\") (return_call $g)))",
+            ),
+            (
+                "exceptions",
+                "(module (func (export \"f\") (try_table (nop))))",
+            ),
+            (
+                "GC",
+                "(module (type $s (struct (field i32))) (func (export \"f\") (drop (struct.new_default $s))))",
+            ),
+            (
+                "function references",
+                "(module (type $t (func)) (func $g) (elem declare func $g) (func (export \"f\") (call_ref $t (ref.func $g))))",
+            ),
+            (
+                "threads",
+                "(module (memory 1 1 shared) (func (export \"f\") (drop (i32.atomic.load (i32.const 0)))))",
+            ),
+            ("64-bit memory", "(module (memory i64 1))"),
+            ("multiple memories", "(module (memory 1) (memory 1))"),
+            (
+                "relaxed SIMD",
+                "(module (func (export \"f\") (param v128) (result v128) (i8x16.relaxed_swizzle (local.get 0) (local.get 0))))",
+            ),
+            (
+                "wide arithmetic",
+                "(module (func (export \"f\") (param i64 i64) (result i64 i64) (i64.add128 (local.get 0) (local.get 1) (local.get 0) (local.get 1))))",
+            ),
+            (
+                "extended constants",
+                "(module (global i32 (i32.add (i32.const 1) (i32.const 2))))",
+            ),
+        ] {
+            let binary = wat::parse_str(text).unwrap();
+            assert!(
+                Module::validate(&engine, &binary).is_err(),
+                "{name}: the engine accepts a proposal the scan refuses"
+            );
+        }
+    }
+
+    /// Modules shipped or built in this tree scan clean and compile on the
+    /// production engine, so the limits cannot lock out the node's own
+    /// contracts.
+    #[test]
+    fn in_tree_modules_scan_and_compile() {
+        use crate::wasm_runtime::engine::compile_limits::check_module;
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let website: &[u8] = include_bytes!("../../../../fdev/resources/website_contract.wasm");
+        let test_contract = crate::wasm_runtime::tests::get_test_module("test_contract_1").unwrap();
+        for (name, code) in [
+            ("website_contract", website),
+            ("test_contract_1", &test_contract[..]),
+        ] {
+            check_module(code).unwrap_or_else(|e| panic!("{name}: {e}"));
+            engine
+                .compile(code)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
     }
 
     #[test]
@@ -2734,14 +4695,19 @@ mod tests {
             enable_metering: false,
             ..RuntimeConfig::default()
         };
-        let engine = WasmtimeEngine::create_backend_engine(&config).unwrap();
-        let module = Module::new(&engine, INFINITE_LOOP_WAT.as_bytes())
+        let engine = WasmtimeEngine::create_backend_engine(
+            &config,
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        )
+        .unwrap()
+        .engine;
+        let module = Module::new(&engine, wat::parse_str(INFINITE_LOOP_WAT).unwrap())
             .expect("infinite-loop WAT must compile");
 
         let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
         store.limiter(|s| s);
         // Short deadline (2 ticks ≈ 200ms) so the test is fast; trap-on-deadline.
-        arm_epoch_deadline(&mut store, 2);
+        arm_epoch_deadline(&mut store, 2, None);
 
         let instance = block_on_async(Linker::new(&engine).instantiate_async(&mut store, &module))
             .expect("instantiation must succeed");
@@ -2850,7 +4816,8 @@ mod tests {
         // exports that `create_instance` requires of a real contract.
         let store = engine.store.as_mut().expect("engine store present");
         let eng = store.engine().clone();
-        let module = Module::new(&eng, INFINITE_LOOP_WAT.as_bytes()).expect("WAT must compile");
+        let module = Module::new(&eng, wat::parse_str(INFINITE_LOOP_WAT).unwrap())
+            .expect("WAT must compile");
         let instance = block_on_async(Linker::new(&eng).instantiate_async(&mut *store, &module))
             .expect("instantiation must succeed");
         engine.instances.insert(id, instance);
@@ -2945,7 +4912,8 @@ mod tests {
         const ID: i64 = i64::MAX - 54805;
         let store = engine.store.as_mut().expect("engine store present");
         let eng = store.engine().clone();
-        let module = Module::new(&eng, HOST_PANIC_WAT.as_bytes()).expect("WAT must compile");
+        let module =
+            Module::new(&eng, wat::parse_str(HOST_PANIC_WAT).unwrap()).expect("WAT must compile");
         let mut linker: Linker<HostState> = Linker::new(&eng);
         // A named fn, not a closure: a closure whose body diverges infers `!`
         // as its return type, and wasmtime's `IntoFunc` has no `WasmTy` impl for
@@ -2969,6 +4937,423 @@ mod tests {
             matches!(err, WasmError::Other(_)),
             "a captured panic must surface as WasmError::Other, got {err:?}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // The allocator export and instance setup (module start function,
+    // `__frnt_set_id`) are guest code too, and need the same three safeguards
+    // as the entry points above. The runtime calls the allocator before every
+    // contract and delegate entry point, and instance setup before that.
+    // ---------------------------------------------------------------------
+
+    /// How long `freenet_test.nap` blocks the thread that calls it.
+    const NAP: Duration = Duration::from_secs(1);
+
+    /// A linker with two test imports: `freenet_test.nap`, which blocks the
+    /// calling thread for [`NAP`] (a stand-in for any slow host function), and
+    /// `freenet_test.boom`, which panics (a stand-in for any host-side panic).
+    fn test_host_linker(engine: &Engine) -> Linker<HostState> {
+        // Named fns for the reason given in `delegate_entry_captures_host_panic`.
+        // Spends the whole host-call cap at once, without sleeping: the waiter
+        // sees exactly `cap` of host time, below its cap + 50 ms bound, so no
+        // timing decides between the trap, the backstop and a normal return.
+        fn spend_cap(caller: Caller<'_, HostState>) {
+            let mut inner = caller.data().meter.lock();
+            let cap = inner.cap;
+            inner.host_total += cap;
+        }
+        fn nap(_: Caller<'_, HostState>) {
+            std::thread::sleep(NAP)
+        }
+        fn boom(_: Caller<'_, HostState>) {
+            panic!("deliberate host-function panic (allocator / instance-setup test)");
+        }
+        // A METERED host function, as every real one is: sleeps `ms`.
+        // Refuses, like the real blocking host functions, once the cap is spent.
+        fn nap_ms(mut caller: Caller<'_, HostState>, ms: i32) {
+            let Ok(_host_call) = HostCallGuard::enter(&mut caller) else {
+                return;
+            };
+            std::thread::sleep(Duration::from_millis(ms as u64))
+        }
+        let mut linker: Linker<HostState> = Linker::new(engine);
+        linker
+            .func_wrap("freenet_test", "spend_cap", spend_cap)
+            .expect("registering spend_cap must succeed");
+        linker
+            .func_wrap("freenet_test", "nap_ms", nap_ms)
+            .expect("registering nap_ms must succeed");
+        linker
+            .func_wrap("freenet_test", "nap", nap)
+            .expect("registering nap must succeed");
+        linker
+            .func_wrap("freenet_test", "boom", boom)
+            .expect("registering boom must succeed");
+        linker
+    }
+
+    /// An engine whose linker is [`test_host_linker`], under `max_secs` of wall
+    /// clock and `epoch_ticks` of epoch budget.
+    fn engine_with_test_host(max_secs: f64, epoch_ticks: u64) -> WasmtimeEngine {
+        let config = RuntimeConfig {
+            enable_metering: false,
+            ..RuntimeConfig::default()
+        };
+        let mut engine = WasmtimeEngine::new(&config, false).expect("engine must build");
+        engine.max_execution_seconds = max_secs;
+        engine.epoch_deadline_ticks = epoch_ticks;
+        engine.linker = test_host_linker(&engine.engine).into();
+        engine
+    }
+
+    /// Instantiate `wat` straight into the engine's store under `id`, so
+    /// `initiate_buffer` finds it without going through `create_instance`.
+    fn insert_raw_instance(engine: &mut WasmtimeEngine, id: i64, wat: &str) {
+        let store = engine.store.as_mut().expect("engine store present");
+        let eng = store.engine().clone();
+        let module = Module::new(&eng, wat::parse_str(wat).unwrap()).expect("WAT must compile");
+        let instance =
+            block_on_async(test_host_linker(&eng).instantiate_async(&mut *store, &module))
+                .expect("instantiation must succeed");
+        engine.instances.insert(id, instance);
+    }
+
+    /// After a guest entry failed, the engine must still create and drop an
+    /// instance: the store must have been recovered, not left with the
+    /// abandoned or panicked job. Runs under a 5s budget, so a blocking pool
+    /// still busy with an abandoned guest from a short-budget test cannot turn
+    /// this check into a queue or guest timeout.
+    fn assert_engine_still_usable(engine: &mut WasmtimeEngine, after: &str) {
+        engine.max_execution_seconds = 5.0;
+        engine.epoch_deadline_ticks = epoch_deadline_ticks(5.0);
+        let module = engine.compile(SIMPLE_WASM).expect("compile");
+        let handle = engine
+            .create_instance(&module, 1024)
+            .unwrap_or_else(|e| panic!("the engine must be usable after {after}: {e}"));
+        engine.drop_instance(&handle);
+    }
+
+    /// Allocator export making three slow host calls.
+    const ALLOCATOR_SLOW_HOST_CALLS_WAT: &str = r#"
+        (module
+          (import "freenet_test" "nap" (func $nap))
+          (import "freenet_test" "boom" (func $boom))
+          (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+            (call $nap)
+            (call $nap)
+            (call $nap)
+            (i64.const 0)))
+    "#;
+
+    /// Allocator export that never returns.
+    const ALLOCATOR_SPIN_WAT: &str = r#"
+        (module
+          (import "freenet_test" "nap" (func $nap))
+          (import "freenet_test" "boom" (func $boom))
+          (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+            (loop (br 0))
+            (i64.const 0)))
+    "#;
+
+    /// Allocator export that calls a panicking host function.
+    const ALLOCATOR_HOST_PANIC_WAT: &str = r#"
+        (module
+          (import "freenet_test" "nap" (func $nap))
+          (import "freenet_test" "boom" (func $boom))
+          (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+            (call $boom)
+            (i64.const 0)))
+    "#;
+
+    /// Asserts the allocator export returns `WasmError::Timeout` within 2s
+    /// when the guest runs for 3s against a 0.2s budget, and that the engine
+    /// is usable afterwards.
+    #[test]
+    fn allocator_entry_has_wall_clock_backstop() {
+        run_abandoning_guest_test(|| {
+            let mut engine = engine_with_test_host(0.2, epoch_deadline_ticks(0.2));
+            const ID: i64 = i64::MAX - 54810;
+            insert_raw_instance(&mut engine, ID, ALLOCATOR_SLOW_HOST_CALLS_WAT);
+
+            let start = std::time::Instant::now();
+            let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+            let elapsed = start.elapsed();
+
+            assert!(
+                matches!(result, Err(WasmError::Timeout)),
+                "`initiate_buffer`: a guest past its budget must surface as \
+                 WasmError::Timeout, got {result:?} after {elapsed:?}"
+            );
+            assert!(
+                elapsed < NAP * 2,
+                "`initiate_buffer` took {elapsed:?}: the wall-clock backstop did not fire"
+            );
+            assert_engine_still_usable(&mut engine, "an allocator timeout");
+        });
+    }
+
+    /// Asserts the allocator export returns `WasmError::Timeout` within 5s for
+    /// a spinning guest under a 0.5s wall clock and ~10s of epoch budget, so
+    /// the return comes from the wall-clock backstop (the #4864 dead-ticker
+    /// case), and that the engine is usable afterwards.
+    #[test]
+    fn allocator_entry_has_wall_clock_backstop_when_epoch_cannot_fire() {
+        run_abandoning_guest_test(|| {
+            let mut engine = engine_with_test_host(0.5, 100);
+            const ID: i64 = i64::MAX - 54811;
+            insert_raw_instance(&mut engine, ID, ALLOCATOR_SPIN_WAT);
+
+            let start = std::time::Instant::now();
+            let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+            let elapsed = start.elapsed();
+
+            assert!(
+                matches!(result, Err(WasmError::Timeout)),
+                "`initiate_buffer`: a spinning allocator must surface as \
+                 WasmError::Timeout, got {result:?} after {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "`initiate_buffer` took {elapsed:?}: the 0.5s wall-clock backstop did \
+                 not fire, and the ~10s epoch budget is too far out to have returned this"
+            );
+            assert_engine_still_usable(&mut engine, "an allocator timeout");
+        });
+    }
+
+    /// Asserts a host-function panic inside the allocator export is returned
+    /// as `WasmError::Other`, and that the engine is usable afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn allocator_entry_captures_host_panic() {
+        let mut engine = engine_with_test_host(5.0, epoch_deadline_ticks(5.0));
+        const ID: i64 = i64::MAX - 54812;
+        insert_raw_instance(&mut engine, ID, ALLOCATOR_HOST_PANIC_WAT);
+
+        let err = engine
+            .initiate_buffer(&InstanceHandle { id: ID }, 16)
+            .expect_err("a host panic must be returned as an Err");
+        assert!(
+            matches!(err, WasmError::Other(_)),
+            "a captured panic must surface as WasmError::Other, got {err:?}"
+        );
+        assert_engine_still_usable(&mut engine, "a captured allocator panic");
+    }
+
+    /// Module START function making the same three slow host calls.
+    const START_SLOW_HOST_CALLS_WAT: &str = r#"
+        (module
+          (import "freenet_test" "nap" (func $nap))
+          (memory (export "memory") 1)
+          (func $start
+            (call $nap)
+            (call $nap)
+            (call $nap))
+          (start $start))
+    "#;
+
+    /// Module START function that calls a panicking host function.
+    const START_HOST_PANIC_WAT: &str = r#"
+        (module
+          (import "freenet_test" "boom" (func $boom))
+          (memory (export "memory") 1)
+          (start $boom))
+    "#;
+
+    /// `__frnt_set_id` that calls a panicking host function.
+    const SET_ID_HOST_PANIC_WAT: &str = r#"
+        (module
+          (import "freenet_test" "boom" (func $boom))
+          (memory (export "memory") 1)
+          (func (export "__frnt_set_id") (param i64)
+            (call $boom)))
+    "#;
+
+    /// `__frnt_set_id` making the same three slow host calls.
+    const SET_ID_SLOW_HOST_CALLS_WAT: &str = r#"
+        (module
+          (import "freenet_test" "nap" (func $nap))
+          (memory (export "memory") 1)
+          (func (export "__frnt_set_id") (param i64)
+            (call $nap)
+            (call $nap)
+            (call $nap)))
+    "#;
+
+    /// Drive `create_instance` on `wat` and return the error, failing if it
+    /// succeeded.
+    fn create_instance_err(engine: &mut WasmtimeEngine, wat: &str) -> (WasmError, Duration) {
+        let module = engine
+            .compile(&wat::parse_str(wat).unwrap())
+            .expect("WAT must compile");
+        let start = std::time::Instant::now();
+        let result = engine.create_instance(&module, 0);
+        let elapsed = start.elapsed();
+        // `InstanceHandle` is not Debug, so match rather than `expect_err`.
+        match result {
+            Err(e) => (e, elapsed),
+            Ok(_) => panic!("instance setup must fail here, but succeeded after {elapsed:?}"),
+        }
+    }
+
+    /// Asserts `create_instance` returns `WasmError::Timeout` within 2s when
+    /// the module start function, or `__frnt_set_id`, runs for 3s against a
+    /// 0.2s budget, and that the engine is usable afterwards.
+    #[test]
+    fn instance_setup_has_wall_clock_backstop() {
+        run_abandoning_guest_test(|| {
+            for (entry, wat) in [
+                ("start function", START_SLOW_HOST_CALLS_WAT),
+                ("__frnt_set_id", SET_ID_SLOW_HOST_CALLS_WAT),
+            ] {
+                let mut engine = engine_with_test_host(0.2, epoch_deadline_ticks(0.2));
+                let (err, elapsed) = create_instance_err(&mut engine, wat);
+                assert!(
+                    matches!(err, WasmError::Timeout),
+                    "{entry}: a guest past its budget must surface as \
+                     WasmError::Timeout, got {err:?} after {elapsed:?}"
+                );
+                assert!(
+                    elapsed < NAP * 2,
+                    "{entry}: `create_instance` took {elapsed:?}: the wall-clock \
+                     backstop did not fire"
+                );
+                assert_engine_still_usable(&mut engine, &format!("a {entry} timeout"));
+            }
+        });
+    }
+
+    /// Asserts `create_instance` returns `WasmError::Timeout` within 5s for a
+    /// spinning start function under a 0.5s wall clock and ~10s of epoch
+    /// budget (the #4864 dead-ticker case), and that the engine is usable
+    /// afterwards.
+    #[test]
+    fn instance_setup_has_wall_clock_backstop_when_epoch_cannot_fire() {
+        run_abandoning_guest_test(|| {
+            let mut engine = engine_with_test_host(0.5, 100);
+            let (err, elapsed) = create_instance_err(&mut engine, START_LOOP_WAT);
+            assert!(
+                matches!(err, WasmError::Timeout),
+                "a spinning start function must surface as WasmError::Timeout, \
+                 got {err:?} after {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "`create_instance` took {elapsed:?}: the 0.5s wall-clock backstop did \
+                 not fire, and the ~10s epoch budget is too far out to have returned this"
+            );
+            assert_engine_still_usable(&mut engine, "a start-function timeout");
+        });
+    }
+
+    /// Allocator export that traps.
+    const ALLOCATOR_TRAP_WAT: &str = r#"
+        (module
+          (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+            unreachable))
+    "#;
+
+    /// Module start function that traps.
+    const START_TRAP_WAT: &str = r#"
+        (module
+          (memory (export "memory") 1)
+          (func $start unreachable)
+          (start $start))
+    "#;
+
+    /// `__frnt_set_id` that traps.
+    const SET_ID_TRAP_WAT: &str = r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "__frnt_set_id") (param i64)
+            unreachable))
+    "#;
+
+    /// Asserts a trap in the allocator export is returned as
+    /// `WasmError::Runtime` (not `Timeout`, and not `OutOfGas`), and that the
+    /// engine is usable afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn allocator_entry_trap_is_a_runtime_error() {
+        let mut engine = engine_with_test_host(5.0, epoch_deadline_ticks(5.0));
+        const ID: i64 = i64::MAX - 54813;
+        insert_raw_instance(&mut engine, ID, ALLOCATOR_TRAP_WAT);
+
+        let err = engine
+            .initiate_buffer(&InstanceHandle { id: ID }, 16)
+            .expect_err("a trapping allocator must return an Err");
+        assert!(
+            matches!(err, WasmError::Runtime(_)),
+            "an allocator trap must be WasmError::Runtime, got {err:?}"
+        );
+        assert_engine_still_usable(&mut engine, "an allocator trap");
+    }
+
+    /// Asserts a trap during instance setup is returned with its setup
+    /// category (`Instantiation` for the start function, `Runtime` for
+    /// `__frnt_set_id`), and that the engine is usable afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn instance_setup_trap_keeps_its_error_category() {
+        let mut engine = engine_with_test_host(5.0, epoch_deadline_ticks(5.0));
+        let (err, _) = create_instance_err(&mut engine, START_TRAP_WAT);
+        assert!(
+            matches!(err, WasmError::Instantiation(_)),
+            "a start-function trap must be WasmError::Instantiation, got {err:?}"
+        );
+        assert_engine_still_usable(&mut engine, "a start-function trap");
+
+        let (err, _) = create_instance_err(&mut engine, SET_ID_TRAP_WAT);
+        assert!(
+            matches!(err, WasmError::Runtime(_)),
+            "a __frnt_set_id trap must be WasmError::Runtime, got {err:?}"
+        );
+        assert_engine_still_usable(&mut engine, "a __frnt_set_id trap");
+    }
+
+    /// Start function and `__frnt_set_id` that each make one slow host call.
+    const SETUP_ONE_NAP_EACH_WAT: &str = r#"
+        (module
+          (import "freenet_test" "nap" (func $nap))
+          (memory (export "memory") 1)
+          (func $start (call $nap))
+          (func (export "__frnt_set_id") (param i64) (call $nap))
+          (start $start))
+    "#;
+
+    /// Asserts instance setup succeeds when the start function and
+    /// `__frnt_set_id` each use 0.6 of the budget (1s each against a budget of
+    /// 1/0.6 s): each setup entry has its own budget, so the wall-clock bound
+    /// for setup must allow both.
+    #[test]
+    fn instance_setup_allows_each_entry_its_own_budget() {
+        run_abandoning_guest_test(|| {
+            let budget = NAP.as_secs_f64() / 0.6;
+            let mut engine = engine_with_test_host(budget, epoch_deadline_ticks(budget));
+            let module = engine
+                .compile(&wat::parse_str(SETUP_ONE_NAP_EACH_WAT).unwrap())
+                .expect("WAT must compile");
+            match engine.create_instance(&module, 0) {
+                Ok(handle) => engine.drop_instance(&handle),
+                Err(e) => panic!("two setup entries each within budget must succeed, got {e:?}"),
+            }
+        });
+    }
+
+    /// Asserts a host-function panic during instance setup, in the module
+    /// start function or in `__frnt_set_id`, is returned as `WasmError::Other`,
+    /// and that the engine is usable afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn instance_setup_captures_host_panic() {
+        for (entry, wat) in [
+            ("start function", START_HOST_PANIC_WAT),
+            ("__frnt_set_id", SET_ID_HOST_PANIC_WAT),
+        ] {
+            let mut engine = engine_with_test_host(5.0, epoch_deadline_ticks(5.0));
+            let (err, _) = create_instance_err(&mut engine, wat);
+            assert!(
+                matches!(err, WasmError::Other(_)),
+                "{entry}: a captured panic must surface as WasmError::Other, got {err:?}"
+            );
+            assert_engine_still_usable(&mut engine, &format!("a captured {entry} panic"));
+        }
     }
 
     /// #4864 review (fix 3): `epoch_deadline_ticks` = `ceil(secs / 100ms) + 1`,
@@ -3103,7 +5488,7 @@ mod tests {
         };
         let mut engine = WasmtimeEngine::new(&config, false).expect("engine creation");
         let module = engine
-            .compile(START_LOOP_WAT.as_bytes())
+            .compile(&wat::parse_str(START_LOOP_WAT).unwrap())
             .expect("compile start-loop module");
 
         let start = std::time::Instant::now();
@@ -3229,7 +5614,6 @@ mod tests {
             // instantiate_and_init so the store can be recovered on a guest-entry
             // timeout; scrape the new home of those entries.
             "fn instantiate_and_init(",
-            "fn initiate_buffer(",
             "fn call_void(",
             // #5480: the single shared body for all three contract/delegate
             // entry points.
@@ -3238,6 +5622,9 @@ mod tests {
 
         // The public entry points, which must NOT enter the guest themselves.
         const DELEGATING_ENTRY_FNS: &[&str] = &[
+            // The allocator export runs before every entry point below, so it
+            // needs the same safeguards they have.
+            "fn initiate_buffer(",
             "fn call_3i64(",
             "fn call_2i64_blocking(",
             "fn call_3i64_blocking(",
@@ -3404,6 +5791,7 @@ mod tests {
         let budget = WallBounds {
             queue: Duration::from_millis(100),
             guest: Duration::from_millis(100),
+            host_cap: Duration::from_secs(60),
         };
 
         // Not started, under the queue bound → keep waiting.
@@ -3493,6 +5881,7 @@ mod tests {
         let bounds = WallBounds {
             queue: ms(100),
             guest: ms(170),
+            host_cap: Duration::from_secs(60),
         };
         let starts = [
             None,
@@ -3553,7 +5942,7 @@ mod tests {
         for started in [None, Some(Duration::ZERO)] {
             let (tx, rx) = std::sync::mpsc::sync_channel::<WasmResult>(1);
             tx.send((Ok(5), stub_store())).expect("receiver alive");
-            let outcome = wait_for_guest(&rx, long_ago, bounds, &|| started);
+            let outcome = wait_for_guest(&rx, long_ago, bounds, &|| started, &|| Duration::ZERO);
             assert!(
                 matches!(outcome, GuestWait::Done((Ok(5), _))),
                 "a waiting result must win the deadline (started {started:?})"
@@ -3563,11 +5952,13 @@ mod tests {
         // No result: the bound decides, by whether the guest started.
         let (_tx, rx) = std::sync::mpsc::sync_channel::<WasmResult>(1);
         assert!(matches!(
-            wait_for_guest(&rx, long_ago, bounds, &|| None),
+            wait_for_guest(&rx, long_ago, bounds, &|| None, &|| Duration::ZERO),
             GuestWait::QueuedTooLong
         ));
         assert!(matches!(
-            wait_for_guest(&rx, long_ago, bounds, &|| Some(Duration::ZERO)),
+            wait_for_guest(&rx, long_ago, bounds, &|| Some(Duration::ZERO), &|| {
+                Duration::ZERO
+            }),
             GuestWait::GuestOverran
         ));
 
@@ -3575,9 +5966,441 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel::<WasmResult>(1);
         drop(tx);
         assert!(matches!(
-            wait_for_guest(&rx, long_ago, bounds, &|| None),
+            wait_for_guest(&rx, long_ago, bounds, &|| None, &|| Duration::ZERO),
             GuestWait::Ended
         ));
+    }
+
+    // -------------------------------------------------------------------------
+    // river#1017: host-call time is not guest time, and is capped separately.
+    // -------------------------------------------------------------------------
+
+    /// Allocator that makes `calls` blocking host calls of `ms` each, with a
+    /// short guest function call after each. The call is what gives an epoch
+    /// check that sees a deadline moved by a host function: wasmtime caches the
+    /// deadline in a register per wasm frame and reloads it at function entry,
+    /// not at a loop back-edge in the same frame. A real delegate calls
+    /// functions between host calls.
+    fn host_calls_wat(calls: u32, ms: u32) -> String {
+        format!(
+            r#"(module
+              (import "freenet_test" "nap_ms" (func $nap (param i32)))
+              (func $work (local $i i32)
+                (local.set $i (i32.const 20000))
+                (loop $spin
+                  (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+                  (br_if $spin (local.get $i))))
+              (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+                (local $n i32)
+                (loop $calls
+                  (call $nap (i32.const {ms}))
+                  (call $work)
+                  (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                  (br_if $calls (i32.lt_u (local.get $n) (i32.const {calls}))))
+                (i64.const 7)))"#
+        )
+    }
+
+    /// Guest that never makes a host call and never returns.
+    const ALLOCATOR_PURE_SPIN_WAT: &str = r#"
+        (module
+          (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+            (loop (br 0))
+            (i64.const 0)))
+    "#;
+
+    /// Budget 1.0 s (cap 1.5 s). Two 600 ms BLOCKING host calls take 1.2 s of
+    /// wall time, past the budget but 300 ms inside the cap: this must SUCCEED.
+    /// Before river#1017 the epoch deadline was wall-clock and trapped the guest
+    /// at its first epoch check after the budget, however it had spent the time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_call_time_is_not_charged_to_the_guest_budget() {
+        let mut engine = engine_with_test_host(1.0, epoch_deadline_ticks(1.0));
+        const ID: i64 = i64::MAX - 54820;
+        insert_raw_instance(&mut engine, ID, &host_calls_wat(2, 600));
+
+        let start = std::time::Instant::now();
+        let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(result, Ok(7)),
+            "1.2 s inside host calls must not exhaust a 1.0 s guest budget \
+             (cap 1.5 s); got {result:?} after {elapsed:?}"
+        );
+        assert!(elapsed >= Duration::from_millis(1200), "ran {elapsed:?}");
+        let snap = engine.store.as_ref().unwrap().data().meter.snapshot();
+        assert_eq!(snap.host_calls, 2);
+        assert!(snap.host_time >= Duration::from_millis(1200));
+    }
+
+    /// A guest that burns CPU with no host calls still times out at its budget,
+    /// by the epoch trap (the store survives), and the cause is the guest budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_cpu_loop_still_times_out_at_the_guest_budget() {
+        let mut engine = engine_with_test_host(0.3, epoch_deadline_ticks(0.3));
+        const ID: i64 = i64::MAX - 54821;
+        insert_raw_instance(&mut engine, ID, ALLOCATOR_PURE_SPIN_WAT);
+        let meter = Arc::clone(&engine.store.as_ref().unwrap().data().meter);
+
+        let start = std::time::Instant::now();
+        let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(result, Err(WasmError::Timeout)),
+            "a CPU loop must time out, got {result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(meter.snapshot().fired, Some(TimeoutCause::GuestBudget));
+    }
+
+    /// Host time followed by a CPU loop: the guest keeps only the budget it has
+    /// not used, and is ended by the epoch TRAP (store and instance kept), not
+    /// by the backstop. The extension must land inside the backstop's window
+    /// (codex P2: `ceil(rem/T) + 1` could land two ticks past it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_call_then_cpu_loop_is_trapped_not_abandoned() {
+        const WAT: &str = r#"
+            (module
+              (import "freenet_test" "nap_ms" (func $nap (param i32)))
+              (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+                (call $nap (i32.const 200))
+                (loop (br 0))
+                (i64.const 0)))
+        "#;
+        let mut engine = engine_with_test_host(0.3, epoch_deadline_ticks(0.3));
+        const ID: i64 = i64::MAX - 54824;
+        insert_raw_instance(&mut engine, ID, WAT);
+        let meter = Arc::clone(&engine.store.as_ref().unwrap().data().meter);
+
+        let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+        assert!(matches!(result, Err(WasmError::Timeout)), "got {result:?}");
+        assert_eq!(meter.snapshot().fired, Some(TimeoutCause::GuestBudget));
+        assert!(
+            engine.instances.contains_key(&ID),
+            "the epoch trap must keep the store; the backstop would have \
+             replaced it and dropped the instance"
+        );
+    }
+
+    /// CPU-bound host functions (here the UNMETERED `nap`, standing in for
+    /// `rand_bytes` over a whole memory, context copies, ...) stay charged to the
+    /// guest budget: the guest cannot hide CPU inside them (review F1).
+    #[test]
+    fn cpu_bound_host_time_is_charged_to_the_guest_budget() {
+        run_abandoning_guest_test(|| {
+            let mut engine = engine_with_test_host(0.3, epoch_deadline_ticks(0.3));
+            const ID: i64 = i64::MAX - 54825;
+            insert_raw_instance(&mut engine, ID, ALLOCATOR_SLOW_HOST_CALLS_WAT);
+            let meter = Arc::clone(&engine.store.as_ref().unwrap().data().meter);
+
+            let start = std::time::Instant::now();
+            let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+            let elapsed = start.elapsed();
+            assert!(matches!(result, Err(WasmError::Timeout)), "got {result:?}");
+            assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+            let snap = meter.snapshot();
+            assert_eq!(snap.fired, Some(TimeoutCause::GuestBudget));
+            assert_eq!(snap.host_calls, 0, "an unmetered call must not be metered");
+        });
+    }
+
+    /// Host-call time past the cap times out, however the guest budget stands:
+    /// total wall time per execution stays bounded (budget + cap + slack). The
+    /// guest here spends almost none of its budget (cap 0.45 s, calls of 20 ms).
+    /// The cause is asserted, not which mechanism ended it: the deterministic
+    /// trap-path test is `host_call_over_the_cap_is_refused_and_trapped`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_call_time_over_the_cap_times_out() {
+        let mut engine = engine_with_test_host(0.3, epoch_deadline_ticks(0.3));
+        const ID: i64 = i64::MAX - 54822;
+        // 1000 x 20 ms = 20 s if left alone.
+        insert_raw_instance(&mut engine, ID, &host_calls_wat(1000, 20));
+        let meter = Arc::clone(&engine.store.as_ref().unwrap().data().meter);
+
+        let start = std::time::Instant::now();
+        let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(result, Err(WasmError::Timeout)),
+            "host-call time over the cap must time out, got {result:?}"
+        );
+        // cap = 1.5 x 0.3 s = 0.45 s; allow budget + cap + generous slack.
+        assert!(
+            elapsed >= Duration::from_millis(450) && elapsed < Duration::from_secs(5),
+            "took {elapsed:?}"
+        );
+        assert_eq!(meter.snapshot().fired, Some(TimeoutCause::HostCallCap));
+    }
+
+    /// Drives the guest DIRECTLY (no waiter, so no backstop to race): once the
+    /// cap is spent, `HostCallGuard::enter` refuses the next blocking host call
+    /// WITHOUT running it (review F4) and the guest is trapped at its next epoch
+    /// check, with the store kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_call_over_the_cap_is_refused_and_trapped() {
+        const WAT: &str = r#"
+            (module
+              (import "freenet_test" "nap_ms" (func $nap (param i32)))
+              (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+                (call $nap (i32.const 150))
+                (call $nap (i32.const 10))
+                (loop (call $work) (br 0))
+                (i64.const 0))
+              (func $work))
+        "#;
+        let mut engine = engine_with_test_host(5.0, epoch_deadline_ticks(5.0));
+        const ID: i64 = i64::MAX - 54826;
+        insert_raw_instance(&mut engine, ID, WAT);
+        let store = engine.store.as_mut().expect("store");
+        let meter = Arc::clone(&store.data().meter);
+        meter.reset(Duration::from_millis(100));
+        let func = engine
+            .instances
+            .get(&ID)
+            .expect("instance")
+            .get_typed_func::<u32, i64>(&mut *store, "__frnt__initiate_buffer")
+            .expect("export");
+        arm_epoch_deadline(store, epoch_deadline_ticks(5.0), Some(ID));
+
+        let err = block_on_async(func.call_async(&mut *store, 16))
+            .expect_err("a guest over its host-call cap must be trapped");
+        assert!(is_epoch_interrupt(&err), "got {err:?}");
+        let snap = meter.snapshot();
+        assert_eq!(snap.fired, Some(TimeoutCause::HostCallCap));
+        assert_eq!(
+            snap.host_calls, 1,
+            "the over-cap call must be refused, not run"
+        );
+    }
+
+    /// A guest that keeps going after its blocking host calls were REFUSED (cap
+    /// spent) and then RETURNS NORMALLY must still be a timeout, not a result:
+    /// the refusals read as "absent" to the stdlib, so anything it computed or
+    /// sent after them is built on false answers. The guest stays in one wasm
+    /// frame, so it is not trapped before it returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_returning_after_a_refused_host_call_is_a_timeout() {
+        const WAT: &str = r#"
+            (module
+              (import "freenet_test" "spend_cap" (func $spend))
+              (import "freenet_test" "nap_ms" (func $nap (param i32)))
+              (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+                (call $spend)
+                (call $nap (i32.const 1))
+                (i64.const 7)))
+        "#;
+        // `spend_cap` uses the whole cap with no sleeping, so the next blocking
+        // call is refused and the guest returns 7 within microseconds, in one
+        // frame (no trap). The waiter sees host time == cap, under its
+        // cap + 50 ms bound, and the 1 s guest budget is nowhere near: nothing
+        // but the Ok-result check can turn this into a timeout.
+        let mut engine = engine_with_test_host(1.0, epoch_deadline_ticks(1.0));
+        const ID: i64 = i64::MAX - 54827;
+        insert_raw_instance(&mut engine, ID, WAT);
+        let meter = Arc::clone(&engine.store.as_ref().unwrap().data().meter);
+
+        let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+        assert!(
+            matches!(result, Err(WasmError::Timeout)),
+            "a guest that returned after refused host calls must be a timeout, got {result:?}"
+        );
+        let snap = meter.snapshot();
+        assert_eq!(snap.fired, Some(TimeoutCause::HostCallCap));
+        assert_eq!(snap.host_calls, 0, "the refused call must not have run");
+        // Converted from a normal return, so the store is kept; the backstop
+        // would have replaced it.
+        assert!(engine.instances.contains_key(&ID));
+    }
+
+    /// A single host call that outlives the cap cannot be trapped; the backstop
+    /// reports it at the cap, with the host-call cause. (For a DELEGATE host
+    /// function this does not free the executor: see the note in
+    /// `WallBounds::for_entries`.)
+    #[test]
+    fn a_stuck_host_call_is_reported_by_the_backstop_at_the_cap() {
+        run_abandoning_guest_test(|| {
+            let mut engine = engine_with_test_host(0.3, epoch_deadline_ticks(0.3));
+            const ID: i64 = i64::MAX - 54823;
+            insert_raw_instance(&mut engine, ID, &host_calls_wat(1, 4000));
+            let meter = Arc::clone(&engine.store.as_ref().unwrap().data().meter);
+
+            let start = std::time::Instant::now();
+            let result = engine.initiate_buffer(&InstanceHandle { id: ID }, 16);
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(result, Err(WasmError::Timeout)),
+                "got {result:?} after {elapsed:?}"
+            );
+            assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+            assert_eq!(meter.snapshot().fired, Some(TimeoutCause::HostCallCap));
+            assert_engine_still_usable(&mut engine, "a host-cap timeout");
+        });
+    }
+
+    /// The waiter discounts host time from the guest bound (including a call in
+    /// flight) and enforces the cap on host time itself. Deterministic: every
+    /// result is already in the channel and every bound is far from the clock.
+    #[test]
+    fn wait_for_guest_discounts_host_time_and_bounds_it() {
+        let long_ago = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("the monotonic clock is more than 60 s past its origin");
+        let bounds = WallBounds {
+            queue: Duration::from_secs(10),
+            guest: Duration::from_secs(10),
+            host_cap: Duration::from_secs(120),
+        };
+        // 60 s of wall time, all of it host time: guest time ~0 of a 10 s bound,
+        // so the waiter keeps waiting and returns the result sent later. (With
+        // the host time not discounted it would return `GuestOverran` at once.)
+        // The payload is built before the thread starts, so the send is quick
+        // whatever the load.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WasmResult>(1);
+        let payload = (Ok(1), stub_store());
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            tx.send(payload).expect("receiver alive");
+        });
+        let outcome = wait_for_guest(&rx, long_ago, bounds, &|| Some(Duration::ZERO), &|| {
+            Duration::from_secs(60)
+        });
+        sender.join().expect("sender");
+        assert!(
+            matches!(outcome, GuestWait::Done((Ok(1), _))),
+            "host time must be discounted"
+        );
+        // The same 60 s of wall time with NO host time is an overrun.
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<WasmResult>(1);
+        assert!(matches!(
+            wait_for_guest(&rx, long_ago, bounds, &|| Some(Duration::ZERO), &|| {
+                Duration::ZERO
+            }),
+            GuestWait::GuestOverran
+        ));
+        // Host time at the cap is its own verdict.
+        assert!(matches!(
+            wait_for_guest(&rx, long_ago, bounds, &|| Some(Duration::ZERO), &|| {
+                Duration::from_secs(120)
+            }),
+            GuestWait::HostCapOverran
+        ));
+    }
+
+    /// `on_deadline`: extend by the guest budget not yet used; trap when the
+    /// guest budget or the host cap is spent. Time is injected, so nothing here
+    /// depends on the scheduler.
+    #[test]
+    fn deadline_callback_extends_for_host_time_and_traps_on_either_limit() {
+        let ms = Duration::from_millis;
+        let base = Instant::now();
+        let is_interrupt =
+            |u: wasmtime::UpdateDeadline| matches!(u, wasmtime::UpdateDeadline::Interrupt);
+        let continue_ticks = |u: wasmtime::UpdateDeadline| {
+            let wasmtime::UpdateDeadline::Continue(t) = u else {
+                panic!("expected the deadline to be extended");
+            };
+            t
+        };
+
+        // 150 ms of wall time, all in a completed host call: guest budget
+        // untouched (100 ms left of 100), extend by exactly one tick.
+        let meter = HostCallMeter::new(ms(1000));
+        meter.reset(ms(1000));
+        meter.arm_at(base, ms(100));
+        meter.lock().host_total = ms(150);
+        assert_eq!(continue_ticks(meter.on_deadline_at(base + ms(150))), 1);
+        // 250 ms of budget left rounds UP to 3 ticks, with no extra phase tick.
+        let meter2 = HostCallMeter::new(ms(1000));
+        meter2.reset(ms(1000));
+        meter2.arm_at(base, ms(250));
+        assert_eq!(continue_ticks(meter2.on_deadline_at(base)), 3);
+        // The guest then burns its budget outside host calls: trap, guest cause.
+        assert!(is_interrupt(meter.on_deadline_at(base + ms(270))));
+        assert_eq!(meter.snapshot().fired, Some(TimeoutCause::GuestBudget));
+
+        // Host time past the cap traps with the host cause, budget unspent.
+        let meter = HostCallMeter::new(ms(100));
+        meter.reset(ms(100));
+        meter.arm_at(base, ms(10_000));
+        meter.lock().host_total = ms(150);
+        assert!(meter.over_cap());
+        assert!(is_interrupt(meter.on_deadline_at(base + ms(150))));
+        assert_eq!(meter.snapshot().fired, Some(TimeoutCause::HostCallCap));
+
+        // A later guest entry (re-arm) starts its cap afresh within one job.
+        meter.arm_at(base + ms(200), ms(10_000));
+        assert!(!meter.over_cap());
+    }
+
+    /// Host-function metering matches each function's class (review F1): the
+    /// ones that BLOCK on I/O or a lock (secret store, contract-state reads,
+    /// delegate creation) are metered, with the over-cap refusal; the CPU-bound
+    /// ones (log, rand, time, context copies, `fill_buffer`) are not, so their
+    /// time stays charged to the guest. And no host function is registered
+    /// outside `register_host_functions`, where this pin could not see it.
+    /// FALSIFY: add or remove a `metered!` line, or register a function on a
+    /// linker elsewhere in production code.
+    #[test]
+    fn host_function_metering_matches_its_class() {
+        let src = include_str!("wasmtime_engine.rs");
+        let body = scrape_body(src, "fn register_host_functions(");
+        let (mut metered, mut cpu_bound) = (0, 0);
+        for block in body.split(".func_wrap").skip(1) {
+            let name = block
+                .split('"')
+                .find(|s| s.starts_with("__frnt"))
+                .unwrap_or("<unnamed>");
+            let code: String = block
+                .lines()
+                .map(|l| l.split_once("//").map_or(l, |(c, _)| c))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let blocks_on_io = [
+                "freenet_delegate_secrets",
+                "freenet_delegate_contracts",
+                "freenet_delegate_management",
+            ]
+            .iter()
+            .any(|ns| code.contains(&format!("\"{ns}\"")));
+            let squashed: String = code.split_whitespace().collect();
+            if blocks_on_io {
+                metered += 1;
+                assert!(
+                    squashed.contains("metered!(&mutcaller,")
+                        || squashed.contains("HostCallGuard::enter(&mutcaller).ok()"),
+                    "blocking host function {name} must be metered and must refuse \
+                     once the host-call cap is spent"
+                );
+            } else {
+                cpu_bound += 1;
+                assert!(
+                    !code.contains("metered!") && !code.contains("HostCallGuard"),
+                    "CPU-bound host function {name} must not be metered: its time \
+                     is CPU the guest uses, and stays charged to the guest budget"
+                );
+            }
+        }
+        assert!(
+            metered >= 10,
+            "found only {metered} blocking host functions"
+        );
+        assert!(
+            cpu_bound >= 7,
+            "found only {cpu_bound} CPU-bound host functions"
+        );
+
+        // Registered only here: every `.func_wrap` before the tests module is
+        // inside `register_host_functions`.
+        let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let count = |text: &str| {
+            text.matches(".func_wrap(").count() + text.matches(".func_wrap_async(").count()
+        };
+        assert_eq!(
+            count(production),
+            count(body),
+            "a host function is registered outside `register_host_functions`, \
+             where its metering class is not checked"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -3617,7 +6440,7 @@ mod tests {
                 (Ok(42), store)
             };
             let start = std::time::Instant::now();
-            let BlockingResult::Ok(42, s) = execute_wasm_blocking(job, 5.0) else {
+            let BlockingResult::Ok(42, s) = execute_wasm_blocking(job, 5.0, None) else {
                 panic!("a short job must come back Ok(42)");
             };
             store = s;
@@ -3722,6 +6545,7 @@ mod tests {
                     (Ok(0), store)
                 },
                 0.2,
+                None,
             );
             let elapsed = start.elapsed();
             assert!(
@@ -3757,6 +6581,7 @@ mod tests {
                     (Ok(7), store)
                 },
                 0.3,
+                None,
             );
             assert!(
                 matches!(result, BlockingResult::Ok(7, _)),
@@ -3779,6 +6604,7 @@ mod tests {
                     (Ok(0), store)
                 },
                 0.15,
+                None,
             );
             let elapsed = start.elapsed();
             assert!(
@@ -3803,6 +6629,7 @@ mod tests {
                 (Ok(0), store)
             },
             0.15,
+            None,
         );
         let elapsed = start.elapsed();
         assert!(matches!(result, BlockingResult::Timeout));
@@ -3829,6 +6656,7 @@ mod tests {
                         panic!("stub job panic")
                     },
                     5.0,
+                    None,
                 )
             })
             .await
@@ -3843,6 +6671,7 @@ mod tests {
                 panic!("stub job panic (no runtime)")
             },
             5.0,
+            None,
         );
         assert!(matches!(no_runtime, BlockingResult::Panic(_)));
     }
@@ -3864,6 +6693,7 @@ mod tests {
                 (Ok(3), store)
             },
             0.1,
+            None,
         );
         assert!(matches!(result, BlockingResult::Ok(3, _)));
     }
@@ -3894,6 +6724,7 @@ mod tests {
                     (Ok(1), store)
                 },
                 5.0,
+                None,
             );
             assert!(matches!(result, BlockingResult::Ok(1, _)));
             dropped.load(Ordering::SeqCst)
@@ -3941,6 +6772,7 @@ mod tests {
                         (Ok(0), store)
                     },
                     0.2,
+                    None,
                 );
                 (result, start.elapsed())
             })
@@ -3992,6 +6824,7 @@ mod tests {
                         (Ok(7), store)
                     },
                     0.3,
+                    None,
                 )
             })
             .await
@@ -4039,7 +6872,8 @@ mod tests {
             let id: i64 = i64::MAX - 54806;
             let store = engine.store.as_mut().expect("engine store present");
             let eng = store.engine().clone();
-            let module = Module::new(&eng, INFINITE_LOOP_WAT.as_bytes()).expect("WAT must compile");
+            let module = Module::new(&eng, wat::parse_str(INFINITE_LOOP_WAT).unwrap())
+                .expect("WAT must compile");
             let instance =
                 block_on_async(Linker::new(&eng).instantiate_async(&mut *store, &module))
                     .expect("instantiation must succeed");
@@ -4173,8 +7007,8 @@ mod tests {
     fn execute_wasm_blocking_gates_block_in_place_on_multithread() {
         let src = include_str!("wasmtime_engine.rs");
         let after = src
-            .split_once("fn execute_wasm_blocking")
-            .expect("execute_wasm_blocking must exist")
+            .split_once("fn execute_wasm_blocking_within<")
+            .expect("execute_wasm_blocking_within must exist")
             .1;
         let body = after.split_once("\nfn ").map(|(b, _)| b).unwrap_or(after);
         assert!(
@@ -4270,10 +7104,10 @@ mod tests {
     fn compile_honors_offload_gate_in_source() {
         let src = include_str!("wasmtime_engine.rs");
         let body = src
-            .split("fn compile(&mut self, code: &[u8]) -> Result<Module, WasmError> {")
+            .split("fn compile_kind(&mut self, code: &[u8], kind: CodeKind) -> Result<Module, WasmError> {")
             .nth(1)
             .expect("compile must exist")
-            .split("\n    fn module_compiled_size(")
+            .split("\n}\n\nimpl WasmEngine for WasmtimeEngine")
             .next()
             .expect("end of compile");
         assert!(
@@ -4291,7 +7125,7 @@ mod tests {
 
         // And the offload helper actually uses spawn_blocking.
         let offload_body = src
-            .split("fn compile_offloaded(engine: Engine, code: Vec<u8>)")
+            .split("fn compile_offloaded(")
             .nth(1)
             .expect("compile_offloaded must exist")
             .split("\nfn compiled_module_size(")
@@ -4324,7 +7158,7 @@ mod tests {
         // signature and the next fn restricts the scrape to production code.
         let src = include_str!("wasmtime_engine.rs");
         let after_sig = src
-            .split("fn create_backend_engine(config: &RuntimeConfig) -> Result<Engine, ContractError> {")
+            .split("fn create_backend_engine(\n        config: &RuntimeConfig,\n        time: DynTimeSource,\n    ) -> Result<SharedBackend, ContractError> {")
             .nth(1)
             .expect("create_backend_engine must exist");
         // Truncate at the NEXT function so the scrape sees only production code,
@@ -4498,7 +7332,8 @@ mod tests {
         let mut linker = Linker::new(&engine);
         WasmtimeEngine::register_host_functions(&mut linker).expect("host function registration");
 
-        let module = Module::new(&engine, wat).expect("WAT compilation failed");
+        let module =
+            Module::new(&engine, wat::parse_str(wat).unwrap()).expect("WAT compilation failed");
         let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
 
         let result = block_on_async(linker.instantiate_async(&mut store, &module));
@@ -4523,7 +7358,7 @@ mod tests {
           (func (export "answer") (result i32) i32.const 42)
         )
         "#;
-        let module = Module::new(&engine, wat).unwrap();
+        let module = Module::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
         let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
         let linker = Linker::new(&engine);
         let instance = block_on_async(linker.instantiate_async(&mut store, &module)).unwrap();
@@ -4678,7 +7513,7 @@ mod tests {
             call $local_state_len))
         "#;
 
-        let module = engine.compile(wat.as_bytes()).unwrap();
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
         let handle = engine
             .create_instance(&module, 1024)
             .expect("create instance");
@@ -4734,11 +7569,11 @@ mod tests {
 
         let control = engine
             .compile(
-                module_importing(
+                &wat::parse_str(module_importing(
                     "__frnt__delegate__get_contract_state",
                     "(param i64 i32 i64 i64) (result i64)",
-                )
-                .as_bytes(),
+                ))
+                .unwrap(),
             )
             .unwrap();
         let handle = engine
@@ -4761,7 +7596,7 @@ mod tests {
             ),
         ] {
             let module = engine
-                .compile(module_importing(name, sig).as_bytes())
+                .compile(&wat::parse_str(module_importing(name, sig)).unwrap())
                 .unwrap();
             let result = engine.create_instance(&module, 1024);
             if let Ok(handle) = &result {
@@ -4889,7 +7724,7 @@ mod tests {
             i64.const 0))
         "#;
 
-        let module = engine.compile(wat.as_bytes()).unwrap();
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
         let handle = engine
             .create_instance(&module, 1024)
             .expect("create instance");
@@ -5042,7 +7877,7 @@ mod tests {
             i64.const 0)
           (func (export "__frnt_set_id") (param i64)))
         "#;
-        let module = engine.compile(wat.as_bytes()).unwrap();
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
         engine.set_arena_budget_for_test(1024 * 1024);
 
         for i in 0..12 {
@@ -5074,7 +7909,8 @@ mod tests {
     }
 
     /// The arena budget must be derived from the memory the node may use divided
-    /// by the number of Stores (one per pool worker), not from a constant — and
+    /// by the number of pool Stores (one per pool worker, after the delegate
+    /// executor's fixed share), not from a constant — and
     /// must land at its floor for the shape that OOMs today: a 2 GiB `MemoryMax`
     /// on a many-core box.
     #[test]
@@ -5091,11 +7927,29 @@ mod tests {
         // not constrain CPU count).
         let sized = store_arena_budget_for;
         let two_gib = 2 * 1024 * 1024 * 1024;
+        let delegate = crate::wasm_runtime::DELEGATE_STORE_ARENA_BYTES;
         assert_eq!(
             sized(two_gib, 16),
-            two_gib / STORE_ARENA_RAM_DIVISOR / 16,
+            (two_gib / STORE_ARENA_RAM_DIVISOR - delegate) / 16,
             "a 2 GiB cap across 16 workers must resolve from the RAM-scaled \
-             share, with neither clamp binding"
+             share, less the delegate executor's fixed arena, with neither \
+             clamp binding"
+        );
+        // The delegate executor's arena comes OUT of the envelope rather than
+        // on top of it: pool plus delegate equals the envelope when no clamp
+        // binds. It is a fixed amount, not a pool share, so a one-worker host
+        // is not halved to fund it.
+        let one_gib = 1024 * 1024 * 1024;
+        for pool in [1, 4] {
+            assert_eq!(
+                pool * sized(one_gib, pool) + delegate,
+                one_gib / STORE_ARENA_RAM_DIVISOR,
+                "pool {pool}: contract arenas plus the delegate arena must be the envelope"
+            );
+        }
+        assert_eq!(
+            sized(one_gib, 1),
+            one_gib / STORE_ARENA_RAM_DIVISOR - delegate
         );
         assert!(
             sized(two_gib, 16) * 16 <= two_gib / 4,
@@ -5108,9 +7962,14 @@ mod tests {
         let tiny = 256 * 1024 * 1024;
         assert_eq!(sized(tiny, 16), STORE_ARENA_MIN_BYTES);
         assert!(sized(tiny, 16) * 16 <= tiny / 4);
-        // A single-worker 2 GiB peer and a large unconstrained gateway both keep
-        // the generous ceiling, so this only bites the constrained many-core case.
-        assert_eq!(sized(two_gib, 1), STORE_ARENA_MAX_BYTES);
+        // A single-worker 2 GiB peer keeps almost all of the generous ceiling
+        // (its envelope less the delegate executor's 16 MiB), and a large
+        // unconstrained gateway keeps the ceiling, so the RAM share only bites
+        // the constrained many-core case.
+        assert_eq!(
+            sized(two_gib, 1),
+            two_gib / STORE_ARENA_RAM_DIVISOR - delegate
+        );
         assert_eq!(sized(125 * 1024 * 1024 * 1024, 16), STORE_ARENA_MAX_BYTES);
     }
 
@@ -5377,7 +8236,7 @@ mod tests {
           (func (export "validate_state") (param i64 i64 i64) (result i64)
             i64.const 0))
         "#;
-        let module = engine.compile(wat.as_bytes()).unwrap();
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
         assert!(
             !engine.module_has_streaming_io(&module),
             "Legacy module should not have freenet_contract_io imports"
@@ -5398,7 +8257,7 @@ mod tests {
           (func (export "validate_state") (param i64 i64 i64) (result i64)
             i64.const 0))
         "#;
-        let module = engine.compile(wat.as_bytes()).unwrap();
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
         assert!(
             engine.module_has_streaming_io(&module),
             "Module with freenet_contract_io import should be detected as streaming"
@@ -5443,7 +8302,7 @@ mod tests {
           (func (export "validate_state") (param i64 i64 i64) (result i64)
             i64.const 0))
         "#;
-        let module = engine.compile(wat.as_bytes()).unwrap();
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
 
         let result = engine.create_instance(&module, 1024);
         assert!(
@@ -5568,5 +8427,707 @@ mod tests {
         for h in &handles {
             engine.drop_instance(h);
         }
+    }
+
+    // =====================================================================
+    // Host functions act on the CALLING instance, whatever id the guest
+    // passes. `MEM_ADDR` and `CONTRACT_IO` are process-global, so a host
+    // function that trusted a guest-supplied instance id would let one
+    // instance act on another's records.
+    //
+    // Instances are created so that the store's most recent guest entry is
+    // NOT the instance under test, wherever that matters: a guest entry that
+    // forgot to record its instance would then act on the other one, and the
+    // assertions on the other instance's record and memory catch it.
+    // =====================================================================
+
+    /// A module that forwards a guest-supplied instance id to every host
+    /// function that takes one. The data segment places a valid buffer
+    /// builder at offset 0 (data `[64, 80)`, read counter at 128, write
+    /// counter at 136), so a fill call that resolved to THIS memory would
+    /// succeed and be observable. Host writes go to `[256, 264)` (`rand_as`),
+    /// `[272, 288)` (`now_as`), `[320, 328)` (`__frnt__initiate_buffer`) and
+    /// `[384, 392)` (`void_rand`); all are zero until written.
+    const NAMES_OTHER_INSTANCE_WAT: &str = r#"
+    (module
+      (import "freenet_log" "__frnt__logger__info"
+        (func $log (param i64 i64 i32)))
+      (import "freenet_rand" "__frnt__rand__rand_bytes"
+        (func $rand (param i64 i64 i32)))
+      (import "freenet_time" "__frnt__time__utc_now"
+        (func $now (param i64 i64)))
+      (import "freenet_contract_io" "__frnt__fill_buffer"
+        (func $fill (param i64 i64) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0)
+        "\40\00\00\00\00\00\00\00\10\00\00\00\00\00\00\00\80\00\00\00\00\00\00\00\88\00\00\00\00\00\00\00")
+      (global $instance_id (mut i64) (i64.const -1))
+      (func (export "__frnt_set_id") (param i64)
+        local.get 0
+        global.set $instance_id)
+      (func (export "__frnt__initiate_buffer") (param i32) (result i64)
+        i64.const -1
+        i64.const 320
+        i32.const 8
+        call $rand
+        i64.const 0)
+      (func (export "void_rand")
+        i64.const -1
+        i64.const 384
+        i32.const 8
+        call $rand)
+      (func (export "log_as") (param i64 i64) (result i64)
+        local.get 0
+        i64.const 256
+        i32.const 0
+        call $log
+        i64.const 0)
+      (func (export "rand_as") (param i64 i64) (result i64)
+        local.get 0
+        i64.const 256
+        i32.const 8
+        call $rand
+        i64.const 0)
+      (func (export "now_as") (param i64 i64) (result i64)
+        local.get 0
+        i64.const 272
+        call $now
+        i64.const 0)
+      (func (export "fill_as") (param i64 i64) (result i64)
+        local.get 0
+        local.get 1
+        call $fill
+        i64.extend_i32_u))
+    "#;
+
+    /// Record a `MEM_ADDR` entry for `handle` the way `RunningInstance::new`
+    /// does in production, and return the recorded `(start_ptr, mem_size)`.
+    fn record_mem_addr(engine: &mut WasmtimeEngine, handle: &InstanceHandle) -> (i64, usize) {
+        use crate::wasm_runtime::runtime::{InstanceInfo, Key};
+        use freenet_stdlib::prelude::ContractInstanceId;
+        let (ptr, size) = engine.memory_info(handle).unwrap();
+        MEM_ADDR.insert(
+            handle.id,
+            InstanceInfo::new(
+                ptr as i64,
+                size,
+                Key::Contract(ContractInstanceId::new([0u8; 32])),
+            ),
+        );
+        (ptr as i64, size)
+    }
+
+    fn mem_addr_of(id: i64) -> (i64, usize) {
+        let info = MEM_ADDR.get(&id).expect("MEM_ADDR entry");
+        (info.start_ptr, info.mem_size)
+    }
+
+    /// Copy `len` bytes at `offset` out of `handle`'s linear memory.
+    fn guest_bytes(
+        engine: &mut WasmtimeEngine,
+        handle: &InstanceHandle,
+        offset: usize,
+        len: usize,
+    ) -> Vec<u8> {
+        let (ptr, size) = engine.memory_info(handle).unwrap();
+        assert!(offset + len <= size);
+        // SAFETY: `ptr` is the live base of the instance's linear memory, the
+        // range is inside it (checked above), and no guest code is running.
+        unsafe { std::slice::from_raw_parts(ptr.add(offset), len).to_vec() }
+    }
+
+    /// Two live instances; the caller passes the OTHER one's id to each host
+    /// function that takes an id. The host must act on the caller: the other
+    /// instance's memory record and memory are left alone, and `rand`/`now`
+    /// write into the caller's memory.
+    #[test]
+    fn host_functions_ignore_an_instance_id_naming_another_instance() {
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        let module = engine
+            .compile(&wat::parse_str(NAMES_OTHER_INSTANCE_WAT).unwrap())
+            .unwrap();
+        // Caller first, victim last: the store's last guest entry is the
+        // victim's, so the caller's own entry has to record the caller.
+        let caller = engine.create_instance(&module, 1024).unwrap();
+        let victim = engine.create_instance(&module, 1024).unwrap();
+        let caller_mem = record_mem_addr(&mut engine, &caller);
+        let victim_mem = record_mem_addr(&mut engine, &victim);
+        assert_ne!(
+            victim_mem.0, caller_mem.0,
+            "test setup: the two instances must have distinct memories"
+        );
+
+        for export in ["log_as", "rand_as", "now_as"] {
+            let r = engine.call_2i64_blocking(&caller, export, victim.id, 0);
+            assert!(r.is_ok(), "{export} failed: {r:?}");
+            assert_eq!(
+                mem_addr_of(victim.id),
+                victim_mem,
+                "{export}: a call made by instance {} naming instance {} rewrote \
+                 the named instance's memory record",
+                caller.id,
+                victim.id
+            );
+            assert_eq!(mem_addr_of(caller.id), caller_mem);
+            // Each writing export has its own region, so one export's write
+            // cannot stand in for another's.
+            let written = match export {
+                "rand_as" => Some(256),
+                "now_as" => Some(272),
+                _ => None,
+            };
+            if let Some(offset) = written {
+                assert_ne!(
+                    guest_bytes(&mut engine, &caller, offset, 8),
+                    vec![0; 8],
+                    "{export}: nothing was written into the calling instance"
+                );
+            }
+            assert_eq!(
+                guest_bytes(&mut engine, &victim, 256, 32),
+                vec![0; 32],
+                "{export}: the host wrote into the named instance's memory"
+            );
+        }
+
+        engine.drop_instance(&caller);
+        engine.drop_instance(&victim);
+    }
+
+    /// Two live instances; the victim has pending streamed input. The caller
+    /// asks for a refill naming the victim's id and the same buffer offset.
+    /// Nothing may be delivered and the victim's input must stay where it
+    /// was. Positive control: the caller's OWN pending input is delivered.
+    #[test]
+    fn fill_buffer_ignores_an_instance_id_naming_another_instance() {
+        use crate::wasm_runtime::native_api::{CONTRACT_IO, PendingContractData};
+
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        let module = engine
+            .compile(&wat::parse_str(NAMES_OTHER_INSTANCE_WAT).unwrap())
+            .unwrap();
+        let caller = engine.create_instance(&module, 1024).unwrap();
+        let victim = engine.create_instance(&module, 1024).unwrap();
+        record_mem_addr(&mut engine, &caller);
+        let victim_mem = record_mem_addr(&mut engine, &victim);
+        CONTRACT_IO.insert(
+            (victim.id, 0),
+            PendingContractData {
+                data: vec![0xA5; 64],
+                cursor: 0,
+            },
+        );
+
+        let delivered = engine.call_2i64_blocking(&caller, "fill_as", victim.id, 0);
+        let cursor = CONTRACT_IO
+            .remove(&(victim.id, 0))
+            .map(|(_, p)| p.cursor)
+            .expect("victim's pending input entry");
+
+        assert_eq!(
+            delivered.ok(),
+            Some(0),
+            "a refill requested by instance {} naming instance {} delivered data",
+            caller.id,
+            victim.id
+        );
+        assert_eq!(cursor, 0, "the named instance's pending input was consumed");
+        assert_eq!(mem_addr_of(victim.id), victim_mem);
+
+        // Positive control: the same call delivers the caller's own input,
+        // whatever id it passes, so the builder in the data segment is valid
+        // and a zero above means "refused", not "could never deliver".
+        CONTRACT_IO.insert(
+            (caller.id, 0),
+            PendingContractData {
+                data: vec![0x5A; 64],
+                cursor: 0,
+            },
+        );
+        let own = engine.call_2i64_blocking(&caller, "fill_as", victim.id, 0);
+        CONTRACT_IO.remove(&(caller.id, 0));
+        assert_eq!(
+            own.ok(),
+            Some(16),
+            "the caller's own input was not delivered"
+        );
+        assert_eq!(guest_bytes(&mut engine, &caller, 64, 16), vec![0x5A; 16]);
+
+        engine.drop_instance(&caller);
+        engine.drop_instance(&victim);
+    }
+
+    /// A refill for an instance whose memory record is gone (a guest still
+    /// running after its `RunningInstance` was dropped) traps the guest; it
+    /// must not panic the host.
+    #[test]
+    fn fill_buffer_without_a_memory_record_traps_instead_of_panicking() {
+        use crate::wasm_runtime::native_api::{CONTRACT_IO, PendingContractData};
+
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        let module = engine
+            .compile(&wat::parse_str(NAMES_OTHER_INSTANCE_WAT).unwrap())
+            .unwrap();
+        let caller = engine.create_instance(&module, 1024).unwrap();
+        // Deliberately no MEM_ADDR record.
+        CONTRACT_IO.insert(
+            (caller.id, 0),
+            PendingContractData {
+                data: vec![0xA5; 64],
+                cursor: 0,
+            },
+        );
+        let r = engine.call_2i64_blocking(&caller, "fill_as", caller.id, 0);
+        CONTRACT_IO.remove(&(caller.id, 0));
+        // A guest trap is `WasmError::Runtime` and leaves the store intact. A
+        // host panic is caught by `execute_wasm_blocking` as
+        // `WasmError::Other` and replaces the store, which drops every
+        // instance, so the follow-up call below would find none.
+        let err = r.expect_err("the refill must fail");
+        assert!(
+            matches!(err, WasmError::Runtime(_)),
+            "expected a guest trap, got: {err:?}"
+        );
+        engine
+            .call_2i64_blocking(&caller, "rand_as", 0, 0)
+            .expect("the store must survive a trap; a host panic would have replaced it");
+        engine.drop_instance(&caller);
+    }
+
+    /// Start functions run inside `create_instance`, before
+    /// `RunningInstance::new` records the instance. Their host calls find no
+    /// record and must be refused without a host panic. Instance setup captures
+    /// a host panic as an `Err`, so a panic here fails the `.expect` below.
+    #[test]
+    fn start_function_host_calls_before_the_instance_is_recorded_do_not_panic() {
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        let start_wat = r#"
+        (module
+          (import "freenet_log" "__frnt__logger__info"
+            (func $log (param i64 i64 i32)))
+          (import "freenet_rand" "__frnt__rand__rand_bytes"
+            (func $rand (param i64 i64 i32)))
+          (import "freenet_time" "__frnt__time__utc_now"
+            (func $now (param i64 i64)))
+          (memory (export "memory") 1)
+          (func $start
+            i64.const 9223372036854775800
+            i64.const 0
+            i32.const 0
+            call $log
+            i64.const 9223372036854775800
+            i64.const 0
+            i32.const 8
+            call $rand
+            i64.const 9223372036854775800
+            i64.const 0
+            call $now)
+          (start $start))
+        "#;
+        let module = engine.compile(&wat::parse_str(start_wat).unwrap()).unwrap();
+        let handle = engine
+            .create_instance(&module, 1024)
+            .expect("a start function's host calls must not fail instantiation");
+        engine.drop_instance(&handle);
+    }
+
+    /// Every guest entry records ITS instance: instantiation (start
+    /// function), `call_void` and `initiate_buffer`. `call_typed_blocking` is
+    /// covered by the tests above. Before each entry the store's last guest
+    /// entry was a DIFFERENT instance, so an entry that failed to record its
+    /// own would act on that one: its memory record would be rewritten.
+    #[test]
+    fn every_guest_entry_records_its_own_instance() {
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        let module = engine
+            .compile(&wat::parse_str(NAMES_OTHER_INSTANCE_WAT).unwrap())
+            .unwrap();
+        let a = engine.create_instance(&module, 1024).unwrap();
+        let a_mem = record_mem_addr(&mut engine, &a);
+
+        // Instantiation: the start function calls rand while the store's
+        // last entry was `a`'s.
+        let start_wat = r#"
+        (module
+          (import "freenet_rand" "__frnt__rand__rand_bytes"
+            (func $rand (param i64 i64 i32)))
+          (memory (export "memory") 1)
+          (func $start
+            i64.const 0
+            i64.const 0
+            i32.const 8
+            call $rand)
+          (start $start))
+        "#;
+        let start_module = engine.compile(&wat::parse_str(start_wat).unwrap()).unwrap();
+        let s = engine.create_instance(&start_module, 1024).unwrap();
+        assert_eq!(
+            mem_addr_of(a.id),
+            a_mem,
+            "instantiation acted on the previously entered instance"
+        );
+        engine.drop_instance(&s);
+
+        // `__frnt_set_id`, the second guest entry inside instantiation. The
+        // first arm in `instantiate_and_init` has already recorded the new
+        // instance, so this catches an arm before `__frnt_set_id` that records
+        // ANOTHER instance, not a missing one (a missing re-arm is harmless
+        // here; that every entry is armed at all is pinned by
+        // `every_guest_entry_is_preceded_by_arm_epoch_deadline`).
+        let set_id_wat = r#"
+        (module
+          (import "freenet_rand" "__frnt__rand__rand_bytes"
+            (func $rand (param i64 i64 i32)))
+          (memory (export "memory") 1)
+          (func (export "__frnt_set_id") (param i64)
+            i64.const 0
+            i64.const 0
+            i32.const 8
+            call $rand))
+        "#;
+        let set_id_module = engine
+            .compile(&wat::parse_str(set_id_wat).unwrap())
+            .unwrap();
+        let s = engine.create_instance(&set_id_module, 1024).unwrap();
+        assert_eq!(
+            mem_addr_of(a.id),
+            a_mem,
+            "__frnt_set_id acted on the previously entered instance"
+        );
+        engine.drop_instance(&s);
+
+        let b = engine.create_instance(&module, 1024).unwrap();
+        let b_mem = record_mem_addr(&mut engine, &b);
+
+        // call_void on `a`; last entry was `b`'s instantiation.
+        engine.call_void(&a, "void_rand").unwrap();
+        assert_ne!(guest_bytes(&mut engine, &a, 384, 8), vec![0; 8]);
+        assert_eq!(guest_bytes(&mut engine, &b, 384, 8), vec![0; 8]);
+        assert_eq!(
+            mem_addr_of(b.id),
+            b_mem,
+            "call_void acted on another instance"
+        );
+
+        // initiate_buffer on `b`; last entry was `a`'s call_void.
+        engine.initiate_buffer(&b, 0).unwrap();
+        assert_ne!(guest_bytes(&mut engine, &b, 320, 8), vec![0; 8]);
+        assert_eq!(guest_bytes(&mut engine, &a, 320, 8), vec![0; 8]);
+        assert_eq!(
+            mem_addr_of(a.id),
+            a_mem,
+            "initiate_buffer acted on another instance"
+        );
+
+        engine.drop_instance(&a);
+        engine.drop_instance(&b);
+    }
+
+    /// The delegate host functions find their instance through
+    /// `CURRENT_DELEGATE_INSTANCE`, a thread-local. If that thread-local names
+    /// a different instance from the one the store is running (a guest entered
+    /// inline on a thread that still carries a delegate's id), the call must be
+    /// refused rather than served from the named delegate's env.
+    ///
+    /// The env below has a 5-byte context, so `ctx_len` returns 5 when it is
+    /// served from it and `ERR_NOT_IN_PROCESS` (-1) when refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delegate_host_functions_refuse_a_thread_local_naming_another_instance() {
+        use crate::contract::storages::Storage;
+        use crate::wasm_runtime::native_api::{
+            DELEGATE_ENV, DelegateCallEnv, DelegateEnvSlot, error_codes, new_delegate_counter,
+            new_inherited_origins,
+        };
+        use crate::wasm_runtime::{ContractStore, DelegateStore, SecretsStore};
+        use freenet_stdlib::prelude::{CodeHash, DelegateKey};
+
+        struct Cleanup(i64);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.set(-1));
+                DELEGATE_ENV.remove(&self.0);
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Storage::new(temp.path()).await.unwrap();
+        let contract_store =
+            ContractStore::new(temp.path().join("contracts"), 10_000_000, db.clone()).unwrap();
+        let mut delegate_store =
+            DelegateStore::new(temp.path().join("delegates"), 10_000, db.clone()).unwrap();
+        let mut secret_store =
+            SecretsStore::new(temp.path().join("secrets"), Default::default(), db).unwrap();
+
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        let wat = r#"
+        (module
+          (import "freenet_delegate_ctx" "__frnt__delegate__ctx_len"
+            (func $ctx_len (result i32)))
+          (memory (export "memory") 1)
+          (func (export "ctx_len_as") (param i64 i64 i64) (result i64)
+            call $ctx_len
+            i64.extend_i32_s)
+          (func (export "void_ctx_len")
+            i32.const 0
+            call $ctx_len
+            i32.store))
+        "#;
+        let module = engine.compile(&wat::parse_str(wat).unwrap()).unwrap();
+        let victim = engine.create_instance(&module, 1024).unwrap();
+        let victim_mem = record_mem_addr(&mut engine, &victim);
+
+        // SAFETY: the env holds raw pointers to the stores above. It is
+        // removed from DELEGATE_ENV by `_cleanup`, declared after the stores,
+        // so it drops (and removes the env) first.
+        let env = unsafe {
+            DelegateCallEnv::new(
+                vec![7; 5],
+                &mut secret_store,
+                &contract_store,
+                None,
+                DelegateKey::new([0u8; 32], CodeHash::new([0u8; 32])),
+                &mut delegate_store,
+                0,
+                vec![],
+                None,
+                new_delegate_counter(),
+                new_inherited_origins(),
+            )
+        };
+        let _cleanup = Cleanup(victim.id);
+        DELEGATE_ENV.insert(victim.id, DelegateEnvSlot::new(env));
+
+        // Positive control: the delegate's own call (thread-local and calling
+        // instance both `victim`, as `call_3i64` sets them) is served.
+        let own = engine.call_3i64(&victim, "ctx_len_as", 0, 0, 0).unwrap();
+        assert_eq!(own, 5, "a delegate's own call was not served from its env");
+
+        // Mismatch: `call_void` runs the guest inline on THIS thread, so the
+        // thread-local set here is the one the host function sees, while the
+        // calling instance is `other`. (Instance setup and the typed calls run
+        // the guest on another thread, where this thread-local is not visible,
+        // so they cannot drive this case.) Unrefused, `ctx_len` would be served
+        // from `victim`'s env and return 5.
+        let other = engine.create_instance(&module, 1024).unwrap();
+        native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.set(victim.id));
+        let r = engine.call_void(&other, "void_ctx_len");
+        native_api::CURRENT_DELEGATE_INSTANCE.with(|c| c.set(-1));
+        r.unwrap();
+
+        let stored = guest_bytes(&mut engine, &other, 0, 4);
+        let ctx_len = i32::from_le_bytes([stored[0], stored[1], stored[2], stored[3]]);
+        assert_eq!(
+            ctx_len,
+            error_codes::ERR_NOT_IN_PROCESS,
+            "a guest whose thread carried another instance's delegate id was \
+             served from that instance's env"
+        );
+        assert_eq!(mem_addr_of(victim.id), victim_mem);
+
+        engine.drop_instance(&other);
+        engine.drop_instance(&victim);
+    }
+
+    /// Source pin: every delegate host function goes through `delegate_caller`,
+    /// and every other host function takes its instance from
+    /// `refresh_mem_addr_from_caller`. The behavioural test above exercises one
+    /// delegate function (`ctx_len`); this covers the rest, including the
+    /// i64-returning and async registrations.
+    ///
+    /// It checks that each delegate registration RETURNS the refusal, not
+    /// merely that it calls `delegate_caller`, and that every other
+    /// registration passes the calling instance's id on to `native_api`.
+    ///
+    /// FALSIFY: delete the `delegate_caller` check from any one
+    /// `freenet_delegate_*` registration, or replace its `return` with
+    /// `return 0;`, or pass `_guest_id` to a `native_api` call; this test
+    /// fails naming the function.
+    #[test]
+    fn every_delegate_host_function_checks_the_calling_instance() {
+        let src = include_str!("wasmtime_engine.rs");
+        let body = scrape_body(src, "fn register_host_functions(");
+        // Code only: drop `//` comments, whole-line and trailing, so prose
+        // cannot satisfy a needle. (No string literal in these registrations
+        // contains `//`.)
+        let code_lines = |block: &str| -> String {
+            block
+                .lines()
+                .map(|l| l.split_once("//").map_or(l, |(code, _)| code).trim_end())
+                .filter(|l| !l.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // The line after `needle` must hand the refusal code back to the guest.
+        let refusal_returned = |code: &str, needle: &str, then: &str| -> bool {
+            code.split_once(needle).is_some_and(|(_, rest)| {
+                rest.lines()
+                    .nth(1)
+                    .is_some_and(|l| l.trim_start().starts_with(then))
+            })
+        };
+
+        let mut delegate_fns = 0;
+        let mut other_fns = 0;
+        // Each registration starts at `.func_wrap(` or `.func_wrap_async(`.
+        for block in body.split(".func_wrap").skip(1) {
+            let code = code_lines(block);
+            let name = code
+                .split('"')
+                .find(|s| s.starts_with("__frnt"))
+                .unwrap_or("<unnamed>")
+                .to_string();
+            if code.contains("\"freenet_delegate_") {
+                delegate_fns += 1;
+                // Sync form: `if let Err(code) = delegate_caller(..) {` then
+                // `return ..code..`. Async form: the result is taken before
+                // the future and returned at the top of it.
+                let sync = refusal_returned(
+                    &code,
+                    "if let Err(code) = delegate_caller(&mut caller) {",
+                    "return code;",
+                ) || refusal_returned(
+                    &code,
+                    "if let Err(code) = delegate_caller(&mut caller) {",
+                    "return i64::from(code);",
+                );
+                let async_form = code.contains("let refused = delegate_caller(&mut caller).err();")
+                    && refusal_returned(&code, "if let Some(code) = refused {", "return code;");
+                assert!(
+                    sync || async_form,
+                    "delegate host function {name} does not refuse, via \
+                     `delegate_caller`, a thread-local delegate id that is not the \
+                     calling instance"
+                );
+            } else {
+                other_fns += 1;
+                assert!(
+                    code.contains("let id = refresh_mem_addr_from_caller(&mut caller);"),
+                    "host function {name} does not take its instance from \
+                     `refresh_mem_addr_from_caller`"
+                );
+                // ...and hands THAT id to every native_api call, not the guest's.
+                let calls: Vec<&str> = code.split("native_api::").skip(1).collect();
+                let passes_id = !calls.is_empty()
+                    && calls.iter().all(|call| {
+                        call.split_once('(')
+                            .is_some_and(|(_, args)| args.trim_start().starts_with("id,"))
+                    });
+                assert!(
+                    passes_id,
+                    "host function {name} does not pass the calling instance's id \
+                     to native_api"
+                );
+                assert!(
+                    !code.contains("CURRENT_DELEGATE_INSTANCE"),
+                    "host function {name} reads the delegate thread-local directly"
+                );
+            }
+        }
+        // Structural anchors, counted independently of the needles above.
+        let delegate_namespaces = code_lines(body).matches("\"freenet_delegate_").count();
+        assert_eq!(delegate_fns, delegate_namespaces);
+        assert!(
+            delegate_fns >= 13,
+            "found only {delegate_fns} delegate host functions"
+        );
+        assert!(
+            other_fns >= 4,
+            "found only {other_fns} other host functions"
+        );
+    }
+
+    #[test]
+    fn compile_coalesce_map_removes_entry_when_last_holder_exits() {
+        // 1. Real compile_coalesced path: valid module (with a test-unique
+        // export so its blake3 hash never collides with sibling tests) and
+        // invalid module both clean up their entry from the process-global map.
+        let mut engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let valid_wasm =
+            wat::parse_str("(module (func (export \"coalesce_cleanup_unique_test\")))").unwrap();
+        let valid_hash = *blake3::hash(&valid_wasm).as_bytes();
+        engine
+            .compile(&valid_wasm)
+            .expect("valid module must compile");
+        assert!(
+            !compile_coalesce_map().contains_key(&valid_hash),
+            "compile_coalesce_map leaked entry after successful compile"
+        );
+
+        let bad_wasm = b"\x00asm\x01\x00\x00\x00\xfe\xed\xfa\xce";
+        let bad_hash = *blake3::hash(bad_wasm).as_bytes();
+        assert!(engine.compile(bad_wasm).is_err());
+        assert!(
+            !compile_coalesce_map().contains_key(&bad_hash),
+            "compile_coalesce_map leaked entry after failed compile"
+        );
+
+        // 2. Panic/unwind inside compile_coalesced_with still cleans up the entry.
+        let panic_wasm =
+            wat::parse_str("(module (func (export \"coalesce_unwind_unique_test\")))").unwrap();
+        let panic_hash = *blake3::hash(&panic_wasm).as_bytes();
+        let panicking = |_: &Engine, _: &[u8]| -> wasmtime::Result<Module> {
+            panic!("simulated compile panic");
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compile_coalesced_with(
+                &engine.engine,
+                &engine.verdicts,
+                &engine.isolation,
+                CodeKind::Contract,
+                &panic_wasm,
+                &panicking,
+            )
+        }));
+        assert!(res.is_err(), "closure must panic");
+        assert!(
+            !compile_coalesce_map().contains_key(&panic_hash),
+            "compile_coalesce_map leaked entry after unwind"
+        );
+
+        // 3. Contention race: holder1 unlocks BEFORE waiter finishes, while
+        // holder1's CoalesceEntryGuard is still alive (not yet dropped).
+        // Waiter drops first (seeing strong_count == 2), then holder1 drops
+        // second (seeing strong_count == 1) and MUST remove the entry.
+        let local_map: DashMap<[u8; 32], Arc<Mutex<()>>> = DashMap::new();
+        let h = [0x5Au8; 32];
+        let holder1 = CoalesceEntryGuard::acquire(&local_map, h);
+        let waiter = CoalesceEntryGuard::acquire(&local_map, h);
+        {
+            let _lock1 = holder1.mutex().lock().unwrap();
+        }
+        // holder1 unlocked, but holder1 itself has NOT dropped yet while waiter
+        // runs and drops completely.
+        {
+            let _lock2 = waiter.mutex().lock().unwrap();
+        }
+        drop(waiter);
+        assert!(
+            local_map.contains_key(&h),
+            "entry must stay in map while holder1 still owns its Arc"
+        );
+        drop(holder1);
+        assert!(
+            !local_map.contains_key(&h),
+            "final dropper must remove entry even when unlock happened out of order"
+        );
+
+        // 4. Pointer identity check: if another Arc replaced the hash entry,
+        // dropping an older guard must NOT remove the newer entry.
+        let h2 = [0x6Bu8; 32];
+        let stale_guard = CoalesceEntryGuard::acquire(&local_map, h2);
+        let replacement = Arc::new(Mutex::new(()));
+        local_map.insert(h2, Arc::clone(&replacement));
+        drop(stale_guard);
+        assert!(
+            local_map.contains_key(&h2)
+                && Arc::ptr_eq(local_map.get(&h2).unwrap().value(), &replacement),
+            "stale guard must not remove a replaced Arc entry"
+        );
     }
 }

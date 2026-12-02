@@ -79,6 +79,7 @@ fn setup_mock() -> MockWasmRuntime {
         contract_store: InMemoryContractStore::new(),
         validate_overrides: std::collections::HashMap::new(),
         update_overrides: std::collections::HashMap::new(),
+        update_validates_ids: Default::default(),
         delegate_script: Default::default(),
         delegate_calls: Default::default(),
         delegate_contexts: Default::default(),
@@ -87,6 +88,9 @@ fn setup_mock() -> MockWasmRuntime {
         delegate_codes: Default::default(),
         unregistered_delegates: Default::default(),
         delegate_wrong_variant: Default::default(),
+        delegate_lane: None,
+        delegate_pause_after: Default::default(),
+        delegate_run_hook: Default::default(),
         registered_params: Default::default(),
     }
 }

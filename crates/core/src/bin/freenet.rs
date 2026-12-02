@@ -258,6 +258,58 @@ async fn run_network(config: Config) -> anyhow::Result<()> {
     // update-check task so an operator opt-out (#4690) can park it.
     let disable_auto_update = config.disable_auto_update;
 
+    // The updater's state as of this start, for the `auto_update_state`
+    // telemetry event (#5975). Recorded before the node is built, which is
+    // where the event is sent.
+    if let Some(dir) = commands::auto_update::state_dir() {
+        freenet::set_auto_update_state(commands::auto_update::update_state_summary_at(
+            &dir,
+            std::time::SystemTime::now(),
+            auto_update_is_disabled(build_info::GIT_DIRTY, disable_auto_update),
+        ));
+    }
+
+    // The QUIC crash-loop breaker (#5940): if runs with QUIC enabled keep
+    // ending in a QUIC fault, QUIC stays off for a cooldown. Enabled here, before the node
+    // is built, because only this binary marks its clean exits (see `main`).
+    freenet::enable_quic_crash_breaker();
+
+    // Before the node is built: a failed bind exits from inside `build`, and its
+    // exit code reads this opt-in (`exit_for_quic_bind_failure`).
+    // #4551: only emit the distinct fast-crash exit code (45) for a sub-60s fatal
+    // exit when the supervisor actually understands it. The regenerated Freenet
+    // systemd unit and macOS launchd CLI wrapper both advertise this via
+    // SYSTEMD_FAST_CRASH_ENV_VAR (both run `freenet update` on 42 OR 45 and
+    // count 45 toward crash-loop limits). A node running this binary under an
+    // OLD/custom systemd unit (auto-updated but not reinstalled), under the
+    // macOS/Windows in-process run-wrapper (knows only 42), or unsupervised
+    // keeps exiting 42 so its existing exit-42 self-heal/limiting still works.
+    if std::env::var_os(commands::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR).is_some() {
+        freenet::enable_fast_crash_exit_code();
+    }
+
+    // #5940: a gateway exits through the fatal listener path, for its
+    // supervisor to restart it, when that restores QUIC: its QUIC endpoint
+    // died, or a crash-breaker cooldown that kept QUIC off for the run ended.
+    // Only under our own unit's marker: a gateway started by hand, or by a
+    // systemd unit that may not restart it, would stay down, so it keeps
+    // running over UDP instead. Peers never exit for this.
+    match gateway_quic_restarts(commands::auto_update::supervisor_status()) {
+        GatewayQuicRestarts::Enabled => freenet::enable_gateway_quic_restarts(),
+        GatewayQuicRestarts::OffUnverified => freenet::note_gateway_supervisor_unverified(),
+        GatewayQuicRestarts::Off => {}
+    }
+
+    // W-S6: once there is no UDP to fall back to, a transport-fatal exit (a QUIC
+    // endpoint that cannot be built or that died) runs this update check first,
+    // so the release that fixes the node is staged before the exit. Dark while
+    // `QUIC_BREAKER_UDP_FALLBACK` is true: the library does not call it.
+    FATAL_EXIT_UPDATE_DISABLED.store(
+        auto_update_is_disabled(build_info::GIT_DIRTY, disable_auto_update),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    freenet::register_fatal_exit_update_check(fatal_exit_update_check);
+
     let node_config = NodeConfig::new(config)
         .await
         .with_context(|| "failed while loading node config")?;
@@ -308,7 +360,8 @@ async fn run_disabled_idle(config_dir: &std::path::Path) -> anyhow::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = signal::ctrl_c().await;
+        // An error here (no Ctrl+C handler) also ends the wait, as before.
+        drop(signal::ctrl_c().await);
     }
 
     tracing::info!("Disabled daemon received shutdown signal; exiting cleanly.");
@@ -331,15 +384,18 @@ async fn run_network_node_with_signals(
     disable_auto_update: bool,
 ) -> anyhow::Result<()> {
     use commands::auto_update::{
-        UPDATE_REPOLL_INTERVAL, UPDATE_REPOLL_JITTER_FRACTION, UpdateCheckResult,
-        UpdateNeededError, check_if_update_available, claim_update_attempt,
+        HandshakeFailureTrigger, UPDATE_REPOLL_INTERVAL, UPDATE_REPOLL_JITTER_FRACTION,
+        UpdateCheckResult, UpdateNeededError, check_if_update_available, claim_update_attempt,
         claim_update_attempt_after_staging, clear_version_mismatch, get_open_connection_count,
         has_reached_max_backoff, has_version_mismatch, jittered_repoll_interval,
         repoll_deadline_while_cooling, reset_backoff, should_attempt_update, startup_update_check,
-        update_attempt_claimable, version_mismatch_generation,
+        update_attempt_claimable, update_attempt_would_spend_retry, version_mismatch_generation,
     };
     use commands::update::stage_latest_release;
-    use freenet::transport::{clear_urgent_update, get_highest_seen_version, is_urgent_update};
+    use freenet::transport::{
+        clear_urgent_update, get_bootstrap_rounds_without_connection, get_highest_seen_version,
+        is_urgent_update,
+    };
     use tokio::signal;
 
     // #4549: this is the real node process (not a test / embedded use), so enable the
@@ -347,18 +403,6 @@ async fn run_network_node_with_signals(
     // (code 42) for a prompt systemd restart + auto-update, instead of risking a hang
     // in teardown that leaves the node network-dead and spinning.
     freenet::enable_abort_on_fatal_listener_exit();
-
-    // #4551: only emit the distinct fast-crash exit code (45) for a sub-60s fatal
-    // exit when the supervising unit actually understands it. The regenerated Freenet
-    // systemd unit advertises that via SYSTEMD_FAST_CRASH_ENV_VAR (it keeps 45 out of
-    // SuccessExitStatus, sets StartLimitAction=none, and runs `freenet update` on 42
-    // OR 45). A node running this binary under an OLD/custom systemd unit (auto-updated
-    // but not reinstalled), under the macOS/Windows run-wrapper (knows only 42), or
-    // unsupervised must keep exiting 42 so its existing exit-42 self-heal/limiting
-    // still works — so the marker, not a broad systemd heuristic, is the gate.
-    if std::env::var_os(commands::auto_update::SYSTEMD_FAST_CRASH_ENV_VAR).is_some() {
-        freenet::enable_fast_crash_exit_code();
-    }
 
     // #4604: this is the real node process, so let the contract storage layer
     // exit-for-restart if redb gets poisoned by a transient I/O error (e.g. a disk
@@ -380,9 +424,13 @@ async fn run_network_node_with_signals(
     let commit_probation_task = {
         let version = build_info::VERSION.to_string();
         GlobalExecutor::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(
-                commands::rollback::COMMIT_HEALTHY_UPTIME_SECS,
-            ))
+            // #6151: a start the QUIC crash-loop breaker backed off does not
+            // count the wait, with the transport closed, as healthy uptime:
+            // the window starts again once the transport can open.
+            wait_for_healthy_window(
+                std::time::Duration::from_secs(commands::rollback::COMMIT_HEALTHY_UPTIME_SECS),
+                freenet::wait_for_quic_transport_open,
+            )
             .await;
             // `spawn_blocking`, not a direct call: `commit_probation` does
             // synchronous filesystem work (`read_to_string`, `remove_file`) and
@@ -403,6 +451,11 @@ async fn run_network_node_with_signals(
     #[cfg(unix)]
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .context("failed to install SIGTERM handler")?;
+    // The QUIC crash-loop breaker arms its marker only from here on (#5940):
+    // a SIGTERM before the handler exists ends the node without its clean
+    // exit, which would read as a crash. Windows has no such handler and arms
+    // once the transport is up.
+    freenet::quic_breaker_signals_ready();
 
     // Set when THIS process asks the node to stop because an operator signalled
     // it (SIGTERM from `systemctl stop`, SIGINT from Ctrl+C). Load-bearing for
@@ -425,7 +478,8 @@ async fn run_network_node_with_signals(
 
             #[cfg(not(unix))]
             let shutdown_reason = {
-                let _ = signal::ctrl_c().await;
+                // An error here (no Ctrl+C handler) also ends the wait, as before.
+                drop(signal::ctrl_c().await);
                 "received SIGINT (Ctrl+C)"
             };
 
@@ -570,10 +624,16 @@ async fn run_network_node_with_signals(
         // #5799: a release that could not be fetched recently is cooling down.
         // GitHub would only report it again, so the check is skipped, before
         // any request and before the claim.
+        //
+        // #6152: the decision is made here without spending anything
+        // (`peek_update_attempt`), and the retry is claimed only after the
+        // jitter, right before GitHub is asked (`claim_after_jitter`). This
+        // task runs beside the node, so a node that dies during the jitter
+        // used to spend its daily retry without a check.
         let cooling = commands::rollback::update_cooldown_pending(build_info::VERSION);
         let startup_attempt = match &cooling {
             Some(_) => None,
-            None => Some(commands::auto_update::claim_update_attempt()),
+            None => Some(commands::auto_update::peek_update_attempt()),
         };
         if let Some((version, left)) = &cooling {
             tracing::warn!(
@@ -589,22 +649,52 @@ async fn run_network_node_with_signals(
                 "Startup update check skipped: {reason}. Run `freenet update` to update now."
             );
         }
-        let startup_attempt = startup_attempt.and_then(Result::ok);
-        let startup_check_ran = startup_attempt.is_some();
-        let startup_jitter_secs = freenet::config::GlobalRng::random_u64() % 60;
-        if startup_check_ran && startup_jitter_secs > 0 {
-            tokio::time::sleep(std::time::Duration::from_secs(startup_jitter_secs)).await;
-        }
-        let latest = match startup_attempt {
-            Some(attempt) => {
-                tracing::info!(
-                    current = build_info::VERSION,
-                    jitter_secs = startup_jitter_secs,
-                    "Startup update check against GitHub"
-                );
-                startup_update_check(attempt, build_info::VERSION).await
+        // #6151: a node the crash-loop breaker found in a QUIC crash loop,
+        // with no UDP to fall back to, checks within seconds: it is broken, and a
+        // fixed release is what ends the loop. The claim below still applies.
+        let startup_jitter_secs = startup_update_jitter_secs(
+            freenet::quic_crash_loop_update_now(),
+            freenet::config::GlobalRng::random_u64(),
+        );
+        // Test builds only: push the startup check out of the way, so a
+        // real-process test of the check before a fatal exit is the only
+        // claimant of the update attempt.
+        #[cfg(feature = "testing")]
+        let startup_jitter_secs = std::env::var("FREENET_TEST_STARTUP_UPDATE_JITTER_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(startup_jitter_secs);
+        // `startup_check_ran` is true only if the claim, made after the
+        // jitter, allowed the check.
+        let (startup_check_ran, latest) = match startup_attempt {
+            Some(Ok(())) => {
+                let jitter =
+                    tokio::time::sleep(std::time::Duration::from_secs(startup_jitter_secs));
+                let checked = commands::auto_update::claim_after_jitter(
+                    jitter,
+                    claim_update_attempt,
+                    |attempt| {
+                        tracing::info!(
+                            current = build_info::VERSION,
+                            jitter_secs = startup_jitter_secs,
+                            "Startup update check against GitHub"
+                        );
+                        startup_update_check(attempt, build_info::VERSION)
+                    },
+                )
+                .await;
+                match checked {
+                    Ok(latest) => (true, latest),
+                    Err(reason) => {
+                        tracing::warn!(
+                            reason = %reason,
+                            "Startup update check skipped: {reason}. Run `freenet update` to update now."
+                        );
+                        (false, None)
+                    }
+                }
             }
-            None => None,
+            Some(Err(_)) | None => (false, None),
         };
         if let Some(new_version) = latest {
             // #4073: don't auto-update to a version that is locally BLOCKED — a
@@ -706,6 +796,13 @@ async fn run_network_node_with_signals(
         // First periodic re-poll is one (jittered) interval out; the boot-time
         // startup_update_check above already covered "right now".
         let mut next_repoll = Instant::now() + repoll_delay();
+        // Update check when the node cannot join (#5940 prerequisite). It only
+        // adds a check; the boot check and the re-poll above are untouched.
+        let mut handshake_trigger = HandshakeFailureTrigger::default();
+        // A boot check that ran counts as this rule's last check, so a node
+        // that cannot connect at boot does not ask GitHub again a minute or
+        // two later.
+        handshake_trigger.seed_from_boot_check(Instant::now(), startup_check_ran);
         let our_version = parse_our_version();
         // #5799: while a newer release cools down after failed attempts,
         // nothing asks GitHub or claims a retry; the signals are kept and act
@@ -1000,6 +1097,60 @@ async fn run_network_node_with_signals(
                 isolated_mismatch_since = None;
             }
 
+            // --- Priority 3b: Check on handshake failure ---
+            //
+            // A node with no connection whose last few bootstrap rounds, each
+            // sent to every known gateway, all failed asks GitHub now instead
+            // of waiting for the next re-poll (up to 7.5 h away): the network
+            // may have moved past this version. Same claim, blocked-version
+            // gate and staging as the re-poll; at most one check an hour per process
+            // (the cap is in memory and restarts with the process). Not
+            // run while a release cools down, and then it does not use up the
+            // hour. It also stays out when the claim would spend a locked-out
+            // node's daily retry (#3934): this fires when the node is likely
+            // offline, so the retry would go on a fetch that cannot succeed.
+            // The hour starts only once the claim is granted.
+            if !cooling()
+                && handshake_trigger.due(
+                    Instant::now(),
+                    get_open_connection_count(),
+                    get_bootstrap_rounds_without_connection(),
+                )
+                && !update_attempt_would_spend_retry()
+            {
+                if let Ok(attempt) = claim_update_attempt() {
+                    handshake_trigger.record_started(Instant::now());
+                    tracing::info!(
+                        rounds = get_bootstrap_rounds_without_connection(),
+                        checks_started = commands::auto_update::handshake_failure_checks_started(),
+                        "No connection after repeated gateway handshake failures: checking GitHub"
+                    );
+                    match detect_unblocked_release(attempt).await {
+                        ReleaseCheck::NoneNewer => {}
+                        ReleaseCheck::Blocked(new_version) => {
+                            tracing::warn!(
+                                new_version = %new_version,
+                                "Handshake-failure check: newer version is locally blocked; not triggering auto-update"
+                            );
+                        }
+                        ReleaseCheck::Newer(new_version) => {
+                            tracing::info!(
+                                new_version = %new_version,
+                                "Handshake-failure check: newer version on GitHub, triggering auto-update"
+                            );
+                            if stage_latest_release(build_info::VERSION, Some(&new_version))
+                                .await
+                                .should_exit()
+                            {
+                                #[allow(clippy::let_underscore_must_use)]
+                                let _ = update_tx.send(new_version);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
             // --- Priority 4: Periodic direct GitHub re-poll (#4073) ---
             //
             // Independent of any peer signal: re-run the SAME one-shot startup
@@ -1176,6 +1327,17 @@ async fn run_network_node_with_signals(
         }
     };
 
+    // Classified now, before the pause and the runtime drop below, so the QUIC
+    // crash-loop breaker's marker is cleared well inside the supervisor's stop
+    // timeout (#5940): a SIGKILL after it would leave the marker armed.
+    let result = finish_run(
+        result,
+        shutdown_requested.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    if quic_breaker_exit_is_clean(&result) {
+        freenet::quic_breaker_clean_exit();
+    }
+
     // Clean up tasks
     signal_task.abort();
     update_check_task.abort();
@@ -1188,16 +1350,244 @@ async fn run_network_node_with_signals(
     // and complete their cleanup without being forcefully killed by SIGKILL.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    let result = finish_run(
-        result,
-        shutdown_requested.load(std::sync::atomic::Ordering::SeqCst),
-    );
-
     if result.is_ok() {
         tracing::info!("Graceful shutdown complete");
     }
 
     result
+}
+
+/// What asking GitHub for a newer release found, after the local blocks.
+enum ReleaseCheck {
+    /// No release newer than this binary, or GitHub could not be reached.
+    NoneNewer,
+    /// A newer release this node must not install: pinned known-bad after a
+    /// crash-loop rollback, or its install repeatedly failed (#4073).
+    Blocked(String),
+    /// A newer release that may be installed.
+    Newer(String),
+}
+
+/// The one-shot GitHub check and the local-block gate shared by the
+/// handshake-failure trigger and the update check before a fatal exit: each
+/// logs and acts on the result its own way.
+async fn detect_unblocked_release(attempt: commands::auto_update::UpdateAttempt) -> ReleaseCheck {
+    let Some(new_version) =
+        commands::auto_update::startup_update_check(attempt, build_info::VERSION).await
+    else {
+        return ReleaseCheck::NoneNewer;
+    };
+    if commands::rollback::is_version_pinned_bad(&new_version)
+        || commands::rollback::is_version_install_gated(&new_version)
+    {
+        ReleaseCheck::Blocked(new_version)
+    } else {
+        ReleaseCheck::Newer(new_version)
+    }
+}
+
+/// Whether auto-update is off for this process (a dirty build or the operator's
+/// opt-out), so the update check before a fatal exit stays out.
+static FATAL_EXIT_UPDATE_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The check registered with the library to run before a transport-fatal exit
+/// (`freenet::register_fatal_exit_update_check`).
+fn fatal_exit_update_check()
+-> std::pin::Pin<Box<dyn std::future::Future<Output = freenet::FatalExitCheckEnd> + Send>> {
+    Box::pin(check_for_update_before_fatal_exit())
+}
+
+/// Wait for an operator's stop (SIGTERM, or Ctrl+C), which ends the update
+/// check before a fatal exit: the node's own signal handling is not running
+/// yet or any more at that point, and a stop that waits out the check can run
+/// into the service manager's stop timeout.
+///
+/// The SIGTERM listener is installed when this is called, not when the future
+/// is first polled, so a SIGTERM that arrives as the check starts is not
+/// missed. Ctrl+C's handler is installed on the first poll, which the caller's
+/// `select!` makes at once, before the check's own steps run.
+fn stop_signal() -> impl std::future::Future<Output = ()> {
+    use tokio::signal;
+    #[cfg(unix)]
+    let sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).ok();
+    async move {
+        // Registered independently: a SIGTERM listener that could not be
+        // installed must not make Ctrl+C a no-op.
+        let term = async {
+            #[cfg(unix)]
+            if let Some(mut sigterm) = sigterm {
+                sigterm.recv().await;
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        // A Ctrl+C handler that could not be installed is not a stop.
+        let interrupt = async {
+            if signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = term => {},
+            () = interrupt => {},
+        }
+    }
+}
+
+/// [`check_for_update_before_fatal_exit_steps`], abandoned when an operator
+/// asks the process to stop.
+async fn check_for_update_before_fatal_exit() -> freenet::FatalExitCheckEnd {
+    let stop = stop_signal();
+    tokio::select! {
+        () = check_for_update_before_fatal_exit_steps() => freenet::FatalExitCheckEnd::Finished,
+        () = stop => {
+            tracing::info!("Fatal-exit update check: stopped by a signal, exiting now");
+            freenet::FatalExitCheckEnd::Stopped
+        }
+    }
+}
+
+/// Test builds only: make the check hang or panic, so a real-process test can
+/// drive the exit's bound, its reaction to a stop and to a panicking check.
+#[cfg(feature = "testing")]
+async fn test_fatal_exit_check_faults() {
+    if std::env::var_os("FREENET_TEST_FATAL_EXIT_CHECK_PANICS").is_some() {
+        panic!("test fault: the fatal-exit update check panics");
+    }
+    if std::env::var_os("FREENET_TEST_FATAL_EXIT_CHECK_HANGS").is_some() {
+        tracing::info!("Fatal-exit update check: test fault, hanging");
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The steps of the handshake-failure check (cooling and retry-spend gates, the
+/// claim, `detect_unblocked_release`, `stage_latest_release`), without its
+/// `update_tx` send: the caller exits the
+/// process whatever this finds, and the supervisor's update hook installs what
+/// was staged. Bounded by the caller's timeout; fails open on every error.
+async fn check_for_update_before_fatal_exit_steps() {
+    #[cfg(feature = "testing")]
+    test_fatal_exit_check_faults().await;
+    use commands::auto_update::{claim_update_attempt, update_attempt_would_spend_retry};
+    use commands::update::stage_latest_release;
+    if FATAL_EXIT_UPDATE_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("Fatal-exit update check skipped: auto-update is disabled on this node");
+        return;
+    }
+    if commands::rollback::update_cooldown_pending(build_info::VERSION).is_some()
+        || update_attempt_would_spend_retry()
+    {
+        tracing::warn!(
+            "Fatal-exit update check skipped: a release is cooling down or the update retry is \
+             locked out"
+        );
+        return;
+    }
+    let Ok(attempt) = claim_update_attempt() else {
+        tracing::warn!("Fatal-exit update check skipped: the update attempt claim was refused");
+        return;
+    };
+    tracing::info!(
+        current = build_info::VERSION,
+        "Fatal-exit update check: asking GitHub before the process exits"
+    );
+    let new_version = match detect_unblocked_release(attempt).await {
+        ReleaseCheck::NoneNewer => {
+            tracing::info!("Fatal-exit update check: no newer release found");
+            return;
+        }
+        ReleaseCheck::Blocked(new_version) => {
+            tracing::warn!(
+                new_version = %new_version,
+                "Fatal-exit update check: newer version is locally blocked; not staging it"
+            );
+            return;
+        }
+        ReleaseCheck::Newer(new_version) => new_version,
+    };
+    tracing::info!(
+        new_version = %new_version,
+        "Fatal-exit update check: newer version on GitHub, staging it before the exit"
+    );
+    let staged = stage_latest_release(build_info::VERSION, Some(&new_version)).await;
+    tracing::info!(new_version = %new_version, staged = ?staged, "Fatal-exit update check: finished");
+}
+
+/// The startup update check waits a random 0 to this many seconds first
+/// (thundering-herd jitter). A gateway's QUIC restore restart waits longer
+/// (`freenet::QUIC_RESTORE_MIN_UPTIME`).
+const STARTUP_UPDATE_JITTER_MAX_SECS: u64 = 60;
+
+/// Whether a gateway may exit to restore QUIC (#5940).
+#[derive(Debug, PartialEq, Eq)]
+enum GatewayQuicRestarts {
+    /// Our own unit's marker (`FREENET_SUPERVISED`): it restarts the node.
+    Enabled,
+    /// systemd without our marker: it may not restart the node (a
+    /// `systemd-run` command, `Restart=no`), so off, with a WARN.
+    OffUnverified,
+    /// No supervisor.
+    Off,
+}
+
+/// Only a supervisor known to restart the node turns gateway restarts on.
+fn gateway_quic_restarts(status: commands::auto_update::SupervisorStatus) -> GatewayQuicRestarts {
+    use commands::auto_update::SupervisorStatus;
+    match status {
+        SupervisorStatus::Supervised => GatewayQuicRestarts::Enabled,
+        SupervisorStatus::SupervisedUnverified => GatewayQuicRestarts::OffUnverified,
+        SupervisorStatus::Unsupervised => GatewayQuicRestarts::Off,
+    }
+}
+
+/// Sleep `window`, then, if `wait_for_open` had to wait for the transport to
+/// open (a QUIC crash-loop backoff, #6151), sleep a whole `window` again, until
+/// it has not. The update probation commits after this, so the backoff's wait
+/// with the transport closed never counts as healthy uptime.
+// No upper bound on purpose: if a backoff flag were ever left pending, this
+// keeps the rollback armed rather than committing a probation for a node whose
+// transport never opened, which is the failure the wait exists to prevent.
+async fn wait_for_healthy_window<Fut: std::future::Future<Output = bool>>(
+    window: std::time::Duration,
+    wait_for_open: impl Fn() -> Fut,
+) {
+    loop {
+        tokio::time::sleep(window).await;
+        if !wait_for_open().await {
+            break;
+        }
+    }
+}
+
+/// The startup update check's jitter when the QUIC crash-loop breaker found
+/// this start in a crash loop with no UDP to fall back to (#6151): short, so
+/// the check is still prompt, but a fleet that crashes together does not send
+/// its checks to GitHub at the same second (peers behind one NAT share its
+/// unauthenticated rate limit).
+const CRASH_LOOP_UPDATE_JITTER_MAX_SECS: u64 = 5;
+
+/// The startup update check's jitter: under [`CRASH_LOOP_UPDATE_JITTER_MAX_SECS`]
+/// when the QUIC crash-loop breaker found this start in a crash loop with no
+/// UDP to fall back to (#6151), otherwise `random` reduced to under [`STARTUP_UPDATE_JITTER_MAX_SECS`].
+fn startup_update_jitter_secs(crash_loop: bool, random: u64) -> u64 {
+    if crash_loop {
+        random % CRASH_LOOP_UPDATE_JITTER_MAX_SECS
+    } else {
+        random % STARTUP_UPDATE_JITTER_MAX_SECS
+    }
+}
+
+/// Whether a finished run (after [`finish_run`]) ended cleanly for the QUIC
+/// crash-loop breaker (#5940): an operator stop, which `finish_run` made `Ok`,
+/// or an auto-update exit. Every other ending leaves the marker armed.
+fn quic_breaker_exit_is_clean(result: &anyhow::Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(e) => e
+            .downcast_ref::<commands::auto_update::UpdateNeededError>()
+            .is_some(),
+    }
 }
 
 /// Decide what a finished node run means for the PROCESS EXIT CODE (#5227).
@@ -1566,15 +1956,29 @@ fn parse_listening_inode(contents: &str, port_hex: &str) -> Option<String> {
     None
 }
 
+/// Format the two-line stdout emitted by `freenet --version`.
+pub(crate) fn format_version_output(
+    version: &str,
+    git_commit: &str,
+    git_dirty: &str,
+    build_timestamp: &str,
+) -> String {
+    format!(
+        "Freenet version: {version} ({git_commit}{git_dirty})\nBuild timestamp: {build_timestamp}\n"
+    )
+}
+
 fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
     if config_args.version {
-        println!(
-            "Freenet version: {} ({}{})",
-            config_args.current_version(),
-            build_info::GIT_COMMIT,
-            build_info::GIT_DIRTY
+        print!(
+            "{}",
+            format_version_output(
+                config_args.current_version(),
+                build_info::GIT_COMMIT,
+                build_info::GIT_DIRTY,
+                build_info::BUILD_TIMESTAMP,
+            )
         );
-        println!("Build timestamp: {}", build_info::BUILD_TIMESTAMP);
         return Ok(());
     }
 
@@ -1599,7 +2003,24 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         .build()
         .unwrap();
 
-    rt.block_on(async move {
+    // The node runs on a worker thread, never on the main thread. `block_on`
+    // polls its future on the calling thread, and the main thread's stack is
+    // fixed by the platform: 1 MiB on Windows, against 2 MiB for every thread
+    // std spawns. Polled there, the node's nested startup futures used most of
+    // it (about 900 KiB measured in a Linux debug build at the first event
+    // loop turn), within a few KiB of the Windows limit: a branch that grew
+    // those frames slightly overflowed at startup on Windows. A spawned task
+    // is polled by a worker, so the main thread only waits on the join
+    // handle. `tests/main_thread_stack.rs` pins it by starting the node with
+    // a small main-thread stack and workers at their production size.
+    //
+    // The root future is now an ordinary task on a worker, so synchronous
+    // work on its path (config build, logger setup, node construction) holds
+    // a worker while it runs. With `worker_threads` set to the CPU count, a
+    // 1-vCPU host has one worker, so a long blocking call here would stall
+    // the whole runtime. Nothing on that path blocks for long today; anything
+    // added that does belongs in `spawn_blocking`.
+    let node = rt.spawn(async move {
         let config = config_args.build().await?;
         freenet::config::set_logger(None, None, config.paths().log_dir());
         // Same reason as the info! below: `ConfigArgs::build()` resolves the
@@ -1611,6 +2032,8 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         // Same reason: a loopback `network-address` dropped from config.toml
         // (#5798) is reported only on the boot that moved it.
         config.log_network_address_migration();
+        // UDP-only tuning keys are accepted-and-ignored once legacy UDP is removed.
+        config.log_udp_only_settings();
         // The logger is needed before this info which is why it's here instead of above
         tracing::info!(
             max_blocking_threads,
@@ -1620,7 +2043,14 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         // installed — operators with a custom `UMask=` see the change.
         log_umask_override();
         run(config).await
-    })?;
+    });
+    match rt.block_on(node) {
+        Ok(result) => result?,
+        // A panic in the node keeps unwinding from `main`, as it did when the
+        // node ran on this thread.
+        Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+        Err(join) => return Err(anyhow::anyhow!("the node task was cancelled: {join}")),
+    }
 
     Ok(())
 }
@@ -1653,26 +2083,71 @@ fn merge_pre_subcommand_ws_api_args(config: &mut ConfigArgs, top_level: &ConfigA
         .or_else(|| top_level.ws_api.allowed_source_cidrs.clone());
 }
 
-fn freenet_main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+/// The `quic-ignore-crash-breaker` value for a `network`/`local` run. The
+/// flag can be given before the subcommand (top-level `matches`) or after it,
+/// and its environment variable fills both copies, so the value is chosen by
+/// where it came from: the command line after the subcommand, then before
+/// it, then the environment.
+fn quic_ignore_crash_breaker_from(matches: &clap::ArgMatches) -> Option<bool> {
+    use clap::parser::ValueSource;
+    const ID: &str = "quic_ignore_crash_breaker";
+    let read = |m: &clap::ArgMatches| {
+        let value = m.try_get_one::<bool>(ID).ok().flatten().copied()?;
+        Some((value, m.value_source(ID)?))
+    };
+    let sub = matches.subcommand().and_then(|(_, m)| read(m));
+    let top = read(matches);
+    let from_cli = |v: Option<(bool, ValueSource)>| {
+        v.filter(|(_, source)| *source == ValueSource::CommandLine)
+            .map(|(value, _)| value)
+    };
+    from_cli(sub)
+        .or(from_cli(top))
+        .or(sub.map(|(value, _)| value))
+        .or(top.map(|(value, _)| value))
+}
 
-    match cli.command {
+fn freenet_main() -> anyhow::Result<()> {
+    // Parsed in two steps so the node arms can see where a value came from
+    // (`quic_ignore_crash_breaker_from`); errors exit as `Cli::parse` does.
+    // Decided before parsing, which would reject arguments macOS adds (#6093).
+    let argv: Vec<_> = std::env::args_os().collect();
+    let app_launch = cfg!(target_os = "macos") && commands::service::is_macos_app_launch(&argv);
+    let parser = <Cli as clap::CommandFactory>::command();
+    let matches = if app_launch {
+        parser.get_matches_from(argv.iter().take(1))
+    } else {
+        parser.get_matches()
+    };
+    let cli =
+        <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+
+    let command = if app_launch {
+        Some(Command::Service(ServiceCommand::RunWrapper))
+    } else {
+        cli.command
+    };
+
+    match command {
         // The link-handler commands need no node directories: skip building
         // ConfigPaths, which creates them (and has no default in debug builds).
         Some(Command::Service(ServiceCommand::UrlHandler(cmd))) => cmd.run(),
         Some(Command::Service(cmd)) => {
-            // Build only ConfigPaths (directory layout), not the full Config
-            // which triggers a remote gateway fetch that fails on fresh
-            // installs or before the network is ready (see #3717).
-            let config_paths =
-                std::sync::Arc::new(cli.config.config_paths.build(cli.config.id.as_deref())?);
-
+            // Build ConfigPaths lazily only for service subcommands that read
+            // node config/data directories (Status, Disable, Enable, Report).
+            // Commands like `sudo freenet service install --system` must not
+            // eagerly create root-owned 0o700 data directories inside $HOME
+            // before their own handler runs (see #3717).
             cmd.run(
                 build_info::VERSION,
                 build_info::GIT_COMMIT,
                 build_info::GIT_DIRTY,
                 build_info::BUILD_TIMESTAMP,
-                config_paths,
+                || {
+                    Ok(std::sync::Arc::new(
+                        cli.config.config_paths.build(cli.config.id.as_deref())?,
+                    ))
+                },
             )
         }
         Some(Command::Update(cmd)) => {
@@ -1709,12 +2184,14 @@ fn freenet_main() -> anyhow::Result<()> {
             // we are preventing).
             config.disable_auto_update |= cli.config.disable_auto_update;
             merge_pre_subcommand_ws_api_args(&mut config, &cli.config);
+            config.network_api.quic_ignore_crash_breaker = quic_ignore_crash_breaker_from(&matches);
             run_node(config)
         }
         Some(Command::Local { mut config }) => {
             config.mode = Some(OperationMode::Local);
             config.disable_auto_update |= cli.config.disable_auto_update;
             merge_pre_subcommand_ws_api_args(&mut config, &cli.config);
+            config.network_api.quic_ignore_crash_breaker = quic_ignore_crash_breaker_from(&matches);
             run_node(config)
         }
         None => {
@@ -1797,6 +2274,11 @@ fn log_umask_override() {
 fn log_umask_override() {}
 
 fn main() {
+    // A compile worker is this binary started with a hidden first argument. It
+    // must run before anything else here (no logging, no config, no runtime) and
+    // never returns; for any other start this returns at once.
+    freenet::run_compile_worker_if_requested();
+
     // Anchor the bootstrap-latency clock at process start, before anything
     // else, so `freenet.bootstrap.time_to_min_connections_seconds` measures
     // what its name says — including config load, storage open and the
@@ -1900,6 +2382,227 @@ fn main() {
 mod tests {
     #[cfg(target_os = "linux")]
     use super::parse_listening_inode;
+
+    /// #5940: only our own unit's marker turns gateway restarts on; systemd
+    /// alone (`INVOCATION_ID`) leaves them off, with a WARN.
+    #[test]
+    fn gateway_quic_restarts_need_our_supervisor_marker() {
+        use super::commands::auto_update::SupervisorStatus;
+        use super::{GatewayQuicRestarts, gateway_quic_restarts};
+        assert_eq!(
+            gateway_quic_restarts(SupervisorStatus::Supervised),
+            GatewayQuicRestarts::Enabled
+        );
+        assert_eq!(
+            gateway_quic_restarts(SupervisorStatus::SupervisedUnverified),
+            GatewayQuicRestarts::OffUnverified
+        );
+        assert_eq!(
+            gateway_quic_restarts(SupervisorStatus::Unsupervised),
+            GatewayQuicRestarts::Off
+        );
+    }
+
+    /// #6151: the startup update check skips its jitter only in a QUIC crash
+    /// loop with no UDP to fall back to, and the update task takes its jitter
+    /// from that decision.
+    #[test]
+    fn a_crash_loop_checks_for_an_update_at_once() {
+        assert_eq!(super::startup_update_jitter_secs(true, 0), 0);
+        assert_eq!(super::startup_update_jitter_secs(true, 3), 3);
+        assert_eq!(super::startup_update_jitter_secs(true, 5), 0);
+        assert!(super::startup_update_jitter_secs(true, u64::MAX) < 5);
+        assert_eq!(super::startup_update_jitter_secs(false, 59), 59);
+        assert_eq!(
+            super::startup_update_jitter_secs(false, 60 + 7),
+            7,
+            "under the cap"
+        );
+        let src = include_str!("freenet.rs");
+        let task = fn_body(src, "async fn run_network_node_with_signals(");
+        let squeezed: String = task.split_whitespace().collect();
+        assert!(
+            squeezed.contains(
+                "letstartup_jitter_secs=startup_update_jitter_secs(freenet::quic_crash_loop_update_now(),freenet::config::GlobalRng::random_u64(),);"
+            ),
+            "the startup check takes its jitter from the crash-loop decision"
+        );
+    }
+
+    /// #6151: the breaker and the post-update crash-loop rollback are ordered,
+    /// with and without UDP, and both orders are asserted whatever
+    /// `UDP_FALLBACK` is, so flipping it cannot make this vacuous. Each run the
+    /// breaker counts ended in a crash the rollback also counts (a release
+    /// whose crashes are all QUIC panics; the rollback also counts unrelated
+    /// crashes, which the breaker does not, so one of those lets the rollback
+    /// act first).
+    ///
+    /// With UDP, a peer's breaker trips, and the peer falls back to UDP,
+    /// while the rollback's count is still short of its threshold: the start
+    /// that trips runs with QUIC off, so it adds no QUIC crash.
+    ///
+    /// With no UDP, the rollback acts first: the run that makes the breaker
+    /// back off ends in the crash that brings the rollback's count to its
+    /// threshold, and that happens before the next start, which is where
+    /// the backoff begins. A rollback is then the better outcome than a longer
+    /// wait. If the breaker needed fewer short runs than the rollback needs
+    /// crashes, the backoff would come first and this fails.
+    #[test]
+    fn the_breaker_and_the_crash_loop_rollback_are_ordered_with_and_without_udp() {
+        let with_udp = freenet::quic_breaker_short_runs_to_trip(false, true);
+        assert!(with_udp >= 1);
+        assert!(
+            !crate::commands::rollback::should_rollback(with_udp),
+            "the rollback would act at {with_udp} crashes, no later than the peer breaker"
+        );
+        for is_gateway in [false, true] {
+            let without_udp = freenet::quic_breaker_short_runs_to_trip(is_gateway, false);
+            assert!(
+                crate::commands::rollback::should_rollback(without_udp),
+                "with no UDP the backoff (gateway: {is_gateway}) begins after {without_udp} \
+                 crashes, but the rollback needs {}: the backoff would come first",
+                crate::commands::rollback::ROLLBACK_CRASH_THRESHOLD
+            );
+        }
+        assert!(crate::commands::rollback::should_rollback(
+            crate::commands::rollback::ROLLBACK_CRASH_THRESHOLD
+        ));
+    }
+
+    /// #6151: the update probation does not commit while a crash-loop backoff
+    /// holds the transport closed, and commits one window after it opens.
+    /// Counting the wait as healthy uptime would clear the probation marker
+    /// (and with it any rollback that is retrying, see
+    /// `commands::rollback`'s `a_rollback_that_could_not_run_is_retried_by_a_later_crash`).
+    #[tokio::test(start_paused = true)]
+    async fn a_backed_off_start_does_not_commit_the_probation_until_the_transport_opens() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let window = std::time::Duration::from_secs(60);
+        let committed = std::sync::Arc::new(AtomicBool::new(false));
+        let waits = std::sync::Arc::new(AtomicU32::new(0));
+        let backoff_over = std::sync::Arc::new(tokio::sync::Notify::new());
+        // The backoff wait: the first call waits (as the transport's 60 s
+        // wait does) for `backoff_over`, later calls find nothing pending.
+        let task = {
+            let (committed, waits, backoff_over) =
+                (committed.clone(), waits.clone(), backoff_over.clone());
+            tokio::spawn(async move {
+                super::wait_for_healthy_window(window, || {
+                    let (waits, backoff_over) = (waits.clone(), backoff_over.clone());
+                    async move {
+                        if waits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            backoff_over.notified().await;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                })
+                .await;
+                committed.store(true, Ordering::SeqCst);
+            })
+        };
+        // Far past the window, with the backoff still running.
+        tokio::time::sleep(window * 10).await;
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "the backoff's wait counted as healthy uptime"
+        );
+        backoff_over.notify_one();
+        tokio::time::sleep(window - std::time::Duration::from_secs(1)).await;
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "the window did not start again at the end of the wait"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        task.await.unwrap();
+        assert!(committed.load(Ordering::SeqCst));
+        // A start with no backoff commits after one window, as before.
+        let start = tokio::time::Instant::now();
+        super::wait_for_healthy_window(window, || async { false }).await;
+        assert_eq!(start.elapsed(), window);
+    }
+
+    /// The commit task waits through `wait_for_healthy_window` and the
+    /// library's transport-open signal; reverting it to a bare sleep, which
+    /// counts a backoff's wait as uptime, fails this.
+    #[test]
+    fn the_probation_commit_task_waits_for_the_transport() {
+        let src = include_str!("freenet.rs");
+        let task = fn_body(src, "async fn run_network_node_with_signals(");
+        let squeezed: String = task.split_whitespace().collect();
+        assert!(
+            squeezed.contains(
+                "wait_for_healthy_window(std::time::Duration::from_secs(commands::rollback::COMMIT_HEALTHY_UPTIME_SECS),freenet::wait_for_quic_transport_open,).await;"
+            ),
+            "the probation commit must not run while the transport is closed"
+        );
+    }
+
+    /// #5940: a gateway's restarts to restore QUIC stay under the start
+    /// limit of the units `freenet service install` writes, which counts
+    /// every start, exit 42 included, and the first start too. In any window
+    /// of that length the starts are at most: one start, the free restarts
+    /// after the first `ENDPOINT_DOWN_EXITS_TO_TRIP - 1` endpoint deaths, the
+    /// start the next death trips, and one cooldown-end restart. Only one
+    /// fits: every gateway cooldown is longer than the window, and the
+    /// `QUIC_RESTORE_MIN_UPTIME` floor shortens only the wait for a cooldown
+    /// already nearly over when the node started.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gateway_quic_restarts_stay_under_the_unit_start_limit() {
+        let units = [
+            super::commands::service::generate_user_service_file(
+                std::path::Path::new("/usr/bin/freenet"),
+                std::path::Path::new("/tmp/logs"),
+            ),
+            super::commands::service::generate_system_service_file(
+                std::path::Path::new("/usr/bin/freenet"),
+                std::path::Path::new("/tmp/logs"),
+                "freenet",
+                std::path::Path::new("/home/freenet"),
+            ),
+        ];
+        for unit in units {
+            let value = |key: &str| -> u64 {
+                unit.lines()
+                    .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                    .unwrap_or_else(|| panic!("{key} in the unit"))
+                    .trim()
+                    .parse()
+                    .unwrap()
+            };
+            let burst = value("StartLimitBurst");
+            let interval = value("StartLimitIntervalSec");
+            assert!(unit.contains("Environment=FREENET_SUPERVISED=1"));
+            assert!(
+                freenet::GATEWAY_QUIC_BREAKER_COOLDOWN.as_secs() > interval,
+                "one cooldown-end restart per window"
+            );
+            let initial_start = 1;
+            let free_restarts = freenet::ENDPOINT_DOWN_EXITS_TO_TRIP as u64 - 1;
+            let tripping_start = 1;
+            let cooldown_end_restarts = 1;
+            let worst_starts =
+                initial_start + free_restarts + tripping_start + cooldown_end_restarts;
+            assert!(
+                worst_starts < burst,
+                "{worst_starts} restarts in {interval} s against a limit of {burst}"
+            );
+        }
+    }
+
+    /// #5940: a gateway's restart at the end of a breaker cooldown comes at
+    /// least `QUIC_RESTORE_MIN_UPTIME` after the start, which must be later
+    /// than the startup update check, so the restart never pre-empts it.
+    #[test]
+    fn the_quic_restore_floor_follows_the_startup_update_check() {
+        assert!(
+            freenet::QUIC_RESTORE_MIN_UPTIME
+                > std::time::Duration::from_secs(super::STARTUP_UPDATE_JITTER_MAX_SECS + 20),
+            "the floor leaves time for the check after the longest jitter"
+        );
+    }
 
     /// #5227 truth table for the process exit code. The end-to-end proof is
     /// `tests/graceful_shutdown_exit_code.rs` (it asserts the real process's
@@ -2331,6 +3034,110 @@ mod tests {
         }
     }
 
+    /// One case of the test below, run in a child process with the case in
+    /// its environment. In a normal test run (no case set) it does nothing.
+    #[test]
+    fn quic_ignore_crash_breaker_case_in_a_child() {
+        use super::{Cli, quic_ignore_crash_breaker_from};
+        use clap::CommandFactory;
+        let Ok(argv) = std::env::var("FREENET_TEST_QUIC_OVERRIDE_ARGV") else {
+            return;
+        };
+        let expected = std::env::var("FREENET_TEST_QUIC_OVERRIDE_EXPECTED").expect("expected");
+        let argv: Vec<&str> = argv.split(' ').collect();
+        let matches = Cli::command()
+            .try_get_matches_from(&argv)
+            .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert_eq!(
+            format!("{:?}", quic_ignore_crash_breaker_from(&matches)),
+            expected,
+            "{argv:?}"
+        );
+    }
+
+    /// `--quic-ignore-crash-breaker` given on the command line, before or
+    /// after the subcommand, beats its environment variable; after the
+    /// subcommand beats before it; and the environment applies otherwise.
+    ///
+    /// Each case runs in a child process with the variable set there, so this
+    /// process's environment, which other tests read while parsing `Cli`, is
+    /// never changed.
+    #[test]
+    fn quic_ignore_crash_breaker_prefers_the_command_line_over_the_environment() {
+        const VAR: &str = "FREENET_QUIC_IGNORE_CRASH_BREAKER";
+        const FLAG_TRUE: &str = "--quic-ignore-crash-breaker=true";
+        const FLAG_FALSE: &str = "--quic-ignore-crash-breaker=false";
+        let cases: [(Option<&str>, &[&str], Option<bool>); 9] = [
+            (None, &["freenet", "network"], None),
+            (None, &["freenet", FLAG_TRUE, "network"], Some(true)),
+            (
+                None,
+                &["freenet", "network", "--quic-ignore-crash-breaker"],
+                Some(true),
+            ),
+            (
+                None,
+                &["freenet", FLAG_TRUE, "network", FLAG_FALSE],
+                Some(false),
+            ),
+            (Some("true"), &["freenet", "network"], Some(true)),
+            (Some("0"), &["freenet", "network"], Some(false)),
+            (
+                Some("true"),
+                &["freenet", FLAG_FALSE, "network"],
+                Some(false),
+            ),
+            (
+                Some("true"),
+                &["freenet", "network", FLAG_FALSE],
+                Some(false),
+            ),
+            (Some("1"), &["freenet", "local", FLAG_FALSE], Some(false)),
+        ];
+        let exe = std::env::current_exe().expect("test binary");
+        for (env, argv, expected) in cases {
+            let mut child = std::process::Command::new(&exe);
+            child
+                .args([
+                    "--exact",
+                    "tests::quic_ignore_crash_breaker_case_in_a_child",
+                    "--nocapture",
+                ])
+                .env("FREENET_TEST_QUIC_OVERRIDE_ARGV", argv.join(" "))
+                .env(
+                    "FREENET_TEST_QUIC_OVERRIDE_EXPECTED",
+                    format!("{expected:?}"),
+                );
+            match env {
+                Some(value) => child.env(VAR, value),
+                None => child.env_remove(VAR),
+            };
+            let out = child.output().expect("run the test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{VAR}={env:?} {argv:?}: the child must run the case and pass.\n\
+                 stdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // Both node arms take the value this way.
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let prod = production_region(&src);
+        for arm in [
+            "Some(Command::Network { mut config }) => {",
+            "Some(Command::Local { mut config }) => {",
+        ] {
+            assert!(
+                squeeze(braced_block(prod, arm)).contains(&squeeze(
+                    "config.network_api.quic_ignore_crash_breaker = \
+                     quic_ignore_crash_breaker_from(&matches);"
+                )),
+                "`{arm}` must take the override from quic_ignore_crash_breaker_from"
+            );
+        }
+    }
+
     /// The subcommand's own value wins; the top-level one only fills a gap.
     #[test]
     fn subcommand_ws_api_address_beats_the_pre_subcommand_one() {
@@ -2739,6 +3546,43 @@ mod tests {
         }
     }
 
+    /// Guard for tests that temporarily change `umask(2)`. Serializes all
+    /// `ScopedUmask` callers in this test binary via a process-wide mutex and
+    /// restores the previous mask on drop (including on panic).
+    ///
+    /// Note: `umask(2)` is process-global on Linux (and POSIX), so this only
+    /// serializes tests that opt in via `ScopedUmask`, and nested calls on the
+    /// same thread would deadlock.
+    #[cfg(unix)]
+    pub(crate) struct ScopedUmask {
+        prior: libc::mode_t,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl ScopedUmask {
+        pub(crate) fn new(mask: libc::mode_t) -> Self {
+            static UMASK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = UMASK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SAFETY: `umask(2)` is a thread-safe POSIX syscall and `UMASK_TEST_LOCK`
+            // serializes all umask-mutating tests in this binary.
+            let prior = unsafe { libc::umask(mask) };
+            Self { prior, _lock: lock }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ScopedUmask {
+        fn drop(&mut self) {
+            // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
+            unsafe {
+                libc::umask(self.prior);
+            }
+        }
+    }
+
     /// Regression test for issue #4196: a plain `File::create` from
     /// inside a `tokio::spawn`'d task on a tokio worker thread must
     /// land at mode `0o600` after `set_secure_umask` runs, even though
@@ -2753,12 +3597,9 @@ mod tests {
 
         // Force a permissive baseline umask so we are actually testing
         // that `set_secure_umask` tightens it (not that the test
-        // harness already happened to start at 0o077). Capture the
-        // prior value so we can restore it before returning — leaking
-        // a tight umask into the rest of the test binary would mask
-        // bugs in other tests' file-permission assertions.
-        // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
-        let prior = unsafe { libc::umask(0o022) };
+        // harness already happened to start at 0o077). `ScopedUmask`
+        // serializes umask-mutating tests and restores the prior mask on drop.
+        let _umask_guard = ScopedUmask::new(0o022);
 
         // Sanity-check the baseline by creating a file BEFORE
         // tightening: under `umask(0o022)` it should land at `0o644`.
@@ -2817,16 +3658,13 @@ mod tests {
             .mode()
             & 0o777;
 
-        // Restore the prior umask on the test-runner thread BEFORE
-        // asserting so a failure does not leak a tightened mask into
-        // subsequent tests. We deliberately do NOT restore on the
-        // tokio worker threads: macOS umask is per-thread, but the
-        // runtime is dropped at the end of this block, so the worker
-        // threads exit before any other test can observe their state.
-        // SAFETY: `umask(2)` is a thread-safe POSIX syscall.
-        unsafe {
-            libc::umask(prior);
-        }
+        // Restore the prior umask BEFORE asserting (via ScopedUmask::drop) so
+        // a failure does not leak a tightened mask into subsequent tests. We
+        // deliberately do NOT restore on the tokio worker threads: macOS umask
+        // is per-thread, but the runtime is dropped at the end of this block,
+        // so the worker threads exit before any other test can observe their
+        // state.
+        drop(_umask_guard);
 
         assert_eq!(
             worker_file_mode, 0o600,
@@ -2885,6 +3723,136 @@ mod tests {
             .join("\n")
     }
 
+    /// The handshake-failure update check (#5940 prerequisite) stays plugged
+    /// in: the update task consults the rule behind the cooling gate, skips a
+    /// node whose claim would spend its locked-out retry, claims, and only then
+    /// records the start; and the maintenance loop publishes the pacer's real
+    /// round count (a constant fails).
+    #[test]
+    fn the_handshake_failure_check_is_wired_in_order() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let body = fn_body(&src, "async fn run_network_node_with_signals(");
+        let flat: String = body.split_whitespace().collect();
+        assert!(
+            flat.contains(
+                "handshake_trigger.seed_from_boot_check(Instant::now(),startup_check_ran);"
+            ),
+            "a boot check that ran must seed the trigger's interval"
+        );
+        let gate = flat
+            .find("if!cooling()&&handshake_trigger.due(")
+            .expect("the update task must consult the trigger behind the cooling gate");
+        let after = &flat[gate..];
+        let spend = after
+            .find("!update_attempt_would_spend_retry()")
+            .expect("the trigger must skip a node whose claim would spend its retry");
+        let claim = after
+            .find("claim_update_attempt()")
+            .expect("the trigger claims");
+        let record = after
+            .find("handshake_trigger.record_started(")
+            .expect("the trigger records a started check");
+        assert!(spend < claim && claim < record, "spend gate, claim, record");
+        assert!(after.contains("get_bootstrap_rounds_without_connection()"));
+
+        let ring = strip_line_comments(include_str!("../ring.rs"));
+        let ring_flat: String = ring.split_whitespace().collect();
+        assert!(
+            ring_flat.contains(
+                "set_bootstrap_rounds_without_connection(op_manager.bootstrap_pacer.lock().rounds_without_connection(),)"
+            ),
+            "connection_maintenance must publish BootstrapPacer::rounds_without_connection"
+        );
+    }
+
+    /// The update check before a fatal exit takes the same gates as the
+    /// handshake-failure trigger, in the same order, and detects through the
+    /// function both share. The gates are written out in each place because the
+    /// trigger's are interleaved with its own state and pinned in order above,
+    /// so this pins the second copy: dropping any gate, or the claim, fails.
+    #[test]
+    fn the_fatal_exit_update_check_has_every_gate_in_order() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let body: String = fn_body(&src, "async fn check_for_update_before_fatal_exit_steps(")
+            .split_whitespace()
+            .collect();
+        let mut at = 0;
+        for step in [
+            "FATAL_EXIT_UPDATE_DISABLED.load(",
+            "update_cooldown_pending(build_info::VERSION)",
+            "update_attempt_would_spend_retry()",
+            "claim_update_attempt()",
+            "detect_unblocked_release(attempt)",
+            "stage_latest_release(build_info::VERSION,Some(&new_version))",
+        ] {
+            let found = body[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("`{step}` missing or out of order in {body}"));
+            at += found + step.len();
+        }
+        assert!(
+            !body.contains("update_tx"),
+            "the fatal-exit check exits the process itself and sends no update"
+        );
+        let detect: String = fn_body(&src, "async fn detect_unblocked_release(")
+            .split_whitespace()
+            .collect();
+        for needle in [
+            "startup_update_check(attempt,build_info::VERSION)",
+            "is_version_pinned_bad(&new_version)",
+            "is_version_install_gated(&new_version)",
+        ] {
+            assert!(
+                detect.contains(needle),
+                "detect_unblocked_release lacks {needle}"
+            );
+        }
+        let task: String = fn_body(&src, "async fn run_network_node_with_signals(")
+            .split_whitespace()
+            .collect();
+        assert!(
+            task.contains("matchdetect_unblocked_release(attempt).await{"),
+            "the handshake trigger must detect through the shared function"
+        );
+        // A stop ends the check, and the registration is in `run_network`.
+        let wrapper: String = fn_body(&src, "async fn check_for_update_before_fatal_exit(")
+            .split_whitespace()
+            .collect();
+        assert!(wrapper.contains("()=stop=>"), "{wrapper}");
+        let run: String = fn_body(&src, "async fn run_network(")
+            .split_whitespace()
+            .collect();
+        let register = run
+            .find("freenet::register_fatal_exit_update_check(fatal_exit_update_check)")
+            .expect("registration");
+        assert!(register < run.find(".build(clients)").expect("build"));
+    }
+
+    /// #5975: `run_network` records the updater's state BEFORE the node is
+    /// built, because the node sends it as the `auto_update_state` event while
+    /// it is built. Deleting the call, or moving it after `.build(`, silently
+    /// ends the report.
+    #[test]
+    fn run_network_records_the_update_state_before_building_the_node() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let body = fn_body(&src, "async fn run_network(");
+        let record = body
+            .find("freenet::set_auto_update_state(")
+            .expect("run_network no longer records the auto-update state (#5975)");
+        let build = body
+            .find(".build(clients)")
+            .expect("could not locate the node build in run_network");
+        assert!(
+            record < build,
+            "the auto-update state must be recorded before the node is built (#5975)"
+        );
+        let call = &body[record..build];
+        assert!(
+            call.contains("update_state_summary_at("),
+            "the recorded value must be the updater's summary (#5975)"
+        );
+    }
+
     /// Source-scrape pin for issue #4580: the exit-42 handler in `main()` MUST
     /// branch on supervisor status and escalate to a loud `error!` on the
     /// unsupervised path. A bare `freenet network` run that detects an update,
@@ -2909,6 +3877,102 @@ mod tests {
             "exit-42 handler must log at error! level on the unsupervised path \
              so the silent 'detected update, exited, never applied' failure is \
              diagnosable (#4580)"
+        );
+    }
+
+    /// #5940: the QUIC crash-loop breaker's marker is cleared on a clean
+    /// ending (an operator stop or an auto-update exit) and on no other.
+    #[test]
+    fn quic_breaker_exit_is_clean_only_for_a_stop_or_an_update() {
+        use super::commands::auto_update::UpdateNeededError;
+        use super::{finish_run, quic_breaker_exit_is_clean};
+        use freenet::EventLoopExitReason;
+        let clean = |result, requested| quic_breaker_exit_is_clean(&finish_run(result, requested));
+        assert!(clean(Ok(()), false));
+        assert!(clean(
+            Err(EventLoopExitReason::GracefulShutdown.into()),
+            true
+        ));
+        assert!(clean(
+            Err(UpdateNeededError {
+                new_version: "9.9.9".to_string()
+            }
+            .into()),
+            false
+        ));
+        assert!(!clean(
+            Err(EventLoopExitReason::GracefulShutdown.into()),
+            false
+        ));
+        assert!(!clean(
+            Err(EventLoopExitReason::UnexpectedStreamEnd.into()),
+            true
+        ));
+        assert!(!clean(Err(anyhow::anyhow!("boom")), true));
+    }
+
+    /// #5940: the clean-exit call runs right after the run is classified and
+    /// before the 2 s pause and the runtime drop, so it finishes inside a
+    /// supervisor's stop timeout. It is the binary's only call. Reads the raw
+    /// source and counts calls at line start only, so a commented-out call
+    /// does not count.
+    #[test]
+    fn quic_breaker_clean_exit_runs_before_the_shutdown_pause() {
+        const CALL: &str = "freenet::quic_breaker_clean_exit();";
+        let src = include_str!("freenet.rs");
+        assert_eq!(
+            src.lines()
+                .filter(|l| l.trim_start().starts_with(CALL))
+                .count(),
+            1,
+            "one clean-exit call in the binary"
+        );
+        let lines: Vec<&str> = fn_body(src, "async fn run_network_node_with_signals(")
+            .lines()
+            .map(str::trim_start)
+            .collect();
+        let line_of = |text: &str| {
+            let found: Vec<usize> = (0..lines.len())
+                .filter(|&i| lines[i].starts_with(text))
+                .collect();
+            assert_eq!(found.len(), 1, "expected one `{text}`: {found:?}");
+            found[0]
+        };
+        let classified = line_of("let result = finish_run(");
+        let guard = line_of("if quic_breaker_exit_is_clean(&result) {");
+        let call = line_of(CALL);
+        let pause = line_of("tokio::time::sleep(std::time::Duration::from_secs(2)).await;");
+        assert!(
+            classified < guard && guard + 1 == call && call < pause,
+            "classify, then clear the marker, then pause: {classified} {guard} {call} {pause}"
+        );
+    }
+
+    /// #5940: the breaker arms only once the SIGTERM handler is installed, so
+    /// `run_network_node_with_signals` reports it right after installing the
+    /// handler and before the signal task and the node run.
+    #[test]
+    fn quic_breaker_signals_ready_follows_the_sigterm_handler() {
+        let lines: Vec<&str> = fn_body(
+            include_str!("freenet.rs"),
+            "async fn run_network_node_with_signals(",
+        )
+        .lines()
+        .map(str::trim_start)
+        .collect();
+        let line_of = |text: &str| {
+            let found: Vec<usize> = (0..lines.len())
+                .filter(|&i| lines[i].starts_with(text))
+                .collect();
+            assert_eq!(found.len(), 1, "expected one `{text}`: {found:?}");
+            found[0]
+        };
+        let handler = line_of("let mut sigterm = signal::unix::signal(");
+        let ready = line_of("freenet::quic_breaker_signals_ready();");
+        let signal_task = line_of("let signal_task = {");
+        assert!(
+            handler < ready && ready < signal_task,
+            "signals_ready must come right after the SIGTERM handler is installed"
         );
     }
 
@@ -2997,8 +4061,8 @@ mod tests {
             );
         }
         assert_eq!(
-            sends, 7,
-            "expected the 7 update trigger sites in freenet.rs"
+            sends, 8,
+            "expected the 8 update trigger sites in freenet.rs"
         );
         // Stale staged releases are cleared once auto-update is known to be on,
         // before the startup check can stage a new one. Bounded to the
@@ -3054,6 +4118,31 @@ mod tests {
         );
     }
 
+    /// #6152: the startup check decides without spending (`peek`), and claims
+    /// a locked-out node's retry only after the jitter, inside
+    /// `claim_after_jitter`, so a node that dies during the jitter spends
+    /// nothing. `claim_after_jitter` itself is tested in auto_update.rs.
+    #[test]
+    fn the_startup_check_claims_after_its_jitter() {
+        let flat = squeeze(production_region(&strip_line_comments(include_str!(
+            "freenet.rs"
+        ))));
+        let peek = flat
+            .find("Some(commands::auto_update::peek_update_attempt())")
+            .expect("the startup check peeks first");
+        let jitter = flat
+            .find("letjitter=tokio::time::sleep(std::time::Duration::from_secs(startup_jitter_secs));")
+            .expect("the jitter");
+        let claim = flat
+            .find("commands::auto_update::claim_after_jitter(jitter,claim_update_attempt,")
+            .expect("claimed after the jitter");
+        assert!(peek < jitter && jitter < claim);
+        assert!(
+            !flat[peek..claim].contains("claim_update_attempt()"),
+            "nothing claims between the peek and the jitter"
+        );
+    }
+
     /// #5799: while a newer release cools down, no trigger asks GitHub or
     /// claims a lockout retry, and every CoolingDown arm keeps its signal and
     /// does not send. Every gate re-reads the record, so a stay early in a tick
@@ -3068,8 +4157,8 @@ mod tests {
             (
                 "letcooling=commands::rollback::update_cooldown_pending(build_info::VERSION);\
                  letstartup_attempt=match&cooling{Some(_)=>None,\
-                 None=>Some(commands::auto_update::claim_update_attempt()),};",
-                "the startup check, before its claim",
+                 None=>Some(commands::auto_update::peek_update_attempt()),};",
+                "the startup check, before its claim (made after the jitter, #6152)",
             ),
             (
                 "letcooling=||commands::rollback::update_cooldown_pending(build_info::VERSION).is_some();",
