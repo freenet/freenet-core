@@ -636,15 +636,19 @@ pub(in crate::transport::quic) async fn receive<T: TimeSource>(
         // The cap that keeps the busy arms from starving send progress (see
         // the order below): after `SENDING_TURN_AFTER` accept or reader turns
         // in a row, send progress is checked first, once, whatever else is
-        // ready. Polling it here takes nothing when it is not ready.
-        if turns.sending_due() {
-            if futures::poll!(sending.as_mut()).is_ready() {
-                evaluate_send_progress(&meter, &receiver);
-                sending.set(send_progress(&meter));
-                turns.sending_ran();
-                continue;
-            }
-            turns.sending_ran();
+        // ready ([`take_due_send_progress`]).
+        let took = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(take_due_send_progress(
+                &mut turns,
+                sending.as_mut(),
+                cx,
+                || evaluate_send_progress(&meter, &receiver),
+                || send_progress(&meter),
+            ))
+        })
+        .await;
+        if took {
+            continue;
         }
         #[cfg(test)]
         receiver
@@ -733,6 +737,32 @@ impl ReceiveTurns {
     /// Send progress had its turn (or was checked and not ready).
     fn sending_ran(&mut self) {
         self.busy_since_sending = 0;
+    }
+}
+
+/// The cap step of [`receive`]: when send progress is due
+/// ([`ReceiveTurns::sending_due`]), poll `sending` once. Ready: `evaluate`,
+/// re-arm `sending` with `rearm`, and return `true`, so the caller skips its
+/// select this turn. Not ready: nothing is taken and the caller
+/// goes on. Either way the count restarts. Not due: `sending` is not polled.
+fn take_due_send_progress<F: std::future::Future<Output = ()>>(
+    turns: &mut ReceiveTurns,
+    mut sending: std::pin::Pin<&mut F>,
+    cx: &mut std::task::Context<'_>,
+    evaluate: impl FnOnce(),
+    rearm: impl FnOnce() -> F,
+) -> bool {
+    if !turns.sending_due() {
+        return false;
+    }
+    turns.sending_ran();
+    match sending.as_mut().poll(cx) {
+        std::task::Poll::Ready(()) => {
+            evaluate();
+            sending.set(rearm());
+            true
+        }
+        std::task::Poll::Pending => false,
     }
 }
 
@@ -3997,6 +4027,82 @@ mod tests {
         assert!(turns.sending_due());
     }
 
+    /// The cap step with a future the test controls: below the cap it is not
+    /// polled; at the cap and not ready, the count restarts and nothing is
+    /// evaluated; at the cap and ready, exactly one evaluation runs and the
+    /// future is re-armed.
+    #[test]
+    fn the_cap_step_polls_send_progress_once_and_rearms_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        struct Gate {
+            ready: Arc<AtomicBool>,
+            polls: Arc<AtomicUsize>,
+            generation: usize,
+        }
+        impl std::future::Future for Gate {
+            type Output = ();
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                if self.ready.load(Ordering::SeqCst) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        }
+        let ready = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut sending = std::pin::pin!(Gate {
+            ready: ready.clone(),
+            polls: polls.clone(),
+            generation: 0,
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut turns = ReceiveTurns::default();
+        let mut evaluations = 0usize;
+        let mut step = |turns: &mut ReceiveTurns,
+                        sending: std::pin::Pin<&mut Gate>,
+                        evaluations: &mut usize| {
+            let polls = sending.polls.clone();
+            take_due_send_progress(
+                turns,
+                sending,
+                &mut cx,
+                || *evaluations += 1,
+                || Gate {
+                    ready: Arc::new(AtomicBool::new(false)),
+                    polls,
+                    generation: 1,
+                },
+            )
+        };
+
+        for _ in 1..SENDING_TURN_AFTER {
+            turns.busy();
+        }
+        assert!(!step(&mut turns, sending.as_mut(), &mut evaluations));
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "not polled below the cap");
+
+        turns.busy();
+        assert!(!step(&mut turns, sending.as_mut(), &mut evaluations));
+        assert_eq!(polls.load(Ordering::SeqCst), 1, "polled once at the cap");
+        assert_eq!(evaluations, 0, "not ready: nothing evaluated");
+        assert!(!turns.sending_due(), "the count restarts either way");
+
+        for _ in 0..SENDING_TURN_AFTER {
+            turns.busy();
+        }
+        ready.store(true, Ordering::SeqCst);
+        assert!(step(&mut turns, sending.as_mut(), &mut evaluations));
+        assert_eq!(evaluations, 1, "ready: exactly one evaluation");
+        assert_eq!(sending.generation, 1, "the future is re-armed");
+        assert!(!turns.sending_due());
+    }
+
     /// `receive` counts both busy arms and checks the cap before its
     /// select, so the cap is not left defined and unused.
     #[test]
@@ -4008,7 +4114,7 @@ mod tests {
         let end = start + source[start..].find("\n}\n").expect("receive ends");
         let body = &source[start..end];
         let due = body
-            .find("if turns.sending_due()")
+            .find("take_due_send_progress(")
             .expect("the cap is checked");
         let select = body.find("tokio::select!").expect("the select");
         assert!(due < select, "the cap is checked before the select");

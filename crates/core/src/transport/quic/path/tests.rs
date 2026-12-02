@@ -9514,6 +9514,41 @@ fn a_close_wakes_a_send_waiting_for_a_permit_at_once() {
     })
 }
 
+/// A tie at the first chunk: the connection already closed and a chunk ready
+/// on the same poll. The select is biased with the close first, so the send
+/// reports `ConnectionLost` rather than taking the chunk and failing later
+/// for another reason.
+#[test]
+fn a_closed_connection_wins_the_tie_with_a_ready_first_chunk() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths("quic-path-first-chunk-tie", QuicPathLimits::DEFAULT).await;
+        let (a, time) = (p.a.clone(), p.time());
+        let outcome = p
+            .drive(async move {
+                a.connection().close(QuicCloseCode::Downgrade);
+                a.send_stream_chunks_bounded(
+                    &time,
+                    SendDeadlines::stream(4),
+                    StreamId::next(),
+                    4,
+                    None,
+                    futures::stream::iter([Ok(Bytes::from_static(b"body"))]),
+                    None,
+                )
+                .await
+            })
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                BoundedSend::Failed(SendFailure::NotOpened(NotOpened::ConnectionLost(_)))
+            ),
+            "{outcome:?}"
+        );
+    })
+}
+
 /// A transfer slower than the gap but making progress is not a stall: each
 /// write on a real path moves the gap, so it ends `Sent` well past 5 s.
 #[test]

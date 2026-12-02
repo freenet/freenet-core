@@ -1173,9 +1173,8 @@ pub struct InboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
     /// once every sender is gone.
     native_joins:
         Option<mpsc::Receiver<super::peer_connection::native_connection::NativePeerConnection>>,
-    /// Which channel [`super::InboundAcceptor::next_connection`] checks first;
-    /// flipped on every call, so a steady stream on one channel cannot keep
-    /// the other waiting.
+    /// Which channel [`super::InboundAcceptor::next_connection`] checks first:
+    /// the one that did not deliver the last connection ([`next_of_two`]).
     native_first: bool,
 }
 
@@ -1199,58 +1198,86 @@ impl<S: Socket> super::InboundAcceptor for InboundConnectionHandler<S> {
         // a connection is taken from a channel only by the branch that
         // returns it.
         Box::pin(async move {
-            loop {
-                // Biased, with the preference alternating between calls: an
-                // unbiased select takes its first arm from tokio's runtime RNG,
-                // which a simulation does not seed, so one seed took different
-                // paths. Alternating (not a fixed order) is what keeps a
-                // steady stream of UDP handshakes from starving native joins,
-                // or the reverse: each call prefers the channel the previous
-                // call did not.
-                let native_first = self.native_first;
-                self.native_first = !native_first;
-                enum Got<U, N> {
-                    Udp(Option<U>),
-                    Native(Option<N>),
-                }
-                let got = {
-                    let udp = self.new_connection_notifier.recv();
-                    let native = async {
-                        match self.native_joins.as_mut() {
-                            Some(native_joins) => native_joins.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    if native_first {
-                        tokio::select! {
-                            biased;
-                            joined = native => Got::Native(joined),
-                            conn = udp => Got::Udp(conn),
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            conn = udp => Got::Udp(conn),
-                            joined = native => Got::Native(joined),
-                        }
-                    }
-                };
-                let native_closed = match got {
-                    Got::Udp(conn) => {
-                        return conn
-                            .map(|conn| Box::new(conn) as Box<dyn super::PeerConnectionApi>);
-                    }
-                    Got::Native(Some(conn)) => {
-                        return Some(Box::new(conn) as Box<dyn super::PeerConnectionApi>);
-                    }
-                    Got::Native(None) => true,
-                };
-                // The upgrades are gone: only the UDP listener is left.
-                if native_closed {
-                    self.native_joins = None;
+            match next_of_two(
+                &mut self.new_connection_notifier,
+                &mut self.native_joins,
+                &mut self.native_first,
+            )
+            .await?
+            {
+                Delivered::Udp(conn) => Some(Box::new(conn) as Box<dyn super::PeerConnectionApi>),
+                Delivered::Native(conn) => {
+                    Some(Box::new(conn) as Box<dyn super::PeerConnectionApi>)
                 }
             }
         })
+    }
+}
+
+/// Which of [`next_of_two`]'s channels delivered.
+#[derive(Debug, PartialEq, Eq)]
+enum Delivered<U, N> {
+    Udp(U),
+    Native(N),
+}
+
+/// The next connection from the UDP listener or the native join hand-off,
+/// `None` once the UDP listener is gone. A closed `native` is set to `None`
+/// and the wait goes on with UDP alone.
+///
+/// Biased, with the preference in `native_first`: an unbiased select takes
+/// its first arm from tokio's runtime RNG, which a simulation does not seed,
+/// so one seed took different paths. The preference changes only when a
+/// connection is delivered, to the channel that did NOT deliver, so a steady
+/// stream on one channel cannot keep the other waiting, and a call dropped
+/// before it delivers (its caller's select chose another arm) changes
+/// nothing. Cancellation: both receivers are cancel-safe, and a connection is
+/// taken from a channel only by the arm that returns it.
+async fn next_of_two<U, N>(
+    udp: &mut mpsc::Receiver<U>,
+    native: &mut Option<mpsc::Receiver<N>>,
+    native_first: &mut bool,
+) -> Option<Delivered<U, N>> {
+    enum Got<U, N> {
+        Udp(Option<U>),
+        Native(Option<N>),
+    }
+    loop {
+        let got = {
+            let udp = udp.recv();
+            let native = async {
+                match native.as_mut() {
+                    Some(native) => native.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            if *native_first {
+                tokio::select! {
+                    biased;
+                    joined = native => Got::Native(joined),
+                    conn = udp => Got::Udp(conn),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    conn = udp => Got::Udp(conn),
+                    joined = native => Got::Native(joined),
+                }
+            }
+        };
+        match got {
+            Got::Udp(Some(conn)) => {
+                *native_first = true;
+                return Some(Delivered::Udp(conn));
+            }
+            Got::Udp(None) => return None,
+            Got::Native(Some(conn)) => {
+                *native_first = false;
+                return Some(Delivered::Native(conn));
+            }
+            // The upgrades are gone: only the UDP listener is left.
+            Got::Native(None) => *native = None,
+        }
     }
 }
 

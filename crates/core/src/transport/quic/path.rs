@@ -2441,12 +2441,12 @@ async fn supervise_receive<T: TimeSource>(
     ))
     .catch_unwind();
     // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a simulation
-    // does not seed (see `every_quic_select_is_biased`). A single turn: the receive task's end is
-    // what this reports, so it goes first; a watch that ends at the same moment is not waited on.
-    // Cancellation: `receive` is pinned and awaited below when the watch ends first.
+    // does not seed (see `every_quic_select_is_biased`). A single turn. The watch first: when both
+    // end on the same poll, its panic is still logged, and the receive task's end is then taken
+    // by the `receive.await` in that arm, which is ready at once. Cancellation: `receive` is
+    // pinned and awaited in the watch's arm.
     let ended = tokio::select! {
         biased;
-        ended = &mut receive => ended,
         watched = watch => {
             if watched.is_err() {
                 // The path still works; only guard 2 is gone for it.
@@ -2458,6 +2458,7 @@ async fn supervise_receive<T: TimeSource>(
             }
             receive.await
         }
+        ended = &mut receive => ended,
     };
     if ended.is_err() {
         stats.record(QuicInboundOutcome::ReceiveTaskPanicked);
@@ -3250,8 +3251,9 @@ impl Outgoing {
     }
 
     /// The outcome of a write of `len` bytes. A stop the peer sent is handled as in
-    /// [`Self::stopped_early`]: on STOP_SENDING both the write and the
-    /// `stopped` future become ready, and `select!` may pick the write.
+    /// [`Self::stopped_early`]: on STOP_SENDING the write can fail before the
+    /// `stopped` future is ready (the biased select takes the stop only when
+    /// both are ready on the same poll), so the write's error lands here.
     /// Returned through `?` instead, the stream would be left open and
     /// `Drop` would reset it as an abort of this side's own
     /// ([`SendAborts`]), which it is not.
