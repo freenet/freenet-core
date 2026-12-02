@@ -822,6 +822,24 @@ pub(crate) struct VersionGateRefusalStats {
     pub summary_first_put_declined_pre_floor: u64,
 }
 
+/// `ceil(min_connections / PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR)`.
+pub(crate) fn put_terminus_floor(min_connections: usize) -> usize {
+    min_connections.div_ceil(ConnectionManager::PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR)
+}
+
+/// The PUT under-connected decision on plain numbers (see
+/// [`ConnectionManager::is_underconnected_for_put_terminus`]).
+/// `min_ready_connections == 0` disables the joining half, as for
+/// `is_self_ready`.
+pub(crate) fn put_is_underconnected(
+    open_connections: usize,
+    min_connections: usize,
+    min_ready_connections: usize,
+) -> bool {
+    open_connections < put_terminus_floor(min_connections)
+        || (min_ready_connections != 0 && open_connections < min_ready_connections)
+}
+
 impl ConnectionManager {
     pub fn new(config: &NodeConfig) -> Self {
         let min_connections = if let Some(v) = config.min_number_conn {
@@ -3975,6 +3993,33 @@ impl ConnectionManager {
             }
         }
         false
+    }
+
+    /// Divisor of `min_connections` below which a PUT relay is under-connected.
+    ///
+    /// Measured, not guessed: weather-harness PUTs (n=124, 2026-12-01..02)
+    /// were found by later GETs 86.7% of the time when they ended at a peer
+    /// with <= 8 connections, 97.9% at 9-24 and 98.2% at 25+. `ceil(25 / 3)` =
+    /// 9 puts the floor at that boundary for the default `min_connections`
+    /// (25) while staying well below `min_connections` for other configs.
+    pub(crate) const PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR: usize = 3;
+
+    /// Open connections a PUT relay needs before it may claim terminus.
+    pub(crate) fn put_terminus_min_connections(&self) -> usize {
+        put_terminus_floor(self.min_connections)
+    }
+
+    /// True when this relay has too few ESTABLISHED ring connections (pending
+    /// reservations and transient connections do not count) for "no connected
+    /// peer is strictly closer" to say anything about the network, or has not
+    /// yet reached its readiness threshold (still joining). Such a relay never
+    /// claims PUT terminus; it forwards to the router's pick.
+    pub(crate) fn is_underconnected_for_put_terminus(&self) -> bool {
+        put_is_underconnected(
+            self.connection_count(),
+            self.min_connections,
+            self.min_ready_connections,
+        )
     }
 
     /// Check if *this* node has crossed the readiness threshold.
@@ -8890,6 +8935,67 @@ mod tests {
         let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 10, false, 0);
         // With min_ready_connections=0, always ready
         assert!(cm.is_self_ready());
+    }
+
+    /// `ceil(min / 3)`: 25 -> 9 (the measured boundary: <= 8 connections is
+    /// under-connected), 24 -> 8, and tiny sim configs round up to at least 1.
+    #[test]
+    fn put_terminus_floor_derives_from_min_connections() {
+        assert_eq!(put_terminus_floor(25), 9);
+        assert_eq!(put_terminus_floor(24), 8);
+        assert_eq!(put_terminus_floor(10), 4);
+        assert_eq!(put_terminus_floor(3), 1);
+        assert_eq!(put_terminus_floor(2), 1);
+        assert_eq!(put_terminus_floor(1), 1);
+        assert_eq!(put_terminus_floor(0), 0);
+    }
+
+    #[test]
+    fn put_underconnected_boundaries_at_the_derived_floor() {
+        // min_connections 25, readiness gate disabled: floor is 9.
+        assert!(put_is_underconnected(0, 25, 0), "zero connections");
+        assert!(put_is_underconnected(8, 25, 0), "one below the floor");
+        assert!(!put_is_underconnected(9, 25, 0), "at the floor");
+        assert!(!put_is_underconnected(10, 25, 0), "one above the floor");
+        assert!(!put_is_underconnected(64, 25, 0));
+        // min_connections 1: only a node with no connection at all.
+        assert!(put_is_underconnected(0, 1, 0));
+        assert!(!put_is_underconnected(1, 1, 0));
+        // min_connections 2 and 3 (sim configs): floor 1.
+        assert!(put_is_underconnected(0, 2, 0));
+        assert!(!put_is_underconnected(1, 2, 0));
+        assert!(!put_is_underconnected(1, 3, 0));
+    }
+
+    /// Still joining: below the readiness threshold counts even when the
+    /// derived floor is satisfied; a disabled gate (0) adds nothing.
+    #[test]
+    fn put_underconnected_includes_still_joining() {
+        // floor(6) = 2; readiness gate 5.
+        assert!(put_is_underconnected(4, 6, 5), "joining, above the floor");
+        assert!(!put_is_underconnected(5, 6, 5), "ready");
+        assert!(!put_is_underconnected(4, 6, 0), "gate disabled");
+    }
+
+    /// The live predicate counts established connections (`connection_count`),
+    /// not pending reservations, so a speculative reservation cannot lift a
+    /// node out of the state.
+    #[test]
+    fn is_underconnected_counts_established_connections_only() {
+        // min_connections 6 -> floor 2.
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 6, 10, false, 0);
+        assert!(cm.is_underconnected_for_put_terminus(), "no connections");
+        assert_eq!(cm.put_terminus_min_connections(), 2);
+        let peer = |port: u16| {
+            PeerKeyLocation::new(
+                TransportKeypair::new().public().clone(),
+                make_addr(port),
+            )
+        };
+        cm.insert_raw_connection_for_test(Location::new(0.1), peer(9001));
+        assert!(cm.is_underconnected_for_put_terminus(), "one connection");
+        cm.insert_raw_connection_for_test(Location::new(0.2), peer(9002));
+        assert!(!cm.is_underconnected_for_put_terminus(), "at the floor");
     }
 
     #[test]

@@ -28222,6 +28222,14 @@ struct PutStopRun {
 /// the key. No GETs are issued: a GET caches copies along its path, which
 /// would hide where the PUT stopped.
 fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
+    run_put_stop_sim_with(seed, cost_window, false)
+}
+
+/// [`run_put_stop_sim`], optionally with a sparse middle of the ring: every
+/// node except the originator, the node nearest the key and the gateway keeps
+/// at most 2 connections while its `min_connections` (9, floor 3) says it
+/// should have more, so it is genuinely under-connected for the whole run.
+fn run_put_stop_sim_with(seed: u64, cost_window: Option<usize>, sparse: bool) -> PutStopRun {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
     const NUM_NODES: usize = 24;
     const STATE_LEN: usize = 1_200_000;
@@ -28258,6 +28266,22 @@ fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
     sim.disable_placement_migration();
     sim.with_streaming_threshold(64 * 1024);
     sim.with_controlled_op_interval(Duration::from_secs(5));
+    if sparse {
+        // Locations are fixed by `node_target_locations`, so the ranking is
+        // known before the network starts: node i sits at `node_locations[i-1]`.
+        let ranked_pre = nodes_by_distance_to_key(
+            &std::iter::once(0.0)
+                .chain(node_locations.iter().copied())
+                .collect::<Vec<_>>(),
+            NUM_NODES,
+            key_loc,
+        );
+        for n in 1..=NUM_NODES {
+            if n != ranked_pre[0] && n != ranked_pre[NUM_NODES - 1] {
+                sim.with_node_connection_limits(&NodeLabel::node(&network, n), 9, 2);
+            }
+        }
+    }
     sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
 
     let locs = sim.get_peer_locations();
@@ -28340,5 +28364,23 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
         "seed={seed:x}: the PUT stopped with a closer peer connected: hosts {:?}, nearest node {:.4}",
         forced.host_distances,
         forced.nearest_node_distance
+    );
+}
+
+/// A PUT whose chain reaches under-connected peers must not stop at one. The
+/// ring's middle nodes keep 2 connections against a `min_connections` of 9
+/// (derived floor 3), so a hop that the chain descended to usually has no
+/// connected peer strictly closer to the key and, before the fix, claimed
+/// terminus there and left the contract far from the key. The control run
+/// has the same stop rule but well-connected hops.
+#[test_log::test]
+fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
+    let seed = 0x6D57_0002_u64;
+    let sparse = run_put_stop_sim_with(seed, None, true);
+    eprintln!(
+        "seed={seed:x}: sparse PUT hosts at {:?} (nearest node {:.4}), counter {}",
+        sparse.host_distances,
+        sparse.nearest_node_distance,
+        freenet::dev_tool::put_underconnected_forward_total()
     );
 }

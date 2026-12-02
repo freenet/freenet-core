@@ -2540,6 +2540,23 @@ impl SimNetwork {
         self
     }
 
+    /// Gives the node `label` its own connection limits, leaving the rest of
+    /// the network at the network-wide values. A node whose `max` is below the
+    /// floor derived from its `min` stays under-connected for good. Call
+    /// before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_connection_limits(
+        &mut self,
+        label: &NodeLabel,
+        min: usize,
+        max: usize,
+    ) -> &mut Self {
+        let config = self.node_config_mut(label);
+        config.min_number_of_connections(min);
+        config.max_number_of_connections(max);
+        self
+    }
+
     /// As [`Self::with_native_connect`], for the node `label` only.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_node_native_connect(&mut self, label: &NodeLabel, percent: u8) -> &mut Self {

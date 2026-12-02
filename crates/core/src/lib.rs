@@ -337,6 +337,12 @@ pub mod dev_tool {
     #[cfg(any(test, feature = "testing"))]
     pub use ring::{set_nn_lattice_enabled, set_nn_lattice_force_active};
 
+    // Test hook: PUT relays that would have claimed terminus but were
+    // under-connected and forwarded instead, since process start. Never reset,
+    // so tests compare before and after.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::operations::relay_admission::put_underconnected_forward_total;
+
     // Test hook: connection identity decisions since process start, by kind
     // (labels as in the `conn_identity_*` telemetry). Never reset.
     #[cfg(any(test, feature = "testing"))]

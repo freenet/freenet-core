@@ -3028,6 +3028,10 @@ struct PutHopCtx {
     target: Location,
     /// `Some(own location)` when the chain descended to this node.
     descended_own: Option<Location>,
+    /// This relay has too few established connections (or is still joining)
+    /// for the stop rule to mean anything: it never claims terminus. See
+    /// `ConnectionManager::is_underconnected_for_put_terminus`.
+    under_connected: bool,
 }
 
 impl PutHopCtx {
@@ -3053,6 +3057,10 @@ impl PutHopCtx {
             own_loc,
             target,
             descended_own: put_descended_own_loc(upstream_loc, own_loc, target),
+            under_connected: op_manager
+                .ring
+                .connection_manager
+                .is_underconnected_for_put_terminus(),
         }
     }
 
@@ -3068,13 +3076,18 @@ impl PutHopCtx {
                 (Some(own), loc @ Some(_)) => is_strictly_closer(loc, own, self.target),
                 _ => true,
             };
+        let stop = put_routing_should_terminate(
+            self.upstream_loc,
+            self.own_loc,
+            self.target,
+            closer_peer_exists,
+        );
         PutNextHop {
-            terminate: put_routing_should_terminate(
-                self.upstream_loc,
-                self.own_loc,
-                self.target,
-                closer_peer_exists,
-            ),
+            // An under-connected relay forwards to the router's pick instead of
+            // claiming terminus: with a handful of neighbours "none is closer"
+            // is not evidence that the chain reached the key's neighbourhood.
+            terminate: stop && !self.under_connected,
+            stop_suppressed: stop && self.under_connected,
             overridden: selection.overridden,
             peer: selection.peer,
             upstream_loc: self.upstream_loc,
@@ -3091,6 +3104,9 @@ struct PutNextHop {
     /// that non-streaming PUTs still send.
     peer: PeerKeyLocation,
     terminate: bool,
+    /// The stop rule fired but this relay is under-connected, so it forwards
+    /// (counted as `put_underconnected_forward_total` by the real drivers).
+    stop_suppressed: bool,
     /// The router's unrestricted pick was replaced by a strictly-closer peer.
     overridden: bool,
     upstream_loc: Option<Location>,
@@ -3302,6 +3318,10 @@ where
             let target = hop_ctx.target;
             let hop = hop_ctx.resolve(peer);
             let hop_overridden = hop.overridden;
+            if hop.stop_suppressed {
+                crate::operations::relay_admission::record_put_underconnected_forward();
+                hop_source = super::path_log::HopSource::RouterUnderConnected;
+            }
             let (upstream_loc, own_loc, next_hop_loc) =
                 (hop.upstream_loc, hop.own_loc, hop.next_hop_loc);
             let peer = hop.peer;
@@ -6092,9 +6112,14 @@ where
     let mut terminus_replicate_to: Option<SocketAddr> = None;
     let mut terminus_next_hop_loc: Option<Location> = None;
     let mut terminus_fired = false;
+    let mut under_connected_forward = false;
     let next_hop = match next_hop {
         Some(peer) => {
             let hop = hop_ctx.resolve(peer);
+            if hop.stop_suppressed {
+                crate::operations::relay_admission::record_put_underconnected_forward();
+                under_connected_forward = true;
+            }
             let next_hop_loc = hop.next_hop_loc;
             let peer = hop.peer;
             if hop.terminate {
@@ -6168,6 +6193,8 @@ where
                 crate::ring::Location::from(&contract_key),
                 if via_bootstrap_gateway {
                     super::path_log::HopSource::BootstrapGateway
+                } else if under_connected_forward {
+                    super::path_log::HopSource::RouterUnderConnected
                 } else {
                     super::path_log::HopSource::Router
                 },
@@ -7790,6 +7817,7 @@ mod tests {
             own_loc: own,
             target,
             descended_own: put_descended_own_loc(upstream, own, target),
+            under_connected: false,
         }
     }
 
@@ -7995,6 +8023,60 @@ mod tests {
         });
         assert!(!r.terminate);
         assert_eq!(r.peer, farther);
+    }
+
+    /// An under-connected relay never claims terminus: the stop rule fires but
+    /// the hop forwards to the router's unrestricted pick and reports the
+    /// suppression (which the real drivers count).
+    #[test]
+    fn resolve_forwards_when_the_stop_rule_fires_on_an_under_connected_relay() {
+        let target = Location::new(0.5);
+        let mut hop = ctx(Some(Location::new(0.9)), Some(Location::new(0.3)), target);
+        hop.under_connected = true;
+        let pick = peer_near(0.05);
+        let r = hop.resolve(HopSelection {
+            peer: pick.clone(),
+            overridden: false,
+        });
+        assert!(!r.terminate, "an under-connected relay must not stop");
+        assert!(r.stop_suppressed, "the suppression is reported");
+        assert_eq!(r.peer, pick, "forwards to the router's pick");
+    }
+
+    /// The suppression is counted only when it changed the outcome: not when
+    /// the hop would have forwarded anyway (a closer pick, an override, no
+    /// descent, the originator loopback).
+    #[test]
+    fn resolve_does_not_report_a_suppression_when_the_hop_forwards_anyway() {
+        let target = Location::new(0.5);
+        let own = Location::new(0.3);
+        let upstream = Location::new(0.9);
+        let mut hop = ctx(Some(upstream), Some(own), target);
+        hop.under_connected = true;
+        let closer = hop.resolve(HopSelection {
+            peer: peer_near(0.45),
+            overridden: false,
+        });
+        assert!(!closer.terminate && !closer.stop_suppressed);
+        let overridden = hop.resolve(HopSelection {
+            peer: peer_near(0.45),
+            overridden: true,
+        });
+        assert!(!overridden.terminate && !overridden.stop_suppressed);
+        let mut loopback = ctx(Some(own), Some(own), target);
+        loopback.under_connected = true;
+        let r = loopback.resolve(HopSelection {
+            peer: peer_near(0.05),
+            overridden: false,
+        });
+        assert!(!r.terminate && !r.stop_suppressed, "originator loopback");
+        let mut unknown = ctx(None, Some(own), target);
+        unknown.under_connected = true;
+        let r = unknown.resolve(HopSelection {
+            peer: peer_near(0.05),
+            overridden: false,
+        });
+        assert!(!r.terminate && !r.stop_suppressed, "unknown upstream");
     }
 
     /// The candidate filter keeps exactly the strictly-closer peers and keeps

@@ -1403,6 +1403,10 @@ pub(crate) struct RouterSnapshotInfo {
     pub relay_get_overload_not_found_total: Option<u64>,
     #[serde(default)]
     pub put_finalized_local_after_forward_failure_total: Option<u64>,
+    /// PUT relays that would have claimed terminus but were under-connected
+    /// and forwarded instead. Appended with `serde(default)` for wire compat.
+    #[serde(default)]
+    pub put_underconnected_forward_total: Option<u64>,
     /// Idle-contract TTL eviction counter: monotonic count of zero-subscriber
     /// idle contracts shed under closer co-host quorum independently of byte or
     /// resident pressure. Appended last with `serde(default)` for wire and
@@ -3891,6 +3895,7 @@ impl Router {
             relay_admission_refused_total: None,
             relay_get_overload_not_found_total: None,
             put_finalized_local_after_forward_failure_total: None,
+            put_underconnected_forward_total: None,
         }
     }
 

@@ -42,6 +42,9 @@ pub(super) enum HopSource {
     Router,
     /// Empty ring: a configured bootstrap gateway.
     BootstrapGateway,
+    /// The router's pick, forwarded to because this relay is under-connected
+    /// and so never claims terminus (`ConnectionManager::is_underconnected_for_put_terminus`).
+    RouterUnderConnected,
 }
 
 impl HopSource {
@@ -49,6 +52,7 @@ impl HopSource {
         match self {
             HopSource::Router => "router_closest_potentially_hosting",
             HopSource::BootstrapGateway => "bootstrap_gateway",
+            HopSource::RouterUnderConnected => "router_under_connected",
         }
     }
 }
