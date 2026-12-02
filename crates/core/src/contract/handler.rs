@@ -98,12 +98,17 @@ impl ContractHandler for NetworkContractHandler {
     where
         Self: Sized + 'static,
     {
-        // One shared source (`config::runtime_pool_size`) so the per-worker cache
-        // budgets, which must divide by this to stay within the node's memory
-        // limit, can never disagree with the pool actually created (#5268).
-        let pool_size = crate::config::runtime_pool_size();
+        // One shared source (`Config::runtime_pool_size`) so desktop peers use
+        // the smaller desktop pool cap while gateways/hosted servers keep full
+        // parallelism, and per-worker Store arenas divide by the exact same
+        // pool size (#5268).
+        let pool_size = config.runtime_pool_size();
 
-        tracing::info!(pool_size = %pool_size, "Creating RuntimePool");
+        tracing::info!(
+            pool_size = %pool_size,
+            memory_profile = ?config.memory_profile(),
+            "Creating RuntimePool"
+        );
 
         let executor = RuntimePool::new(config.clone(), op_manager.clone(), pool_size).await?;
 

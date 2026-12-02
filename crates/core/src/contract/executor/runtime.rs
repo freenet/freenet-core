@@ -464,10 +464,30 @@ impl Executor<Runtime> {
     ) -> anyhow::Result<Self> {
         let (contract_store, delegate_store, secret_store, state_store) =
             Self::get_stores(&config).await?;
-        let mut rt = Runtime::build(contract_store, delegate_store, secret_store, false).unwrap();
+        let store_arena_budget = crate::wasm_runtime::store_arena_budget_for(
+            config.effective_memory_limit_bytes(
+                crate::wasm_runtime::STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES,
+            ),
+            1,
+        );
+        let runtime_config = RuntimeConfig {
+            module_cache_budget_bytes: config.module_cache_budget_bytes,
+            store_arena_budget_bytes: Some(store_arena_budget),
+            ..RuntimeConfig::default()
+        };
+        let mut rt = Runtime::build_with_config(
+            contract_store,
+            delegate_store,
+            secret_store,
+            false,
+            runtime_config,
+        )
+        .unwrap();
         // Backs the read-only `local_contract_state` delegate host function.
         rt.set_state_store_db(state_store.storage());
         let hosted_mode = config.ws_api.hosted_mode;
+        let effective_ram =
+            config.effective_memory_limit_bytes(super::SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES);
         let mut executor = Executor::new(
             state_store,
             move || {
@@ -481,6 +501,18 @@ impl Executor<Runtime> {
             op_manager,
         )
         .await?;
+        executor.set_shared_fast_path_caches(
+            super::new_summary_cache(
+                super::summary_budget_for(effective_ram, 1),
+                super::summary_budget_for(effective_ram, 1),
+                None,
+            ),
+            super::new_delta_cache(
+                super::delta_budget_for(effective_ram, 1),
+                super::delta_budget_for(effective_ram, 1),
+                None,
+            ),
+        );
         executor.hosted_mode = hosted_mode;
         Ok(executor)
     }
@@ -546,9 +578,16 @@ impl Executor<Runtime> {
                 config.max_hosting_disk,
             )
         });
+        let store_arena_budget = crate::wasm_runtime::store_arena_budget_for(
+            config.effective_memory_limit_bytes(
+                crate::wasm_runtime::STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES,
+            ),
+            config.runtime_pool_size().get(),
+        );
         let runtime_config = RuntimeConfig {
             offload_compilation: production_offload_compilation(),
             module_cache_budget_bytes: config.module_cache_budget_bytes,
+            store_arena_budget_bytes: Some(store_arena_budget),
             // Relocate the wasmtime compile cache onto the data-dir mount and
             // pin its soft-size limit (#4683) so it lives on the mount whose
             // free space sizes the disk budget and is measurable as freenet's

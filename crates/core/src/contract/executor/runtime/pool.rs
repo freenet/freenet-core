@@ -814,7 +814,12 @@ impl RuntimePool {
         }));
         // Shared delegate-context cache so a prompt round-trip routed to a
         // different pool executor still finds its `ctx.write()` blob.
-        let shared_delegate_contexts = crate::wasm_runtime::new_delegate_context_cache();
+        let shared_delegate_contexts =
+            crate::wasm_runtime::new_delegate_context_cache_with_memory_limit(
+                config.effective_memory_limit_bytes(
+                    crate::wasm_runtime::DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES,
+                ),
+            );
         // One created-delegate count for this node, shared by every executor:
         // the limit it enforces is per node, so a delegate created via one
         // executor must draw down the same budget every other executor checks.
@@ -841,14 +846,16 @@ impl RuntimePool {
         // aggregate could hold it. Occupancy is published into the node's
         // contract-exec metrics (`router_snapshot`).
         let exec_metrics = op_manager.ring.contract_exec_metrics();
+        let effective_ram =
+            config.effective_memory_limit_bytes(super::SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES);
         let shared_summary_cache = super::new_summary_cache(
-            super::pool_summary_cache_budget_bytes(pool_size_usize),
-            super::per_executor_summary_cache_budget_bytes(pool_size_usize),
+            super::pool_summary_budget_for(effective_ram, pool_size_usize),
+            super::summary_budget_for(effective_ram, pool_size_usize),
             Some(exec_metrics.summary_cache_gauges().clone()),
         );
         let shared_delta_cache = super::new_delta_cache(
-            super::pool_delta_cache_budget_bytes(pool_size_usize),
-            super::per_executor_delta_cache_budget_bytes(pool_size_usize),
+            super::pool_delta_budget_for(effective_ram, pool_size_usize),
+            super::delta_budget_for(effective_ram, pool_size_usize),
             Some(exec_metrics.delta_cache_gauges().clone()),
         );
 
@@ -1251,6 +1258,10 @@ impl RuntimePool {
 }
 
 impl ContractExecutor for RuntimePool {
+    fn memory_profile(&self) -> crate::config::MemoryProfile {
+        self.config.memory_profile()
+    }
+
     /// Forward the pending-reclamation registration to the ring's retry
     /// queue. See `Ring::pending_reclamation_add` and the
     /// `pending_reclamation` field docs on `HostingManager`. Called by
@@ -2677,18 +2688,21 @@ mod tests {
         let delta_budget =
             super::super::lock_fast_path_cache(&pool.delegate_runner.factory.shared_delta_cache)
                 .byte_budget();
+        let effective_ram = pool
+            .config
+            .effective_memory_limit_bytes(super::super::SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES);
         assert_eq!(
             summary_budget,
-            super::super::pool_summary_cache_budget_bytes(POOL)
+            super::super::pool_summary_budget_for(effective_ram, POOL)
         );
         assert_eq!(
             delta_budget,
-            super::super::pool_delta_cache_budget_bytes(POOL)
+            super::super::pool_delta_budget_for(effective_ram, POOL)
         );
         // The aggregate is exactly POOL per-executor budgets, and a single entry
         // is capped at ONE of them.
-        let per_exec_summary = super::super::per_executor_summary_cache_budget_bytes(POOL);
-        let per_exec_delta = super::super::per_executor_delta_cache_budget_bytes(POOL);
+        let per_exec_summary = super::super::summary_budget_for(effective_ram, POOL);
+        let per_exec_delta = super::super::delta_budget_for(effective_ram, POOL);
         assert_eq!(summary_budget, POOL * per_exec_summary);
         assert_eq!(delta_budget, POOL * per_exec_delta);
         assert_eq!(

@@ -823,7 +823,7 @@ fn contract_arena_envelope(total_ram: usize) -> usize {
 
 /// Fallback total-RAM estimate (1 GiB) when the OS query fails, mirroring the
 /// module cache's own fallback.
-const STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Minimum gap between [`WasmtimeEngine::note_refresh_cadence`] warnings, so a
 /// peer running one large contract reports the condition periodically instead of
@@ -1684,7 +1684,9 @@ impl WasmEngine for WasmtimeEngine {
             epoch_deadline_ticks,
             lifetime_instances: 0,
             retired_instance_bytes: 0,
-            arena_budget_bytes: store_arena_budget_bytes() as u64,
+            arena_budget_bytes: config
+                .store_arena_budget_bytes
+                .unwrap_or_else(store_arena_budget_bytes) as u64,
             fixed_arena_budget: false,
             last_cadence_warn: None,
             store_created_at: Instant::now(),
@@ -2428,7 +2430,9 @@ impl WasmtimeEngine {
             epoch_deadline_ticks,
             lifetime_instances: 0,
             retired_instance_bytes: 0,
-            arena_budget_bytes: store_arena_budget_bytes() as u64,
+            arena_budget_bytes: config
+                .store_arena_budget_bytes
+                .unwrap_or_else(store_arena_budget_bytes) as u64,
             fixed_arena_budget: false,
             last_cadence_warn: None,
             store_created_at: Instant::now(),
@@ -7971,6 +7975,30 @@ mod tests {
             two_gib / STORE_ARENA_RAM_DIVISOR - delegate
         );
         assert_eq!(sized(125 * 1024 * 1024 * 1024, 16), STORE_ARENA_MAX_BYTES);
+    }
+
+    #[test]
+    fn runtime_config_store_arena_budget_override_is_applied() {
+        let desktop_budget = store_arena_budget_for(
+            crate::config::DESKTOP_MEMORY_LIMIT_BYTES,
+            crate::config::DESKTOP_MAX_RUNTIME_POOL_SIZE,
+        );
+        assert_eq!(desktop_budget, 24 * 1024 * 1024);
+
+        let config = RuntimeConfig {
+            store_arena_budget_bytes: Some(desktop_budget),
+            ..RuntimeConfig::default()
+        };
+        let standalone = WasmtimeEngine::new(&config, false).unwrap();
+        assert_eq!(standalone.arena_budget_bytes, desktop_budget as u64);
+
+        let backend = WasmtimeEngine::create_backend_engine(
+            &config,
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        )
+        .unwrap();
+        let pooled = WasmtimeEngine::new_with_shared_backend(&config, false, backend).unwrap();
+        assert_eq!(pooled.arena_budget_bytes, desktop_budget as u64);
     }
 
     /// Verify that the Store is refreshed after STORE_REFRESH_THRESHOLD instances,

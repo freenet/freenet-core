@@ -470,6 +470,9 @@ pub(crate) struct Ring {
     /// Whether this peer is a gateway or not. This will affect behavior of the node when acquiring
     /// and dropping connections.
     pub(crate) is_gateway: bool,
+    /// Resident memory profile for this node (`Desktop` vs `Server`), used when
+    /// recomputing the hosting resident-overhead budget on each sweep tick.
+    memory_profile: crate::config::MemoryProfile,
     /// Shared connection backoff tracker for all connection failure types.
     connection_backoff: Arc<parking_lot::Mutex<ConnectionBackoff>>,
     /// Per-contract backoff for contract-directed CONNECT attempts.
@@ -948,6 +951,7 @@ impl Ring {
             event_register: Box::new(event_register),
             op_manager: RwLock::new(None),
             is_gateway,
+            memory_profile: config.config.memory_profile(),
             connection_backoff: Arc::new(Mutex::new(ConnectionBackoff::new())),
             contract_connect_backoff: Mutex::new(HashMap::new()),
             time_source,
@@ -3769,13 +3773,16 @@ impl Ring {
             }
 
             // Resident-overhead budget (#5325, #5647): the share of the node's
-            // memory limit hosted contracts may hold in RAM. Recomputed every
+            // effective memory limit (capped by `MemoryProfile` on desktop
+            // peers) that hosted contracts may hold in RAM. Recomputed every
             // tick so a cgroup limit changed at runtime is picked up, and
             // BEFORE the sweep below, so the neighbour-summary budget it
             // installs and the eviction it runs both use the current value.
             // Falls back to 1 GiB in the rare case the RAM read itself fails.
-            let total_ram = crate::ring::hosting::total_ram_or_fallback(
-                crate::wasm_runtime::read_total_ram_bytes(),
+            let total_ram = ring.memory_profile.effective_memory_limit_u64(
+                crate::ring::hosting::total_ram_or_fallback(
+                    crate::wasm_runtime::read_total_ram_bytes(),
+                ),
             );
             ring.hosting_manager
                 .recompute_resident_overhead_budget(total_ram);
@@ -8836,8 +8843,9 @@ mod k_closest_source_tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         let needle = concat!(
-            "lettotal_ram=crate::ring::hosting::total_ram_or_fallback(",
-            "crate::wasm_runtime::read_total_ram_bytes(),);",
+            "lettotal_ram=ring.memory_profile.effective_memory_limit_u64(",
+            "crate::ring::hosting::total_ram_or_fallback(",
+            "crate::wasm_runtime::read_total_ram_bytes(),));",
             "ring.hosting_manager.recompute_resident_overhead_budget(total_ram);"
         );
         let recompute_at = code.find(needle).unwrap_or_else(|| {

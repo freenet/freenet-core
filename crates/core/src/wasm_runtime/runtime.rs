@@ -449,6 +449,11 @@ pub struct RuntimeConfig {
     /// insert until the cache's tracked compiled-byte total is within budget.
     /// See [`default_module_cache_budget_bytes`](super::default_module_cache_budget_bytes).
     pub module_cache_budget_bytes: usize,
+    /// Optional per-Store retired-instance byte budget override. When `Some`,
+    /// the Wasmtime engine uses this value instead of deriving from raw host
+    /// RAM and the server pool size, allowing desktop peers to cap their
+    /// per-executor Store arena from their [`crate::config::MemoryProfile`].
+    pub(crate) store_arena_budget_bytes: Option<usize>,
     /// Production opt-in to offload a cache-miss compile to a blocking thread.
     ///
     /// When `true`, `engine.compile` *may* run the Cranelift compile on a
@@ -983,6 +988,7 @@ impl Default for RuntimeConfig {
             safety_margin: 0.2,
             enable_metering: false,
             module_cache_budget_bytes: super::default_module_cache_budget_bytes(),
+            store_arena_budget_bytes: None,
             // Default off so that any code path building a `RuntimeConfig`
             // without explicitly opting in (tests, sim) keeps the deterministic
             // inline compile. Production opts in explicitly — see

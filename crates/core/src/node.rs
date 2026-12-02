@@ -697,12 +697,12 @@ impl NodeConfig {
     /// `transport-quic` (`None` when it is off), with the simulation's idle
     /// timeout ([`Self::quic_idle_timeout_override`]) when one is set.
     pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
-        self.config.network_api.quic_settings().map(|settings| {
-            crate::transport::quic::QuicSettings {
+        self.config
+            .quic_settings()
+            .map(|settings| crate::transport::quic::QuicSettings {
                 idle_timeout: self.quic_idle_timeout_override.or(settings.idle_timeout),
                 ..settings
-            }
-        })
+            })
     }
 
     /// This node's own peer id as a telemetry attribution handle
@@ -971,7 +971,7 @@ impl NodeConfig {
         if let Some(own_addr) = &config.peer_id {
             tracing::info!("Node external address: {}", own_addr.socket_addr());
         }
-        let connection_limit = config.network_api.connection_limit();
+        let connection_limit = config.connection_limit();
         connection_limit.log(config.is_gateway);
         let location = config
             .location

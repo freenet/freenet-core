@@ -375,13 +375,14 @@ const INTEREST_DELTA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Fallback total-RAM estimate (1 GiB) when the OS query fails, mirroring
 /// the executor's `SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES`.
-const INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Byte budget for the interest manager's delta cache, scaled to the memory the
 /// node may use (host RAM, or a smaller cgroup limit when containerized).
 ///
 /// Node-wide, not per-executor: there is one `InterestManager` per node, so
 /// unlike the executor's caches this figure is NOT multiplied by the pool size.
+#[cfg(test)]
 pub(crate) fn interest_delta_cache_budget_bytes() -> usize {
     interest_delta_budget_for(
         crate::wasm_runtime::read_total_ram_bytes()
@@ -1642,13 +1643,22 @@ impl<T: TimeSource + Sync> Drop for MissingSummaryAttemptGuard<'_, T> {
 impl<T: TimeSource + Sync> InterestManager<T> {
     /// Create a new interest manager with the given time source.
     pub fn new(time_source: T) -> Self {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes()
+            .unwrap_or(INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES);
+        Self::new_with_memory_limit(time_source, host_ram)
+    }
+
+    /// Create a new interest manager whose delta cache is sized against an
+    /// explicit `memory_limit` in bytes (so desktop peers apply their
+    /// [`crate::config::MemoryProfile`] cap).
+    pub(crate) fn new_with_memory_limit(time_source: T, memory_limit: usize) -> Self {
         Self {
             interested_peers: DashMap::new(),
             peer_contracts: DashMap::new(),
             local_interests: DashMap::new(),
             delta_cache: Mutex::new(ByteBoundedLruCache::new(
                 NonZeroUsize::new(DELTA_CACHE_SIZE).expect("DELTA_CACHE_SIZE must be > 0"),
-                interest_delta_cache_budget_bytes(),
+                interest_delta_budget_for(memory_limit),
                 delta_payload_len,
             )),
             contract_hash_index: DashMap::new(),
@@ -9164,6 +9174,36 @@ mod tests {
                 manager.delta_cache.lock().total_bytes(),
                 0,
                 "refusing the oversized entry must leave the byte total at zero"
+            );
+        }
+
+        #[test]
+        fn new_with_memory_limit_applies_desktop_delta_budget() {
+            let desktop_budget =
+                interest_delta_budget_for(crate::config::DESKTOP_MEMORY_LIMIT_BYTES);
+            assert_eq!(desktop_budget, 4 * 1024 * 1024);
+
+            let manager = InterestManager::new_with_memory_limit(
+                crate::util::time_source::InstantTimeSrc::new(),
+                crate::config::DESKTOP_MEMORY_LIMIT_BYTES,
+            );
+            let contract = make_contract_key(7);
+            let our_summary = vec![0u8; 8];
+            let peer_summary = vec![1u8; 8];
+
+            // A 5 MiB delta would fit a 16 MiB server budget, but must be
+            // refused under the 4 MiB desktop budget.
+            manager.cache_delta(
+                &contract,
+                &peer_summary,
+                &our_summary,
+                StateDelta::from(vec![0u8; desktop_budget + 1]),
+            );
+            assert!(
+                manager
+                    .get_cached_delta(&contract, &peer_summary, &our_summary)
+                    .is_none(),
+                "desktop InterestManager must refuse a delta exceeding the 4 MiB desktop budget"
             );
         }
 

@@ -5135,6 +5135,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desktop_profile_caches_plus_hosting_stay_within_envelope() {
+        let limit = crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64;
+        let pool_size = crate::config::DESKTOP_MAX_RUNTIME_POOL_SIZE;
+        let caches = crate::contract::declared_cache_ceiling(limit as usize, pool_size) as u64;
+        let hosting = resident_overhead_budget_for(limit, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE);
+        assert_eq!(hosting, 64 * MIB);
+        assert!(
+            caches + hosting <= 350 * MIB,
+            "desktop caches ({caches}) + hosting ({hosting}) must stay within 350 MiB"
+        );
+    }
+
     /// #5647 regression, in onlyabrak's production shape: 1,627 hosted
     /// contracts that share one module and whose summaries are small, with a
     /// ~1.66 GB resident budget. The old count axis charged 1 MiB each

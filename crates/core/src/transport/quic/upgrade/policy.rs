@@ -198,6 +198,7 @@ impl QuicPolicyConfig {
     /// breaker decided `breaker` ([`breaker::gate`]).
     ///
     /// [`breaker::gate`]: crate::transport::quic::breaker::gate
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(config: &NetworkApiConfig, breaker: BreakerOutcome) -> Self {
         Self {
             mode: configured_mode(config),
@@ -208,6 +209,25 @@ impl QuicPolicyConfig {
             breaker,
             native_setups_max: crate::transport::quic::native::setup::NATIVE_SETUPS_MAX
                 .min(config.connection_limit().max),
+        }
+    }
+
+    /// [`Self::new`] sized against an explicit QUIC `memory_limit` in bytes so
+    /// desktop peers apply their [`crate::config::MemoryProfile`] cap.
+    pub(crate) fn new_with_memory(
+        config: &NetworkApiConfig,
+        breaker: BreakerOutcome,
+        memory_limit: usize,
+    ) -> Self {
+        Self {
+            mode: configured_mode(config),
+            share: DataShare::of(config.quic_data_percent(), QUIC_DATA_RAMP_START),
+            #[cfg(any(test, feature = "testing"))]
+            percent_set: config.quic_data_percent().is_some(),
+            max_paths: config.quic_max_paths_with_memory(memory_limit),
+            breaker,
+            native_setups_max: crate::transport::quic::native::setup::NATIVE_SETUPS_MAX
+                .min(config.connection_limit_with_memory(memory_limit).max),
         }
     }
 }
@@ -697,7 +717,20 @@ fn set_to_off(config: &NetworkApiConfig) -> bool {
 /// that aborts on panic QUIC stays off whatever the
 /// configuration (`QuicEndpoint::bind` refuses), and after the mode line only
 /// that is reported (WARN).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn log_startup(config: &NetworkApiConfig) {
+    let max_connections = config.connection_limit().max;
+    log_startup_with_max_connections(config, max_connections);
+}
+
+/// [`log_startup`] using an explicit QUIC `memory_limit` in bytes so desktop
+/// peers report the connection limit derived from their memory profile.
+pub(crate) fn log_startup_with_memory(config: &NetworkApiConfig, memory_limit: usize) {
+    let max_connections = config.connection_limit_with_memory(memory_limit).max;
+    log_startup_with_max_connections(config, max_connections);
+}
+
+fn log_startup_with_max_connections(config: &NetworkApiConfig, max_connections: usize) {
     tracing::info!(
         mode = ?configured_mode(config),
         source = if config.transport_quic.is_some() { "configured" } else { "default" },
@@ -749,7 +782,6 @@ pub(crate) fn log_startup(config: &NetworkApiConfig) {
              this release's share of pairs"
         );
     }
-    let max_connections = config.connection_limit().max;
     match config.quic_max_paths_setting() {
         QuicMaxPathsSetting::Unset => {}
         QuicMaxPathsSetting::Invalid(raw) => tracing::warn!(
