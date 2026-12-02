@@ -17,11 +17,14 @@ exclude = ["src/wasm_runtime/engine/reference_shapes.json"]
 # this value unchanged, and so does scripts/release.sh (#5833). The env var
 # FREENET_MIN_COMPATIBLE_VERSION overrides this at build time.
 #
-# 0.2.122: 0.2.120 and 0.2.121 cannot detect updates themselves (they parse
-# the raw "v"-prefixed release tag as semver and drop every update, #5221,
-# fixed in 0.2.122 by #5225). 0.2.122 is the first release after them. The
-# floor is a single threshold, so it also refuses every older release.
-min-compatible-version = "0.2.122"
+# 0.2.157: FORMAT_2_BRIDGE_MIN_FLOOR, the first release that decodes
+# cross-series wire format 2 (required before shipping 1.0.0 with a 0.2.x
+# floor). Fleet telemetry on 2026-12-01 confirmed 96.24% of active peers
+# (1,153 of 1,198) are already at or above 0.2.157. Because the floor is a
+# single threshold, it also refuses every older release (including 0.2.120 and
+# 0.2.121 from #5221, and all pre-0.2.151 releases without repaired
+# visited-peers bloom indices).
+min-compatible-version = "0.2.157"
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/freenet-{ target }.tar.gz"

@@ -127,7 +127,7 @@ static FREENET_REVOCATION_PUBKEY: [u8; 32] = [
 ///
 /// The two-release transition is complete: every release from `v0.2.116`
 /// onward publishes `SHA256SUMS.txt.sig` (well below
-/// `min-compatible-version = "0.2.122"`), so every live node updating along a
+/// `min-compatible-version = "0.2.157"`), so every live node updating along a
 /// compatible lineage has a signed release manifest. An absent, malformed, or
 /// mismatched signature now refuses the install (fail-closed).
 ///
@@ -138,7 +138,7 @@ static FREENET_REVOCATION_PUBKEY: [u8; 32] = [
 const REQUIRE_RELEASE_SIGNATURE: bool = true;
 
 // Compile-time tripwire preventing regression back to unsigned releases.
-// Every release since v0.2.116 (below min-compatible-version = "0.2.122")
+// Every release since v0.2.116 (below min-compatible-version = "0.2.157")
 // publishes SHA256SUMS.txt.sig, so an absent signature must always refuse
 // the install.
 const _: () = assert!(
