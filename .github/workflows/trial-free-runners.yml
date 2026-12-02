@@ -7,9 +7,12 @@ name: Trial - free runners
 # off Ubicloud (#6244). Nothing here is a required check and nothing waits on
 # it. The real jobs are unchanged.
 #
-# A TRIAL JOB STAYS GREEN WHEN ITS TESTS FAIL, so it does not read as red CI on
-# a PR. The failure shows as a warning annotation and as a "TRIAL FAILED" step
-# that ran. Do not copy this pattern into a real gate.
+# A TRIAL JOB STAYS GREEN WHEN ITS BUILD OR TESTS FAIL, so it does not read as
+# red CI on a PR. The failure shows as a warning annotation and as a
+# "TRIAL FAILED" step that ran. A failed setup step (apt, toolchain, docker
+# pull) or a job timeout still shows red or cancelled. Neither that nor a trial
+# job still running should hold up a merge. Do not copy the green-on-failure
+# pattern into a real gate.
 #
 # Reading the numbers:
 # - No Rust cache. GitHub's 10 GB cache is already full, and trial entries
