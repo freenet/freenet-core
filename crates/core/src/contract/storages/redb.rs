@@ -630,7 +630,7 @@ impl ReDb {
 
     /// Open (creating if needed) the contract database with its redb page cache
     /// sized against an explicit `memory_limit` in bytes (so desktop peers can
-    /// cap their page cache via [`crate::config::MemoryProfile`]).
+    /// cap their page cache via `crate::config::MemoryProfile`).
     pub async fn new_with_memory_limit(
         data_dir: &Path,
         memory_limit: usize,

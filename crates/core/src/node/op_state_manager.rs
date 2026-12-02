@@ -866,7 +866,7 @@ impl OpManager {
         let interest_manager = Arc::new(
             crate::ring::interest::InterestManager::new_with_memory_limit(
                 interest_time_source,
-                config.config.effective_memory_limit_bytes(
+                config.effective_memory_limit_bytes(
                     crate::ring::interest::INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES,
                 ),
             ),
@@ -988,7 +988,7 @@ impl OpManager {
             active_relay_get_txs,
             outbound_payload_budget:
                 super::outbound_budget::OutboundPayloadBudget::for_memory_limit(
-                    config.config.effective_memory_limit_bytes(
+                    config.effective_memory_limit_bytes(
                         super::outbound_budget::OUTBOUND_PAYLOAD_FALLBACK_TOTAL_RAM_BYTES,
                     ),
                 ),

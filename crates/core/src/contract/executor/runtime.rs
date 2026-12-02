@@ -496,6 +496,16 @@ impl Executor<Runtime> {
         let memory_profile = config.memory_profile();
         let effective_ram =
             config.effective_memory_limit_bytes(super::SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES);
+        let (summary_gauges, delta_gauges) = match op_manager.as_ref() {
+            Some(om) => {
+                let metrics = om.ring.contract_exec_metrics();
+                (
+                    Some(metrics.summary_cache_gauges().clone()),
+                    Some(metrics.delta_cache_gauges().clone()),
+                )
+            }
+            None => (None, None),
+        };
         let mut executor = Executor::new(
             state_store,
             move || {
@@ -513,12 +523,12 @@ impl Executor<Runtime> {
             super::new_summary_cache(
                 super::summary_budget_for(effective_ram, 1),
                 super::summary_budget_for(effective_ram, 1),
-                None,
+                summary_gauges,
             ),
             super::new_delta_cache(
                 super::delta_budget_for(effective_ram, 1),
                 super::delta_budget_for(effective_ram, 1),
-                None,
+                delta_gauges,
             ),
         );
         executor.hosted_mode = hosted_mode;
@@ -1597,13 +1607,24 @@ mod executor_pin_tests {
             body.contains("module_cache_budget_bytes: config.module_cache_budget_bytes"),
             "must thread the operator-configured byte budget into the runtime config"
         );
+        let live_code = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace(",)", ")");
         assert!(
-            body.contains("store_arena_budget_bytes: Some(store_arena_budget)"),
-            "must thread the profile-capped store arena budget into the runtime config"
+            live_code.contains(
+                "letstore_arena_budget=crate::wasm_runtime::store_arena_budget_for(\
+                 config.effective_memory_limit_bytes(\
+                 crate::wasm_runtime::STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES),pool_size.get());"
+            ),
+            "must derive store_arena_budget from config.effective_memory_limit_bytes and pool_size.get()"
         );
         assert!(
-            body.contains("pool_size.get()"),
-            "must divide the store arena envelope by the pool's actual pool_size"
+            live_code.contains("store_arena_budget_bytes:Some(store_arena_budget)"),
+            "must thread the profile-capped store arena budget into the runtime config"
         );
         // The hardcoded default that previously dropped offload must be gone:
         // the backend engine is now built from `runtime_config`, not a fresh

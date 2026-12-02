@@ -1724,7 +1724,7 @@ pub(crate) fn delta_budget_for(total_ram: usize, pool_size: usize) -> usize {
 
 /// Pure sizing math for the ONE summary cache a `RuntimePool` of `pool_size`
 /// executors shares: the per-executor budget times the pool, i.e. the summary
-/// term of [`declared_cache_ceiling`].
+/// term of `declared_cache_ceiling`.
 pub(crate) fn pool_summary_budget_for(total_ram: usize, pool_size: usize) -> usize {
     let pool_size = pool_size.max(1);
     summary_budget_for(total_ram, pool_size).saturating_mul(pool_size)

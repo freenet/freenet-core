@@ -44,7 +44,7 @@ const LEGACY_DEFAULT_MAX_CONNECTIONS: usize = 200;
 
 /// Memory assumed for sizing the QUIC windows when the OS query fails: 1 GiB,
 /// the same fallback the caches use.
-const QUIC_FALLBACK_TOTAL_RAM: usize = 1024 * 1024 * 1024;
+pub(crate) const QUIC_FALLBACK_TOTAL_RAM: usize = 1024 * 1024 * 1024;
 /// Default minimum number of connections for the peer.
 pub const DEFAULT_MIN_CONNECTIONS: usize = crate::ring::Ring::DEFAULT_MIN_CONNECTIONS;
 /// Default threshold for randomizing potential peers for new connections.
@@ -279,10 +279,10 @@ pub struct ConfigArgs {
     /// cache gets a quarter of this on top, so the combined ceiling is about
     /// 1.25 times the value you set. When a cache would exceed its budget on
     /// insert, least-recently-used modules are dropped until it fits. When
-    /// unset, desktop peers (`!is_gateway && !hosted_mode`) cap effective RAM
-    /// scaling at 512 MiB (yielding 64 MiB), while gateways and hosted-mode
-    /// nodes scale with full system/cgroup RAM: total RAM / 8, clamped to
-    /// between 64 MiB and 4 GiB.
+    /// unset, desktop peers (when neither `--is-gateway` nor `--hosted-mode`
+    /// is set) cap effective RAM scaling at 512 MiB (yielding 64 MiB), while
+    /// gateways and hosted-mode nodes scale with full system/cgroup RAM: total
+    /// RAM / 8, clamped to between 64 MiB and 4 GiB.
     // Internal (#4441): the delegate fraction is
     // `DELEGATE_MODULE_CACHE_BUDGET_DIVISOR`, currently 1/4. Bounding by bytes
     // rather than entry count is what stops a node hosting many contracts from
@@ -2560,6 +2560,7 @@ impl Config {
     }
 
     /// QUIC endpoint settings sized against [`Self::effective_quic_memory_limit_bytes`].
+    #[cfg(test)]
     pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
         self.network_api
             .quic_settings_with_memory(self.effective_quic_memory_limit_bytes())
@@ -2896,10 +2897,10 @@ pub struct NetworkArgs {
     /// data share above 0), it is lowered to what QUIC's per-connection memory
     /// fits in an eighth of the node's effective QUIC memory limit (about 48 at
     /// 1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC
-    /// memory at 2 GiB so 64 is kept while explicit values above 80 are capped
-    /// at 80; gateways and hosted-mode servers scale with full RAM, keeping 200
-    /// from about 5 GiB up), with a line in the log, but never below
-    /// min-number-of-connections. The configured value is kept.
+    /// memory at 2 GiB so 64 is kept on >=2 GiB machines while explicit values
+    /// above 80 are capped at 80; gateways and hosted-mode servers scale with
+    /// full RAM, keeping 200 from about 5 GiB up), with a line in the log, but
+    /// never below min-number-of-connections. The configured value is kept.
     #[arg(long = "max-number-of-connections", env = "MAX_NUMBER_OF_CONNECTIONS")]
     #[serde(
         rename = "max-number-of-connections",
@@ -3357,7 +3358,7 @@ pub struct NetworkApiConfig {
 
     /// QUIC transport (#5940): `off`, `shadow` or `prefer`; unset reads as
     /// `QuicMode::default_mode` (prefer on every platform). Kept as written, so a value from a later release
-    /// round-trips; see [`Self::quic_settings`] for how it is read.
+    /// round-trips; see `Config::quic_settings` for how it is read.
     #[serde(
         default,
         rename = "transport-quic",
@@ -3370,7 +3371,7 @@ pub struct NetworkApiConfig {
     /// with `transport-quic`). An integer or string is kept as written; a
     /// bool or float is kept as its text, and an array, table or datetime as
     /// a placeholder ([`lenient_count`]). Read through
-    /// [`Self::quic_max_paths`].
+    /// `NetworkApiConfig::quic_max_paths_with_memory`.
     #[serde(
         default,
         rename = "quic-max-paths",
@@ -3381,8 +3382,8 @@ pub struct NetworkApiConfig {
     pub quic_max_paths: Option<String>,
 
     /// This node's share of pairs for carrying data on QUIC (#5940), stored as
-    /// text like [`Self::quic_max_paths`]. Read through
-    /// [`Self::quic_data_percent`].
+    /// text like `quic_max_paths`. Read through
+    /// `NetworkApiConfig::quic_data_percent`.
     #[serde(
         default,
         rename = "quic-data-percent",
@@ -3833,9 +3834,10 @@ impl ConnectionLimit {
             tracing::warn!(
                 max_connections = self.max,
                 quic_connection_cap = cap,
+                memory_mib,
                 memory_profile = ?profile,
                 "min-number-of-connections keeps the limit above what QUIC's memory fits \
-                 {scope}; QUIC may use more than an eighth of its memory"
+                 {scope}; QUIC may use more than an eighth of that limit ({memory_mib} MiB)"
             );
         }
     }
@@ -12287,22 +12289,55 @@ shutdown-drain-secs = 42
             quic.memory_limit,
             DESKTOP_QUIC_MEMORY_LIMIT_BYTES
         );
+        // Host-independent check: at the 2 GiB desktop cap, DEFAULT_MAX_CONNECTIONS
+        // (64) is preserved, and on the live host `connection_limit()` matches
+        // `connection_limit_with_memory(quic.memory_limit)`.
+        assert_eq!(
+            desktop_cfg
+                .network_api
+                .connection_limit_with_memory(DESKTOP_QUIC_MEMORY_LIMIT_BYTES)
+                .max,
+            DEFAULT_MAX_CONNECTIONS,
+            "desktop 2 GiB QUIC cap must not lower DEFAULT_MAX_CONNECTIONS"
+        );
         assert_eq!(
             desktop_cfg.connection_limit().max,
-            DEFAULT_MAX_CONNECTIONS,
-            "desktop QUIC cap must not lower DEFAULT_MAX_CONNECTIONS"
+            desktop_cfg
+                .network_api
+                .connection_limit_with_memory(quic.memory_limit)
+                .max
         );
 
-        // Verify NodeConfig::quic_settings() threads the capped desktop limit
-        // and NodeConfig::is_gateway() flips both NodeConfig and Config to Server.
+        // Verify NodeConfig::quic_settings() threads the capped desktop limit,
+        // direct `node.is_gateway = true` stays consistent across NodeConfig
+        // helpers, and NodeConfig::is_gateway() flips Config + module budget
+        // + max_number_conn to Server.
         let mut node = NodeConfig::new(desktop_cfg).await.unwrap();
         assert_eq!(node.memory_profile(), MemoryProfile::Desktop);
         let node_quic = node.quic_settings().expect("NodeConfig QUIC enabled");
         assert!(node_quic.memory_limit <= DESKTOP_QUIC_MEMORY_LIMIT_BYTES);
 
+        node.is_gateway = true;
+        assert_eq!(node.memory_profile(), MemoryProfile::Server);
+        assert_eq!(
+            node.effective_quic_memory_limit_bytes(),
+            MemoryProfile::Server.effective_quic_memory_limit(
+                crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM)
+            )
+        );
+        assert_eq!(
+            node.quic_settings().expect("QUIC enabled").memory_limit,
+            node.effective_quic_memory_limit_bytes()
+        );
+
+        node.is_gateway = false;
         node.is_gateway();
         assert_eq!(node.memory_profile(), MemoryProfile::Server);
         assert_eq!(node.config().memory_profile(), MemoryProfile::Server);
+        assert_eq!(
+            node.config().module_cache_budget_bytes,
+            crate::wasm_runtime::default_module_cache_budget_bytes()
+        );
     }
 
     #[tokio::test]

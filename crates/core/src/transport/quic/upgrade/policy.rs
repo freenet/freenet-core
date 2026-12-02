@@ -212,8 +212,9 @@ impl QuicPolicyConfig {
         }
     }
 
-    /// [`Self::new`] sized against an explicit QUIC `memory_limit` in bytes so
-    /// desktop peers apply their [`crate::config::MemoryProfile`] cap.
+    /// Build policy inputs for a node configured by `config`, sized against an
+    /// explicit QUIC `memory_limit` in bytes so desktop peers apply their
+    /// `MemoryProfile` cap.
     pub(crate) fn new_with_memory(
         config: &NetworkApiConfig,
         breaker: BreakerOutcome,
@@ -723,8 +724,9 @@ pub(crate) fn log_startup(config: &NetworkApiConfig) {
     log_startup_with_max_connections(config, max_connections);
 }
 
-/// [`log_startup`] using an explicit QUIC `memory_limit` in bytes so desktop
-/// peers report the connection limit derived from their memory profile.
+/// Log the configured QUIC mode and path limits once at startup, using an
+/// explicit QUIC `memory_limit` in bytes so desktop peers report the
+/// connection limit derived from their memory profile.
 pub(crate) fn log_startup_with_memory(config: &NetworkApiConfig, memory_limit: usize) {
     let max_connections = config.connection_limit_with_memory(memory_limit).max;
     log_startup_with_max_connections(config, max_connections);
@@ -1739,5 +1741,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_with_memory_caps_desktop_paths_at_two_gib_limit() {
+        let mut cfg = config("prefer", None);
+        cfg.max_connections = 200;
+        cfg.quic_data_percent = Some("100".to_string());
+        let desktop_cap = crate::transport::quic::config::quic_connection_cap(
+            crate::config::DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
+        );
+        assert_eq!(desktop_cap, 80);
+
+        let desktop_policy = QuicPolicyConfig::new_with_memory(
+            &cfg,
+            BreakerOutcome::NotConsulted,
+            crate::config::DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
+        );
+        assert_eq!(desktop_policy.max_paths, desktop_cap);
+        assert!(desktop_policy.native_setups_max <= desktop_cap);
+
+        let server_policy = QuicPolicyConfig::new_with_memory(
+            &cfg,
+            BreakerOutcome::NotConsulted,
+            16 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(server_policy.max_paths, 200);
     }
 }

@@ -1606,7 +1606,7 @@ impl P2pConnManager {
         // Once per node: the configured QUIC mode and where it came from,
         // `prefer` running as shadow, and a `quic-max-paths` that is ignored
         // or lowered (#5940).
-        let quic_memory_limit = config.config.effective_quic_memory_limit_bytes();
+        let quic_memory_limit = config.effective_quic_memory_limit_bytes();
         crate::transport::quic::upgrade::policy::log_startup_with_memory(
             &config.config.network_api,
             quic_memory_limit,

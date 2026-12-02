@@ -880,7 +880,11 @@ impl Ring {
                 .with_max_connections(max_connections),
         ));
         crate::node::network_status::set_router(router.clone());
-        let memory_profile = config.memory_profile();
+        let memory_profile = if is_gateway {
+            crate::config::MemoryProfile::Server
+        } else {
+            config.memory_profile()
+        };
         let hosting_manager = hosting::HostingManager::with_time_source(
             config.config.max_hosting_storage,
             config
@@ -4247,6 +4251,7 @@ impl Ring {
     /// #5647). Immediately recomputes the resident-overhead budget under this
     /// ring's memory profile and refreshes the attached interest manager's
     /// neighbour-summary budget; the 60s sweep also recomputes on every tick.
+    #[cfg(test)]
     pub fn configure_resident_overhead_mem_share(&self, mem_share: f64) {
         self.hosting_manager
             .configure_resident_overhead_mem_share(mem_share);
@@ -8891,9 +8896,15 @@ mod k_closest_source_tests {
 
     #[tokio::test]
     async fn ring_new_initializes_desktop_resident_overhead_budget_immediately() {
+        // Desktop profile caps effective RAM at 512 MiB; at a non-default 0.5
+        // hosting_mem_share that yields 256 MiB (strictly above the 64 MiB
+        // floor, proving `configure_resident_overhead_mem_share` ran in
+        // `Ring::new`) and a 64 MiB neighbour-summary budget immediately at
+        // startup (before the first 60s sweep tick).
         let dir = tempfile::tempdir().unwrap();
         let args = crate::config::ConfigArgs {
             mode: Some(crate::contract::OperationMode::Local),
+            hosting_mem_share: Some(0.5),
             config_paths: crate::config::ConfigPathsArgs {
                 config_dir: Some(dir.path().to_path_buf()),
                 data_dir: Some(dir.path().to_path_buf()),
@@ -8916,20 +8927,32 @@ mod k_closest_source_tests {
         )
         .expect("build Ring");
         const MIB: u64 = 1024 * 1024;
-        // Desktop profile caps effective RAM at 512 MiB; at the default 0.125
-        // share that yields a 64 MiB resident-overhead budget and 16 MiB
-        // neighbour-summary budget immediately at startup (before the first 60s
-        // sweep tick).
+        let effective_ram =
+            node_cfg.memory_profile().effective_memory_limit_u64(
+                crate::ring::hosting::total_ram_or_fallback(
+                    crate::wasm_runtime::read_total_ram_bytes(),
+                ),
+            );
+        assert!(effective_ram <= crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64);
+        let expected_half = (effective_ram / 2).max(64 * MIB);
+        let expected_quarter = (effective_ram / 4).max(64 * MIB);
         assert_eq!(
             ring.hosting_manager.resident_overhead_budget_bytes(),
-            64 * MIB,
-            "Ring::new must install the desktop resident-overhead budget immediately at startup"
+            expected_half,
+            "Ring::new must apply both hosting_mem_share and the 512 MiB desktop cap immediately"
         );
         assert_eq!(
             ring.neighbour_summary_budget(),
-            16 * MIB,
+            expected_half / 4,
             "Ring::new must derive neighbour_summary_budget from the desktop startup budget"
         );
+        // Reconfiguring the share immediately recomputes under the desktop cap.
+        ring.configure_resident_overhead_mem_share(0.25);
+        assert_eq!(
+            ring.hosting_manager.resident_overhead_budget_bytes(),
+            expected_quarter
+        );
+        assert_eq!(ring.neighbour_summary_budget(), expected_quarter / 4);
         ring.trigger_shutdown();
     }
 

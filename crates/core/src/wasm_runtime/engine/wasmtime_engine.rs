@@ -2781,8 +2781,8 @@ impl WasmtimeEngine {
             "A single contract instance's memory fills this worker's whole WASM \
              arena budget, so its Store is being replaced on every call. Memory \
              stays bounded, but each call pays an extra store rebuild. Raise the \
-             node's memory limit (MemoryMax) or lower FREENET_RUNTIME_POOL_SIZE \
-             to give each worker a larger arena budget."
+             node's memory limit (MemoryMax, on gateways/hosted nodes) or lower \
+             FREENET_RUNTIME_POOL_SIZE to give each worker a larger arena budget."
         );
     }
 
@@ -7999,6 +7999,15 @@ mod tests {
         .unwrap();
         let pooled = WasmtimeEngine::new_with_shared_backend(&config, false, backend).unwrap();
         assert_eq!(pooled.arena_budget_bytes, desktop_budget as u64);
+
+        // Sentinel override that cannot coincide with the default RAM formula.
+        let sentinel = 12_345_678usize;
+        let sentinel_config = RuntimeConfig {
+            store_arena_budget_bytes: Some(sentinel),
+            ..RuntimeConfig::default()
+        };
+        let sentinel_engine = WasmtimeEngine::new(&sentinel_config, false).unwrap();
+        assert_eq!(sentinel_engine.arena_budget_bytes, sentinel as u64);
     }
 
     /// Verify that the Store is refreshed after STORE_REFRESH_THRESHOLD instances,
