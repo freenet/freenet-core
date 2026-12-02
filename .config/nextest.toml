@@ -109,6 +109,16 @@ filter = "test(test_same_seed_same_trace_in_one_process_past_four_minutes)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 retries = 0
 
+# The same check with QUIC-native connects on (#6509): one 1-gateway / 9-node
+# Turmoil simulation of about 130s virtual time, run thirty times in one
+# process. Measured about 7s a run locally (about 210s in all), past the
+# default 120s period. retries = 0: the regression it guards made about one
+# run in twelve diverge, which a retry would turn into a pass.
+[[profile.ci.overrides]]
+filter = "test(test_same_seed_same_trace_with_native_connects)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
+
 # test_ping_blocked_peers is the canary for the CONNECT promotion-drop bug
 # class (#3838, fixed in #3893). The profile-wide retries = 2 masked a ~40%
 # per-run failure rate as ~6% effective during the flaky period, making an
