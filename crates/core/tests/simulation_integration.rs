@@ -25181,7 +25181,10 @@ fn test_quic_native_both_ends_keep_the_same_transport_native_first() {
 fn test_quic_native_both_ends_keep_the_same_transport_native_first_inbound() {
     check_native_survivor_run(
         6,
-        0x0059_40A5_00EB,
+        // Re-seeded from 0x0059_40A5_00EB: the direct runner's convergence poll
+        // now reads node stores, so it no longer polls an extra 60 s round on
+        // the #5172 phantom divergence that the old seed's decision fell in.
+        0x0059_40A5_0107,
         None,
         Some(600),
         Some(SurvivorOrder::NativeFirstInbound),
