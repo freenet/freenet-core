@@ -1,11 +1,8 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr};
-use std::thread;
-use std::thread::sleep;
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
-
-const UPDATE_CACHED_TIME_EVERY: Duration = Duration::from_millis(10);
 
 pub trait TimeSource: std::fmt::Debug {
     fn now(&self) -> Instant;
@@ -107,80 +104,6 @@ impl crate::simulation::TimeSource for InstantTimeSrc {
     }
 }
 */
-
-/// A time source that caches the current time in a global state to reduce
-/// overhead in performance-critical sections.
-///
-/// **Warning**: This time source will only be accurate to within about 20ms,
-/// any usage should be tested carefully to verify that this inaccuracy is acceptable.
-/// In the absence of such testing use [`InstantTimeSrc`] instead.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CachingSystemTimeSrc(());
-
-// Global atomic pointer to the cached time. Initialized as a null pointer.
-static GLOBAL_TIME_STATE: AtomicPtr<Instant> = AtomicPtr::new(std::ptr::null_mut());
-
-impl CachingSystemTimeSrc {
-    #![allow(unused)]
-    // Creates a new instance and ensures only one updater task is spawned.
-    pub(crate) fn new() -> Self {
-        let mut current_unix_epoch_ts = Instant::now();
-
-        // Attempt to set the global time state if it's currently null.
-        // This ensures only the first thread to execute this will spawn the updater task.
-        if GLOBAL_TIME_STATE
-            .compare_exchange(
-                std::ptr::null_mut(),
-                (&mut current_unix_epoch_ts) as *mut _,
-                std::sync::atomic::Ordering::Acquire,
-                std::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            // Use a flag to synchronize the updater task's initialization.
-            let drop_guard = Arc::new(AtomicBool::new(false));
-
-            // Spawn the updater task asynchronously.
-            let drop_guard_clone = drop_guard.clone();
-            thread::spawn(move || Self::update_instant(drop_guard_clone));
-
-            // Wait until the updater task signals it's safe to proceed.
-            while !drop_guard.load(std::sync::atomic::Ordering::Acquire) {
-                std::hint::spin_loop();
-            }
-        }
-
-        CachingSystemTimeSrc(())
-    }
-
-    // Asynchronously updates the global time state every UPDATE_CACHED_TIME_EVERY (10ms).
-    fn update_instant(drop_guard: Arc<AtomicBool>) {
-        let mut now = Instant::now();
-
-        // Initially set the global time state and notify the constructor to proceed.
-        GLOBAL_TIME_STATE.store(&mut now, std::sync::atomic::Ordering::Release);
-        drop_guard.store(true, std::sync::atomic::Ordering::Release);
-
-        loop {
-            // Update the time and store it in the global state.
-            now = Instant::now();
-            GLOBAL_TIME_STATE.store(&mut now, std::sync::atomic::Ordering::Release);
-
-            // Wait for 20ms before the next update.
-            sleep(UPDATE_CACHED_TIME_EVERY);
-        }
-    }
-}
-
-impl TimeSource for CachingSystemTimeSrc {
-    // Returns the current time from the global state.
-    fn now(&self) -> Instant {
-        // SAFETY: The pointer stored in `GLOBAL_TIME_STATE` is always valid
-        // because `update_instant` writes a valid `Instant` before signalling
-        // readiness, and the updater thread runs for the lifetime of the process.
-        unsafe { *GLOBAL_TIME_STATE.load(std::sync::atomic::Ordering::Acquire) }
-    }
-}
 
 /// Fixed, deterministic base wall-clock time for all mock time sources.
 fn mock_system_epoch() -> SystemTime {
@@ -354,18 +277,244 @@ impl crate::simulation::TimeSource for SharedMockTimeSource {
 pub mod tests {
     use super::*;
 
+    /// Strips `//` line comments and nested `/* ... */` block comments while
+    /// preserving string literals, raw string literals, char literals, and newlines.
+    fn strip_rust_comments(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0;
+
+        while i < len {
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                out.push(' ');
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some(end) = match_string_or_char_literal(src, i) {
+                out.push_str(&src[i..end]);
+                i = end;
+                continue;
+            }
+            let ch = src[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    /// If `src[start..]` starts a normal string, raw string, or char literal,
+    /// returns the byte index immediately past its closing delimiter.
+    fn match_string_or_char_literal(src: &str, start: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+
+        // Normal string literal: "..."
+        if bytes[start] == b'"' {
+            let mut i = start + 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    return Some(i + 1);
+                } else {
+                    i += 1;
+                }
+            }
+            return Some(len);
+        }
+
+        // Raw string literal: r"...", r#"..."#, etc. (not preceded by an identifier char)
+        if bytes[start] == b'r'
+            && (start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'))
+        {
+            let mut hashes = 0usize;
+            let mut j = start + 1;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'"'
+                        && j + 1 + hashes <= len
+                        && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+                    {
+                        return Some(j + 1 + hashes);
+                    }
+                    j += 1;
+                }
+                return Some(len);
+            }
+        }
+
+        // Char literal: 'a', '\'', '\u{...}' (distinguished from lifetimes like 'static)
+        if bytes[start] == b'\'' && start + 1 < len {
+            if bytes[start + 1] == b'\\' {
+                let mut i = start + 2;
+                if i < len {
+                    i += 1; // skip escaped char
+                }
+                while i < len && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i < len {
+                    return Some(i + 1);
+                }
+            } else {
+                let mut chars = src[start + 1..].chars();
+                if let Some(ch) = chars.next() {
+                    let close = start + 1 + ch.len_utf8();
+                    if close < len && bytes[close] == b'\'' {
+                        return Some(close + 1);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Returns all comment-stripped code outside the `mod tests { ... }` block
+    /// (both before and after it), using literal-aware brace matching.
+    fn non_test_module_code(src: &str) -> String {
+        let stripped = strip_rust_comments(src);
+        let mut offset = 0usize;
+        let mut mod_start = None;
+        let mut open_brace = None;
+
+        for line in stripped.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if trimmed == "pub mod tests {" || trimmed == "mod tests {" {
+                mod_start = Some(offset);
+                let rel_brace = line.find('{').expect("matched line contains `{`");
+                open_brace = Some(offset + rel_brace);
+                break;
+            }
+            offset += line.len();
+        }
+
+        let mod_start =
+            mod_start.expect("failed to locate `mod tests {` boundary in time_source.rs");
+        let open_brace = open_brace.expect("open brace offset set with mod_start");
+
+        let bytes = stripped.as_bytes();
+        let len = bytes.len();
+        let mut i = open_brace + 1;
+        let mut depth = 1usize;
+        while i < len && depth > 0 {
+            if let Some(end) = match_string_or_char_literal(&stripped, i) {
+                i = end;
+                continue;
+            }
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        assert_eq!(
+            depth, 0,
+            "unbalanced braces while scanning `mod tests` in time_source.rs"
+        );
+
+        format!("{}\n{}", &stripped[..mod_start], &stripped[i..])
+    }
+
     #[test]
-    fn test_instant_is_updated() {
-        let time_source = CachingSystemTimeSrc::new();
-        let first_instant = time_source.now();
+    fn time_source_forbids_unsafe_and_omits_unsound_cached_clock() {
+        let src = include_str!("time_source.rs");
+        let prod_code = non_test_module_code(src);
 
-        assert!(first_instant.elapsed().as_millis() < 30);
+        assert!(
+            prod_code.contains("pub struct InstantTimeSrc"),
+            "production region did not span InstantTimeSrc"
+        );
+        assert!(
+            prod_code.contains("pub struct SharedMockTimeSource"),
+            "production region did not span SharedMockTimeSource"
+        );
 
-        sleep(Duration::from_millis(120));
-        let second_instant = time_source.now();
+        assert!(
+            prod_code
+                .lines()
+                .any(|line| line.trim() == "#![forbid(unsafe_code)]"),
+            "time_source.rs must retain `#![forbid(unsafe_code)]` to prevent unsafe clock regressions (#5883)"
+        );
 
-        assert!(second_instant.elapsed().as_millis() < 30);
+        for forbidden in [
+            "CachingSystemTimeSrc",
+            "GLOBAL_TIME_STATE",
+            "UPDATE_CACHED_TIME_EVERY",
+            "AtomicPtr",
+        ] {
+            assert!(
+                !prod_code.contains(forbidden),
+                "unsound dead cached clock symbol `{forbidden}` must not exist in time_source.rs (#5883)"
+            );
+        }
+    }
 
-        assert!(second_instant > first_instant);
+    #[test]
+    fn instant_time_src_and_dyn_arc_are_monotonic_and_thread_safe() {
+        let clock: DynTimeSource = Arc::new(InstantTimeSrc::new());
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let clock = Arc::clone(&clock);
+                scope.spawn(move || {
+                    let mut prev = clock.now();
+                    for _ in 0..256 {
+                        let next = clock.now();
+                        assert!(next >= prev, "InstantTimeSrc moved backwards");
+                        prev = next;
+                    }
+                    assert!(
+                        clock.system_time_now() >= SystemTime::UNIX_EPOCH,
+                        "InstantTimeSrc wall clock should be at or after UNIX_EPOCH"
+                    );
+                });
+            }
+        });
+
+        let mock = SharedMockTimeSource::new();
+        let dyn_mock: DynTimeSource = Arc::new(mock.clone());
+        let t0 = dyn_mock.now();
+        let wall0 = dyn_mock.system_time_now();
+        let step = Duration::from_secs(42);
+        mock.advance_time(step);
+        assert_eq!(dyn_mock.now().duration_since(t0), step);
+        assert_eq!(
+            dyn_mock
+                .system_time_now()
+                .duration_since(wall0)
+                .expect("mock wall clock advanced"),
+            step
+        );
     }
 }
