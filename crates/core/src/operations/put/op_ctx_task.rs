@@ -335,6 +335,10 @@ async fn drive_client_put_inner(
     subscribe: bool,
     blocking_subscribe: bool,
 ) -> Result<DriverOutcome, OpError> {
+    // Anchor monotonic local start time on `client_tx` before summary-first
+    // probing or per-attempt wire txs run so `PutSuccess` and `PutFailure`
+    // measure the full client PUT duration (#6514).
+    op_manager.ring.record_tx_start(client_tx);
     let key = contract.key();
 
     // Always send through send_and_await so process_message handles

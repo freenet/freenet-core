@@ -178,21 +178,34 @@ impl<'a> NetEventLog<'a> {
     /// transaction ID should anchor a local monotonic start timestamp (#6514).
     /// Responses, rejections, and unsolicited control packets return false so
     /// they cannot pollute `tx_start_times`.
+    ///
+    /// Exhaustively matches `NetMessageV1` so any newly added top-level message
+    /// family forces an explicit decision here.
+    #[allow(clippy::wildcard_enum_match_arm)]
     fn is_request_message(msg: &NetMessageV1) -> bool {
-        matches!(
-            msg,
-            NetMessageV1::Connect(connect::ConnectMsg::Request { .. })
-                | NetMessageV1::Put(
-                    PutMsg::Request { .. }
-                        | PutMsg::RequestCodeHash { .. }
-                        | PutMsg::RequestStreaming { .. }
-                )
-                | NetMessageV1::Get(GetMsg::Request { .. })
-                | NetMessageV1::Subscribe(SubscribeMsg::Request { .. })
-                | NetMessageV1::Update(
-                    UpdateMsg::RequestUpdate { .. } | UpdateMsg::RequestUpdateStreaming { .. }
-                )
-        )
+        match msg {
+            NetMessageV1::Connect(connect::ConnectMsg::Request { .. }) => true,
+            NetMessageV1::Connect(_) => false,
+            NetMessageV1::Put(
+                PutMsg::Request { .. }
+                | PutMsg::RequestCodeHash { .. }
+                | PutMsg::RequestStreaming { .. },
+            ) => true,
+            NetMessageV1::Put(_) => false,
+            NetMessageV1::Get(GetMsg::Request { .. }) => true,
+            NetMessageV1::Get(_) => false,
+            NetMessageV1::Subscribe(SubscribeMsg::Request { .. }) => true,
+            NetMessageV1::Subscribe(_) => false,
+            NetMessageV1::Update(
+                UpdateMsg::RequestUpdate { .. } | UpdateMsg::RequestUpdateStreaming { .. },
+            ) => true,
+            NetMessageV1::Update(_) => false,
+            NetMessageV1::Aborted(_)
+            | NetMessageV1::NeighborHosting { .. }
+            | NetMessageV1::InterestSync { .. }
+            | NetMessageV1::ReadyState { .. }
+            | NetMessageV1::SubscribeHint(_) => false,
+        }
     }
 
     pub fn route_event(
@@ -2716,7 +2729,10 @@ mod monotonic_elapsed_ms_tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    async fn test_op_manager(id: &str, port: u16) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
+    async fn test_op_manager(
+        id: &str,
+        port: Option<u16>,
+    ) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
@@ -2744,10 +2760,12 @@ mod monotonic_elapsed_ms_tests {
             )
             .expect("build OpManager"),
         );
-        op_manager
-            .ring
-            .connection_manager
-            .set_own_addr_local_for_test(format!("127.0.0.1:{port}").parse().unwrap());
+        if let Some(port) = port {
+            op_manager
+                .ring
+                .connection_manager
+                .set_own_addr_local_for_test(format!("127.0.0.1:{port}").parse().unwrap());
+        }
         (
             op_manager,
             Box::new((
@@ -2755,6 +2773,7 @@ mod monotonic_elapsed_ms_tests {
                 ch_channel,
                 wait_for_event,
                 result_router_rx,
+                task_monitor,
             )),
         )
     }
@@ -2772,7 +2791,7 @@ mod monotonic_elapsed_ms_tests {
     /// this node (~75 ms), NOT cross-peer ULID subtraction (~18,000,000 ms).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn skewed_past_remote_ulid_reports_local_monotonic_elapsed_ms() {
-        let (op_manager, _keep_alive) = test_op_manager("elapsed-skew-past", 25201).await;
+        let (op_manager, _keep_alive) = test_op_manager("elapsed-skew-past", Some(25201)).await;
         let five_hours_ms: u64 = 5 * 60 * 60 * 1_000;
         let tx = Transaction::new_with_timestamp_ms_for_test::<GetMsg>(
             now_unix_ms().saturating_sub(five_hours_ms),
@@ -2846,7 +2865,7 @@ mod monotonic_elapsed_ms_tests {
     /// measure the real 120 ms elapsed time on this node.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn skewed_future_remote_ulid_reports_local_monotonic_elapsed_ms() {
-        let (op_manager, _keep_alive) = test_op_manager("elapsed-skew-future", 25202).await;
+        let (op_manager, _keep_alive) = test_op_manager("elapsed-skew-future", Some(25202)).await;
         let five_hours_ms: u64 = 5 * 60 * 60 * 1_000;
         let tx = Transaction::new_with_timestamp_ms_for_test::<SubscribeMsg>(
             now_unix_ms().saturating_add(five_hours_ms),
@@ -2891,42 +2910,8 @@ mod monotonic_elapsed_ms_tests {
     /// reports the real elapsed time rather than 0 ms or remote clock skew.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn bootstrap_connect_records_start_before_own_addr_is_known() {
-        let (op_manager, _keep_alive) = test_op_manager("elapsed-bootstrap-connect", 25203).await;
-        // Build a fresh OpManager without setting `own_addr` yet.
-        let config_args = crate::config::ConfigArgs {
-            id: Some("elapsed-bootstrap-no-addr".to_string()),
-            mode: Some(crate::contract::OperationMode::Local),
-            ..Default::default()
-        };
-        let node_config =
-            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
-                .await
-                .expect("build NodeConfig");
-        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
-        let (ops_ch_channel, ch_channel, wait_for_event) =
-            crate::contract::contract_handler_channel();
-        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
-        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(32);
-        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
-        let bootstrap_om = Arc::new(
-            OpManager::new(
-                notification_tx,
-                ops_ch_channel,
-                &node_config,
-                DynamicRegister::new(vec![]),
-                connection_manager,
-                result_router_tx,
-                &task_monitor,
-            )
-            .expect("build bootstrap OpManager"),
-        );
-        let _keep_bootstrap = (
-            notification_rx,
-            ch_channel,
-            wait_for_event,
-            result_router_rx,
-        );
-        let _keep_first = op_manager;
+        let (bootstrap_om, _keep_bootstrap) =
+            test_op_manager("elapsed-bootstrap-no-addr", None).await;
         assert!(
             bootstrap_om
                 .ring
@@ -2983,7 +2968,7 @@ mod monotonic_elapsed_ms_tests {
     /// `tx_start_times`.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn unsolicited_response_reports_zero_without_polluting_start_table() {
-        let (op_manager, _keep_alive) = test_op_manager("elapsed-unsolicited", 25206).await;
+        let (op_manager, _keep_alive) = test_op_manager("elapsed-unsolicited", Some(25206)).await;
         let five_hours_ms: u64 = 5 * 60 * 60 * 1_000;
         let unseen_tx = Transaction::new_with_timestamp_ms_for_test::<GetMsg>(
             now_unix_ms().saturating_sub(five_hours_ms),
@@ -3010,26 +2995,201 @@ mod monotonic_elapsed_ms_tests {
         );
     }
 
-    /// Source-scrape guard for #6514: no telemetry constructor in `register.rs`
-    /// may call `Transaction::elapsed()` (via `tx.elapsed()`, `id.elapsed()`,
-    /// or `msg.id().elapsed()`). Every `elapsed_ms` field must go through
-    /// `Ring::tx_elapsed_ms`.
-    #[test]
-    fn register_production_code_never_calls_transaction_elapsed() {
-        const SOURCE: &str = include_str!("register.rs");
-        let prod_end = SOURCE
-            .find("\n#[cfg(test)]\n")
-            .expect("register.rs must have a top-level test module");
-        let prod_code: String = SOURCE[..prod_end]
+    /// Extract a top-level brace-delimited block starting at `header`, stripping
+    /// `//` line comments so commented-out code cannot satisfy or dodge guards.
+    fn extract_brace_block(source: &str, header: &str) -> String {
+        let start = source
+            .find(header)
+            .unwrap_or_else(|| panic!("expected `{header}` block in source"));
+        let open = start
+            + source[start..]
+                .find('{')
+                .unwrap_or_else(|| panic!("`{header}` must open a brace block"));
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, b) in source.bytes().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        source[start..end.expect("unterminated brace block")]
             .lines()
             .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
             .collect::<Vec<_>>()
-            .join("\n");
-        for forbidden in ["tx.elapsed()", "id.elapsed()", "msg.id().elapsed()"] {
+            .join("\n")
+    }
+
+    /// Regression test for #6514: when a client driver anchors `client_tx` at
+    /// entry and wire attempts mint distinct `attempt_tx` IDs (GET retry driver,
+    /// PUT retry driver, summary-first PUT probe/reconcile), `get_terminal` and
+    /// `put_success` keyed on `client_tx` must still report the true local
+    /// monotonic elapsed duration rather than 0 ms.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_tx_distinct_from_attempt_tx_reports_monotonic_elapsed_ms() {
+        let (op_manager, _keep_alive) =
+            test_op_manager("elapsed-client-tx-split", Some(25207)).await;
+        let client_tx = Transaction::new::<GetMsg>();
+        let attempt_tx = Transaction::new::<GetMsg>();
+        let instance_id = ContractInstanceId::new([0x66; 32]);
+        let key = ContractKey::from_id_and_code(instance_id, CodeHash::new([0x77; 32]));
+
+        op_manager.ring.record_tx_start(client_tx);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Wire attempt uses a separate tx ID.
+        op_manager.ring.record_tx_start(attempt_tx);
+        tokio::time::sleep(Duration::from_millis(85)).await;
+
+        let term_log = NetEventLog::get_terminal(
+            &client_tx,
+            &op_manager.ring,
+            instance_id,
+            Some(key),
+            GetTerminalOutcome::Success,
+            false,
+            false,
+            1,
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("get_terminal log");
+        let EventKind::Get(GetEvent::ClientTerminal { elapsed_ms, .. }) = term_log.kind else {
+            panic!("expected ClientTerminal");
+        };
+        assert_eq!(elapsed_ms, 125);
+
+        let put_tx = Transaction::new::<PutMsg>();
+        op_manager.ring.record_tx_start(put_tx);
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        let put_log = NetEventLog::put_success(
+            &put_tx,
+            &op_manager.ring,
+            key,
+            op_manager.ring.connection_manager.own_location(),
+            Some(1),
+            None,
+            None,
+        )
+        .expect("put_success log");
+        let EventKind::Put(PutEvent::PutSuccess {
+            elapsed_ms: put_elapsed_ms,
+            ..
+        }) = put_log.kind
+        else {
+            panic!("expected PutSuccess");
+        };
+        assert_eq!(put_elapsed_ms, 55);
+    }
+
+    /// Source-scrape guard for #6514: every client operation driver entry point
+    /// must anchor `record_tx_start` on its client transaction ID before
+    /// summary-first probing or per-attempt wire txs are minted.
+    #[test]
+    fn client_drivers_anchor_client_tx_start_time_at_entry() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                include_str!("../operations/get/op_ctx_task.rs"),
+                "async fn drive_client_get_inner(",
+                "op_manager.ring.record_tx_start(client_tx);",
+            ),
+            (
+                include_str!("../operations/get/op_ctx_task.rs"),
+                "async fn drive_sub_op_get(",
+                "op_manager.ring.record_tx_start(tx);",
+            ),
+            (
+                include_str!("../operations/put/op_ctx_task.rs"),
+                "async fn drive_client_put_inner(",
+                "op_manager.ring.record_tx_start(client_tx);",
+            ),
+            (
+                include_str!("../operations/subscribe/op_ctx_task.rs"),
+                "async fn drive_client_subscribe_inner(",
+                "op_manager.ring.record_tx_start(client_tx);",
+            ),
+            (
+                include_str!("../operations/update/op_ctx_task.rs"),
+                "async fn drive_client_update(",
+                "op_manager.ring.record_tx_start(client_tx);",
+            ),
+        ];
+        for (source, fn_header, expected_call) in cases {
+            let body = extract_brace_block(source, fn_header);
+            // Must appear near the top of the driver body (before probing/forwarding).
+            let brace = body.find('{').expect("fn opening brace");
+            let prefix = &body[brace..body.len().min(brace + 300)];
             assert!(
-                !prod_code.contains(forbidden),
-                "register.rs production code must not call `{forbidden}` (use ring.tx_elapsed_ms instead; see #6514)"
+                prefix.contains(expected_call),
+                "{fn_header} must anchor start time via `{expected_call}` at entry (#6514)"
             );
         }
+    }
+
+    /// Source-scrape guard for #6514: no telemetry constructor in `NetEventLog`
+    /// or `EventRegister` may call `Transaction::elapsed()` (under any variable
+    /// name or formatting). The sole permitted `.elapsed(` call in
+    /// `NetEventLog` is `start_time.elapsed().as_secs()` in `peer_shutdown`.
+    #[test]
+    fn register_production_code_never_calls_transaction_elapsed() {
+        const SOURCE: &str = include_str!("register.rs");
+        let net_event_log = extract_brace_block(SOURCE, "impl<'a> NetEventLog<'a>");
+        // Positive anchors guarantee we scanned the real NetEventLog impl.
+        for anchor in [
+            "pub fn from_inbound_msg_v1(",
+            "pub fn from_outbound_msg(",
+            "pub fn get_terminal(",
+            "pub fn peer_shutdown(",
+        ] {
+            assert!(
+                net_event_log.contains(anchor),
+                "NetEventLog impl missing expected anchor `{anchor}`"
+            );
+        }
+        assert!(
+            !net_event_log.contains("Transaction::elapsed"),
+            "NetEventLog must not call Transaction::elapsed (#6514)"
+        );
+        let compact: String = net_event_log
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let elapsed_calls = compact.matches(".elapsed(").count();
+        assert_eq!(
+            elapsed_calls, 1,
+            "NetEventLog must contain only peer_shutdown's start_time.elapsed() call, found {elapsed_calls} `.elapsed(` calls (#6514)"
+        );
+        assert!(
+            compact.contains("start_time.elapsed().as_secs()"),
+            "the sole `.elapsed(` call in NetEventLog must be peer_shutdown's start_time.elapsed().as_secs()"
+        );
+
+        let event_register = extract_brace_block(SOURCE, "impl NetEventRegister for EventRegister");
+        assert!(
+            event_register.contains("fn notify_of_time_out("),
+            "EventRegister impl missing expected anchor"
+        );
+        let er_compact: String = event_register
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(
+            er_compact.matches(".elapsed(").count(),
+            0,
+            "EventRegister must not call `.elapsed(` (#6514)"
+        );
+        assert!(
+            !er_compact.contains("Transaction::elapsed"),
+            "EventRegister must not call Transaction::elapsed (#6514)"
+        );
     }
 }

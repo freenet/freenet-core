@@ -55,8 +55,9 @@ impl TxStartTimes {
         };
         let elapsed = now.saturating_duration_since(rotated);
         if elapsed >= self.retention.saturating_mul(2) {
-            self.current.clear();
-            self.previous.clear();
+            // Replace with fresh empty maps so burst heap capacity is released.
+            self.current = HashMap::new();
+            self.previous = HashMap::new();
             self.rotated_at = Some(now);
         } else if elapsed >= self.retention {
             self.previous = std::mem::take(&mut self.current);
@@ -68,7 +69,7 @@ impl TxStartTimes {
     /// already-tracked transaction are no-ops (first-sighting-wins) and never
     /// rotate `previous`.
     fn record_start(&mut self, tx: Transaction, now: Instant) {
-        if tx == *Transaction::NULL {
+        if tx == *Transaction::NULL || self.max_per_gen == 0 {
             return;
         }
         self.expire_if_needed(now);
@@ -93,14 +94,19 @@ impl TxStartTimes {
         }
         let rotated = self.rotated_at?;
         let since_rotation = now.saturating_duration_since(rotated);
-        let start = if since_rotation >= self.retention.saturating_mul(2) {
+        let max_age = self.retention.saturating_mul(2);
+        let start = if since_rotation >= max_age {
             return None;
         } else if since_rotation >= self.retention {
             self.current.get(&tx)?
         } else {
             self.current.get(&tx).or_else(|| self.previous.get(&tx))?
         };
-        Some(now.saturating_duration_since(*start))
+        let age = now.saturating_duration_since(*start);
+        if age >= max_age {
+            return None;
+        }
+        Some(age)
     }
 
     #[cfg(test)]
@@ -620,15 +626,79 @@ mod tests {
         assert_eq!(table.elapsed(tx_miss, t0 + Duration::from_secs(10)), None);
         assert_eq!(table.len(), 4);
 
-        // After 1 retention period past last rotation (t0 + 3s + 60s), previous
-        // (tx1, tx2) expires while current (tx3, tx4) remains readable.
-        assert_eq!(table.elapsed(tx1, t0 + Duration::from_secs(64)), None);
+        // After 1 retention period past last rotation (tx3 rotated at t0 + 2s,
+        // so boundary is t0 + 62s), previous (tx1, tx2) expires while current
+        // (tx3, tx4) remains readable.
+        assert_eq!(table.elapsed(tx1, t0 + Duration::from_secs(62)), None);
         assert_eq!(
-            table.elapsed(tx3, t0 + Duration::from_secs(64)),
-            Some(Duration::from_secs(62))
+            table.elapsed(tx3, t0 + Duration::from_secs(62)),
+            Some(Duration::from_secs(60))
         );
 
         // After 2 retention periods past last rotation, everything expires.
-        assert_eq!(table.elapsed(tx3, t0 + Duration::from_secs(124)), None);
+        assert_eq!(table.elapsed(tx3, t0 + Duration::from_secs(122)), None);
+
+        // Second capacity rotation evicts previous cleanly.
+        let mut cap_table = TxStartTimes::new(retention, 2);
+        let c1 = Transaction::new::<GetMsg>();
+        let c2 = Transaction::new::<GetMsg>();
+        let c3 = Transaction::new::<GetMsg>();
+        let c4 = Transaction::new::<GetMsg>();
+        let c5 = Transaction::new::<GetMsg>();
+        cap_table.record_start(c1, t0);
+        cap_table.record_start(c2, t0);
+        cap_table.record_start(c3, t0);
+        cap_table.record_start(c4, t0);
+        cap_table.record_start(c5, t0);
+        assert_eq!(cap_table.elapsed(c1, t0), None);
+        assert_eq!(cap_table.elapsed(c3, t0), Some(Duration::ZERO));
+        assert_eq!(cap_table.elapsed(c5, t0), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn tx_start_times_write_path_expiry_resurrection_bound_and_edge_cases() {
+        let retention = Duration::from_secs(60);
+        let t0 = Instant::now();
+
+        // Zero-capacity table stays empty.
+        let mut zero = TxStartTimes::new(retention, 0);
+        let tz = Transaction::new::<GetMsg>();
+        zero.record_start(tz, t0);
+        assert_eq!(zero.len(), 0);
+        assert_eq!(zero.elapsed(tz, t0), None);
+
+        // Write-path single-retention rotation + 2*retention resurrection cap.
+        let mut table = TxStartTimes::new(retention, 4);
+        let tx1 = Transaction::new::<GetMsg>();
+        let tx2 = Transaction::new::<GetMsg>();
+        table.record_start(tx1, t0);
+        // Write at 2*retention - 1s rotates tx1 into previous; tx1 is still
+        // valid at 119s but strictly expires at 120s (never surviving to 179s).
+        table.record_start(tx2, t0 + Duration::from_secs(119));
+        assert_eq!(
+            table.elapsed(tx1, t0 + Duration::from_secs(119)),
+            Some(Duration::from_secs(119))
+        );
+        assert_eq!(table.elapsed(tx1, t0 + Duration::from_secs(120)), None);
+        assert_eq!(
+            table.elapsed(tx2, t0 + Duration::from_secs(120)),
+            Some(Duration::from_secs(1))
+        );
+
+        // Write-path >= 2*retention expiry drops both generations and frees them.
+        let tx3 = Transaction::new::<GetMsg>();
+        table.record_start(tx3, t0 + Duration::from_secs(240));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.elapsed(tx2, t0 + Duration::from_secs(240)), None);
+        assert_eq!(
+            table.elapsed(tx3, t0 + Duration::from_secs(240)),
+            Some(Duration::ZERO)
+        );
+
+        // Reading with `now < start` saturates to 0 rather than underflowing.
+        let mut backward = TxStartTimes::new(retention, 4);
+        let tb = Transaction::new::<GetMsg>();
+        backward.record_start(tb, t0 + Duration::from_secs(10));
+        assert_eq!(backward.elapsed(tb, t0), Some(Duration::ZERO));
     }
 }

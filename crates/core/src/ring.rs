@@ -1421,7 +1421,6 @@ impl Ring {
         most_keyward_among(my_distance, candidates)
     }
 
-    /// Check if a contract-directed CONNECT is currently in backoff.
     /// Record the first local monotonic sighting of `tx` so telemetry
     /// `elapsed_ms` reflects local elapsed duration rather than cross-peer ULID
     /// wall-clock subtraction (#6514).
@@ -1436,9 +1435,10 @@ impl Ring {
     pub(crate) fn tx_elapsed_ms(&self, tx: Transaction) -> u64 {
         self.live_tx_tracker
             .tx_elapsed(tx, self.time_source.now())
-            .map_or(0, |d| d.as_millis() as u64)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 
+    /// Check if a contract-directed CONNECT is currently in backoff.
     fn is_in_contract_connect_backoff(&self, contract_key: &ContractKey) -> bool {
         let backoff = self.contract_connect_backoff.lock();
         if let Some(state) = backoff.get(contract_key) {
