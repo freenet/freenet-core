@@ -14,10 +14,10 @@ Each `put-get` run:
    Having no replicas of its own, it cannot answer any of its own GETs.
 3. GETs this run's contracts through that peer (verifying the contract's
    instance id, a hash of its code and parameters, and the blake3 of its
-   state) together with contracts published by previous runs (24 h / 48 h / 7 d
+   state) together with contracts published by previous runs (24 h / 48 h / 7 d / 15 d
    windows, tracked in a persistent JSON manifest, verified against their
    blake3 state hashes). The two are issued as **one interleaved
-   sequence**: with a fixed 0 h → 24 h → 48 h → 7 d order, "how old the
+   sequence**: with a fixed 0 h → 24 h → 48 h → 7 d → 15 d order, "how old the
    contract is" and "how late in the run the GET was issued" were the same
    variable, so an age effect could not be told apart from a
    within-run session effect. The order is shuffled from a seed derived
@@ -64,7 +64,7 @@ The practical consequence, and the way to read a run:
 
 - **Same-day PUT/GET** is a liveness and transfer check. A peer holding the
   contract may be one hop away, so a success does not prove routing.
-- **The 24 h / 48 h / 7 d re-GETs carry the findability signal.** Those
+- **The 24 h / 48 h / 7 d / 15 d re-GETs carry the findability signal.** Those
   contracts were published by a run that is long gone, against a topology
   that has since changed, and nothing guarantees any currently-connected
   peer still holds them. This is the part that regresses, and the part

@@ -456,8 +456,11 @@ pub(crate) struct HostingCacheStats {
     pub cost_evictions_total: u64,
     /// Monotonic count of idle-TTL evictions: zero-subscriber contracts that
     /// have had no access for at least [`IDLE_CONTRACT_TTL`] and have at least
-    /// [`MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION`] strictly closer connected
-    /// co-hosts, shed independently of byte/resident pressure.
+    /// [`MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION`] strictly closer neighbors
+    /// continuously connected for at least
+    /// [`MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION`] across
+    /// [`IDLE_QUORUM_CONFIRMATION_WINDOW`], shed independently of
+    /// byte/resident pressure (disjoint from [`Self::budget_evictions_total`]).
     pub idle_ttl_evictions_total: u64,
     /// Resident-overhead budget (bytes, #5325/#5647): the memory hosted
     /// contracts may hold in RAM, `--hosting-mem-share` of the node's memory
@@ -1462,15 +1465,24 @@ pub(crate) fn cost_eviction_candidate(
 // Idle-contract TTL eviction
 // =============================================================================
 
-/// Minimum idle age (24 hours) without GET, PUT, SUBSCRIBE, live local-client
+/// Minimum idle age (7 days) without GET, PUT, SUBSCRIBE, live local-client
 /// access, or subscription abandonment before a zero-subscriber contract is
 /// eligible for proactive idle-TTL eviction.
-pub(crate) const IDLE_CONTRACT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+///
+/// Seven days clears normal human lulls (weekends, short trips, and low-traffic
+/// read-only sites) while still allowing long-lived transit nodes and gateways
+/// to shed genuinely dormant contracts.
+pub(crate) const IDLE_CONTRACT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Post-startup grace window (15 minutes, 3x `INTEREST_HEARTBEAT_INTERVAL`)
 /// during which [`HostingCache::evict_idle_ttl`] does not evict any contract,
 /// giving restarted nodes time to re-establish connections, local client
 /// subscriptions, and `NeighborHosting` views.
+///
+/// Note: in production sweeps, [`MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION`]
+/// (6 hours) imposes an additional floor after restart before any neighbor can
+/// satisfy closer-co-host quorum. This shorter grace remains a defense-in-depth
+/// guard inside `HostingCache` itself.
 pub(crate) const IDLE_EVICTION_STARTUP_GRACE: Duration = Duration::from_secs(15 * 60);
 
 /// Minimum number of strictly closer connected co-hosts advertising the
@@ -1481,6 +1493,16 @@ pub(crate) const IDLE_EVICTION_STARTUP_GRACE: Duration = Duration::from_secs(15 
 /// co-hosts, and the 2 closest hosting replicas remain durable anchors while
 /// farther transit/relay peers cleanly shed idle contracts.
 pub(crate) const MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION: usize = 2;
+
+/// Minimum continuous connection age (6 hours) a strictly closer neighbor must
+/// maintain with this peer before it may count toward
+/// [`MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION`].
+///
+/// Prevents transient nodes (laptops or short desktop sessions that overlap
+/// online for a few minutes) from triggering always-on servers and gateways to
+/// delete their copies of an idle contract.
+pub(crate) const MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION: Duration =
+    Duration::from_secs(6 * 60 * 60);
 
 /// Maximum contracts evicted by [`HostingCache::evict_idle_ttl_confirmed`] in
 /// a single 60-second sweep, preventing bulk post-uptime/restart expiry storms
@@ -2995,7 +3017,8 @@ impl<T: TimeSource> HostingCache<T> {
 
     /// Phase 3 (atomic write-lock) idle-TTL eviction using a pre-computed set
     /// `quorum_met` of candidate keys currently advertising `>= 2` strictly
-    /// closer connected co-hosts.
+    /// closer co-hosts continuously connected for at least
+    /// [`MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION`].
     ///
     /// Safety guards:
     /// 1. Post-startup grace ([`IDLE_EVICTION_STARTUP_GRACE`]): never evicts
@@ -6755,6 +6778,11 @@ mod tests {
 
     #[test]
     fn evict_idle_ttl_sheds_expired_zero_sub_contract_under_budget_with_closer_quorum() {
+        assert_eq!(IDLE_CONTRACT_TTL, Duration::from_secs(7 * 24 * 60 * 60));
+        assert_eq!(
+            MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+            Duration::from_secs(6 * 60 * 60)
+        );
         let (mut cache, time) = make_cache(10_000);
         let key = make_key(1);
         cache.record_access(key, 500, AccessType::Put, 9, |_| (0, 0));
@@ -6763,9 +6791,15 @@ mod tests {
         assert_eq!(cache.current_bytes(), 500);
         assert_eq!(cache.interest_bytes_total, 128);
 
-        // Just before IDLE_CONTRACT_TTL: not evicted and quorum not armed.
-        time.advance_time(IDLE_CONTRACT_TTL - Duration::from_secs(1));
+        // 24h idle (well below the 7-day TTL) must not evict or arm quorum.
+        time.advance_time(Duration::from_secs(24 * 3600));
         assert!(cache.evict_idle_ttl(&|_| (0, 0), &|_| 2).is_empty());
+        assert!(cache.get(&key).unwrap().idle_quorum_first_seen.is_none());
+
+        // Just before IDLE_CONTRACT_TTL: still not evicted and quorum not armed.
+        time.advance_time(IDLE_CONTRACT_TTL - Duration::from_secs(24 * 3600 + 1));
+        assert!(cache.evict_idle_ttl(&|_| (0, 0), &|_| 2).is_empty());
+        assert!(cache.get(&key).unwrap().idle_quorum_first_seen.is_none());
 
         // First sweep at == IDLE_CONTRACT_TTL arms quorum confirmation window
         // without evicting yet (guards against stale NeighborHosting views).
@@ -6798,12 +6832,12 @@ mod tests {
     fn evict_idle_ttl_respects_startup_grace_and_quorum_confirmation_reset() {
         let (mut cache, time) = make_cache(10_000);
         let key = make_key(2);
-        // Persisted contract already 48h idle when loaded at startup (t=0).
+        // Persisted contract already past IDLE_CONTRACT_TTL when loaded at startup (t=0).
         cache.load_persisted_entry_with_demand(
             key,
             256,
             AccessType::Put,
-            Duration::from_secs(48 * 3600),
+            IDLE_CONTRACT_TTL + Duration::from_secs(24 * 3600),
             false,
             NEUTRAL_DEMAND,
         );
@@ -6864,7 +6898,7 @@ mod tests {
         let k_abandoned = make_key(15);
         let k_idle = make_key(16);
 
-        // Load every key with 48h persisted_idle_overflow so each refresh path
+        // Load every key past IDLE_CONTRACT_TTL so each refresh path
         // MUST zero `persisted_idle_overflow` (not just bump `last_accessed`).
         for k in [
             k_local_sub,
@@ -6879,7 +6913,7 @@ mod tests {
                 k,
                 100,
                 AccessType::Put,
-                Duration::from_secs(48 * 3600),
+                IDLE_CONTRACT_TTL + Duration::from_secs(24 * 3600),
                 false,
                 NEUTRAL_DEMAND,
             );
@@ -7006,7 +7040,7 @@ mod tests {
             k_reloaded_local,
             128,
             AccessType::Get,
-            Duration::from_secs(30 * 3600),
+            IDLE_CONTRACT_TTL + Duration::from_secs(6 * 3600),
             true,
             NEUTRAL_DEMAND,
         );
@@ -7040,14 +7074,14 @@ mod tests {
         assert_eq!(evicted[0].key, k_reloaded_local);
 
         // 3. Non-overflowing reload (`now.checked_sub(age) == Some(ts)`):
-        //    advance clock past 30h uptime first so `checked_sub` succeeds.
-        time.advance_time(Duration::from_secs(30 * 3600));
+        //    advance clock past IDLE_CONTRACT_TTL + 6h uptime first so `checked_sub` succeeds.
+        time.advance_time(IDLE_CONTRACT_TTL + Duration::from_secs(6 * 3600));
         let k_no_overflow = make_key(26);
         cache.load_persisted_entry_with_demand(
             k_no_overflow,
             128,
             AccessType::Put,
-            Duration::from_secs(25 * 3600),
+            IDLE_CONTRACT_TTL + Duration::from_secs(3600),
             false,
             NEUTRAL_DEMAND,
         );
@@ -7068,7 +7102,7 @@ mod tests {
             k_live_local,
             128,
             AccessType::Get,
-            Duration::from_secs(30 * 3600),
+            IDLE_CONTRACT_TTL + Duration::from_secs(6 * 3600),
             true,
             NEUTRAL_DEMAND,
         );

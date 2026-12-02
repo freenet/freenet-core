@@ -702,7 +702,8 @@ mod tests {
     /// unique so a shuffle that drops or duplicates one is visible.
     fn fixed_sequence() -> Vec<(&'static str, usize)> {
         let mut ops = Vec::new();
-        for age in ["0h", "24h", "48h", "7d"] {
+        for age in std::iter::once("0h").chain(crate::manifest::WINDOWS.iter().map(|&(w, _, _)| w))
+        {
             for i in 0..3 {
                 ops.push((age, i));
             }
@@ -722,7 +723,7 @@ mod tests {
         assert_ne!(
             sequence_for("20260811-051006"),
             fixed_sequence(),
-            "the run must not issue 0h, then 24h, then 48h, then 7d in that order"
+            "the run must not issue 0h, then 24h, then 48h, then 7d, then 15d in that order"
         );
     }
 
@@ -1026,7 +1027,8 @@ mod tests {
         let put_ok: Vec<&contracts::RunContract> = own.iter().collect();
         let d1 = retention_run("20261025-040000", &["small-0", "large-1MB"]);
         let d7 = retention_run("20261019-040000", &["small-0"]);
-        let targets = get_targets(&put_ok, &[("24h", &d1), ("7d", &d7)]);
+        let d15 = retention_run("20261011-040000", &["small-0"]);
+        let targets = get_targets(&put_ok, &[("24h", &d1), ("7d", &d7), ("15d", &d15)]);
 
         let got: Vec<(&str, &str)> = targets
             .iter()
@@ -1040,6 +1042,7 @@ mod tests {
                 ("24h", "20261025-040000/small-0"),
                 ("24h", "20261025-040000/large-1MB"),
                 ("7d", "20261019-040000/small-0"),
+                ("15d", "20261011-040000/small-0"),
             ]
         );
         assert_eq!(targets[0].id, *own[0].contract.key().id());

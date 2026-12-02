@@ -56,7 +56,6 @@ pub(crate) use cache::LEGACY_FLAT_HOSTING_BUDGET_BYTES;
 /// under `-D warnings` in release.
 #[cfg(test)]
 pub(crate) use cache::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
-pub(crate) use cache::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION;
 /// The shared MIN budget floor (#4683 eviction floor uses it as the disk-budget
 /// clamp lower bound; the config round-trip test asserts the RAM default lands
 /// within [MIN, MAX]). `pub(crate)` so `ring` can re-export it for that test.
@@ -91,6 +90,9 @@ pub(crate) use cache::{GENUINE_ACCESS_RECENCY_BUCKETS, READ_COUNT_HIST_BUCKETS};
 use cache::{HostingCache, HostingCacheStats, ReasonRow};
 #[cfg(test)]
 pub(crate) use cache::{IDLE_CONTRACT_TTL, IDLE_QUORUM_CONFIRMATION_WINDOW};
+pub(crate) use cache::{
+    MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION, MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+};
 // Re-exported (not just used internally) so the wasmtime disk-cache sizing
 // tests (#5328 review) can verify headroom against the SAME aggregate
 // hosting-disk budget function this module uses, rather than duplicating its
@@ -10167,7 +10169,7 @@ mod restore_code_hash_repair_tests {
         manager.set_storage(storage.clone());
 
         let key = ContractKey::from_id_and_code(instance(), CodeHash::new(REAL_CODE_HASH));
-        // Seed an old persisted timestamp (>24h ago) and reload it.
+        // Seed an old persisted timestamp (well past IDLE_CONTRACT_TTL) and reload it.
         let old_ms = 1_000u64;
         storage
             .store_hosting_metadata(

@@ -5,9 +5,14 @@ use super::PeerKeyLocation;
 #[derive(Clone, Debug)]
 pub struct Connection {
     pub(crate) location: PeerKeyLocation,
-    /// Timestamp when this connection was established.
+    /// Timestamp when this connection was established (tokio clock).
     /// Used to calculate connection duration for disconnect events.
     pub(crate) connected_at: Instant,
+    /// Timestamp when this connection was established on the hosting clock
+    /// (`ConnectionManager::hosting_time_source`). Matches `connected_at` in
+    /// production and advances in lockstep with `HostingManager` under
+    /// `NodeConfig::hosting_time_source_override` simulations.
+    pub(crate) connected_at_hosting: Instant,
     /// The peer's per-address wire-byte totals `(sent, received)` when this
     /// connection joined the ring, so the disconnect event can report this
     /// connection's bytes rather than the address's lifetime totals (which
@@ -22,6 +27,12 @@ pub struct Connection {
 impl Connection {
     /// Creates a new connection with the current timestamp.
     pub fn new(location: PeerKeyLocation) -> Self {
+        let now = Instant::now();
+        Self::new_with_hosting_now(location, now)
+    }
+
+    /// Creates a new connection with an explicit hosting-clock timestamp.
+    pub(crate) fn new_with_hosting_now(location: PeerKeyLocation, hosting_now: Instant) -> Self {
         let bytes_at_connect = location
             .socket_addr()
             .and_then(|addr| crate::transport::TRANSPORT_METRICS.connection_peer_bytes(addr))
@@ -29,6 +40,7 @@ impl Connection {
         Self {
             location,
             connected_at: Instant::now(),
+            connected_at_hosting: hosting_now,
             bytes_at_connect,
         }
     }

@@ -1,5 +1,5 @@
 //! Persistent record of previous runs' contracts, used to pick the
-//! retention re-GET targets (24h / 48h / 7d windows).
+//! retention re-GET targets (24h / 48h / 7d / 15d windows).
 
 use std::path::Path;
 
@@ -8,15 +8,19 @@ use freenet_stdlib::prelude::ContractInstanceId;
 use serde::{Deserialize, Serialize};
 
 /// Runs older than this are pruned; keeps the manifest a few entries long.
-const KEEP_SECS: u64 = 8 * 24 * 3600;
+/// Must exceed the widest retention window (`15d` max bound = 372h = 15.5d).
+const KEEP_SECS: u64 = 16 * 24 * 3600;
 
 /// Retention windows: newest run whose age falls inside the range is re-GET.
-/// Ranges are generous (±ish 25%) so a late or skipped nightly run does not
-/// silently drop the window.
-const WINDOWS: &[(&str, u64, u64)] = &[
+/// Ranges allow slack around the nominal nightly cadence (-4h/+6h for 24h/48h,
+/// +/-12h for 7d/15d) so cron jitter does not silently drop a window. The
+/// 7d -> 15d interval leaves contracts untouched for 8 days (192h), clearing
+/// the 7-day idle-TTL plus 6-minute confirmation window with ~24h of margin.
+pub(crate) const WINDOWS: &[(&str, u64, u64)] = &[
     ("24h", 20 * 3600, 30 * 3600),
     ("48h", 44 * 3600, 54 * 3600),
     ("7d", 156 * 3600, 180 * 3600),
+    ("15d", 348 * 3600, 372 * 3600),
 ];
 
 #[derive(Serialize, Deserialize, Default)]
@@ -97,12 +101,16 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
     const HOUR: u64 = 3600;
 
-    fn run_at(id: &str, age_hours: u64) -> RunRecord {
+    fn run_at_secs(id: &str, age_secs: u64) -> RunRecord {
         RunRecord {
             run_id: id.to_string(),
-            timestamp: NOW - age_hours * HOUR,
+            timestamp: NOW - age_secs,
             contracts: Vec::new(),
         }
+    }
+
+    fn run_at(id: &str, age_hours: u64) -> RunRecord {
+        run_at_secs(id, age_hours * HOUR)
     }
 
     fn windows(m: &Manifest) -> Vec<(&'static str, String)> {
@@ -120,7 +128,12 @@ mod tests {
     #[test]
     fn each_window_selects_its_own_run() {
         let m = Manifest {
-            runs: vec![run_at("d1", 24), run_at("d2", 48), run_at("d7", 168)],
+            runs: vec![
+                run_at("d1", 24),
+                run_at("d2", 48),
+                run_at("d7", 168),
+                run_at("d15", 360),
+            ],
         };
         assert_eq!(
             windows(&m),
@@ -128,6 +141,7 @@ mod tests {
                 ("24h", "d1".to_string()),
                 ("48h", "d2".to_string()),
                 ("7d", "d7".to_string()),
+                ("15d", "d15".to_string()),
             ]
         );
     }
@@ -147,17 +161,38 @@ mod tests {
 
     #[test]
     fn window_bounds_are_inclusive_and_exclude_just_outside() {
-        // 24h window is [20h, 30h].
-        let inside = Manifest {
-            runs: vec![run_at("lo", 20), run_at("hi", 30)],
-        };
-        // Newest wins when several runs land in one window.
-        assert_eq!(windows(&inside), vec![("24h", "lo".to_string())]);
+        // Check each window's exact lower and upper bounds in separate manifests
+        // so the newer bound cannot mask an off-by-one bug on the older bound.
+        for &(label, min_age, max_age) in WINDOWS {
+            let at_min = Manifest {
+                runs: vec![run_at_secs("lo", min_age)],
+            };
+            assert_eq!(
+                windows(&at_min),
+                vec![(label, "lo".to_string())],
+                "{label} lower bound {min_age}s must be inclusive"
+            );
 
-        let outside = Manifest {
-            runs: vec![run_at("too-new", 19), run_at("too-old", 31)],
-        };
-        assert!(windows(&outside).is_empty());
+            let at_max = Manifest {
+                runs: vec![run_at_secs("hi", max_age)],
+            };
+            assert_eq!(
+                windows(&at_max),
+                vec![(label, "hi".to_string())],
+                "{label} upper bound {max_age}s must be inclusive"
+            );
+
+            let outside = Manifest {
+                runs: vec![
+                    run_at_secs("too-new", min_age - 1),
+                    run_at_secs("too-old", max_age + 1),
+                ],
+            };
+            assert!(
+                windows(&outside).is_empty(),
+                "{label} must exclude {min_age}-1s and {max_age}+1s"
+            );
+        }
     }
 
     #[test]
@@ -171,21 +206,35 @@ mod tests {
     #[test]
     fn record_run_prunes_past_the_keep_horizon_and_keeps_order() {
         let mut m = Manifest {
-            runs: vec![run_at("ancient", 9 * 24), run_at("week", 7 * 24)],
+            runs: vec![
+                run_at_secs("past-horizon", KEEP_SECS + 1),
+                run_at_secs("exact-horizon", KEEP_SECS),
+                run_at("d15", 15 * 24),
+            ],
         };
         m.record_run(run_at("today", 0), NOW);
         let ids: Vec<&str> = m.runs.iter().map(|r| r.run_id.as_str()).collect();
-        assert_eq!(ids, vec!["week", "today"], "9-day-old run must be pruned");
+        assert_eq!(
+            ids,
+            vec!["exact-horizon", "d15", "today"],
+            "runs older than KEEP_SECS must be pruned while KEEP_SECS exact and 15d runs survive"
+        );
     }
 
     #[test]
-    fn a_run_still_needed_by_the_7d_window_survives_pruning() {
-        // The keep horizon must outlive the widest window (180h) or the 7d
-        // check would silently stop having anything to ask for.
+    fn a_run_still_needed_by_the_widest_window_survives_pruning() {
+        // The keep horizon must outlive the widest window (372h = 15.5d) or the
+        // 15d check would silently stop having anything to ask for.
+        let (widest_label, _, widest_max_age) = *WINDOWS.last().expect("windows non-empty");
         let mut m = Manifest::default();
-        m.record_run(run_at("edge", 180 / 24), NOW);
+        m.record_run(run_at_secs("edge", widest_max_age), NOW);
         m.record_run(run_at("today", 0), NOW);
         assert_eq!(m.runs.len(), 2);
-        assert!(KEEP_SECS >= WINDOWS.last().expect("windows non-empty").2);
+        assert!(KEEP_SECS >= widest_max_age);
+        assert_eq!(
+            windows(&m),
+            vec![(widest_label, "edge".to_string())],
+            "run at widest window upper bound must survive pruning AND remain selectable"
+        );
     }
 }
