@@ -110,8 +110,12 @@ pub(crate) async fn start_client_put(
         Some(g) => g,
         None => return Err(OpError::NodeShuttingDown),
     };
+    // Track this contract as having an in-flight PUT before spawning so a
+    // concurrent relay SUBSCRIBE on this node waits for it (#6513).
+    let inflight_put_guard = op_manager.track_inflight_put(*contract.key().id());
     GlobalExecutor::spawn(async move {
         let _inflight_guard = inflight_guard;
+        let _inflight_put_guard = inflight_put_guard;
         // Lets the streaming phases extend this op's shutdown-drain
         // deadline as they make progress (#5838, `note_client_op_progress`).
         let drain = _inflight_guard.drain_handle();
@@ -2163,9 +2167,11 @@ where
     // blind-spot for that tx. Mirrors UPDATE's pre-spawn guard pattern.
     RELAY_PUT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let inflight_put_guard = op_manager.track_inflight_put(*contract.key().id());
     let guard = RelayPutInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        _inflight_put_guard: inflight_put_guard,
     };
 
     GlobalExecutor::spawn(run_relay_put(
@@ -2250,9 +2256,11 @@ where
 
     RELAY_PUT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let inflight_put_guard = op_manager.track_inflight_put(*key.id());
     let guard = RelayPutInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        _inflight_put_guard: inflight_put_guard,
     };
 
     GlobalExecutor::spawn(async move {
@@ -2650,11 +2658,13 @@ fn relay_put_error_cause(err: &OpError) -> String {
 }
 
 /// RAII guard that decrements `RELAY_PUT_INFLIGHT`, bumps
-/// `RELAY_PUT_COMPLETED_TOTAL`, and removes the driver's `incoming_tx`
-/// from `active_relay_put_txs` on drop. Mirrors GET/UPDATE relay guards.
+/// `RELAY_PUT_COMPLETED_TOTAL`, removes the driver's `incoming_tx`
+/// from `active_relay_put_txs`, and releases the per-contract in-flight
+/// PUT tracker entry on drop. Mirrors GET/UPDATE relay guards.
 struct RelayPutInflightGuard {
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
+    _inflight_put_guard: crate::node::InflightPutGuard,
 }
 
 impl Drop for RelayPutInflightGuard {
@@ -5560,10 +5570,12 @@ where
     RELAY_PUT_STREAMING_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_STREAMING_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     dedup_guard.disarm();
+    let inflight_put_guard = op_manager.track_inflight_put(*contract_key.id());
     let guard = RelayPutStreamingInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
         _driver_permit: driver_permit,
+        _inflight_put_guard: inflight_put_guard,
     };
 
     GlobalExecutor::spawn(run_relay_put_streaming(
@@ -5593,6 +5605,9 @@ struct RelayPutStreamingInflightGuard {
     /// whole lifetime, unlike the stream admission permit, which covers only
     /// the unclaimed phase. `None` for the node's own streaming PUT.
     _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
+    /// Tracks this contract as having an in-flight PUT (#6513) until the
+    /// streaming driver exits.
+    _inflight_put_guard: crate::node::InflightPutGuard,
 }
 
 /// Cause sent upstream when a streaming PUT announcement is refused, or its
