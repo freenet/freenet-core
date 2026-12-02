@@ -3915,6 +3915,9 @@ fn note_read_failure(
         | SecretStoreError::MissingCipher
         | SecretStoreError::MissingSecret(_)
         | SecretStoreError::SnapshotNotFound { .. }
+        // A refused write (#6323), never produced by a read; the refusal has its
+        // own counter.
+        | SecretStoreError::ExistingBlobUnauthenticated(_)
         | SecretStoreError::QuotaExceeded { .. } => return,
     };
     // Only now that a failure is being recorded is the hash worth computing.
