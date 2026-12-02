@@ -1,7 +1,113 @@
 use crate::message::Transaction;
 use dashmap::{DashMap, DashSet};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// Retention period for one generation of local transaction start timestamps.
+///
+/// Two generations are kept (`current` + `previous`), so an entry survives for
+/// at least 10 minutes and at most 20 minutes unless capacity rotation evicts
+/// it sooner. This exceeds `5 * OPERATION_TTL` (5 minutes) so every active
+/// operation and post-completion telemetry event retains its monotonic start
+/// timestamp.
+const TX_START_RETENTION: Duration = Duration::from_secs(600);
+
+/// Maximum number of transaction start timestamps stored in one generation.
+/// Total memory is bounded to at most `2 * MAX_TX_START_ENTRIES_PER_GEN`
+/// entries (~32,768 entries).
+const MAX_TX_START_ENTRIES_PER_GEN: usize = 16_384;
+
+/// Bounded two-generation map of `Transaction -> local monotonic Instant` used
+/// to compute telemetry `elapsed_ms` locally instead of subtracting remote ULID
+/// wall-clock timestamps (#6514).
+///
+/// Uses a single `parking_lot::Mutex` rather than `DashMap` because generation
+/// rotation (`current -> previous` + `rotated_at` update) must happen
+/// atomically across all keys in one critical section (see
+/// `.claude/rules/code-style.md` DashMap exception).
+struct TxStartTimes {
+    current: HashMap<Transaction, Instant>,
+    previous: HashMap<Transaction, Instant>,
+    rotated_at: Option<Instant>,
+    retention: Duration,
+    max_per_gen: usize,
+}
+
+impl TxStartTimes {
+    fn new(retention: Duration, max_per_gen: usize) -> Self {
+        Self {
+            current: HashMap::new(),
+            previous: HashMap::new(),
+            rotated_at: None,
+            retention,
+            max_per_gen,
+        }
+    }
+
+    fn expire_if_needed(&mut self, now: Instant) {
+        let Some(rotated) = self.rotated_at else {
+            self.rotated_at = Some(now);
+            return;
+        };
+        let elapsed = now.saturating_duration_since(rotated);
+        if elapsed >= self.retention.saturating_mul(2) {
+            self.current.clear();
+            self.previous.clear();
+            self.rotated_at = Some(now);
+        } else if elapsed >= self.retention {
+            self.previous = std::mem::take(&mut self.current);
+            self.rotated_at = Some(now);
+        }
+    }
+
+    /// Record the first local sighting of `tx`. Subsequent calls for an
+    /// already-tracked transaction are no-ops (first-sighting-wins) and never
+    /// rotate `previous`.
+    fn record_start(&mut self, tx: Transaction, now: Instant) {
+        if tx == *Transaction::NULL {
+            return;
+        }
+        self.expire_if_needed(now);
+        if self.current.contains_key(&tx) || self.previous.contains_key(&tx) {
+            return;
+        }
+        if self.current.len() >= self.max_per_gen {
+            self.previous = std::mem::take(&mut self.current);
+            self.rotated_at = Some(now);
+        }
+        self.current.insert(tx, now);
+    }
+
+    /// Look up the local monotonic duration since `tx` was first recorded.
+    ///
+    /// Strictly read-only: misses never insert or rotate, so unsolicited
+    /// responses with random transaction IDs cannot pollute or evict active
+    /// start timestamps.
+    fn elapsed(&self, tx: Transaction, now: Instant) -> Option<Duration> {
+        if tx == *Transaction::NULL {
+            return None;
+        }
+        let rotated = self.rotated_at?;
+        let since_rotation = now.saturating_duration_since(rotated);
+        let start = if since_rotation >= self.retention.saturating_mul(2) {
+            return None;
+        } else if since_rotation >= self.retention {
+            self.current.get(&tx)?
+        } else {
+            self.current.get(&tx).or_else(|| self.previous.get(&tx))?
+        };
+        Some(now.saturating_duration_since(*start))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+}
 
 /// Tracks live transactions per peer address.
 ///
@@ -38,6 +144,12 @@ pub struct LiveTransactionTracker {
     /// leak, and tying cleanup to completion alone keeps the gauge race-free
     /// under concurrent rebinds.
     acquisition_txs: Arc<DashSet<Transaction>>,
+    /// Bounded two-generation local monotonic start timestamps per transaction,
+    /// used for telemetry `elapsed_ms` (#6514). Deliberately NOT cleared by
+    /// `remove_finished_transaction` so post-release terminal events (such as
+    /// `ClientTerminal`, `PutSuccess`, or `ConnectEvent::ResponseReceived`)
+    /// still report accurate local durations instead of 0 ms.
+    tx_start_times: Arc<Mutex<TxStartTimes>>,
 }
 
 impl LiveTransactionTracker {
@@ -87,7 +199,30 @@ impl LiveTransactionTracker {
             tx_per_peer: Arc::new(DashMap::default()),
             peer_for_tx: Arc::new(DashMap::default()),
             acquisition_txs: Arc::new(DashSet::default()),
+            tx_start_times: Arc::new(Mutex::new(TxStartTimes::new(
+                TX_START_RETENTION,
+                MAX_TX_START_ENTRIES_PER_GEN,
+            ))),
         }
+    }
+
+    /// Record the first local monotonic sighting of `tx` for telemetry
+    /// `elapsed_ms` calculation (#6514). Subsequent calls for the same `tx`
+    /// preserve the original start timestamp.
+    pub(crate) fn record_tx_start(&self, tx: Transaction, now: Instant) {
+        self.tx_start_times.lock().record_start(tx, now);
+    }
+
+    /// Return the local monotonic duration since `tx` was first recorded, or
+    /// `None` if `tx` has not been seen (or has expired). Read-only: never
+    /// inserts on miss.
+    pub(crate) fn tx_elapsed(&self, tx: Transaction, now: Instant) -> Option<Duration> {
+        self.tx_start_times.lock().elapsed(tx, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tx_start_times_len(&self) -> usize {
+        self.tx_start_times.lock().len()
     }
 
     /// Prune all transactions associated with a peer and return them.
@@ -411,5 +546,89 @@ mod tests {
              (topology-coupling invariant for Ring::connection_maintenance)"
         );
         assert!(tracker.has_live_connection(addr2));
+    }
+
+    #[test]
+    fn tx_start_times_first_sighting_wins_and_survives_remove_finished() {
+        let tracker = LiveTransactionTracker::new();
+        let addr: SocketAddr = "127.0.0.1:9010".parse().unwrap();
+        let tx = Transaction::new::<GetMsg>();
+        let t0 = Instant::now();
+
+        tracker.add_transaction(addr, tx);
+        tracker.record_tx_start(tx, t0);
+        // Re-recording later (e.g. on retry or forward) must keep t0.
+        tracker.record_tx_start(tx, t0 + Duration::from_millis(40));
+        assert_eq!(
+            tracker.tx_elapsed(tx, t0 + Duration::from_millis(100)),
+            Some(Duration::from_millis(100))
+        );
+
+        // Clearing the live-tx slot must NOT erase the start timestamp so
+        // post-release terminal telemetry still sees the real duration.
+        tracker.remove_finished_transaction(tx);
+        assert_eq!(
+            tracker.tx_elapsed(tx, t0 + Duration::from_millis(125)),
+            Some(Duration::from_millis(125))
+        );
+    }
+
+    #[test]
+    fn tx_start_times_ignores_null_and_miss_never_inserts() {
+        let tracker = LiveTransactionTracker::new();
+        let t0 = Instant::now();
+        let unseen = Transaction::new::<PutMsg>();
+
+        tracker.record_tx_start(*Transaction::NULL, t0);
+        assert_eq!(tracker.tx_elapsed(*Transaction::NULL, t0), None);
+        assert_eq!(tracker.tx_elapsed(unseen, t0), None);
+        assert_eq!(
+            tracker.tx_start_times_len(),
+            0,
+            "unseen lookups and NULL txs must not insert into tx_start_times"
+        );
+    }
+
+    #[test]
+    fn tx_start_times_two_generation_time_and_capacity_rotation() {
+        let retention = Duration::from_secs(60);
+        let mut table = TxStartTimes::new(retention, 2);
+        let t0 = Instant::now();
+        let tx1 = Transaction::new::<GetMsg>();
+        let tx2 = Transaction::new::<GetMsg>();
+        let tx3 = Transaction::new::<GetMsg>();
+        let tx4 = Transaction::new::<GetMsg>();
+
+        table.record_start(tx1, t0);
+        table.record_start(tx2, t0 + Duration::from_secs(1));
+        // Current is at capacity (2); inserting tx3 rotates tx1,tx2 into previous.
+        table.record_start(tx3, t0 + Duration::from_secs(2));
+        table.record_start(tx4, t0 + Duration::from_secs(3));
+        assert_eq!(table.len(), 4);
+
+        // Re-recording an existing entry in previous while current is full must
+        // NOT evict previous or overwrite tx1's start time.
+        table.record_start(tx1, t0 + Duration::from_secs(5));
+        assert_eq!(table.len(), 4);
+        assert_eq!(
+            table.elapsed(tx1, t0 + Duration::from_secs(10)),
+            Some(Duration::from_secs(10))
+        );
+
+        // Missing lookup must NOT insert or evict previous.
+        let tx_miss = Transaction::new::<GetMsg>();
+        assert_eq!(table.elapsed(tx_miss, t0 + Duration::from_secs(10)), None);
+        assert_eq!(table.len(), 4);
+
+        // After 1 retention period past last rotation (t0 + 3s + 60s), previous
+        // (tx1, tx2) expires while current (tx3, tx4) remains readable.
+        assert_eq!(table.elapsed(tx1, t0 + Duration::from_secs(64)), None);
+        assert_eq!(
+            table.elapsed(tx3, t0 + Duration::from_secs(64)),
+            Some(Duration::from_secs(62))
+        );
+
+        // After 2 retention periods past last rotation, everything expires.
+        assert_eq!(table.elapsed(tx3, t0 + Duration::from_secs(124)), None);
     }
 }
