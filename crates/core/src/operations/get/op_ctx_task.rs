@@ -4752,6 +4752,7 @@ async fn relay_send_found_code_hash<CB>(
     code: Arc<ContractCode<'static>>,
     params: Parameters<'static>,
     hop_count: usize,
+    stream_kind: crate::node::OutboundStreamKind,
 ) -> Result<(), OpError>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -4829,13 +4830,7 @@ where
         // same upstream); log and return `Ok(())` so upstream's stream claim
         // times out cleanly (parity with `pipe_stream`).
         if let Err(e) = conn_manager
-            .send_stream(
-                upstream_addr,
-                sid,
-                payload_bytes,
-                embedded,
-                crate::node::OutboundStreamKind::GetServe,
-            )
+            .send_stream(upstream_addr, sid, payload_bytes, embedded, stream_kind)
             .await
         {
             tracing::warn!(
@@ -5099,6 +5094,7 @@ async fn relay_send_found<CB>(
     state: WrappedState,
     contract: Option<ContractContainer>,
     hop_count: usize,
+    stream_kind: crate::node::OutboundStreamKind,
 ) -> Result<(), OpError>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -5152,6 +5148,7 @@ where
             code,
             params,
             hop_count,
+            stream_kind,
         )
         .await;
     }
@@ -5309,13 +5306,7 @@ where
             .await
             .map_err(|_| OpError::NotificationError)?;
         conn_manager
-            .send_stream(
-                upstream_addr,
-                sid,
-                payload_bytes,
-                embedded,
-                crate::node::OutboundStreamKind::GetServe,
-            )
+            .send_stream(upstream_addr, sid, payload_bytes, embedded, stream_kind)
             .await
             .map_err(|e| {
                 OpError::NotificationChannelError(format!("get relay send_stream failed: {e}"))
@@ -5668,6 +5659,7 @@ where
             state.clone(),
             contract.clone(),
             hop_count,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await;
         cache_contract_locally(
@@ -5733,6 +5725,7 @@ where
                 state.clone(),
                 contract.clone(),
                 hop_count,
+                crate::node::OutboundStreamKind::GetServe,
             )
             .await;
             cache_contract_locally(
@@ -5920,6 +5913,7 @@ where
                         state.clone(),
                         contract.clone(),
                         hop_count,
+                        crate::node::OutboundStreamKind::GetServe,
                     )
                     .await;
                     cache_contract_locally(
@@ -6365,6 +6359,7 @@ where
                     state.clone(),
                     contract.clone(),
                     downstream_hop_count,
+                    crate::node::OutboundStreamKind::GetRelay,
                 )
                 .await;
 
@@ -15619,6 +15614,7 @@ mod relay_overload_tests {
             WrappedState::new(vec![0x77u8; 32]),
             None,
             1,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await
         .expect("relay_send_found succeeds");
@@ -15689,6 +15685,7 @@ mod outbound_budget_relay_tests {
             WrappedState::new(vec![seed; STATE_LEN]),
             None,
             1,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await
     }
@@ -15778,6 +15775,7 @@ mod outbound_budget_relay_tests {
                 WrappedState::new(vec![5; max]),
                 None,
                 1,
+                crate::node::OutboundStreamKind::GetServe,
             )
             .await
             .expect("a largest-state response is served");
@@ -15796,6 +15794,7 @@ mod outbound_budget_relay_tests {
             WrappedState::new(vec![6; max]),
             None,
             1,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await
         .expect("a second largest state to a source holding one is served");
@@ -16223,6 +16222,7 @@ mod code_hash_first_get_tests {
             WrappedState::new(vec![1, 2, 3]),
             Some(container.clone()),
             2,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await
         .expect("capable peer send succeeds");
@@ -16277,6 +16277,7 @@ mod code_hash_first_get_tests {
             WrappedState::new(vec![4, 5, 6]),
             Some(non_wasm_container),
             2,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await
         .expect("non-wasm legacy fallback succeeds");
@@ -16304,6 +16305,7 @@ mod code_hash_first_get_tests {
             WrappedState::new(vec![1, 2, 3]),
             Some(container),
             2,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await
         .expect("legacy peer send succeeds");
@@ -16775,6 +16777,7 @@ mod code_hash_first_get_tests {
             big_state.clone(),
             Some(container.clone()),
             3,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await
         .expect("streaming code-hash send succeeds");
@@ -16837,6 +16840,7 @@ mod code_hash_first_get_tests {
             big_state,
             Some(container),
             3,
+            crate::node::OutboundStreamKind::GetServe,
         )
         .await
         .unwrap_err();

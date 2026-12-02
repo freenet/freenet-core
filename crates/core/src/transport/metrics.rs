@@ -1412,8 +1412,10 @@ struct LossCounters {
     /// call site as `cumulative_packets_sent`).
     packets_sent: AtomicU64,
     /// Retransmissions (RTO resends and TLP probes) successfully handed to
-    /// the socket, and their on-wire bytes.
+    /// the socket on legacy UDP established connections.
     packets_retransmitted: AtomicU64,
+    /// On-wire datagram bytes for those legacy UDP retransmissions (QUIC loss
+    /// is exported separately in `quic_lost_bytes`).
     bytes_retransmitted: AtomicU64,
     /// Packets given up on after `MAX_PACKET_RETRANSMITS` with no ACK.
     packets_abandoned: AtomicU64,
@@ -1870,14 +1872,18 @@ impl TransportMetrics {
     }
 
     /// A retransmission (RTO resend or TLP probe) of `bytes` on-wire bytes was
-    /// handed to the socket.
+    /// handed to the socket on a legacy UDP established connection.
     pub(crate) fn record_retransmission_sent(&self, bytes: u64) {
-        self.loss
-            .packets_retransmitted
-            .fetch_add(1, Ordering::Relaxed);
+        // Increment bytes before packets so a concurrent snapshot that sees the
+        // packet increment already observes its bytes (mirroring
+        // `transfer_ack_time_sum_ms`), and `SnapshotExtras::has_activity()`
+        // checks `bytes_retransmitted` too so a split write never drops bytes.
         self.loss
             .bytes_retransmitted
             .fetch_add(bytes, Ordering::Relaxed);
+        self.loss
+            .packets_retransmitted
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// A packet was abandoned after `MAX_PACKET_RETRANSMITS` with no ACK.
@@ -4210,8 +4216,10 @@ pub struct TransportSnapshot {
     /// UDP datagrams handed to the socket (all traffic).
     pub packets_sent: u64,
     /// Retransmissions (RTO resends + TLP probes) handed to the socket on
-    /// established connections, and their on-wire bytes.
+    /// legacy UDP established connections.
     pub packets_retransmitted: u64,
+    /// On-wire datagram bytes for legacy UDP established-connection
+    /// retransmissions (QUIC declared loss is reported in `quic_lost_bytes`).
     pub bytes_retransmitted: u64,
     /// Packets abandoned after the maximum number of retransmissions.
     pub packets_abandoned: u64,
@@ -5150,8 +5158,10 @@ struct SnapshotExtras {
     /// UDP datagrams handed to the socket (all traffic).
     pub packets_sent: u64,
     /// Retransmissions (RTO resends + TLP probes) handed to the socket on
-    /// established connections, and their on-wire bytes.
+    /// legacy UDP established connections.
     pub packets_retransmitted: u64,
+    /// On-wire datagram bytes for legacy UDP established-connection
+    /// retransmissions (QUIC declared loss is reported in `quic_lost_bytes`).
     pub bytes_retransmitted: u64,
     /// Packets abandoned after the maximum number of retransmissions.
     pub packets_abandoned: u64,
@@ -5509,6 +5519,7 @@ impl SnapshotExtras {
         // packet sets it, and `packets_sent` already covers a live node.
         self.packets_sent != 0
             || self.packets_retransmitted != 0
+            || self.bytes_retransmitted != 0
             || self.packets_abandoned != 0
             || self.rto_expiries != 0
             || self.tlp_probes != 0
@@ -6379,6 +6390,30 @@ mod tests {
         assert_eq!(snap.standalone_ack_packets, 2);
         assert_eq!(snap.standalone_ack_bytes, 100);
         assert!(metrics.take_snapshot().is_none(), "counters must reset");
+    }
+
+    #[test]
+    fn bytes_retransmitted_alone_is_activity_and_resets() {
+        assert!(
+            SnapshotExtras {
+                bytes_retransmitted: 1,
+                ..Default::default()
+            }
+            .has_activity(),
+            "trailing bytes_retransmitted after a split concurrent swap must not be dropped"
+        );
+
+        let metrics = TransportMetrics::new();
+        metrics.record_retransmission_sent(1350);
+        let snap = metrics
+            .take_snapshot()
+            .expect("record_retransmission_sent alone must produce a snapshot");
+        assert_eq!(snap.packets_retransmitted, 1);
+        assert_eq!(snap.bytes_retransmitted, 1350);
+        let after = metrics.read_snapshot();
+        assert_eq!(after.packets_retransmitted, 0);
+        assert_eq!(after.bytes_retransmitted, 0);
+        assert!(metrics.take_snapshot().is_none());
     }
 
     /// `packets_sent` is metered by `record_packet_sent`, alongside the

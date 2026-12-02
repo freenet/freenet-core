@@ -391,7 +391,8 @@ pub(crate) use self::boundary::QuicPathEnd;
 pub(crate) use self::boundary::{
     CloseReason, GatewayQuicRestart, InboundAcceptor, InboundExpectations, InboundStreamRegistry,
     ListenerExit, NextConnection, ObservedSend, OutboundConnector, PeerConnectionApi,
-    PendingConnection, ReceiptStamp, StreamProgressObserver, StreamSendOutcome,
+    PendingConnection, ReceiptStamp, StreamDeliveryCallback, StreamProgressObserver,
+    StreamSendOutcome,
 };
 pub use self::boundary::{IncomingChunks, IncomingStream, StreamIdentity};
 #[cfg(test)]

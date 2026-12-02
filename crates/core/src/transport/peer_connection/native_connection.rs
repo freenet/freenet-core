@@ -529,21 +529,51 @@ impl PeerConnectionApi for NativePeerConnection {
         progress: Option<Arc<dyn StreamProgressObserver>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
     {
-        let allow_zstd = crate::transport::wire_compression::version_supports_wire_zstd(Some(
-            self.remote_version,
-        ));
-        self.spawn(quic_send::send_stream_with(
-            self.route.clone(),
+        self.send_stream_data_with_delivery(
             stream_id,
             data,
             metadata,
             completion_tx,
             progress,
             None,
-            self.remote_addr,
-            self.clock.clone(),
-            allow_zstd,
+        )
+    }
+
+    fn send_stream_data_with_delivery(
+        &mut self,
+        stream_id: StreamId,
+        data: bytes::Bytes,
+        metadata: Option<bytes::Bytes>,
+        completion_tx: Option<tokio::sync::oneshot::Sender<StreamSendOutcome>>,
+        progress: Option<Arc<dyn StreamProgressObserver>>,
+        on_delivered: Option<crate::transport::StreamDeliveryCallback>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
+    {
+        let allow_zstd = crate::transport::wire_compression::version_supports_wire_zstd(Some(
+            self.remote_version,
         ));
+        let route = self.route.clone();
+        let remote_addr = self.remote_addr;
+        let clock = self.clock.clone();
+        self.spawn(async move {
+            let result = quic_send::send_stream_with(
+                route,
+                stream_id,
+                data,
+                metadata,
+                completion_tx,
+                progress,
+                None,
+                remote_addr,
+                clock,
+                allow_zstd,
+            )
+            .await;
+            if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                cb(stats.bytes_transferred);
+            }
+            result
+        });
         Box::pin(async { Ok(()) })
     }
 
@@ -555,16 +585,44 @@ impl PeerConnectionApi for NativePeerConnection {
         progress: Option<Arc<dyn StreamProgressObserver>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
     {
-        self.spawn(quic_send::pipe_stream_with(
-            self.route.clone(),
+        self.pipe_stream_data_with_delivery(
             outbound_stream_id,
             inbound_handle,
             metadata,
             progress,
             None,
-            self.remote_addr,
-            self.clock.clone(),
-        ));
+        )
+    }
+
+    fn pipe_stream_data_with_delivery(
+        &mut self,
+        outbound_stream_id: StreamId,
+        inbound_handle: IncomingStream,
+        metadata: Option<bytes::Bytes>,
+        progress: Option<Arc<dyn StreamProgressObserver>>,
+        on_delivered: Option<crate::transport::StreamDeliveryCallback>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TransportError>> + Send + '_>>
+    {
+        let route = self.route.clone();
+        let remote_addr = self.remote_addr;
+        let clock = self.clock.clone();
+        self.spawn(async move {
+            let result = quic_send::pipe_stream_with(
+                route,
+                outbound_stream_id,
+                inbound_handle,
+                metadata,
+                progress,
+                None,
+                remote_addr,
+                clock,
+            )
+            .await;
+            if let (Ok(stats), Some(cb)) = (&result, on_delivered) {
+                cb(stats.bytes_transferred);
+            }
+            result
+        });
         Box::pin(async { Ok(()) })
     }
 }

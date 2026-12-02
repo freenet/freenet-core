@@ -6817,6 +6817,7 @@ pub(super) async fn broadcast_to_single_peer(
                     metadata,
                     Some(completion_tx),
                     None,
+                    super::outbound_message_mix::OutboundStreamKind::Update,
                 )
                 .await
             {

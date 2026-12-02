@@ -3840,7 +3840,7 @@ where
                     stream_id,
                     bytes::Bytes::from(payload_bytes),
                     None,
-                    crate::node::OutboundStreamKind::Put,
+                    crate::node::OutboundStreamKind::PutRelay,
                 );
                 if let Err(err) = stream_fut.await {
                     tracing::warn!(

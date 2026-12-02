@@ -360,8 +360,8 @@ always-on; only reference-ping is gated.
 ### Transport-redesign baseline telemetry (`transport_snapshot`)
 
 `TRANSPORT_METRICS` carries period counters for loss and ACK overhead
-(`packets_sent`, `packets_retransmitted`, `packets_abandoned`,
-`rto_expiries`, `tlp_probes`, `standalone_ack_*`), NAT failure causes
+(`packets_sent`, `packets_retransmitted`, `bytes_retransmitted`,
+`packets_abandoned`, `rto_expiries`, `tlp_probes`, `standalone_ack_*`), NAT failure causes
 (`nat_fail_*`, which sum to `nat_traversal_failed_error + _version` with a
 different version/non-version split, plus up to 8 per-attempt
 `nat_fail_samples` per period with the sub-reason and what the attempt saw;

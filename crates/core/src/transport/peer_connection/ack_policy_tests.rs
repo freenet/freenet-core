@@ -1506,6 +1506,10 @@ async fn forced_retransmit_increments_loss_counters() {
         e.conn.telemetry_test_counts.retransmissions >= 1,
         "the retransmission must be recorded"
     );
+    assert!(
+        e.conn.telemetry_test_counts.retransmitted_bytes > 0,
+        "the retransmitted packet's on-wire byte length must be recorded"
+    );
 }
 
 /// After a ping/pong round trip an otherwise idle connection has a

@@ -28,8 +28,8 @@
 //! is written to a connection, so the arms SUM to the node's message traffic
 //! instead of sampling a slice of it. Comparing that sum against
 //! `cumulative_bytes_sent` over the same window then attributes the residual
-//! to transport overhead (headers, ACKs, retransmits) — a number nothing
-//! currently reports.
+//! to transport overhead (headers, ACKs, retransmits; legacy UDP retransmit
+//! bytes are also reported directly in `transport_snapshot.bytes_retransmitted`).
 //!
 //! ## What is counted
 //!
@@ -51,11 +51,14 @@
 //!   used for full-state broadcast, large streamed deltas, and large GET/PUT
 //!   payloads) do NOT pass through `send_bytes` and are NOT included in
 //!   `total_msgs` / `total_bytes` (so existing non-stream `NetMessage` totals
-//!   keep their exact meaning). Instead, they are attributed in the separate
-//!   `stream_*` arms (`stream_total_streams`, `stream_total_bytes`, and
-//!   per-[`OutboundStreamKind`] `stream_<stem>_{streams,bytes,max_bytes}`),
-//!   closing the #6171 attribution gap without double-counting against the
-//!   `NetMessage` arms. They are also covered by `transfer_completed`.
+//!   keep their exact meaning). Instead, they are attributed upon transport
+//!   delivery (via `TransferStats::bytes_transferred`: post-zstd wire bytes on
+//!   QUIC, actual forwarded bytes on UDP, excluding failed or stalled streams)
+//!   in the separate `stream_*` arms (`stream_total_streams`,
+//!   `stream_total_bytes`, and per-[`OutboundStreamKind`]
+//!   `stream_<stem>_{streams,bytes,max_bytes}`), closing the #6171 attribution
+//!   gap without double-counting against the `NetMessage` arms. They are also
+//!   covered by `transfer_completed`.
 //! * **Transport-level streams** are just a big `NetMessage`: anything over
 //!   `MAX_DATA_SIZE` (~1.2 KB) that goes through
 //!   [`PeerConnectionApi::send_bytes`][send] is fragmented by
@@ -327,26 +330,26 @@ pub(crate) enum OutboundStreamKind {
     /// Broadcast or anti-entropy UPDATE stream (`BroadcastToStreaming`,
     /// `BroadcastToDeltaStreaming`).
     Update,
-    /// Serving a GET response stream from local contract storage.
+    /// Serving a GET response stream or single-hop `FetchCode` stream from
+    /// local contract/code storage.
     GetServe,
-    /// Piping a GET response stream through as an intermediate relay hop.
+    /// Forwarding a downstream peer's GET response stream upstream (via
+    /// `pipe_stream` or buffered code-hash-first relay).
     GetRelay,
-    /// Originating or forwarding a PUT stream from local buffers.
+    /// Originating a PUT stream from this node.
     Put,
-    /// Piping a PUT stream through as an intermediate relay hop.
+    /// Forwarding a remote peer's PUT stream onward (via `pipe_stream` or
+    /// relay streaming upgrade).
     PutRelay,
-    /// Explicit fallback for test harnesses or future unclassified callers.
-    Other,
 }
 
 impl OutboundStreamKind {
-    pub(crate) const ALL: [OutboundStreamKind; 6] = [
+    pub(crate) const ALL: [OutboundStreamKind; 5] = [
         OutboundStreamKind::Update,
         OutboundStreamKind::GetServe,
         OutboundStreamKind::GetRelay,
         OutboundStreamKind::Put,
         OutboundStreamKind::PutRelay,
-        OutboundStreamKind::Other,
     ];
 
     pub(crate) const COUNT: usize = Self::ALL.len();
@@ -358,7 +361,6 @@ impl OutboundStreamKind {
             OutboundStreamKind::GetRelay => 2,
             OutboundStreamKind::Put => 3,
             OutboundStreamKind::PutRelay => 4,
-            OutboundStreamKind::Other => 5,
         }
     }
 
@@ -369,7 +371,6 @@ impl OutboundStreamKind {
             OutboundStreamKind::GetRelay => "get_relay",
             OutboundStreamKind::Put => "put",
             OutboundStreamKind::PutRelay => "put_relay",
-            OutboundStreamKind::Other => "other",
         }
     }
 }
@@ -1049,18 +1050,19 @@ impl OutboundMix {
     }
 
     /// Record one operations-level stream (`send_stream` or `pipe_stream`)
-    /// handed off to the transport (#6171).
+    /// delivered by the transport (#6171).
     ///
-    /// `bytes` is the payload + embedded-metadata byte length handed to the
-    /// transport (not including packet framing, ACKs, or retransmits). Recorded
-    /// only after `send_stream_data` / `pipe_stream_data` returns `Ok(())`.
-    pub(crate) fn record_stream_sent(&self, kind: OutboundStreamKind, bytes: usize) {
-        let b = bytes as u64;
+    /// `bytes` is `TransferStats::bytes_transferred` from the completed stream
+    /// transfer (post-zstd wire bytes on QUIC, actual forwarded bytes on UDP),
+    /// invoked via [`crate::transport::StreamDeliveryCallback`] only when the
+    /// transport transfer finishes with `Ok(stats)`. Failed, dropped, or
+    /// stalled streams are never recorded.
+    pub(crate) fn record_stream_sent(&self, kind: OutboundStreamKind, bytes: u64) {
         let idx = kind.index();
         let mut w = self.window.lock();
         w.stream_count[idx] = w.stream_count[idx].saturating_add(1);
-        w.stream_bytes[idx] = w.stream_bytes[idx].saturating_add(b);
-        w.stream_max_bytes[idx] = w.stream_max_bytes[idx].max(b);
+        w.stream_bytes[idx] = w.stream_bytes[idx].saturating_add(bytes);
+        w.stream_max_bytes[idx] = w.stream_max_bytes[idx].max(bytes);
     }
 
     /// Record one InterestSync summary comparison — the #4965 falsifier.
@@ -1451,8 +1453,16 @@ fn outbound_mix_json(w: &Window, window_secs: u64) -> serde_json::Value {
     // #6171: operations-level stream sends (`send_stream` / `pipe_stream`),
     // emitted unconditionally including zeros so idle windows are distinct from
     // older builds that did not report stream attribution.
-    let stream_total_streams: u64 = w.stream_count.iter().sum();
-    let stream_total_bytes: u64 = w.stream_bytes.iter().sum();
+    let stream_total_streams: u64 = w
+        .stream_count
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    let stream_total_bytes: u64 = w
+        .stream_bytes
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
     body.insert("stream_total_streams".into(), stream_total_streams.into());
     body.insert("stream_total_bytes".into(), stream_total_bytes.into());
     for kind in OutboundStreamKind::ALL {
@@ -3477,6 +3487,16 @@ mod tests {
         let mut indices = std::collections::HashSet::new();
         let mut stems = std::collections::HashSet::new();
         for kind in OutboundStreamKind::ALL {
+            // Exhaustive match (no wildcard) so adding a variant forces an
+            // explicit check that `ALL` lists it and cannot out-of-bounds panic.
+            let listed = match kind {
+                OutboundStreamKind::Update
+                | OutboundStreamKind::GetServe
+                | OutboundStreamKind::GetRelay
+                | OutboundStreamKind::Put
+                | OutboundStreamKind::PutRelay => OutboundStreamKind::ALL.contains(&kind),
+            };
+            assert!(listed, "{kind:?} must be listed in OutboundStreamKind::ALL");
             assert!(
                 indices.insert(kind.index()),
                 "duplicate stream index for {kind:?}"
@@ -3494,13 +3514,16 @@ mod tests {
     fn stream_arms_partition_recorded_bytes_and_stay_separate_from_net_messages() {
         let mix = OutboundMix::new();
         record(&mix, OutboundKind::Get, 500);
+        // Non-monotonic sizes so `stream_max_bytes` cannot pass by keeping the
+        // last size instead of the maximum.
         mix.record_stream_sent(OutboundStreamKind::Update, 100_000);
         mix.record_stream_sent(OutboundStreamKind::Update, 250_000);
+        mix.record_stream_sent(OutboundStreamKind::Update, 50_000);
         mix.record_stream_sent(OutboundStreamKind::GetServe, 64_000);
         mix.record_stream_sent(OutboundStreamKind::GetRelay, 80_000);
         mix.record_stream_sent(OutboundStreamKind::Put, 32_000);
+        mix.record_stream_sent(OutboundStreamKind::Put, 0);
         mix.record_stream_sent(OutboundStreamKind::PutRelay, 48_000);
-        mix.record_stream_sent(OutboundStreamKind::Other, 1_000);
 
         let body = outbound_mix_json(&mix.take_window(), 60);
 
@@ -3508,25 +3531,26 @@ mod tests {
         assert_eq!(body["total_msgs"], 1);
         assert_eq!(body["total_bytes"], 500);
 
-        assert_eq!(body["stream_total_streams"], 7);
+        assert_eq!(body["stream_total_streams"], 8);
         assert_eq!(
             body["stream_total_bytes"],
-            100_000 + 250_000 + 64_000 + 80_000 + 32_000 + 48_000 + 1_000
+            100_000 + 250_000 + 50_000 + 64_000 + 80_000 + 32_000 + 48_000
         );
-        assert_eq!(body["stream_update_streams"], 2);
-        assert_eq!(body["stream_update_bytes"], 350_000);
+        assert_eq!(body["stream_update_streams"], 3);
+        assert_eq!(body["stream_update_bytes"], 400_000);
         assert_eq!(body["stream_update_max_bytes"], 250_000);
         assert_eq!(body["stream_get_serve_streams"], 1);
         assert_eq!(body["stream_get_serve_bytes"], 64_000);
         assert_eq!(body["stream_get_serve_max_bytes"], 64_000);
         assert_eq!(body["stream_get_relay_streams"], 1);
         assert_eq!(body["stream_get_relay_bytes"], 80_000);
-        assert_eq!(body["stream_put_streams"], 1);
+        assert_eq!(body["stream_get_relay_max_bytes"], 80_000);
+        assert_eq!(body["stream_put_streams"], 2);
         assert_eq!(body["stream_put_bytes"], 32_000);
+        assert_eq!(body["stream_put_max_bytes"], 32_000);
         assert_eq!(body["stream_put_relay_streams"], 1);
         assert_eq!(body["stream_put_relay_bytes"], 48_000);
-        assert_eq!(body["stream_other_streams"], 1);
-        assert_eq!(body["stream_other_bytes"], 1_000);
+        assert_eq!(body["stream_put_relay_max_bytes"], 48_000);
 
         // Next window must reset to zero.
         let idle = outbound_mix_json(&mix.take_window(), 60);
