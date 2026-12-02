@@ -1116,9 +1116,10 @@ fn test_same_seed_same_trace_in_one_process_past_four_minutes() {
 }
 
 /// The same check with QUIC-native connects on, as production runs them: the
-/// gateway version ack on (the sims pin it off by default, and without it no
-/// pair is native) and this release's native share. Default simulations
-/// connect over UDP, so the test above never reaches the native setup path.
+/// gateway version ack on (without it no pair is native) and this release's
+/// native share, both set explicitly so the pin does not depend on the
+/// simulation defaults. The workload is shorter than the test above, so it
+/// can run thirty times.
 ///
 /// Native setups first made a seed's trace depend on tokio's runtime RNG,
 /// which a simulation does not seed: unbiased selects on the inbound side
@@ -13432,6 +13433,12 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
         .await
     });
     sim.disable_placement_migration();
+    // UDP connects: the scenario needs the first attempt to TIME OUT against a
+    // silent host that stays connected. A native path to a silent peer is
+    // closed by the dark-path rule (`ACK_WATCH_WINDOW`, 10 s) well inside the
+    // 60 s attempt deadline, so on native the attempt ends as a disconnect,
+    // not a timeout (and the retry still reaches the host once it recovers).
+    sim.with_udp_connect();
     sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
     sim.with_controlled_op_interval(Duration::from_secs(5));
 
@@ -17887,24 +17894,15 @@ fn test_step9_source2_removal_subscriber_heals_via_anti_entropy() {
 /// always fail and fall through, so the delta path could never be exercised
 /// without CRDT emulation. See `mock_runtime.rs::get_contract_state_delta`.
 ///
-/// **Role choice is load-bearing, not arbitrary:** the second (probing) PUT
-/// MUST originate from the GATEWAY, not the regular node. A regular node's
-/// `ConnectionManager` does not record its gateway's negotiated version here,
-/// so `supports_summary_first_put` fails closed for EVERY PUT a regular node
-/// routes through its gateway link. Only the gateway's connection TO the node
-/// carries the node's version, so only a gateway-originated PUT can pass the
-/// emission gate in a gateway/regular-node topology. (Confirmed empirically:
-/// with the roles reversed, the regular node's PUT never even logs a
-/// `PUT summary-first: ...` line — the whole block is skipped, not merely
-/// falling through inside it.)
-///
-/// That asymmetry USED to be production behaviour too — the gateway's
-/// `AckConnection` carried no version, so a joiner could never learn it — but
-/// #5161 fixed that, and it now survives here only because
-/// `ack_version_floor_override` defaults the version-carrying ack OFF in
-/// simulations (see `SimNetwork::enable_gateway_ack_version` for why). If this
-/// test is ever switched to `enable_gateway_ack_version`, node1's own PUT
-/// starts passing the gate too and the counter assertions below change.
+/// **Counting both PUTs.** With the version-carrying ack on (the simulation
+/// default, as in production since #5161), node1's link to its gateway carries
+/// the gateway's version, so node1's own seeding PUT also passes the
+/// summary-first gate. The contract is new to the gateway, so that probe
+/// finds no holder and takes the no-holder path once. The gateway's PUT is
+/// the one under test: it must take the holder-found branch, so exactly one
+/// no-holder send (node1's) and one delta send (the gateway's) are expected.
+/// A gateway PUT that wrongly fell back to the no-holder path would make the
+/// first count 2.
 #[test_log::test]
 fn test_summary_first_put_holder_found_ships_delta() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
@@ -17946,10 +17944,8 @@ fn test_summary_first_put_holder_found_ships_delta() {
     let operations = vec![
         // node1 PUTs + subscribes: becomes a fresh holder
         // (`Ring::is_receiving_updates` true via its own client subscription).
-        // Its own PUT never touches the probe counters (see rustdoc above:
-        // with the version-carrying ack off — the sim default, #5161 — its
-        // connection to the gateway carries no gateway version), so this is a
-        // clean, counter-neutral way to seed the holder.
+        // Its probe finds no holder (the gateway has nothing yet), so it
+        // counts one no-holder send (see rustdoc above).
         ScheduledOperation::new(
             node1.clone(),
             SimOperation::Put {
@@ -17997,15 +17993,12 @@ fn test_summary_first_put_holder_found_ships_delta() {
         "summary-first PUT delta test: probe outcome counters"
     );
 
-    // node1's own PUT never touches these counters: with the version-carrying
-    // ack off (the sim default, #5161 — see rustdoc above) its connection to the
-    // gateway carries no gateway version, so `supports_summary_first_put` fails
-    // closed and the whole summary-first block is skipped for node1's PUT —
-    // only the gateway's PUT can move them.
+    // One no-holder send: node1's seeding PUT, which found no holder (see
+    // rustdoc above). The gateway's PUT must not add a second.
     assert_eq!(
-        new_contract_sends, 0,
-        "no-holder path must NOT fire: the gateway's PUT found a fresh \
-         holder (node1), so the summary-first probe must take the \
+        new_contract_sends, 1,
+        "only node1's seeding PUT may take the no-holder path: the gateway's \
+         PUT found a fresh holder (node1), so its probe must take the \
          holder-found branch, never the no-holder fallback"
     );
     assert_eq!(
@@ -18071,12 +18064,8 @@ fn test_summary_first_put_holder_found_ships_delta() {
 /// proving the no-holder fallback genuinely ran the legacy hop-by-hop
 /// hosting behavior rather than silently doing nothing.
 ///
-/// The PUT originates from the GATEWAY, not a regular node — see the rustdoc
-/// on `test_summary_first_put_holder_found_ships_delta` for why: with the
-/// version-carrying ack off (the simulation default, #5161) a regular node's
-/// connection to its gateway carries no version, so `supports_summary_first_put`
-/// fails closed and a regular-node-originated PUT here would skip the
-/// summary-first block entirely rather than exercising the no-holder branch.
+/// The PUT originates from the GATEWAY, as in
+/// `test_summary_first_put_holder_found_ships_delta`.
 #[test_log::test]
 fn test_summary_first_put_no_holder_ships_full_state() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
@@ -18192,10 +18181,9 @@ fn test_summary_first_put_no_holder_ships_full_state() {
 /// is for the older v1, so it merges to NoChange there).
 ///
 /// Uses CRDT emulation for the same reason as Test A (MockRuntime's default
-/// `get_contract_state_delta` can't compute deltas) and originates the probing
-/// PUT from the gateway for the same version-gate reason (a regular node's link
-/// to its gateway carries no negotiated version). See
-/// `test_summary_first_put_holder_found_ships_delta` for the full rationale.
+/// `get_contract_state_delta` can't compute deltas). node1's seeding PUT also
+/// probes and finds no holder, so one no-holder send is expected; see
+/// `test_summary_first_put_holder_found_ships_delta`.
 #[test_log::test]
 fn test_summary_first_put_reverse_delta_converges_originator() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
@@ -18225,9 +18213,8 @@ fn test_summary_first_put_reverse_delta_converges_originator() {
 
     let operations = vec![
         // node1 PUTs v2 + subscribes: becomes a fresh holder AHEAD of the
-        // originator. (Its own PUT never touches the probe counters — its
-        // link to the gateway carries no gateway version with the ack gate off,
-        // see Test A.)
+        // originator. Its own probe finds no holder and counts one no-holder
+        // send (see Test A).
         ScheduledOperation::new(
             node1.clone(),
             SimOperation::Put {
@@ -18272,11 +18259,11 @@ fn test_summary_first_put_reverse_delta_converges_originator() {
 
     // The gateway's PUT found the fresh holder (node1), so it took the
     // holder-found branch (where the reverse leg lives), not the no-holder
-    // fallback.
+    // fallback. The one no-holder send is node1's seeding PUT (see Test A).
     assert_eq!(
-        new_contract_sends, 0,
-        "no-holder path must NOT fire: the gateway's PUT found a fresh holder \
-         (node1)"
+        new_contract_sends, 1,
+        "only node1's seeding PUT may take the no-holder path: the gateway's \
+         PUT found a fresh holder (node1)"
     );
     assert_eq!(
         delta_sends, 1,
@@ -19879,8 +19866,8 @@ fn test_every_hop_summarize_calls_flat_vs_fanout() {
 ///   known and the gate is still false, which is what proves the gate composes
 ///   version AND floor rather than merely echoing the version.
 ///
-/// The ack gate is opt-in per simulation rather than a suite-wide default; see
-/// `SimNetwork::enable_gateway_ack_version` for why, and for what that costs.
+/// The ack is on by default in simulations, as in production; the control arm
+/// turns it off with `SimNetwork::disable_gateway_ack_version`.
 #[test_log::test]
 fn test_joiner_records_gateway_version_through_sim_handshake() {
     use freenet::dev_tool::NodeLabel;
@@ -19901,8 +19888,12 @@ fn test_joiner_records_gateway_version_through_sim_handshake() {
 
         let mut sim =
             rt.block_on(async { SimNetwork::new(network_name, 1, 1, 7, 3, 10, 2, SEED).await });
+        // Both set explicitly: the ack is on by default, so the control arm
+        // turns it off to reproduce the pre-#5161 behaviour.
         if enable_ack_version {
             sim.enable_gateway_ack_version();
+        } else {
+            sim.disable_gateway_ack_version();
         }
         if enable_hash_first {
             sim.enable_hash_first_summaries();
@@ -20009,26 +20000,16 @@ fn test_joiner_records_gateway_version_through_sim_handshake() {
     );
 }
 
-/// **The cascade #5161 unlocks, exercised where the suite otherwise cannot see
-/// it.** This is the mirror image of `test_summary_first_put_holder_found_ships_delta`:
-/// there the probing PUT MUST originate from the gateway, because a regular
-/// node could never learn its gateway's version and so failed
-/// `supports_summary_first_put` closed on every PUT it routed through that
-/// link. Here the roles are reversed and the regular node's PUT is the probing
-/// one — which works only because the version-carrying ack is enabled.
-///
-/// It exists because the ack gate is OFF by default in simulations (see
-/// `SimNetwork::enable_gateway_ack_version`). That default is deliberate, but
-/// it means no other sim covers what actually happens in production from
-/// 0.2.120: node->gateway links become eligible for every other
-/// `version_supports_*` feature at once, on the highest-degree nodes on the
-/// network. Without this test that transition would first be exercised by the
-/// fleet.
+/// **The cascade #5161 unlocks.** The mirror image of
+/// `test_summary_first_put_holder_found_ships_delta`: here the regular node's
+/// PUT is the probing one, which works only because the version-carrying ack
+/// teaches the node its gateway's version. Before #5161 a regular node failed
+/// `supports_summary_first_put` closed on every PUT it routed through its
+/// gateway link. The ack is on by default in simulations, as in production;
+/// this test also pins it on so it does not depend on that default.
 ///
 /// The discriminating assertion is `delta_sends == 1`. With the ack gate off it
-/// is 0 — the whole summary-first block is skipped, not merely fallen through —
-/// which is precisely what the reversed-roles note on Test A records having
-/// observed.
+/// is 0: the whole summary-first block is skipped, not merely fallen through.
 #[test_log::test]
 fn test_gateway_ack_version_unlocks_node_originated_summary_first_put() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
@@ -21820,7 +21801,8 @@ fn test_advertised_version_override_reaches_peers() {
         let node = NodeLabel::node(name, 1);
         let mut sim = rt.block_on(async { SimNetwork::new(name, 1, 1, 7, 3, 10, 2, SEED).await });
         // The joiner records the gateway's version only from the
-        // version-carrying ack, which simulations leave off by default.
+        // version-carrying ack; pinned on so this does not depend on the
+        // simulation default.
         sim.enable_gateway_ack_version();
         sim.with_transport_quic("prefer");
         if let Some(version) = node_version {
@@ -25554,9 +25536,9 @@ fn test_quic_native_mixed_network_joins() {
     assert!(connected);
 }
 
-/// A simulation with the version-carrying connection ack (#5161) and no
-/// native helper decides connects natively and forms native connections, as
-/// production does; the same seed without the ack makes no native connect.
+/// A default simulation (the version-carrying connection ack, #5161, on, and
+/// no native helper) decides connects natively and forms native connections,
+/// as production does; the same seed without the ack makes no native connect.
 /// Pins the BEHAVIOUR of the native defaults, which the config-field pin
 /// `default_simulation_runs_the_release_native_connect_config` cannot. This
 /// one fails if the native floor rises above this binary's version (no native
@@ -25565,11 +25547,10 @@ fn test_quic_native_mixed_network_joins() {
 /// It does not cover `GATEWAY_NATIVE_JOIN_PERCENT` (gateways are unmarked) or
 /// `NATIVE_DIAL_READY` (pinning the percent forces dial readiness on).
 ///
-/// The ack is on in production and `SimNetwork` still pins it off by
-/// default: without it a joiner never learns its gateway's version, so no
-/// native offer leaves the first hop. Until that default changes,
-/// simulations that do not call `enable_gateway_ack_version` connect over
-/// UDP whatever the native percents are; the second run pins that.
+/// The ack is on by default, as in production: without it a joiner never
+/// learns its gateway's version, so no native offer leaves the first hop. The
+/// first run uses the default; the second turns the ack off and pins that no
+/// native connect happens then.
 #[test_log::test]
 fn test_simulation_with_the_version_ack_connects_natively() {
     const SEED: u64 = 0x0059_6491_0001;
@@ -25578,8 +25559,8 @@ fn test_simulation_with_the_version_ack_connects_natively() {
         let rt = create_runtime();
         let (sim, trace) = rt.block_on(async {
             let mut sim = SimNetwork::new(name, 1, 6, 10, 3, 10, 3, SEED).await;
-            if ack {
-                sim.enable_gateway_ack_version();
+            if !ack {
+                sim.disable_gateway_ack_version();
             }
             let trace = sim.native_wire_trace();
             (sim, trace)
@@ -25593,7 +25574,7 @@ fn test_simulation_with_the_version_ack_connects_natively() {
     let with_ack = run("native-release-behaviour", true);
     assert!(
         with_ack.responses_native() > 0,
-        "with the version ack, native-variant responses go on the wire"
+        "by default (the version ack on), native-variant responses go on the wire"
     );
     let native_decisions = with_ack
         .decisions()
@@ -25602,18 +25583,18 @@ fn test_simulation_with_the_version_ack_connects_natively() {
         .count();
     assert!(
         native_decisions > 0,
-        "with the version ack, acceptors decide some connects natively"
+        "by default, acceptors decide some connects natively"
     );
     assert!(
         with_ack.native_established() > 0,
-        "with the version ack, a simulation forms native connections"
+        "by default, a simulation forms native connections"
     );
 
     let without_ack = run("native-release-behaviour-no-ack", false);
     assert_eq!(
         without_ack.responses_native(),
         0,
-        "without the version ack (the SimNetwork default), no native variant goes out"
+        "without the version ack, no native variant goes out"
     );
     assert_eq!(without_ack.native_established(), 0);
 }

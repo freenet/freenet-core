@@ -1512,9 +1512,8 @@ fn derive_peer_seed(master_seed: u64, peer_index: usize) -> u64 {
 
 /// The share of joins a default simulation decides native: this release's
 /// [`QUIC_NATIVE_PERCENT`](crate::operations::connect::native::QUIC_NATIVE_PERCENT),
-/// what production runs. A configuration value only: a default simulation
-/// makes no native connect until it turns on the version ack
-/// (`enable_gateway_ack_version`, #5161), which `SimNetwork` pins off;
+/// what production runs. With the version ack (#5161) on, as it is by
+/// default, a default simulation decides that share of its connects native;
 /// `test_simulation_with_the_version_ack_connects_natively` pins the
 /// behaviour.
 pub(crate) const SIM_NATIVE_CONNECT_PERCENT: u8 =
@@ -1751,17 +1750,13 @@ pub struct SimNetwork {
     /// Per-node version-carrying-ack version-floor override (#5161, see
     /// [`SimNetwork::enable_gateway_ack_version`]).
     ///
-    /// **Defaults to `Some(SIM_MIGRATION_DISABLED_FLOOR)` — OFF**, like the two
-    /// cascade gates and unlike `hash_first_summaries_floor_override`. The gate
-    /// is encoding-only where it fires, but the version it teaches is the INPUT
-    /// to every other `version_supports_*` gate, so enabling it network-wide
-    /// makes node->gateway links newly eligible for those features. Measured,
-    /// not assumed: defaulting it ON changed the outcome of unrelated sims.
-    ///
-    /// The cost of OFF, stated plainly: sims keep the pre-0.2.120 topology
-    /// asymmetry (a regular node never learns its gateway's version) even after
-    /// production stops having it. `enable_gateway_ack_version` is how a test
-    /// that cares opts in.
+    /// **Defaults to `None`, the production floor**, so a node learns its
+    /// gateway's version from the ack as production nodes do. The version it
+    /// teaches is the input to every other `version_supports_*` gate, and
+    /// native connects need it: with the ack off no pair connects natively,
+    /// so the default used to run a transport production does not.
+    /// [`SimNetwork::disable_gateway_ack_version`] turns it off for a test of
+    /// the pre-#5161 behaviour, with the reason at the call site.
     ack_version_floor_override: Option<(u8, u8, u16)>,
     /// Per-node override for the originator-target-list version floor (#5147).
     ///
@@ -2011,12 +2006,11 @@ impl SimNetwork {
             // version-gated wire change simulation coverage BEFORE the release
             // that lifts the crate version past its floor.
             hash_first_summaries_floor_override: Some(Self::SIM_MIGRATION_ENABLED_FLOOR),
-            // Fail-CLOSED by default, like the two cascade gates and unlike
-            // hash-first. This gate is encoding-only where it fires, but what
-            // it teaches — the remote's version — is the INPUT to every other
-            // `version_supports_*` gate, so switching it on network-wide is a
-            // cascade in effect. Opt in per sim via `enable_gateway_ack_version`.
-            ack_version_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
+            // The production floor, unlike the two cascade gates above:
+            // production nodes learn the gateway's version from its ack, and
+            // without it no pair connects natively, so a default simulation
+            // would test a transport production does not run.
+            ack_version_floor_override: None,
             // Fail-CLOSED by default, like the two behavioural gates above and
             // unlike hash-first (#5147). See the field's rustdoc.
             broadcast_target_list_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
@@ -3307,35 +3301,29 @@ impl SimNetwork {
         self
     }
 
-    /// Opt this simulation into the version-carrying connection ack (#5161) by
-    /// pinning the per-node floor to the always-passing
+    /// Turn the version-carrying connection ack (#5161) on by pinning the
+    /// per-node floor to the always-passing
     /// [`Self::SIM_MIGRATION_ENABLED_FLOOR`], so a joiner learns the version of
-    /// the gateway (or ack-racing peer) it connects to.
-    ///
-    /// Genuinely opt-in, unlike
-    /// [`enable_hash_first_summaries`](Self::enable_hash_first_summaries) which
-    /// only restates a default. The reasoning is the fail-closed criterion this
-    /// codebase already applies: hash-first is opt-OUT because it changes only
-    /// the ENCODING of an exchange every sim already runs. This gate looks like
-    /// that from the inside — it changes only how one ack is encoded — but its
-    /// EFFECT is a cascade, because the version it teaches is the input to
-    /// every other `version_supports_*` gate. Turning it on network-wide makes
-    /// node->gateway links newly eligible for summary-first PUT probes and
-    /// hash-first digests in whatever sims have those enabled, which is exactly
-    /// the "piles load onto unrelated simulations" shape that
-    /// `subscribe_hint_floor_override` and `summary_first_put_floor_override`
-    /// default OFF to avoid. Measured, not assumed: defaulting it ON changed
-    /// the outcome of several unrelated sims.
-    ///
-    /// Note this leaves the sim suite pinned OFF even after the production
-    /// floor is reached, so sims and production diverge on this from 0.2.120
-    /// onwards. That is the deliberate trade — the alternative is every sim
-    /// silently changing behaviour at a release — and the coverage it costs is
-    /// bought back by `test_joiner_records_gateway_version_through_sim_handshake`
-    /// plus the transport-level tests in `connection_handler`.
+    /// the gateway (or ack-racing peer) it connects to. The default (the
+    /// production floor) already passes it in this release; this pins it on
+    /// for a test that must not depend on the floor.
     #[allow(dead_code)]
     pub fn enable_gateway_ack_version(&mut self) -> &mut Self {
-        let floor = Some(Self::SIM_MIGRATION_ENABLED_FLOOR);
+        self.set_gateway_ack_version_floor(Some(Self::SIM_MIGRATION_ENABLED_FLOOR))
+    }
+
+    /// Turn the version-carrying connection ack (#5161) off by pinning the
+    /// per-node floor out of reach ([`Self::SIM_MIGRATION_DISABLED_FLOOR`]): a
+    /// regular node then never learns its gateway's version, as before #5161,
+    /// so no version-gated feature runs on that link and no pair connects
+    /// natively. For a test of that behaviour only, with the reason at the
+    /// call site.
+    #[allow(dead_code)]
+    pub fn disable_gateway_ack_version(&mut self) -> &mut Self {
+        self.set_gateway_ack_version_floor(Some(Self::SIM_MIGRATION_DISABLED_FLOOR))
+    }
+
+    fn set_gateway_ack_version_floor(&mut self, floor: Option<(u8, u8, u16)>) -> &mut Self {
         self.ack_version_floor_override = floor;
         for (builder, _) in self.gateways.iter_mut() {
             builder.config.ack_version_floor_override = floor;
@@ -3431,10 +3419,10 @@ impl SimNetwork {
     /// simulation — one peer at the floor, one below — is constructible by
     /// setting the two builders differently rather than using this helper,
     /// which sets every node uniformly. No such test exists yet; the mixed
-    /// case that IS covered today is incidental rather than constructed: unless
-    /// a sim calls [`enable_gateway_ack_version`](Self::enable_gateway_ack_version),
+    /// case that IS covered today is incidental rather than constructed: when
+    /// a sim calls [`disable_gateway_ack_version`](Self::disable_gateway_ack_version),
     /// a regular node never learns its gateway's version, so every gateway link
-    /// already runs digests one way and full bytes the other.
+    /// runs digests one way and full bytes the other.
     #[allow(dead_code)]
     pub fn disable_hash_first_summaries(&mut self) -> &mut Self {
         let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
