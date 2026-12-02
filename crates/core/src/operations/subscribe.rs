@@ -186,10 +186,11 @@ pub(super) async fn wait_for_inflight_put_for_relay(
     }
 
     // If a PUT completed during poll 1 (`put_done` is `None`), check storage
-    // once without allocating a `contract_waiters` entry. If still missing,
-    // re-check `subscribe_inflight_put_done` in case a replacement PUT started
-    // during poll 2 (e.g. code-hash `NeedCode` fallback to full `Request`).
+    // once without allocating a `contract_waiters` entry. Track
+    // `contract_store_seq` across poll 2 too, so a replacement PUT that both
+    // starts and commits strictly during poll 2 is still caught.
     if put_done.is_none() {
+        let poll2_seq_before = op_manager.contract_store_seq();
         match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
             LocalContractWait::Missing => {}
             other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
@@ -197,28 +198,31 @@ pub(super) async fn wait_for_inflight_put_for_relay(
             }
         }
         put_done = op_manager.subscribe_inflight_put_done(&instance_id);
+        if put_done.is_none() && op_manager.contract_store_seq() != poll2_seq_before {
+            return has_contract_for_relay(op_manager, instance_id, originator_loopback).await;
+        }
     }
 
     let Some(mut done_rx) = put_done else {
         return Ok(LocalContractWait::Missing);
     };
 
-    // Single shared deadline across any sequential replacement PUTs (e.g.
-    // `RequestCodeHash -> NeedCode -> Request`), bounding total wait to
-    // `timeout_ms` even if multiple PUT generations turn over.
+    // Single shared deadline and single `contract_waiters` registration across
+    // any sequential replacement PUTs (e.g. `RequestCodeHash -> NeedCode ->
+    // Request`), bounding total wait to `timeout_ms` without duplicate storage
+    // polls or orphaned `oneshot::Sender` entries on generation turnover.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        let notifier = op_manager.wait_for_contract(instance_id);
-
-        match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
-            LocalContractWait::Missing => {}
-            other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
-                return Ok(other);
-            }
+    let mut notifier = op_manager.wait_for_contract(instance_id);
+    match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+        LocalContractWait::Missing => {}
+        other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+            return Ok(other);
         }
+    }
 
+    loop {
         let woke_by_done = crate::deterministic_select! {
-            _ = notifier => false,
+            _ = &mut notifier => false,
             _ = done_rx.changed() => true,
             _ = tokio::time::sleep_until(deadline) => false,
         };
@@ -230,6 +234,7 @@ pub(super) async fn wait_for_inflight_put_for_relay(
         // The previous in-flight PUT generation finished. Check whether it
         // stored the contract, and if not, whether a replacement PUT is now in
         // flight within the remaining timeout budget.
+        let post_done_seq_before = op_manager.contract_store_seq();
         match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
             LocalContractWait::Missing => {}
             other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
@@ -245,7 +250,13 @@ pub(super) async fn wait_for_inflight_put_for_relay(
             Some(next_rx) => {
                 done_rx = next_rx;
             }
-            None => return Ok(LocalContractWait::Missing),
+            None => {
+                if op_manager.contract_store_seq() != post_done_seq_before {
+                    return has_contract_for_relay(op_manager, instance_id, originator_loopback)
+                        .await;
+                }
+                return Ok(LocalContractWait::Missing);
+            }
         }
     }
 }

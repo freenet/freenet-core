@@ -7588,6 +7588,11 @@ mod relay_subscribe_admission_tests {
             "relay subscribe with no in-flight PUT must forward immediately without sleeping \
              CONTRACT_WAIT_TIMEOUT_MS (2 s)"
         );
+        assert_eq!(
+            op_manager.contract_waiters_count(),
+            0,
+            "fast path without an in-flight PUT must not allocate a contract_waiters entry"
+        );
     }
 
     /// Regression test for #6513: when a PUT for `instance_id` IS in flight,
@@ -8260,6 +8265,74 @@ mod relay_subscribe_admission_tests {
         drop(gen2_guard);
     }
 
+    /// Regression test for #6513: sequential replacement PUTs must share a
+    /// SINGLE `CONTRACT_WAIT_TIMEOUT_MS` (2 s) deadline rather than resetting
+    /// the budget on each generation turnover. Gen 1 holds for 1500 ms and
+    /// drops; gen 2 immediately takes over and stays held; subscribe must time
+    /// out and forward by 2100 ms total (600 ms into gen 2), proving the
+    /// deadline did NOT reset to 1500 + 2000 = 3500 ms.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_replacement_put_shares_single_deadline() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-replacement-single-deadline", 3).await;
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let instance_id = ContractInstanceId::new([0xa9; 32]);
+        let gen1_guard = op_manager.track_inflight_put(instance_id);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        // Burn 1500 ms of the 2000 ms budget on gen 1, then replace with gen 2.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(
+            forwarded.lock().is_empty(),
+            "must still be waiting on gen 1 at 1500 ms"
+        );
+        drop(gen1_guard);
+        let _gen2_guard = op_manager.track_inflight_put(instance_id);
+
+        // At 1800 ms total (300 ms into gen 2), remaining budget is ~200 ms.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            forwarded.lock().is_empty(),
+            "must still be waiting on gen 2 at 1800 ms total (< 2000 ms)"
+        );
+
+        // At 2100 ms total (600 ms into gen 2), the shared 2000 ms deadline has
+        // elapsed even though gen 2 is still held.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !forwarded.lock().is_empty(),
+            "subscribe must time out and forward at 2100 ms total rather than resetting the 2 s \
+             deadline when gen 2 replaced gen 1"
+        );
+    }
+
     /// Boundary test for #6513: with two concurrent PUT guards, dropping the
     /// first keeps waiting, and dropping the second without storing wakes the
     /// waiting subscribe promptly and forwards downstream.
@@ -8439,7 +8512,7 @@ mod relay_subscribe_admission_tests {
             kp.public().clone(),
             false,
         ));
-        std::mem::forget((notifications_receiver, wait_for_event, result_router_rx));
+        let _keep_alive = (notifications_receiver, wait_for_event, result_router_rx);
 
         let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = sent.clone();
@@ -8513,6 +8586,11 @@ mod relay_subscribe_admission_tests {
             }),
             "poll 2 must fulfill locally: {:?}",
             *msgs
+        );
+        assert_eq!(
+            op_manager.contract_waiters_count(),
+            0,
+            "poll 1 race catch-up must not allocate a contract_waiters entry"
         );
     }
 
@@ -8650,7 +8728,7 @@ mod relay_subscribe_admission_tests {
             kp.public().clone(),
             false,
         ));
-        std::mem::forget((notifications_receiver, wait_for_event, result_router_rx));
+        let _keep_alive = (notifications_receiver, wait_for_event, result_router_rx);
 
         let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = forwarded.clone();

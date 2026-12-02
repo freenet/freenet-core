@@ -2372,6 +2372,9 @@ where
         let contract = match reconstruct_and_verify_container(&key, params, code) {
             Ok(c) => c,
             Err(reason) => {
+                // Release the in-flight PUT marker before awaiting the network
+                // send so waiting subscribes do not stall while sending the error.
+                guard.release_inflight_put();
                 tracing::warn!(
                     tx = %incoming_tx,
                     %key,
