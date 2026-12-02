@@ -1543,28 +1543,40 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// SHA256 checksums parsed from SHA256SUMS.txt
-struct Checksums {
-    entries: std::collections::HashMap<String, String>,
+/// SHA256 checksums parsed from SHA256SUMS.txt.
+///
+/// Accepts standard `sha256sum` lines (`<64-hex>  <filename>` or binary-mode
+/// `<64-hex> *<filename>`), normalizes uppercase hex and an optional leading
+/// UTF-8 BOM, ignores malformed lines, and marks duplicate entries for the
+/// same filename as ambiguous (`None`) so `required_checksum` fails closed.
+pub(super) struct Checksums {
+    entries: std::collections::HashMap<String, Option<String>>,
 }
 
 impl Checksums {
-    fn parse(content: &str) -> Self {
+    pub(super) fn parse(content: &str) -> Self {
         let mut entries = std::collections::HashMap::new();
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         for line in content.lines() {
-            // Format: "hash  filename" or "hash filename"
+            // Format: "<64-hex>  <filename>" or "<64-hex> *<filename>"
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let hash = parts[0].to_string();
-                let filename = parts[1].to_string();
-                entries.insert(filename, hash);
+            if parts.len() == 2
+                && parts[0].len() == 64
+                && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                let hash = parts[0].to_ascii_lowercase();
+                let filename = parts[1].strip_prefix('*').unwrap_or(parts[1]).to_string();
+                entries
+                    .entry(filename)
+                    .and_modify(|slot: &mut Option<String>| *slot = None)
+                    .or_insert_with(|| Some(hash));
             }
         }
         Self { entries }
     }
 
-    fn get(&self, filename: &str) -> Option<&str> {
-        self.entries.get(filename).map(|s| s.as_str())
+    pub(super) fn get(&self, filename: &str) -> Option<&str> {
+        self.entries.get(filename).and_then(|s| s.as_deref())
     }
 }
 
@@ -1869,7 +1881,7 @@ fn validate_release_tag(release: &Release, requested_tag: &str) -> Result<()> {
 /// updater by streaming an unbounded body in place of a tiny manifest /
 /// signature. Exceeding the cap is treated as a (retryable) download failure,
 /// never a lockout.
-async fn download_bytes(url: &str) -> Result<Vec<u8>> {
+pub(super) async fn download_bytes(url: &str) -> Result<Vec<u8>> {
     download_optional_bytes(url)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Download failed: {}", reqwest::StatusCode::NOT_FOUND))
@@ -1880,7 +1892,7 @@ async fn download_bytes(url: &str) -> Result<Vec<u8>> {
 /// list (#5790) so a release-propagation 404 yields a transient retryable
 /// refusal from `verify_release_manifest_signature` rather than a permanent
 /// version gate.
-async fn download_optional_bytes(url: &str) -> Result<Option<Vec<u8>>> {
+pub(super) async fn download_optional_bytes(url: &str) -> Result<Option<Vec<u8>>> {
     download_optional_bytes_within(url, MANIFEST_DOWNLOAD_TIMEOUT).await
 }
 
@@ -1969,12 +1981,20 @@ tokio::task_local! {
     static TEST_RELEASE_PUBKEY: [u8; 32];
 }
 
+#[cfg(test)]
+pub(super) async fn with_test_release_pubkey<F: std::future::Future>(
+    pubkey: [u8; 32],
+    fut: F,
+) -> F::Output {
+    TEST_RELEASE_PUBKEY.scope(pubkey, fut).await
+}
+
 /// Authenticate the raw bytes of `SHA256SUMS.txt` against the baked-in
 /// [`FREENET_RELEASE_PUBKEY`], applying [`REQUIRE_RELEASE_SIGNATURE`].
 /// Thin wrapper over [`verify_manifest_signature_with`] so the policy core
 /// (pubkey + require flag injectable) is unit-testable without the real
 /// signing key and on every target OS.
-fn verify_release_manifest_signature(
+pub(super) fn verify_release_manifest_signature(
     manifest_bytes: &[u8],
     signature: Option<&[u8]>,
     quiet: bool,
@@ -2090,7 +2110,10 @@ fn verify_manifest_signature_with(
 ///
 /// Pure (no I/O) so the fail-closed contract is unit-testable on every CI
 /// runner regardless of target OS.
-fn required_checksum<'a>(checksums: Option<&'a Checksums>, asset_name: &str) -> Result<&'a str> {
+pub(super) fn required_checksum<'a>(
+    checksums: Option<&'a Checksums>,
+    asset_name: &str,
+) -> Result<&'a str> {
     checksums.and_then(|c| c.get(asset_name)).ok_or_else(|| {
         anyhow::anyhow!(
             "No SHA256 checksum available for {asset_name}; refusing to install an \
@@ -2100,7 +2123,7 @@ fn required_checksum<'a>(checksums: Option<&'a Checksums>, asset_name: &str) -> 
     })
 }
 
-fn verify_checksum(file_path: &Path, expected_hash: &str) -> Result<()> {
+pub(super) fn verify_checksum(file_path: &Path, expected_hash: &str) -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
@@ -2200,6 +2223,15 @@ pub(super) async fn download_file(
     let result = download_file_counted(url, dest, quiet, meter, MAX_ARCHIVE_BYTES).await;
     meter.flush();
     result
+}
+
+/// Download a release archive up to `max_bytes` using the updater's hardened
+/// HTTP client (OS root certificates, redirect policy, stall timeout, and
+/// streaming byte cap) without charging a node's daily auto-update meter.
+#[cfg(any(target_os = "windows", test))]
+pub(super) async fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<()> {
+    let meter = staged::ByteMeter::new(u64::MAX);
+    download_file_counted(url, dest, true, &meter, max_bytes).await
 }
 
 async fn download_file_counted(
@@ -5466,6 +5498,48 @@ done
             err.to_string().contains("refusing to install"),
             "error must state the install was refused, got: {err}"
         );
+    }
+
+    #[test]
+    fn required_checksum_duplicate_entry_is_fail_closed() {
+        let manifest = Checksums::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  fdev-x86_64-pc-windows-msvc.zip\n\
+             bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  fdev-x86_64-pc-windows-msvc.zip\n",
+        );
+        let err = required_checksum(Some(&manifest), "fdev-x86_64-pc-windows-msvc.zip")
+            .expect_err("duplicate entries for the same asset must fail closed");
+        assert!(
+            err.to_string().contains("refusing to install"),
+            "error must state the install was refused, got: {err}"
+        );
+
+        // Plain filename and binary-mode `*filename` refer to the same asset
+        // and must also collide as ambiguous.
+        let mixed_dup = Checksums::parse(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  fdev-x86_64-pc-windows-msvc.zip\n\
+             bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *fdev-x86_64-pc-windows-msvc.zip\n",
+        );
+        required_checksum(Some(&mixed_dup), "fdev-x86_64-pc-windows-msvc.zip")
+            .expect_err("mixed text/binary duplicate entries must fail closed");
+    }
+
+    #[test]
+    fn checksums_parse_normalizes_bom_case_and_binary_prefix_and_rejects_malformed_lines() {
+        let hash_upper = "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF";
+        let hash_lower = hash_upper.to_ascii_lowercase();
+        let manifest = Checksums::parse(&format!(
+            "\u{feff}{hash_upper} *fdev-x86_64-pc-windows-msvc.zip\r\n\
+             not-a-valid-hex-hash  short.zip\r\n\
+             {hash_lower}  extra.zip trailing_garbage\r\n"
+        ));
+        assert_eq!(
+            required_checksum(Some(&manifest), "fdev-x86_64-pc-windows-msvc.zip").unwrap(),
+            hash_lower
+        );
+        required_checksum(Some(&manifest), "short.zip")
+            .expect_err("non-64-hex hash must be ignored");
+        required_checksum(Some(&manifest), "extra.zip")
+            .expect_err("line with trailing tokens must be ignored");
     }
 
     #[test]
