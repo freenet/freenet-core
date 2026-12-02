@@ -1656,28 +1656,62 @@ where
             // joiner-side legacy state machine.
             if let connect::ConnectMsg::Request { id, payload } = op {
                 if let Some(upstream_addr) = source_addr {
-                    if !op_manager.active_relay_connect_txs.contains(id) {
-                        if let Err(err) = connect::op_ctx_task::start_relay_connect(
-                            op_manager.clone(),
-                            *id,
-                            payload.clone(),
-                            upstream_addr,
-                        )
-                        .await
-                        {
-                            tracing::error!(
+                    match op_manager.active_relay_connect_txs.get(id).map(|v| *v) {
+                        None => {
+                            if let Err(err) = connect::op_ctx_task::start_relay_connect(
+                                op_manager.clone(),
+                                *id,
+                                payload.clone(),
+                                upstream_addr,
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    tx = %id,
+                                    %upstream_addr,
+                                    error = %err,
+                                    "CONNECT relay dispatch: start_relay_connect failed"
+                                );
+                            }
+                        }
+                        Some(active_upstream) if active_upstream == upstream_addr => {
+                            tracing::debug!(
                                 tx = %id,
                                 %upstream_addr,
-                                error = %err,
-                                "CONNECT relay dispatch: start_relay_connect failed"
+                                "CONNECT: duplicate Request from same upstream, relay driver already running"
                             );
                         }
-                    } else {
-                        tracing::debug!(
-                            tx = %id,
-                            %upstream_addr,
-                            "CONNECT: duplicate Request, relay driver already running"
-                        );
+                        Some(_active_upstream) => {
+                            // Distinct upstream (DFS sibling branch or active cycle):
+                            // the running driver serves `active_upstream` and will
+                            // never reply to `upstream_addr`, so reject immediately
+                            // instead of stalling the sibling until OPERATION_TTL (#6512).
+                            tracing::debug!(
+                                tx = %id,
+                                %upstream_addr,
+                                "CONNECT: Request from distinct upstream while relay driver active, rejecting"
+                            );
+                            let mut ctx = op_manager.op_ctx(*id);
+                            if let Err(err) = ctx
+                                .send_fire_and_forget(
+                                    upstream_addr,
+                                    NetMessage::V1(NetMessageV1::Connect(
+                                        connect::ConnectMsg::Rejected {
+                                            id: *id,
+                                            desired_location: payload.desired_location,
+                                        },
+                                    )),
+                                )
+                                .await
+                            {
+                                tracing::debug!(
+                                    tx = %id,
+                                    %upstream_addr,
+                                    error = %err,
+                                    "CONNECT: failed to send Rejected to distinct upstream"
+                                );
+                            }
+                        }
                     }
                 } else {
                     tracing::debug!(
@@ -12238,24 +12272,38 @@ mod tests {
             );
         }
 
-        /// Relay dispatch must also check `!active_relay_connect_txs.contains(id)`
-        /// to avoid re-spawning a driver while a previous one is still running
-        /// (e.g. duplicate Request retransmission while the driver is mid-
-        /// handle_request).
+        /// Relay dispatch must check `active_relay_connect_txs` before
+        /// spawning a driver: same-upstream retransmits drop silently while
+        /// distinct-upstream sibling branches receive an immediate `Rejected`
+        /// instead of stalling until `OPERATION_TTL` (#6512).
         #[test]
         fn connect_relay_dispatch_guarded_by_active_relay_set() {
             let window = connect_branch_window();
             let dispatch_pos = window
                 .find("start_relay_connect(")
                 .expect("start_relay_connect not found in Connect branch");
+            let strip_comments = |s: &str| -> String {
+                s.lines()
+                    .map(|line| line.split("//").next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             let gate_start = dispatch_pos.saturating_sub(500);
-            let gate_window = &window[gate_start..dispatch_pos];
+            let gate_window = strip_comments(&window[gate_start..dispatch_pos]);
             assert!(
                 gate_window.contains("active_relay_connect_txs"),
                 "CONNECT relay dispatch is not guarded by \
-                 active_relay_connect_txs.contains(id). Without it, a \
+                 active_relay_connect_txs.get(id). Without it, a \
                  duplicate Request retransmission could spawn a second \
-                 driver before the first inserts into the dedup set."
+                 driver before the first inserts into the dedup map."
+            );
+            // Slice AFTER `start_relay_connect(` so the reply bypass above
+            // cannot vacuously satisfy this assertion (#6512).
+            let dispatch_tail = strip_comments(&window[dispatch_pos..]);
+            assert!(
+                dispatch_tail.contains("ConnectMsg::Rejected"),
+                "CONNECT relay dispatch must send ConnectMsg::Rejected to \
+                 distinct-upstream siblings when a driver is already active (#6512)"
             );
         }
     }
