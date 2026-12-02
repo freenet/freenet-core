@@ -20,6 +20,7 @@ async fn acceptor_yields_the_joiners_connection_and_survives_cancellation() -> a
     let mut handler = InboundConnectionHandler {
         new_connection_notifier: gw_inbound,
         native_joins: None,
+        native_first: false,
     };
     let acceptor: &mut dyn InboundAcceptor = &mut handler;
 
@@ -57,6 +58,7 @@ async fn acceptor_yields_none_once_the_transport_stops() {
     let mut handler = InboundConnectionHandler {
         new_connection_notifier: receiver,
         native_joins: None,
+        native_first: false,
     };
     let acceptor: &mut dyn InboundAcceptor = &mut handler;
     assert!(acceptor.next_connection().await.is_none());
@@ -88,6 +90,7 @@ async fn acceptor_keeps_a_connection_that_arrives_while_a_dropped_call_waited() 
     let mut handler = InboundConnectionHandler {
         new_connection_notifier: rx,
         native_joins: None,
+        native_first: false,
     };
     let acceptor: &mut dyn InboundAcceptor = &mut handler;
     let mut waiting = acceptor.next_connection();

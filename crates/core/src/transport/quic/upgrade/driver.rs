@@ -222,13 +222,12 @@ async fn run_gateway_joins(
     let mut running = FuturesUnordered::new();
     let mut open = true;
     loop {
-        // Biased (an unbiased select takes its first arm from tokio's runtime RNG, which a simulation does not seed, so one seed took different paths). A finished
-        // join first: ready at most once per running join, so it cannot keep
-        // the queue from being read, and it frees a slot and records the
-        // outcome before the next admission. The queue is read whenever no
-        // join has just finished, up to `GATEWAY_JOINS_MAX` at once.
-        // Cancellation: `queue.recv` is cancel-safe and `running` is polled
-        // in place.
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). A finished join first:
+        // ready at most once per running join, so it cannot keep the queue from being read, and it
+        // frees a slot and records the outcome before the next admission. The queue is read
+        // whenever no join has just finished, up to `GATEWAY_JOINS_MAX` at once. Cancellation:
+        // `queue.recv` is cancel-safe and `running` is polled in place.
         tokio::select! {
             biased;
             Some(ended) = running.next(), if !running.is_empty() => {

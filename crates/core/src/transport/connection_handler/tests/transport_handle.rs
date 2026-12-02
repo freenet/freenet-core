@@ -56,6 +56,7 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
     let inbound = InboundConnectionHandler {
         new_connection_notifier: inbound_rx,
         native_joins: None,
+        native_first: false,
     };
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let listen_task = tokio::spawn(async move {

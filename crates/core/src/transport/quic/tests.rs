@@ -7746,8 +7746,10 @@ fn a_gateway_admits_a_native_join_over_an_existing_upgrade_or_outbound_permit_bu
     })
 }
 
-/// The source of every non-test file under `transport/quic`, with its path
-/// relative to that directory.
+/// The sources the select scan reads: every non-test file under
+/// `transport/quic`, plus the module root `quic.rs` and
+/// `connection_handler.rs` (the native join hand-off), with their paths
+/// relative to `src/transport`.
 fn quic_sources() -> Vec<(String, String)> {
     fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -7762,87 +7764,176 @@ fn quic_sources() -> Vec<(String, String)> {
                     walk(&path, root, out);
                 }
             } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
-                let source = std::fs::read_to_string(&path).expect("a readable source file");
-                let rel = path
-                    .strip_prefix(root)
-                    .expect("under the root")
-                    .display()
-                    .to_string();
-                out.push((rel, source));
+                push(&path, root, out);
             }
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/transport/quic");
+    fn push(path: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let source = std::fs::read_to_string(path).expect("a readable source file");
+        let rel = path
+            .strip_prefix(root)
+            .expect("under the root")
+            .display()
+            .to_string();
+        out.push((rel, source));
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/transport");
     let mut out = Vec::new();
-    walk(&root, &root, &mut out);
+    walk(&root.join("quic"), &root, &mut out);
+    push(&root.join("quic.rs"), &root, &mut out);
+    push(&root.join("connection_handler.rs"), &root, &mut out);
     out
 }
 
-/// The `tokio::select!` sites in `source` (before its inline test module)
-/// whose next non-blank line is not `biased;`, as `file:line`.
-fn unbiased_selects(file: &str, source: &str) -> (usize, Vec<String>) {
-    let lines: Vec<&str> = source.lines().collect();
-    let end = lines
-        .windows(2)
-        .position(|w| w[0].trim() == "#[cfg(test)]" && w[1].trim_start().starts_with("mod tests"))
-        .unwrap_or(lines.len());
-    let mut sites = 0;
-    let mut unbiased = Vec::new();
-    for (i, line) in lines[..end].iter().enumerate() {
-        let code = line.split("//").next().unwrap_or("");
-        if !code.contains("tokio::select!") {
-            continue;
-        }
-        sites += 1;
-        let next = lines[i + 1..]
-            .iter()
-            .map(|l| l.trim())
-            .find(|l| !l.is_empty() && !l.starts_with("//"));
-        if next != Some("biased;") {
-            unbiased.push(format!("{file}:{}", i + 1));
-        }
-    }
-    (sites, unbiased)
+/// Whether `line` is an attribute that gates the next item on tests
+/// (`#[cfg(test)]`, `#[cfg(any(test, ...))]`, `#[cfg(all(test, ...))]`).
+fn gates_on_test(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("#[cfg(test)]")
+        || line.starts_with("#[cfg(any(test")
+        || line.starts_with("#[cfg(all(test")
 }
 
-/// Every `tokio::select!` in the QUIC transport's non-test code is `biased;`.
-/// An unbiased one picks its first arm from tokio's runtime RNG, which a
-/// simulation does not seed (turmoil seeds it only under `tokio_unstable`), so
-/// one seed then takes different paths from run to run: five such selects on
-/// the inbound path made `test_same_seed_same_trace_in_one_process_past_four_minutes`
-/// diverge in about one run in seven once peers connected natively. A biased
-/// select states its arm order, and why no arm starves, at the site.
+/// The select sites in the non-test code of `source`, and those not allowed,
+/// as `file:line`: a `tokio::select!` whose next non-blank line is not
+/// `biased;`, and any other `select!` but `crate::deterministic_select!`
+/// (a bare `select!` after `use tokio::select`, or `futures::select!`, which
+/// is random by default), reported as unknown. Test-gated items are skipped
+/// whole, inline modules and functions alike, by brace depth; an out-of-line
+/// `mod tests;` skips only itself, so the code after it is still read.
+/// Limits: the brace count ignores braces in strings and char literals, and
+/// a select written through another macro is not seen.
+fn unbiased_selects(file: &str, source: &str) -> (usize, Vec<String>) {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut sites = 0;
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if gates_on_test(lines[i]) {
+            // Skip further attributes, then the item itself.
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().starts_with("#[") {
+                j += 1;
+            }
+            let mut depth = 0i64;
+            let mut opened = false;
+            while j < lines.len() {
+                let code = lines[j].split("//").next().unwrap_or("");
+                for c in code.chars() {
+                    match c {
+                        '{' => {
+                            depth += 1;
+                            opened = true;
+                        }
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                j += 1;
+                if (opened && depth <= 0) || (!opened && code.trim_end().ends_with(';')) {
+                    break;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let code = lines[i].split("//").next().unwrap_or("");
+        if code.contains("select!") && !code.contains("deterministic_select!") {
+            sites += 1;
+            if code.contains("tokio::select!") {
+                let next = lines[i + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty() && !l.starts_with("//"));
+                if next != Some("biased;") {
+                    found.push(format!("{file}:{}", i + 1));
+                }
+            } else {
+                found.push(format!("{file}:{} (unknown select)", i + 1));
+            }
+        }
+        i += 1;
+    }
+    (sites, found)
+}
+
+/// Every `tokio::select!` in the QUIC transport's non-test code, and in
+/// `quic.rs` and `connection_handler.rs`, is `biased;`, and no other
+/// non-deterministic select appears there. An unbiased one picks its first
+/// arm from tokio's runtime RNG, which a simulation does not seed (turmoil
+/// seeds it only under `tokio_unstable`), so one seed then takes different
+/// paths from run to run: five such selects on the inbound path made
+/// `test_same_seed_same_trace_in_one_process_past_four_minutes` diverge in
+/// about one run in seven once peers connected natively. A biased select
+/// states its arm order, and why no arm starves, at the site. See
+/// [`unbiased_selects`] for what the scan does not see.
 #[test]
 fn every_quic_select_is_biased() {
     let sources = quic_sources();
-    assert!(
-        sources.iter().any(|(file, _)| file == "path/inbound.rs"),
-        "the walk found the QUIC sources ({} files)",
-        sources.len()
-    );
-    let mut sites = 0;
-    let mut unbiased = Vec::new();
-    for (file, source) in &sources {
-        let (n, found) = unbiased_selects(file, source);
-        sites += n;
-        unbiased.extend(found);
+    for expected in ["quic/path/inbound.rs", "quic.rs", "connection_handler.rs"] {
+        assert!(
+            sources.iter().any(|(file, _)| file == expected),
+            "the walk found {expected} ({} files)",
+            sources.len()
+        );
     }
-    assert!(sites >= 10, "the scan saw the selects ({sites})");
+    let mut sites = 0;
+    let mut found = Vec::new();
+    for (file, source) in &sources {
+        let (n, unbiased) = unbiased_selects(file, source);
+        sites += n;
+        found.extend(unbiased);
+    }
+    assert!(sites >= 15, "the scan saw the selects ({sites})");
     assert_eq!(
-        unbiased,
+        found,
         Vec::<String>::new(),
-        "a `tokio::select!` in transport/quic must be `biased;` with its arm \
-         order and starvation argument stated (see path/inbound.rs `receive`)"
+        "a `tokio::select!` in the QUIC transport must be `biased;` with its \
+         arm order and starvation argument stated (see path/inbound.rs `receive`)"
     );
 }
 
-/// The scan reports an unbiased select and accepts a biased one, so
-/// `every_quic_select_is_biased` cannot pass by not looking.
+/// The scan reports an unbiased select and an unknown one, accepts a biased
+/// one and `deterministic_select!`, skips test-gated items whole (inline
+/// modules, `cfg(any(test, ...))` items), and keeps reading after an
+/// out-of-line `mod tests;`, so `every_quic_select_is_biased` cannot pass by
+/// not looking.
 #[test]
 fn the_select_scan_tells_biased_from_unbiased() {
-    let source = "fn a() {\n    tokio::select! {\n        biased;\n        _ = x => {}\n    }\n    tokio::select! {\n        _ = y => {}\n    }\n    // tokio::select! in a comment\n}\n#[cfg(test)]\nmod tests {\n    fn t() { tokio::select! { _ = z => {} } }\n}\n";
+    let source = "\
+fn a() {
+    tokio::select! {
+        biased;
+        _ = x => {}
+    }
+    crate::deterministic_select! { _ = w => {} }
+}
+#[cfg(test)]
+mod tests;
+fn b() {
+    tokio::select! {
+        _ = y => {}
+    }
+    futures::select! { _ = v => {} }
+    // tokio::select! in a comment
+}
+#[cfg(any(test, feature = \"bench\"))]
+pub mod mock {
+    fn m() { tokio::select! { _ = z => {} } }
+}
+#[cfg(test)]
+mod tests {
+    fn t() { tokio::select! { _ = z => {} } }
+}
+";
     assert_eq!(
         unbiased_selects("f.rs", source),
-        (2, vec!["f.rs:6".to_string()])
+        (
+            3,
+            vec![
+                "f.rs:11".to_string(),
+                "f.rs:14 (unknown select)".to_string()
+            ]
+        )
     );
 }
