@@ -4903,7 +4903,16 @@ async fn settled_ring_views(
 }
 
 /// Whether a PUT published by `publisher` for a key at `key` could reach
-/// `probe`, over every route PUT relay routing allows on the ring in `views`.
+/// `probe`, over every route PUT RELAY routing allows on the ring in `views`,
+/// given the publisher's first hop below. The first hop is an ASSUMPTION, not
+/// an over-approximation: with few routing events the router may try an
+/// untried farther peer first, and modelling every first hop would reject every
+/// key (a fully meshed publisher can send straight to the probe). The caller's
+/// post-PUT presence check is what catches a violated assumption.
+///
+/// It also relies on the replication forward being skipped, which happens only
+/// for streaming-size payloads; the caller `ensure!`s the payload is above the
+/// streaming threshold.
 ///
 /// The model, per hop, mirrors `put_routing_should_terminate` in
 /// `crates/core/src/operations/put/op_ctx_task.rs`:
@@ -4915,6 +4924,7 @@ async fn settled_ring_views(
 ///   forwards only to a peer strictly closer than itself; otherwise it stops.
 /// - An unguarded relay may forward to ANY ring peer the PUT has not visited.
 ///   The upstream-not-in-my-ring case is the one that defeated the old model.
+/// - A relay with an empty ring forwards to the gateway (bootstrap fallback).
 ///
 /// Distances use [`RING_DISTANCE_MARGIN`] in the direction that admits more
 /// routes, so a rounding difference can only make the model more pessimistic.
@@ -4949,6 +4959,7 @@ fn put_may_reach(
         .collect();
     let publisher = index_of_name(publisher);
     let probe = index_of_name(probe);
+    let gateway = index_of_name("gateway");
 
     let Some(first) = peers[publisher].iter().copied().min_by(|a, b| {
         dist[*a]
@@ -4971,7 +4982,14 @@ fn put_may_reach(
         }
         let guarded =
             peers[here].contains(&upstream) && dist[here] + RING_DISTANCE_MARGIN < dist[upstream];
-        for &next in &peers[here] {
+        // A relay with an empty ring forwards to its configured gateway instead
+        // (the bootstrap fallback in the PUT drivers), unguarded.
+        let successors: &[usize] = if peers[here].is_empty() {
+            std::slice::from_ref(&gateway)
+        } else {
+            &peers[here]
+        };
+        for &next in successors {
             if visited & (1u64 << next) != 0 {
                 continue;
             }
