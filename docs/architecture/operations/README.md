@@ -232,6 +232,7 @@ Joiner ← Gateway ← Relay ← ConnectResponse
 **Acceptance criteria:**
 1. Can forward to closer peer? → Forward (a relay within 0.05 of the target may also accept probabilistically)
 2. At terminus but `should_accept` declines → route uphill (bounded by `uphill_budget`)
+3. A relay with a public address forwards and routes uphill only to neighbours in the joiner's address scope (public or non-global, as it sees them), and refuses a joiner whose private address another relay filled in (#6378). Under hairpin NAT a relay sees a peer behind its own router at a LAN address that only it can reach.
 
 `should_accept`:
 1. At max_connections → Reject (except nearest-neighbor lattice edges)
