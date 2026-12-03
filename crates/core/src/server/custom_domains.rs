@@ -1031,7 +1031,7 @@ impl Lane {
     fn new(permits: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(permits)),
-            inflight: dashmap::DashMap::new(),
+            inflight: crate::util::compact_dashmap(),
         }
     }
 }

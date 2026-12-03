@@ -64,6 +64,18 @@ mod tests {
     /// instances under `simulation_tests` without depending on `available_parallelism()`.
     #[test]
     fn compact_decision_dashmaps_iterate_deterministically() {
+        let build_default_compact = || {
+            let map: super::DecisionDashMap<u64, ()> = crate::util::compact_decision_dashmap();
+            for key in 0..64u64 {
+                map.insert(key.wrapping_mul(0x9E37_79B9_7F4A_7C15), ());
+            }
+            map.iter().map(|entry| *entry.key()).collect::<Vec<_>>()
+        };
+        let first_compact = build_default_compact();
+        for _ in 0..8 {
+            assert_eq!(build_default_compact(), first_compact);
+        }
+
         for shards in [
             crate::util::COMPACT_DASHMAP_SHARDS,
             crate::util::HOT_DASHMAP_SHARDS,
