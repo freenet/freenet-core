@@ -215,6 +215,13 @@ flowchart TD
     style Accept fill:#d4edda,stroke:#28a745
 ```
 
+A relay with a public address also applies an address-scope rule (#6378): it routes only to
+neighbours in the joiner's address scope (public, or non-global, as it sees them), and
+refuses outright a private joiner address that a relay across the internet filled in
+(`JoinerOutOfScope`). A hairpin-NAT joiner that has no in-scope hop therefore ends at that
+relay: it is accepted there if `should_accept` allows, otherwise rejected, and the joiner
+backs off that gateway.
+
 This ensures the new connection lands near the target the joiner chose, rather than at the
 gateway or an early relay. It does not by itself produce a small-world distribution: the
 distance distribution comes from target selection and the acceptance gap score above.
@@ -230,7 +237,7 @@ Joiner (0.5) sends request toward location 0.3
 Result: Joiner connects to Node C, near its chosen target 0.3
 ```
 
-**Code reference:** `crates/core/src/operations/connect.rs` (module docs, `RelayState::step`)
+**Code reference:** `crates/core/src/operations/connect.rs` (module docs, `RelayState::handle_request`)
 
 ## Bootstrap Process
 

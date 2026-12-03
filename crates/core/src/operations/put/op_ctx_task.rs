@@ -2885,7 +2885,7 @@ async fn run_relay_put<CB>(
 /// authoritative replica) far from where greedy GETs will look.
 ///
 /// This is the PUT analogue of CONNECT's terminus acceptance
-/// (`RelayState::step` in `operations/connect.rs`): a node is the routing terminus once it
+/// (`RelayState::handle_request` in `operations/connect.rs`): a node is the routing terminus once it
 /// cannot forward to a peer strictly closer to the target than itself.
 /// When that holds, finalize here — the closest-seen node along the
 /// chain — rather than push the request (and a worse-placed replica) to
