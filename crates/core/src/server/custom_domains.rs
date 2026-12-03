@@ -13,8 +13,10 @@
 //! rewritten internally into the existing `/v1/contract/web/<id>/...` handlers,
 //! so the shell page, sandboxed iframe, WebSocket bridge, token issuance and
 //! every existing guard run unchanged. The feature is off unless the operator
-//! configures `custom-domain-targets`; with it off, this module is not in the
-//! request path at all.
+//! configures `custom-domain-targets`, and it requires hosted mode: with
+//! targets set and hosted mode off, the node logs an error and leaves the
+//! feature off. With it off, this module is not in the request path at all.
+//! The open specification and operator setup are in `docs/custom-domains.md`.
 //!
 //! # DNS convention
 //!
@@ -27,8 +29,13 @@
 //!   the mapping is invalid.
 //! * The hostname must resolve (A/AAAA, following CNAMEs) to at least one
 //!   address that a configured target hostname also resolves to.
+//! * The hostname is at most 244 characters, so `_freenet.<hostname>` is a
+//!   valid name.
 //! * Mappings are cached for the DNS TTL clamped to [30 s, 1 h]. A definite
 //!   failure is cached for 60 s, a transient one (timeout, SERVFAIL) for 15 s.
+//!   When a verified mapping expires and its refresh fails transiently, the
+//!   old mapping keeps being served for up to 1 h past its expiry while the
+//!   refresh is retried; a definite failure ends it at once.
 //!
 //! # Security model
 //!
@@ -38,16 +45,21 @@
 //!   origin, which can read that origin's `localStorage` (including the hosted
 //!   per-user token for identities created on that domain). The owner gains
 //!   nothing on the public host or on any other domain, because user tokens are
-//!   per origin and a custom host can reach only its own mapped contract. DNS
-//!   rebinding reduces to the same case.
+//!   per origin and a custom host can reach only its own mapped contract. In
+//!   hosted mode (which this feature requires) DNS rebinding reduces to the
+//!   same case: a rebound origin gets its own per-user namespace, never the
+//!   node's. Without hosted mode every origin would act as the node's single
+//!   user, which is why the feature refuses to start without it.
 //! * **One contract per custom origin.** On a custom host, a
 //!   `/v{1,2}/contract/web/<id>/` path for any id other than the mapped one is
 //!   answered 404 and never routed, so another app can never run under this
-//!   origin's user token. Everything that is not a reserved path is rewritten
+//!   origin's user token. (A top-level navigation to one, such as a followed
+//!   link, is instead redirected to the same path on the public origin.) Everything that is not a reserved path is rewritten
 //!   into the mapped contract's path space, so dashboard and other node routes
-//!   are unreachable. The reserved paths are exactly those the public host's
-//!   reverse proxy exposes (WebSocket API, permission prompts, version, hosted
-//!   export/migrate, the notification service worker).
+//!   are unreachable. The reserved paths are those the public host's reverse
+//!   proxy exposes (WebSocket API, permission prompts, version, hosted
+//!   export/migrate), plus the notification service worker; see
+//!   `is_reserved_path`.
 //! * **Changing the mapped contract** runs the new contract's shell under the
 //!   same origin and user token. That is the same position as the public host
 //!   today, where every contract shares one origin; apps stay inside the
@@ -59,27 +71,55 @@
 //!   import/export. It gets exactly the trust an `allowed-host` entry has and
 //!   nothing more. Trust is never derived from `X-Forwarded-Host`.
 //! * **Host header spoofing** exposes only public DNS and public contract
-//!   content: the mapping comes from DNS, not from the request.
+//!   content: the mapping comes from DNS, not from the request. Two further
+//!   checks stop a request relayed by the public reverse proxy from reaching
+//!   node pages under a Host the proxy did not route by. A request that carries
+//!   a forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) and names
+//!   `localhost` or an IP literal as its Host is answered 421. And a request
+//!   carrying [`CUSTOM_SITE_HEADER`] is never treated as addressed to the
+//!   node's own hosts: a static host, a target, `localhost` or an IP literal
+//!   is answered as an unknown domain (404). Several `Host` headers, a
+//!   non-UTF-8 Host, or an absolute-form request target whose authority
+//!   differs from the Host are refused the same way.
+//!
+//! # Deployment contract (reverse proxy)
+//!
+//! The node relies on its TLS front end for three things:
+//!
+//! * Its custom-domain (catch-all, on-demand TLS) site sets
+//!   `X-Freenet-Custom-Domain-Site: 1` on every request it relays (Caddy:
+//!   `header_up X-Freenet-Custom-Domain-Site 1`), and no other site sets it.
+//! * That site refuses a request whose Host differs from the TLS server name
+//!   (421), so a certificate for one domain cannot carry requests for another.
+//! * Its on-demand TLS `ask` URL is this node's `AUTHORIZE_PATH` on a loopback
+//!   address.
 //! * **Resource exhaustion.** Hostnames are validated syntactically before any
 //!   DNS query; the caches are bounded; concurrent lookups for one name share a
 //!   single query; cold lookups take a permit from a small global semaphore and
-//!   fail fast (no queueing) when none is free; each lookup has a timeout; and
-//!   failures are negatively cached. The reverse proxy adds per-IP rate limits
-//!   and certificate issuance is gated by the `ask` endpoint below.
+//!   fail fast (no queueing) when none is free; each query has a 3 s timeout
+//!   and each lookup a 5 s one; and failures are negatively cached. The
+//!   verification page's checks use their own small pool, so they cannot take
+//!   the permits serving needs. A verified domain survives a resolver outage
+//!   for up to an hour (serve-stale, above). The reverse proxy adds per-IP
+//!   rate limits and certificate issuance is gated by the `ask` endpoint below.
 //! * **The `ask` endpoint** (`/v1/hosted/custom-domains/authorize`) is
 //!   answered only to a loopback TCP peer, with an IP-literal or `localhost`
 //!   Host and no `X-Forwarded-*` / `Forwarded` headers: the reverse proxy's own
 //!   `ask` request has none of those, and anything it proxies on behalf of a
 //!   browser carries them. On a custom host the path is rewritten into contract
-//!   space like any other.
+//!   space like any other. Because wildcard DNS lets one TXT record verify
+//!   unlimited names, it approves at most 10 names never approved before per
+//!   parent domain (the name minus its first label) and 60 in total per hour;
+//!   a name approved before is always approved again.
 //! * **Rewriting never bypasses path guards.** A rewritten request is handled
 //!   by the same routes as a direct one, so `sanitize_shell_sub_path`, the
 //!   traversal checks and the sandbox CSP all still apply.
 //! * **The verification page** (`/v{1,2}/hosted/domains`, and its JSON
-//!   `/check`) is served only on the node's own static hosts, GET/HEAD only.
-//!   It validates the name before any lookup, shares the lookup semaphore and
-//!   coalescing, and renders results client-side with `textContent`; nothing
-//!   from the request is put into its HTML. See [`page`].
+//!   `/check`) is served only on the node's own hosts (static allowed hosts
+//!   and the targets), GET/HEAD only. It validates the name before any lookup,
+//!   has its own small lookup pool, shares coalescing, reports only public
+//!   unicast addresses, and renders results client-side with `textContent`;
+//!   nothing from the request is put into its HTML. See [`page`].
 //!
 //! # Known limitation
 //!
@@ -118,10 +158,35 @@ pub(crate) const DEFINITE_NEGATIVE_TTL: Duration = Duration::from_secs(60);
 pub(crate) const TRANSIENT_NEGATIVE_TTL: Duration = Duration::from_secs(15);
 /// Maximum entries in each of the positive and negative caches.
 const MAX_CACHE_ENTRIES: u64 = 10_000;
-/// Maximum concurrent cold lookups across all names.
+/// Maximum concurrent cold lookups for serving and certificate checks.
 pub(crate) const MAX_CONCURRENT_LOOKUPS: usize = 32;
+/// Maximum concurrent lookups for the verification page's check endpoint. A
+/// separate pool, so checks can never take the permits serving needs.
+pub(crate) const MAX_CONCURRENT_DIAGNOSES: usize = 4;
 /// Upper bound on one complete lookup (TXT + addresses + targets).
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on any single DNS query, so one slow nameserver holds a permit
+/// for at most this long.
+pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long past its expiry a verified mapping keeps being served while every
+/// refresh fails transiently (timeout, SERVFAIL, no lookup capacity). A
+/// definite "no" ends it at once.
+pub(crate) const STALE_GRACE: Duration = Duration::from_secs(3600);
+/// Request header the public reverse proxy sets on every request it relays
+/// from its custom-domain (catch-all) site. A request carrying it is never
+/// treated as addressed to the node's own hosts. See the module docs.
+pub(crate) const CUSTOM_SITE_HEADER: &str = "x-freenet-custom-domain-site";
+/// Longest hostname whose `_freenet.<hostname>` still fits in 253 characters.
+const MAX_CUSTOM_HOSTNAME_LEN: usize = 253 - TXT_LABEL.len() - 1;
+/// Certificate requests (`ask`) for names never authorized before: at most
+/// this many per parent domain (the name minus its first label) per window.
+pub(crate) const NEW_CERTS_PER_PARENT: usize = 10;
+/// ... and at most this many in total per window.
+pub(crate) const NEW_CERTS_GLOBAL: usize = 60;
+/// The window for the two limits above.
+pub(crate) const NEW_CERT_WINDOW: Duration = Duration::from_secs(3600);
+/// Names remembered as already authorized (exempt from the limits above).
+const MAX_AUTHORIZED_NAMES: u64 = 50_000;
 /// Caddy `ask` endpoint. Answered only to the local reverse proxy.
 pub(crate) const AUTHORIZE_PATH: &str = "/v1/hosted/custom-domains/authorize";
 /// The DNS label under which the TXT mapping lives.
@@ -172,7 +237,12 @@ impl HickoryDns {
         // Our own cache holds the negative answer for at most a minute; do not
         // let hickory hold it longer (an SOA minimum can be hours), or a
         // customer who fixes DNS stays rejected long after we would retry.
-        builder.options_mut().negative_max_ttl = Some(DEFINITE_NEGATIVE_TTL);
+        let options = builder.options_mut();
+        options.negative_max_ttl = Some(DEFINITE_NEGATIVE_TTL);
+        // Likewise never hold a positive answer longer than our own clamp,
+        // or the clamp would not bound how long a repointed domain lingers.
+        options.positive_max_ttl = Some(MAX_POSITIVE_TTL);
+        options.timeout = QUERY_TIMEOUT;
         let resolver = builder
             .build()
             .map_err(|e| format!("building DNS resolver: {e}"))?;
@@ -180,9 +250,25 @@ impl HickoryDns {
     }
 }
 
+/// Bound one DNS query by [`QUERY_TIMEOUT`]; a timeout is transient.
+async fn with_query_timeout<T>(
+    fut: BoxFuture<'static, Result<DnsAnswer<T>, DnsError>>,
+) -> Result<DnsAnswer<T>, DnsError> {
+    match tokio::time::timeout(QUERY_TIMEOUT, fut).await {
+        Ok(r) => r,
+        Err(_) => Err(DnsError::Transient("DNS query timed out".into())),
+    }
+}
+
 fn fqdn(name: &str) -> String {
     // A trailing dot makes it a single absolute query, never a search-list walk.
     format!("{name}.")
+}
+
+/// One TXT record's character-strings, concatenated (a record longer than 255
+/// bytes is split into several strings on the wire).
+fn join_txt_strings(strings: &[Box<[u8]>]) -> Vec<u8> {
+    strings.iter().flat_map(|s| s.iter().copied()).collect()
 }
 
 fn classify_hickory_error(e: &hickory_resolver::net::NetError) -> DnsError {
@@ -211,12 +297,7 @@ impl DnsResolver for HickoryDns {
                         // Other record types (a CNAME in the chain) are skipped.
                         .filter_map(|record| {
                             if let hickory_resolver::proto::rr::RData::TXT(txt) = &record.data {
-                                Some(
-                                    txt.txt_data
-                                        .iter()
-                                        .flat_map(|s| s.iter().copied())
-                                        .collect::<Vec<u8>>(),
-                                )
+                                Some(join_txt_strings(&txt.txt_data))
                             } else {
                                 None
                             }
@@ -288,8 +369,9 @@ pub(crate) fn normalize_hostname(raw: &str) -> Result<String, &'static str> {
     if host.is_empty() {
         return Err("hostname is empty");
     }
-    if host.len() > 253 {
-        return Err("hostname is longer than 253 characters");
+    if host.len() > MAX_CUSTOM_HOSTNAME_LEN {
+        // `_freenet.<host>` must itself be a valid name (at most 253).
+        return Err("hostname is too long (at most 244 characters)");
     }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 {
@@ -470,9 +552,14 @@ pub(crate) struct DomainDiagnosis {
     /// Every contract id named, when they conflict.
     pub ambiguous_contracts: Vec<String>,
     pub host_addresses: Vec<IpAddr>,
+    /// Addresses left out of `host_addresses` by the check endpoint because
+    /// they are not public unicast (it never reports internal addresses).
+    pub host_addresses_withheld: usize,
     pub host_lookup_error: Option<String>,
     pub target_hosts: Vec<String>,
     pub target_addresses: Vec<IpAddr>,
+    /// The same, for `target_addresses`.
+    pub target_addresses_withheld: usize,
     pub target_lookup_error: Option<String>,
     /// The hostname shares at least one address with a target.
     pub points_at_us: bool,
@@ -501,9 +588,11 @@ impl DomainDiagnosis {
             contract: None,
             ambiguous_contracts: Vec::new(),
             host_addresses: Vec::new(),
+            host_addresses_withheld: 0,
             host_lookup_error: None,
             target_hosts: targets.to_vec(),
             target_addresses: Vec::new(),
+            target_addresses_withheld: 0,
             target_lookup_error: None,
             points_at_us: false,
             points_status: PointsStatus::NotChecked,
@@ -535,7 +624,40 @@ impl DomainDiagnosis {
 struct CachedEntry {
     verdict: Verdict,
     expires_at: Instant,
+    /// How long moka keeps the entry: the TTL, plus [`STALE_GRACE`] for a
+    /// positive entry.
     ttl: Duration,
+    /// Set when a refresh after `expires_at` failed transiently: the entry is
+    /// then served (and trusted) until `expires_at + STALE_GRACE`.
+    serving_stale: std::sync::atomic::AtomicBool,
+}
+
+impl CachedEntry {
+    fn new(verdict: Verdict, ttl: Duration, keep_for: Duration) -> Self {
+        Self {
+            verdict,
+            expires_at: Instant::now() + ttl,
+            ttl: keep_for,
+            serving_stale: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.expires_at > now
+    }
+
+    fn within_grace(&self, now: Instant) -> bool {
+        self.expires_at + STALE_GRACE > now
+    }
+
+    /// Fresh, or expired but being served stale after a failed refresh.
+    fn is_trusted(&self, now: Instant) -> bool {
+        self.is_fresh(now)
+            || (self.within_grace(now)
+                && self
+                    .serving_stale
+                    .load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 /// moka expiry that drops an entry shortly after our own `expires_at`. Our
@@ -564,9 +686,13 @@ impl moka::Expiry<String, Arc<CachedEntry>> for EntryExpiry {
     }
 }
 
-fn new_cache() -> moka::sync::Cache<String, Arc<CachedEntry>> {
+/// Bounded cache. LRU rather than moka's default TinyLFU: TinyLFU may refuse
+/// to admit a new entry when full, and a verified domain that was routed but
+/// not admitted would then fail the Host-trust check on the same request.
+fn new_cache(max_entries: u64) -> moka::sync::Cache<String, Arc<CachedEntry>> {
     moka::sync::Cache::builder()
-        .max_capacity(MAX_CACHE_ENTRIES)
+        .max_capacity(max_entries)
+        .eviction_policy(moka::policy::EvictionPolicy::lru())
         .expire_after(EntryExpiry)
         .build()
 }
@@ -587,6 +713,77 @@ struct TargetAddrs {
     expires_at: Instant,
     /// Targets that did not resolve while others did.
     error: Option<String>,
+}
+
+/// Rate limit on certificate requests for names never authorized before
+/// (wildcard DNS makes unlimited names satisfy the mapping, and each costs a
+/// certificate order on the operator's ACME account).
+struct CertBudget {
+    /// Names already authorized: always allowed again (renewals, retries).
+    authorized: moka::sync::Cache<String, ()>,
+    window: parking_lot::Mutex<CertWindow>,
+}
+
+#[derive(Default)]
+struct CertWindow {
+    /// When each newly authorized name in the window was authorized.
+    global: std::collections::VecDeque<Instant>,
+    /// The same, per parent domain. Entries are only added within the global
+    /// budget and pruned when their window ends, so this holds at most
+    /// `NEW_CERTS_GLOBAL` parents with live entries.
+    per_parent: std::collections::HashMap<String, std::collections::VecDeque<Instant>>,
+}
+
+impl CertBudget {
+    fn new() -> Self {
+        Self {
+            authorized: moka::sync::Cache::builder()
+                .max_capacity(MAX_AUTHORIZED_NAMES)
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
+                .build(),
+            window: parking_lot::Mutex::new(CertWindow::default()),
+        }
+    }
+
+    /// Whether a certificate may be requested for verified `name` now.
+    /// Records the authorization when it is new and allowed.
+    fn allow(&self, name: &str) -> bool {
+        if self.authorized.contains_key(name) {
+            return true;
+        }
+        let now = Instant::now();
+        let parent = parent_domain(name).to_string();
+        let mut w = self.window.lock();
+        let expired = |t: &Instant| now.saturating_duration_since(*t) >= NEW_CERT_WINDOW;
+        while w.global.front().is_some_and(expired) {
+            w.global.pop_front();
+        }
+        w.per_parent.retain(|_, times| {
+            while times.front().is_some_and(expired) {
+                times.pop_front();
+            }
+            !times.is_empty()
+        });
+        let parent_count = w.per_parent.get(&parent).map_or(0, |t| t.len());
+        if w.global.len() >= NEW_CERTS_GLOBAL || parent_count >= NEW_CERTS_PER_PARENT {
+            return false;
+        }
+        w.global.push_back(now);
+        w.per_parent.entry(parent).or_default().push_back(now);
+        drop(w);
+        self.authorized.insert(name.to_string(), ());
+        true
+    }
+}
+
+/// The name minus its first label, or the name itself when it has only two
+/// labels (so every two-label apex domain is its own bucket, not one shared
+/// bucket for its TLD).
+fn parent_domain(name: &str) -> &str {
+    match name.split_once('.') {
+        Some((_, rest)) if rest.contains('.') => rest,
+        _ => name,
+    }
 }
 
 type SharedLookup = Shared<BoxFuture<'static, Arc<LookupReport>>>;
@@ -618,8 +815,12 @@ pub(crate) struct CustomDomains {
     negative: moka::sync::Cache<String, Arc<CachedEntry>>,
     targets_cache: tokio::sync::Mutex<Option<TargetAddrs>>,
     inflight: dashmap::DashMap<String, SharedLookup>,
+    /// Lookups for serving requests and certificate checks.
     permits: Arc<Semaphore>,
+    /// Lookups for the verification page's check endpoint.
+    diagnose_permits: Arc<Semaphore>,
     lookup_timeout: Duration,
+    cert_budget: CertBudget,
 }
 
 impl std::fmt::Debug for CustomDomains {
@@ -694,12 +895,14 @@ impl CustomDomains {
             excluded,
             static_hosts,
             dns,
-            positive: new_cache(),
-            negative: new_cache(),
+            positive: new_cache(MAX_CACHE_ENTRIES),
+            negative: new_cache(MAX_CACHE_ENTRIES),
             targets_cache: tokio::sync::Mutex::new(None),
             inflight: dashmap::DashMap::new(),
             permits: Arc::new(Semaphore::new(max_concurrent)),
+            diagnose_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DIAGNOSES)),
             lookup_timeout,
+            cert_budget: CertBudget::new(),
         })
     }
 
@@ -723,18 +926,29 @@ impl CustomDomains {
         }
         self.positive
             .get(&name)
-            .is_some_and(|e| e.expires_at > Instant::now())
+            .is_some_and(|e| e.is_trusted(Instant::now()))
     }
 
     fn cached(&self, name: &str) -> Option<Verdict> {
         let now = Instant::now();
-        if let Some(e) = self.positive.get(name) {
-            if e.expires_at > now {
+        let positive = self.positive.get(name);
+        if let Some(e) = &positive {
+            if e.is_trusted(now)
+                && (e.is_fresh(now)
+                    // Serving stale: keep serving it without a lookup while
+                    // the transient failure that started it is cached, so
+                    // refreshes are retried at the negative TTL, not on
+                    // every request.
+                    || self
+                        .negative
+                        .get(name)
+                        .is_some_and(|n| n.is_fresh(now)))
+            {
                 return Some(e.verdict.clone());
             }
         }
         if let Some(e) = self.negative.get(name) {
-            if e.expires_at > now {
+            if e.is_fresh(now) {
                 return Some(e.verdict.clone());
             }
         }
@@ -742,18 +956,50 @@ impl CustomDomains {
     }
 
     /// Resolve a normalized, non-excluded hostname: cache first, else a
-    /// coalesced, bounded lookup.
+    /// coalesced, bounded lookup. A transient failure while an expired
+    /// verification is within [`STALE_GRACE`] serves the old mapping.
     pub(crate) async fn resolve(self: &Arc<Self>, name: &str) -> Verdict {
         if let Some(v) = self.cached(name) {
             return v;
         }
-        self.lookup_shared(name.to_string()).await.verdict.clone()
+        let verdict = self
+            .lookup_shared(name.to_string(), &self.permits)
+            .await
+            .verdict
+            .clone();
+        match verdict {
+            Verdict::Transient(why) => self.stale_or(name, Verdict::Transient(why)),
+            other @ (Verdict::Verified(_) | Verdict::Rejected(_)) => other,
+        }
     }
 
-    /// Diagnose `domain` with a fresh lookup (bypassing the caches, still
-    /// bounded by the lookup semaphore and coalesced with any lookup already
-    /// in flight) and store the result, so a customer who has just fixed their
-    /// DNS is not held back by a cached failure. For the verification page.
+    /// After a transient failure: the expired positive entry if it is still
+    /// within its grace period (marking it as served stale), else `fallback`.
+    fn stale_or(&self, name: &str, fallback: Verdict) -> Verdict {
+        let now = Instant::now();
+        match self.positive.get(name) {
+            Some(e) if e.within_grace(now) => {
+                if !e
+                    .serving_stale
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    tracing::info!(
+                        host = %name,
+                        "Custom domain refresh failed; serving the previous mapping"
+                    );
+                }
+                e.verdict.clone()
+            }
+            _ => fallback,
+        }
+    }
+
+    /// Diagnose `domain` with a fresh lookup that bypasses this module's
+    /// caches (hickory's and the system resolver's caches still apply), and
+    /// store the result, so a customer who has just fixed their DNS is not
+    /// held back by a cached failure. Coalesced with any lookup already in
+    /// flight; a new lookup takes a permit from its own small pool
+    /// ([`MAX_CONCURRENT_DIAGNOSES`]), so checks never starve serving.
     pub(crate) async fn diagnose(self: &Arc<Self>, domain: &str) -> DomainDiagnosis {
         let mut d = DomainDiagnosis::new(domain, &self.targets);
         let name = match normalize_hostname(domain) {
@@ -770,17 +1016,25 @@ impl CustomDomains {
             d.summary = "this is the service's own hostname, not a custom domain".into();
             return d;
         }
-        self.lookup_shared(name).await.diagnosis.clone()
+        self.lookup_shared(name, &self.diagnose_permits)
+            .await
+            .diagnosis
+            .clone()
     }
 
-    /// Join the in-flight lookup for `name`, or start one if a permit is free.
-    async fn lookup_shared(self: &Arc<Self>, name: String) -> Arc<LookupReport> {
+    /// Join the in-flight lookup for `name`, or start one if `permits` has
+    /// one free.
+    async fn lookup_shared(
+        self: &Arc<Self>,
+        name: String,
+        permits: &Arc<Semaphore>,
+    ) -> Arc<LookupReport> {
         // The entry API holds the shard lock from the check to the insert, so
         // two callers can never both start a lookup for one name.
         let fut = match self.inflight.entry(name.clone()) {
             dashmap::Entry::Occupied(e) => e.get().clone(),
             dashmap::Entry::Vacant(slot) => {
-                let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
                     // Fail fast: queueing would let a flood of random names
                     // hold every request open.
                     return Arc::new(self.busy_report(&name));
@@ -844,23 +1098,25 @@ impl CustomDomains {
         if !report.cacheable {
             return;
         }
-        let entry = Arc::new(CachedEntry {
-            verdict: report.verdict.clone(),
-            expires_at: Instant::now() + report.ttl,
-            ttl: report.ttl,
-        });
+        let verdict = report.verdict.clone();
         match &report.verdict {
             Verdict::Verified(_) => {
                 self.negative.invalidate(name);
-                self.positive.insert(name.to_string(), entry);
+                let entry = CachedEntry::new(verdict, report.ttl, report.ttl + STALE_GRACE);
+                self.positive.insert(name.to_string(), Arc::new(entry));
             }
             Verdict::Rejected(_) => {
-                // A definite "no" withdraws any earlier verification.
+                // A definite "no" withdraws any earlier verification at once,
+                // stale or not.
                 self.positive.invalidate(name);
-                self.negative.insert(name.to_string(), entry);
+                let entry = CachedEntry::new(verdict, report.ttl, report.ttl);
+                self.negative.insert(name.to_string(), Arc::new(entry));
             }
             Verdict::Transient(_) => {
-                self.negative.insert(name.to_string(), entry);
+                // Leaves any positive entry alone: `resolve` decides whether
+                // it is still within its grace period.
+                let entry = CachedEntry::new(verdict, report.ttl, report.ttl);
+                self.negative.insert(name.to_string(), Arc::new(entry));
             }
         }
     }
@@ -897,7 +1153,7 @@ impl CustomDomains {
         let lookups = self
             .targets
             .iter()
-            .map(|t| self.dns.lookup_ip(t.clone()))
+            .map(|t| with_query_timeout(self.dns.lookup_ip(t.clone())))
             .collect::<Vec<_>>();
         let results = futures::future::join_all(lookups).await;
         let mut addrs = HashSet::new();
@@ -917,8 +1173,14 @@ impl CustomDomains {
             // Nothing usable; do not cache, so the next lookup retries.
             return Err(errors.join("; "));
         }
-        let ttl = ttl.clamp(MIN_POSITIVE_TTL, MAX_POSITIVE_TTL);
         let error = (!errors.is_empty()).then(|| errors.join("; "));
+        // While any target fails, keep the partial set only briefly, so the
+        // missing target's addresses are picked up as soon as it resolves.
+        let ttl = if error.is_some() {
+            TRANSIENT_NEGATIVE_TTL
+        } else {
+            ttl.clamp(MIN_POSITIVE_TTL, MAX_POSITIVE_TTL)
+        };
         *cache = Some(TargetAddrs {
             addrs: addrs.clone(),
             expires_at: now + ttl,
@@ -935,8 +1197,8 @@ impl CustomDomains {
         d.txt_name = Some(txt_name.clone());
 
         let (txt, host_ips, targets) = tokio::join!(
-            self.dns.lookup_txt(txt_name),
-            self.dns.lookup_ip(name.to_string()),
+            with_query_timeout(self.dns.lookup_txt(txt_name)),
+            with_query_timeout(self.dns.lookup_ip(name.to_string())),
             self.target_addresses(),
         );
 
@@ -1036,14 +1298,30 @@ impl CustomDomains {
             d.points_at_us = host.iter().any(|a| targets.contains(a));
             d.points_status = if d.points_at_us {
                 PointsStatus::Ok
+            } else if d.target_lookup_error.is_some() {
+                // A target did not resolve, so its addresses are missing from
+                // the set: no overlap proves nothing yet.
+                PointsStatus::TargetUnavailable
             } else {
                 PointsStatus::Elsewhere
             };
-            if !d.points_at_us {
-                definite.get_or_insert(format!(
-                    "{name} does not point at {} (its addresses are not ones {} resolves to)",
-                    self.targets[0], self.targets[0]
-                ));
+            match d.points_status {
+                PointsStatus::Elsewhere => {
+                    definite.get_or_insert(format!(
+                        "{name} does not point at {} (its addresses are not ones {} resolves to)",
+                        self.targets[0], self.targets[0]
+                    ));
+                }
+                PointsStatus::TargetUnavailable => {
+                    transient.get_or_insert(format!(
+                        "could not resolve every target to compare addresses: {}",
+                        d.target_lookup_error.clone().unwrap_or_default()
+                    ));
+                }
+                PointsStatus::NotChecked
+                | PointsStatus::Ok
+                | PointsStatus::NoAddresses
+                | PointsStatus::LookupFailed => {}
             }
         }
 
@@ -1076,32 +1354,61 @@ impl CustomDomains {
     // Request classification
     // -----------------------------------------------------------------------
 
-    /// The Host is one of the node's static allowed hosts (the same exact,
-    /// lowercased match `AllowedHosts::contains_static` makes).
-    fn is_own_static_host(&self, headers: &HeaderMap) -> bool {
-        headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|h| self.static_hosts.contains(&h.to_ascii_lowercase()))
-    }
-
-    fn classify_host(&self, headers: &HeaderMap) -> HostClass {
+    /// The Host is one of the node's own hosts for the verification page: a
+    /// static allowed host (the exact, lowercased match
+    /// `AllowedHosts::contains_static` makes) or a target, so the page is
+    /// served on the public host even if the operator did not also list the
+    /// target as an allowed host.
+    fn is_own_host(&self, headers: &HeaderMap) -> bool {
         let Some(raw) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
-            // No usable Host: the existing checks refuse what needs one.
-            return HostClass::PassThrough;
+            return false;
         };
         let lower = raw.trim().to_ascii_lowercase();
-        if self.static_hosts.contains(&lower) {
-            return HostClass::PassThrough;
-        }
-        if crate::client_events::websocket::parse_host_header_ip(&lower).is_some() {
-            return HostClass::PassThrough;
-        }
-        let name_part = match lower.rsplit_once(':') {
-            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-            _ => lower.as_str(),
+        self.static_hosts.contains(&lower)
+            || normalize_hostname(&lower).is_ok_and(|n| self.targets.contains(&n))
+    }
+
+    fn classify_host(&self, uri: &Uri, headers: &HeaderMap) -> HostClass {
+        let from_custom_site = headers.contains_key(CUSTOM_SITE_HEADER);
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let (Some(raw), None) = (hosts.next(), hosts.next()) else {
+            // Several Host headers are ambiguous: refuse. None at all is left
+            // to the existing checks, which refuse what needs one, unless the
+            // proxy says it came from the custom-domain site.
+            return if headers.contains_key(header::HOST) || from_custom_site {
+                HostClass::Invalid
+            } else {
+                HostClass::PassThrough
+            };
         };
-        if name_part == "localhost" {
+        let Ok(raw) = raw.to_str() else {
+            return HostClass::Invalid;
+        };
+        let lower = raw.trim().to_ascii_lowercase();
+        // An absolute-form request target naming another authority is
+        // ambiguous about which host the request is for: refuse it.
+        if let Some(authority) = uri.authority() {
+            if !authority.as_str().eq_ignore_ascii_case(&lower) {
+                return HostClass::Invalid;
+            }
+        }
+        if from_custom_site {
+            // Relayed by the proxy's custom-domain site: whatever the Host
+            // says, it is never one of the node's own hosts.
+            return match normalize_hostname(&lower) {
+                Ok(name) if !self.excluded.contains(&name) => HostClass::Custom(name),
+                _ => HostClass::Invalid,
+            };
+        }
+        let is_local = crate::client_events::websocket::parse_host_header_ip(&lower).is_some()
+            || is_localhost_host(&lower);
+        if is_local && has_forwarding_header(headers) {
+            // A proxied request claiming a local Host: the proxy's routing and
+            // the Host disagree, so a client could reach node pages through a
+            // public site. Refuse rather than guess.
+            return HostClass::Misdirected;
+        }
+        if self.static_hosts.contains(&lower) || is_local {
             return HostClass::PassThrough;
         }
         match normalize_hostname(&lower) {
@@ -1112,6 +1419,22 @@ impl CustomDomains {
     }
 }
 
+/// `localhost` or `localhost:<port>`.
+fn is_localhost_host(lower: &str) -> bool {
+    lower == "localhost"
+        || lower
+            .strip_prefix("localhost:")
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Any header a reverse proxy adds to a request it relays for a client.
+fn has_forwarding_header(headers: &HeaderMap) -> bool {
+    headers.keys().any(|k| {
+        let k = k.as_str();
+        k == "forwarded" || k == "x-real-ip" || k.starts_with("x-forwarded-")
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum HostClass {
     /// Static allowlist, IP literal, localhost or a target: today's behaviour.
@@ -1120,11 +1443,18 @@ enum HostClass {
     Custom(String),
     /// Neither: can never be served.
     Invalid,
+    /// A proxied request whose Host names this machine: answered 421.
+    Misdirected,
 }
 
-/// Paths a custom host forwards unchanged. Exactly the paths the public
-/// host's reverse proxy exposes outside contract space, so a custom domain can
-/// reach nothing the public host cannot.
+/// Paths a custom host forwards unchanged. KEEP IN SYNC with the path
+/// allowlist of the public host's reverse proxy (try.freenet.org's Caddy
+/// site): these are the paths it exposes outside contract space, plus one
+/// addition, `/freenet-notify-sw.js`. A service worker must be served from the
+/// origin that registers it, and a custom domain is its own origin, so the
+/// shell there can only show notifications if this path is reachable. It is a
+/// static script with no node data. Pinned by
+/// `tests::reserved_paths_are_exactly_the_proxy_allowlist_plus_the_service_worker`.
 fn is_reserved_path(path: &str) -> bool {
     matches!(
         path,
@@ -1171,13 +1501,40 @@ fn clean_location(location: &str, contract: &str) -> Option<String> {
         };
         return match rest.as_bytes().first() {
             None => Some("/".to_string()),
-            Some(b'/') => Some(rest.to_string()),
+            Some(b'/') => Some(single_leading_slash(rest)),
             Some(b'?') | Some(b'#') => Some(format!("/{rest}")),
             // A longer segment that merely starts with the id.
             Some(_) => None,
         };
     }
     None
+}
+
+/// `rest` (which starts with `/`) with every leading `/` and `\` collapsed
+/// to one `/`, so the result can never be read as a protocol-relative URL
+/// (`//evil.example/` or `/\evil.example/`, which browsers treat alike).
+fn single_leading_slash(rest: &str) -> String {
+    format!("/{}", rest.trim_start_matches(['/', '\\']))
+}
+
+/// Is this request a top-level navigation (a link opened in a tab, typed or
+/// bookmarked), as opposed to a fetch, an iframe or a subresource?
+fn is_document_navigation(headers: &HeaderMap) -> bool {
+    let is = |name: &str, value: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case(value))
+    };
+    is("sec-fetch-dest", "document") || is("sec-fetch-mode", "navigate")
+}
+
+fn misdirected() -> Response {
+    (
+        StatusCode::MISDIRECTED_REQUEST,
+        "This host is not served through this site.",
+    )
+        .into_response()
 }
 
 fn html_page(status: StatusCode, title: &str, body: &str) -> Response {
@@ -1245,7 +1602,10 @@ async fn custom_domain_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let class = domains.classify_host(req.headers());
+    let class = domains.classify_host(req.uri(), req.headers());
+    if class == HostClass::Misdirected {
+        return misdirected();
+    }
 
     if req.uri().path() == AUTHORIZE_PATH && !matches!(class, HostClass::Custom(_)) {
         if !is_local_ask_request(&req) {
@@ -1257,14 +1617,16 @@ async fn custom_domain_middleware(
     // The verification page lives on the node's own hosts only. On a custom
     // host these paths fall through to the rewrite below (contract space).
     if let Some(endpoint) = page::endpoint_for(req.uri().path()) {
-        if matches!(class, HostClass::PassThrough) && domains.is_own_static_host(req.headers()) {
+        if matches!(class, HostClass::PassThrough) && domains.is_own_host(req.headers()) {
             return page::serve(&domains, endpoint, req.method(), req.uri()).await;
         }
     }
 
     let name = match class {
         HostClass::PassThrough => return next.run(req).await,
-        HostClass::Invalid => return not_set_up_page(domains.public_origin()),
+        HostClass::Invalid | HostClass::Misdirected => {
+            return not_set_up_page(domains.public_origin());
+        }
         HostClass::Custom(name) => name,
     };
 
@@ -1287,6 +1649,27 @@ async fn custom_domain_middleware(
             // Cross-app isolation: another contract must never run under this
             // origin (and its stored user token).
             if seg != contract_str {
+                // A link followed to another app: send the browser to that
+                // app on the public origin. Anything else (fetches, iframes,
+                // subresources) gets a plain 404.
+                if is_document_navigation(req.headers()) && req.method() == axum::http::Method::GET
+                {
+                    let target = format!(
+                        "{}{}",
+                        domains.public_origin(),
+                        req.uri()
+                            .path_and_query()
+                            .map(|pq| pq.as_str())
+                            .unwrap_or(&path)
+                    );
+                    if let Ok(v) = HeaderValue::from_str(&target) {
+                        let mut resp = StatusCode::FOUND.into_response();
+                        resp.headers_mut().insert(header::LOCATION, v);
+                        resp.headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        return resp;
+                    }
+                }
                 return not_found_page();
             }
         } else {
@@ -1378,11 +1761,27 @@ async fn authorize(domains: &Arc<CustomDomains>, uri: &Uri) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     match domains.resolve(&name).await {
-        Verdict::Verified(_) => (StatusCode::OK, "ok").into_response(),
+        Verdict::Verified(_) if domains.cert_budget.allow(&name) => {
+            (StatusCode::OK, "ok").into_response()
+        }
+        Verdict::Verified(_) => {
+            // Wildcard DNS makes unlimited names pass the mapping check; each
+            // would cost a certificate order. Caddy retries later.
+            tracing::warn!(
+                host = %name,
+                "Custom domain certificate refused: too many new names this hour"
+            );
+            StatusCode::FORBIDDEN.into_response()
+        }
         Verdict::Rejected(_) | Verdict::Transient(_) => StatusCode::FORBIDDEN.into_response(),
     }
 }
 
 mod page;
+// Test-only static DNS. Never in a release build (`debug_assertions` is off
+// there) and never in a build without the `testing` feature. Do not widen
+// this cfg: see the module docs.
+#[cfg(all(debug_assertions, feature = "testing"))]
+pub(crate) mod test_dns;
 #[cfg(test)]
 mod tests;

@@ -101,6 +101,20 @@ check(
   'off with no prefix known: unchanged',
   addressBarPath(`${PREFIX}about`, null, true) === `${PREFIX}about`,
 );
+// A path that would start `//` or `/\` after the prefix is stripped would
+// be read by the browser as a protocol-relative URL (another host).
+for (const tail of [
+  '/evil.example/x',
+  '//evil.example/x',
+  '\\evil.example/x',
+  '/\\evil.example/x',
+]) {
+  const out = addressBarPath(`${PREFIX}${tail}`, PREFIX, true);
+  check(
+    `leading slashes collapse: ${JSON.stringify(tail)}`,
+    out === '/evil.example/x',
+  );
+}
 
 // --- crossContractTarget -------------------------------------------------
 const OTHER = '/v1/contract/web/OTHERKEY/page';

@@ -13,6 +13,7 @@
 //! coalescing and its semaphore (a full semaphore answers "busy", it does not
 //! queue).
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -125,6 +126,7 @@ async fn check(domains: &Arc<CustomDomains>, uri: &axum::http::Uri) -> Response 
     }
     let mut diagnosis = domains.diagnose(&domain).await;
     truncate_echo(&mut diagnosis);
+    withhold_non_public(&mut diagnosis);
     // An invalid name is refused before any lookup.
     let status = if diagnosis.hostname_valid {
         StatusCode::OK
@@ -132,6 +134,51 @@ async fn check(domains: &Arc<CustomDomains>, uri: &axum::http::Uri) -> Response 
         StatusCode::BAD_REQUEST
     };
     json(status, &diagnosis)
+}
+
+/// Remove every address that is not public unicast from the JSON: anyone can
+/// ask, and a domain pointed at an internal address must not turn this page
+/// into a way to read the operator's internal addressing (or anyone's DNS
+/// for private ranges). The overlap result is unaffected.
+fn withhold_non_public(d: &mut DomainDiagnosis) {
+    fn keep_public(addrs: &mut Vec<IpAddr>) -> usize {
+        let before = addrs.len();
+        addrs.retain(|a| is_public_unicast(*a));
+        before - addrs.len()
+    }
+    d.host_addresses_withheld = keep_public(&mut d.host_addresses);
+    d.target_addresses_withheld = keep_public(&mut d.target_addresses);
+}
+
+/// Globally routable unicast. Conservative: anything special-purpose
+/// (private, loopback, link-local, shared, documentation, benchmarking,
+/// reserved, multicast, unique-local, ...) is not public.
+pub(super) fn is_public_unicast(addr: IpAddr) -> bool {
+    match addr.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            // Global unicast is 2000::/3; within it, exclude documentation
+            // (2001:db8::/32) and the 2001::/23 special-purpose block.
+            (seg[0] & 0xe000) == 0x2000
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+                && !(seg[0] == 0x2001 && seg[1] < 0x0200)
+        }
+    }
 }
 
 fn truncate_echo(d: &mut DomainDiagnosis) {

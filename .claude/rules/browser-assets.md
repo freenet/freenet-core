@@ -126,3 +126,21 @@ heuristically cacheable through `ServeFile`'s `Last-Modified`; the fix for
 those is conditional requests plus `no-cache` (#5888), not `no-store`. The
 match is by `Content-Type` (`text/html`, `application/xhtml+xml`), so an SVG
 loaded as a document is not covered.
+
+### 7. On a custom domain the address bar is not the contract key
+
+On a custom domain (`server/custom_domains.rs`, `docs/custom-domains.md`) the
+shell runs in clean-URL mode: the node passes `{"cleanUrls":true,
+"publicOrigin":...}` as `freenetBridge`'s fourth argument, `CLEAN_URLS` is
+true, and the address bar shows `/about` rather than
+`/v1/contract/web/<id>/about`. So `location.pathname` there does NOT contain
+the contract prefix, and anything keyed on the contract must take the prefix
+from the iframe's `data-src` instead. Use the helpers between the
+`clean-urls:BEGIN/END` markers in `shell_bridge.js`: `consentKeyFor`
+(per-contract storage keys), `addressBarPath` (what `pushState` writes; it
+never produces a `//` or `/\` path) and `crossContractTarget` (a hop to
+another contract goes to the public origin, because a custom domain serves
+only its own contract). They are unit-tested by
+`shell_bridge_clean_urls.test.mjs` and exercised in all three engines by
+`tests/playwright/tests/custom-domain.spec.ts`. Outside clean-URL mode every
+helper returns what the shell produced before.

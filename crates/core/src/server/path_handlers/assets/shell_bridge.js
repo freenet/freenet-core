@@ -325,7 +325,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // to the same page.
   function addressBarPath(path, prefix, cleanUrls) {
     if (!cleanUrls || !prefix || path.indexOf(prefix) !== 0) return path;
-    return '/' + path.slice(prefix.length);
+    // Collapse leading slashes and backslashes to one `/`: a result starting
+    // `//` or `/\` would be read as a protocol-relative URL (another host).
+    return '/' + path.slice(prefix.length).replace(/^[/\\]+/, '');
   }
 
   // Where a cross-contract link navigates. A custom domain serves only its

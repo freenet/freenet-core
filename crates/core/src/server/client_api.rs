@@ -2549,6 +2549,8 @@ mod tests {
         for (name, body) in [
             ("index.html", &b"<html><body>root-cdom</body></html>"[..]),
             ("page2", b"<html><body>page2-cdom</body></html>"),
+            ("style.css", b"body{color:#123}"),
+            ("app.js", b"console.log('cdom');"),
         ] {
             let mut header = tar::Header::new_gnu();
             header.set_size(body.len() as u64);
@@ -2569,20 +2571,25 @@ mod tests {
         let key = contract.key().id().to_string();
         let other = ContractInstanceId::new([42u8; 32]).to_string();
 
-        /// DNS: app.example.com -> this contract, pointing at the target.
-        struct StaticDns(String);
+        /// DNS: app.example.com -> this contract and other.example.com -> the
+        /// other contract, both pointing at the target.
+        struct StaticDns(String, String);
         impl DnsResolver for StaticDns {
             fn lookup_txt(
                 &self,
                 name: String,
             ) -> BoxFuture<'static, Result<DnsAnswer<Vec<Vec<u8>>>, DnsError>> {
-                let r = if name == "_freenet.app.example.com" {
-                    Ok(DnsAnswer {
-                        data: vec![format!("contract={}", self.0).into_bytes()],
+                let id = match name.as_str() {
+                    "_freenet.app.example.com" => Some(&self.0),
+                    "_freenet.other.example.com" => Some(&self.1),
+                    _ => None,
+                };
+                let r = match id {
+                    Some(id) => Ok(DnsAnswer {
+                        data: vec![format!("contract={id}").into_bytes()],
                         ttl: std::time::Duration::from_secs(300),
-                    })
-                } else {
-                    Err(DnsError::NotFound)
+                    }),
+                    None => Err(DnsError::NotFound),
                 };
                 async move { r }.boxed()
             }
@@ -2591,7 +2598,9 @@ mod tests {
                 name: String,
             ) -> BoxFuture<'static, Result<DnsAnswer<Vec<std::net::IpAddr>>, DnsError>>
             {
-                let r = if name == "app.example.com" || name == "try.freenet.org" {
+                let r = if ["app.example.com", "other.example.com", "try.freenet.org"]
+                    .contains(&name.as_str())
+                {
                     Ok(DnsAnswer {
                         data: vec!["203.0.113.1".parse().unwrap()],
                         ttl: std::time::Duration::from_secs(300),
@@ -2617,8 +2626,12 @@ mod tests {
                 origin_contracts,
             );
         let new_connections = Arc::new(AtomicUsize::new(0));
+        // Every contract the node is asked for: the custom host must only
+        // ever reach its own.
+        let requested = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let node = {
             let new_connections = new_connections.clone();
+            let requested = requested.clone();
             tokio::spawn(async move {
                 let mut clients = HashMap::new();
                 while let Some(msg) = api.proxy_server_request.recv().await {
@@ -2634,7 +2647,12 @@ mod tests {
                             let Some(callbacks) = clients.get(&client_id) else {
                                 continue;
                             };
-                            if let ClientRequest::ContractOp(ContractRequest::Get { .. }) = *req {
+                            if let ClientRequest::ContractOp(ContractRequest::Get {
+                                key: requested_key,
+                                ..
+                            }) = *req
+                            {
+                                requested.lock().push(requested_key.to_string());
                                 let _sent = callbacks
                                     .try_send(HostCallbackResult::Result {
                                         id: client_id,
@@ -2663,17 +2681,22 @@ mod tests {
             CustomDomains::new(
                 &["try.freenet.org".to_string()],
                 Arc::new(static_hosts.clone()),
-                Arc::new(StaticDns(key.clone())),
+                Arc::new(StaticDns(key.clone(), other.clone())),
             )
             .unwrap(),
         );
         let allowed_hosts =
             crate::server::AllowedHosts::new(static_hosts).with_custom_domains(domains.clone());
-        // The production layer stack (server.rs, loopback branch).
+        // The production layer stack (server.rs, loopback bind). Custom domains
+        // require hosted mode.
         let router = ws_router
-            .layer(Extension(crate::server::HostedMode(false)))
-            .layer(Extension(allowed_hosts))
-            .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+            .layer(Extension(crate::server::HostedMode(true)))
+            .layer(Extension(allowed_hosts));
+        let unwrapped = crate::server::apply_outer_layers(
+            router.clone(),
+            false,
+            crate::server::AllowedSourceCidrs::default(),
+        );
         // Feature off: without the wrapper the verification page does not
         // exist; the real router 404s it.
         for path in [
@@ -2685,10 +2708,14 @@ mod tests {
                 .header(axum::http::header::HOST, "try.freenet.org")
                 .body(axum::body::Body::empty())
                 .unwrap();
-            let resp = router.clone().oneshot(req).await.unwrap();
+            let resp = unwrapped.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "{path}");
         }
-        let router = super::super::custom_domains::wrap_router(router, domains);
+        let router = crate::server::apply_outer_layers(
+            super::super::custom_domains::wrap_router(router, domains),
+            false,
+            crate::server::AllowedSourceCidrs::default(),
+        );
         // Feature on: served on the public host.
         let req = axum::http::Request::builder()
             .uri("/v1/hosted/domains")
@@ -2737,7 +2764,7 @@ mod tests {
         let token = bearer(&headers);
         assert!(
             body.contains(&format!(
-                "freenetBridge(\"{token}\", undefined, undefined, {clean_opts});"
+                "freenetBridge(\"{token}\", __freenet_user_token, true, {clean_opts});"
             )),
             "clean-URL bridge call: {body}"
         );
@@ -2775,7 +2802,9 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         let token = bearer(&headers);
         assert!(
-            body.contains(&format!("freenetBridge(\"{token}\");")),
+            body.contains(&format!(
+                "freenetBridge(\"{token}\", __freenet_user_token, true);"
+            )),
             "{body}"
         );
         assert!(!body.contains(clean_opts) && !body.contains(r#""cleanUrls":true"#));
@@ -2790,25 +2819,173 @@ mod tests {
             format!("/v1/contract/web/{key}/")
         );
 
-        // Another contract never reaches the node on the custom host.
+        // Static assets through the contract's sub-page route, with their
+        // content types, and a missing one is a 404.
+        for (path, ty, body_part) in [
+            ("/style.css", "text/css", "color:#123"),
+            ("/app.js", "javascript", "console.log"),
+        ] {
+            let (status, headers, body) = send("app.example.com", path, false).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{path}: {body}");
+            let ct = headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            assert!(ct.contains(ty), "{path}: content-type {ct}");
+            assert!(body.contains(body_part), "{path}: {body}");
+        }
+        let (status, _, _) = send("app.example.com", "/missing.css", false).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        // The shell's iframe request (`?__sandbox=1`, Sec-Fetch-Dest: iframe)
+        // gets the app's own HTML.
+        let req = axum::http::Request::builder()
+            .uri("/page2?__sandbox=1")
+            .header(axum::http::header::HOST, "app.example.com")
+            .header("sec-fetch-dest", "iframe")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("page2-cdom"));
+
+        // Another contract never reaches the node on the custom host. A
+        // followed link (top-level navigation) is sent to the public origin;
+        // anything else is a 404.
         let before = new_connections.load(Ordering::SeqCst);
         for uri in [
             format!("/v1/contract/web/{other}/"),
-            format!("/v2/contract/web/{other}/page2"),
+            format!("/v2/contract/web/{other}/page2?x=1"),
         ] {
-            let (status, _, _) = send("app.example.com", &uri, true).await;
+            let (status, headers, _) = send("app.example.com", &uri, true).await;
+            assert_eq!(status, axum::http::StatusCode::FOUND, "{uri}");
+            assert_eq!(
+                headers.get(axum::http::header::LOCATION).unwrap(),
+                &format!("https://try.freenet.org{uri}"),
+            );
+            let (status, headers, _) = send("app.example.com", &uri, false).await;
             assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{uri}");
+            assert!(headers.get(axum::http::header::LOCATION).is_none());
         }
         assert_eq!(new_connections.load(Ordering::SeqCst), before);
 
+        // Traversal and odd paths on the custom host never reach another
+        // contract: whatever they are, the only contract the node is asked
+        // for is the mapped one.
+        let long = "a/".repeat(4000);
+        let long_query = format!("/?q={}", "b".repeat(16_000));
+        let odd = [
+            format!("/../v1/contract/web/{other}/"),
+            format!("/../../v1/contract/web/{other}/page2"),
+            format!("/%2e%2e/v1/contract/web/{other}/"),
+            format!("/%2E%2E%2Fv1%2Fcontract%2Fweb%2F{other}%2F"),
+            format!("//v1/contract/web/{other}/"),
+            format!("/./v1/contract/web/{other}/"),
+            format!("/v1/contract/web/./{other}/"),
+            format!("/v1/contract/web/{key}/../{other}/"),
+            format!("/v1/contract/web/{key}/%2e%2e/{other}/"),
+            format!("/..%5cv1%5ccontract%5cweb%5c{other}%5c"),
+            format!("/%5c%5cevil.example/{other}/"),
+            format!("/%00/v1/contract/web/{other}/"),
+            "/page2%00.html".to_string(),
+            format!("/{long}"),
+            long_query,
+        ];
+        for uri in &odd {
+            for document in [true, false] {
+                let (status, headers, body) = send("app.example.com", uri, document).await;
+                let short: String = uri.chars().take(80).collect();
+                assert!(
+                    !body.contains(&other),
+                    "{short}: response mentions the other contract ({status})"
+                );
+                if let Some(loc) = headers.get(axum::http::header::LOCATION) {
+                    let loc = loc.to_str().unwrap();
+                    assert!(
+                        !loc.starts_with("//") && !loc.starts_with("/\\"),
+                        "{short}: protocol-relative Location {loc}"
+                    );
+                    if loc.contains(&other) {
+                        // Only the explicit cross-contract hop, and only to
+                        // the public origin.
+                        assert!(
+                            loc.starts_with("https://try.freenet.org/"),
+                            "{short}: {loc}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            requested.lock().iter().all(|k| *k == key),
+            "the custom host reached another contract: {:?}",
+            requested.lock()
+        );
+
         // An unmapped host gets the not-set-up page and never reaches the node.
+        let before = new_connections.load(Ordering::SeqCst);
         let (status, _, body) = send("unmapped.example.com", "/", true).await;
         assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
         assert!(body.contains("not set up for Freenet"));
         assert_eq!(new_connections.load(Ordering::SeqCst), before);
 
-        // WebSocket upgrade: the Origin of the verified custom host is trusted,
-        // any other is refused by the existing Origin check.
+        // WebSocket upgrade over a real socket, so the positive case is the
+        // actual 101. The Origin must be the custom host itself: another
+        // verified custom host is refused like any foreign origin.
+        let (status, _, _) = send("other.example.com", "/", true).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "other host verified");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = {
+            let app = router
+                .clone()
+                .into_make_service_with_connect_info::<std::net::SocketAddr>();
+            tokio::spawn(async move { axum::serve(listener, app).await })
+        };
+        let real_ws = |host: &'static str, origin: &'static str| async move {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            // As relayed by the TLS proxy: hosted mode requires a user token
+            // and refuses one that did not arrive over https.
+            let mut req = format!(
+                "ws://{addr}/v1/contract/command?encodingProtocol=native&userToken=cdom-user"
+            )
+            .into_client_request()
+            .unwrap();
+            req.headers_mut()
+                .insert("x-forwarded-proto", "https".parse().unwrap());
+            req.headers_mut()
+                .insert(axum::http::header::HOST, host.parse().unwrap());
+            req.headers_mut()
+                .insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+            match tokio_tungstenite::connect_async(req).await {
+                Ok((_stream, resp)) => resp.status().as_u16(),
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => resp.status().as_u16(),
+                Err(other) => panic!("unexpected handshake failure: {other}"),
+            }
+        };
+        assert_eq!(
+            real_ws("app.example.com", "https://app.example.com").await,
+            101
+        );
+        assert_eq!(
+            real_ws("app.example.com", "https://other.example.com").await,
+            403,
+            "another verified custom host's origin"
+        );
+        assert_eq!(
+            real_ws("app.example.com", "https://evil.example.com").await,
+            403
+        );
+        assert_eq!(
+            real_ws("unmapped.example.com", "https://unmapped.example.com").await,
+            404,
+            "an unmapped host never reaches the WebSocket route"
+        );
+        server.abort();
+
+        // The same checks through the in-process router.
         let ws = |origin: &str| {
             axum::http::Request::builder()
                 .uri("/v1/contract/command?encodingProtocol=native")

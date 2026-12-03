@@ -132,7 +132,7 @@
         pts.detail =
           host +
           ' resolves to ' +
-          (d.host_addresses || []).join(', ') +
+          describeAddresses(d) +
           ', which is not this service.';
         pts.fix =
           'Replace its A/AAAA or CNAME records with this CNAME record. ' +
@@ -164,6 +164,19 @@
       retry: d.transient === true,
       host: host,
     };
+  }
+
+  // The check endpoint leaves out addresses that are not public unicast and
+  // reports how many it left out.
+  function describeAddresses(d) {
+    var shown = (d.host_addresses || []).slice();
+    var withheld = d.host_addresses_withheld || 0;
+    if (withheld > 0) {
+      shown.push(
+        withheld === 1 ? 'a private address' : withheld + ' private addresses',
+      );
+    }
+    return shown.length ? shown.join(', ') : 'other addresses';
   }
 
   // Ask the TLS front end for a certificate by visiting https://<host>/.

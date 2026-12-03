@@ -153,6 +153,35 @@ check(
     v.lines[1].fix.indexOf('A/AAAA records for 203.0.113.10') >= 0,
 );
 
+// The check endpoint leaves out non-public addresses; the page says so
+// without inventing one.
+v = describeChecks(
+  diag({
+    points_status: 'elsewhere',
+    host_addresses: [],
+    host_addresses_withheld: 1,
+    verified: false,
+  }),
+  null,
+);
+check(
+  'elsewhere with only a withheld address says "a private address"',
+  v.lines[1].detail.indexOf('resolves to a private address,') >= 0,
+);
+v = describeChecks(
+  diag({
+    points_status: 'elsewhere',
+    host_addresses: ['198.51.100.7'],
+    host_addresses_withheld: 2,
+    verified: false,
+  }),
+  null,
+);
+check(
+  'elsewhere lists public addresses and counts withheld ones',
+  v.lines[1].detail.indexOf('198.51.100.7, 2 private addresses') >= 0,
+);
+
 v = describeChecks(
   diag({ points_status: 'no_addresses', host_addresses: [], verified: false }),
   null,

@@ -1256,8 +1256,9 @@ fn request_logging_goes_through_the_redacting_helper() {
     );
     // Both TraceLayers use it.
     let server = scan_form(include_str!("../../../server.rs"));
+    // One: the loopback and non-loopback routers share `apply_outer_layers`.
     let layers = server.matches("TraceLayer::new_for_http()").count();
-    assert_eq!(layers, 2);
+    assert_eq!(layers, 1);
     assert_eq!(
         server
             .matches("TraceLayer::new_for_http().make_span_with(client_api::app_grants::make_request_span)")
