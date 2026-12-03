@@ -2019,20 +2019,12 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Calculate blocking threads: use CLI arg, or default (2x CPU cores, clamped to 4-32)
-    let max_blocking_threads = config_args.max_blocking_threads.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| (n.get() * 2).clamp(4, 32))
-            .unwrap_or(8)
-    });
+    let runtime_sizing = config_args.tokio_runtime_sizing();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1),
-        )
-        .max_blocking_threads(max_blocking_threads)
+        .worker_threads(runtime_sizing.worker_threads)
+        .max_blocking_threads(runtime_sizing.max_blocking_threads)
+        .thread_keep_alive(runtime_sizing.thread_keep_alive)
         // Name threads to distinguish main runtime from any rogue runtimes
         // Rogue runtimes would use default "tokio-runtime-w" name
         .thread_name("freenet-main")
@@ -2073,8 +2065,11 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         config.log_udp_only_settings();
         // The logger is needed before this info which is why it's here instead of above
         tracing::info!(
-            max_blocking_threads,
-            "Tokio runtime configured with bounded blocking thread pool"
+            worker_threads = runtime_sizing.worker_threads,
+            max_blocking_threads = runtime_sizing.max_blocking_threads,
+            thread_keep_alive_secs = runtime_sizing.thread_keep_alive.as_secs(),
+            desktop_profile = runtime_sizing.is_desktop_profile,
+            "Tokio runtime configured with bounded thread pools"
         );
         // Surface the early-`main` umask override now that tracing is
         // installed — operators with a custom `UMask=` see the change.
@@ -4975,5 +4970,36 @@ mod tests {
         for h in handles {
             assert!(h.join().expect("allocator thread panicked") > 0);
         }
+    }
+
+    #[test]
+    fn freenet_main_wires_tokio_runtime_sizing_and_keep_alive() {
+        let prod: String = production_region(include_str!("freenet.rs"))
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let builder_call = prod
+            .split_once("tokio::runtime::Builder::new_multi_thread()")
+            .expect("freenet_main must construct a multi-thread Tokio runtime")
+            .1;
+        let builder_stmt = builder_call
+            .split_once(".build()")
+            .expect("runtime builder must end with .build()")
+            .0;
+        assert!(
+            builder_stmt.contains(".worker_threads(runtime_sizing.worker_threads)"),
+            "runtime builder must wire runtime_sizing.worker_threads"
+        );
+        assert!(
+            builder_stmt.contains(".max_blocking_threads(runtime_sizing.max_blocking_threads)"),
+            "runtime builder must wire runtime_sizing.max_blocking_threads"
+        );
+        assert!(
+            builder_stmt.contains(".thread_keep_alive(runtime_sizing.thread_keep_alive)"),
+            "runtime builder must wire runtime_sizing.thread_keep_alive"
+        );
     }
 }

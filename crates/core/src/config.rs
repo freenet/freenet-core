@@ -161,7 +161,8 @@ pub struct ConfigArgs {
     pub version: bool,
 
     /// Maximum number of threads for blocking operations (WASM execution, etc.).
-    /// Default: 2x CPU cores, clamped to 4-32.
+    /// Default: 2x CPU cores, clamped to 4-16 for desktop peers and 4-32 for
+    /// gateways and hosted-mode servers.
     #[arg(long, env = "MAX_BLOCKING_THREADS")]
     pub max_blocking_threads: Option<usize>,
 
@@ -2326,6 +2327,37 @@ pub(crate) const DESKTOP_QUIC_MEMORY_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024
 /// [`MAX_RUNTIME_POOL_SIZE`].
 pub(crate) const DESKTOP_MAX_RUNTIME_POOL_SIZE: usize = 2;
 
+/// Maximum number of Tokio async worker threads for a
+/// [`MemoryProfile::Desktop`] peer (4 workers).
+///
+/// Desktop peers serve a single user's apps and at most 64 ring peers, so
+/// spawning 16-32 Tokio workers on high-core laptops wastes thread stacks,
+/// epoll wakeups, and cross-core work-stealing contention. Gateways and
+/// hosted-mode servers keep full `available_parallelism()` scaling.
+pub const DESKTOP_MAX_WORKER_THREADS: usize = 4;
+
+/// Maximum default Tokio blocking-pool threads for a
+/// [`MemoryProfile::Desktop`] peer (16 threads, vs 32 for servers) when
+/// `--max-blocking-threads` is not explicitly configured.
+pub const DESKTOP_MAX_BLOCKING_THREADS: usize = 16;
+
+/// Idle keep-alive for Tokio blocking and `block_in_place` replacement threads
+/// (60 s, up from Tokio's 10 s default).
+///
+/// Prevents blocking and replacement worker threads from exiting and
+/// respawning every 10 seconds across intermittent WASM execution and storage
+/// operations.
+pub const TOKIO_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
+
+/// Sizing parameters for the node's main Tokio multi-threaded runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokioRuntimeSizing {
+    pub worker_threads: usize,
+    pub max_blocking_threads: usize,
+    pub thread_keep_alive: Duration,
+    pub is_desktop_profile: bool,
+}
+
 impl MemoryProfile {
     /// Derive the memory profile from the node's role flags.
     pub(crate) const fn from_roles(is_gateway: bool, hosted_mode: bool) -> Self {
@@ -2388,6 +2420,130 @@ impl MemoryProfile {
             Self::Desktop => DESKTOP_MAX_RUNTIME_POOL_SIZE,
             Self::Server => MAX_RUNTIME_POOL_SIZE,
         }
+    }
+
+    /// Compute Tokio runtime thread sizing for this profile given host logical
+    /// core count and an optional explicit `--max-blocking-threads` override.
+    pub(crate) fn tokio_runtime_sizing(
+        self,
+        available_cores: usize,
+        explicit_max_blocking_threads: Option<usize>,
+    ) -> TokioRuntimeSizing {
+        let cores = available_cores.max(1);
+        let worker_threads = match self {
+            Self::Desktop => cores.min(DESKTOP_MAX_WORKER_THREADS),
+            Self::Server => cores,
+        };
+        let max_blocking_threads = explicit_max_blocking_threads
+            .map(|n| n.max(1))
+            .unwrap_or_else(|| match self {
+                Self::Desktop => (cores * 2).clamp(4, DESKTOP_MAX_BLOCKING_THREADS),
+                Self::Server => (cores * 2).clamp(4, 32),
+            });
+        TokioRuntimeSizing {
+            worker_threads,
+            max_blocking_threads,
+            thread_keep_alive: TOKIO_THREAD_KEEP_ALIVE,
+            is_desktop_profile: matches!(self, Self::Desktop),
+        }
+    }
+}
+
+/// Read-only peek of persisted role flags (`is_gateway` / `hosted-mode`) from
+/// `config.toml` or `config.json` in `dir`, using tiny stack space so it can
+/// run safely on the process main thread before the Tokio runtime is built
+/// (see `tests/main_thread_stack.rs`). Never creates, modifies, or deletes any
+/// file or directory.
+fn peek_persisted_roles(dir: &Path) -> (Option<bool>, Option<bool>) {
+    use std::io::Read;
+    const MAX_PEEK_BYTES: u64 = 256 * 1024;
+
+    let read_capped = |path: &Path| -> Option<String> {
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = String::new();
+        file.take(MAX_PEEK_BYTES).read_to_string(&mut buf).ok()?;
+        Some(buf)
+    };
+
+    let toml_path = dir.join("config.toml");
+    if toml_path.is_file() {
+        let Some(text) = read_capped(&toml_path) else {
+            return (None, None);
+        };
+        let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+            return (None, None);
+        };
+        // Match `CONFIG_KEY_SPELLINGS` winner order: `is_gateway` before `is-gateway`.
+        let is_gateway = table
+            .get("is_gateway")
+            .or_else(|| table.get("is-gateway"))
+            .and_then(|v| v.as_bool());
+        let hosted_mode = table.get("hosted-mode").and_then(|v| v.as_bool());
+        return (is_gateway, hosted_mode);
+    }
+
+    let json_path = dir.join("config.json");
+    if json_path.is_file() {
+        let Some(text) = read_capped(&json_path) else {
+            return (None, None);
+        };
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
+        else {
+            return (None, None);
+        };
+        let is_gateway = map
+            .get("is_gateway")
+            .or_else(|| map.get("is-gateway"))
+            .and_then(|v| v.as_bool());
+        let hosted_mode = map.get("hosted-mode").and_then(|v| v.as_bool());
+        return (is_gateway, hosted_mode);
+    }
+
+    (None, None)
+}
+
+impl ConfigArgs {
+    /// Resolve Tokio runtime thread sizing before building the runtime.
+    ///
+    /// Uses CLI/env role flags directly when they already establish server
+    /// mode (`--is-gateway` or `--hosted-mode`); otherwise performs a
+    /// lightweight, read-only peek of `config.toml` / `config.json` so
+    /// gateways and hosted-mode nodes configured via file keep full server
+    /// worker-thread scaling while desktop peers cap workers at
+    /// [`DESKTOP_MAX_WORKER_THREADS`].
+    pub fn tokio_runtime_sizing(&self) -> TokioRuntimeSizing {
+        let cores = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        self.tokio_runtime_sizing_for_cores(cores)
+    }
+
+    fn tokio_runtime_sizing_for_cores(&self, available_cores: usize) -> TokioRuntimeSizing {
+        let mut is_gateway = self.network_api.is_gateway;
+        let mut hosted_mode = self.ws_api.hosted_mode;
+
+        if !is_gateway && hosted_mode != Some(true) {
+            let peek_dir = if let Some(dir) = self.config_paths.config_dir.as_ref() {
+                Some(dir.clone())
+            } else if !cfg!(any(test, debug_assertions)) && self.id.is_none() {
+                ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)
+                    .map(|d| d.config_local_dir().to_path_buf())
+            } else {
+                None
+            };
+            if let Some(dir) = peek_dir {
+                let (file_gateway, file_hosted) = peek_persisted_roles(&dir);
+                if file_gateway == Some(true) {
+                    is_gateway = true;
+                }
+                if hosted_mode.is_none() {
+                    hosted_mode = file_hosted;
+                }
+            }
+        }
+
+        let profile = MemoryProfile::from_roles(is_gateway, hosted_mode.unwrap_or(false));
+        profile.tokio_runtime_sizing(available_cores, self.max_blocking_threads)
     }
 }
 
@@ -16029,5 +16185,140 @@ shutdown-drain-secs = 42
         // Values exceeding i64::MAX (TOML integer range) must return InvalidInput.
         let err = persist_total_bandwidth_limit(&config_path, Some(u64::MAX)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn desktop_tokio_runtime_sizing_caps_workers_and_sets_keep_alive() {
+        for (cores, expected_workers, expected_blocking) in [
+            (0, 1, 4),
+            (1, 1, 4),
+            (2, 2, 4),
+            (4, 4, 8),
+            (8, 4, 16),
+            (20, 4, 16),
+            (32, 4, 16),
+        ] {
+            let desktop = MemoryProfile::Desktop.tokio_runtime_sizing(cores, None);
+            assert_eq!(desktop.worker_threads, expected_workers, "cores={cores}");
+            assert_eq!(
+                desktop.max_blocking_threads, expected_blocking,
+                "cores={cores}"
+            );
+            assert_eq!(desktop.thread_keep_alive, Duration::from_secs(60));
+            assert!(desktop.is_desktop_profile);
+        }
+
+        for (cores, expected_workers, expected_blocking) in
+            [(0, 1, 4), (1, 1, 4), (4, 4, 8), (8, 8, 16), (20, 20, 32)]
+        {
+            let server = MemoryProfile::Server.tokio_runtime_sizing(cores, None);
+            assert_eq!(server.worker_threads, expected_workers, "cores={cores}");
+            assert_eq!(
+                server.max_blocking_threads, expected_blocking,
+                "cores={cores}"
+            );
+            assert_eq!(server.thread_keep_alive, Duration::from_secs(60));
+            assert!(!server.is_desktop_profile);
+        }
+
+        // Explicit --max-blocking-threads overrides the default for both profiles,
+        // while clamping 0 safely to 1 so tokio::runtime::Builder never panics.
+        assert_eq!(
+            MemoryProfile::Desktop
+                .tokio_runtime_sizing(20, Some(64))
+                .max_blocking_threads,
+            64
+        );
+        assert_eq!(
+            MemoryProfile::Server
+                .tokio_runtime_sizing(20, Some(64))
+                .max_blocking_threads,
+            64
+        );
+        assert_eq!(
+            MemoryProfile::Desktop
+                .tokio_runtime_sizing(20, Some(0))
+                .max_blocking_threads,
+            1
+        );
+    }
+
+    #[test]
+    fn config_args_tokio_runtime_sizing_detects_persisted_gateway_and_hosted_roles() {
+        let make_args = |dir: &std::path::Path| {
+            let mut args = ConfigArgs::default();
+            args.config_paths.config_dir = Some(dir.to_path_buf());
+            args
+        };
+
+        // Empty config dir defaults to Desktop profile (4 workers on 20-core host).
+        let empty = tempfile::tempdir().unwrap();
+        let sizing = make_args(empty.path()).tokio_runtime_sizing_for_cores(20);
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 16);
+
+        // Persisted `is_gateway = true` switches to Server profile.
+        let gw_toml = tempfile::tempdir().unwrap();
+        std::fs::write(gw_toml.path().join("config.toml"), "is_gateway = true\n").unwrap();
+        let sizing = make_args(gw_toml.path()).tokio_runtime_sizing_for_cores(20);
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 32);
+
+        // Persisted kebab-case `is-gateway = true` also switches to Server profile.
+        let gw_kebab = tempfile::tempdir().unwrap();
+        std::fs::write(gw_kebab.path().join("config.toml"), "is-gateway = true\n").unwrap();
+        let sizing = make_args(gw_kebab.path()).tokio_runtime_sizing_for_cores(20);
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        // Duplicate spellings follow CONFIG_KEY_SPELLINGS winner order (`is_gateway` wins).
+        let gw_dup = tempfile::tempdir().unwrap();
+        std::fs::write(
+            gw_dup.path().join("config.toml"),
+            "is_gateway = false\nis-gateway = true\n",
+        )
+        .unwrap();
+        let sizing = make_args(gw_dup.path()).tokio_runtime_sizing_for_cores(20);
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+
+        // Persisted `hosted-mode = true` switches to Server profile, unless CLI
+        // explicitly overrides `--hosted-mode false`.
+        let hosted = tempfile::tempdir().unwrap();
+        std::fs::write(hosted.path().join("config.toml"), "hosted-mode = true\n").unwrap();
+        let sizing = make_args(hosted.path()).tokio_runtime_sizing_for_cores(20);
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        let mut cli_off = make_args(hosted.path());
+        cli_off.ws_api.hosted_mode = Some(false);
+        let sizing = cli_off.tokio_runtime_sizing_for_cores(20);
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+
+        // `config.json` fallback works, while `config.toml` wins when both exist.
+        let json_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            json_dir.path().join("config.json"),
+            r#"{"is_gateway":true}"#,
+        )
+        .unwrap();
+        let sizing = make_args(json_dir.path()).tokio_runtime_sizing_for_cores(20);
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        std::fs::write(json_dir.path().join("config.toml"), "is_gateway = false\n").unwrap();
+        let sizing = make_args(json_dir.path()).tokio_runtime_sizing_for_cores(20);
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+
+        // Malformed TOML must not panic during pre-runtime peek.
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(broken.path().join("config.toml"), "not = [valid").unwrap();
+        let sizing = make_args(broken.path()).tokio_runtime_sizing_for_cores(20);
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
     }
 }
