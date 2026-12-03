@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn a_refused_second_attempt_leaves_the_first_running() {
         bounded(|| async {
-            // The whole 64 KiB spent: the refill by 3 s (about 3.3 KB) does
+            // The whole budget spent: the refill by 3 s (about 3.4 KB) does
             // not cover a second charge.
             let rest = PUNCH_BUDGET_BYTES - CLIENT_BYTES_PER_DIAL;
             let (result, calls, _, _) =

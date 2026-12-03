@@ -226,3 +226,31 @@ fn our_server_agrees_with_aws_lc() {
     assert_eq!(server.pub_key, kat("SERVER_SHARE"));
     assert_eq!(server.secret.secret_bytes(), &kat("SERVER_SECRET")[..]);
 }
+
+/// Every vector in `aws_lc_kat.txt` has the draft's length and appears once,
+/// so a truncated or hand-edited file fails here rather than as a mismatch
+/// the two tests above would report as a disagreement with aws-lc.
+#[test]
+fn the_aws_lc_vectors_have_the_drafts_lengths() {
+    let expected = [
+        ("CLIENT_SHARE", CLIENT_SHARE_LEN),
+        ("AWS_SERVER_SHARE", SERVER_SHARE_LEN),
+        ("CLIENT_SECRET", SHARED_SECRET_LEN),
+        ("AWS_CLIENT_SHARE", CLIENT_SHARE_LEN),
+        ("SERVER_SHARE", SERVER_SHARE_LEN),
+        ("SERVER_SECRET", SHARED_SECRET_LEN),
+    ];
+    let names: Vec<&str> = include_str!("aws_lc_kat.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| line.split_once(' ').expect("NAME hex").0)
+        .collect();
+    assert_eq!(
+        names,
+        expected.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+    );
+    for (name, len) in expected {
+        assert_eq!(kat(name).len(), len, "{name}");
+    }
+    assert_eq!((CLIENT_SHARE_LEN, SERVER_SHARE_LEN), (1216, 1120));
+}

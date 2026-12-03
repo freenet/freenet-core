@@ -2170,7 +2170,8 @@ Punches (native/punch.rs): byte 0x03 + 8 GlobalRng bytes, sent on the
   again in two Initials, so 13 of 14 after a Retry. A client setup is
   charged 17088 B per attempt (twice, 34176 B, when it starts its
   overlapping second attempt) and a server setup 288 B,
-  each charge before anything is sent. PunchBudget: 64 KiB per destination
+  each charge before anything is sent. PunchBudget: four client dials
+  (4 * CLIENT_BYTES_PER_DIAL, 68352 B) per destination
   per minute (an IPv4 address, or an IPv6 /64), and 1 MiB per minute for the
   node (provisional); 4096 destinations remembered, and a new one replaces
   the least recently charged only once that one has refilled (else
@@ -2204,9 +2205,9 @@ Not decided here (A5): fairness between the requesters that steer setups,
   for both budgets. A client setup that overlaps (a silent or lossy
   destination) is charged CLIENT_BYTES_PER_DIAL (17088 B: punches plus
   INITIALS_PER_DIAL 14, sized for the two-Initial hybrid ClientHello) twice,
-  34176 B, so a requester steering about 1.9 such setups a minute at one
-  destination empties that destination's budget (PUNCH_BUDGET_BYTES, 64 KiB;
-  about 3.8 a minute when each setup takes one attempt), blocking native
+  34176 B, so a requester steering two such setups a minute at one
+  destination empties that destination's budget (PUNCH_BUDGET_BYTES, four
+  dials, 68352 B; four a minute when each setup takes one attempt), blocking native
   setups to every peer behind it; steering about 31 a minute (about 61 with
   one attempt each) empties the node budget (NODE_PUNCH_BUDGET_BYTES, 1 MiB), blocking native
   setups to every destination. Both must be fair before UDP is removed.
@@ -2492,9 +2493,12 @@ Simulation: every node shares [::1], so the per-destination punch budget
   two datagrams (#6566; floor lowered to 0.90 and the jitter-edge floor to
   0.15 by Ian's decision, 2026-12-03). Cost:
   a client setup can spend two charges, so about two overlapped setups per
-  destination per minute fit PUNCH_BUDGET_BYTES instead of four (1.9 and 3.8
-  since the hybrid ClientHello raised INITIALS_PER_DIAL from 12 to 14). Jitter at
-  the window edges (gate 17) still fails mostly one-sided (PR-4, option b).
+  destination per minute fit PUNCH_BUDGET_BYTES instead of four
+  (PUNCH_BUDGET_BYTES is derived as four dials, so this holds when
+  INITIALS_PER_DIAL changes, as it did from 12 to 14 for the hybrid
+  ClientHello). Jitter at
+  the window edges (gate 17) still fails mostly one-sided (PR-4, option b;
+  the hybrid cost there is tracked in #6577).
   Gate 17's binding-expiry half is NOT demonstrated: at a 5 s lifetime no
   binding expires inside a setup (measured), and a lifetime short enough to
   expire one (200 ms) is under the round trip, so it fails every setup

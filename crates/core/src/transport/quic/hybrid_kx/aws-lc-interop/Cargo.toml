@@ -1,0 +1,26 @@
+# Interop harness for `hybrid_kx.rs` against rustls's aws-lc-rs X25519MLKEM768,
+# an independent implementation. It regenerates `../aws_lc_kat.txt`.
+#
+# A standalone workspace on purpose: aws-lc-rs is banned in freenet-core's
+# `deny.toml`, and this package is not a member of that workspace, so the
+# ban, the workspace lockfile and the release builds never see it. Recipe in
+# src/main.rs.
+[package]
+name = "hybrid-kx-aws-lc-interop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Stock rustls with the aws-lc-rs provider: the independent X25519MLKEM768.
+# Pinned to the rustls freenet-core links, so both sides speak one version.
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "ring", "prefer-post-quantum"] }
+# The module under test's own dependencies, as freenet-core names them.
+ring-crypto = { package = "ring", version = "0.17" }
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+zeroize = "1"
+hex = "0.4"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }

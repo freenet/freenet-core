@@ -44,6 +44,8 @@ const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 /// An X25519 public key or shared secret (RFC 7748).
 const X25519_LEN: usize = 32;
 /// The client's key share: encapsulation key, then X25519 public key.
+/// `pub(crate)` (with [`SERVER_SHARE_LEN`]) for the known-answer harness in
+/// `hybrid_kx/aws-lc-interop/`, which checks its vectors against them.
 pub(crate) const CLIENT_SHARE_LEN: usize = MLKEM768_ENCAPSULATION_KEY_LEN + X25519_LEN;
 /// The server's key share: ciphertext, then X25519 public key.
 pub(crate) const SERVER_SHARE_LEN: usize = MLKEM768_CIPHERTEXT_LEN + X25519_LEN;
@@ -113,7 +115,21 @@ fn combine(ml_kem: &[u8], x25519: &[u8; 32]) -> SharedSecret {
 
 /// The server's side: encapsulate to the client's key with `message` (the
 /// FIPS 203 `m`, 32 random bytes) and agree on X25519 with `scalar`.
-fn server_complete(
+///
+/// `pub(crate)`, like [`ClientKeyExchange`] and [`CLIENT_SHARE_LEN`], only
+/// for the known-answer harness in `hybrid_kx/aws-lc-interop/`, which compiles
+/// this file as its own module; nothing else in the crate calls it.
+///
+/// Secret copies: `StaticSecret::from(*scalar)` and `Array::from(*message)`
+/// take their input by value, so each makes a copy that the compiler may leave
+/// on the stack after this returns. The caller holds `message` and `scalar` in
+/// `Zeroizing`, `StaticSecret` and the ML-KEM shared secret are wiped on drop,
+/// and the combined secret is built in a `Zeroizing` buffer, but Rust cannot
+/// guarantee that a moved temporary is wiped. Avoiding that needs a
+/// constructor taking a reference, which neither `x25519-dalek` nor
+/// `hybrid-array` offers. The exposure is an ephemeral per-handshake secret
+/// in this process's own stack.
+pub(crate) fn server_complete(
     client_share: &[u8],
     message: &[u8; 32],
     scalar: &[u8; 32],
@@ -143,7 +159,8 @@ fn server_complete(
 }
 
 /// The client's side, between its ClientHello and the server's reply.
-struct ClientKeyExchange {
+/// `pub(crate)` for the known-answer harness, as for [`server_complete`].
+pub(crate) struct ClientKeyExchange {
     decapsulation_key: DecapsulationKey768,
     x25519: StaticSecret,
     /// The key share sent: encapsulation key, then X25519 public key.
@@ -152,7 +169,9 @@ struct ClientKeyExchange {
 
 impl ClientKeyExchange {
     /// Keys from `seed` (the FIPS 203 `d || z`) and the X25519 `scalar`.
-    fn new(seed: &[u8; 64], scalar: &[u8; 32]) -> Self {
+    /// `Array::from(*seed)` and `StaticSecret::from(*scalar)` copy their
+    /// input by value; see [`server_complete`] on such copies.
+    pub(crate) fn new(seed: &[u8; 64], scalar: &[u8; 32]) -> Self {
         let decapsulation_key = DecapsulationKey768::from_seed(Array::from(*seed));
         let x25519 = StaticSecret::from(*scalar);
         let mut share = Vec::with_capacity(CLIENT_SHARE_LEN);
