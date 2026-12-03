@@ -111,17 +111,22 @@ impl Drop for Node {
 }
 
 impl Node {
-    fn spawn(dir: &Path, extra_args: &[&str], worker_stack: usize) -> anyhow::Result<Self> {
+    fn spawn(
+        dir: &Path,
+        extra_args: &[&str],
+        worker_stack: usize,
+        pass_is_gateway_flag: bool,
+    ) -> anyhow::Result<Self> {
         let log_dir = dir.join("logs");
         std::fs::create_dir_all(&log_dir)?;
         let ws_port = reserve_port()?.to_string();
         let network_port = reserve_port()?.to_string();
         let dir_arg = dir.to_string_lossy().into_owned();
         let log_arg = log_dir.to_string_lossy().into_owned();
-        let child = Command::new("/bin/sh")
-            // `$0` is the binary and `$@` its arguments; `exec` keeps the
-            // limit for the node's own main thread.
-            .arg("-c")
+        let mut cmd = Command::new("/bin/sh");
+        // `$0` is the binary and `$@` its arguments; `exec` keeps the
+        // limit for the node's own main thread.
+        cmd.arg("-c")
             .arg(format!("ulimit -s {MAIN_STACK_KIB} && exec \"$0\" \"$@\""))
             .arg(env!("CARGO_BIN_EXE_freenet"))
             .arg("network")
@@ -137,13 +142,18 @@ impl Node {
             .env_remove("FREENET_DISABLE_LOGS")
             .env_remove("FREENET_LOG_FORMAT")
             .env_remove("FREENET_TRANSPORT_QUIC")
+            .env_remove("MAX_BLOCKING_THREADS")
+            .env_remove("FREENET_HOSTED_MODE")
             .args(["--ws-api-address", "127.0.0.1"])
             .args(["--ws-api-port", &ws_port])
             .args(["--network-address", "127.0.0.1"])
             .args(["--network-port", &network_port])
             .args(["--public-network-address", "127.0.0.1"])
-            .args(["--public-network-port", &network_port])
-            .arg("--is-gateway")
+            .args(["--public-network-port", &network_port]);
+        if pass_is_gateway_flag {
+            cmd.arg("--is-gateway");
+        }
+        let child = cmd
             .arg("--skip-load-from-network")
             .arg("--ignore-protocol-checking")
             .arg("--disable-auto-update")
@@ -189,12 +199,13 @@ impl Node {
     }
 }
 
-fn starts_and_runs_with_a_small_main_stack(
+fn starts_and_runs_with_a_small_main_stack_in(
+    dir: &Path,
     extra_args: &[&str],
     worker_stack: usize,
-) -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut node = Node::spawn(dir.path(), extra_args, worker_stack)?;
+    pass_is_gateway_flag: bool,
+) -> anyhow::Result<String> {
+    let mut node = Node::spawn(dir, extra_args, worker_stack, pass_is_gateway_flag)?;
     let deadline = Instant::now() + Duration::from_secs(120);
     while !node.logs().contains(LISTENER_OPEN) {
         if let Some(exit) = node.exited()? {
@@ -218,6 +229,15 @@ fn starts_and_runs_with_a_small_main_stack(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    Ok(node.logs())
+}
+
+fn starts_and_runs_with_a_small_main_stack(
+    extra_args: &[&str],
+    worker_stack: usize,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    starts_and_runs_with_a_small_main_stack_in(dir.path(), extra_args, worker_stack, true)?;
     Ok(())
 }
 
@@ -251,4 +271,59 @@ fn the_node_starts_with_workers_at_three_quarters_of_their_production_stack() ->
         &["--transport-quic", "prefer"],
         EARLY_WARNING_WORKER_STACK,
     )
+}
+
+/// Persisted `config.toml` (`is_gateway = true`, `max_blocking_threads = 37`)
+/// without `--is-gateway` or `--max-blocking-threads` on the CLI: exercises the
+/// pre-runtime config peek (`ConfigArgs::tokio_runtime_sizing`) on the 640 KiB
+/// main-thread stack and confirms the peeked settings reach the Tokio runtime
+/// builder across a real restart. Uses 37 because the default formula clamps to
+/// `[4, 32]` (fallback 8), so 37 can never pass vacuously on any host core count.
+#[test]
+fn the_node_starts_with_a_small_main_thread_stack_and_persisted_config_peek() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    // Boot once with CLI flags so the node persists a real `config.toml`.
+    starts_and_runs_with_a_small_main_stack_in(
+        dir.path(),
+        &["--max-blocking-threads", "37"],
+        PRODUCTION_WORKER_STACK,
+        true,
+    )?;
+    assert!(
+        dir.path().join("config.toml").is_file(),
+        "first boot should persist config.toml"
+    );
+    // Clear first-boot logs so assertions check only the reboot's startup log.
+    std::fs::remove_dir_all(dir.path().join("logs"))?;
+
+    // Reboot without `--is-gateway` or `--max-blocking-threads` on the CLI.
+    let logs = starts_and_runs_with_a_small_main_stack_in(
+        dir.path(),
+        &[],
+        PRODUCTION_WORKER_STACK,
+        false,
+    )?;
+    let expected_workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1);
+    let expected_workers_tok = format!("worker_threads={expected_workers}");
+    let sizing_line = logs
+        .lines()
+        .find(|l| l.contains("Tokio runtime configured with bounded thread pools"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("missing Tokio runtime sizing log line on reboot; logs:\n{logs}")
+        })?;
+    let tokens: Vec<&str> = sizing_line.split_whitespace().collect();
+    assert!(
+        tokens.contains(&expected_workers_tok.as_str())
+            && tokens.contains(&"max_blocking_threads=37")
+            && tokens.contains(&"thread_keep_alive_secs=60")
+            && tokens.contains(&"desktop_profile=false"),
+        "expected reboot sizing log line to confirm peeked gateway + max_blocking_threads sizing \
+         (wanted {expected_workers_tok}, max_blocking_threads=37, thread_keep_alive_secs=60, \
+         desktop_profile=false); line:\n{sizing_line}"
+    );
+    Ok(())
 }

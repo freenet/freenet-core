@@ -669,14 +669,17 @@ impl ConfigArgs {
     }
 
     #[cfg(test)]
-    fn read_config(dir: &PathBuf) -> std::io::Result<Option<Config>> {
+    fn read_config(dir: &Path) -> std::io::Result<Option<Config>> {
         Self::read_config_with_meta(dir).map(|opt| opt.map(|(cfg, _)| cfg))
     }
 
-    /// Reads the configuration file from `dir`, also reporting whether
-    /// `max-number-of-connections` was explicitly present in the file (as
-    /// opposed to populated by serde's field default).
-    fn read_config_with_meta(dir: &PathBuf) -> std::io::Result<Option<(Config, bool)>> {
+    /// Locate the configuration file in `dir`, preferring exact `config.toml`,
+    /// then exact `config.json`, then a fallback `config*.toml`/`config*.json`
+    /// entry. Exact matches never call `read_dir` (#5038).
+    fn locate_config_file(
+        dir: &Path,
+        emit_warnings: bool,
+    ) -> std::io::Result<Option<(PathBuf, &'static str)>> {
         if !dir.exists() {
             return Ok(None);
         }
@@ -690,11 +693,14 @@ impl ConfigArgs {
         // — which is what `read_config_finds_exact_config_without_listing_the_directory`
         // pins. (#5038)
         const EXACT_NAMES: &[(&str, &str)] = &[("config.toml", "toml"), ("config.json", "json")];
-        let mut config_args: Option<(String, String)> = None;
-        for (filename, ext) in EXACT_NAMES {
-            if dir.join(filename).is_file() {
-                tracing::debug!(filename = %filename, "Found exact configuration file");
-                config_args = Some((filename.to_string(), ext.to_string()));
+        let mut located: Option<(PathBuf, &'static str)> = None;
+        for &(filename, ext) in EXACT_NAMES {
+            let candidate = dir.join(filename);
+            if candidate.is_file() {
+                if emit_warnings {
+                    tracing::debug!(filename = %filename, "Found exact configuration file");
+                }
+                located = Some((candidate, ext));
                 break;
             }
         }
@@ -707,7 +713,8 @@ impl ConfigArgs {
         // never read again. Silently preferring one of two present configs is
         // the same invisible-config failure this fix exists to remove, so say
         // which one won.
-        if matches!(config_args.as_ref(), Some((name, _)) if name == "config.toml")
+        if emit_warnings
+            && matches!(located.as_ref(), Some((p, _)) if p.file_name().is_some_and(|n| n == "config.toml"))
             && dir.join("config.json").is_file()
         {
             tracing::warn!(
@@ -717,57 +724,64 @@ impl ConfigArgs {
             );
         }
 
-        if config_args.is_none() {
+        if located.is_none() {
             let mut read_dir = std::fs::read_dir(dir)?;
-            config_args = read_dir.find_map(|e| {
-                if let Ok(e) = e {
-                    if e.path().is_dir() {
-                        return None;
-                    }
-                    let filename = e.file_name().to_string_lossy().into_owned();
-                    let ext = filename.rsplit('.').next().map(|s| s.to_owned());
-                    if let Some(ext) = ext {
-                        if filename.starts_with("config") {
-                            match ext.as_str() {
-                                "toml" => {
-                                    // `warn`, not `debug`: #5038 is about a
-                                    // config that is invisibly not the one you
-                                    // edited. Loading `config.bak.toml` because
-                                    // no `config.toml` exists is exactly that,
-                                    // and at debug level nobody sees it.
-                                    tracing::warn!(
-                                        filename = %filename,
-                                        "no exact config.toml/config.json found; falling back to this \
-                                         config* file. Rename it to config.toml if it is the one you edit."
-                                    );
-                                    return Some((filename, ext));
-                                }
-                                "json" => {
-                                    // Same reasoning as the `toml` arm above.
-                                    // A fuzzy-matched `config*.json` is just as
-                                    // invisibly-not-the-file-you-edited.
-                                    tracing::warn!(
-                                        filename = %filename,
-                                        "no exact config.toml/config.json found; falling back to this \
-                                         config* file. Rename it to config.json if it is the one you edit."
-                                    );
-                                    return Some((filename, ext));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+            located = read_dir.find_map(|e| {
+                let e = e.ok()?;
+                let path = e.path();
+                if path.is_dir() {
+                    return None;
                 }
-
-                None
+                let filename = e.file_name().to_string_lossy().into_owned();
+                if !filename.starts_with("config") {
+                    return None;
+                }
+                let ext = filename.rsplit('.').next()?;
+                match ext {
+                    "toml" => {
+                        if emit_warnings {
+                            // `warn`, not `debug`: #5038 is about a
+                            // config that is invisibly not the one you
+                            // edited. Loading `config.bak.toml` because
+                            // no `config.toml` exists is exactly that,
+                            // and at debug level nobody sees it.
+                            tracing::warn!(
+                                filename = %filename,
+                                "no exact config.toml/config.json found; falling back to this \
+                                 config* file. Rename it to config.toml if it is the one you edit."
+                            );
+                        }
+                        Some((path, "toml"))
+                    }
+                    "json" => {
+                        if emit_warnings {
+                            // Same reasoning as the `toml` arm above.
+                            // A fuzzy-matched `config*.json` is just as
+                            // invisibly-not-the-file-you-edited.
+                            tracing::warn!(
+                                filename = %filename,
+                                "no exact config.toml/config.json found; falling back to this \
+                                 config* file. Rename it to config.json if it is the one you edit."
+                            );
+                        }
+                        Some((path, "json"))
+                    }
+                    _ => None,
+                }
             });
         }
 
-        match config_args {
-            Some((filename, ext)) => {
-                let path = dir.join(filename).with_extension(&ext);
+        Ok(located)
+    }
+
+    /// Reads the configuration file from `dir`, also reporting whether
+    /// `max-number-of-connections` was explicitly present in the file (as
+    /// opposed to populated by serde's field default).
+    fn read_config_with_meta(dir: &Path) -> std::io::Result<Option<(Config, bool)>> {
+        match Self::locate_config_file(dir, true)? {
+            Some((path, ext)) => {
                 tracing::debug!(path = ?path, "Reading configuration file");
-                match ext.as_str() {
+                match ext {
                     "toml" => {
                         let mut file = File::open(&path)?;
                         let mut content = String::new();
@@ -2326,6 +2340,44 @@ pub(crate) const DESKTOP_QUIC_MEMORY_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024
 /// [`MAX_RUNTIME_POOL_SIZE`].
 pub(crate) const DESKTOP_MAX_RUNTIME_POOL_SIZE: usize = 2;
 
+/// Maximum number of Tokio async worker threads for a
+/// [`MemoryProfile::Desktop`] peer (4 workers).
+///
+/// Desktop peers serve a single user's apps and at most 64 ring peers, so
+/// spawning 16-32 Tokio workers on high-core laptops wastes thread stacks,
+/// epoll wakeups, and cross-core work-stealing contention. Gateways and
+/// hosted-mode servers keep full `available_parallelism()` scaling.
+pub(crate) const DESKTOP_MAX_WORKER_THREADS: usize = 4;
+
+/// Default upper bound on Tokio blocking-pool threads (`(cores * 2).clamp(4, 32)`).
+///
+/// Tokio spawns blocking threads lazily on demand, so retaining 32 slots of
+/// burst headroom costs zero idle threads on quiet desktop peers while
+/// avoiding blocking-pool saturation during concurrent zstd compression, WASM
+/// execution, and disk reads.
+pub(crate) const DEFAULT_MAX_BLOCKING_THREADS_CAP: usize = 32;
+
+/// Fallback `max_blocking_threads` when `std::thread::available_parallelism`
+/// fails.
+const DEFAULT_MAX_BLOCKING_THREADS_FALLBACK: usize = 8;
+
+/// Idle keep-alive for Tokio blocking and `block_in_place` replacement threads
+/// (60 s, up from Tokio's 10 s default).
+///
+/// Prevents blocking and replacement worker threads from exiting and
+/// respawning every 10 seconds across intermittent WASM execution and storage
+/// operations.
+pub(crate) const TOKIO_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
+
+/// Sizing parameters for the node's main Tokio multi-threaded runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokioRuntimeSizing {
+    pub worker_threads: usize,
+    pub max_blocking_threads: usize,
+    pub thread_keep_alive: Duration,
+    pub is_desktop_profile: bool,
+}
+
 impl MemoryProfile {
     /// Derive the memory profile from the node's role flags.
     pub(crate) const fn from_roles(is_gateway: bool, hosted_mode: bool) -> Self {
@@ -2389,6 +2441,163 @@ impl MemoryProfile {
             Self::Server => MAX_RUNTIME_POOL_SIZE,
         }
     }
+
+    /// Compute Tokio runtime thread sizing for this profile given host logical
+    /// core count (or `None` if `available_parallelism()` failed) and an
+    /// optional explicit `max_blocking_threads` override.
+    pub(crate) fn tokio_runtime_sizing(
+        self,
+        available_cores: Option<usize>,
+        explicit_max_blocking_threads: Option<usize>,
+    ) -> TokioRuntimeSizing {
+        let cores = available_cores.unwrap_or(1).max(1);
+        let worker_threads = match self {
+            Self::Desktop => cores.min(DESKTOP_MAX_WORKER_THREADS),
+            Self::Server => cores,
+        };
+        let max_blocking_threads = explicit_max_blocking_threads
+            // Clamp to `1..=(usize::MAX - worker_threads)` so Tokio's
+            // `max_blocking_threads > 0` check and `max_blocking_threads +
+            // worker_threads` blocking-pool sizing can neither panic nor wrap.
+            .map(|n| n.clamp(1, usize::MAX - worker_threads))
+            .unwrap_or_else(|| default_max_blocking_threads_for_cores(available_cores));
+        TokioRuntimeSizing {
+            worker_threads,
+            max_blocking_threads,
+            thread_keep_alive: TOKIO_THREAD_KEEP_ALIVE,
+            is_desktop_profile: matches!(self, Self::Desktop),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PersistedRuntimeHints {
+    is_gateway: Option<bool>,
+    hosted_mode: Option<bool>,
+    max_blocking_threads: Option<usize>,
+}
+
+/// Read-only peek of persisted runtime hints (`is_gateway`, `hosted-mode`, and
+/// `max_blocking_threads`) from the config file selected by
+/// [`ConfigArgs::locate_config_file`], using small stack space so it can run on
+/// the process main thread before the Tokio runtime is built (see
+/// `tests/main_thread_stack.rs`). Never creates, modifies, or deletes any file
+/// or directory.
+fn peek_persisted_runtime_hints(dir: &Path) -> PersistedRuntimeHints {
+    fn spellings_for(key: &str) -> &'static [&'static str] {
+        CONFIG_KEY_SPELLINGS
+            .iter()
+            .copied()
+            .find(|group| group.contains(&key))
+            .expect("runtime hint key must be listed in CONFIG_KEY_SPELLINGS")
+    }
+
+    let Ok(Some((path, ext))) = ConfigArgs::locate_config_file(dir, false) else {
+        return PersistedRuntimeHints::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return PersistedRuntimeHints::default();
+    };
+
+    match ext {
+        "toml" => {
+            let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+                return PersistedRuntimeHints::default();
+            };
+            // Follow `CONFIG_KEY_SPELLINGS` winner order so peek matches `read_config_with_meta`.
+            let is_gateway = spellings_for("is_gateway")
+                .iter()
+                .find_map(|k| table.get(*k))
+                .and_then(|v| v.as_bool());
+            let hosted_mode = table.get("hosted-mode").and_then(|v| v.as_bool());
+            let max_blocking_threads = spellings_for("max_blocking_threads")
+                .iter()
+                .find_map(|k| table.get(*k))
+                .and_then(|v| v.as_integer())
+                .and_then(|n| usize::try_from(n).ok());
+            PersistedRuntimeHints {
+                is_gateway,
+                hosted_mode,
+                max_blocking_threads,
+            }
+        }
+        "json" => {
+            let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(&text)
+            else {
+                return PersistedRuntimeHints::default();
+            };
+            // Follow `CONFIG_KEY_SPELLINGS` winner order and match `read_config_with_meta`
+            // JSON null stripping (#5124): a `null` primary spelling must not shadow
+            // a non-null alias.
+            let is_gateway = spellings_for("is_gateway")
+                .iter()
+                .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
+                .and_then(|v| v.as_bool());
+            let hosted_mode = map
+                .get("hosted-mode")
+                .filter(|v| !v.is_null())
+                .and_then(|v| v.as_bool());
+            let max_blocking_threads = spellings_for("max_blocking_threads")
+                .iter()
+                .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| usize::try_from(n).ok());
+            PersistedRuntimeHints {
+                is_gateway,
+                hosted_mode,
+                max_blocking_threads,
+            }
+        }
+        _ => PersistedRuntimeHints::default(),
+    }
+}
+
+impl ConfigArgs {
+    /// Resolve Tokio runtime thread sizing before building the runtime.
+    ///
+    /// Performs a lightweight, read-only peek of the config file when needed
+    /// so gateways, hosted-mode nodes, and explicit `max_blocking_threads`
+    /// settings configured via file are honored, while desktop peers cap
+    /// async workers at `DESKTOP_MAX_WORKER_THREADS` (4).
+    pub fn tokio_runtime_sizing(&self) -> TokioRuntimeSizing {
+        let cores = std::thread::available_parallelism().map(usize::from).ok();
+        self.tokio_runtime_sizing_for_cores(cores)
+    }
+
+    fn tokio_runtime_sizing_for_cores(&self, available_cores: Option<usize>) -> TokioRuntimeSizing {
+        let mut is_gateway = self.network_api.is_gateway;
+        let mut hosted_mode = self.ws_api.hosted_mode;
+        let mut max_blocking_threads = self.max_blocking_threads;
+
+        let needs_role_peek = !is_gateway && hosted_mode != Some(true);
+        let needs_blocking_peek = max_blocking_threads.is_none();
+        if needs_role_peek || needs_blocking_peek {
+            let peek_dir = if let Some(dir) = self.config_paths.config_dir.as_ref() {
+                Some(dir.clone())
+            } else if !cfg!(any(test, debug_assertions)) && self.id.is_none() {
+                ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)
+                    .map(|d| d.config_local_dir().to_path_buf())
+            } else {
+                None
+            };
+            if let Some(dir) = peek_dir {
+                let hints = peek_persisted_runtime_hints(&dir);
+                if hints.is_gateway == Some(true) {
+                    is_gateway = true;
+                }
+                if hosted_mode.is_none() {
+                    hosted_mode = hints.hosted_mode;
+                }
+                if max_blocking_threads.is_none() {
+                    max_blocking_threads = hints.max_blocking_threads;
+                }
+            }
+        }
+
+        let profile = MemoryProfile::from_roles(is_gateway, hosted_mode.unwrap_or(false));
+        profile.tokio_runtime_sizing(available_cores, max_blocking_threads)
+    }
 }
 
 /// Resolve the runtime executor pool size for a [`MemoryProfile::Server`] node
@@ -2450,10 +2659,20 @@ fn resolve_pool_size_for_profile(
 }
 
 /// Default max blocking threads: 2x CPU cores, clamped to 4-32.
+fn default_max_blocking_threads_for_cores(available_cores: Option<usize>) -> usize {
+    available_cores
+        .map(|n| {
+            n.saturating_mul(2)
+                .clamp(4, DEFAULT_MAX_BLOCKING_THREADS_CAP)
+        })
+        .unwrap_or(DEFAULT_MAX_BLOCKING_THREADS_FALLBACK)
+}
+
+/// Default max blocking threads: 2x CPU cores, clamped to 4-32.
 fn default_max_blocking_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() * 2).clamp(4, 32))
-        .unwrap_or(8)
+    default_max_blocking_threads_for_cores(
+        std::thread::available_parallelism().map(usize::from).ok(),
+    )
 }
 
 /// Default operator-facing budget for hosted contract state (RAM-scaled).
@@ -8786,7 +9005,7 @@ shutdown-drain-secs = 42
             fs::write(dir.join(decoy), &decoy_toml).unwrap();
         }
 
-        let cfg = ConfigArgs::read_config(&dir.to_path_buf())
+        let cfg = ConfigArgs::read_config(dir)
             .expect("read_config should succeed")
             .expect("a config file should be found");
 
@@ -8912,7 +9131,7 @@ shutdown-drain-secs = 42
         // about precedence and not about the json being unreadable.
         let json_only = tempfile::tempdir().unwrap();
         fs::write(json_only.path().join("config.json"), &json_src).unwrap();
-        let decoy = ConfigArgs::read_config(&json_only.path().to_path_buf())
+        let decoy = ConfigArgs::read_config(json_only.path())
             .expect("the json decoy must itself be readable")
             .expect("config.json is present");
         assert_eq!(
@@ -8926,7 +9145,7 @@ shutdown-drain-secs = 42
         fs::write(dir.join("config.toml"), &toml_src).unwrap();
         fs::write(dir.join("config.json"), &json_src).unwrap();
 
-        let cfg = ConfigArgs::read_config(&dir.to_path_buf())
+        let cfg = ConfigArgs::read_config(dir)
             .expect("read_config should succeed")
             .expect("a config file should be found");
         assert_eq!(
@@ -8949,7 +9168,7 @@ shutdown-drain-secs = 42
             .replace("log_level = \"debug\"", "log_level = \"warn\"");
         fs::write(dir.join("config.bak.toml"), &backup_toml).unwrap();
 
-        let cfg = ConfigArgs::read_config(&dir.to_path_buf())
+        let cfg = ConfigArgs::read_config(dir)
             .expect("read_config should succeed")
             .expect("a config file should be found");
 
@@ -8981,7 +9200,7 @@ shutdown-drain-secs = 42
         );
         std::fs::write(temp_dir.path().join("config.toml"), doc).unwrap();
 
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("a config spelling one key two ways must still load")
             .expect("config.toml is present");
         assert_eq!(
@@ -9019,7 +9238,7 @@ shutdown-drain-secs = 42
         );
         std::fs::write(temp_dir.path().join("config.toml"), doc).unwrap();
 
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("two aliases of one key must not stop the node booting")
             .expect("config.toml is present");
         assert_eq!(cfg.network_api.public_port, Some(31339));
@@ -9148,7 +9367,7 @@ shutdown-drain-secs = 42
             serde_json::to_string_pretty(&doc).unwrap(),
         )
         .unwrap();
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("a config.json using the hyphenated key must load")
             .expect("config.json is present");
         assert_eq!(cfg.network_api.bandwidth_limit, Some(3_000_001));
@@ -9164,7 +9383,7 @@ shutdown-drain-secs = 42
             serde_json::to_string_pretty(&doc).unwrap(),
         )
         .unwrap();
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("a config.json naming one key twice must still load")
             .expect("config.json is present");
         assert_eq!(
@@ -9204,7 +9423,7 @@ shutdown-drain-secs = 42
             )
             .unwrap();
 
-            let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+            let cfg = ConfigArgs::read_config(temp_dir.path())
                 .unwrap_or_else(|e| panic!("{name}: the node must still start: {e}"))
                 .unwrap_or_else(|| panic!("{name}: config.json is present"));
             assert_eq!(
@@ -9230,7 +9449,7 @@ shutdown-drain-secs = 42
             serde_json::to_string(&doc).unwrap(),
         )
         .unwrap();
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("a lone null must not be an error")
             .expect("config.json is present");
         assert_eq!(cfg.network_api.bandwidth_limit, None);
@@ -9266,7 +9485,7 @@ shutdown-drain-secs = 42
         write(temp_dir.path(), &|object| {
             object.insert("max_blocking_threads".to_string(), serde_json::Value::Null);
         });
-        ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        ConfigArgs::read_config(temp_dir.path())
             .expect_err("a lone null on a non-Option key must stay an error");
 
         // And an unrelated type error in a document containing a lone null
@@ -9276,7 +9495,7 @@ shutdown-drain-secs = 42
             object.insert("bandwidth_limit".to_string(), serde_json::Value::Null);
             object.insert("ws-api-port".to_string(), "not a port".into());
         });
-        let err = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let err = ConfigArgs::read_config(temp_dir.path())
             .expect_err("a type error must still be an error")
             .to_string();
         assert!(
@@ -9508,7 +9727,7 @@ shutdown-drain-secs = 42
             "max_blocking_threads = \"not a number\"",
         );
         std::fs::write(temp_dir.path().join("config.toml"), doc).unwrap();
-        let err = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let err = ConfigArgs::read_config(temp_dir.path())
             .expect_err("a type error must still be an error")
             .to_string();
         assert!(
@@ -16029,5 +16248,310 @@ shutdown-drain-secs = 42
         // Values exceeding i64::MAX (TOML integer range) must return InvalidInput.
         let err = persist_total_bandwidth_limit(&config_path, Some(u64::MAX)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn desktop_tokio_runtime_sizing_caps_workers_and_sets_keep_alive() {
+        for (cores, expected_workers, expected_blocking) in [
+            (None, 1, 8),
+            (Some(0), 1, 4),
+            (Some(1), 1, 4),
+            (Some(2), 2, 4),
+            (Some(3), 3, 6),
+            (Some(4), 4, 8),
+            (Some(5), 4, 10),
+            (Some(8), 4, 16),
+            (Some(16), 4, 32),
+            (Some(17), 4, 32),
+            (Some(20), 4, 32),
+            (Some(32), 4, 32),
+            (Some(usize::MAX), 4, 32),
+        ] {
+            let desktop = MemoryProfile::Desktop.tokio_runtime_sizing(cores, None);
+            assert_eq!(desktop.worker_threads, expected_workers, "cores={cores:?}");
+            assert_eq!(
+                desktop.max_blocking_threads, expected_blocking,
+                "cores={cores:?}"
+            );
+            assert_eq!(desktop.thread_keep_alive, Duration::from_secs(60));
+            assert!(desktop.is_desktop_profile);
+        }
+
+        for (cores, expected_workers, expected_blocking) in [
+            (None, 1, 8),
+            (Some(0), 1, 4),
+            (Some(1), 1, 4),
+            (Some(3), 3, 6),
+            (Some(4), 4, 8),
+            (Some(5), 5, 10),
+            (Some(8), 8, 16),
+            (Some(16), 16, 32),
+            (Some(17), 17, 32),
+            (Some(20), 20, 32),
+            (Some(usize::MAX), usize::MAX, 32),
+        ] {
+            let server = MemoryProfile::Server.tokio_runtime_sizing(cores, None);
+            assert_eq!(server.worker_threads, expected_workers, "cores={cores:?}");
+            assert_eq!(
+                server.max_blocking_threads, expected_blocking,
+                "cores={cores:?}"
+            );
+            assert_eq!(server.thread_keep_alive, Duration::from_secs(60));
+            assert!(!server.is_desktop_profile);
+        }
+
+        // Explicit --max-blocking-threads overrides the default for both profiles
+        // (both above and below the default floor), while clamping to
+        // `1..=(usize::MAX - worker_threads)` so tokio::runtime::Builder never
+        // panics or overflows `max_blocking_threads + worker_threads`.
+        for profile in [MemoryProfile::Desktop, MemoryProfile::Server] {
+            assert_eq!(
+                profile
+                    .tokio_runtime_sizing(Some(20), Some(64))
+                    .max_blocking_threads,
+                64
+            );
+            assert_eq!(
+                profile
+                    .tokio_runtime_sizing(Some(20), Some(2))
+                    .max_blocking_threads,
+                2
+            );
+            assert_eq!(
+                profile
+                    .tokio_runtime_sizing(Some(20), Some(0))
+                    .max_blocking_threads,
+                1
+            );
+            let maxed = profile.tokio_runtime_sizing(Some(20), Some(usize::MAX));
+            assert_eq!(
+                maxed.max_blocking_threads,
+                usize::MAX - maxed.worker_threads
+            );
+        }
+    }
+
+    #[test]
+    fn config_args_tokio_runtime_sizing_detects_persisted_gateway_and_hosted_roles() {
+        let make_args = |dir: &std::path::Path| {
+            let mut args = ConfigArgs::default();
+            args.config_paths.config_dir = Some(dir.to_path_buf());
+            args
+        };
+
+        // Default `ConfigArgs` (`config_dir = None` under test/debug) and a
+        // nonexistent `config_dir` stay read-only and default to Desktop profile.
+        let default_sizing = ConfigArgs::default().tokio_runtime_sizing_for_cores(Some(20));
+        assert!(default_sizing.is_desktop_profile);
+        assert_eq!(default_sizing.worker_threads, 4);
+        assert_eq!(default_sizing.max_blocking_threads, 32);
+
+        let missing_parent = tempfile::tempdir().unwrap();
+        let missing_dir = missing_parent.path().join("does-not-exist");
+        let missing_sizing = make_args(&missing_dir).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(missing_sizing.is_desktop_profile);
+        assert_eq!(missing_sizing.worker_threads, 4);
+        assert!(
+            !missing_dir.exists(),
+            "pre-runtime config peek must be strictly read-only"
+        );
+
+        // Empty config dir defaults to Desktop profile (4 workers, 32 blocking on 20-core host).
+        let empty = tempfile::tempdir().unwrap();
+        let sizing = make_args(empty.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 32);
+
+        // CLI flags take effect directly without needing a config file.
+        let mut cli_gw = make_args(empty.path());
+        cli_gw.network_api.is_gateway = true;
+        let sizing = cli_gw.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        let mut cli_hosted = make_args(empty.path());
+        cli_hosted.ws_api.hosted_mode = Some(true);
+        cli_hosted.max_blocking_threads = Some(64);
+        let sizing = cli_hosted.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 64);
+
+        // Desktop peer (`!is_gateway && !hosted_mode`) inherits persisted
+        // `max_blocking_threads` while keeping Desktop worker capping.
+        let desktop_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            desktop_blocking.path().join("config.toml"),
+            "max_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let sizing = make_args(desktop_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        // CLI-specified Server role (`--is-gateway` or `--hosted-mode`) with
+        // unset `max_blocking_threads` still peeks persisted `max_blocking_threads`
+        // (exercises the `needs_blocking_peek` branch when `needs_role_peek` is false).
+        let mut cli_gw_peek = make_args(desktop_blocking.path());
+        cli_gw_peek.network_api.is_gateway = true;
+        let sizing = cli_gw_peek.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        let mut cli_hosted_peek = make_args(desktop_blocking.path());
+        cli_hosted_peek.ws_api.hosted_mode = Some(true);
+        let sizing = cli_hosted_peek.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        // Persisted `is_gateway = true` and `max_blocking_threads` are honored.
+        let gw_toml = tempfile::tempdir().unwrap();
+        std::fs::write(
+            gw_toml.path().join("config.toml"),
+            "is_gateway = true\nmax_blocking_threads = 64\n",
+        )
+        .unwrap();
+        let sizing = make_args(gw_toml.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 64);
+
+        // CLI `--max-blocking-threads` overrides persisted `max_blocking_threads`,
+        // and CLI `--hosted-mode false` does not undo persisted `is_gateway = true`.
+        let mut gw_with_cli = make_args(gw_toml.path());
+        gw_with_cli.ws_api.hosted_mode = Some(false);
+        gw_with_cli.max_blocking_threads = Some(12);
+        let sizing = gw_with_cli.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 12);
+
+        // Persisted kebab-case `is-gateway = true` and `max-blocking-threads` also work.
+        let gw_kebab = tempfile::tempdir().unwrap();
+        std::fs::write(
+            gw_kebab.path().join("config.toml"),
+            "is-gateway = true\nmax-blocking-threads = 48\n",
+        )
+        .unwrap();
+        let sizing = make_args(gw_kebab.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        // Duplicate spellings follow CONFIG_KEY_SPELLINGS winner order (`is_gateway`
+        // and `max_blocking_threads` win over kebab-case aliases in TOML and JSON).
+        let gw_dup = tempfile::tempdir().unwrap();
+        std::fs::write(
+            gw_dup.path().join("config.toml"),
+            "is_gateway = false\nis-gateway = true\nmax_blocking_threads = 24\nmax-blocking-threads = 64\n",
+        )
+        .unwrap();
+        let sizing = make_args(gw_dup.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 24);
+
+        let json_dup = tempfile::tempdir().unwrap();
+        std::fs::write(
+            json_dup.path().join("config.json"),
+            r#"{"is_gateway":false,"is-gateway":true,"max_blocking_threads":24,"max-blocking-threads":64}"#,
+        )
+        .unwrap();
+        let sizing = make_args(json_dup.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 24);
+
+        // Persisted boundary values: 0 clamps safely to 1; negative falls back to default.
+        let zero_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            zero_blocking.path().join("config.toml"),
+            "max_blocking_threads = 0\n",
+        )
+        .unwrap();
+        let sizing = make_args(zero_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(sizing.max_blocking_threads, 1);
+
+        let neg_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            neg_blocking.path().join("config.toml"),
+            "max_blocking_threads = -5\n",
+        )
+        .unwrap();
+        let sizing = make_args(neg_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(sizing.max_blocking_threads, 32);
+
+        // Persisted `hosted-mode = true` switches to Server profile (in both TOML
+        // and JSON), unless CLI explicitly overrides `--hosted-mode false`.
+        let hosted = tempfile::tempdir().unwrap();
+        std::fs::write(hosted.path().join("config.toml"), "hosted-mode = true\n").unwrap();
+        let sizing = make_args(hosted.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        let mut cli_off = make_args(hosted.path());
+        cli_off.ws_api.hosted_mode = Some(false);
+        let sizing = cli_off.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+
+        let hosted_json = tempfile::tempdir().unwrap();
+        std::fs::write(
+            hosted_json.path().join("config.json"),
+            r#"{"hosted-mode":true}"#,
+        )
+        .unwrap();
+        let sizing = make_args(hosted_json.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        // `config.json` fallback works, null primary spellings fall back to aliases
+        // (#5124), and `config.toml` wins when both exist.
+        let json_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            json_dir.path().join("config.json"),
+            r#"{"is_gateway":null,"is-gateway":true,"max_blocking_threads":null,"max-blocking-threads":48}"#,
+        )
+        .unwrap();
+        let sizing = make_args(json_dir.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        std::fs::write(json_dir.path().join("config.toml"), "is_gateway = false\n").unwrap();
+        let sizing = make_args(json_dir.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 32);
+
+        // Fallback `config*.toml` (when no exact `config.toml` or `config.json` exists)
+        // matches `read_config_with_meta`.
+        let fuzzy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            fuzzy_dir.path().join("config.gateway.toml"),
+            "is_gateway = true\nmax_blocking_threads = 40\n",
+        )
+        .unwrap();
+        let sizing = make_args(fuzzy_dir.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 40);
+
+        // Malformed TOML and JSON must not panic during pre-runtime peek.
+        let broken_toml = tempfile::tempdir().unwrap();
+        std::fs::write(broken_toml.path().join("config.toml"), "not = [valid").unwrap();
+        let sizing = make_args(broken_toml.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+
+        let broken_json = tempfile::tempdir().unwrap();
+        std::fs::write(broken_json.path().join("config.json"), "{not valid json").unwrap();
+        let sizing = make_args(broken_json.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
     }
 }
