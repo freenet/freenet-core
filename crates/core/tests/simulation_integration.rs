@@ -28414,9 +28414,9 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
         (0x6D57_0002_u64, None, STREAMED_STATE_LEN),
         (0x6D57_0004, None, STREAMED_STATE_LEN),
     ] {
-        let before = freenet::dev_tool::put_underconnected_forward_total();
+        let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
         let run = run_put_stop_sim_with(seed, window, true, state_len);
-        let fired = freenet::dev_tool::put_underconnected_forward_total() - before;
+        let fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - before;
         eprintln!(
             "seed={seed:x} window={window:?}: hosts {:?}, nearest node {:.4}, under-connected forwards {fired}",
             run.host_distances, run.nearest_node_distance
@@ -28433,9 +28433,9 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
         );
     }
 
-    let before = freenet::dev_tool::put_underconnected_forward_total();
+    let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
     let control = run_put_stop_sim_with(0x6D57_0002, None, false, STREAMED_STATE_LEN);
-    let control_fired = freenet::dev_tool::put_underconnected_forward_total() - before;
+    let control_fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - before;
     eprintln!(
         "control: hosts {:?}, nearest node {:.4}, under-connected forwards {control_fired}",
         control.host_distances, control.nearest_node_distance

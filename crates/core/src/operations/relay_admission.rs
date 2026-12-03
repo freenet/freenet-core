@@ -107,10 +107,27 @@ static PUT_UNDERCONNECTED_FORWARD_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_put_underconnected_forward() {
     PUT_UNDERCONNECTED_FORWARD_TOTAL.fetch_add(1, Ordering::Relaxed);
+    #[cfg(any(test, feature = "testing"))]
+    PUT_UNDERCONNECTED_FORWARD_THIS_THREAD.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static PUT_UNDERCONNECTED_FORWARD_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: forwards counted on the calling thread only. A simulation runs
+/// on the thread that drives it, so a delta of this is not polluted by other
+/// simulations running concurrently in the same process (`cargo test`), which
+/// the process-wide total is.
+#[cfg(any(test, feature = "testing"))]
+pub fn put_underconnected_forward_total_this_thread() -> u64 {
+    PUT_UNDERCONNECTED_FORWARD_THIS_THREAD.with(|c| c.get())
 }
 
 /// Total of [`record_put_underconnected_forward`] so far.
-pub fn put_underconnected_forward_total() -> u64 {
+pub(crate) fn put_underconnected_forward_total() -> u64 {
     PUT_UNDERCONNECTED_FORWARD_TOTAL.load(Ordering::Relaxed)
 }
 
