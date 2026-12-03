@@ -2,10 +2,12 @@ name: Trial - free runners
 
 # TEMPORARY, added 2026-12-02. Remove by 2026-12-16.
 #
-# Shadow copies of ci.yml's `Unit & Integration` and `NAT Validation` jobs on
-# the free `ubuntu-latest` runner, to find out whether the real jobs could move
-# off Ubicloud (#6244). Nothing here is a required check and nothing waits on
-# it. The real jobs are unchanged.
+# A shadow copy of ci.yml's `NAT Validation` job on the free `ubuntu-latest`
+# runner, to find out whether the real job could move off Ubicloud (#6244). It
+# is not a required check and nothing waits on it. The real job is unchanged.
+#
+# `Unit & Integration` has no copy: on its one trial run the free runner shut
+# down during the tests (2026-12-02, job 143774630017; cause not established).
 #
 # A TRIAL JOB STAYS GREEN WHEN ITS BUILD OR TESTS FAIL, so it does not read as
 # red CI on a PR. The failure shows as a warning annotation and as a
@@ -19,8 +21,8 @@ name: Trial - free runners
 #   would evict the ones the Windows/macOS jobs restore. So build time here is
 #   a cold build, slower than a moved job with a warm cache would be. Compare
 #   test results and nextest run times, not job wall-clock.
-# - Job timeouts are longer than the real ones to leave room for that cold
-#   build. Test step timeouts keep a hung run bounded.
+# - The job timeout is longer than the real one to leave room for that cold
+#   build. The test step timeout keeps a hung run bounded.
 #
 # The steps mirror ci.yml; they are copies, not shared, and will drift if
 # ci.yml changes during the trial.
@@ -39,108 +41,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test_unit:
-    name: "Trial (non-gating): Unit & Integration on ubuntu-latest"
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    if: "!startsWith(github.head_ref, 'release/v') && !startsWith(github.head_ref, 'dependabot/')"
-
-    env:
-      RUST_LOG: error
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      RUST_MIN_STACK: 268435456
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
-      FREENET_BACKOFF_BASE_SECS: "5"
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install mold linker
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mold
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.95.0
-          targets: wasm32-unknown-unknown
-
-      - name: Install nextest
-        uses: taiki-e/install-action@v2
-        timeout-minutes: 5
-        with:
-          tool: cargo-nextest
-          fallback: none
-
-      - name: Build
-        id: build
-        continue-on-error: true
-        run: |
-          cargo build --locked
-          export PATH="$PWD/target/debug:$PATH"
-          make -C apps/freenet-ping -f run-ping.mk build
-
-      # Compiled in its own step so the test step timeouts bound test time only.
-      - name: Compile tests
-        id: compile
-        if: steps.build.outcome == 'success'
-        continue-on-error: true
-        run: |
-          cargo nextest run --workspace --exclude freenet-ping-types \
-            --no-default-features \
-            --features trace,websocket,redb,wasmtime-backend,testing,freenet/quic-panic-injection \
-            --profile ci --no-run
-          cargo nextest run -p freenet-ping-app --features testing --profile ci --no-run
-          cargo nextest run -p freenet-ping-types --profile ci --no-run
-
-      - name: Test
-        id: test
-        if: steps.compile.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 35
-        run: |
-          rm -rf /tmp/freenet /tmp/freenet-* 2>/dev/null || true
-          cargo nextest run --workspace --exclude freenet-ping-types \
-            --no-default-features \
-            --features trace,websocket,redb,wasmtime-backend,testing,freenet/quic-panic-injection \
-            --profile ci -E 'not test(blocked_peers)'
-
-      - name: Test blocked-peers (serial)
-        id: blocked
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        continue-on-error: true
-        timeout-minutes: 15
-        run: |
-          cargo nextest run -p freenet-ping-app \
-            --features testing --profile ci \
-            -E 'test(blocked_peers)' -j 1
-
-      - name: Test ping-types
-        id: ping_types
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        continue-on-error: true
-        timeout-minutes: 10
-        run: cargo nextest run -p freenet-ping-types --profile ci
-
-      - name: Disk and memory headroom
-        if: always()
-        run: |
-          df -h / || true
-          free -h || true
-
-      # The summary script looks for this step by name.
-      - name: TRIAL FAILED
-        if: >-
-          steps.build.outcome == 'failure' || steps.compile.outcome == 'failure' ||
-          steps.test.outcome == 'failure' || steps.blocked.outcome == 'failure' ||
-          steps.ping_types.outcome == 'failure'
-        run: >-
-          echo "::warning::Trial run failed (non-gating):
-          build=${{ steps.build.outcome }} compile=${{ steps.compile.outcome }}
-          test=${{ steps.test.outcome }} blocked-peers=${{ steps.blocked.outcome }}
-          ping-types=${{ steps.ping_types.outcome }}"
-
   nat_validation:
     name: "Trial (non-gating): NAT Validation on ubuntu-latest"
     runs-on: ubuntu-latest
