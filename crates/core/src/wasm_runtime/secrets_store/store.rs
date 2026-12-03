@@ -12378,4 +12378,24 @@ mod kek_check_tests {
         }
         assert_eq!(kek_check::read_check(&dir, &KEK_A), CheckFile::Verifies);
     }
+
+    /// A check that cannot be written never stops the store: the state falls
+    /// back to unverified (nothing refused, nothing recorded).
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_cannot_be_written_is_unverified_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(dir.join("probe"), b"x").is_ok() {
+            // Running as root: permissions do not stop the write.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let state = establish_kek_check(&dir, &KEK_A, &Secrets::default());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(state, KekCheckState::Unverified);
+    }
 }
