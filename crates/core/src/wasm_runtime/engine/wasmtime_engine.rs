@@ -117,37 +117,18 @@
 //! - `test_module_drop_frees_memory` – Verifies memory is freed
 //! - `test_memory_leak_comparison` – Manual observation test
 //!
-//! # Async Support
+//! # Synchronous Execution
 //!
-//! **CRITICAL: With `async_support(true)`, ALL function calls must use `call_async()`**
-//!
-//! We enable async support because the `create_delegate` host function is
-//! registered with `func_wrap_async`:
-//!
-//! ```rust,ignore
-//! wasmtime_config.async_support(true);
-//! ```
-//!
-//! This changes wasmtime's Store type internally. Even for synchronous operations,
-//! we must use the async calling convention:
-//!
-//! ```rust,ignore
-//! // Correct (with async_support enabled):
-//! block_on_async(func.call_async(&mut store, args))
-//!
-//! // Incorrect (will panic at runtime):
-//! func.call(&mut store, args)
-//! ```
-//!
-//! We wrap with `block_on_async()` to maintain a synchronous interface for callers.
-//!
-//! That `block_on_async` call runs inside a job passed to
+//! Wasmtime's `async` feature (`wasmtime-fiber`) is compiled out so Stores do
+//! not allocate 16 MiB fiber stacks or perform per-call fiber switches. All host
+//! functions are synchronous (`Linker::func_wrap`), and guest entries use
+//! synchronous `Linker::instantiate` and `TypedFunc::call` inside jobs passed to
 //! `execute_wasm_blocking` / `execute_wasm_blocking_within`, not on the
 //! caller's thread: every production guest entry (the typed calls through
 //! `call_typed_blocking`, the allocator export, and instance setup in
-//! `create_instance`) runs off the calling thread under the wall-clock
-//! backstop, with a host-side panic returned as an error. `call_void`, used
-//! only by tests, is the exception.
+//! `create_instance`) runs off the calling thread under the epoch deadline and
+//! wall-clock backstop, with a host-side panic returned as an error. `call_void`,
+//! used only by tests, is the exception.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -676,8 +657,26 @@ fn compiled_module_size(module: &Module) -> usize {
     }
 }
 
-/// WASM stack size in bytes (8 MiB).
-const WASM_STACK_SIZE: usize = 8 * 1024 * 1024;
+/// WASM native call stack limit in bytes (512 KiB, matching wasmtime's default).
+///
+/// With synchronous execution (`async` / `wasmtime-fiber` compiled out), guest
+/// code runs directly on the Tokio `spawn_blocking` OS thread stack (typically
+/// 2 MiB on Linux/macOS/Windows). Keeping `max_wasm_stack` at 512 KiB leaves
+/// at least 1.5 MiB headroom for host functions and Rust frames so infinitely
+/// recursive untrusted WASM hits Wasmtime's software stack check and produces a
+/// catchable `Trap::StackOverflow` instead of overflowing the OS guard page and
+/// aborting the node. WASM linear memory (heap/LLVM shadow stack) is bounded
+/// separately by `DEFAULT_MAX_MEMORY_PAGES` (256 MiB).
+const WASM_STACK_SIZE: usize = 512 * 1024;
+
+/// Minimum OS stack size (2 MiB) for dedicated synchronous WASM execution
+/// threads, leaving at least 1.5 MiB headroom above `WASM_STACK_SIZE` for host
+/// functions and Rust frames.
+const WASM_EXEC_THREAD_STACK_SIZE: usize = 2 * 1024 * 1024;
+const _: () = assert!(
+    WASM_STACK_SIZE * 4 <= WASM_EXEC_THREAD_STACK_SIZE,
+    "WASM_STACK_SIZE must leave at least 3x OS stack headroom on WASM execution threads"
+);
 
 /// Refresh the Store after this many cumulative instance creations.
 ///
@@ -2191,6 +2190,7 @@ impl WasmEngine for WasmtimeEngine {
         )
     }
 
+    #[cfg(test)]
     fn call_void(&mut self, handle: &InstanceHandle, name: &str) -> Result<(), WasmError> {
         let enabled_metering = self.enabled_metering;
         let epoch_ticks = self.epoch_deadline_ticks;
@@ -2206,8 +2206,7 @@ impl WasmEngine for WasmtimeEngine {
             .get_typed_func::<(), ()>(&mut *store, name)
             .map_err(|e| WasmError::Export(e.to_string()))?;
         let _epoch_guard = arm_epoch_deadline(store, epoch_ticks, Some(handle.id));
-        // Use call_async because async_support(true) is enabled in the engine Config
-        block_on_async(func.call_async(&mut *store, ()))
+        func.call(&mut *store, ())
             .map_err(|e| classify_runtime_error(enabled_metering, store, e))
     }
 
@@ -2356,9 +2355,9 @@ impl WasmtimeEngine {
     /// (#4864) it does not fire at all.
     ///
     /// **Every entry point routes through here rather than hand-rolling a copy.**
-    /// Delegate execution reaching `block_on_async` directly on the calling
-    /// thread, with none of the three safeguards, is precisely the drift a fifth
-    /// near-copy would reproduce (#5480), so
+    /// Before #5480, delegate execution ran inline directly on the calling
+    /// thread, with none of the three safeguards, which is precisely the drift
+    /// a fifth near-copy would reproduce, so
     /// `blocking_paths_arm_epoch_inside_the_closure` pins that every entry point
     /// delegates here and that the epoch arm lives inside this closure.
     ///
@@ -2382,13 +2381,7 @@ impl WasmtimeEngine {
         classify: GuestErrorClassifier,
     ) -> Result<i64, WasmError>
     where
-        // `Sync` is REQUIRED and is not an over-claim, despite this change
-        // being about not over-claiming `Sync` elsewhere. It is wasmtime's own
-        // bound: `TypedFunc::<Params, Results>::call_async` requires
-        // `Params: Sync` (wasmtime-47.0.3 `runtime/func/typed.rs:135`).
-        // Removing it fails to compile at the `func.call_async` below —
-        // verified, not assumed. Do not "tidy" it away.
-        P: wasmtime::WasmParams + Send + Sync + 'static,
+        P: wasmtime::WasmParams + Send + 'static,
     {
         let enabled_metering = self.enabled_metering;
         let mut store = self
@@ -2459,8 +2452,7 @@ impl WasmtimeEngine {
                 let _delegate = delegate_instance.map(GuestDelegateInstance::install);
                 let _epoch_guard =
                     arm_epoch_deadline(&mut store, epoch_ticks, Some(calling_instance));
-                // Use call_async because async_support(true) is enabled in the engine Config
-                let r = block_on_async(func.call_async(&mut store, args));
+                let r = func.call(&mut store, args);
                 (r, store)
             },
             self.max_execution_seconds,
@@ -2761,10 +2753,14 @@ impl WasmtimeEngine {
             .wasm_stack_switching(false)
             .wasm_custom_page_sizes(false);
 
-        // Set memory limits via config
-        // async_stack_size must exceed max_wasm_stack
+        // Bound native guest stack to 512 KiB so recursive untrusted WASM traps
+        // cleanly with Trap::StackOverflow well inside the OS thread stack.
         wasmtime_config.max_wasm_stack(WASM_STACK_SIZE);
-        wasmtime_config.async_stack_size(WASM_STACK_SIZE * 2);
+
+        // Omit ELF symbol tables from compiled JIT artifacts: `debug_info` and
+        // native debugger/profiling integration are off, while `wasm_backtrace`
+        // and `generate_address_map` remain enabled for trap stack traces.
+        wasmtime_config.debug_symbols(false);
 
         // ==================================================================
         // MEMORY MANAGEMENT (#3986, #2941, #2942, #2928)
@@ -2929,17 +2925,14 @@ impl WasmtimeEngine {
         // would otherwise trap here. Keep `_inst_epoch_guard` alive across the
         // optional `__frnt_set_id` call below so `active_guests` does not bounce
         // 1 -> 0 -> 1 between the two setup guest entries on an idle node.
-        // CRITICAL: Must use instantiate_async() because async_support(true) is enabled.
         // An epoch interrupt here (a runaway module start function) is classified
         // as a timeout, not Instantiation (#4864 review); other errors keep it.
         let _inst_epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
-        let instance =
-            block_on_async(linker.instantiate_async(&mut *store, module)).map_err(|e| {
-                classify_guest_entry_error(e, |e| WasmError::Instantiation(e.to_string()))
-            })?;
+        let instance = linker.instantiate(&mut *store, module).map_err(|e| {
+            classify_guest_entry_error(e, |e| WasmError::Instantiation(e.to_string()))
+        })?;
 
         // Call __frnt_set_id to set the instance ID (used for MEM_ADDR lookup).
-        // CRITICAL: Must use call_async() because async_support(true) is enabled.
         if let Some(set_id_func) = instance.get_func(&mut *store, "__frnt_set_id") {
             let typed_func = set_id_func
                 .typed::<i64, ()>(&*store)
@@ -2957,7 +2950,7 @@ impl WasmtimeEngine {
             // wall-clock bound `create_instance` passes is sized to match. Adding
             // a third guest entry here means raising that constant too.
             let _set_id_epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
-            block_on_async(typed_func.call_async(&mut *store, id)).map_err(|e| {
+            typed_func.call(&mut *store, id).map_err(|e| {
                 classify_guest_entry_error(e, |e| WasmError::Runtime(e.to_string()))
             })?;
         }
@@ -3429,58 +3422,39 @@ impl WasmtimeEngine {
             .map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
 
         // ============================================================
-        // freenet_delegate_management namespace — delegate creation
+        // freenet_delegate_management namespace: delegate creation
         // ============================================================
-        //
-        // Registered with `func_wrap_async`, which is why the engine keeps
-        // `async_support(true)`, but the body has no `.await`: it runs
-        // `create_delegate_impl` synchronously inside the async block.
-        //
-        // SAFETY of refreshing before the async block: the refresh below runs
-        // OUTSIDE the block, which is sound only because nothing inside it
-        // yields back to the guest, so no `memory.grow` can relocate linear
-        // memory between the refresh and the impl's pointer use. If this ever
-        // gains an `.await`, the refresh must move inside the block, using a
-        // mechanism that can reach the `Store` (#3248).
         linker
-            .func_wrap_async(
+            .func_wrap(
                 "freenet_delegate_management",
                 "__frnt__delegate__create_delegate",
                 |mut caller: Caller<'_, HostState>,
-                 (
-                    wasm_ptr,
-                    wasm_len,
-                    params_ptr,
-                    params_len,
-                    cipher_ptr,
-                    nonce_ptr,
-                    out_key_ptr,
-                    out_hash_ptr,
-                ): (i64, i64, i64, i64, i64, i64, i64, i64)| {
-                    // Metered (it hashes and stores a module, which is I/O); moved into the
-                    // future so it is held for the whole of the creation. `None`
-                    // means the host-call cap is spent: refuse, run nothing.
-                    let host_call = HostCallGuard::enter(&mut caller).ok();
-                    let refused = delegate_caller(&mut caller).err();
-                    Box::new(async move {
-                        if host_call.is_none() {
-                            return crate::wasm_runtime::delegate_api::delegate_mgmt_error_codes::ERR_STORE_FAILED;
-                        }
-                        let _host_call = host_call;
-                        if let Some(code) = refused {
-                            return code;
-                        }
-                        native_api::delegate_management::create_delegate_impl(
-                            wasm_ptr,
-                            wasm_len,
-                            params_ptr,
-                            params_len,
-                            cipher_ptr,
-                            nonce_ptr,
-                            out_key_ptr,
-                            out_hash_ptr,
-                        )
-                    })
+                 wasm_ptr: i64,
+                 wasm_len: i64,
+                 params_ptr: i64,
+                 params_len: i64,
+                 cipher_ptr: i64,
+                 nonce_ptr: i64,
+                 out_key_ptr: i64,
+                 out_hash_ptr: i64|
+                 -> i32 {
+                    let _host_call = metered!(
+                        &mut caller,
+                        crate::wasm_runtime::delegate_api::delegate_mgmt_error_codes::ERR_STORE_FAILED
+                    );
+                    if let Err(code) = delegate_caller(&mut caller) {
+                        return code;
+                    }
+                    native_api::delegate_management::create_delegate_impl(
+                        wasm_ptr,
+                        wasm_len,
+                        params_ptr,
+                        params_len,
+                        cipher_ptr,
+                        nonce_ptr,
+                        out_key_ptr,
+                        out_hash_ptr,
+                    )
                 },
             )
             .map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
@@ -3505,24 +3479,6 @@ impl WasmtimeEngine {
             .map_err(|e| WasmError::Other(anyhow::anyhow!(e)))?;
 
         Ok(())
-    }
-}
-
-/// Block on an async operation, handling both tokio and non-tokio contexts.
-///
-/// `block_in_place` is only legal on a multi-threaded tokio runtime — it PANICS
-/// on a `current_thread` runtime ("can call blocking only when running on the
-/// multi-threaded runtime"). Production always runs multi-threaded, but
-/// tests/simulation use `current_thread`, so gate on the runtime flavor and fall
-/// back to a direct `block_on` for the `current_thread` (and no-runtime) cases.
-/// Mirrors the same guard in `compile_offloaded` (#4441).
-fn block_on_async<F: std::future::Future>(future: F) -> F::Output {
-    use tokio::runtime::RuntimeFlavor;
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(future))
-        }
-        _ => futures::executor::block_on(future),
     }
 }
 
@@ -4178,9 +4134,26 @@ where
             })
         }
         // No tokio runtime, or a current_thread runtime (block_in_place would
-        // panic): run on a dedicated std::thread and wait with the timeout.
+        // panic): run on a dedicated std::thread with an explicit 2 MiB stack
+        // (independent of RUST_MIN_STACK so 512 KiB max_wasm_stack always keeps
+        // >= 1.5 MiB OS-stack headroom) and wait with the timeout.
         _ => {
-            let thread_handle = std::thread::spawn(job);
+            let thread_handle = match std::thread::Builder::new()
+                .name("wasm-exec".into())
+                .stack_size(WASM_EXEC_THREAD_STACK_SIZE)
+                .spawn(job)
+            {
+                Ok(handle) => handle,
+                Err(e) => {
+                    // OS thread-exhaustion fallback; deliberately untested in
+                    // unit tests because exhausting process threads destabilizes
+                    // the test runner itself.
+                    tracing::error!(error = %e, "Failed to spawn wasm-exec thread");
+                    return BlockingResult::Panic(anyhow::anyhow!(
+                        "Failed to spawn wasm-exec thread: {e}"
+                    ));
+                }
+            };
 
             // Same wait and the same started-flag classification as the
             // multi-thread arm. On a deadline the detached thread is left to
@@ -5001,14 +4974,15 @@ mod tests {
         // Short deadline (2 ticks ≈ 200ms) so the test is fast; trap-on-deadline.
         let _epoch_guard = arm_epoch_deadline(&mut store, 2, None);
 
-        let instance = block_on_async(Linker::new(&engine).instantiate_async(&mut store, &module))
+        let instance = Linker::new(&engine)
+            .instantiate(&mut store, &module)
             .expect("instantiation must succeed");
         let func = instance
             .get_typed_func::<(i64, i64, i64), i64>(&mut store, "spin")
             .expect("spin export must exist");
 
         let start = std::time::Instant::now();
-        let result = block_on_async(func.call_async(&mut store, (0, 0, 0)));
+        let result = func.call(&mut store, (0, 0, 0));
         let elapsed = start.elapsed();
 
         let err = result
@@ -5110,7 +5084,8 @@ mod tests {
         let eng = store.engine().clone();
         let module = Module::new(&eng, wat::parse_str(INFINITE_LOOP_WAT).unwrap())
             .expect("WAT must compile");
-        let instance = block_on_async(Linker::new(&eng).instantiate_async(&mut *store, &module))
+        let instance = Linker::new(&eng)
+            .instantiate(&mut *store, &module)
             .expect("instantiation must succeed");
         engine.instances.insert(id, instance);
 
@@ -5217,7 +5192,8 @@ mod tests {
         linker
             .func_wrap("freenet_test", "boom", boom)
             .expect("registering the panicking host fn must succeed");
-        let instance = block_on_async(linker.instantiate_async(&mut *store, &module))
+        let instance = linker
+            .instantiate(&mut *store, &module)
             .expect("instantiation must succeed");
         engine.instances.insert(ID, instance);
 
@@ -5304,9 +5280,9 @@ mod tests {
         let store = engine.store.as_mut().expect("engine store present");
         let eng = store.engine().clone();
         let module = Module::new(&eng, wat::parse_str(wat).unwrap()).expect("WAT must compile");
-        let instance =
-            block_on_async(test_host_linker(&eng).instantiate_async(&mut *store, &module))
-                .expect("instantiation must succeed");
+        let instance = test_host_linker(&eng)
+            .instantiate(&mut *store, &module)
+            .expect("instantiation must succeed");
         engine.instances.insert(id, instance);
     }
 
@@ -6221,7 +6197,7 @@ mod tests {
     "#;
 
     /// REGRESSION (#4864 review, fix 4): an epoch interrupt during a guest-entry
-    /// phase — here a runaway module START function during `instantiate_async` —
+    /// phase (here a runaway module START function during `instantiate`)
     /// must classify as `WasmError::Timeout`, NOT `Instantiation`. Otherwise the
     /// merge backoff records the wrong cooldown class (or nothing at all).
     #[test]
@@ -6238,7 +6214,7 @@ mod tests {
             .expect("compile start-loop module");
 
         let start = std::time::Instant::now();
-        // create_instance runs the start function via instantiate_async; the
+        // create_instance runs the start function via instantiate; the
         // global epoch ticker preempts it once the armed 3-tick deadline elapses.
         let result = engine.create_instance(&module, 0);
         let elapsed = start.elapsed();
@@ -6318,11 +6294,18 @@ mod tests {
 
     /// Positions of every guest-entry call in a scraped body. Matches the
     /// method-call syntax (leading dot + open paren) so a prose mention of
-    /// "call_async" in a doc comment is not counted as an entry.
+    /// "call" or "instantiate" in a doc comment is not counted as an entry.
+    /// Keeps `.call_async(`, `.instantiate_async(`, `.call_unchecked(`, and
+    /// `Instance::new(` in the set too so alternative or future async guest
+    /// entries are still caught by the pin.
     fn guest_entries(body: &str) -> Vec<usize> {
         let mut entries: Vec<usize> = body
-            .match_indices(".call_async(")
+            .match_indices(".call(")
+            .chain(body.match_indices(".instantiate("))
+            .chain(body.match_indices(".call_async("))
             .chain(body.match_indices(".instantiate_async("))
+            .chain(body.match_indices(".call_unchecked("))
+            .chain(body.match_indices("Instance::new("))
             .map(|(i, _)| i)
             .collect();
         entries.sort_unstable();
@@ -6430,84 +6413,84 @@ mod tests {
     #[test]
     fn guard_binding_pin_rejects_early_drop_and_wildcard_bypasses() {
         let valid_raw = "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                         let _ = \"}\"; block_on_async(func.call_async(store, ()));";
+                         let _ = \"}\"; func.call(store, ());";
         let valid = crate::contract::source_pin_util::strip_comments_and_literals(valid_raw);
         let arm = valid.find("arm_epoch_deadline(").unwrap();
-        let entry = valid.find(".call_async(").unwrap();
+        let entry = valid.find(".call(").unwrap();
         assert!(validate_guard_binding_and_scope(&valid, arm, entry).is_ok());
 
         for (name, sample_raw) in [
             (
                 "wildcard let _ =",
-                "let _ = arm_epoch_deadline(store, ticks, Some(id)); func.call_async();",
+                "let _ = arm_epoch_deadline(store, ticks, Some(id)); func.call();",
             ),
             (
                 "typed wildcard let _: Guard =",
                 "let _: EpochActivityGuard<'_> = arm_epoch_deadline(store, ticks, Some(id)); \
-                 func.call_async();",
+                 func.call();",
             ),
             (
                 "parenthesized wildcard let (_) =",
-                "let (_) = arm_epoch_deadline(store, ticks, Some(id)); func.call_async();",
+                "let (_) = arm_epoch_deadline(store, ticks, Some(id)); func.call();",
             ),
             (
                 "struct wildcard let EpochActivityGuard { .. } =",
                 "let EpochActivityGuard { .. } = arm_epoch_deadline(store, ticks, Some(id)); \
-                 func.call_async();",
+                 func.call();",
             ),
             (
                 "explicit early drop",
                 "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                 drop(_epoch_guard); func.call_async();",
+                 drop(_epoch_guard); func.call();",
             ),
             (
                 "parenthesized early drop",
                 "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                 drop((_epoch_guard)); func.call_async();",
+                 drop((_epoch_guard)); func.call();",
             ),
             (
                 "turbofish early drop",
                 "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                 drop::<EpochActivityGuard<'_>>(_epoch_guard); func.call_async();",
+                 drop::<EpochActivityGuard<'_>>(_epoch_guard); func.call();",
             ),
             (
                 "let _ = move-drop",
                 "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                 let _ = _epoch_guard; func.call_async();",
+                 let _ = _epoch_guard; func.call();",
             ),
             (
                 "bare expression move-drop",
                 "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                 _epoch_guard; func.call_async();",
+                 _epoch_guard; func.call();",
             ),
             (
                 "std::mem::forget leak",
                 "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                 std::mem::forget(_epoch_guard); func.call_async();",
+                 std::mem::forget(_epoch_guard); func.call();",
             ),
             (
                 "block-comment token-pasted mut",
                 "let mut/*c*/_epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                 drop(_epoch_guard); func.call_async();",
+                 drop(_epoch_guard); func.call();",
             ),
             (
                 "narrower lexical block",
                 "{ let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); } \
-                 func.call_async();",
+                 func.call();",
             ),
             (
                 "narrower lexical block masked by string brace",
                 "{ let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                 let _ = \"{\"; } func.call_async();",
+                 let _ = \"{\"; } func.call();",
             ),
             (
                 "bare statement",
-                "arm_epoch_deadline(store, ticks, Some(id)); func.call_async();",
+                "arm_epoch_deadline(store, ticks, Some(id)); func.call();",
             ),
         ] {
             let sample = crate::contract::source_pin_util::strip_comments_and_literals(sample_raw);
             let a = sample.find("arm_epoch_deadline(").unwrap();
-            let e = sample.find(".call_async(").unwrap();
+            let e = sample.find(".call(").unwrap();
             assert!(
                 validate_guard_binding_and_scope(&sample, a, e).is_err(),
                 "guard-binding pin must reject bypass `{name}`"
@@ -6516,20 +6499,19 @@ mod tests {
     }
 
     /// Source-scrape pin (#4864 review, fix 8 + round-4 P2; extended by #5480):
-    /// EVERY guest-entry call site (`instantiate_async` / `call_async`) — not
-    /// just the first — MUST be preceded by an `arm_epoch_deadline(` since the
-    /// previous guest entry in the same function. The store is reused across
-    /// calls, so a SECOND guest call that is not re-armed inherits the first
-    /// call's remaining epoch budget (the `__frnt_set_id` case). This also
-    /// future-proofs against a refactor adding a guest-entry path without arming
-    /// the deadline.
+    /// EVERY guest-entry call site (`instantiate` / `call`) MUST be preceded by
+    /// an `arm_epoch_deadline(` since the previous guest entry in the same
+    /// function. The store is reused across calls, so a SECOND guest call that
+    /// is not re-armed inherits the first call's remaining epoch budget (the
+    /// `__frnt_set_id` case). This also future-proofs against a refactor adding
+    /// a guest-entry path without arming the deadline.
     ///
     /// #5480 made this pin's original form VACUOUS for half its list. Once the
     /// four public entry points became thin wrappers around
-    /// `call_typed_blocking`, their bodies no longer contain `.call_async(`, and
-    /// the old `if entries.is_empty() { continue }` silently skipped them — the
-    /// pin would have stayed green with every safeguard deleted. So the list is
-    /// now split, and NEITHER half can pass by being empty:
+    /// `call_typed_blocking`, their bodies no longer contain `.call(`, and
+    /// the old `if entries.is_empty() { continue }` silently skipped them, so
+    /// the pin would have stayed green with every safeguard deleted. So the list
+    /// is now split, and NEITHER half can pass by being empty:
     ///
     /// - `GUEST_ENTRY_FNS` really do enter the guest: each must contain at least
     ///   one entry, and every entry must be armed with a live named guard.
@@ -6562,6 +6544,7 @@ mod tests {
             "fn call_3i64_blocking(",
         ];
 
+        let mut checked_entries = 0usize;
         for fn_name in GUEST_ENTRY_FNS {
             let body = scrape_body(src, fn_name);
             // Strip comments and literal interiors first so comments or strings
@@ -6569,12 +6552,13 @@ mod tests {
             // unbalanced braces.
             let code = crate::contract::source_pin_util::strip_comments_and_literals(body);
             let entries = guest_entries(&code);
+            checked_entries += entries.len();
             // NOT `continue`: an empty list here means the scrape has drifted
             // off the real guest entry and the pin is measuring nothing.
             assert!(
                 !entries.is_empty(),
                 "`{fn_name}` is listed as a guest-entry method but contains no \
-                 `.call_async(`/`.instantiate_async(`: either it stopped entering \
+                 `.call(`/`.instantiate(`: either it stopped entering \
                  the guest (move it to DELEGATING_ENTRY_FNS) or this pin has gone \
                  vacuous (#5480)"
             );
@@ -6608,14 +6592,27 @@ mod tests {
             }
         }
 
+        // Whole-file production count: no helper outside GUEST_ENTRY_FNS may
+        // enter guest code without being listed and audited here.
+        let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let production_code =
+            crate::contract::source_pin_util::strip_comments_and_literals(production);
+        let total_production_entries = guest_entries(&production_code).len();
+        assert_eq!(
+            total_production_entries, checked_entries,
+            "production code in wasmtime_engine.rs has {total_production_entries} guest entries \
+             but GUEST_ENTRY_FNS only audited {checked_entries}; register every guest-entry \
+             function in GUEST_ENTRY_FNS"
+        );
+
         for fn_name in DELEGATING_ENTRY_FNS {
             let body = scrape_body(src, fn_name);
             let code = crate::contract::source_pin_util::strip_comments_and_literals(body);
             let entries = guest_entries(&code);
             assert!(
                 entries.is_empty(),
-                "`{fn_name}` enters the guest directly (`.call_async(` / \
-                 `.instantiate_async(` at {entries:?}). Every entry point must go \
+                "`{fn_name}` enters the guest directly (`.call(` / \
+                 `.instantiate(` at {entries:?}). Every entry point must go \
                  through `call_typed_blocking` so it gets spawn_blocking, the \
                  wall-clock backstop and panic capture: a hand-rolled copy is how \
                  delegates drifted without them (#5480)"
@@ -7105,7 +7102,8 @@ mod tests {
             .expect("export");
         let _epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks(5.0), Some(ID));
 
-        let err = block_on_async(func.call_async(&mut *store, 16))
+        let err = func
+            .call(&mut *store, 16)
             .expect_err("a guest over its host-call cap must be trapped");
         assert!(is_epoch_interrupt(&err), "got {err:?}");
         let snap = meter.snapshot();
@@ -7309,9 +7307,8 @@ mod tests {
             if blocks_on_io {
                 metered += 1;
                 assert!(
-                    squashed.contains("metered!(&mutcaller,")
-                        || squashed.contains("HostCallGuard::enter(&mutcaller).ok()"),
-                    "blocking host function {name} must be metered and must refuse \
+                    squashed.contains("metered!(&mutcaller,"),
+                    "blocking host function {name} must be metered via `metered!` and must refuse \
                      once the host-call cap is spent"
                 );
             } else {
@@ -7817,9 +7814,9 @@ mod tests {
             let eng = store.engine().clone();
             let module = Module::new(&eng, wat::parse_str(INFINITE_LOOP_WAT).unwrap())
                 .expect("WAT must compile");
-            let instance =
-                block_on_async(Linker::new(&eng).instantiate_async(&mut *store, &module))
-                    .expect("instantiation must succeed");
+            let instance = Linker::new(&eng)
+                .instantiate(&mut *store, &module)
+                .expect("instantiation must succeed");
             engine.instances.insert(id, instance);
 
             // Late in the trap window, early against the guest bound.
@@ -7944,9 +7941,9 @@ mod tests {
     /// runtime, so a contract *call* (not just compile+instantiate) under a
     /// current_thread runtime would panic without this gate. The behavioral
     /// `test_offload_on_current_thread_runtime_does_not_panic` above only
-    /// exercises compile + instantiate (covering `compile_offloaded` and
-    /// `block_on_async`); no current_thread test reaches the execution path, so
-    /// this scrape guards that third gate against regression.
+    /// exercises compile + instantiate (covering `compile_offloaded`); no
+    /// current_thread test reaches the execution path, so this scrape guards
+    /// the execution-path gate against regression.
     #[test]
     fn execute_wasm_blocking_gates_block_in_place_on_multithread() {
         let src = include_str!("wasmtime_engine.rs");
@@ -8184,18 +8181,198 @@ mod tests {
         let config = RuntimeConfig::default();
         let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
-        // Must use instantiate_async + block_on_async because async_support is enabled
         for _ in 0..5 {
             let module = Module::new(&engine, SIMPLE_WASM).unwrap();
             let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
             let linker = Linker::new(&engine);
 
-            let instance = block_on_async(linker.instantiate_async(&mut store, &module));
+            let instance = linker.instantiate(&mut store, &module);
             assert!(
                 instance.is_ok(),
                 "Instance creation should succeed with OnDemand allocation"
             );
         }
+    }
+
+    /// REGRESSION: with wasmtime's `async` feature (`wasmtime-fiber`) compiled
+    /// out, guest execution runs directly on the `spawn_blocking` OS thread
+    /// stack rather than a 16 MiB fiber stack. `WASM_STACK_SIZE` (512 KiB) must
+    /// stay far enough below the OS thread stack (2 MiB) that an infinitely
+    /// recursive untrusted guest (including one invoking a host function near
+    /// the stack limit) hits Wasmtime's software stack check and returns a
+    /// catchable `Trap::StackOverflow` instead of hitting the OS guard page and
+    /// aborting the process.
+    ///
+    /// Explicitly constructs a Tokio runtime with `.thread_stack_size(2 MiB)`
+    /// (overriding CI's `RUST_MIN_STACK=268435456`) so this test genuinely
+    /// exercises production 2 MiB OS stacks and would fail if `WASM_STACK_SIZE`
+    /// were raised past 2 MiB.
+    #[test]
+    fn recursive_guest_traps_with_stack_overflow_instead_of_aborting() {
+        const RECURSIVE_WAT: &str = r#"
+            (module
+              (func $recurse (export "recurse") (param i64 i64 i64) (result i64)
+                (i64.add
+                  (i64.const 1)
+                  (call $recurse (local.get 0) (local.get 1) (local.get 2)))))
+        "#;
+        const RECURSIVE_WITH_HOST_WAT: &str = r#"
+            (module
+              (import "freenet_test" "noop" (func $noop))
+              (func $recurse_host (export "recurse_host") (param i64 i64 i64) (result i64)
+                (call $noop)
+                (i64.add
+                  (i64.const 1)
+                  (call $recurse_host (local.get 0) (local.get 1) (local.get 2)))))
+        "#;
+
+        const {
+            assert!(WASM_STACK_SIZE <= 512 * 1024);
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(WASM_EXEC_THREAD_STACK_SIZE)
+            .enable_all()
+            .build()
+            .expect("build 2 MiB-stack multi-thread tokio runtime");
+
+        rt.block_on(async {
+            let config = RuntimeConfig {
+                enable_metering: false,
+                ..RuntimeConfig::default()
+            };
+            let mut engine = WasmtimeEngine::new(&config, false).expect("engine must build");
+            const ID_PURE: i64 = i64::MAX - 54807;
+            const ID_HOST: i64 = i64::MAX - 54808;
+            let store = engine.store.as_mut().expect("engine store present");
+            let eng = store.engine().clone();
+
+            let pure_module = Module::new(&eng, wat::parse_str(RECURSIVE_WAT).unwrap())
+                .expect("recursive WAT must compile");
+            let pure_instance = Linker::new(&eng)
+                .instantiate(&mut *store, &pure_module)
+                .expect("pure instantiation must succeed");
+            engine.instances.insert(ID_PURE, pure_instance);
+
+            let mut host_linker = Linker::new(&eng);
+            host_linker
+                .func_wrap("freenet_test", "noop", |_: Caller<'_, HostState>| {})
+                .expect("register noop host fn");
+            let host_module = Module::new(&eng, wat::parse_str(RECURSIVE_WITH_HOST_WAT).unwrap())
+                .expect("host-calling recursive WAT must compile");
+            let host_instance = host_linker
+                .instantiate(&mut *store, &host_module)
+                .expect("host-calling instantiation must succeed");
+            engine.instances.insert(ID_HOST, host_instance);
+
+            for (id, export) in [(ID_PURE, "recurse"), (ID_HOST, "recurse_host")] {
+                let handle = InstanceHandle { id };
+                let err = engine
+                    .call_3i64_blocking(&handle, export, 0, 0, 0)
+                    .expect_err("infinite recursion must trap rather than return Ok");
+                let WasmError::Runtime(msg) = &err else {
+                    panic!("expected WasmError::Runtime(StackOverflow), got: {err:?}");
+                };
+                assert!(
+                    msg.contains(export),
+                    "expected stack-overflow wasm backtrace through `{export}`, got: {msg}"
+                );
+            }
+
+            // Also verify directly on a dedicated 2 MiB OS thread (independent of
+            // `RUST_MIN_STACK`) that `TypedFunc::call` produces `Trap::StackOverflow`.
+            let raw_err = std::thread::Builder::new()
+                .name("wasm-stack-check".into())
+                .stack_size(WASM_EXEC_THREAD_STACK_SIZE)
+                .spawn(move || {
+                    let mut raw_store = Store::new(&eng, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
+                    let raw_instance = Linker::new(&eng)
+                        .instantiate(&mut raw_store, &pure_module)
+                        .expect("raw instantiation");
+                    let raw_func = raw_instance
+                        .get_typed_func::<(i64, i64, i64), i64>(&mut raw_store, "recurse")
+                        .expect("recurse export");
+                    let _epoch_guard =
+                        arm_epoch_deadline(&mut raw_store, epoch_deadline_ticks(5.0), None);
+                    raw_func
+                        .call(&mut raw_store, (0, 0, 0))
+                        .expect_err("raw call must trap with StackOverflow")
+                })
+                .expect("spawn 2 MiB stack-check thread")
+                .join()
+                .expect("2 MiB stack-check thread must trap instead of aborting");
+            assert_eq!(
+                raw_err.downcast_ref::<wasmtime::Trap>(),
+                Some(&wasmtime::Trap::StackOverflow),
+                "expected Trap::StackOverflow, got: {raw_err:#}"
+            );
+            assert_engine_still_usable(&mut engine, "recursive guest stack-overflow trap");
+        });
+    }
+
+    /// Verify `debug_symbols(false)` omits per-function ELF symbol entries from
+    /// compiled JIT artifacts (checked against a `debug_symbols(true)` positive
+    /// control built from the identical `base_wasmtime_config`) while preserving
+    /// `wasm_backtrace` trap frames.
+    #[test]
+    fn compiled_module_omits_elf_debug_symbols_while_preserving_wasm_backtrace() {
+        const TRAP_WAT: &str = r#"
+            (module
+              (func $inner (unreachable))
+              (func (export "boom") (call $inner)))
+        "#;
+        let wasm = wat::parse_str(TRAP_WAT).unwrap();
+        let fn_sym = b"wasm[0]::function[0]";
+
+        // Positive control: identical production config with ONLY
+        // `debug_symbols(true)` flipped so size comparison isolates symbols on
+        // every OS (including Windows where `native_unwind_info` stays enabled).
+        let config = RuntimeConfig::default();
+        let mut sym_cfg = WasmtimeEngine::base_wasmtime_config(&config);
+        sym_cfg.debug_symbols(true);
+        let sym_engine = Engine::new(&sym_cfg).unwrap();
+        let with_syms = sym_engine.precompile_module(&wasm).unwrap();
+        assert!(
+            with_syms.windows(fn_sym.len()).any(|w| w == fn_sym),
+            "positive control: debug_symbols(true) should emit per-function ELF symbols"
+        );
+
+        // Production config: `debug_symbols(false)` omits per-function ELF symbols.
+        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        let without_syms = engine.precompile_module(&wasm).unwrap();
+        assert!(
+            !without_syms.windows(fn_sym.len()).any(|w| w == fn_sym),
+            "production engine must omit per-function ELF symbols when debug_symbols(false) is set"
+        );
+        assert!(
+            without_syms.len() < with_syms.len(),
+            "omitting debug symbols should shrink compiled artifact ({} vs {})",
+            without_syms.len(),
+            with_syms.len()
+        );
+
+        // Wasm trap backtrace frames remain intact without ELF symbol tables.
+        let module = Module::new(&engine, &wasm).unwrap();
+        let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
+        let _epoch_guard = arm_epoch_deadline(&mut store, epoch_deadline_ticks(5.0), None);
+        let instance = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let func = instance
+            .get_typed_func::<(), ()>(&mut store, "boom")
+            .unwrap();
+        let err = func
+            .call(&mut store, ())
+            .expect_err("unreachable must trap");
+        let bt = err
+            .downcast_ref::<wasmtime::WasmBacktrace>()
+            .expect("wasm_backtrace must still be attached when debug_symbols(false)");
+        assert!(
+            bt.frames().len() >= 2,
+            "expected at least 2 wasm frames (inner -> boom), got {}",
+            bt.frames().len()
+        );
     }
 
     /// Guard release profile and shipped feature invariants in workspace and
@@ -8256,6 +8433,7 @@ mod tests {
 
         let forbidden_wasmtime: &[&str] = &[
             "addr2line",
+            "async",
             "compile-time-builtins",
             "component-model",
             "component-model-async",
@@ -8483,6 +8661,9 @@ mod tests {
           ;; local_contract_state_len_impl(id_ptr: i64, id_len: i32) -> i64
           (import "freenet_delegate_contracts" "__frnt__delegate__get_contract_state_len"
             (func $local_state_len (param i64 i32) (result i64)))
+          ;; create_delegate_impl(8x i64) -> i32
+          (import "freenet_delegate_management" "__frnt__delegate__create_delegate"
+            (func $create_delegate (param i64 i64 i64 i64 i64 i64 i64 i64) (result i32)))
           (memory (export "memory") 1)
           (func (export "answer") (result i32) i32.const 42)
         )
@@ -8498,7 +8679,7 @@ mod tests {
             Module::new(&engine, wat::parse_str(wat).unwrap()).expect("WAT compilation failed");
         let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
 
-        let result = block_on_async(linker.instantiate_async(&mut store, &module));
+        let result = linker.instantiate(&mut store, &module);
         assert!(
             result.is_ok(),
             "Instantiation failed — host function ABI mismatch: {}",
@@ -8523,7 +8704,7 @@ mod tests {
         let module = Module::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
         let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
         let linker = Linker::new(&engine);
-        let instance = block_on_async(linker.instantiate_async(&mut store, &module)).unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
 
         // Initial memory is 1 page = 64 KB
         let memory = instance.get_memory(&mut store, "memory").unwrap();
@@ -10133,7 +10314,7 @@ mod tests {
     /// and every other host function takes its instance from
     /// `refresh_mem_addr_from_caller`. The behavioural test above exercises one
     /// delegate function (`ctx_len`); this covers the rest, including the
-    /// i64-returning and async registrations.
+    /// i64-returning and delegate-management registrations.
     ///
     /// It checks that each delegate registration RETURNS the refusal, not
     /// merely that it calls `delegate_caller`, and that every other
@@ -10169,7 +10350,7 @@ mod tests {
 
         let mut delegate_fns = 0;
         let mut other_fns = 0;
-        // Each registration starts at `.func_wrap(` or `.func_wrap_async(`.
+        // Each registration starts at `.func_wrap(`.
         for block in body.split(".func_wrap").skip(1) {
             let code = code_lines(block);
             let name = code
@@ -10179,10 +10360,7 @@ mod tests {
                 .to_string();
             if code.contains("\"freenet_delegate_") {
                 delegate_fns += 1;
-                // Sync form: `if let Err(code) = delegate_caller(..) {` then
-                // `return ..code..`. Async form: the result is taken before
-                // the future and returned at the top of it.
-                let sync = refusal_returned(
+                let checks_caller = refusal_returned(
                     &code,
                     "if let Err(code) = delegate_caller(&mut caller) {",
                     "return code;",
@@ -10191,10 +10369,8 @@ mod tests {
                     "if let Err(code) = delegate_caller(&mut caller) {",
                     "return i64::from(code);",
                 );
-                let async_form = code.contains("let refused = delegate_caller(&mut caller).err();")
-                    && refusal_returned(&code, "if let Some(code) = refused {", "return code;");
                 assert!(
-                    sync || async_form,
+                    checks_caller,
                     "delegate host function {name} does not refuse, via \
                      `delegate_caller`, a thread-local delegate id that is not the \
                      calling instance"

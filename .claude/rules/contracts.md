@@ -327,7 +327,7 @@ Host functions (callable from WASM):
   - Logic implementations: keep in native_api.rs as pub(super) helpers
 
 CRITICAL — Memory pointer refresh (#3248):
-  Every func_wrap / func_wrap_async registration in wasmtime_engine.rs
+  Every func_wrap registration in wasmtime_engine.rs
   MUST call refresh_mem_addr_from_caller(&mut caller) BEFORE
   delegating to native_api. WASM memory.grow can relocate linear memory,
   invalidating the cached base pointer in MEM_ADDR. Without the refresh,
