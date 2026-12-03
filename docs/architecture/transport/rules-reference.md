@@ -1696,7 +1696,10 @@ exposes (its module doc lists the few it does not):
   streams to 16, then toward 64 with load, and its meter the windows), send window the floor (128 KiB,
   64 KiB under 2 GiB), stream receive window 8 MiB, no unreliable datagrams, no
   spin bit, migration off, max_incoming 64, incoming buffers 64 KiB / 1 MiB,
-  no NEW_TOKEN tokens (Retry only), rustls ring, TLS 1.3, one ALPN per attempt
+  no NEW_TOKEN tokens (Retry only), rustls ring, TLS 1.3, key exchange groups
+  X25519MLKEM768 (0x11EC, quic/hybrid_kx.rs: RustCrypto ml-kem + x25519-dalek,
+  since rustls ships it only with the banned aws-lc-rs) first, then ring's
+  X25519, P-256 and P-384, one ALPN per attempt
   (freenet-quic/1 for an upgrade, freenet-quic/2 for a native connection; see
   "QUIC-native setup"), no SNI, no
   resumption, no early data. Keys and seeds (reset key, token key, CID key,

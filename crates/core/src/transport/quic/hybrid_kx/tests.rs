@@ -25,10 +25,11 @@ const CLIENT_SCALAR: [u8; 32] = bytes_from(0x40);
 const MESSAGE: [u8; 32] = bytes_from(0x80);
 const SERVER_SCALAR: [u8; 32] = bytes_from(0xC0);
 
-fn invalid_key_share(result: Result<impl std::fmt::Debug, Error>) {
+fn invalid_key_share<T>(result: Result<T, Error>) {
     match result {
         Err(Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare)) => {}
-        other => panic!("expected InvalidKeyShare, got {other:?}"),
+        Err(other) => panic!("expected InvalidKeyShare, got {other:?}"),
+        Ok(_) => panic!("expected InvalidKeyShare, got Ok"),
     }
 }
 
@@ -195,4 +196,33 @@ fn a_tampered_ciphertext_gives_a_different_secret() {
         secret.secret_bytes()[32..],
         server.secret.secret_bytes()[32..]
     );
+}
+
+/// A vector from `aws_lc_kat.txt`.
+fn kat(name: &str) -> Vec<u8> {
+    let line = include_str!("aws_lc_kat.txt")
+        .lines()
+        .find(|line| line.split_once(' ').is_some_and(|(key, _)| key == name))
+        .unwrap_or_else(|| panic!("no vector {name}"));
+    hex::decode(line.split_once(' ').unwrap().1).unwrap()
+}
+
+/// Our client against aws-lc's X25519MLKEM768 server (an independent
+/// implementation): our share is the one aws-lc answered, and completing
+/// with aws-lc's reply gives the secret aws-lc derived.
+#[test]
+fn our_client_agrees_with_aws_lc() {
+    let fixed = client();
+    assert_eq!(fixed.pub_key(), &kat("CLIENT_SHARE")[..]);
+    let secret = fixed.complete(&kat("AWS_SERVER_SHARE")).unwrap();
+    assert_eq!(secret.secret_bytes(), &kat("CLIENT_SECRET")[..]);
+}
+
+/// Our server against an aws-lc X25519MLKEM768 client: our reply to its
+/// share is the one aws-lc completed, and our secret is the one it derived.
+#[test]
+fn our_server_agrees_with_aws_lc() {
+    let server = server_complete(&kat("AWS_CLIENT_SHARE"), &MESSAGE, &SERVER_SCALAR).unwrap();
+    assert_eq!(server.pub_key, kat("SERVER_SHARE"));
+    assert_eq!(server.secret.secret_bytes(), &kat("SERVER_SECRET")[..]);
 }
