@@ -13,9 +13,13 @@ The implementation is `crates/core/src/server/custom_domains.rs`.
 A domain owner publishes two things:
 
 ```text
-www.example.com.            CNAME  try.freenet.org.
+www.example.com.            CNAME  web.freenet.org.
 _freenet.www.example.com.   TXT    "contract=<contract instance id>"
 ```
+
+`web.freenet.org` is the documented target for the public Freenet server.
+`try.freenet.org` is also accepted: a domain may point at any of a server's
+targets (see "Pointing at the server").
 
 ### The TXT record
 
@@ -93,16 +97,20 @@ feature off. In `config.toml` the keys are top-level (there is no table):
 
 ```toml
 hosted-mode = true
-allowed-host = ["try.freenet.org"]
-custom-domain-targets = ["try.freenet.org"]
+allowed-host = ["try.freenet.org", "web.freenet.org"]
+custom-domain-targets = ["web.freenet.org", "try.freenet.org"]
 ```
 
 (CLI: `--custom-domain-target`, repeatable; env
 `FREENET_CUSTOM_DOMAIN_TARGET`, which takes one value.) A domain must point at
-one of the targets.
-The first target is the public origin, used for links to other apps and in
-the verification page. It should also be an `allowed-host`, or the node logs
-an error, because the public host's own pages would be refused.
+one of the targets. No hostname is built into the node: every name comes from
+this list.
+The first target is the public origin, used for links to other apps and as
+the CNAME target the verification page tells domain owners to use. Put the
+name you document first: with the example above the page names
+`web.freenet.org`, and cross-app links go there too. Each target should also be an
+`allowed-host`; for the first one the node logs an error if it is not,
+because the public host's own pages would be refused.
 
 The verification page is at `https://<public host>/v1/hosted/domains`. It
 checks a domain with a fresh lookup and explains any record that is missing
@@ -121,7 +129,8 @@ the node's address must stop doing so and pass the browser's Host through.
 ### Reverse proxy
 
 The node expects a TLS front end on the same machine. For Caddy, with
-`PORT` the node's ws-api port (7530 on try.freenet.org):
+`PORT` the node's ws-api port (7530 on the node behind try.freenet.org and
+web.freenet.org):
 
 ```caddyfile
 {
@@ -130,10 +139,10 @@ The node expects a TLS front end on the same machine. For Caddy, with
     }
 }
 
-# The public host keeps its own site block and path allowlist. Add
+# The node's own hosts keep their own site block and path allowlist. Add
 # /v1/hosted/domains* to that allowlist, and make sure a client cannot pass
 # the custom-site header through it:
-try.freenet.org {
+try.freenet.org, web.freenet.org {
     reverse_proxy 127.0.0.1:PORT {
         header_up -X-Freenet-Custom-Domain-Site
     }
@@ -182,6 +191,88 @@ The node relies on three things here:
 The node also answers 421 to any request that carries a forwarding header
 (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) while its Host is `localhost` or an
 IP address.
+
+### Moving users to a new hostname (identity handoff)
+
+In hosted mode a visitor's identity is a random access key kept in the shell
+page's `localStorage`. Browser storage is per origin, so a user of
+`https://try.freenet.org` has no key on `https://web.freenet.org` and would
+get a new, empty identity there. When both names are served by the same
+node, the identity handoff copies the key across instead. No data moves: the
+key is the same string, so the node finds the same per-user data.
+
+It is off unless both keys are set, and it requires hosted mode:
+
+```toml
+identity-handoff-source = "https://try.freenet.org"
+identity-handoff-origins = ["https://web.freenet.org", "https://river.freenet.org"]
+```
+
+(CLI: `--identity-handoff-source`, `--identity-handoff-origin` (repeatable);
+env `FREENET_IDENTITY_HANDOFF_SOURCE`, `FREENET_IDENTITY_HANDOFF_ORIGIN`.
+The environment variable takes one origin, like
+`FREENET_CUSTOM_DOMAIN_TARGET`; list several with the repeated flag or the
+config file.) Each value is `https://` plus a hostname and an
+optional port, with no path. An invalid value turns the feature off and
+is logged at `error!`.
+
+How it works:
+
+- On the source host, `GET /v1/hosted/handoff` serves a small page. Its
+  `Content-Security-Policy: frame-ancestors` lists exactly the receiving
+  origins, and it is served `no-store` with `Referrer-Policy: no-referrer`.
+  On any other host, without hosted mode, or on a custom-domain request it
+  is a 404.
+- A shell page on a receiving origin that has no key yet loads that page in
+  a hidden iframe and asks for the key. The page answers only its own
+  parent, only when the parent's origin is on the list, and posts the
+  answer to that exact origin. The shell accepts the answer only from the
+  source origin and from the iframe it created, stores the key, and then
+  starts as usual. If the source has no key, the shell mints a fresh key as
+  before. It also gives up and mints one if the iframe has not loaded after
+  5 seconds, or has loaded but not answered within 1 second. A 404 (for
+  example because the proxy does not pass the path) and a failed load both
+  count as loaded, since the browser shows an error page in the iframe.
+- A key already stored on the receiving origin is never replaced, and a
+  shell that has one does not load the handoff page at all. The handoff
+  runs once per origin, whatever its outcome, so "New ID" on the new origin
+  gives a fresh identity rather than fetching the old one back. This also
+  means that if the one attempt fails or is too slow, the browser gets a
+  fresh identity on the new origin. In that case, and when a user already
+  had a key on the new origin, the old identity can still be recovered with
+  "Copy key" on the old origin and "Restore" in the Account menu on the new
+  one.
+
+**Only list origins you control.** The key unlocks every app's data for that
+user. Never list a custom domain owned by someone else, and never derive the
+list from custom-domain verification: whoever controls a domain's DNS can
+point it elsewhere and run their own code on that origin at any time. A
+first-party domain you own, such as `river.freenet.org`, is fine.
+
+The receiving origins must be the same site as the source (for example all
+under `freenet.org`). The iframe then reads the source origin's own storage
+in Chromium, Firefox and WebKit. A receiving origin on another site would see
+partitioned, empty storage and mint a fresh key.
+
+The source host's reverse proxy must pass `/v1/hosted/handoff` through: add
+it to the public host's path allowlist next to `/v1/hosted/domains*`. Nothing
+changes for the receiving origins.
+
+Deploy in this order, because a receiver that cannot reach the source page
+gives each new visitor a fresh identity, once, with no retry:
+
+1. Add `/v1/hosted/handoff` to the source host's proxy allowlist.
+2. Configure the node with `identity-handoff-source` and
+   `identity-handoff-origins`, restart it, and check that the source page is
+   served through the proxy:
+   `curl -sI https://try.freenet.org/v1/hosted/handoff` must answer `200`
+   with a `Content-Security-Policy` header ending in
+   `frame-ancestors <receiving origins>`.
+3. Only then send users to the receiving origins.
+
+Step 2 turns on the receiving side too, for anyone already visiting a
+receiving origin, which is why the proxy change comes first. If the `curl`
+check fails, remove the two settings again until the proxy is fixed.
 
 ### Limits
 

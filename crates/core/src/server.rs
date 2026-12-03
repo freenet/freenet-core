@@ -11,6 +11,7 @@ pub(crate) mod client_api;
 pub(crate) mod custom_domains;
 pub(crate) mod errors;
 mod home_page;
+pub(crate) mod identity_handoff;
 pub(crate) mod path_handlers;
 
 use std::collections::HashSet;
@@ -763,6 +764,17 @@ async fn serve_client_api_in_impl(
         .layer(Extension(op_rate_limiter))
         .layer(Extension(activity_secrets_dir))
         .layer(Extension(allowed_hosts));
+    // Present only when the identity handoff is configured and valid; the
+    // handoff page and the shell read it tolerantly (absent = off).
+    let identity_handoff = identity_handoff::build(
+        config.identity_handoff_source.as_deref(),
+        &config.identity_handoff_origins,
+        config.hosted_mode,
+    );
+    let router = match identity_handoff {
+        Some(handoff) => router.layer(Extension(handoff)),
+        None => router,
+    };
     // Custom domains wrap the router so their host-based rewrite runs before
     // route matching, which an ordinary `.layer` cannot do. The source filter
     // and the trace layer go on OUTSIDE that wrapper, so they still see every

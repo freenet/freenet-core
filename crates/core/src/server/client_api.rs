@@ -44,6 +44,24 @@ use super::{
 /// minimal directive that permits the same-origin worker.
 const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
 
+/// [`SHELL_PAGE_CSP`], with the identity-handoff source origin added to
+/// `frame-src` when the shell may load the handoff page. The origin is
+/// validated (`https://` + hostname + optional port), so it cannot add a
+/// directive; if it ever failed to form a header value the plain policy is
+/// served, and the handoff iframe is then refused (a fresh key is minted).
+pub(super) fn shell_page_csp(handoff_source: Option<&str>) -> axum::http::HeaderValue {
+    let Some(source) = handoff_source else {
+        return axum::http::HeaderValue::from_static(SHELL_PAGE_CSP);
+    };
+    let csp = SHELL_PAGE_CSP.replacen(
+        "frame-src 'self';",
+        &format!("frame-src 'self' {source};"),
+        1,
+    );
+    axum::http::HeaderValue::from_str(&csp)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static(SHELL_PAGE_CSP))
+}
+
 /// The notification service worker, served at `/freenet-notify-sw.js`. See the
 /// file header for why a service worker is required: mobile browsers reject the
 /// page-level `new Notification()` constructor, so the shell must show
@@ -410,6 +428,12 @@ impl HttpClientApi {
                 "/hosted/import",
                 axum::routing::get(hosted_migrate::import_page),
             )
+            // Hosted identity handoff source page. 404 unless the handoff is
+            // configured and the request is for its source host.
+            .route(
+                crate::server::identity_handoff::HANDOFF_PATH,
+                axum::routing::get(crate::server::identity_handoff::handoff_page),
+            )
             .merge(v1::routes(config.clone()))
             .merge(v2::routes(config))
             // Hosted-mode "export my data" endpoint (P3-live of #4381). Gated
@@ -600,6 +624,7 @@ async fn web_home(
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
+    handoff_source: Option<&str>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     // Check if this is the sandboxed iframe requesting its content
     let is_sandbox = query_string
@@ -633,6 +658,7 @@ async fn web_home(
         host_trusted,
         origin_contracts,
         custom_domain,
+        handoff_source,
     )
     .await
 }
@@ -665,6 +691,9 @@ async fn render_shell_response(
     origin_contracts: Option<&OriginContractMap>,
     // Set when the request arrived on a verified custom domain.
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
+    // Set when this request is for an identity-handoff receiving origin: the
+    // source origin the shell asks for an existing access key.
+    handoff_source: Option<&str>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     use headers::{Header, HeaderMapExt};
 
@@ -692,6 +721,7 @@ async fn render_shell_response(
         hosted_mode,
         &config.webapp_cache,
         custom_domain,
+        handoff_source,
     )
     .await?;
 
@@ -734,9 +764,11 @@ async fn render_shell_response(
     //     seconds and the permission-prompt overlay never appears.
     //   - ws: / wss: so the bridge can open the real WebSocket on behalf of
     //     the sandboxed iframe.
+    //   - on an identity-handoff receiving origin, frame-src also names the
+    //     handoff source origin, whose page the shell loads in a hidden iframe.
     response.headers_mut().insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static(SHELL_PAGE_CSP),
+        shell_page_csp(handoff_source),
     );
     // Shell page must not be framed itself
     response.headers_mut().insert(
@@ -858,6 +890,7 @@ async fn web_subpages(
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
+    handoff_source: Option<&str>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     let is_sandbox = query_string
         .as_ref()
@@ -917,6 +950,7 @@ async fn web_subpages(
             host_trusted,
             origin_contracts,
             custom_domain,
+            handoff_source,
         )
         .await;
     }
@@ -2312,6 +2346,7 @@ mod tests {
                     true,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -2350,6 +2385,7 @@ mod tests {
             true,
             None,
             None,
+            None,
         )
         .await
         .expect("sandbox document load must redirect, not error");
@@ -2372,6 +2408,7 @@ mod tests {
             false,
             None,
             true,
+            None,
             None,
             None,
         )
@@ -2418,6 +2455,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .expect("a refused shell is a response, not an error");
@@ -2438,6 +2476,7 @@ mod tests {
             false,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -3312,6 +3351,7 @@ mod tests {
             true,
             None,
             None,
+            None,
         )
         .await
         .expect("web_subpages must convert the inner error into a response, not propagate it");
@@ -3393,6 +3433,7 @@ mod tests {
                     false,
                     None,
                     true,
+                    None,
                     None,
                     None,
                 )
