@@ -74,9 +74,11 @@ updates:
       # Exact-pinned in Cargo.toml: newer releases change wire-visible hashes.
       - dependency-name: "ahash"
         versions: [">0.8.12"]
-      # 1.54.1 hangs a transport test. A later minor is proposed again.
+      # 1.53.3 fails a PUT simulation test; 1.54.1 also hangs a transport test.
+      # A later minor is proposed again. A grouped update can still move the
+      # lock file past this while resolving, so check tokio in its Cargo.lock.
       - dependency-name: "tokio"
-        versions: [">= 1.54.0, < 1.55.0"]
+        versions: [">= 1.53.3, < 1.55.0"]
     cooldown:
       default-days: 7
     # Set explicitly: omitting this caps at 5 and silently withholds the rest.
