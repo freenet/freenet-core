@@ -2106,6 +2106,14 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             .try_begin_repair_attempt(contract, peer, self.now(), bypass_quarantine)
     }
 
+    /// Record that a broadcast leg carrying our state for `contract` was handed
+    /// to the transport for `peer`, so an outstanding repair attempt on that
+    /// edge can now be judged (#6574). Call from every fan-out path at the
+    /// point it counts `SentFull`/`SentDelta`.
+    pub(crate) fn record_state_delivered(&self, contract: &ContractKey, peer: &PeerKey) {
+        self.futile_repair.record_state_delivered(contract, peer);
+    }
+
     /// Return `true` when anti-entropy `SyncStateToPeer` heals on this
     /// `(contract, peer)` edge are currently suppressed by futile-repair
     /// quarantine.

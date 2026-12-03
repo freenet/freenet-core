@@ -53,9 +53,19 @@ use crate::util::time_source::DynTimeSource;
 /// pacing runaway multi-MB contracts that accounted for >60% of broadcast bytes.
 pub(crate) const DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 4.0 * 1024.0;
 
-/// Default per-contract burst capacity: 2 MiB. Absorbs normal interactive
-/// spikes and full-state syncs for medium contracts with zero added delay.
-pub(crate) const DEFAULT_CONTRACT_BURST_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
+/// Default per-contract burst capacity: 64 MiB, about 11 full-state legs of a
+/// 5.5 MB web container.
+///
+/// Web containers always send full state (a delta is impractical for them),
+/// so one republish costs `state_size` per co-host. With the former 2 MiB
+/// burst a single 5.5 MB republish could reach one co-host per ~23 minutes
+/// per node, serially, so an update took hours to spread (#6574). 64 MiB lets
+/// an occasional republish reach every co-host immediately. The sustained
+/// rate is unchanged, so a contract republishing continuously is still paced
+/// to [`DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC`]: a full refill takes about
+/// 4.5 hours. The one-shot exposure grows from 2 MiB to 64 MiB per contract
+/// per node (plus one leg, which could already be up to `MAX_STATE_SIZE`).
+pub(crate) const DEFAULT_CONTRACT_BURST_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 
 /// Maximum share of a node's configured upload cap (#6375 / #6465) that any
 /// single contract's sustained broadcast budget may claim.
@@ -66,7 +76,7 @@ pub(crate) const NODE_CAP_SINGLE_CONTRACT_SHARE: f64 = 0.20;
 pub(crate) const MIN_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 512.0;
 
 /// Ratio of burst capacity (in seconds of sustained rate) when scaling burst
-/// down proportionally with a lower node upload cap: 512s * 4 KiB/s = 2 MiB.
+/// down proportionally with a lower node upload cap: 16384s * 4 KiB/s = 64 MiB.
 const BURST_SECONDS: f64 = DEFAULT_CONTRACT_BURST_BYTES / DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC;
 
 /// Hard ceiling on negative token debt per contract (50 MiB, matching
@@ -688,6 +698,74 @@ mod tests {
         (Arc::new(Notify::new()), Arc::new(Notify::new()))
     }
 
+    /// 5.5 MiB, the web-container state size in #6574.
+    const WEB_APP_STATE: usize = 5_767_168;
+
+    /// Admit and commit one full-state leg, the way the queue does when legs
+    /// for one contract run one after another. Returns whether it was admitted.
+    fn send_leg(budget: &Arc<BroadcastBudget>, c: &ContractInstanceId, bytes: usize) -> bool {
+        let (ns, nl) = notifies();
+        match budget.try_acquire(c, bytes, &ns, &nl) {
+            BudgetDecision::Ready(claim) => {
+                claim.commit_wire_bytes(bytes);
+                true
+            }
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => false,
+        }
+    }
+
+    /// #6574: one republish of a 5.5 MB web container (always full state)
+    /// must reach a node's co-hosts without waiting on the budget. With the
+    /// former 2 MiB burst only the first leg went out and each further one
+    /// waited ~23 minutes. FALSIFY: set `DEFAULT_CONTRACT_BURST_BYTES` back to
+    /// 2 MiB and the second leg is deferred.
+    #[test]
+    fn a_web_app_republish_reaches_every_co_host_at_once() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(clock)));
+        let c = cid(1);
+        for leg in 0..11 {
+            assert!(
+                send_leg(&budget, &c, WEB_APP_STATE),
+                "leg {leg} of a 5.5 MB republish must not be paced"
+            );
+        }
+    }
+
+    /// The other half of #6574's burst change: the sustained rate still bounds
+    /// a contract that republishes continuously. Over six hours it may send at
+    /// most burst + rate * t + one leg (a leg is admitted at `tokens >= 0`),
+    /// and it must keep sending (never frozen).
+    #[test]
+    fn a_continuously_republishing_contract_is_still_paced() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(clock.clone())));
+        let c = cid(2);
+        let horizon = Duration::from_secs(6 * 3600);
+        let step = Duration::from_secs(60);
+        let mut sent = 0usize;
+        let mut elapsed = Duration::ZERO;
+        while elapsed <= horizon {
+            while send_leg(&budget, &c, WEB_APP_STATE) {
+                sent += WEB_APP_STATE;
+            }
+            clock.advance_time(step);
+            elapsed += step;
+        }
+        let bound = DEFAULT_CONTRACT_BURST_BYTES
+            + DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC * elapsed.as_secs_f64()
+            + WEB_APP_STATE as f64;
+        assert!(
+            (sent as f64) <= bound,
+            "sent {sent} bytes in {elapsed:?}, above the {bound} byte bound"
+        );
+        let floor = DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC * horizon.as_secs_f64();
+        assert!(
+            (sent as f64) >= floor,
+            "sent {sent} bytes, below the sustained rate's {floor}: pacing froze"
+        );
+    }
+
     #[test]
     fn healthy_small_delta_contract_never_throttles_and_runs_concurrently() {
         let clock = SharedMockTimeSource::new();
@@ -885,22 +963,26 @@ mod tests {
         let (ns, nl) = notifies();
         let c = cid(5);
 
-        // A 7.7 MiB contract at full 2 MiB burst: first leg is admitted, but
-        // second concurrent leg is serialized so OfferState/upgrade_slots
-        // cannot launch 15 concurrent multi-MB sends before the first debit.
-        let first = match budget.try_acquire(&c, 7_700_000, &ns, &nl) {
+        // A contract whose state is over half the burst, at full burst: first
+        // leg is admitted, but a second concurrent leg would overshoot the
+        // remaining tokens before the first debits, so it is serialized and
+        // OfferState/upgrade_slots cannot launch concurrent multi-MB sends past
+        // the budget. Sized from the burst so the property survives a change
+        // to the default (#6574 raised it from 2 MiB).
+        let large = (DEFAULT_CONTRACT_BURST_BYTES * 0.6) as usize;
+        let first = match budget.try_acquire(&c, large, &ns, &nl) {
             BudgetDecision::Ready(c) => c,
             BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
                 panic!("first large leg must be admitted")
             }
         };
         assert!(matches!(
-            budget.try_acquire(&c, 7_700_000, &ns, &nl),
+            budget.try_acquire(&c, large, &ns, &nl),
             BudgetDecision::InFlightSerialized
         ));
         drop(first);
         assert!(matches!(
-            budget.try_acquire(&c, 7_700_000, &ns, &nl),
+            budget.try_acquire(&c, large, &ns, &nl),
             BudgetDecision::Ready(_)
         ));
     }
@@ -912,7 +994,7 @@ mod tests {
         let mgr = Arc::new(GlobalBandwidthManager::new(0, None));
         budget.attach_global_bandwidth(Arc::clone(&mgr));
 
-        // Uncapped -> default 4 KiB/s, 2 MiB burst.
+        // Uncapped -> default 4 KiB/s, 64 MiB burst.
         let (rate, burst) = budget.effective_limits();
         assert_eq!(rate, DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC);
         assert_eq!(burst, DEFAULT_CONTRACT_BURST_BYTES);
@@ -999,7 +1081,7 @@ mod tests {
         };
         // Commit 1 byte more than the reduced burst at elapsed == 0; if
         // `refill` failed to clamp `self.tokens` down to `burst`, tokens would
-        // remain positive (~1 MiB) instead of -1.0.
+        // remain positive instead of -1.0.
         clamp_claim.commit_wire_bytes(expected_smaller_burst as usize + 1);
         assert!(budget.is_deferred(&c_clamp));
         assert_eq!(budget.tokens_for_test(&c_clamp), Some(-1.0));

@@ -1496,6 +1496,10 @@ impl P2pConnManager {
                 );
             } else {
                 send_success += 1;
+                // #6574: same hook as the production queue's dispatch sites.
+                op_manager
+                    .interest_manager
+                    .record_state_delivered(&key, &peer_key);
                 // Unlike production, a streamed full state here counts only
                 // `SentFull`, no `wire_stream` or stream fate: `send_stream`
                 // gives no completion signal. Inline sends still get their

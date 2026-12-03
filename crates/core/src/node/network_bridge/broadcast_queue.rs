@@ -6915,6 +6915,14 @@ pub(super) async fn broadcast_to_single_peer(
                 // v0.2.73 incident.
                 BROADCAST_STREAM_METRICS.record_attempt(delivered);
                 if delivered {
+                    // #6574: a pending anti-entropy repair on this edge is
+                    // judged only once our state actually reached the peer. A
+                    // stream that failed or timed out gave the peer nothing to
+                    // converge on, so it must not make the next stale
+                    // comparison count as a futile repair.
+                    op_manager
+                        .interest_manager
+                        .record_state_delivered(&key, &peer_key);
                     if forced_leg.take().is_some_and(|leg| leg.delivered()) {
                         record_propagation_event(
                             op_manager,
@@ -7027,6 +7035,11 @@ pub(super) async fn broadcast_to_single_peer(
             if let Some(claim) = budget_claim.take() {
                 claim.commit_wire_bytes(inline_wire_bytes);
             }
+            // #6574: the inline path has no separate transfer phase, so a
+            // successful send is the delivery signal (see the stream branch).
+            op_manager
+                .interest_manager
+                .record_state_delivered(&key, &peer_key);
             record_propagation_event(
                 op_manager,
                 key.id(),

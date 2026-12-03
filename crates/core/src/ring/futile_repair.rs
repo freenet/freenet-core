@@ -31,6 +31,21 @@
 //!   heal loop skips (banned, quarantined, no local state, or over the
 //!   per-message emit budget) are NOT attempts: no repair was sent, so the peer
 //!   cannot be blamed for not converging.
+//! * Emitting the heal only ENQUEUES it on the broadcast queue, and the queue
+//!   may hold it for a long time: once a contract has spent its byte-budget
+//!   burst (#5057) it gets one full-state leg every `state_size / rate`
+//!   (about 23 minutes for a 5.5 MB state at the default 4 KiB/s), a newer
+//!   heal for the same edge replaces the queued one in place, and a streamed
+//!   leg can still fail in transit. So an attempt is only judged once a leg
+//!   carrying our state has been DELIVERED to that peer
+//!   ([`FutileRepairDetector::record_state_delivered`], called from both
+//!   fan-out paths: on stream completion, or on a successful inline send). A
+//!   comparison that finds the edge still stale while the attempt is
+//!   undelivered leaves the attempt pending and is counted in
+//!   [`FutileRepairSnapshot::outcomes_undelivered`]. Before this (#6574) every
+//!   heartbeat counted a heal still waiting in the queue as futile, so a paced
+//!   contract was quarantined after five rounds, and each post-cooldown
+//!   re-probe, paced the same way, doubled the cooldown up to two hours.
 //! * An **outcome observation** is the next *two-sided* summary comparison on
 //!   that edge: both this node and the peer reported a summary for the
 //!   contract, and the anti-entropy staleness predicate ruled on them. This
@@ -278,6 +293,10 @@ pub(crate) enum OutcomeEvidence {
 struct EdgeState {
     /// When a repair was emitted whose outcome has not been observed yet.
     pending_since: Option<Instant>,
+    /// Whether a leg carrying our state reached the transport for this edge
+    /// while `pending_since` was set. Only a delivered attempt can be judged
+    /// futile (#6574). Cleared whenever the pending attempt is settled.
+    delivered: bool,
     /// Futile outcomes back-to-back; reset to zero by one converged verdict.
     consecutive_futile: u32,
     /// How many rungs of [`LADDER_RUNGS`] the CURRENT streak has already been
@@ -309,10 +328,11 @@ impl EdgeState {
 /// both ends of a diverged edge run this detector and both count it, so a fleet
 /// sum is roughly double the distinct population (see the module docs).
 ///
-/// The five outcome rows partition every outcome observation: the sum of
+/// The six outcome rows partition every outcome observation: the sum of
 /// `futile`, `productive`, `observations_unpaired`,
-/// `outcomes_probe_budget_exhausted` and `outcomes_probe_unavailable` is the
-/// total number of comparisons that reached the detector.
+/// `outcomes_probe_budget_exhausted`, `outcomes_probe_unavailable` and
+/// `outcomes_undelivered` is the total number of comparisons that reached the
+/// detector.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FutileRepairSnapshot {
     /// Repair attempts recorded — `SyncStateToPeer` heals actually emitted.
@@ -408,6 +428,14 @@ pub(crate) struct FutileRepairSnapshot {
     /// wire layout remains backward-compatible with collectors.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) quarantine_suppressed: u64,
+    /// Evidence-backed comparisons that still showed the peer stale while the
+    /// outstanding attempt had not yet been delivered to the peer (the
+    /// heal was still queued, usually paced by the per-contract byte budget).
+    /// Neither futile nor productive; the attempt stays outstanding (#6574).
+    /// Kept outside [`Self::to_row`] for the same wire-layout reason as
+    /// `quarantine_suppressed`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) outcomes_undelivered: u64,
 }
 
 /// Number of scalar counters in [`FutileRepairSnapshot`] before the ladder.
@@ -451,6 +479,7 @@ struct Metrics {
     evictions: AtomicU64,
     evictions_losing_streak: AtomicU64,
     quarantine_suppressed: AtomicU64,
+    outcomes_undelivered: AtomicU64,
     ladder: [AtomicU64; LADDER_LEN],
 }
 
@@ -470,6 +499,7 @@ impl Metrics {
             evictions: AtomicU64::new(0),
             evictions_losing_streak: AtomicU64::new(0),
             quarantine_suppressed: AtomicU64::new(0),
+            outcomes_undelivered: AtomicU64::new(0),
             ladder: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -608,12 +638,38 @@ impl FutileRepairDetector {
     /// threshold with a recent unsettled re-probe attempt in flight (bounded by
     /// [`REPROBE_INFLIGHT_SUPPRESSION_TTL`] so a dropped or unclassifiable
     /// re-probe can never suppress heals indefinitely).
+    ///
+    /// A re-probe counts as in flight only once it was delivered (#6574). One
+    /// that is still queued, or was dropped before it reached the queue, has
+    /// given the peer nothing yet, so re-emitting it is allowed: the queue
+    /// replaces the queued leg in place, so this costs no extra bytes, and it
+    /// stops a lost re-probe from blocking the edge for the whole TTL.
     fn edge_is_suppressed(state: &EdgeState, now: Instant) -> bool {
         state.is_actively_quarantined(now)
             || (state.at_threshold
+                && state.delivered
                 && state.pending_since.is_some_and(|since| {
                     now.saturating_duration_since(since) < REPROBE_INFLIGHT_SUPPRESSION_TTL
                 }))
+    }
+
+    /// Count a stale comparison on an edge whose attempt is not delivered yet,
+    /// and surface it at `info!` on power-of-two milestones so release builds
+    /// show how often heals sit paced in the queue. Call AFTER dropping
+    /// `self.lock()`.
+    fn note_undelivered(&self, contract: &ContractKey) {
+        let count = self
+            .metrics
+            .outcomes_undelivered
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if count.is_power_of_two() {
+            tracing::info!(
+                %contract,
+                undelivered_total = count,
+                "Futile-repair outcome deferred: the pending heal has not been delivered yet"
+            );
+        }
     }
 
     /// Record a quarantine suppression and surface it at `info!` on
@@ -634,9 +690,11 @@ impl FutileRepairDetector {
         }
     }
 
-    /// Record that a `SyncStateToPeer` heal was emitted for this edge without
-    /// checking quarantine (test helper; production `emit_stale_peer_syncs`
-    /// uses [`Self::try_begin_repair_attempt`]).
+    /// Record that a `SyncStateToPeer` heal was emitted AND delivered for this
+    /// edge, without checking quarantine (test helper; production
+    /// `emit_stale_peer_syncs` uses [`Self::try_begin_repair_attempt`], and the
+    /// fan-out paths call [`Self::record_state_delivered`] when a leg is
+    /// delivered).
     #[cfg(test)]
     pub(crate) fn record_repair_attempt(
         &self,
@@ -645,6 +703,26 @@ impl FutileRepairDetector {
         now: Instant,
     ) {
         let _ = self.try_begin_repair_attempt(contract, peer, now, true);
+        self.record_state_delivered(contract, peer);
+    }
+
+    /// Record that a broadcast leg carrying this node's state for `contract`
+    /// was handed to the transport for `peer` (a fan-out leg or a heal leg;
+    /// either gives the peer the state the pending attempt wanted it to have).
+    ///
+    /// Marks the edge's outstanding attempt as delivered, which is what lets
+    /// the next stale comparison count it as futile. A no-op when the edge is
+    /// untracked or has no attempt outstanding: a leg sent with no repair
+    /// pending has nothing to settle, and must not create an edge (this runs
+    /// on every broadcast leg). Does not promote the edge in LRU recency.
+    pub(crate) fn record_state_delivered(&self, contract: &ContractKey, peer: &PeerKey) {
+        let mut table = self.lock();
+        if let Some(peer_edges) = table.peers.peek_mut(peer)
+            && let Some(state) = peer_edges.peek_mut(contract)
+            && state.pending_since.is_some()
+        {
+            state.delivered = true;
+        }
     }
 
     /// Atomically check quarantine (unless `bypass_quarantine` is `true`) and
@@ -825,6 +903,18 @@ impl FutileRepairDetector {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        if state.pending_since.is_some() && !state.delivered && !converged {
+            // #6574: the heal is still waiting in the broadcast queue (paced by
+            // the per-contract byte budget, or replaced in place by a newer
+            // heal), so the peer has not been sent anything to converge on.
+            // Keep the attempt outstanding; the comparison after the leg is
+            // delivered judges it. A converged verdict still settles below:
+            // the edge converged, whichever way it got there.
+            drop(table);
+            self.note_undelivered(contract);
+            return;
+        }
+        state.delivered = false;
         let Some(pending_since) = state.pending_since.take() else {
             self.metrics
                 .observations_unpaired
@@ -960,6 +1050,7 @@ impl FutileRepairDetector {
             evictions_losing_streak: load(&self.metrics.evictions_losing_streak),
             ladder: std::array::from_fn(|i| load(&self.metrics.ladder[i])),
             quarantine_suppressed: load(&self.metrics.quarantine_suppressed),
+            outcomes_undelivered: load(&self.metrics.outcomes_undelivered),
         }
     }
 
@@ -1006,6 +1097,176 @@ mod tests {
 
     fn t0() -> Instant {
         Instant::now()
+    }
+
+    /// #6574: a heal that is still waiting in the broadcast queue is not a
+    /// failed repair. Production records the attempt at enqueue
+    /// (`try_begin_repair_attempt`); for a contract larger than its byte-budget
+    /// burst the queue then holds the leg for many heartbeats. Every stale
+    /// comparison in that window used to count as futile, so the edge was
+    /// quarantined after five rounds without the peer ever being sent anything.
+    #[test]
+    fn a_heal_still_queued_is_not_judged_futile() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let key = contract(1);
+        let p = peer(1);
+
+        // Twice the threshold of heartbeats: each re-emits the heal (as
+        // `emit_stale_peer_syncs` does) and compares again, with no leg ever
+        // reaching the transport.
+        for round in 0..QUARANTINE_THRESHOLD * 2 {
+            let later = now + Duration::from_secs(300 * u64::from(round));
+            assert!(
+                detector.try_begin_repair_attempt(&key, &p, later, false),
+                "round {round}: an edge whose heals never left the queue must \
+                 not be quarantined"
+            );
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, later);
+        }
+
+        let snap = detector.snapshot();
+        assert_eq!(snap.futile, 0, "no heal was sent, so none can be futile");
+        assert_eq!(snap.would_quarantine, 0);
+        assert_eq!(snap.quarantine_suppressed, 0);
+        assert_eq!(
+            snap.outcomes_undelivered,
+            u64::from(QUARANTINE_THRESHOLD) * 2,
+            "each deferred judgement is counted, not dropped silently"
+        );
+        assert_eq!(
+            detector.pending_repair_contracts(&p),
+            HashSet::from([key]),
+            "the attempt stays outstanding for the comparison after delivery"
+        );
+    }
+
+    /// The other half of #6574: once a leg IS delivered, the next stale
+    /// comparison counts as futile again, so a genuinely non-convergent
+    /// contract is still quarantined. Without this a fix that simply stopped
+    /// classifying would pass the test above.
+    #[test]
+    fn a_delivered_heal_that_does_not_land_is_futile() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let key = contract(1);
+        let p = peer(1);
+
+        for _ in 0..QUARANTINE_THRESHOLD {
+            assert!(detector.try_begin_repair_attempt(&key, &p, now, false));
+            // Paced: one comparison while still queued...
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+            // ...then the leg goes out and the next comparison judges it.
+            detector.record_state_delivered(&key, &p);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+
+        let snap = detector.snapshot();
+        assert_eq!(snap.futile, u64::from(QUARANTINE_THRESHOLD));
+        assert_eq!(snap.outcomes_undelivered, u64::from(QUARANTINE_THRESHOLD));
+        assert_eq!(snap.would_quarantine, 1);
+        assert!(
+            !detector.try_begin_repair_attempt(&key, &p, now, false),
+            "a delivered-and-futile streak must still quarantine the edge"
+        );
+
+        // The delivery mark belongs to the settled attempt: the next attempt
+        // after the quarantine starts undelivered again.
+        let after = now + QUARANTINE_MAX_COOLDOWN * 2;
+        assert!(detector.try_begin_repair_attempt(&key, &p, after, false));
+        detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, after);
+        assert_eq!(
+            detector.snapshot().futile,
+            u64::from(QUARANTINE_THRESHOLD),
+            "a re-probe that has not been delivered is not judged"
+        );
+    }
+
+    /// #6574 residual: after the cooldown, a re-probe that has not been
+    /// delivered (still queued, or dropped before it reached the queue) must
+    /// not suppress the next heal for the whole
+    /// [`REPROBE_INFLIGHT_SUPPRESSION_TTL`]. A delivered re-probe still does.
+    #[test]
+    fn an_undelivered_re_probe_does_not_block_the_edge() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let key = contract(1);
+        let p = peer(1);
+        for _ in 0..QUARANTINE_THRESHOLD {
+            detector.record_repair_attempt(&key, &p, now);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        let after = now + QUARANTINE_MAX_COOLDOWN * 2;
+        assert!(
+            detector.try_begin_repair_attempt(&key, &p, after, false),
+            "the cooldown has expired, so the re-probe is allowed"
+        );
+        let next = after + Duration::from_secs(300);
+        assert!(
+            detector.try_begin_repair_attempt(&key, &p, next, false),
+            "an undelivered re-probe must not suppress the next heartbeat's heal"
+        );
+        detector.record_state_delivered(&key, &p);
+        assert!(
+            !detector.try_begin_repair_attempt(&key, &p, next + Duration::from_secs(300), false),
+            "once delivered, the unsettled re-probe suppresses further heals"
+        );
+    }
+
+    /// An edge that converges while its heal is still queued (for example via
+    /// another co-host) settles as productive and clears its streak: the
+    /// deferral applies only to a STALE verdict.
+    #[test]
+    fn convergence_while_the_heal_is_queued_still_settles() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let key = contract(1);
+        let p = peer(1);
+
+        for _ in 0..QUARANTINE_THRESHOLD - 1 {
+            detector.record_repair_attempt(&key, &p, now);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        assert!(detector.try_begin_repair_attempt(&key, &p, now, false));
+        detector.record_repair_outcome(&key, &p, true, OutcomeEvidence::Verdict, now);
+
+        let snap = detector.snapshot();
+        assert_eq!(snap.productive, 1);
+        assert_eq!(snap.outcomes_undelivered, 0);
+        assert!(detector.pending_repair_contracts(&p).is_empty());
+        // The streak was reset, so THRESHOLD - 1 further futile rounds do not
+        // reach the threshold.
+        for _ in 0..QUARANTINE_THRESHOLD - 1 {
+            detector.record_repair_attempt(&key, &p, now);
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        assert_eq!(detector.snapshot().would_quarantine, 0);
+    }
+
+    /// `record_state_delivered` runs on every broadcast leg, so it must not
+    /// create edges or mark an edge with nothing outstanding: a fan-out leg
+    /// sent before a heal is attempted must not count as that heal's delivery.
+    #[test]
+    fn a_delivery_with_no_attempt_pending_marks_nothing() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let now = t0();
+        let key = contract(1);
+        let p = peer(1);
+
+        detector.record_state_delivered(&key, &p);
+        assert_eq!(detector.snapshot().tracked_edges, 0, "no edge created");
+
+        // Settle one attempt so the edge exists with nothing pending, then
+        // deliver, then attempt: the new attempt is still undelivered.
+        detector.record_repair_attempt(&key, &p, now);
+        detector.record_repair_outcome(&key, &p, true, OutcomeEvidence::Verdict, now);
+        detector.record_state_delivered(&key, &p);
+        assert!(detector.try_begin_repair_attempt(&key, &p, now, false));
+        detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+
+        let snap = detector.snapshot();
+        assert_eq!(snap.futile, 0);
+        assert_eq!(snap.outcomes_undelivered, 1);
     }
 
     /// The load-bearing test: futility is an OUTCOME, not a count of attempts.
@@ -1583,6 +1844,7 @@ mod tests {
             evictions_losing_streak: 14,
             ladder: [0; LADDER_LEN],
             quarantine_suppressed: 99,
+            outcomes_undelivered: 98,
         };
         assert_eq!(
             snap.to_row(),
@@ -1874,6 +2136,7 @@ mod tests {
         // One more futile attempt on expired_q advances streak 5 -> 6 (30m base,
         // >= 24m with -20% jitter, strictly > 18m max of 15m base).
         assert!(detector.try_begin_repair_attempt(&expired_q, &p, later, false));
+        detector.record_state_delivered(&expired_q, &p);
         detector.record_repair_outcome(&expired_q, &p, false, OutcomeEvidence::Verdict, later);
         assert!(
             detector.should_suppress_repair(
@@ -1967,6 +2230,7 @@ mod tests {
         // Reaching threshold a second time requires a full streak and bumps would_quarantine to 2.
         for _ in 0..(QUARANTINE_THRESHOLD - 1) {
             assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+            detector.record_state_delivered(&key, &p);
             detector.record_repair_outcome(
                 &key,
                 &p,
@@ -1977,6 +2241,7 @@ mod tests {
         }
         assert!(!detector.should_suppress_repair(&key, &p, after_cooldown));
         assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+        detector.record_state_delivered(&key, &p);
         detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, after_cooldown);
         assert!(detector.should_suppress_repair(&key, &p, after_cooldown));
         assert_eq!(detector.snapshot().would_quarantine, 2);
@@ -1996,8 +2261,11 @@ mod tests {
         }
 
         let after_cooldown = now + quarantine_cooldown_max_jittered(QUARANTINE_INITIAL_COOLDOWN);
-        // First re-probe after cooldown is admitted.
+        // First re-probe after cooldown is admitted, and delivered (#6574: an
+        // undelivered re-probe does not suppress; see
+        // `an_undelivered_re_probe_does_not_block_the_edge`).
         assert!(detector.try_begin_repair_attempt(&key, &p, after_cooldown, false));
+        detector.record_state_delivered(&key, &p);
         // Concurrent or sequential retry while that re-probe is unsettled
         // (including after ProbeBudgetExhausted / ProbeUnavailable) is suppressed
         // within REPROBE_INFLIGHT_SUPPRESSION_TTL.
@@ -2106,10 +2374,11 @@ mod tests {
                 + snap.productive
                 + snap.observations_unpaired
                 + snap.outcomes_probe_budget_exhausted
-                + snap.outcomes_probe_unavailable,
+                + snap.outcomes_probe_unavailable
+                + snap.outcomes_undelivered,
             observations,
             "every call to record_repair_outcome must land in exactly one of \
-             the five outcome rows: {snap:?}"
+             the six outcome rows: {snap:?}"
         );
     }
 }
