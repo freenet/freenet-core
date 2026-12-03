@@ -499,8 +499,11 @@ pub(crate) fn run_turmoil_on_virtual_time(
 /// (`stats.messages_dropped_partition`), or one lost to `message_loss_rate`
 /// (`stats.messages_dropped_loss`). The loss draw uses the injector's own
 /// seeded RNG and is made only when the rate is above zero, so a network with
-/// no loss configured keeps its exact trajectory. Every packet it sees is
-/// counted in `stats.messages_sent`. See #4642 piece F and #4694.
+/// no loss configured keeps its exact trajectory. A delivered packet is
+/// delayed by a latency drawn from `latency_range` (counted in
+/// `stats.messages_queued` and `stats.total_latency_nanos`), drawn from the
+/// same RNG and only when a range is set. Every packet it sees is counted in
+/// `stats.messages_sent`. See #4642 piece F, #4694 and #6496.
 ///
 /// It also drops a QUIC-class datagram a `QuicDatagramDrop` rule matches
 /// (counted in `stats.messages_dropped_quic_datagram`): a rule is only there
@@ -537,6 +540,18 @@ fn fault_injection_delivery_decision(
             inj.stats.messages_dropped_loss += 1;
             return PacketDeliveryDecision::Drop;
         }
+        // One-way latency from `latency_range`, drawn per datagram and only
+        // when a range is set. A delivered datagram gets it in addition to
+        // any class-specific delay below.
+        let latency = inj.config.generate_latency(&inj.rng);
+        if let Some(latency) = latency {
+            inj.stats.messages_queued += 1;
+            inj.stats.total_latency_nanos = inj
+                .stats
+                .total_latency_nanos
+                .saturating_add(u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX));
+        }
+        let latency = latency.unwrap_or(Duration::ZERO);
         if !inj.config.quic_datagram_drops.is_empty() || !inj.quic_datagram_cuts.is_empty() {
             use crate::simulation::TimeSource;
             // `drop_quic_datagrams_between` and `with_fault_injection` give
@@ -573,13 +588,16 @@ fn fault_injection_delivery_decision(
             use crate::transport::demux::classify;
             use crate::transport::metrics::DemuxClass;
             if classify(datagram) == DemuxClass::Quic {
-                return PacketDeliveryDecision::DelayedDelivery(delay);
+                return PacketDeliveryDecision::DelayedDelivery(delay + latency);
             }
         }
         if let Some(delay) = inj.udp_intro_delay {
             if crate::transport::demux::is_legacy_intro(datagram) {
-                return PacketDeliveryDecision::DelayedDelivery(delay);
+                return PacketDeliveryDecision::DelayedDelivery(delay + latency);
             }
+        }
+        if !latency.is_zero() {
+            return PacketDeliveryDecision::DelayedDelivery(latency);
         }
     }
     PacketDeliveryDecision::Deliver
@@ -9424,6 +9442,142 @@ mod tests {
         );
         assert!((stats.loss_ratio() - 0.2).abs() < 0.03);
         assert_eq!(run(7).0, pattern, "the same seed gives the same drops");
+    }
+
+    /// `latency_range` delays every delivered datagram by a latency drawn from
+    /// the range, reproducibly per seed, and adds it to a class-specific
+    /// delay (#6496). Before #6496 the decision never read the range.
+    #[test]
+    fn fault_injection_delivery_decision_applies_latency() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-latency-6496";
+        let a: SocketAddr = "127.0.0.1:20031".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:20032".parse().unwrap();
+        let range = Duration::from_millis(10)..Duration::from_millis(50);
+
+        let run = |seed: u64, intro_delay: Option<Duration>| {
+            let config = FaultConfig::builder().latency_range(range.clone()).build();
+            let mut state =
+                FaultInjectorState::new(config, seed).with_virtual_time(VirtualTime::new());
+            state.udp_intro_delay = intro_delay;
+            let injector = Arc::new(Mutex::new(state));
+            set_fault_injector(NETWORK, Some(injector.clone()));
+            let delays: Vec<Duration> = (0..500)
+                .map(|_| {
+                    // 0x02 is a legacy symmetric packet, not an intro.
+                    match fault_injection_delivery_decision(NETWORK, a, b, &[0x02]) {
+                        PacketDeliveryDecision::DelayedDelivery(d) => d,
+                        other @ (PacketDeliveryDecision::Deliver
+                        | PacketDeliveryDecision::QueuedDelivery { .. }
+                        | PacketDeliveryDecision::Drop) => {
+                            panic!("expected a delayed delivery, got {other:?}")
+                        }
+                    }
+                })
+                .collect();
+            set_fault_injector(NETWORK, None);
+            let stats = injector.lock().unwrap().stats.clone();
+            (delays, stats)
+        };
+
+        let (delays, stats) = run(11, None);
+        assert!(delays.iter().all(|d| range.contains(d)), "{delays:?}");
+        assert!(
+            delays.iter().any(|d| *d != delays[0]),
+            "latency must vary across the range"
+        );
+        assert_eq!(stats.messages_queued, 500);
+        assert_eq!(stats.total_dropped(), 0);
+        assert_eq!(
+            run(11, None).0,
+            delays,
+            "the same seed gives the same delays"
+        );
+
+        // An intro delay applies only to intros, so the other packets keep
+        // exactly the same latencies.
+        assert_eq!(run(11, Some(Duration::from_secs(1))).0, delays);
+        let config = FaultConfig::builder()
+            .fixed_latency(Duration::from_millis(30))
+            .build();
+        let mut state = FaultInjectorState::new(config, 1).with_virtual_time(VirtualTime::new());
+        state.udp_intro_delay = Some(Duration::from_secs(1));
+        set_fault_injector(NETWORK, Some(Arc::new(Mutex::new(state))));
+        // 0x01 is a legacy intro: it gets the intro delay plus the latency.
+        assert!(matches!(
+            fault_injection_delivery_decision(NETWORK, a, b, &[0x01]),
+            PacketDeliveryDecision::DelayedDelivery(d) if d == Duration::from_millis(1030)
+        ));
+        set_fault_injector(NETWORK, None);
+    }
+
+    /// Runs a 1-gateway, 2-node network on the direct runner with `latency`
+    /// (if any) as a fixed one-way latency, and returns the number of
+    /// `Connected` events logged and the fault injector's stats.
+    fn connections_formed_with_latency(
+        name: &str,
+        seed: u64,
+        latency: Option<Duration>,
+    ) -> (usize, crate::node::network_bridge::NetworkStats) {
+        use crate::tracing::{EventKind, event_kind::ConnectEvent};
+        let mut sim = small_sim(name, seed);
+        if let Some(latency) = latency {
+            sim.with_fault_injection(FaultConfig::builder().fixed_latency(latency).build());
+        }
+        let logs = sim.event_logs_handle();
+        let injector = crate::node::network_bridge::get_fault_injector(name)
+            .expect("SimNetwork::new registers a fault injector");
+        let result =
+            sim.run_simulation_direct::<rand::rngs::SmallRng>(seed, 1, 1, Duration::from_secs(1));
+        assert!(result.is_ok(), "run_simulation_direct failed: {result:?}");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let connected = rt.block_on(async {
+            logs.lock()
+                .await
+                .iter()
+                .filter(|log| {
+                    matches!(log.kind, EventKind::Connect(ConnectEvent::Connected { .. }))
+                })
+                .count()
+        });
+        let state = injector.lock().unwrap();
+        (connected, state.stats.clone())
+    }
+
+    /// #6496: `latency_range` set with `with_fault_injection` delays datagrams
+    /// on a real run. With a one-way latency longer than the whole run, no
+    /// handshake can complete, so no connection forms; the same network
+    /// without latency connects. Before #6496 latency was never applied and
+    /// both runs connected.
+    #[test]
+    fn latency_is_applied_on_run_simulation_direct() {
+        const SEED: u64 = 0x6496_0011;
+        let (baseline, _) = connections_formed_with_latency("latency-guard-none", SEED, None);
+        assert!(
+            baseline > 0,
+            "test setup: the network must connect without latency"
+        );
+        let (delayed, stats) = connections_formed_with_latency(
+            "latency-guard-delayed",
+            SEED,
+            Some(Duration::from_secs(4 * 3600)),
+        );
+        assert!(
+            stats.messages_queued > 0,
+            "no datagram was delayed ({stats:?})"
+        );
+        assert_eq!(
+            delayed, 0,
+            "with a 4 h one-way latency no connection can form within the run, \
+             but {delayed} did ({stats:?})"
+        );
     }
 
     /// At `message_loss_rate` 0 the decision drops nothing and does not draw
