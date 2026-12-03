@@ -14,22 +14,25 @@
 # after it. Past that the previous release must itself carry the verifier, so a
 # skip there means the gate has stopped working, and it FAILS.
 #
-# Once the previous release is newer than the OLDEST published hybrid release
-# (the lowest published version >= PQ_SIGNING_FIRST_VERSION), that release's
+# Once the previous release is newer than the OLDEST hybrid release (the lowest
+# non-draft version >= PQ_SIGNING_FIRST_VERSION, prereleases included), that release's
 # binary verifies the draft too: nodes still on it update straight to this
 # release, and its verifier is the one furthest from this tree's.
 #
 # After a key set is lost and replaced (docs/RELEASING.md, "Rotation after a
 # loss"), a release signed only by the NEW key set fails this gate on purpose,
-# because the older binaries do not trust it. Releases stay recovery-signed
-# until PQ_SIGNING_FIRST_VERSION is raised to the first release that trusts
+# because the older binaries do not trust it. Releases stay signed by the
+# recovery key set until PQ_SIGNING_FIRST_VERSION is raised to the first release that trusts
 # the new set, which is a deliberate decision to stop protecting older nodes.
 #
 # Usage:
 #   predecessor <this_version>          < tag names, one per line
 #       the highest X.Y.Z below <this_version> (the release nodes update FROM).
 #   first-published                     < tag names, one per line
-#       the lowest X.Y.Z >= PQ_SIGNING_FIRST_VERSION, or nothing.
+#       the lowest X.Y.Z >= PQ_SIGNING_FIRST_VERSION, or nothing. The workflow
+#       feeds it every NON-DRAFT release, prereleases included: a release
+#       pulled by marking it prerelease may still have installs. A release
+#       turned back into a draft drops out of the check.
 #   decide <this_version> <prev_version>
 #       `verify` or `skip`; exits 1 if it would have to skip when not allowed.
 #   needs-first <prev_version> <first_published>

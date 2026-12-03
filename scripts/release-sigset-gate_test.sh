@@ -123,26 +123,29 @@ has() { # file regex name
   if [ -n "$(code "$1" "$2")" ]; then ok "$3"; else bad "$3 (no match for $2)"; fi
 }
 up="$(code_line 'gh release upload "\$TAG_NAME" \$ASSETS \\$')"
-dl="$(code_line "gh release download .*--pattern 'SHA256SUMS\.txt\*'")"
+dl="$(code_line "^[[:space:]]*gh release download \"\\\$TAG_NAME\" --pattern 'SHA256SUMS\.txt\*' \\\\\$")"
 own="$(code_line 'verify-release "\$DRAFT_DIR" --expect release$')"
 gate_l="$(code_line 'bash "\$GATE" run "\$THIS_VERSION" "\$PREV_VERSION" "\$DRAFT_DIR" release \\$')"
-crates="$(code_line 'name: Publish crates to crates\.io')"
-pub="$(code_line '\-\-draft=false')"
+crates="$(code_line '^[[:space:]]*- name: Publish crates to crates\.io$')"
+pub="$(code_line '^[[:space:]]+--draft=false \\$')"
 if [ -n "$up" ] && [ -n "$dl" ] && [ -n "$own" ] && [ -n "$gate_l" ] && [ -n "$crates" ] && [ -n "$pub" ] \
    && [ "$up" -lt "$dl" ] && [ "$dl" -lt "$own" ] && [ "$own" -lt "$gate_l" ] \
    && [ "$gate_l" -lt "$crates" ] && [ "$crates" -lt "$pub" ]; then
   ok "draft download, both verifiers (with \$DRAFT_DIR), then crates.io, then the un-draft"
 else bad "gate wiring: upload=$up download=$dl own=$own prev=$gate_l crates=$crates undraft=$pub"; fi
-has "$W" 'gh api --paginate "repos/\$\{\{ github\.repository \}\}/releases\?per_page=100" \\$' "the releases are listed with --paginate"
-has "$W" 'PREV_VERSION="\$\(bash "\$GATE" predecessor "\$THIS_VERSION" < "\$TAGS"\)"' "predecessor comes from the release list"
-has "$W" 'FIRST_VERSION="\$\(bash "\$GATE" first-published < "\$TAGS"\)"' "the oldest hybrid release comes from the same list"
-has "$W" 'FIRST_ARGS=\("\$FIRST_VERSION" "\$\(fetch "\$FIRST_VERSION"\)"\)' "the oldest hybrid release is fetched"
-has "$W" '\|\| \{ echo "::error::could not download v\$1' "fetch() reports a failed download"
+has "$W" '^[[:space:]]*gh api --paginate "repos/\$\{\{ github\.repository \}\}/releases\?per_page=100" \\$' "the releases are listed with --paginate"
+has "$W" '^[[:space:]]*PREV_VERSION="\$\(bash "\$GATE" predecessor "\$THIS_VERSION" < "\$TAGS"\)"$' "predecessor comes from the release list"
+has "$W" '^[[:space:]]*FIRST_VERSION="\$\(bash "\$GATE" first-published < "\$NON_DRAFT"\)"$' "the oldest hybrid release comes from the non-draft list"
+has "$W" '^[[:space:]]*--jq .\.\[\] \| select\(\.draft==false\) \| "\\\(\.tag_name\) \\\(\.prerelease\)". > "\$RELEASES"$' "one listing of every non-draft release with its prerelease flag"
+has "$W" "^[[:space:]]*awk '\\\$2 == \"false\" \\{print \\\$1\\}' \"\\\$RELEASES\" > \"\\\$TAGS\"\$" "the predecessor list excludes prereleases"
+has "$W" "^[[:space:]]*cut -d' ' -f1 \"\\\$RELEASES\" > \"\\\$NON_DRAFT\"\$" "the oldest-hybrid list keeps prereleases"
+has "$W" '^[[:space:]]*FIRST_ARGS=\("\$FIRST_VERSION" "\$\(fetch "\$FIRST_VERSION"\)"\)$' "the oldest hybrid release is fetched"
+has "$W" '^[[:space:]]*\|\| \{ echo "::error::could not download v\$1.s freenet-x86_64-unknown-linux-musl\.tar\.gz" >&2; return 1; \}$' "fetch() reports a failed download"
 has "$W" '^[[:space:]]*bash scripts/release-sigset-gate\.sh fixture-manifest "\$m"$' "the ceremony job refuses non-fixture manifests"
-has "$W" '^[[:space:]]*ASSETS="\$ASSETS SHA256SUMS\.txt\.sigset"' "the uploaded ASSETS include SHA256SUMS.txt.sigset"
+has "$W" '^[[:space:]]*ASSETS="\$ASSETS SHA256SUMS\.txt\.sigset"$' "the uploaded ASSETS include SHA256SUMS.txt.sigset"
 has "$W" '^[[:space:]]*run: bash _src/scripts/check-release-keys\.sh _src$' "attach-to-release refuses placeholder keys"
 has "$RW" '^[[:space:]]*bash scripts/check-release-keys\.sh$' "release.yml preflight refuses placeholder keys"
-has "$RW" 'secrets\.FREENET_RELEASE_PQ_SIGNING_SEED != ' "release.yml preflight checks the PQ seed is present"
+has "$RW" "^[[:space:]]*FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT: \\\$\\{\\{ secrets\.FREENET_RELEASE_PQ_SIGNING_SEED != '' \\}\\}\$" "release.yml preflight checks the PQ seed is present"
 FIX='crates/core/src/bin/commands/update/release-keys/fixture'
 for bin in ./target/x86_64-unknown-linux-musl/release/freenet ./target/aarch64-unknown-linux-musl/release/freenet \
            ./target/release/freenet ./target/release/freenet.exe _bin/freenet; do
@@ -153,6 +156,8 @@ done
 has "$W" '^[[:space:]]*runs-on: macos-15-intel$' "x86_64 macOS verifies on a native Intel runner"
 has "$W" '^[[:space:]]*needs: \[.*verify-x86_64-macos.*\]$' "attach-to-release needs verify-x86_64-macos"
 has "$W" '^[[:space:]]*for want in SHA256SUMS\.txt SHA256SUMS\.txt\.sigset SHA256SUMS\.txt\.sig; do$' "Gate B requires all three manifest assets"
+has "$W" '^[[:space:]]*name: unsigned-release-assets$' "a failed signing step keeps the unsigned assets for manual recovery"
+has "$W" '^[[:space:]]*sha256sum SHA256SUMS\.txt$' "the build log prints the manifest's sha256 for the manual runbook"
 has "$W" '^[[:space:]]*name: release-signing-dry-run$' "verify-signing-key uploads the release-signed fixture"
 
 # Nothing that verifies a signature may be made non-blocking or conditional.
@@ -193,6 +198,21 @@ for m in 'verify-release crates|        continue-on-error: true' \
 done
 awk '{print} /^  attach-to-release:$/{print "    continue-on-error: true"}' "$W" > "$tmp/mut.yml"
 [ -n "$(neutered "$GATED" "$tmp/mut.yml")" ] && ok "mutation caught: job-level continue-on-error" || bad "job-level continue-on-error not caught"
+# The release-list split, run with the workflow's own two lines: a release
+# pulled by marking it prerelease stays the oldest hybrid release, but is never
+# a predecessor; a draft is in neither (the jq filter drops it).
+split_lines="$(grep -E "^[[:space:]]*(awk '\\\$2 == \"false\"|cut -d' ' -f1 \"\\\$RELEASES\")" "$W")"
+if [ "$(wc -l <<<"$split_lines")" -eq 2 ]; then
+  RELEASES="$tmp/rel"; TAGS="$tmp/tags"; NON_DRAFT="$tmp/nd"
+  printf '%s\n' "v0.2.175 false" "v0.2.174 false" "v0.2.173 true" "v0.2.172 true" "v0.2.171 false" > "$RELEASES"
+  eval "$split_lines"
+  p="$(gate predecessor 0.2.176 < "$TAGS")"; f="$(gate first-published < "$NON_DRAFT")"
+  [ "$p" = 0.2.175 ] && [ "$f" = 0.2.172 ] && [ "$(gate predecessor 0.2.175 < "$TAGS")" = 0.2.174 ] \
+    && [ "$(gate predecessor 0.2.174 < "$TAGS")" = 0.2.171 ] \
+    && ok "a prerelease-pulled release is the oldest hybrid release but never the predecessor" \
+    || bad "release-list split: predecessor=$p first=$f"
+else bad "could not find the workflow's two release-list split lines"; fi
+
 # The Intel macOS job runs only on release tags, and attach-to-release only there too.
 mac_if="$(awk '/^  verify-x86_64-macos:$/{f=1;next} /^  [a-z0-9_-]+:$/{f=0} f && /^    if:/{print}' "$W")"
 [ "$mac_if" = "    if: startsWith(github.ref, 'refs/tags/v')" ] && ok "verify-x86_64-macos runs only for release tags" || bad "verify-x86_64-macos if: '$mac_if'"

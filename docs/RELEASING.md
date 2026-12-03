@@ -207,11 +207,15 @@ Each build job runs its own release binary's hidden `freenet verify-release` on
 both fixtures (x86_64 macOS on a native Intel runner, release runs only).
 `attach-to-release` refuses placeholder key sets, signs, uploads, then downloads
 the draft's `SHA256SUMS.txt*` into a fresh directory and verifies it with this
-release's binary, with the previous release's binary (the highest published
-version below this one) and, when that is newer than the oldest published
-hybrid release (the lowest published version >= `PQ_SIGNING_FIRST_VERSION`),
-with that release's binary (`scripts/release-sigset-gate.sh`;
+release's binary, with the previous release's binary (the highest published,
+non-prerelease version below this one) and, when that is newer than the oldest
+hybrid release, with that release's binary (`scripts/release-sigset-gate.sh`;
 skipping is allowed only for the first hybrid-signed release and the next one).
+The oldest hybrid release is the lowest version >= `PQ_SIGNING_FIRST_VERSION`
+among all NON-DRAFT releases, prereleases included: a release pulled by marking
+it prerelease may still have installs. A release turned back into a draft drops
+out of this check, so prefer marking a bad release prerelease over re-drafting
+it.
 All of that runs before the crates.io publish. Gate B asserts the published
 release lists `SHA256SUMS.txt`, `.sigset` and `.sig`.
 
@@ -222,17 +226,62 @@ baked-in key set decodes) is also never a strike: it is a fault in that build.
 Rolling back to a release older than #6564 means classical (Ed25519-only)
 checks again, which is why `.sig` stays published and correct.
 
+#### Recovery signing (MANUAL until the automated path lands)
+
+Use only when the online release key material (the Ed25519 release key, the PQ
+seed, or both) is lost or must be retired. Nodes since #6564 accept a release
+verified by the recovery key set. This path is manual: no workflow input
+automates it yet, and none of the automated draft gates, Gate A, the crates.io
+publish or Gate B run for it.
+
+1. **Build from the tag with CI, as normal.** If a lost secret was deleted,
+   `release.yml` `validate` refuses at "Verify the release signing key before
+   anything is created" or "Verify the post-quantum signing seed and the
+   baked-in key sets", before anything is created; set the deleted secret to a
+   non-empty dummy value for this cut and delete it again afterwards. The tag,
+   the draft release (with no assets) and all builds then complete, and
+   `cross-compile.yml` `attach-to-release` stops at "Sign SHA256SUMS.txt
+   (ed25519)" (Ed25519 key lost) or "Sign SHA256SUMS.txt (hybrid signature
+   set)" (seed lost). Nothing has been uploaded or published. The
+   `unsigned-release-assets` artifact of that run holds the exact assets,
+   `SHA256SUMS.txt` and, if the Ed25519 key still worked, `SHA256SUMS.txt.sig`.
+2. **Check the manifest before signing.** `gh run download <run id> -n unsigned-release-assets`,
+   then compare `sha256sum SHA256SUMS.txt` with the value under "sha256 of
+   SHA256SUMS.txt" in that run's "Generate SHA256 checksums" log, and check the
+   assets with `sha256sum -c SHA256SUMS.txt`. Sign only if both match. On the
+   offline machine:
+   `freenet-release-sign sign --seed-file <recovery seed> --derive-ed25519 --manifest SHA256SUMS.txt --keyset recovery-keyset.bin --out SHA256SUMS.txt.sigset`.
+3. **Upload** the assets, `SHA256SUMS.txt`, `SHA256SUMS.txt.sigset` and, if it
+   exists, `SHA256SUMS.txt.sig` to the draft with `gh release upload vX.Y.Z ...`.
+4. **Verify the draft as nodes will.** Download the draft's `SHA256SUMS.txt*`
+   into an empty directory and run `freenet verify-release <dir> --expect recovery`
+   with this release's x86_64 Linux binary, the previous release's and the
+   oldest hybrid release's. All must print OK. Then run Gate A by hand on
+   this release's binary, as `attach-to-release` does:
+   `bash scripts/auto-update-canary.sh preflight <path to freenet>`.
+5. **Un-draft by hand**: publish the crates only after step 4 passed
+   (`scripts/RELEASE_RECOVERY.md`), then
+   `gh release edit vX.Y.Z --draft=false --latest` with `RELEASE_PAT`, so the
+   downstream release workflows fire.
+
+**What losing the Ed25519 release key means.** Without it there is no
+`SHA256SUMS.txt.sig`, and everything that verifies only `.sig` cannot install
+the release: nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
+`scripts/gateway-auto-update.sh` and the Docker image builds. Those need a new
+Ed25519 key (all the copies in the table above) and, for old nodes, a manual
+reinstall. Nodes since #6564 keep auto-updating through the recovery key set.
+
 #### Rotation after a loss
 
 The release key set baked into a binary cannot change for nodes already running
 it. So:
 
-1. The first release after the loss (call it R) is recovery-signed as above and
-   bakes the NEW `release-keyset.bin`.
+1. The first release after the loss (call it R) is signed with the recovery
+   key set as above and bakes the NEW `release-keyset.bin`.
 2. A release signed only by the new release key set is refused by every node
    older than R, and it fails the previous-release gate here: the oldest hybrid
    release's binary does not trust the new set. That failure is intended.
-3. So keep recovery-signing every release until R has been adopted widely
+3. So keep signing every release with the recovery key set until R has been adopted widely
    enough to stop protecting older nodes. Then, in the first release signed by
    the new set, raise `PQ_SIGNING_FIRST_VERSION` to R (in both
    `scripts/release-sigset-gate.sh` and `release_keys.rs`). The gate then

@@ -818,6 +818,10 @@ jobs:
           # Display checksums
           echo "=== SHA256 Checksums ==="
           cat SHA256SUMS.txt
+          # #6564: the manual recovery runbook (docs/RELEASING.md) checks the
+          # manifest it signs offline against this value.
+          echo "=== sha256 of SHA256SUMS.txt ==="
+          sha256sum SHA256SUMS.txt
 
       - name: Sign SHA256SUMS.txt (ed25519)
         # Produce a detached raw ed25519 signature over the exact bytes of
@@ -920,6 +924,25 @@ jobs:
             --out SHA256SUMS.txt.sigset
           test -s SHA256SUMS.txt.sigset
 
+      # #6564 manual recovery (docs/RELEASING.md, "Recovery signing"): when
+      # the online signing keys are lost, a signing step above fails. Keep the
+      # exact bytes that were checksummed, so they can be signed offline with
+      # the recovery key set and uploaded by hand. Not a gate.
+      - name: Keep the unsigned release assets for manual recovery signing
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-release-assets
+          path: |
+            *.tar.gz
+            *.zip
+            *.exe
+            *.dmg
+            SHA256SUMS.txt
+            SHA256SUMS.txt.sig
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload binaries to release
         env:
           # Coalesce on RELEASE_PAT so the `gh release edit --draft=false`
@@ -996,17 +1019,26 @@ jobs:
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           THIS_VERSION="${TAG_NAME#v}"
           GATE=_src/scripts/release-sigset-gate.sh
-          # One release list for both lookups below.
-          TAGS="$(mktemp)"
+          # One release list for both lookups below: every non-draft release
+          # with its prerelease flag.
+          RELEASES="$(mktemp)"
           gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" \
-            --jq '.[] | select(.draft==false and .prerelease==false) | .tag_name' > "$TAGS"
+            --jq '.[] | select(.draft==false) | "\(.tag_name) \(.prerelease)"' > "$RELEASES"
+          # Nodes update from /releases/latest, which never names a prerelease.
+          TAGS="$(mktemp)"
+          awk '$2 == "false" {print $1}' "$RELEASES" > "$TAGS"
+          # A release pulled by marking it prerelease may still have installs,
+          # so it counts for the oldest hybrid release. One turned back into a
+          # draft drops out.
+          NON_DRAFT="$(mktemp)"
+          cut -d' ' -f1 "$RELEASES" > "$NON_DRAFT"
           # The release nodes update FROM: the highest published version BELOW
           # this one. Not "the newest other release", which is wrong for a
           # recovery re-run of an older tag once a newer release is out.
           PREV_VERSION="$(bash "$GATE" predecessor "$THIS_VERSION" < "$TAGS")"
-          # The OLDEST published hybrid release (a release may be pulled, so
-          # not simply the constant).
-          FIRST_VERSION="$(bash "$GATE" first-published < "$TAGS")"
+          # The OLDEST non-draft hybrid release (prereleases included; a
+          # release may be pulled, so not simply the constant).
+          FIRST_VERSION="$(bash "$GATE" first-published < "$NON_DRAFT")"
           echo "Previous release: v$PREV_VERSION; oldest published hybrid release: ${FIRST_VERSION:-none}"
           fetch() { # <version> -> path of its x86_64 Linux freenet binary
             local d
