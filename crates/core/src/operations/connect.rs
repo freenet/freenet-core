@@ -331,6 +331,49 @@ pub(crate) const MAX_RELAY_REJECT_RETRIES: usize = 2;
 /// naturally paced by the joiner's dial timeouts.
 pub(crate) const MAX_RELAY_CONNECT_FAILED_RETRIES: usize = DEFAULT_UPHILL_BUDGET as usize;
 
+/// How many candidates [`RelayState::select_in_scope`] passes over for crossing
+/// address scopes (#6378) before it gives up and treats the relay as having no
+/// hop. Each pass re-runs the context's selection, so this bounds that work; a
+/// relay rarely has more than one or two neighbours in the other scope.
+const MAX_SCOPE_SKIPS: usize = 8;
+
+/// Whether forwarding a CONNECT for a joiner at `joiner` to `candidate` would
+/// put the two in different address scopes, as seen by a relay at `own` (#6378).
+///
+/// A relay fills in the joiner's address from the packet source, and the
+/// acceptor's address the same way on the way back, so the two ends learn each
+/// other's addresses as the relays next to them see them. When a relay has a
+/// public address but sees a peer on a non-global one (RFC 1918, loopback,
+/// link-local, ULA, CGNAT; see [`crate::ring::is_non_global_observed_ip`]),
+/// that peer sits behind the relay's own NAT and reaches it through hairpin
+/// NAT, so the address works from the relay alone. A peer on the public
+/// internet given it punches toward a private address of its own network and
+/// the connection never forms: every handshake attempt goes unanswered
+/// (`max connection attempts reached`, `failed_sends=0`). A peer behind the
+/// same home router as a gateway could join through that gateway only by the
+/// gateway accepting it itself, and the gateway could not offer it to anyone
+/// as an acceptor.
+///
+/// So a relay with a public address pairs only same-scope ends: a public
+/// joiner goes only to public neighbours, a non-global joiner only to
+/// non-global ones. A relay whose own address is not public (an all-LAN or
+/// loopback network, every simulation) applies no rule, and neither does one
+/// missing any of the three addresses.
+fn crosses_address_scope(
+    own: Option<SocketAddr>,
+    joiner: Option<SocketAddr>,
+    candidate: Option<SocketAddr>,
+) -> bool {
+    use crate::ring::is_non_global_observed_ip;
+    let (Some(own), Some(joiner), Some(candidate)) = (own, joiner, candidate) else {
+        return false;
+    };
+    if is_non_global_observed_ip(&own.ip()) {
+        return false;
+    }
+    is_non_global_observed_ip(&joiner.ip()) != is_non_global_observed_ip(&candidate.ip())
+}
+
 /// Minimum retention window for remembering recently relayed CONNECT
 /// transaction IDs (`OpManager::recent_relay_connect_requests`). Matches
 /// `OPERATION_TTL` (60 s); entries live 1 to 2 generations (60 to 120 s) so
@@ -816,6 +859,45 @@ impl RelayState {
         (peer, forward_snapshot)
     }
 
+    /// Runs `select` (the context's next-hop or uphill selection) until it
+    /// returns a candidate in the joiner's address scope, passing over those
+    /// that are not ([`crosses_address_scope`], #6378). A passed-over
+    /// candidate is marked visited in a LOCAL copy of the visited set only: it
+    /// remains a good hop for other joiners, and the forwarded request must not
+    /// carry it. Gives up after [`MAX_SCOPE_SKIPS`] candidates.
+    fn select_in_scope<C: RelayContext>(
+        &self,
+        ctx: &C,
+        mut select: impl FnMut(&VisitedPeers) -> Option<PeerKeyLocation>,
+    ) -> Option<PeerKeyLocation> {
+        let own = ctx.self_location().socket_addr();
+        let joiner = self.request.joiner.socket_addr();
+        let mut local_visited: Option<VisitedPeers> = None;
+        for _ in 0..=MAX_SCOPE_SKIPS {
+            let visited = local_visited.as_ref().unwrap_or(&self.request.visited);
+            let candidate = select(visited)?;
+            let candidate_addr = candidate.socket_addr();
+            if !crosses_address_scope(own, joiner, candidate_addr) {
+                return Some(candidate);
+            }
+            // info!, not debug!: release builds compile debug out, and this
+            // is the only trace of a hop withheld for its address scope.
+            tracing::info!(
+                joiner_addr = ?joiner,
+                candidate_addr = ?candidate_addr,
+                own_addr = ?own,
+                "connect: not forwarding to a peer in another address scope than the joiner (#6378)"
+            );
+            // `crosses_address_scope` is false without a candidate address,
+            // so this always has one.
+            let candidate_addr = candidate_addr?;
+            local_visited
+                .get_or_insert_with(|| self.request.visited.clone())
+                .mark_visited(candidate_addr);
+        }
+        None
+    }
+
     pub(crate) fn handle_request<C: RelayContext>(
         &mut self,
         ctx: &C,
@@ -909,12 +991,9 @@ impl RelayState {
         }
         let can_forward = self.forwarded_to.is_none() && self.request.ttl > 0;
         let next_hop = if can_forward {
-            ctx.select_next_hop(
-                self.request.desired_location,
-                &self.request.visited,
-                recency,
-                estimator,
-            )
+            self.select_in_scope(ctx, |visited| {
+                ctx.select_next_hop(self.request.desired_location, visited, recency, estimator)
+            })
         } else {
             None
         };
@@ -1052,11 +1131,9 @@ impl RelayState {
             // With DEFAULT_UPHILL_BUDGET=8 and ~84% NAT failure rate, peers get
             // enough candidates for ~72% chance of finding a reachable acceptor.
             if self.request.uphill_budget > 0 && self.request.ttl >= 2 {
-                let uphill_hop = ctx.select_uphill_hop(
-                    self.request.desired_location,
-                    &self.request.visited,
-                    recency,
-                );
+                let uphill_hop = self.select_in_scope(ctx, |visited| {
+                    ctx.select_uphill_hop(self.request.desired_location, visited, recency)
+                });
 
                 if let Some(uphill_peer) = uphill_hop {
                     let dist =
@@ -4110,6 +4187,14 @@ mod tests {
         native: Option<native::NativeReadiness>,
         holds_transport: bool,
         admission: Result<(), native::SetupAdmissionRefusal>,
+        /// When non-empty, replaces `next_hop`: selection returns the first
+        /// candidate not marked in the `visited` set it is given, as the real
+        /// context does. Used by the address-scope tests (#6378).
+        next_hop_candidates: Vec<PeerKeyLocation>,
+        /// As `next_hop_candidates`, for the uphill selection.
+        uphill_candidates: Vec<PeerKeyLocation>,
+        /// How many times either selection ran.
+        selections: std::cell::Cell<usize>,
     }
 
     impl TestRelayContext {
@@ -4122,7 +4207,33 @@ mod tests {
                 native: None,
                 holds_transport: false,
                 admission: Ok(()),
+                next_hop_candidates: Vec::new(),
+                uphill_candidates: Vec::new(),
+                selections: std::cell::Cell::new(0),
             }
+        }
+
+        fn next_hop_candidates(mut self, candidates: Vec<PeerKeyLocation>) -> Self {
+            self.next_hop_candidates = candidates;
+            self
+        }
+
+        fn uphill_candidates(mut self, candidates: Vec<PeerKeyLocation>) -> Self {
+            self.uphill_candidates = candidates;
+            self
+        }
+
+        fn first_unvisited(
+            candidates: &[PeerKeyLocation],
+            visited: &VisitedPeers,
+        ) -> Option<PeerKeyLocation> {
+            candidates
+                .iter()
+                .find(|c| {
+                    c.socket_addr()
+                        .is_none_or(|addr| !visited.probably_visited(addr))
+                })
+                .cloned()
         }
 
         /// What admitting a native setup answers.
@@ -4172,19 +4283,27 @@ mod tests {
         fn select_next_hop(
             &self,
             _desired_location: Location,
-            _visited: &VisitedPeers,
+            visited: &VisitedPeers,
             _recency: &HashMap<PeerKeyLocation, Instant>,
             _estimator: &ConnectForwardEstimator,
         ) -> Option<PeerKeyLocation> {
+            self.selections.set(self.selections.get() + 1);
+            if !self.next_hop_candidates.is_empty() {
+                return Self::first_unvisited(&self.next_hop_candidates, visited);
+            }
             self.next_hop.clone()
         }
 
         fn select_uphill_hop(
             &self,
             _desired_location: Location,
-            _visited: &VisitedPeers,
+            visited: &VisitedPeers,
             _recency: &HashMap<PeerKeyLocation, Instant>,
         ) -> Option<PeerKeyLocation> {
+            self.selections.set(self.selections.get() + 1);
+            if !self.uphill_candidates.is_empty() {
+                return Self::first_unvisited(&self.uphill_candidates, visited);
+            }
             self.uphill_hop.clone()
         }
 
@@ -4210,6 +4329,245 @@ mod tests {
         ) -> Result<(), native::SetupAdmissionRefusal> {
             self.admission
         }
+    }
+
+    fn peer_at(addr: &str) -> PeerKeyLocation {
+        let keypair = TransportKeypair::new();
+        PeerKeyLocation::new(keypair.public().clone(), addr.parse().unwrap())
+    }
+
+    /// A relay state for a CONNECT that arrived from `upstream`, whose joiner
+    /// did not know its own address (as every joiner sends it).
+    fn relay_state_from(upstream: &str) -> RelayState {
+        let joiner_key = TransportKeypair::new();
+        RelayState {
+            upstream_addr: upstream.parse().unwrap(),
+            request: ConnectRequest {
+                desired_location: Location::random(),
+                joiner: PeerKeyLocation::with_unknown_addr(joiner_key.public().clone()),
+                ttl: 5,
+                visited: VisitedPeers::default(),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
+        }
+    }
+
+    fn run_relay(state: &mut RelayState, ctx: &TestRelayContext) -> RelayActions {
+        let recency = HashMap::new();
+        let mut forward_attempts = HashMap::new();
+        let estimator = ConnectForwardEstimator::new();
+        state.handle_request(
+            ctx,
+            &recency,
+            &mut forward_attempts,
+            &estimator,
+            Instant::now(),
+        )
+    }
+
+    // The addresses below stand in for the #6378 incident: a gateway with a
+    // public address (TEST-NET-3), a joiner behind the same home router that
+    // the gateway sees through hairpin NAT as the router's LAN address, and
+    // peers elsewhere on the internet (TEST-NET-2).
+    const PUBLIC_GATEWAY: &str = "203.0.113.28:31336";
+    const HAIRPIN_JOINER: &str = "192.168.1.1:60454";
+    const PUBLIC_JOINER: &str = "198.51.100.20:40000";
+    const PUBLIC_PEER: &str = "198.51.100.7:50000";
+    const LAN_PEER: &str = "192.168.1.1:51000";
+
+    /// #6378: a gateway that sees a joiner only through hairpin NAT must not
+    /// introduce it to a peer on the internet, which would be told to punch
+    /// to the gateway's LAN address for it and never connect. With nowhere
+    /// in scope to route and no room to accept, it rejects, which makes the
+    /// joiner back off this gateway and route through another.
+    #[test]
+    fn hairpin_joiner_is_not_forwarded_to_a_public_peer() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(false)
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)])
+            .uphill_candidates(vec![peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        assert!(
+            actions.forward.is_none(),
+            "a hairpin joiner must not be forwarded to a public peer, got {:?}",
+            actions.forward.map(|(peer, _)| peer.socket_addr())
+        );
+        assert!(actions.accept.is_none());
+        assert_eq!(actions.rejected, Some(RejectReason::NoUphillPeers));
+    }
+
+    /// #6378: the gateway can still take a hairpin joiner itself, since it
+    /// holds the joiner's transport at that address.
+    #[test]
+    fn hairpin_joiner_is_accepted_by_the_gateway_itself() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        assert!(actions.forward.is_none());
+        let accept = actions
+            .accept
+            .expect("the gateway accepts the joiner itself");
+        assert_eq!(
+            accept.joiner.socket_addr(),
+            Some(HAIRPIN_JOINER.parse().unwrap())
+        );
+    }
+
+    /// #6378, the mirror case: a gateway must not make a neighbour it sees
+    /// through hairpin NAT the acceptor for a joiner on the internet, since
+    /// it would report that neighbour to the joiner at the LAN address. It
+    /// passes over that neighbour to the next public one, and does not put
+    /// the passed-over neighbour in the forwarded request's visited set,
+    /// because it is still a good hop for joiners on its own LAN.
+    #[test]
+    fn public_joiner_skips_a_lan_neighbour_for_the_next_public_one() {
+        let mut state = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .next_hop_candidates(vec![peer_at(LAN_PEER), peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        let (next, forwarded) = actions.forward.expect("forwards to the public peer");
+        assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+        assert!(
+            !forwarded
+                .visited
+                .probably_visited(LAN_PEER.parse().unwrap()),
+            "the passed-over neighbour must not leak into the forwarded visited set"
+        );
+        assert!(
+            !state
+                .request
+                .visited
+                .probably_visited(LAN_PEER.parse().unwrap()),
+            "nor into this relay's own visited set"
+        );
+    }
+
+    /// #6378: the uphill path, taken when the relay cannot accept at
+    /// terminus, applies the same rule.
+    #[test]
+    fn uphill_routing_skips_a_neighbour_in_another_scope() {
+        let mut state = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(false)
+            .uphill_candidates(vec![peer_at(LAN_PEER), peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        let (next, _) = actions.forward.expect("routes uphill to the public peer");
+        assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+    }
+
+    /// Same-scope ends are paired as before: a LAN joiner goes to a LAN
+    /// neighbour, and a public joiner to a public one.
+    #[test]
+    fn same_scope_ends_are_still_forwarded() {
+        let mut lan = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .next_hop_candidates(vec![peer_at("10.0.0.5:4000")]);
+        let (next, _) = run_relay(&mut lan, &ctx)
+            .forward
+            .expect("a LAN joiner goes to a LAN neighbour");
+        assert_eq!(next.socket_addr(), Some("10.0.0.5:4000".parse().unwrap()));
+
+        let mut public = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let (next, _) = run_relay(&mut public, &ctx)
+            .forward
+            .expect("a public joiner goes to a public neighbour");
+        assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+    }
+
+    /// A relay without a public address (an all-LAN network, loopback, every
+    /// simulation) applies no scope rule: mixed scopes there are how the
+    /// network is built, not a sign of hairpin NAT.
+    #[test]
+    fn a_relay_without_a_public_address_applies_no_scope_rule() {
+        for own in ["192.168.1.10:31337", "127.0.0.1:31337", "[fd00::1]:31337"] {
+            let mut state = relay_state_from(HAIRPIN_JOINER);
+            let ctx =
+                TestRelayContext::new(peer_at(own)).next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+            let (next, _) = run_relay(&mut state, &ctx)
+                .forward
+                .unwrap_or_else(|| panic!("relay at {own} forwards as before"));
+            assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+        }
+    }
+
+    /// The pass-over loop is bounded: with every candidate in the other
+    /// scope, selection runs at most `MAX_SCOPE_SKIPS + 1` times per hop
+    /// search, then the relay treats itself as having no hop.
+    #[test]
+    fn scope_skips_are_bounded() {
+        let many: Vec<_> = (0..(MAX_SCOPE_SKIPS as u16 + 5))
+            .map(|i| peer_at(&format!("198.51.100.{}:5000", i + 1)))
+            .collect();
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .next_hop_candidates(many);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        assert!(actions.forward.is_none());
+        assert!(
+            actions.accept.is_some(),
+            "falls back to accepting at terminus"
+        );
+        assert_eq!(ctx.selections.get(), MAX_SCOPE_SKIPS + 1);
+    }
+
+    #[test]
+    fn crosses_address_scope_classifies_each_range() {
+        let a = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+        let own = a(PUBLIC_GATEWAY);
+        let public = a(PUBLIC_PEER);
+        for non_global in [
+            "10.1.2.3:1",
+            "172.16.0.1:1",
+            "192.168.0.1:1",
+            "127.0.0.1:1",
+            "169.254.1.1:1",
+            "100.64.0.1:1",
+            "[fd00::1]:1",
+            "[fe80::1]:1",
+            "[::ffff:192.168.1.1]:1",
+        ] {
+            assert!(
+                crosses_address_scope(own, a(non_global), public),
+                "{non_global} joiner vs public candidate"
+            );
+            assert!(
+                crosses_address_scope(own, public, a(non_global)),
+                "public joiner vs {non_global} candidate"
+            );
+            assert!(
+                !crosses_address_scope(own, a(non_global), a("10.9.9.9:2")),
+                "{non_global} joiner vs non-global candidate"
+            );
+        }
+        assert!(!crosses_address_scope(own, public, a("[2001:db8::5]:1")));
+        // Missing any address: no rule.
+        assert!(!crosses_address_scope(None, a(HAIRPIN_JOINER), public));
+        assert!(!crosses_address_scope(own, None, public));
+        assert!(!crosses_address_scope(own, a(HAIRPIN_JOINER), None));
     }
 
     fn make_peer(port: u16) -> PeerKeyLocation {

@@ -102,6 +102,7 @@ pub(crate) use connection_manager::{
 // The setter is `pub` so `dev_tool` can flip the stock/fix arm from the
 // findability validation harness; it is a no-op-in-production, test-only override
 // (see the module docs).
+pub(crate) use connection_manager::is_non_global_observed_ip;
 pub(crate) use connection_manager::nn_lattice_active_for;
 #[cfg(any(test, feature = "testing"))]
 pub use connection_manager::{set_nn_lattice_enabled, set_nn_lattice_force_active};

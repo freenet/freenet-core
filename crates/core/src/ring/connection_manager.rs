@@ -545,8 +545,9 @@ fn is_ipv4_cgnat(ip: &std::net::IpAddr) -> bool {
 /// Non-global addresses for `ObservedAddress` tiering: RFC 1918 / loopback /
 /// link-local / ULA (`crate::server::is_private_ip`) plus RFC 6598 CGNAT
 /// (`100.64.0.0/10`). Kept local so `server::is_private_ip` (shared with the
-/// HTTP/WS API allowlist) is not widened.
-fn is_non_global_observed_ip(ip: &std::net::IpAddr) -> bool {
+/// HTTP/WS API allowlist) is not widened. Also read by the CONNECT relay's
+/// address-scope rule (`operations::connect::crosses_address_scope`).
+pub(crate) fn is_non_global_observed_ip(ip: &std::net::IpAddr) -> bool {
     crate::server::is_private_ip(ip) || is_ipv4_cgnat(ip)
 }
 
