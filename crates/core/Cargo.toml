@@ -247,7 +247,7 @@ libc = { workspace = true }  # For sendmmsg syscall batching on Linux
 tikv-jemallocator = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true, optional = true }
 
-# mimalloc replaces musl's mallocng on Linux musl release builds, avoiding
+# mimalloc replaces musl's mallocng on Linux musl builds, avoiding
 # mallocng's multi-threaded lock contention while purging freed pages back to
 # the OS. `no_thp` compiles out explicit `madvise(MADV_HUGEPAGE)` hints (paired
 # with `PR_SET_THP_DISABLE` in `bin/freenet.rs`), and `local_dynamic_tls`

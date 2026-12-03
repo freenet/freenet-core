@@ -41,14 +41,17 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn run(args: &[String], stdin: &[u8]) -> (Vec<u8>, std::process::ExitStatus) {
     let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let exe = private_copy();
-    let mut child = Command::new(&exe)
-        .args(args)
+    let mut cmd = Command::new(&exe);
+    cmd.args(args)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    #[cfg(target_env = "musl")]
+    cmd.env("MIMALLOC_ARENA_EAGER_COMMIT", "0");
+    #[cfg(target_env = "gnu")]
+    cmd.env("MALLOC_CONF", "background_thread:false");
+    let mut child = cmd.spawn().unwrap();
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     let mut out = Vec::new();
     child.stdout.take().unwrap().read_to_end(&mut out).unwrap();

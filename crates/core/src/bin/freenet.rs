@@ -2294,10 +2294,20 @@ fn set_secure_umask() {}
 
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 fn disable_transparent_huge_pages() {
-    // SAFETY: `PR_SET_THP_DISABLE` with `(1, 0, 0, 0)` is a process-wide
-    // Linux prctl with no pointer arguments; best-effort ignore any failure on
-    // restricted sandboxes/older kernels.
-    let _rc = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+    const ZERO: libc::c_ulong = 0;
+    // SAFETY: `prctl` is variadic; all four trailing arguments are passed at
+    // `c_ulong` width as required by the Linux kernel ABI. `PR_SET_THP_DISABLE`
+    // takes no pointer arguments; best-effort ignore any failure on restricted
+    // sandboxes or older kernels.
+    let _rc = unsafe {
+        libc::prctl(
+            libc::PR_SET_THP_DISABLE,
+            1 as libc::c_ulong,
+            ZERO,
+            ZERO,
+            ZERO,
+        )
+    };
 }
 
 /// Log the umask override at INFO once the tracing subscriber is up.
@@ -4841,14 +4851,18 @@ mod tests {
         // so the compiled-in defaults are still strictly verified.
         if std::env::var_os("MALLOC_CONF").is_some() {
             let exe = std::env::current_exe().expect("resolve current test binary");
-            let status = std::process::Command::new(exe)
+            let output = std::process::Command::new(exe)
                 .env_remove("MALLOC_CONF")
                 .args(["--exact", "tests::jemalloc_reads_exported_malloc_conf"])
-                .status()
+                .output()
                 .expect("spawn clean-env jemalloc test subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                status.success(),
-                "clean-env jemalloc_reads_exported_malloc_conf subprocess failed: {status}"
+                output.status.success() && stdout.contains("1 passed"),
+                "clean-env jemalloc_reads_exported_malloc_conf subprocess failed \
+                 (status={}):\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
             );
             return;
         }
@@ -4870,9 +4884,11 @@ mod tests {
         // SAFETY: `opt.max_background_threads` is `size_t` (`usize`).
         let max_bg: usize = unsafe { read_mallctl(c"opt.max_background_threads") };
 
-        // Skip exact-value assertions only if the host explicitly installed a
-        // system-wide `/etc/malloc.conf` override.
-        if !std::path::Path::new("/etc/malloc.conf").exists() {
+        // Skip exact-value assertions only if the host installed a
+        // `/etc/malloc.conf` symlink override (jemalloc reads `/etc/malloc.conf`
+        // strictly via `readlink(2)`, often as a dangling symlink whose target
+        // text is the config string).
+        if std::fs::read_link("/etc/malloc.conf").is_err() {
             assert_eq!(narenas, 4, "jemalloc did not apply opt.narenas=4");
             assert_eq!(
                 dirty_decay_ms, 2000,
@@ -4923,8 +4939,10 @@ mod tests {
 
         // Verify startup THP disable sets PR_GET_THP_DISABLE.
         super::disable_transparent_huge_pages();
-        // SAFETY: `PR_GET_THP_DISABLE` with zero args queries process THP state.
-        let thp_disabled = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+        const ZERO: libc::c_ulong = 0;
+        // SAFETY: `prctl` is variadic; all four trailing arguments are passed
+        // at `c_ulong` width. `PR_GET_THP_DISABLE` queries process THP state.
+        let thp_disabled = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, ZERO, ZERO, ZERO, ZERO) };
         assert_eq!(
             thp_disabled, 1,
             "expected PR_GET_THP_DISABLE == 1 after disable_transparent_huge_pages()"

@@ -94,9 +94,10 @@ impl Launcher {
         None
     }
 
-    /// The command that starts a worker: empty environment, working directory
-    /// `/`, all three standard streams set explicitly, and a process group of its
-    /// own (so the supervisor can kill the worker and anything it started).
+    /// The command that starts a worker: cleared environment (with only
+    /// launcher-configured vars), working directory `/`, all three standard
+    /// streams set explicitly, and a process group of its own (so the
+    /// supervisor can kill the worker and anything it started).
     pub(crate) fn command(&self) -> std::process::Command {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
