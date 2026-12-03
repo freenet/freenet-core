@@ -151,7 +151,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -855,10 +855,12 @@ const STORE_MAX_AGE: Duration = Duration::from_secs(4 * 3600);
 /// passes a store's armed deadline the guest traps at the next check.
 ///
 /// A single background thread increments the epoch of every live engine every
-/// `EPOCH_TICK_PERIOD`. Combined with a per-execution deadline of
-/// `ceil(max_execution_seconds / EPOCH_TICK_PERIOD)` ticks (see
-/// [`epoch_deadline_ticks`]) this bounds a runaway guest to roughly
-/// `max_execution_seconds` (+ under two ticks of slack) rather than unbounded.
+/// `EPOCH_TICK_PERIOD` while at least one WASM guest is executing, and parks on
+/// a [`Condvar`] with zero timer wakeups when no guest is active. Combined with
+/// a per-execution deadline of `ceil(max_execution_seconds / EPOCH_TICK_PERIOD) + 1`
+/// ticks (see [`epoch_deadline_ticks`]), this bounds a runaway guest to roughly
+/// `max_execution_seconds` (plus under two ticks of slack) rather than
+/// unbounded, without burning periodic wakeups on an idle node.
 const EPOCH_TICK_PERIOD: Duration = Duration::from_millis(100);
 
 /// Process-start reference instant for the epoch-ticker heartbeat (#4864). Real
@@ -869,11 +871,16 @@ fn epoch_ticker_base() -> Instant {
     *BASE.get_or_init(Instant::now)
 }
 
+/// Elapsed milliseconds since [`epoch_ticker_base`].
+fn epoch_ticker_now_ms() -> u64 {
+    epoch_ticker_base().elapsed().as_millis() as u64
+}
+
 /// Milliseconds-since-[`epoch_ticker_base`] of the ticker's most recent loop
 /// iteration. `0` = the ticker has not completed an iteration yet.
 /// [`arm_epoch_deadline`] reads this to detect a DEAD ticker (#4864 review): if
-/// the ticker thread ever stops, epoch preemption is silently disabled, so a
-/// stale heartbeat must be loudly visible.
+/// the ticker thread ever stops while guests are active, epoch preemption is
+/// silently disabled, so a stale heartbeat must be loudly visible.
 static EPOCH_TICKER_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 /// Total epoch-ticker iterations performed (observability metric).
 static EPOCH_TICKS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -881,21 +888,152 @@ static EPOCH_TICKS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static EPOCH_TICKER_STALE_WARNED_MS: AtomicU64 = AtomicU64::new(0);
 /// Whether the process-wide epoch ticker thread has SUCCESSFULLY started
 /// (#4864 round-8). Set true only on a successful spawn; a failed spawn resets
-/// it so the NEXT `register_engine_for_epoch` retries. A `OnceLock` latched
-/// "started" even when the spawn FAILED, permanently disabling preemption after
-/// a single transient thread-exhaustion failure.
+/// it so the NEXT `register_engine_for_epoch` or guest entry retries. A
+/// `OnceLock` latched "started" even when the spawn FAILED, permanently
+/// disabling preemption after a single transient thread-exhaustion failure.
 static EPOCH_TICKER_STARTED: AtomicBool = AtomicBool::new(false);
-/// Millis-since-[`epoch_ticker_base`] of the FIRST time any store armed a
-/// deadline (#4864 round-8). `0` = no arm yet. Lets the liveness check flag a
-/// ticker that NEVER started (heartbeat stuck at 0) once we've been arming for
-/// well past the startup window, instead of staying silent forever.
-static EPOCH_FIRST_ARM_MS: AtomicU64 = AtomicU64::new(0);
+
+/// State protected by [`EpochTickerGate`]'s mutex.
+struct EpochTickerGateState {
+    /// Number of active WASM guest executions currently holding an
+    /// [`EpochActivityGuard`].
+    active_guests: usize,
+    /// Millis-since-[`epoch_ticker_base`] when guest activity began after the
+    /// ticker last parked, or `0` while the ticker is parked idle.
+    ///
+    /// Set on guest entry whenever `0`, and cleared ONLY by the ticker thread
+    /// itself when it observes `active_guests == 0` and parks. If the ticker
+    /// never started or died, this stays pinned at the first unacknowledged
+    /// guest entry across arbitrary short calls so [`detect_stale_epoch_ticker`]
+    /// catches it without false positives after long idle periods.
+    active_since_ms: u64,
+    /// Test-only shutdown signal so isolated unit-test ticker threads exit
+    /// cleanly.
+    #[cfg(test)]
+    shutdown: bool,
+}
+
+/// Idle-park coordination gate between WASM guest entries and the
+/// `wasm-epoch-ticker` thread.
+///
+/// Both `active_guests` and the `Condvar` share one `Mutex`, eliminating
+/// lost-wakeup races between a guest transitioning `0 -> 1` and the ticker
+/// parking on `active_guests == 0`.
+struct EpochTickerGate {
+    state: Mutex<EpochTickerGateState>,
+    cvar: Condvar,
+}
+
+impl EpochTickerGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(EpochTickerGateState {
+                active_guests: 0,
+                active_since_ms: 0,
+                #[cfg(test)]
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// Record that a WASM guest execution is starting, waking the ticker if it
+    /// was parked idle.
+    ///
+    /// Evaluates `now_ms` under the gate lock so `active_since_ms` is always
+    /// monotonic with lock acquisition order and cannot record a stale
+    /// pre-preemption timestamp. Returns the RAII guard plus `(now,
+    /// active_since_ms)` for [`detect_stale_epoch_ticker`].
+    fn enter_with_now(&self, now_ms: impl FnOnce() -> u64) -> (EpochActivityGuard<'_>, u64, u64) {
+        let (should_notify, now, active_since_ms) = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let now = now_ms();
+            let was_idle = state.active_guests == 0;
+            state.active_guests = state.active_guests.saturating_add(1);
+            if state.active_since_ms == 0 {
+                state.active_since_ms = now.max(1);
+            }
+            (was_idle, now, state.active_since_ms)
+        };
+        if should_notify {
+            self.cvar.notify_one();
+        }
+        (EpochActivityGuard { gate: self }, now, active_since_ms)
+    }
+
+    /// Park on the `Condvar` while `active_guests == 0`, returning `true` once
+    /// at least one guest is active (or `false` when shut down in tests).
+    fn wait_until_active(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            #[cfg(test)]
+            if state.shutdown {
+                state.active_since_ms = 0;
+                return false;
+            }
+            if state.active_guests > 0 {
+                return true;
+            }
+            // Clear active_since_ms only here, inside the ticker thread itself,
+            // proving the ticker is alive and observed the transition to idle.
+            state.active_since_ms = 0;
+            state = self.cvar.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.shutdown = true;
+        }
+        self.cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    fn active_since_ms(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_since_ms
+    }
+}
+
+/// RAII guard returned by [`arm_epoch_deadline`] that keeps `wasm-epoch-ticker`
+/// awake for the duration of a single WASM guest execution.
+///
+/// On drop (normal return, error, or panic unwind), decrements `active_guests`.
+/// The ticker completes at most one in-flight tick period and then parks on the
+/// `Condvar` until the next guest entry.
+#[must_use = "EpochActivityGuard keeps wasm-epoch-ticker awake while the guest runs; \
+              bind it (`let _epoch_guard = ...`) for the full guest execution scope"]
+struct EpochActivityGuard<'a> {
+    gate: &'a EpochTickerGate,
+}
+
+impl Drop for EpochActivityGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        debug_assert!(
+            state.active_guests > 0,
+            "EpochActivityGuard dropped with active_guests == 0"
+        );
+        state.active_guests = state.active_guests.saturating_sub(1);
+    }
+}
+
+/// Process-wide idle-park gate for `wasm-epoch-ticker`.
+fn epoch_ticker_gate() -> &'static EpochTickerGate {
+    static GATE: OnceLock<EpochTickerGate> = OnceLock::new();
+    GATE.get_or_init(EpochTickerGate::new)
+}
 
 /// Registry of live engines the epoch ticker drives.
 ///
-/// Holds `EngineWeak` (not `Engine`) so a dropped engine is reclaimed: the
-/// ticker prunes any weak ref that no longer upgrades on its next pass, and the
-/// registry never keeps an otherwise-dead engine alive.
+/// Holds `EngineWeak` (not `Engine`) so a dropped engine is reclaimed: dead
+/// weak refs are pruned both on each tick and when registering a new engine, so
+/// the registry never keeps an otherwise-dead engine alive or grows unbounded
+/// while the ticker is parked idle.
 fn epoch_engine_registry() -> &'static Mutex<Vec<EngineWeak>> {
     static REG: OnceLock<Mutex<Vec<EngineWeak>>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(Vec::new()))
@@ -907,10 +1045,13 @@ fn epoch_engine_registry() -> &'static Mutex<Vec<EngineWeak>> {
 /// (`new_with_shared_backend`) share the one registered weak ref, since
 /// `increment_epoch` on a shared `Engine` covers all its stores.
 fn register_engine_for_epoch(engine: &Engine) {
-    epoch_engine_registry()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(engine.weak());
+    {
+        let mut reg = epoch_engine_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reg.retain(|weak| weak.upgrade().is_some());
+        reg.push(engine.weak());
+    }
     start_epoch_ticker();
 }
 
@@ -929,15 +1070,29 @@ fn epoch_ticker_try_claim(started: &AtomicBool) -> bool {
 }
 
 /// Release a claim after the spawn FAILED (#4864 round-8), so the next
-/// `register_engine_for_epoch` retries. Without this, a transient thread-spawn
-/// failure would latch "started" and permanently disable epoch preemption.
+/// `register_engine_for_epoch` or guest entry retries. Without this, a
+/// transient thread-spawn failure would latch "started" and permanently disable
+/// epoch preemption.
 fn epoch_ticker_reset_after_failed_spawn(started: &AtomicBool) {
     started.store(false, Ordering::Release);
 }
 
+/// Core ticker loop shared between production (`wasm-epoch-ticker`) and
+/// deterministic isolated unit tests.
+///
+/// Parks on `gate` while zero guests are active; while at least one guest is
+/// active, sleeps `tick_period` before each `on_tick` call so a burst of short
+/// guest calls never triggers extra wakeups or early epoch ticks.
+fn run_epoch_ticker_loop(gate: &EpochTickerGate, tick_period: Duration, mut on_tick: impl FnMut()) {
+    while gate.wait_until_active() {
+        std::thread::sleep(tick_period);
+        on_tick();
+    }
+}
+
 /// Lazily start the single process-wide epoch ticker thread, RETRYING on a
-/// failed spawn (#4864 round-8): a `OnceLock` latched even a failed spawn,
-/// permanently disabling preemption after one transient thread-exhaustion.
+/// failed spawn (#4864 round-8): a latched flag permanently disables preemption
+/// after one transient thread-exhaustion failure.
 fn start_epoch_ticker() {
     if !epoch_ticker_try_claim(&EPOCH_TICKER_STARTED) {
         return;
@@ -948,8 +1103,7 @@ fn start_epoch_ticker() {
         let spawn = std::thread::Builder::new()
             .name("wasm-epoch-ticker".to_string())
             .spawn(|| {
-                loop {
-                    std::thread::sleep(EPOCH_TICK_PERIOD);
+                run_epoch_ticker_loop(epoch_ticker_gate(), EPOCH_TICK_PERIOD, || {
                     // Catch a transient panic in ONE iteration (#4864 review): a
                     // panic escaping this loop would kill the thread and silently
                     // disable epoch preemption for the whole process lifetime.
@@ -974,82 +1128,73 @@ fn start_epoch_ticker() {
                         );
                     }
                     // Heartbeat + metric: the loop is alive (even a panicked
-                    // iteration means the thread survived catch_unwind).
+                    // iteration means the thread survived catch_unwind). Store
+                    // at least 1 so `0` stays the "never ticked" sentinel.
                     EPOCH_TICKS_TOTAL.fetch_add(1, Ordering::Relaxed);
-                    EPOCH_TICKER_HEARTBEAT_MS.store(
-                        epoch_ticker_base().elapsed().as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
-                }
+                    EPOCH_TICKER_HEARTBEAT_MS
+                        .store(epoch_ticker_now_ms().max(1), Ordering::Relaxed);
+                });
             });
         if let Err(e) = spawn {
             // Thread-spawn failure (e.g. transient thread exhaustion). RESET the
-            // started flag so the next engine registration retries (#4864
-            // round-8) — a latched failure would permanently disable preemption.
-            // Meanwhile timeouts fall back to the wall-clock backstop in
-            // `execute_wasm_blocking` (the pre-#4861 behavior) — degraded, not
-            // broken. The never-started liveness check in
-            // `detect_stale_epoch_ticker` makes a persistent failure loud.
+            // started flag so the next engine registration or guest entry retries
+            // (#4864 round-8): a latched failure would permanently disable
+            // preemption. Meanwhile timeouts fall back to the wall-clock backstop
+            // in `execute_wasm_blocking` (degraded, not broken). The liveness
+            // check in `detect_stale_epoch_ticker` makes a persistent failure loud.
             epoch_ticker_reset_after_failed_spawn(&EPOCH_TICKER_STARTED);
             tracing::error!(
                 "failed to spawn wasm-epoch-ticker thread: {e}; will retry on next \
-                 engine registration"
+                 engine registration or guest entry"
             );
         }
     }
 }
 
-/// Cheap per-arm liveness check for the epoch ticker (#4864 review). If the
-/// ticker has ticked before but its heartbeat is now far older than the tick
-/// period, the thread is dead and epoch preemption is silently disabled — emit a
-/// rate-limited ERROR so the degradation is loudly visible. (Execution still
-/// falls back to the wall-clock backstop in `execute_wasm_blocking`, so this is
-/// degraded, not broken.)
-/// Pure liveness decision for the epoch ticker (#4864 review + round-8), factored
-/// out so it is unit-testable without the global ticker statics. Reports the
-/// ticker DEAD when EITHER:
-/// - it ticked before but its heartbeat is now older than `stale_after_ms`
-///   (went-silent — the thread died); OR
-/// - it has NEVER ticked (`heartbeat_ms == 0`) AND we have been arming deadlines
-///   for longer than `stale_after_ms` since the first arm (never-started — e.g. a
-///   spawn failure the retry never got to re-attempt). `first_arm_ms == 0` (no
-///   arm yet) is never "dead": there is nothing to preempt.
+/// Pure liveness decision for the epoch ticker (#4864 review + round-8, updated
+/// for idle parking), factored out so it is unit-testable without the global
+/// ticker statics.
+///
+/// Reports the ticker DEAD when guest activity has been waiting without a fresh
+/// heartbeat for longer than `stale_after_ms`:
+/// - `active_since_ms == 0` means the ticker is parked idle (or no guest has
+///   armed yet) and is never "dead".
+/// - Otherwise `reference_ms = heartbeat_ms.max(active_since_ms)`:
+///   - if the ticker has not ticked since waking (including `heartbeat_ms == 0`
+///     never-started, or waking after hours of idle parking), `reference_ms` is
+///     `active_since_ms`, preventing false positives on wake while still
+///     catching a ticker that died while parked or failed to start;
+///   - if the ticker has already ticked during this active burst
+///     (`heartbeat_ms >= active_since_ms`), `reference_ms` is `heartbeat_ms`,
+///     catching a ticker that died mid-burst.
 fn epoch_ticker_is_dead(
     heartbeat_ms: u64,
-    first_arm_ms: u64,
+    active_since_ms: u64,
     now_ms: u64,
     stale_after_ms: u64,
 ) -> bool {
-    if heartbeat_ms == 0 {
-        first_arm_ms != 0 && now_ms.saturating_sub(first_arm_ms) > stale_after_ms
-    } else {
-        now_ms.saturating_sub(heartbeat_ms) > stale_after_ms
+    if active_since_ms == 0 {
+        return false;
     }
+    let reference_ms = heartbeat_ms.max(active_since_ms);
+    now_ms.saturating_sub(reference_ms) > stale_after_ms
 }
 
-fn detect_stale_epoch_ticker() {
-    let now_ms = epoch_ticker_base().elapsed().as_millis() as u64;
-    // Record the FIRST-EVER arm time (never the 0 sentinel) so the never-started
-    // branch of `epoch_ticker_is_dead` can measure how long we've been arming
-    // without a single tick (#4864 round-8). Ignore the result: either this call
-    // set it, or a concurrent arm already did — both are correct.
-    let _prev =
-        EPOCH_FIRST_ARM_MS.compare_exchange(0, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed);
-
+/// Cheap per-arm liveness check for the epoch ticker (#4864 review). If guest
+/// activity has gone without a fresh heartbeat for far longer than the tick
+/// period, the thread is dead and epoch preemption is silently disabled; emit a
+/// rate-limited ERROR so the degradation is loudly visible. (Execution still
+/// falls back to the wall-clock backstop in `execute_wasm_blocking`, so this is
+/// degraded, not broken.)
+fn detect_stale_epoch_ticker(now_ms: u64, active_since_ms: u64) {
     let heartbeat = EPOCH_TICKER_HEARTBEAT_MS.load(Ordering::Relaxed);
-    let first_arm = EPOCH_FIRST_ARM_MS.load(Ordering::Relaxed);
     let stale_after_ms = 10 * EPOCH_TICK_PERIOD.as_millis() as u64;
-    if !epoch_ticker_is_dead(heartbeat, first_arm, now_ms, stale_after_ms) {
-        return; // healthy, or still inside the startup grace window
+    if !epoch_ticker_is_dead(heartbeat, active_since_ms, now_ms, stale_after_ms) {
+        return; // healthy, parked idle, or still inside the wake/startup grace window
     }
 
-    // The age we report: silence since the last tick, or (never-started) time
-    // since the first arm.
-    let heartbeat_age_ms = if heartbeat == 0 {
-        now_ms.saturating_sub(first_arm)
-    } else {
-        now_ms.saturating_sub(heartbeat)
-    };
+    // Silence since the most recent heartbeat or active-burst wake.
+    let heartbeat_age_ms = now_ms.saturating_sub(heartbeat.max(active_since_ms));
 
     // Emit at most ~once/60s (compare-and-swap so exactly one thread wins).
     let last_warn = EPOCH_TICKER_STALE_WARNED_MS.load(Ordering::Relaxed);
@@ -1059,14 +1204,19 @@ fn detect_stale_epoch_ticker() {
     let should_warn = last_warn == 0 || now_ms.saturating_sub(last_warn) >= 60_000;
     if should_warn
         && EPOCH_TICKER_STALE_WARNED_MS
-            .compare_exchange(last_warn, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(
+                last_warn,
+                now_ms.max(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
             .is_ok()
     {
         tracing::error!(
             heartbeat_age_ms,
             ticks_total = EPOCH_TICKS_TOTAL.load(Ordering::Relaxed),
             never_started = heartbeat == 0,
-            "wasm-epoch-ticker appears DEAD — epoch preemption disabled; runaway \
+            "wasm-epoch-ticker appears DEAD: epoch preemption disabled; runaway \
              guest timeouts now fall back to the wall-clock backstop only"
         );
     }
@@ -1077,11 +1227,12 @@ fn detect_stale_epoch_ticker() {
 /// each). `ceil(max_execution_seconds / tick) + 1`, floored at 1 tick before the
 /// margin so a tiny configured timeout still gets at least one tick.
 ///
-/// The `+ 1` is a phase-safety margin (#4864 review): the global ticker runs
-/// free and is NOT synchronized with arming, so the first increment after a
-/// deadline is armed can land anywhere in `[0, EPOCH_TICK_PERIOD)`. Without the
-/// margin a `ceil`-computed N-tick deadline could trap up to one whole tick
-/// EARLY (≈4.9s for a 5.0s budget), nondeterministically killing a guest that
+/// The `+ 1` is a phase-safety margin (#4864 review): while active the global
+/// ticker is NOT synchronized with arming, so the first increment after a
+/// deadline is armed can land anywhere in `(0, EPOCH_TICK_PERIOD]` (or at
+/// `EPOCH_TICK_PERIOD` when waking from idle park). Without the margin a
+/// `ceil`-computed N-tick deadline could trap up to one whole tick EARLY
+/// (~4.9s for a 5.0s budget), nondeterministically killing a guest that
 /// legitimately finishes in `[T - tick, T]`. With the margin the trap lands in
 /// `[ceil(T/tick), ceil(T/tick) + 1] * tick` after arming: never early, and at
 /// most one tick past `T` rounded up to a whole tick (~100 ms late when `T` is a
@@ -1097,28 +1248,9 @@ fn epoch_deadline_ticks(max_execution_seconds: f64) -> u64 {
     (ticks as u64).max(1) + 1
 }
 
-/// Arm `store`'s epoch deadline for ONE guest execution.
-///
-/// Must be called before every call that runs guest (wasm) code. With epoch
-/// interruption enabled a store traps the instant the current engine epoch has
-/// reached its deadline, and the deadline is relative to the epoch at arm time —
-/// so an un-re-armed store inherits a stale (already-elapsed) deadline and the
-/// guest traps immediately. `epoch_deadline_trap()` selects trap-on-deadline
-/// (NOT `epoch_deadline_async_yield_and_update`): a runaway guest is killed, not
-/// paused-and-resumed.
-///
-/// Only GUEST code is interrupted — wasmtime's epoch checks live at wasm loop
-/// backedges and function entries. A blocking HOST-function call in progress is
-/// never cut off mid-flight; the trap can only fire once control returns to
-/// guest code. So a slow host call completes normally.
-///
-/// It also records which instance the guest entry is for
-/// ([`HostState::calling_instance`]). That is done here, rather than in a
-/// separate call, so that every guest entry is forced to state it: the
-/// argument is not optional, and every guest entry is already pinned to be
-/// preceded by this call (`every_guest_entry_is_preceded_by_arm_epoch_deadline`).
-/// Pass `None` only where no guest code is about to run (store creation).
-fn arm_epoch_deadline(
+/// Configure `store`'s epoch deadline, meter budget, trap callback, and
+/// `calling_instance` without waking the epoch ticker.
+fn configure_store_epoch_deadline(
     store: &mut Store<HostState>,
     ticks: u64,
     calling_instance: Option<native_api::InstanceId>,
@@ -1134,8 +1266,50 @@ fn arm_epoch_deadline(
     // At the deadline, trap only if the guest has used its budget EXCLUDING
     // time spent in host functions; otherwise extend (river#1017).
     store.epoch_deadline_callback(move |_| Ok(meter.on_deadline()));
+}
+
+/// Set an initial future epoch deadline on a newly-created `Store` where no
+/// guest code is about to run yet (so `wasm-epoch-ticker` stays parked idle).
+/// Every actual guest entry re-arms via [`arm_epoch_deadline`].
+fn init_store_epoch_deadline(store: &mut Store<HostState>, ticks: u64) {
+    configure_store_epoch_deadline(store, ticks, None);
+}
+
+/// Arm `store`'s epoch deadline for ONE guest execution and return an
+/// [`EpochActivityGuard`] that keeps `wasm-epoch-ticker` awake until the guest
+/// returns or unwinds.
+///
+/// Must be called before every call that runs guest (wasm) code. With epoch
+/// interruption enabled a store traps the instant the current engine epoch has
+/// reached its deadline, and the deadline is relative to the epoch at arm time,
+/// so an un-re-armed store inherits a stale (already-elapsed) deadline and the
+/// guest traps immediately. `epoch_deadline_callback` traps once the guest's
+/// non-host execution budget is exhausted (not `epoch_deadline_async_yield_and_update`):
+/// a runaway guest is killed, not paused-and-resumed.
+///
+/// Only GUEST code is interrupted: wasmtime's epoch checks live at wasm loop
+/// backedges and function entries. A blocking HOST-function call in progress is
+/// never cut off mid-flight; the trap can only fire once control returns to
+/// guest code. So a slow host call completes normally.
+///
+/// It also records which instance the guest entry is for
+/// ([`HostState::calling_instance`]). That is done here, rather than in a
+/// separate call, so that every guest entry is forced to state it: the
+/// argument is not optional, and every guest entry is already pinned to be
+/// preceded by this call (`every_guest_entry_is_preceded_by_arm_epoch_deadline`).
+fn arm_epoch_deadline(
+    store: &mut Store<HostState>,
+    ticks: u64,
+    calling_instance: Option<native_api::InstanceId>,
+) -> EpochActivityGuard<'static> {
+    configure_store_epoch_deadline(store, ticks, calling_instance);
+    // Retry ticker startup if an earlier spawn at engine registration failed
+    // (fast path is a single Acquire load of EPOCH_TICKER_STARTED).
+    start_epoch_ticker();
+    let (guard, now_ms, active_since_ms) = epoch_ticker_gate().enter_with_now(epoch_ticker_now_ms);
     // Piggyback a cheap dead-ticker health check on this already-per-call site.
-    detect_stale_epoch_ticker();
+    detect_stale_epoch_ticker(now_ms, active_since_ms);
+    guard
 }
 
 /// The backend engine shared by every executor of a pool, with the cache of
@@ -1659,9 +1833,9 @@ impl WasmEngine for WasmtimeEngine {
         if enabled_metering {
             store.set_fuel(max_fuel).map_err(|e| anyhow::anyhow!(e))?;
         }
-        // Arm the initial deadline + select trap behavior; every guest call
-        // re-arms it (see `arm_epoch_deadline`).
-        arm_epoch_deadline(&mut store, epoch_deadline_ticks, None);
+        // Set an initial future deadline without waking the epoch ticker; every
+        // guest call re-arms via `arm_epoch_deadline`.
+        init_store_epoch_deadline(&mut store, epoch_deadline_ticks);
 
         // Host memory sharing is not yet implemented in the wasmtime backend.
         // Fail explicitly rather than silently degrading.
@@ -1938,7 +2112,7 @@ impl WasmEngine for WasmtimeEngine {
         let func = instance
             .get_typed_func::<(), ()>(&mut *store, name)
             .map_err(|e| WasmError::Export(e.to_string()))?;
-        arm_epoch_deadline(store, epoch_ticks, Some(handle.id));
+        let _epoch_guard = arm_epoch_deadline(store, epoch_ticks, Some(handle.id));
         // Use call_async because async_support(true) is enabled in the engine Config
         block_on_async(func.call_async(&mut *store, ()))
             .map_err(|e| classify_runtime_error(enabled_metering, store, e))
@@ -2190,7 +2364,8 @@ impl WasmtimeEngine {
                 // every exit path (including a panic), so a reused blocking-pool
                 // thread never carries a stale delegate id into the next job.
                 let _delegate = delegate_instance.map(GuestDelegateInstance::install);
-                arm_epoch_deadline(&mut store, epoch_ticks, Some(calling_instance));
+                let _epoch_guard =
+                    arm_epoch_deadline(&mut store, epoch_ticks, Some(calling_instance));
                 // Use call_async because async_support(true) is enabled in the engine Config
                 let r = block_on_async(func.call_async(&mut store, args));
                 (r, store)
@@ -2408,7 +2583,7 @@ impl WasmtimeEngine {
         if enabled_metering {
             store.set_fuel(max_fuel).map_err(|e| anyhow::anyhow!(e))?;
         }
-        arm_epoch_deadline(&mut store, epoch_deadline_ticks, None);
+        init_store_epoch_deadline(&mut store, epoch_deadline_ticks);
 
         if host_mem {
             return Err(anyhow::anyhow!(
@@ -2644,19 +2819,19 @@ impl WasmtimeEngine {
         req_bytes: usize,
         epoch_deadline_ticks: u64,
     ) -> Result<Instance, WasmError> {
+        // Instantiate the module using the pre-configured linker.
         // Arm the epoch deadline before instantiation runs any guest start
         // function (#4861); the store is reused across calls so a stale deadline
-        // would otherwise trap here.
-        arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
-
-        // Instantiate the module using the pre-configured linker.
+        // would otherwise trap here. Keep the guard scoped to this guest entry.
         // CRITICAL: Must use instantiate_async() because async_support(true) is enabled.
         // An epoch interrupt here (a runaway module start function) is classified
         // as a timeout, not Instantiation (#4864 review); other errors keep it.
-        let instance =
+        let instance = {
+            let _epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
             block_on_async(linker.instantiate_async(&mut *store, module)).map_err(|e| {
                 classify_guest_entry_error(e, |e| WasmError::Instantiation(e.to_string()))
-            })?;
+            })?
+        };
 
         // Call __frnt_set_id to set the instance ID (used for MEM_ADDR lookup).
         // CRITICAL: Must use call_async() because async_support(true) is enabled.
@@ -2667,7 +2842,7 @@ impl WasmtimeEngine {
             // Re-arm the epoch deadline before this SECOND guest call (#4864
             // round-4 P2). The store is reused across calls, so without re-arming
             // __frnt_set_id would inherit whatever ticks REMAIN from the
-            // instantiation deadline armed above — a module whose start function
+            // instantiation deadline armed above: a module whose start function
             // ran near the budget would leave set_id ~zero ticks and trap it
             // spuriously.
             //
@@ -2676,7 +2851,7 @@ impl WasmtimeEngine {
             // `INSTANCE_SETUP_GUEST_ENTRIES` (2) x max_execution_seconds, and the
             // wall-clock bound `create_instance` passes is sized to match. Adding
             // a third guest entry here means raising that constant too.
-            arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
+            let _epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
             block_on_async(typed_func.call_async(&mut *store, id)).map_err(|e| {
                 classify_guest_entry_error(e, |e| WasmError::Runtime(e.to_string()))
             })?;
@@ -2723,10 +2898,10 @@ impl WasmtimeEngine {
                 tracing::error!("Failed to set fuel on replacement store: {e}");
             }
         }
-        // Re-arm the epoch deadline on the fresh store; every guest call re-arms
-        // again, but arming here keeps the invariant "a live store always has a
-        // future deadline" (an un-armed epoch store traps immediately).
-        arm_epoch_deadline(&mut store, self.epoch_deadline_ticks, None);
+        // Set an initial future epoch deadline on the fresh store without
+        // waking the ticker; every guest call re-arms via `arm_epoch_deadline`,
+        // keeping the invariant "a live store always has a future deadline".
+        init_store_epoch_deadline(&mut store, self.epoch_deadline_ticks);
         self.instances.clear();
         self.store = Some(store);
         self.lifetime_instances = 0;
@@ -4711,7 +4886,7 @@ mod tests {
         let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
         store.limiter(|s| s);
         // Short deadline (2 ticks ≈ 200ms) so the test is fast; trap-on-deadline.
-        arm_epoch_deadline(&mut store, 2, None);
+        let _epoch_guard = arm_epoch_deadline(&mut store, 2, None);
 
         let instance = block_on_async(Linker::new(&engine).instantiate_async(&mut store, &module))
             .expect("instantiation must succeed");
@@ -5415,33 +5590,186 @@ mod tests {
         );
     }
 
-    /// #4864 review + round-8: the epoch-ticker liveness decision, over injected
-    /// inputs (no global statics). Covers the went-silent case (ticked, then the
-    /// heartbeat aged out) AND the never-started case (heartbeat stuck at 0 while
-    /// we've been arming deadlines past the startup window — e.g. a spawn failure
-    /// the retry never re-attempted).
+    /// #4864 review + round-8 (updated for idle parking): the epoch-ticker
+    /// liveness decision over injected inputs (no global statics). Covers:
+    /// - idle/parked (`active_since_ms == 0`, including hours after an earlier tick),
+    /// - never-started (`heartbeat_ms == 0` past the startup window),
+    /// - wake after long idle (no false positive on wake, DEAD if still no tick
+    ///   after `stale_after_ms`),
+    /// - went-silent mid-burst (`heartbeat_ms >= active_since_ms` aged out).
     #[test]
     fn epoch_ticker_is_dead_covers_silent_and_never_started() {
         use super::epoch_ticker_is_dead;
         let stale = 1000u64;
 
-        // No arm yet → nothing to preempt → never "dead".
+        // No active guest yet -> nothing to preempt -> never "dead".
         assert!(!epoch_ticker_is_dead(0, 0, 5000, stale));
 
-        // Never ticked, but arming only just began (within the window) → alive.
+        // Parked idle for hours after an earlier heartbeat -> never "dead".
+        assert!(!epoch_ticker_is_dead(5000, 0, 36_000_000, stale));
+
+        // Never ticked, but guest activity just began (within the window) -> alive.
         assert!(!epoch_ticker_is_dead(0, 100, 100 + stale, stale));
-        // Never ticked, arming longer than the window → DEAD (never started).
+        // Never ticked, active longer than the window -> DEAD (never started).
         assert!(epoch_ticker_is_dead(0, 100, 100 + stale + 1, stale));
 
-        // Ticked recently → alive.
+        // Ticked recently during this active burst -> alive.
         assert!(!epoch_ticker_is_dead(5000, 100, 5000 + stale, stale));
-        // Ticked, then went silent past the window → DEAD.
+        // Ticked during burst, then went silent past the window -> DEAD.
         assert!(epoch_ticker_is_dead(5000, 100, 5000 + stale + 1, stale));
+
+        // Waking up after 10 hours parked idle: stale prior heartbeat must NOT
+        // trigger a false positive while inside the wake grace window.
+        assert!(!epoch_ticker_is_dead(5000, 36_000_000, 36_000_000, stale));
+        assert!(!epoch_ticker_is_dead(
+            5000,
+            36_000_000,
+            36_000_000 + stale,
+            stale
+        ));
+        // If the ticker died while parked and still has not ticked past the
+        // wake grace window -> DEAD.
+        assert!(epoch_ticker_is_dead(
+            5000,
+            36_000_000,
+            36_000_000 + stale + 1,
+            stale
+        ));
+    }
+
+    /// Verify that the ticker parks with zero ticks while idle, wakes promptly
+    /// on guest entry, stays awake across overlapping guards until the last
+    /// guard drops, clears `active_since_ms` when parking, and wakes again on a
+    /// subsequent burst. Uses an isolated `EpochTickerGate` and the exact
+    /// production `run_epoch_ticker_loop` so parallel tests cannot interfere.
+    #[test]
+    fn epoch_ticker_parks_when_idle_and_wakes_on_guest_activity() {
+        use super::{EpochTickerGate, run_epoch_ticker_loop};
+
+        let gate = Arc::new(EpochTickerGate::new());
+        let ticks = Arc::new(AtomicU64::new(0));
+        let tick_period = Duration::from_millis(20);
+
+        let gate_bg = Arc::clone(&gate);
+        let ticks_bg = Arc::clone(&ticks);
+        let handle = std::thread::spawn(move || {
+            run_epoch_ticker_loop(&gate_bg, tick_period, || {
+                ticks_bg.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        // Helper to wait for a condition with a generous bound so slow CI hosts
+        // never flake while fast hosts complete immediately.
+        let wait_until = |pred: &dyn Fn() -> bool, desc: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !pred() {
+                assert!(Instant::now() < deadline, "timed out waiting for: {desc}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Phase A: parked at startup -> zero ticks over 5 tick periods.
+        std::thread::sleep(tick_period * 5);
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            0,
+            "idle ticker must not tick while zero guests are active"
+        );
+        assert_eq!(gate.active_since_ms(), 0);
+
+        // Phase B: entering a guest guard wakes the ticker and advances ticks.
+        let (guard1, _now1, active_since1) = gate.enter_with_now(|| 1_000);
+        assert_eq!(active_since1, 1_000);
+        wait_until(
+            &|| ticks.load(Ordering::SeqCst) >= 2,
+            "ticker to wake and deliver >= 2 ticks while guard1 is held",
+        );
+
+        // Phase C: overlapping second guard keeps active_since_ms pinned and
+        // keeps the ticker running after guard1 drops.
+        let (guard2, _now2, active_since2) = gate.enter_with_now(|| 1_050);
+        assert_eq!(
+            active_since2, 1_000,
+            "overlapping guest must preserve the active burst's original active_since_ms"
+        );
+        drop(guard1);
+        let after_drop1 = ticks.load(Ordering::SeqCst);
+        wait_until(
+            &|| ticks.load(Ordering::SeqCst) >= after_drop1 + 2,
+            "ticker to keep ticking while guard2 is still active",
+        );
+
+        // Phase D: dropping the last guard lets the ticker clear active_since_ms
+        // and park with zero subsequent ticks.
+        drop(guard2);
+        wait_until(
+            &|| gate.active_since_ms() == 0,
+            "ticker thread to observe idle and clear active_since_ms before parking",
+        );
+        let ticks_at_park = ticks.load(Ordering::SeqCst);
+        std::thread::sleep(tick_period * 5);
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            ticks_at_park,
+            "ticker must remain parked with zero ticks after the last guest exits"
+        );
+
+        // Phase E: a subsequent burst after parking wakes the ticker again with
+        // a fresh active_since_ms (no false stale-ticker warning).
+        let (guard3, _now3, active_since3) = gate.enter_with_now(|| 36_000_000);
+        assert_eq!(active_since3, 36_000_000);
+        wait_until(
+            &|| ticks.load(Ordering::SeqCst) > ticks_at_park,
+            "ticker to wake for a second active burst after parking",
+        );
+        drop(guard3);
+
+        gate.shutdown();
+        handle
+            .join()
+            .expect("isolated ticker thread must exit cleanly");
+    }
+
+    /// Verify that if the ticker thread is dead or never spawned, `active_since_ms`
+    /// is NOT cleared when short guest calls drop their guards, so sporadic
+    /// short guest calls still trip `epoch_ticker_is_dead` once `stale_after_ms`
+    /// elapses.
+    #[test]
+    fn epoch_ticker_dead_thread_preserves_active_since_across_short_calls() {
+        use super::{EpochTickerGate, epoch_ticker_is_dead};
+
+        let gate = EpochTickerGate::new();
+        let stale = 1_000u64;
+
+        // Short guest #1 enters and exits with no ticker thread alive.
+        let (g1, now1, since1) = gate.enter_with_now(|| 100);
+        assert_eq!(since1, 100);
+        assert!(!epoch_ticker_is_dead(0, since1, now1, stale));
+        drop(g1);
+
+        // Dropping the guard must NOT clear active_since_ms (only the live
+        // ticker thread clears it when parking).
+        assert_eq!(gate.active_since_ms(), 100);
+
+        // Short guest #2 enters inside the grace window -> still pinned at 100.
+        let (g2, now2, since2) = gate.enter_with_now(|| 500);
+        assert_eq!(since2, 100);
+        assert!(!epoch_ticker_is_dead(0, since2, now2, stale));
+        drop(g2);
+
+        // Short guest #3 enters past the grace window -> dead ticker detected
+        // for both never-started (heartbeat=0) and died-while-parked (heartbeat=50).
+        let (g3, now3, since3) = gate.enter_with_now(|| 1_200);
+        assert_eq!(since3, 100);
+        assert!(epoch_ticker_is_dead(0, since3, now3, stale));
+        assert!(epoch_ticker_is_dead(50, since3, now3, stale));
+        drop(g3);
     }
 
     /// #4864 round-8 pin: `start_epoch_ticker` must use the RETRYABLE claim/reset
     /// form (compare_exchange on `EPOCH_TICKER_STARTED` + reset on spawn failure),
-    /// NOT a `OnceLock` that latches a failed spawn forever.
+    /// NOT a `OnceLock` that latches a failed spawn forever, and must run the
+    /// idle-parking `run_epoch_ticker_loop` over `epoch_ticker_gate()`.
     #[test]
     fn start_epoch_ticker_uses_retryable_claim_not_oncelock() {
         let src = include_str!("wasmtime_engine.rs");
@@ -5464,8 +5792,13 @@ mod tests {
              registration retries (#4864 round-8)"
         );
         assert!(
+            body.contains("run_epoch_ticker_loop(epoch_ticker_gate()"),
+            "start_epoch_ticker must run the idle-parking run_epoch_ticker_loop over \
+             epoch_ticker_gate()"
+        );
+        assert!(
             !body.contains("OnceLock"),
-            "start_epoch_ticker must NOT gate on a OnceLock — that latches a failed \
+            "start_epoch_ticker must NOT gate on a OnceLock: that latches a failed \
              spawn forever and permanently disables epoch preemption"
         );
     }
@@ -5636,19 +5969,22 @@ mod tests {
 
         for fn_name in GUEST_ENTRY_FNS {
             let body = scrape_body(src, fn_name);
-            let entries = guest_entries(body);
-            // NOT `continue` — an empty list here means the scrape has drifted
+            // Strip comments first so comment text cannot spoof a guest entry,
+            // an arm call, or a guard binding.
+            let code = crate::contract::source_pin_util::strip_comments(body);
+            let entries = guest_entries(&code);
+            // NOT `continue`: an empty list here means the scrape has drifted
             // off the real guest entry and the pin is measuring nothing.
             assert!(
                 !entries.is_empty(),
                 "`{fn_name}` is listed as a guest-entry method but contains no \
-                 `.call_async(`/`.instantiate_async(` — either it stopped entering \
+                 `.call_async(`/`.instantiate_async(`: either it stopped entering \
                  the guest (move it to DELEGATING_ENTRY_FNS) or this pin has gone \
                  vacuous (#5480)"
             );
             // Real arm CALLS only (`arm_epoch_deadline(`), not prose/identifier
             // mentions like this pin's own name.
-            let arms: Vec<usize> = body
+            let arms: Vec<usize> = code
                 .match_indices("arm_epoch_deadline(")
                 .map(|(i, _)| i)
                 .collect();
@@ -5656,6 +5992,23 @@ mod tests {
                 !arms.is_empty(),
                 "`{fn_name}` runs guest code but never calls arm_epoch_deadline (#4864)"
             );
+            // Every arm must bind the returned `EpochActivityGuard` to a named
+            // variable (never `let _ = arm_epoch_deadline(`, which drops the
+            // guard immediately before the guest runs and re-parks the ticker).
+            for &arm_pos in &arms {
+                let prefix_tokens: Vec<&str> = code[..arm_pos].split_whitespace().collect();
+                assert!(
+                    prefix_tokens.last() == Some(&"="),
+                    "`{fn_name}`: arm_epoch_deadline at {arm_pos} must bind its \
+                     EpochActivityGuard to a local variable for the guest scope"
+                );
+                let binding_name = prefix_tokens.get(prefix_tokens.len().saturating_sub(2));
+                assert!(
+                    binding_name != Some(&"_"),
+                    "`{fn_name}`: arm_epoch_deadline at {arm_pos} uses `let _ =`, which \
+                     drops EpochActivityGuard immediately before the guest runs"
+                );
+            }
             // Each guest entry must have an arm SINCE the previous entry (before
             // the first entry, `prev == 0`).
             let mut prev = 0usize;
@@ -5663,7 +6016,7 @@ mod tests {
                 assert!(
                     arms.iter().any(|&a| a > prev && a < entry_pos),
                     "`{fn_name}`: guest entry at {entry_pos} has no arm_epoch_deadline \
-                     since the previous guest entry ({prev}) — a store reused across \
+                     since the previous guest entry ({prev}): a store reused across \
                      calls must be re-armed before EACH guest call (#4864 round-4)"
                 );
                 prev = entry_pos;
@@ -6164,7 +6517,7 @@ mod tests {
             .expect("instance")
             .get_typed_func::<u32, i64>(&mut *store, "__frnt__initiate_buffer")
             .expect("export");
-        arm_epoch_deadline(store, epoch_deadline_ticks(5.0), Some(ID));
+        let _epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks(5.0), Some(ID));
 
         let err = block_on_async(func.call_async(&mut *store, 16))
             .expect_err("a guest over its host-call cap must be trapped");
