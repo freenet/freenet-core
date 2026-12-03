@@ -306,6 +306,32 @@ drift. To verify the secret matches the baked-in key without cutting a release,
 run `cross-compile.yml` via `workflow_dispatch` and check the
 `verify-signing-key` job. The full prerequisites table is in `docs/RELEASING.md`.
 
+### Hybrid post-quantum manifest signature (`SHA256SUMS.txt.sigset`, #6564)
+
+Since #6564 the auto-updater, the setup wizard and the staging cache read only
+`SHA256SUMS.txt.sigset`: a signature set over `SHA256SUMS.txt` that must
+verify under ONE baked-in key set for BOTH Ed25519 and ML-DSA-87
+(`release_keys.rs`, `REQUIRED`). The **release** key set is the existing
+Ed25519 key plus an ML-DSA-87 key from `FREENET_RELEASE_PQ_SIGNING_SEED`; the
+**recovery** key set comes from a separate offline seed Ian holds and exists so
+that losing the release key material does not strand the fleet. `.sig` is still
+published for older nodes, the install scripts, gateway rollouts and Docker
+builds. Rules that are easy to break:
+
+- **The Ed25519 release key must never sign any payload other than a release
+  manifest.** Its framed `.sigset` message is also a valid manifest to old
+  nodes (`Checksums::parse` is lenient).
+- **Every future signature set must fit the 0.1.0 decoder** the fleet runs: no
+  reserved id `0x0000`, at most 16 entries, unknown entries at most 64 KiB.
+- **Never release with placeholder key sets.** `release-keys/` holds public
+  placeholders until the key ceremony; `scripts/check-release-keys.sh` fails
+  the release while they are there.
+- Signing: `crates/release-sign` (unpublished). Gates: every build job runs its
+  own binary's `freenet verify-release` on the committed fixtures, the draft's
+  files are re-downloaded and verified by this release's and the previous
+  release's binaries (`scripts/release-sigset-gate.sh`), and Gate B asserts the
+  published release lists `.sigset`. Details in `docs/RELEASING.md`.
+
 ### Reserved offline revocation key (`FREENET_REVOCATION_PUBKEY`)
 
 A second ed25519 public key, `FREENET_REVOCATION_PUBKEY`, is baked into the

@@ -1,0 +1,26 @@
+[package]
+name = "freenet-release-sign"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Signs freenet-core release manifests with the hybrid (Ed25519 + ML-DSA-87) signature set the auto-updater verifies"
+repository = "https://github.com/freenet/freenet-core"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "freenet-release-sign"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+# Must stay the exact version (and features) crates/core verifies with.
+freenet-crypto = "=0.1.0"
+getrandom = "0.3"
+hex = { workspace = true }
+sha2 = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = { workspace = true }

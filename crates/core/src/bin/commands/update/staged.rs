@@ -55,12 +55,11 @@ use anyhow::{Context, Result};
 
 use super::super::auto_update::GithubRateLimitedError;
 use super::{Checksums, Release, ReleaseVerificationError};
+use super::{MANIFEST_ASSET as MANIFEST, SIGSET_ASSET as SIGNATURE};
 
 /// Directory under the auto-update state directory holding at most one
 /// release, in a subdirectory named after its tag.
 const CACHE_DIR: &str = "staged_update";
-const MANIFEST: &str = "SHA256SUMS.txt";
-const SIGNATURE: &str = "SHA256SUMS.txt.sig";
 /// The asset-download path GitHub serves for a tag. Unlike the asset list this
 /// is not an `api.github.com` request, so staging spends no REST quota (#5102).
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/freenet/freenet-core/releases/download/";
@@ -1427,7 +1426,7 @@ async fn stage_release_at(
         .ok_or_else(|| AssetMissing(url(MANIFEST)))?;
     let signature = super::download_optional_bytes(&url(SIGNATURE))
         .await
-        .context("Failed to download SHA256SUMS.txt.sig")?;
+        .with_context(|| format!("Failed to download {SIGNATURE}"))?;
     verify(&manifest, signature.as_deref())?;
     let checksums = Checksums::parse(&String::from_utf8_lossy(&manifest));
 
@@ -1823,13 +1822,18 @@ mod tests {
     /// (`require_signature = false`), used by staging tests that do not need
     /// to sign fixtures. Production always enforces `REQUIRE_RELEASE_SIGNATURE = true`.
     fn unsigned(manifest: &[u8], signature: Option<&[u8]>) -> Result<()> {
-        super::super::verify_manifest_signature_with(manifest, signature, &[0u8; 32], false, true)
+        let signer = super::super::test_signing::TestSigner::new(0);
+        super::super::verify_manifest_signature_with(
+            manifest,
+            signature,
+            &super::super::test_signing::release_only(&signer),
+            false,
+            true,
+        )
     }
 
-    fn test_key() -> (ed25519_dalek::SigningKey, [u8; 32]) {
-        let sk = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
-        let vk = sk.verifying_key().to_bytes();
-        (sk, vk)
+    fn test_key() -> super::super::test_signing::TestSigner {
+        super::super::test_signing::TestSigner::new(42)
     }
 
     /// A fresh cache root inside its own temporary directory, so the lock
@@ -1899,15 +1903,15 @@ mod tests {
     #[tokio::test]
     async fn signed_release_round_trips_through_the_cache() {
         // The production case: every real release is signed.
-        use ed25519_dalek::Signer;
-        let (sk, vk) = test_key();
+        let signer = test_key();
+        let keysets = super::super::test_signing::release_only(&signer);
         let verify = |m: &[u8], s: Option<&[u8]>| {
-            super::super::verify_manifest_signature_with(m, s, &vk, true, true)
+            super::super::verify_manifest_signature_with(m, s, &keysets, true, true)
         };
         let freenet = freenet_asset_name();
         let fdev = fdev_asset_name();
         let manifest = manifest_for(&[(&freenet, b"freenet bytes"), (&fdev, b"fdev bytes")]);
-        let sig = sk.sign(manifest.as_bytes()).to_bytes();
+        let sig = signer.sign(manifest.as_bytes());
         let server = serve_release(
             manifest.as_bytes(),
             Some(&sig),
@@ -2323,9 +2327,10 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_signature_is_rejected() {
-        let (_, vk) = test_key();
+        let signer = test_key();
+        let keysets = super::super::test_signing::release_only(&signer);
         let verify = |m: &[u8], s: Option<&[u8]>| {
-            super::super::verify_manifest_signature_with(m, s, &vk, false, true)
+            super::super::verify_manifest_signature_with(m, s, &keysets, false, true)
         };
         let freenet = freenet_asset_name();
         let (_tmp, root) = test_root();
@@ -2334,7 +2339,10 @@ mod tests {
             root.as_path(),
             &[
                 (MANIFEST, manifest.as_bytes()),
-                (SIGNATURE, &[7u8; 64]),
+                (
+                    SIGNATURE,
+                    &super::super::test_signing::TestSigner::new(43).sign(manifest.as_bytes()),
+                ),
                 (&freenet, b"archive"),
             ],
         );

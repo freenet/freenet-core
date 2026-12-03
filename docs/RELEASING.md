@@ -112,6 +112,52 @@ To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
 `verify-signing-key` job derives the public key from the secret, asserts it
 matches the key baked into the binary, and does a sign/verify round-trip.
+The same job signs a sample manifest with `FREENET_RELEASE_PQ_SIGNING_SEED`
+and requires the result to verify against the committed release key set.
+
+### Hybrid release signing (#6564)
+
+Every release publishes `SHA256SUMS.txt.sigset` beside `SHA256SUMS.txt` and the
+legacy `SHA256SUMS.txt.sig`. Nodes since #6564 require the `.sigset`: one of the
+key sets baked into the binary (`crates/core/src/bin/commands/update/release-keys/`)
+must verify both Ed25519 and ML-DSA-87. SLH-DSA is not required (Ian,
+2026-12-03: two algorithms, less fail-closed surface; SLH-DSA can be added later
+in a release signed while ML-DSA is trusted).
+
+| Secret / file | Used by | Failure mode |
+|---|---|---|
+| `FREENET_RELEASE_PQ_SIGNING_SEED` | release.yml `validate` (presence), cross-compile.yml `Sign SHA256SUMS.txt (hybrid signature set)` | **Fails the release** while it is a draft. 64 hex characters; the ML-DSA-87 key of the release key set is derived from it. `freenet-release-sign sign` refuses to write a set that does not verify against the committed `release-keyset.bin`, so a wrong seed fails the same way. |
+| `release-keyset.bin` | baked into every binary | Existing Ed25519 release public key + ML-DSA-87 public key from the seed. |
+| `recovery-keyset.bin` | baked into every binary | Ed25519 + ML-DSA-87 from a separate OFFLINE seed Ian holds; never in CI. Used only if the release key material is lost or retired. |
+
+**Before the first hybrid-signed release** (the key ceremony; the lead runs it):
+
+1. Generate both seeds offline with `freenet-release-sign new-seed --out <file>`
+   (refuses to overwrite, mode 0600). Never print them.
+2. Derive the release key set:
+   `freenet-release-sign keyset --seed-file <release seed> --ed25519-pubkey-hex <FREENET_RELEASE_PUBKEY hex> --out release-keyset.bin`.
+   Derive the recovery key set with `--seed-file <recovery seed> --derive-ed25519`.
+3. Re-sign `fixture/release` and `fixture/recovery` (`freenet-release-sign sign
+   ...`), commit both key sets and fixtures, and delete
+   `PLACEHOLDER-KEYS-DO-NOT-RELEASE`. The tests in `release_keys.rs` check that
+   the marker, the key sets and the fixtures agree.
+4. Set `FREENET_RELEASE_PQ_SIGNING_SEED`; run the `verify-signing-key` dry run.
+5. Confirm `PQ_SIGNING_FIRST_VERSION` (`release_keys.rs` and
+   `scripts/release-sigset-gate.sh`) is the version that release ships as.
+
+**Gates, in order:** each build job runs its own release binary's hidden
+`freenet verify-release` on both fixtures (x86_64 macOS on a native Intel
+runner); `attach-to-release` refuses placeholder key sets, signs, uploads, then
+downloads the draft's `SHA256SUMS.txt*` into a fresh directory and verifies it
+with this release's binary and with the PREVIOUS release's binary
+(`scripts/release-sigset-gate.sh`; skipping is allowed only for the first
+hybrid-signed release and the next one), all before the crates.io publish;
+Gate B asserts the published release lists `.sigset`.
+
+**A release without `.sigset`** is refused by nodes as a transient error (a
+WARN and a retry), never a strike against the version, so a slow upload does
+not gate it. **Rolling back** to a release older than #6564 means classical
+(Ed25519-only) checks again, which is why `.sig` stays published and correct.
 
 ### One-time setup: GHCR package visibility
 

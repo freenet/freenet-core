@@ -22,7 +22,9 @@ macro_rules! stderr_line {
     }};
 }
 
+mod release_keys;
 mod staged;
+pub(crate) use release_keys::{MANIFEST_ASSET, SIGSET_ASSET};
 #[cfg(test)]
 pub(super) use staged::{ByteMeter, download_resumable};
 pub(crate) use staged::{
@@ -63,12 +65,20 @@ const MAX_API_ERROR_BODY_BYTES: usize = 64 * 1024;
 const GITHUB_API_TAG_URL_PREFIX: &str =
     "https://api.github.com/repos/freenet/freenet-core/releases/tags/";
 
-/// Ed25519 public key (raw 32-byte, little-endian compressed point) used to
-/// authenticate the release `SHA256SUMS.txt` manifest before any binary is
-/// installed. The matching private key lives only in the
-/// `FREENET_RELEASE_SIGNING_KEY` CI secret; the release workflow signs the
-/// raw manifest bytes with it and uploads `SHA256SUMS.txt.sig` alongside the
-/// manifest (see `.github/workflows/cross-compile.yml`).
+/// Ed25519 release public key (raw 32-byte, little-endian compressed point).
+/// The matching private key lives only in the `FREENET_RELEASE_SIGNING_KEY` CI
+/// secret; the release workflow signs the raw manifest bytes with it and
+/// uploads `SHA256SUMS.txt.sig` (read by older nodes, the install scripts, the
+/// gateway script and the Docker builds), and it also signs the Ed25519 entry
+/// of `SHA256SUMS.txt.sigset` (see `.github/workflows/cross-compile.yml`).
+///
+/// Since #6564 this binary does not verify `.sig`: it trusts a manifest only
+/// through the hybrid signature set (`update::release_keys`), whose release
+/// key set carries this key as its Ed25519 entry (pinned by
+/// `real_release_keyset_uses_the_existing_ed25519_release_key`). The constant
+/// stays as the pinned reference copy for that test and the other copies of the
+/// key in the repo. This key must never sign any payload other than a release
+/// manifest; see the `release_keys` module docs.
 ///
 /// Authenticating the manifest is what makes the existing fail-closed
 /// checksum gate trustworthy: the checksums verify the binary against the
@@ -77,6 +87,7 @@ const GITHUB_API_TAG_URL_PREFIX: &str =
 ///
 /// The hex form (pinned by `release_pubkey_matches_published_hex`) is:
 /// `eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336f8664`.
+#[cfg_attr(not(test), allow(dead_code))]
 const FREENET_RELEASE_PUBKEY: [u8; 32] = [
     0xeb, 0x29, 0x86, 0x60, 0x4e, 0x34, 0xa3, 0xf9, 0x85, 0x27, 0x9a, 0x7e, 0x70, 0x85, 0x2f, 0x37,
     0x64, 0xd3, 0x34, 0x7f, 0xe8, 0x20, 0x74, 0xd9, 0x2b, 0x1e, 0x4b, 0xc6, 0x33, 0x6f, 0x86, 0x64,
@@ -491,6 +502,57 @@ enum InstallOutcome {
         verification_failure: bool,
         reason: String,
     },
+}
+
+/// `freenet verify-release <dir>`: verify `<dir>/SHA256SUMS.txt` against
+/// `<dir>/SHA256SUMS.txt.sigset` with the same function, key sets and asset
+/// names the updater uses, and exit non-zero unless it verifies.
+///
+/// The release pipeline runs it (#6564): every build job on its own target's
+/// release binary against the committed fixtures, then on the published
+/// draft's files, then with the PREVIOUS release's binary on the draft. It
+/// exists so those gates exercise the shipped verifier rather than a copy.
+#[derive(Args, Debug, Clone)]
+pub struct VerifyReleaseCommand {
+    /// Directory holding `SHA256SUMS.txt` and `SHA256SUMS.txt.sigset`.
+    pub dir: PathBuf,
+
+    /// Require the manifest to verify under this key set (`release` or
+    /// `recovery`).
+    #[arg(long, value_parser = ["release", "recovery"])]
+    pub expect: Option<String>,
+}
+
+impl VerifyReleaseCommand {
+    pub fn run(&self) -> Result<()> {
+        if let Err(alg) = release_keys::build_supports_required() {
+            anyhow::bail!(
+                "this build cannot verify {alg}, which every release requires; \
+                 it would reject every release"
+            );
+        }
+        let manifest = fs::read(self.dir.join(MANIFEST_ASSET))
+            .with_context(|| format!("reading {MANIFEST_ASSET} in {}", self.dir.display()))?;
+        let sigset = fs::read(self.dir.join(SIGSET_ASSET))
+            .with_context(|| format!("reading {SIGSET_ASSET} in {}", self.dir.display()))?;
+        let keysets = release_keys::production_keysets()?;
+        let role = release_keys::verify_sigset(&manifest, &sigset, &keysets)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(expected) = &self.expect {
+            anyhow::ensure!(
+                role.name() == expected,
+                "verified by the {} key set, expected the {expected} key set",
+                role.name()
+            );
+        }
+        println!(
+            "OK: {} in {} verified by the {} key set (Ed25519 + ML-DSA-87)",
+            SIGSET_ASSET,
+            self.dir.display(),
+            role.name()
+        );
+        Ok(())
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1198,9 +1260,10 @@ impl UpdateCommand {
         Ok(InstallOutcome::Installed)
     }
 
-    /// Download `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`, returning the parsed
-    /// checksums only after the manifest has been authenticated against
-    /// [`FREENET_RELEASE_PUBKEY`] (`REQUIRE_RELEASE_SIGNATURE = true`).
+    /// Download `SHA256SUMS.txt` and `SHA256SUMS.txt.sigset`, returning the
+    /// parsed checksums only after the manifest has been authenticated against
+    /// the baked-in hybrid key sets (`release_keys`,
+    /// `REQUIRE_RELEASE_SIGNATURE = true`).
     ///
     /// Returns:
     ///   * `Ok(Some(checksums))` when the manifest and signature were downloaded
@@ -1210,8 +1273,8 @@ impl UpdateCommand {
     ///     The caller's `required_checksum` gate turns this into a fail-closed
     ///     refusal for the freenet binary (and a skip for best-effort fdev).
     ///   * `Err` when the signature is invalid (tampering / wrong key), the
-    ///     signature asset could not be downloaded, or `SHA256SUMS.txt.sig` is
-    ///     absent. All are fail-closed refusals; a missing signature stays a
+    ///     signature asset could not be downloaded, or `SHA256SUMS.txt.sigset`
+    ///     is absent. All are fail-closed refusals; a missing signature stays a
     ///     plain retryable error (not a `ReleaseVerificationError`) so a
     ///     release-propagation race retries under cooldown instead of gating
     ///     the version permanently.
@@ -1220,8 +1283,7 @@ impl UpdateCommand {
     /// from (same in-memory buffer), so there is no time-of-check/time-of-use
     /// gap between "what was authenticated" and "what is trusted".
     async fn download_and_verify_checksums(&self, release: &Release) -> Result<Option<Checksums>> {
-        let Some(checksums_asset) = release.assets.iter().find(|a| a.name == "SHA256SUMS.txt")
-        else {
+        let Some(checksums_asset) = release.assets.iter().find(|a| a.name == MANIFEST_ASSET) else {
             // No manifest at all. Leave the fail-closed `required_checksum`
             // gate to refuse the binary install; nothing to authenticate.
             return Ok(None);
@@ -1245,15 +1307,16 @@ impl UpdateCommand {
         // asset exists but cannot be fetched, refuse rather than silently
         // downgrading to an unverified install — a signed manifest whose
         // signature we merely failed to retrieve must not be trusted.
-        let signature = match release
-            .assets
-            .iter()
-            .find(|a| a.name == "SHA256SUMS.txt.sig")
-        {
+        // Only the hybrid signature set is read. The legacy raw-Ed25519
+        // `SHA256SUMS.txt.sig` is still published for older nodes and the
+        // scripts, but this binary does not trust it on its own (#6564).
+        let signature = match release.assets.iter().find(|a| a.name == SIGSET_ASSET) {
             Some(sig_asset) => Some(
                 download_bytes(&sig_asset.browser_download_url)
                     .await
-                    .context("Failed to download release signature SHA256SUMS.txt.sig")?,
+                    .with_context(|| {
+                        format!("Failed to download release signature {SIGSET_ASSET}")
+                    })?,
             ),
             None => None,
         };
@@ -1975,111 +2038,115 @@ fn rate_limited(response: &reqwest::Response) -> super::auto_update::GithubRateL
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Per-task public key override used by end-to-end updater tests so they
-    /// can exercise `download_and_install` with a throwaway ed25519 key while
-    /// keeping `REQUIRE_RELEASE_SIGNATURE = true`.
-    static TEST_RELEASE_PUBKEY: [u8; 32];
+    /// Per-task key-set override used by end-to-end updater tests so they can
+    /// exercise `download_and_install` with throwaway hybrid keys while keeping
+    /// `REQUIRE_RELEASE_SIGNATURE = true`.
+    static TEST_RELEASE_KEYSETS: Vec<(release_keys::TrustedKeyset, freenet_crypto::VerifyingKeySet)>;
 }
 
 #[cfg(test)]
-pub(super) async fn with_test_release_pubkey<F: std::future::Future>(
-    pubkey: [u8; 32],
+pub(super) async fn with_test_release_keysets<F: std::future::Future>(
+    keysets: Vec<(release_keys::TrustedKeyset, freenet_crypto::VerifyingKeySet)>,
     fut: F,
 ) -> F::Output {
-    TEST_RELEASE_PUBKEY.scope(pubkey, fut).await
+    TEST_RELEASE_KEYSETS.scope(keysets, fut).await
 }
 
-/// Authenticate the raw bytes of `SHA256SUMS.txt` against the baked-in
-/// [`FREENET_RELEASE_PUBKEY`], applying [`REQUIRE_RELEASE_SIGNATURE`].
-/// Thin wrapper over [`verify_manifest_signature_with`] so the policy core
-/// (pubkey + require flag injectable) is unit-testable without the real
-/// signing key and on every target OS.
+#[cfg(test)]
+pub(super) use release_keys::test_signing;
+#[cfg(test)]
+pub(super) mod release_keys_for_tests {
+    pub(crate) use super::release_keys::TrustedKeyset;
+}
+
+/// Authenticate the raw bytes of `SHA256SUMS.txt` against the baked-in release
+/// and recovery key sets (`release_keys`), applying
+/// [`REQUIRE_RELEASE_SIGNATURE`]. `sigset` is the content of
+/// `SHA256SUMS.txt.sigset`. Thin wrapper over
+/// [`verify_manifest_signature_with`] so the policy core is unit-testable
+/// without the real keys and on every target OS.
 pub(super) fn verify_release_manifest_signature(
     manifest_bytes: &[u8],
-    signature: Option<&[u8]>,
+    sigset: Option<&[u8]>,
     quiet: bool,
 ) -> Result<()> {
     #[cfg(test)]
-    let pubkey = TEST_RELEASE_PUBKEY
-        .try_with(|key| *key)
-        .unwrap_or(FREENET_RELEASE_PUBKEY);
-    #[cfg(not(test))]
-    let pubkey = FREENET_RELEASE_PUBKEY;
-
+    if let Ok(keysets) = TEST_RELEASE_KEYSETS.try_with(|k| k.clone()) {
+        return verify_manifest_signature_with(
+            manifest_bytes,
+            sigset,
+            &keysets,
+            REQUIRE_RELEASE_SIGNATURE,
+            quiet,
+        );
+    }
+    let keysets = release_keys::production_keysets()
+        .map_err(|e| ReleaseVerificationError(format!("{e:#}; refusing to install.")))?;
     verify_manifest_signature_with(
         manifest_bytes,
-        signature,
-        &pubkey,
+        sigset,
+        &keysets,
         REQUIRE_RELEASE_SIGNATURE,
         quiet,
     )
 }
 
 /// Policy core for release-manifest signature verification. Pure (no I/O) and
-/// fully parameterised so tests can exercise every branch — valid signature,
-/// tampered manifest, wrong key, absent signature under both policies —
-/// without ever touching the real private key.
+/// fully parameterised so tests can exercise every branch without the real
+/// keys.
 ///
 /// Fail-closed contract:
-///   * signature PRESENT  -> `verify_strict`; any failure (tamper, wrong key,
-///     malformed length) returns `Err` (refuse the install).
-///   * signature ABSENT   -> `Err` iff `require_signature`, else `Ok` with a
-///     warning (the transition allowance for unsigned older lineages).
+///   * signature set PRESENT -> one of `keysets` must verify every algorithm in
+///     `release_keys::REQUIRED`; a malformed set, a missing or invalid entry, or
+///     a set mixing key sets returns a `ReleaseVerificationError` (a
+///     deterministic bad-release signal that counts toward the per-version
+///     install-failure gate).
+///   * signature set ABSENT -> a plain `Err` iff `require_signature` (logged at
+///     WARN, deliberately NOT a `ReleaseVerificationError`: a missing asset is
+///     the release-propagation race, so it retries under cooldown and never
+///     gates the version), else `Ok` with a warning.
 fn verify_manifest_signature_with(
     manifest_bytes: &[u8],
-    signature: Option<&[u8]>,
-    pubkey: &[u8; 32],
+    sigset: Option<&[u8]>,
+    keysets: &[(release_keys::TrustedKeyset, freenet_crypto::VerifyingKeySet)],
     require_signature: bool,
     quiet: bool,
 ) -> Result<()> {
-    use ed25519_dalek::{Signature, VerifyingKey};
-
-    let Some(sig_bytes) = signature else {
+    let Some(sigset) = sigset else {
         if require_signature {
+            tracing::warn!(
+                asset = SIGSET_ASSET,
+                "Release does not publish its signature set; refusing to install and retrying later"
+            );
             anyhow::bail!(
-                "Release is missing SHA256SUMS.txt.sig but a release signature is required; \
+                "Release is missing {SIGSET_ASSET} but a release signature is required; \
                  refusing to install. The release must publish a signed checksum manifest."
             );
         }
         if !quiet {
             stderr_line!(
-                "Warning: release did not publish SHA256SUMS.txt.sig; \
+                "Warning: release did not publish {SIGSET_ASSET}; \
                  installing without release-signature verification."
             );
         }
         return Ok(());
     };
 
-    // ed25519 signatures are exactly 64 bytes. A wrong length means the asset
-    // is truncated or not a raw signature — refuse rather than guess. This is a
-    // deterministic bad-artifact signal (ReleaseVerificationError) so it counts
-    // toward the install-failure gate (#4073).
-    let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+    let role = release_keys::verify_sigset(manifest_bytes, sigset, keysets).map_err(|e| {
         ReleaseVerificationError(format!(
-            "Release signature has wrong length ({} bytes, expected 64); refusing to install.",
-            sig_bytes.len()
+            "Release signature verification failed: {e}. The checksum manifest may be \
+             corrupted or tampered with; refusing to install."
         ))
     })?;
-    let parsed_signature = Signature::from_bytes(&sig_array);
 
-    let verifying_key = VerifyingKey::from_bytes(pubkey)
-        .context("Baked-in release public key is invalid; refusing to install")?;
-
-    // `verify_strict` rejects non-canonical / small-order points (the same
-    // hardening the website contract uses). A failure here means the manifest
-    // was tampered with or signed by a key we don't trust: fail closed. Typed as
-    // a ReleaseVerificationError so it counts toward the install-failure gate.
-    verifying_key
-        .verify_strict(manifest_bytes, &parsed_signature)
-        .map_err(|e| {
-            ReleaseVerificationError(format!(
-                "Release signature verification failed: {e}. The checksum manifest may be \
-                 corrupted or tampered with; refusing to install."
-            ))
-        })?;
-
+    if role == release_keys::TrustedKeyset::Recovery {
+        tracing::warn!("Release manifest verified by the offline RECOVERY key set");
+    }
     if !quiet {
-        println!("Verified release signature.");
+        println!(
+            "Verified release signature (Ed25519 + ML-DSA-87, {} key set).",
+            role.name()
+        );
     }
     Ok(())
 }
@@ -5664,12 +5731,13 @@ done
             "checksum mismatch must be a verification failure"
         );
 
-        // Invalid signature (random 64 bytes against the real pubkey).
-        let bad_sig = [7u8; 64];
+        // Invalid signature set (a valid encoding signed by an untrusted key).
+        let signer = test_signing::TestSigner::new(77);
+        let other = test_signing::TestSigner::new(78);
         let sig_err = verify_manifest_signature_with(
             b"some manifest",
-            Some(&bad_sig),
-            &FREENET_RELEASE_PUBKEY,
+            Some(&other.sign(b"some manifest")),
+            &test_signing::release_only(&signer),
             false,
             true,
         )
@@ -5679,18 +5747,18 @@ done
             "invalid signature must be a verification failure"
         );
 
-        // Wrong-length signature.
+        // Undecodable signature set.
         let short_sig_err = verify_manifest_signature_with(
             b"some manifest",
             Some(&[1u8, 2, 3]),
-            &FREENET_RELEASE_PUBKEY,
+            &test_signing::release_only(&signer),
             false,
             true,
         )
         .unwrap_err();
         assert!(
             is_release_verification_failure(&short_sig_err),
-            "wrong-length signature must be a verification failure"
+            "a malformed signature set must be a verification failure"
         );
 
         // A generic/transient error must NOT classify as a verification failure.
@@ -6379,34 +6447,49 @@ done
         assert!(hold.contains("staged::hold_staged_release(&format!(\"{error:#}\"));"));
     }
 
-    // ---- Ed25519 release-manifest signing + verification (auto-update). ----
+    // ---- Release-manifest signing + verification (auto-update). ----
     //
-    // The release workflow signs the raw bytes of SHA256SUMS.txt with the
-    // private half of FREENET_RELEASE_PUBKEY (openssl, raw ed25519) and
-    // uploads SHA256SUMS.txt.sig. The binary verifies that signature over the
-    // exact manifest bytes before trusting any checksum inside it. These tests
-    // pin: (a) the baked-in key matches the published hex, (b) the
-    // CI-openssl-sign <-> binary-dalek-verify interop is real, and (c) the
-    // fail-closed + transition policy of `verify_manifest_signature_with`.
+    // The release workflow signs SHA256SUMS.txt twice: the legacy raw Ed25519
+    // `.sig` (for older nodes and the scripts) and the hybrid `.sigset`, which
+    // is all this binary reads. The `.sigset`'s Ed25519 entry is signed by
+    // openssl (`pkeyutl -sign -rawin`) over the framed message
+    // `freenet_crypto::signed_message` builds; the post-quantum entries are
+    // signed by `crates/release-sign`. These tests pin the baked-in Ed25519
+    // key, the openssl <-> freenet-crypto interop for that entry, and the
+    // fail-closed policy of `verify_manifest_signature_with`. The cryptographic
+    // rejection cases live in `update::release_keys::tests`.
     //
-    // None of these tests use the real private key — they sign with throwaway
-    // keys (openssl-generated or dalek `from_bytes` with a fixed test seed).
-
-    /// A deterministic dalek signing key built from a fixed test seed. Never
-    /// the real release key. Returns (signing_key, raw 32-byte verifying key).
-    fn test_signing_key(seed: u8) -> (ed25519_dalek::SigningKey, [u8; 32]) {
-        let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-        let vk = sk.verifying_key().to_bytes();
-        (sk, vk)
-    }
-
-    fn dalek_sign(sk: &ed25519_dalek::SigningKey, msg: &[u8]) -> [u8; 64] {
-        use ed25519_dalek::Signer;
-        sk.sign(msg).to_bytes()
-    }
+    // None of these tests use a real private key.
 
     const SAMPLE_MANIFEST: &[u8] =
         b"abc123  freenet-x86_64-unknown-linux-musl.tar.gz\ndef456  fdev-x86_64-unknown-linux-musl.tar.gz\n";
+
+    /// A signature set whose Ed25519 entry is `ed_sig` (by `ed_pub`) and whose
+    /// post-quantum entries come from `pq`, with the matching key set. This is
+    /// how CI assembles a release set from openssl's Ed25519 signature.
+    fn hybrid_with_external_ed25519(
+        manifest: &[u8],
+        ed_pub: [u8; 32],
+        ed_sig: Vec<u8>,
+        pq: &test_signing::TestSigner,
+    ) -> (
+        Vec<u8>,
+        Vec<(release_keys::TrustedKeyset, freenet_crypto::VerifyingKeySet)>,
+    ) {
+        use freenet_crypto::{AlgId, Signature, SignatureSet, VerifyingKey, VerifyingKeySet};
+        let pq_sigs = pq.sign_set(manifest);
+        let mut sigs = vec![Signature::new(AlgId::ED25519, ed_sig).unwrap()];
+        let mut keys = vec![VerifyingKey::new(AlgId::ED25519, ed_pub.to_vec()).unwrap()];
+        sigs.push(pq_sigs.get(AlgId::ML_DSA_87).unwrap().clone());
+        keys.push(pq.keyset().get(AlgId::ML_DSA_87).unwrap().clone());
+        (
+            SignatureSet::new(sigs).unwrap().to_bytes(),
+            vec![(
+                release_keys::TrustedKeyset::Release,
+                VerifyingKeySet::new(keys).unwrap(),
+            )],
+        )
+    }
 
     #[test]
     fn release_pubkey_matches_published_hex() {
@@ -6568,66 +6651,98 @@ done
 
     #[test]
     fn valid_signature_accepted() {
-        let (sk, vk) = test_signing_key(7);
-        let sig = dalek_sign(&sk, SAMPLE_MANIFEST);
-        verify_manifest_signature_with(SAMPLE_MANIFEST, Some(&sig), &vk, false, true)
-            .expect("a valid signature over the manifest must be accepted");
-        // Also accepted when signatures are required.
-        verify_manifest_signature_with(SAMPLE_MANIFEST, Some(&sig), &vk, true, true)
-            .expect("a valid signature must be accepted even when required");
+        let signer = test_signing::TestSigner::new(7);
+        let keysets = test_signing::release_only(&signer);
+        let sigset = signer.sign(SAMPLE_MANIFEST);
+        verify_manifest_signature_with(SAMPLE_MANIFEST, Some(&sigset), &keysets, false, true)
+            .expect("a valid signature set over the manifest must be accepted");
+        verify_manifest_signature_with(SAMPLE_MANIFEST, Some(&sigset), &keysets, true, true)
+            .expect("a valid signature set must be accepted even when required");
     }
 
     #[test]
     fn tampered_manifest_rejected() {
-        let (sk, vk) = test_signing_key(7);
-        let sig = dalek_sign(&sk, SAMPLE_MANIFEST);
+        let signer = test_signing::TestSigner::new(7);
+        let sigset = signer.sign(SAMPLE_MANIFEST);
         let mut tampered = SAMPLE_MANIFEST.to_vec();
         tampered[0] ^= 0x01; // flip one bit of the first checksum
-        let err = verify_manifest_signature_with(&tampered, Some(&sig), &vk, false, true)
-            .expect_err("a signature over different bytes must be refused (fail-closed)");
+        let err = verify_manifest_signature_with(
+            &tampered,
+            Some(&sigset),
+            &test_signing::release_only(&signer),
+            false,
+            true,
+        )
+        .expect_err("a signature over different bytes must be refused (fail-closed)");
         assert!(
             err.to_string().contains("refusing to install"),
             "tamper rejection must refuse the install, got: {err}"
         );
+        assert!(is_release_verification_failure(&err));
     }
 
     #[test]
     fn wrong_key_signature_rejected() {
-        // Signed by key A, verified against key B's public key.
-        let (sk_a, _vk_a) = test_signing_key(1);
-        let (_sk_b, vk_b) = test_signing_key(2);
-        let sig = dalek_sign(&sk_a, SAMPLE_MANIFEST);
-        let err = verify_manifest_signature_with(SAMPLE_MANIFEST, Some(&sig), &vk_b, false, true)
-            .expect_err("a signature from an untrusted key must be refused (fail-closed)");
+        // Signed by key set A, verified against key set B.
+        let a = test_signing::TestSigner::new(1);
+        let b = test_signing::TestSigner::new(2);
+        let err = verify_manifest_signature_with(
+            SAMPLE_MANIFEST,
+            Some(&a.sign(SAMPLE_MANIFEST)),
+            &test_signing::release_only(&b),
+            false,
+            true,
+        )
+        .expect_err("a signature from an untrusted key set must be refused (fail-closed)");
         assert!(err.to_string().contains("refusing to install"));
+        assert!(is_release_verification_failure(&err));
     }
 
     #[test]
-    fn malformed_signature_length_rejected() {
-        let (_sk, vk) = test_signing_key(3);
-        let short = [0u8; 63];
-        let err = verify_manifest_signature_with(SAMPLE_MANIFEST, Some(&short), &vk, false, true)
-            .expect_err("a wrong-length signature must be refused");
-        assert!(err.to_string().contains("wrong length"));
+    fn legacy_raw_ed25519_signature_is_not_a_signature_set() {
+        // A node on this code must not accept the legacy `.sig` bytes in place
+        // of the signature set, even when they are a valid Ed25519 signature
+        // over the manifest by a trusted Ed25519 key.
+        use ed25519_dalek::Signer;
+        let signer = test_signing::TestSigner::new(3);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let raw = sk.sign(SAMPLE_MANIFEST).to_bytes();
+        let err = verify_manifest_signature_with(
+            SAMPLE_MANIFEST,
+            Some(&raw),
+            &test_signing::release_only(&signer),
+            false,
+            true,
+        )
+        .expect_err("a raw 64-byte Ed25519 signature must be refused");
+        assert!(is_release_verification_failure(&err));
     }
 
     #[test]
     fn absent_signature_allowed_when_not_required() {
-        // Transition behaviour: no .sig published -> allowed (with a warning).
-        verify_manifest_signature_with(SAMPLE_MANIFEST, None, &FREENET_RELEASE_PUBKEY, false, true)
-            .expect("absent signature must be allowed while not required");
+        // Policy knob only: production sets REQUIRE_RELEASE_SIGNATURE = true.
+        let signer = test_signing::TestSigner::new(4);
+        verify_manifest_signature_with(
+            SAMPLE_MANIFEST,
+            None,
+            &test_signing::release_only(&signer),
+            false,
+            true,
+        )
+        .expect("absent signature must be allowed while not required");
     }
 
     #[test]
     fn absent_signature_refused_when_required() {
-        // Production policy (REQUIRE_RELEASE_SIGNATURE = true): no .sig
+        // Production policy (REQUIRE_RELEASE_SIGNATURE = true): no .sigset
         // published -> refuse, while staying a plain retryable error (not a
         // ReleaseVerificationError) so release-propagation lag retries instead
         // of permanently gating the version.
+        let signer = test_signing::TestSigner::new(4);
         let err = verify_manifest_signature_with(
             SAMPLE_MANIFEST,
             None,
-            &FREENET_RELEASE_PUBKEY,
+            &test_signing::release_only(&signer),
             true,
             true,
         )
@@ -6644,7 +6759,7 @@ done
         assert!(
             prod_err
                 .to_string()
-                .contains("Release is missing SHA256SUMS.txt.sig")
+                .contains("Release is missing SHA256SUMS.txt.sigset")
         );
         assert!(
             !is_release_verification_failure(&prod_err),
@@ -6652,60 +6767,82 @@ done
         );
     }
 
-    /// Committed openssl-produced fixture: a raw ed25519 signature generated by
-    /// `openssl pkeyutl -sign -rawin` (the exact command CI uses) over a fixed
-    /// message, with the raw public key extracted from the openssl DER SPKI.
-    /// Verifying it through the binary's dalek path proves openssl <-> dalek
-    /// interop CONCRETELY and HERMETICALLY — no openssl needed at test time, so
-    /// CI always exercises the cross-implementation guarantee.
-    ///
-    /// Regenerate with:
-    ///   openssl genpkey -algorithm ed25519 -out k.pem
-    ///   printf 'freenet-release-interop-fixture-v1\n' > m.txt
-    ///   openssl pkeyutl -sign -inkey k.pem -rawin -in m.txt -out m.sig
-    ///   openssl pkey -in k.pem -pubout -outform DER | tail -c 32 | xxd -p -c64  # pubkey
-    ///   xxd -p -c64 m.sig                                                       # signature
     #[test]
-    fn openssl_fixture_verifies_via_dalek() {
+    fn production_wrapper_uses_the_baked_keysets() {
+        // Outside a `with_test_release_keysets` scope the wrapper verifies
+        // against the committed key sets, which the committed fixtures are
+        // signed with.
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/bin/commands/update/release-keys/fixture/release");
+        let manifest = std::fs::read(base.join(MANIFEST_ASSET)).unwrap();
+        let sigset = std::fs::read(base.join(SIGSET_ASSET)).unwrap();
+        verify_release_manifest_signature(&manifest, Some(&sigset), true)
+            .expect("the committed release fixture must verify against the baked key sets");
+        let throwaway = test_signing::TestSigner::new(99).sign(&manifest);
+        assert!(verify_release_manifest_signature(&manifest, Some(&throwaway), true).is_err());
+    }
+
+    /// Committed openssl-produced fixture: an Ed25519 signature generated by
+    /// `openssl pkeyutl -sign -rawin` (the command CI uses for the `.sigset`'s
+    /// Ed25519 entry) over the FRAMED message for a fixed payload, with the raw
+    /// public key extracted from the openssl DER SPKI. Verifying it through the
+    /// freenet-crypto path proves openssl <-> freenet-crypto interop
+    /// hermetically, with no openssl needed at test time.
+    ///
+    /// Regenerate with (domain = `release_keys::MANIFEST_DOMAIN`):
+    ///   python3 -c 'd=b"freenet-core release SHA256SUMS v1";m=b"freenet-release-interop-fixture-v1\n";open("f.bin","wb").write(len(d).to_bytes(4,"big")+d+(1).to_bytes(2,"big")+m)'
+    ///   openssl genpkey -algorithm ed25519 -out k.pem
+    ///   openssl pkeyutl -sign -inkey k.pem -rawin -in f.bin -out f.sig
+    ///   openssl pkey -in k.pem -pubout -outform DER | tail -c 32 | xxd -p -c64  # pubkey
+    ///   xxd -p -c128 f.sig                                                      # signature
+    #[test]
+    fn openssl_fixture_verifies_via_freenet_crypto() {
         const FIXTURE_MSG: &[u8] = b"freenet-release-interop-fixture-v1\n";
         let pubkey: [u8; 32] =
-            hex::decode("998007f01e8bd34d736017398822ce214bf78b81a2015e2e5e8de94d9c0cd2ae")
+            hex::decode("ea6fc2696a3d7a1a9932c46646e668ecd4129296e0f67a8bb97234648bed0491")
                 .unwrap()
                 .try_into()
                 .unwrap();
         let sig =
-            hex::decode("062a3ae0db73cc41fcd73f2cbb29eb0cf0cdd9420bb49db7d204ddec8803e81a5aa653b68c13105fd12ee996e8a9ba5eb553ec310133c6913756dbef437b1f0a")
+            hex::decode("c9781671760bfff7854e9fbbe6781e1e77d64fa312d23d6815bd6e01a09baadca90aeffb7ff6506a5b97bfdcb2eac05ccb3c3e73bcf05036057acc2288bcf30c")
                 .unwrap();
+        let pq = test_signing::TestSigner::new(12);
+        let (sigset, keysets) = hybrid_with_external_ed25519(FIXTURE_MSG, pubkey, sig, &pq);
 
-        verify_manifest_signature_with(FIXTURE_MSG, Some(&sig), &pubkey, true, true)
-            .expect("openssl-produced raw ed25519 signature must verify via the dalek path");
+        verify_manifest_signature_with(FIXTURE_MSG, Some(&sigset), &keysets, true, true)
+            .expect("openssl-produced Ed25519 entry must verify via freenet-crypto");
 
-        // And the fixture must fail closed if the message is altered, proving
-        // the verification is actually binding the openssl signature to the
-        // message bytes (not trivially passing).
+        // The Ed25519 entry is bound to the message bytes.
         let mut tampered = FIXTURE_MSG.to_vec();
         tampered.push(b'!');
+        let (tampered_set, _) = {
+            // Re-sign the PQ entries over the tampered bytes, keep the openssl
+            // Ed25519 entry: only Ed25519 can then be what refuses.
+            let sig = freenet_crypto::SignatureSet::from_bytes(&sigset)
+                .unwrap()
+                .get(freenet_crypto::AlgId::ED25519)
+                .unwrap()
+                .body()
+                .to_vec();
+            hybrid_with_external_ed25519(&tampered, pubkey, sig, &pq)
+        };
         assert!(
-            verify_manifest_signature_with(&tampered, Some(&sig), &pubkey, true, true).is_err(),
+            verify_manifest_signature_with(&tampered, Some(&tampered_set), &keysets, true, true)
+                .is_err(),
             "altering the fixture message must refuse (fail-closed)"
         );
     }
 
-    /// Live interop: generate a throwaway ed25519 key with openssl, sign a
-    /// sample SHA256SUMS the SAME way CI will (`pkeyutl -sign -rawin`), then
-    /// verify the resulting 64-byte signature through the binary's exact dalek
-    /// path. This is the proof the user most needs: CI-openssl-sign <->
-    /// binary-dalek-verify actually interoperate on this machine.
+    /// Live interop: generate a throwaway ed25519 key with openssl, sign the
+    /// framed message the SAME way CI will (`pkeyutl -sign -rawin`), assemble
+    /// the hybrid set, and verify it through the binary's exact path.
     ///
     /// Skips (does not fail) only when openssl is absent or too old for raw
-    /// ed25519 signing — the hermetic `openssl_fixture_verifies_via_dalek`
-    /// test still guarantees the interop in that case.
+    /// ed25519 signing; the hermetic fixture test above still covers interop.
     #[test]
-    fn interop_openssl_sign_dalek_verify() {
+    fn interop_openssl_sign_freenet_crypto_verify() {
         use std::process::Command;
 
-        // Environmental availability check: a missing/old openssl is a skip,
-        // not a failure (the committed fixture covers interop unconditionally).
         let openssl_ok = Command::new("openssl")
             .arg("version")
             .output()
@@ -6713,17 +6850,26 @@ done
             .map(|o| o.status.success())
             .unwrap_or(false);
         if !openssl_ok {
-            eprintln!("skipping interop_openssl_sign_dalek_verify: openssl not available");
+            eprintln!("skipping interop_openssl_sign_freenet_crypto_verify: openssl not available");
             return;
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
         let key_pem = dir.path().join("key.pem");
-        let msg = dir.path().join("SHA256SUMS.txt");
-        let sig = dir.path().join("SHA256SUMS.txt.sig");
+        let framed = dir.path().join("framed.bin");
+        let sig = dir.path().join("ed25519.sig");
         let pub_der = dir.path().join("pub.der");
 
-        std::fs::write(&msg, SAMPLE_MANIFEST).unwrap();
+        std::fs::write(
+            &framed,
+            freenet_crypto::signed_message(
+                release_keys::MANIFEST_DOMAIN,
+                freenet_crypto::AlgId::ED25519,
+                SAMPLE_MANIFEST,
+            )
+            .unwrap(),
+        )
+        .unwrap();
 
         let genkey = Command::new("openssl")
             .args(["genpkey", "-algorithm", "ed25519", "-out"])
@@ -6731,13 +6877,9 @@ done
             .output()
             .expect("spawn openssl genpkey");
         if !genkey.status.success() {
-            eprintln!(
-                "skipping interop_openssl_sign_dalek_verify: openssl genpkey ed25519 unsupported"
-            );
+            eprintln!("skipping: openssl genpkey ed25519 unsupported");
             return;
         }
-
-        // The exact signing invocation the CI workflow uses.
         let sign = Command::new("openssl")
             .arg("pkeyutl")
             .arg("-sign")
@@ -6745,21 +6887,15 @@ done
             .arg(&key_pem)
             .arg("-rawin")
             .arg("-in")
-            .arg(&msg)
+            .arg(&framed)
             .arg("-out")
             .arg(&sig)
             .output()
             .expect("spawn openssl pkeyutl sign");
         if !sign.status.success() {
-            eprintln!(
-                "skipping interop_openssl_sign_dalek_verify: openssl raw ed25519 sign unsupported \
-                 (needs openssl >= 3.0)"
-            );
+            eprintln!("skipping: openssl raw ed25519 sign unsupported (needs openssl >= 3.0)");
             return;
         }
-
-        // Extract the raw 32-byte public key: the ed25519 DER SubjectPublicKeyInfo
-        // is a fixed 12-byte prefix followed by the 32-byte key.
         let pubout = Command::new("openssl")
             .args(["pkey", "-pubout", "-outform", "DER", "-in"])
             .arg(&key_pem)
@@ -6770,28 +6906,15 @@ done
         assert!(pubout.status.success(), "openssl pkey -pubout must succeed");
 
         let der = std::fs::read(&pub_der).unwrap();
-        assert!(der.len() >= 32, "DER SPKI must contain a 32-byte key");
         let pubkey: [u8; 32] = der[der.len() - 32..].try_into().unwrap();
-
         let sig_bytes = std::fs::read(&sig).unwrap();
-        assert_eq!(
-            sig_bytes.len(),
-            64,
-            "openssl raw ed25519 signature must be exactly 64 bytes"
-        );
+        assert_eq!(sig_bytes.len(), 64);
 
-        // The real interop assertion: openssl-signed, dalek-verified.
-        verify_manifest_signature_with(SAMPLE_MANIFEST, Some(&sig_bytes), &pubkey, true, true)
-            .expect("openssl-signed manifest must verify through the binary's dalek path");
-
-        // Fail-closed under tampering, end to end.
-        let mut tampered = SAMPLE_MANIFEST.to_vec();
-        tampered[0] ^= 0x01;
-        assert!(
-            verify_manifest_signature_with(&tampered, Some(&sig_bytes), &pubkey, true, true)
-                .is_err(),
-            "a tampered manifest must be refused even with a valid openssl signature"
-        );
+        let pq = test_signing::TestSigner::new(13);
+        let (sigset, keysets) =
+            hybrid_with_external_ed25519(SAMPLE_MANIFEST, pubkey, sig_bytes, &pq);
+        verify_manifest_signature_with(SAMPLE_MANIFEST, Some(&sigset), &keysets, true, true)
+            .expect("openssl-signed Ed25519 entry must verify through the binary's path");
     }
 
     // ── #5102: the update path must not spend REST quota to say "no change" ──
@@ -7351,6 +7474,128 @@ done
         }
     }
 
+    /// The macOS DMG-swap path (`maybe_perform_bundle_update`) and the
+    /// binary path both authenticate the manifest through
+    /// `download_and_verify_checksums`. These cases drive it the way the DMG
+    /// path does, against a mock release listing, for the `.sigset` cases.
+    #[tokio::test]
+    async fn dmg_path_checksum_verification_requires_the_signature_set() {
+        let signer = test_signing::TestSigner::new(77);
+        let keysets = test_signing::release_only(&signer);
+        let manifest = b"abababababababababababababababababababababababababababababababab  Freenet-99.99.99.dmg\n".to_vec();
+        let sigset = signer.sign(&manifest);
+        let forged = test_signing::TestSigner::new(78).sign(&manifest);
+        let legacy = {
+            use ed25519_dalek::Signer;
+            ed25519_dalek::SigningKey::from_bytes(&[77; 32])
+                .sign(&manifest)
+                .to_bytes()
+                .to_vec()
+        };
+        let server = httptest::Server::run();
+        for (path, body) in [
+            ("/SHA256SUMS.txt", manifest.clone()),
+            ("/good/SHA256SUMS.txt.sigset", sigset),
+            ("/forged/SHA256SUMS.txt.sigset", forged),
+            ("/SHA256SUMS.txt.sig", legacy),
+        ] {
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET", path,
+                ))
+                .times(0..)
+                .respond_with(httptest::responders::status_code(200).body(body)),
+            );
+        }
+        let release = |sig: Option<(&str, &str)>| Release {
+            tag_name: "v99.99.99".to_string(),
+            assets: std::iter::once(Asset {
+                name: MANIFEST_ASSET.to_string(),
+                browser_download_url: server.url_str("/SHA256SUMS.txt"),
+            })
+            .chain(sig.map(|(name, path)| Asset {
+                name: name.to_string(),
+                browser_download_url: server.url_str(path),
+            }))
+            .collect(),
+        };
+        let cmd = UpdateCommand {
+            check: false,
+            force: false,
+            quiet: true,
+        };
+        let run = |r: Release| {
+            let keysets = keysets.clone();
+            let cmd = cmd.clone();
+            async move {
+                TEST_RELEASE_KEYSETS
+                    .scope(keysets, async {
+                        cmd.download_and_verify_checksums(&r).await
+                    })
+                    .await
+            }
+        };
+
+        let ok = match run(release(Some((SIGSET_ASSET, "/good/SHA256SUMS.txt.sigset")))).await {
+            Ok(Some(c)) => c,
+            Ok(None) => panic!("manifest present"),
+            Err(e) => panic!("a valid signature set must authenticate the manifest: {e:#}"),
+        };
+        assert_eq!(
+            ok.get("Freenet-99.99.99.dmg"),
+            Some("abababababababababababababababababababababababababababababababab")
+        );
+
+        let Err(forged) = run(release(Some((
+            SIGSET_ASSET,
+            "/forged/SHA256SUMS.txt.sigset",
+        ))))
+        .await
+        else {
+            panic!("a signature set from an untrusted key must be refused");
+        };
+        assert!(is_release_verification_failure(&forged), "{forged:#}");
+
+        for listing in [
+            release(Some(("SHA256SUMS.txt.sig", "/SHA256SUMS.txt.sig"))),
+            release(None),
+        ] {
+            let Err(err) = run(listing).await else {
+                panic!("a release without the signature set must be refused");
+            };
+            assert!(
+                err.to_string()
+                    .contains("Release is missing SHA256SUMS.txt.sigset"),
+                "{err:#}"
+            );
+            assert!(!is_release_verification_failure(&err), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn dmg_bundle_update_authenticates_before_downloading_the_dmg() {
+        let src = include_str!("update.rs");
+        let prod = src
+            .split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .expect("test module marker")
+            .0;
+        let start = prod
+            .find("    async fn maybe_perform_bundle_update(")
+            .expect("maybe_perform_bundle_update signature");
+        let body = &prod[start..];
+        let body = &body[..body.find("\n    }\n").expect("end of function")];
+        let verify = body
+            .find("\n        let checksums = self.download_and_verify_checksums(release).await?;")
+            .expect("the DMG path must authenticate the manifest at statement position");
+        let fetch = body
+            .find("&dmg_asset.browser_download_url")
+            .expect("the DMG download");
+        assert!(
+            verify < fetch,
+            "the manifest must be authenticated before the DMG is downloaded"
+        );
+    }
+
     #[tokio::test]
     async fn download_and_install_binds_target_version_from_release_tag() {
         let meter = staged::ByteMeter::new(1024 * 1024);
@@ -7421,9 +7666,10 @@ done
         );
 
         // End-to-end mock-release test on Unix: first verify that omitting
-        // SHA256SUMS.txt.sig fails closed, then sign SHA256SUMS.txt with a
-        // throwaway ed25519 key (scoped via TEST_RELEASE_PUBKEY) and serve a
-        // real tarball whose binary reports `0.2.167` under tag `v99.99.99`.
+        // SHA256SUMS.txt.sigset fails closed (also when only the legacy
+        // Ed25519 `.sig` is published), then sign SHA256SUMS.txt with a
+        // throwaway hybrid key set (scoped via TEST_RELEASE_KEYSETS) and serve
+        // a real tarball whose binary reports `0.2.167` under tag `v99.99.99`.
         // Confirms `download_and_install` requires a valid signature and passes
         // `Some(&expected_version)` from `release.tag_name` all the way into
         // `extract_binary`/`verify_binary`.
@@ -7453,8 +7699,15 @@ done
             let digest = hex::encode(sha2::Sha256::digest(&archive_bytes));
             let asset_name = staged::freenet_asset_name();
             let sums_body = format!("{digest}  {asset_name}\n");
-            let (sk, vk) = test_signing_key(99);
-            let sig_bytes = dalek_sign(&sk, sums_body.as_bytes());
+            let signer = test_signing::TestSigner::new(99);
+            let keysets = test_signing::release_only(&signer);
+            let sig_bytes = signer.sign(sums_body.as_bytes());
+            let legacy_sig = {
+                use ed25519_dalek::Signer;
+                ed25519_dalek::SigningKey::from_bytes(&[99; 32])
+                    .sign(sums_body.as_bytes())
+                    .to_bytes()
+            };
 
             let server = httptest::Server::run();
             server.expect(
@@ -7468,10 +7721,18 @@ done
             server.expect(
                 httptest::Expectation::matching(httptest::matchers::request::method_path(
                     "GET",
-                    "/SHA256SUMS.txt.sig",
+                    "/SHA256SUMS.txt.sigset",
                 ))
                 .times(1..)
-                .respond_with(httptest::responders::status_code(200).body(sig_bytes.to_vec())),
+                .respond_with(httptest::responders::status_code(200).body(sig_bytes.clone())),
+            );
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET",
+                    "/SHA256SUMS.txt.sig",
+                ))
+                .times(0..)
+                .respond_with(httptest::responders::status_code(200).body(legacy_sig.to_vec())),
             );
             server.expect(
                 httptest::Expectation::matching(httptest::matchers::request::method_path(
@@ -7495,17 +7756,17 @@ done
                     },
                 ],
             };
-            let missing_sig_err = TEST_RELEASE_PUBKEY
-                .scope(vk, async {
+            let missing_sig_err = TEST_RELEASE_KEYSETS
+                .scope(keysets.clone(), async {
                     cmd.download_and_install(&unsigned_release, "0.2.167", &meter)
                         .await
                 })
                 .await
-                .expect_err("release omitting SHA256SUMS.txt.sig must fail closed");
+                .expect_err("release omitting SHA256SUMS.txt.sigset must fail closed");
             assert!(
                 missing_sig_err
                     .to_string()
-                    .contains("Release is missing SHA256SUMS.txt.sig"),
+                    .contains("Release is missing SHA256SUMS.txt.sigset"),
                 "expected missing-signature refusal, got: {missing_sig_err:#}"
             );
             assert!(
@@ -7513,7 +7774,9 @@ done
                 "missing signature must stay a transient error (CoolDown), not a permanent gate"
             );
 
-            let mock_release = Release {
+            // A release that publishes only the legacy Ed25519 `.sig` (what
+            // every release before #6564 did) is refused the same way.
+            let legacy_only_release = Release {
                 tag_name: "v99.99.99".to_string(),
                 assets: vec![
                     Asset {
@@ -7525,14 +7788,45 @@ done
                         browser_download_url: server.url_str("/SHA256SUMS.txt.sig"),
                     },
                     Asset {
+                        name: asset_name.clone(),
+                        browser_download_url: server.url_str("/freenet.tar.gz"),
+                    },
+                ],
+            };
+            let legacy_err = TEST_RELEASE_KEYSETS
+                .scope(keysets.clone(), async {
+                    cmd.download_and_install(&legacy_only_release, "0.2.167", &meter)
+                        .await
+                })
+                .await
+                .expect_err("an Ed25519-only release must fail closed");
+            assert!(
+                legacy_err
+                    .to_string()
+                    .contains("Release is missing SHA256SUMS.txt.sigset"),
+                "expected missing-signature-set refusal, got: {legacy_err:#}"
+            );
+
+            let mock_release = Release {
+                tag_name: "v99.99.99".to_string(),
+                assets: vec![
+                    Asset {
+                        name: "SHA256SUMS.txt".to_string(),
+                        browser_download_url: server.url_str("/SHA256SUMS.txt"),
+                    },
+                    Asset {
+                        name: "SHA256SUMS.txt.sigset".to_string(),
+                        browser_download_url: server.url_str("/SHA256SUMS.txt.sigset"),
+                    },
+                    Asset {
                         name: asset_name,
                         browser_download_url: server.url_str("/freenet.tar.gz"),
                     },
                 ],
             };
 
-            // Outside TEST_RELEASE_PUBKEY.scope, verification falls back to
-            // FREENET_RELEASE_PUBKEY and rejects the throwaway-key signature as
+            // Outside TEST_RELEASE_KEYSETS.scope, verification falls back to
+            // the baked-in key sets and rejects the throwaway-key signature as
             // a deterministic ReleaseVerificationError.
             let wrong_key_err = cmd
                 .download_and_install(&mock_release, "0.2.167", &meter)
@@ -7550,8 +7844,8 @@ done
             );
 
             let mut tries = 0;
-            let err = TEST_RELEASE_PUBKEY
-                .scope(vk, async {
+            let err = TEST_RELEASE_KEYSETS
+                .scope(keysets, async {
                     loop {
                         let res = cmd
                             .download_and_install(&mock_release, "0.2.167", &meter)

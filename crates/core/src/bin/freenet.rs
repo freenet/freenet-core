@@ -51,8 +51,11 @@ use std::sync::Arc;
 
 mod commands;
 use commands::{
-    open_link::OpenCommand, secrets_cmd::SecretsCliConfig, service::ServiceCommand,
-    uninstall::UninstallCommand, update::UpdateCommand,
+    open_link::OpenCommand,
+    secrets_cmd::SecretsCliConfig,
+    service::ServiceCommand,
+    uninstall::UninstallCommand,
+    update::{UpdateCommand, VerifyReleaseCommand},
 };
 
 /// Freenet - A distributed, decentralized, and censorship-resistant platform
@@ -113,6 +116,11 @@ enum Command {
     /// rotate it, or move it between backends: OS keyring, systemd credential,
     /// or a file.
     Secrets(SecretsCliConfig),
+    /// Verify a release manifest and its hybrid signature set in a directory,
+    /// with exactly the code and keys the updater uses. Release-pipeline gate
+    /// (#6564), not for everyday use.
+    #[command(hide = true)]
+    VerifyRelease(VerifyReleaseCommand),
 }
 
 /// Build metadata embedded at compile time
@@ -2194,6 +2202,7 @@ fn freenet_main() -> anyhow::Result<()> {
             cmd.run(build_info::VERSION)
         }
         Some(Command::Uninstall(cmd)) => cmd.run(),
+        Some(Command::VerifyRelease(cmd)) => cmd.run(),
         // Launched by the OS with an untrusted link from any website: no
         // config build (it fetches gateways), no node, no setup wizard.
         Some(Command::Open(cmd)) => cmd.run(cli.config.config_paths.config_dir.as_deref()),
