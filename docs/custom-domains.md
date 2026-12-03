@@ -210,8 +210,10 @@ identity-handoff-origins = ["https://web.freenet.org", "https://river.freenet.or
 ```
 
 (CLI: `--identity-handoff-source`, `--identity-handoff-origin` (repeatable);
-env `FREENET_IDENTITY_HANDOFF_SOURCE`, `FREENET_IDENTITY_HANDOFF_ORIGIN`,
-which takes one value.) Each value is `https://` plus a hostname and an
+env `FREENET_IDENTITY_HANDOFF_SOURCE`, `FREENET_IDENTITY_HANDOFF_ORIGIN`.
+The environment variable takes one origin, like
+`FREENET_CUSTOM_DOMAIN_TARGET`; list several with the repeated flag or the
+config file.) Each value is `https://` plus a hostname and an
 optional port, with no path. An invalid value turns the feature off and
 is logged at `error!`.
 
@@ -227,14 +229,19 @@ How it works:
   parent, only when the parent's origin is on the list, and posts the
   answer to that exact origin. The shell accepts the answer only from the
   source origin and from the iframe it created, stores the key, and then
-  starts as usual. If the source has no key, or nothing arrives within
-  1.5 seconds, the shell mints a fresh key as before.
+  starts as usual. If the source has no key, the shell mints a fresh key as
+  before. It also gives up and mints one if the iframe fails to load, has
+  not loaded after 5 seconds, or has loaded but not answered within 1
+  second (for example a 404 because the proxy does not pass the path).
 - A key already stored on the receiving origin is never replaced, and a
   shell that has one does not load the handoff page at all. The handoff
-  runs at most once per origin, so "New ID" on the new origin gives a fresh
-  identity rather than fetching the old one back. A user who already has a
-  key on the new origin keeps it; they can still restore the other key with
-  "Restore" in the Account menu.
+  runs once per origin, whatever its outcome, so "New ID" on the new origin
+  gives a fresh identity rather than fetching the old one back. This also
+  means that if the one attempt fails or is too slow, the browser gets a
+  fresh identity on the new origin. In that case, and when a user already
+  had a key on the new origin, the old identity can still be recovered with
+  "Copy key" on the old origin and "Restore" in the Account menu on the new
+  one.
 
 **Only list origins you control.** The key unlocks every app's data for that
 user. Never list a custom domain owned by someone else, and never derive the
@@ -250,6 +257,22 @@ partitioned, empty storage and mint a fresh key.
 The source host's reverse proxy must pass `/v1/hosted/handoff` through: add
 it to the public host's path allowlist next to `/v1/hosted/domains*`. Nothing
 changes for the receiving origins.
+
+Deploy in this order, because a receiver that cannot reach the source page
+gives each new visitor a fresh identity, once, with no retry:
+
+1. Add `/v1/hosted/handoff` to the source host's proxy allowlist.
+2. Configure the node with `identity-handoff-source` and
+   `identity-handoff-origins`, restart it, and check that the source page is
+   served through the proxy:
+   `curl -sI https://try.freenet.org/v1/hosted/handoff` must answer `200`
+   with a `Content-Security-Policy` header ending in
+   `frame-ancestors <receiving origins>`.
+3. Only then send users to the receiving origins.
+
+Step 2 turns on the receiving side too, for anyone already visiting a
+receiving origin, which is why the proxy change comes first. If the `curl`
+check fails, remove the two settings again until the proxy is fixed.
 
 ### Limits
 

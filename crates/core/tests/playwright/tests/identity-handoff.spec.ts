@@ -68,12 +68,13 @@ async function sourceToken(page: Page): Promise<string | null> {
 /**
  * A page at `origin` (served by Playwright, not by the node) that frames the
  * handoff page exactly as the receiving shell does and records every message
- * it gets back. Returns those messages after `waitMs`.
+ * it gets back. With `expectReply`, returns them once one has arrived;
+ * otherwise returns them after a fixed 3 s, since none should arrive.
  */
 async function probeFrom(
   page: Page,
   origin: string,
-  waitMs = 3000,
+  expectReply = false,
 ): Promise<unknown[]> {
   const url = `${origin}/handoff-probe`;
   await page.route(url, (route) =>
@@ -98,8 +99,16 @@ async function probeFrom(
     }),
   );
   await page.goto(url);
-  await page.waitForTimeout(waitMs);
-  return page.evaluate(() => (window as unknown as { __got: unknown[] }).__got);
+  const got = () =>
+    page.evaluate(() => (window as unknown as { __got: unknown[] }).__got);
+  if (expectReply) {
+    // The positive control: wait for the reply rather than a fixed time.
+    await expect.poll(async () => (await got()).length).toBeGreaterThan(0);
+  } else {
+    // Nothing should arrive, so there is nothing to wait for but time.
+    await page.waitForTimeout(3000);
+  }
+  return got();
 }
 
 test("@identity-handoff a key on the source origin is adopted on web. and river.", async ({
@@ -148,15 +157,34 @@ test("@identity-handoff New ID on a receiving origin does not fetch the old key 
 }) => {
   const t = await shellToken(page, shellUrl(SOURCE));
   expect(await shellToken(page, shellUrl(WEB))).toBe(t);
+  // The handoff above already recorded that it ran. Clear that record, so the
+  // only thing that can stop the reload from fetching `t` again is New ID
+  // itself recording it.
+  await page.evaluate(() =>
+    localStorage.removeItem("__freenet_identity_handoff__"),
+  );
 
+  const handoffLoads: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes(HANDOFF_PATH)) handoffLoads.push(r.url());
+  });
   page.once("dialog", (d) => d.accept());
   await page.locator("#fnacctbtn").click();
+  const reloaded = page.waitForEvent(
+    "framenavigated",
+    (f) => f === page.mainFrame(),
+  );
   await page.locator("#fnnewid").click();
-  await page.waitForLoadState("load");
+  await reloaded;
+  await expect
+    .poll(() => page.evaluate((k) => localStorage.getItem(k), TOKEN_KEY), {
+      message: "the reload mints a fresh key",
+    })
+    .not.toBeNull();
   await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
   const fresh = await page.evaluate((k) => localStorage.getItem(k), TOKEN_KEY);
-  expect(fresh).toBeTruthy();
   expect(fresh).not.toBe(t);
+  expect(handoffLoads, "the reload does not load the handoff page").toEqual([]);
 });
 
 test("@identity-handoff only an allowlisted parent gets the key", async ({
@@ -167,7 +195,7 @@ test("@identity-handoff only an allowlisted parent gets the key", async ({
 
   // Positive control: the probe works from an allowlisted origin, so the
   // negative cases below fail for the origin and not for the harness.
-  const allowed = await probeFrom(page, WEB);
+  const allowed = await probeFrom(page, WEB, true);
   expect(allowed).toEqual([
     { origin: SOURCE, data: { type: "freenet-identity-handoff", token: t } },
   ]);

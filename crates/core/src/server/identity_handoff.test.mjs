@@ -200,6 +200,7 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
         attrs: {},
         style: {},
         loadListeners: [],
+        errorListeners: [],
         parentNode: null,
         contentWindow: frameWindow,
         setAttribute(k, v) {
@@ -207,6 +208,7 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
         },
         addEventListener(t, f) {
           if (t === 'load') this.loadListeners.push(f);
+          if (t === 'error') this.errorListeners.push(f);
         },
       };
       frames.push(el);
@@ -221,8 +223,10 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
       },
     },
   };
-  const setTimeout = (f) => {
-    timers.push(f);
+  // Timers are kept with their delay so a test can tell the load limit from
+  // the reply grace; a cleared timer becomes null.
+  const setTimeout = (f, ms) => {
+    timers.push({ f, ms });
     return timers.length;
   };
   const clearTimeout = (id) => {
@@ -249,11 +253,24 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
     load() {
       frames[0].loadListeners.forEach((f) => f());
     },
+    error() {
+      frames[0].errorListeners.forEach((f) => f());
+    },
+    // Delays of the timers still pending.
+    pending() {
+      return timers.filter((t) => t).map((t) => t.ms);
+    },
     deliver(ev) {
       listeners.slice().forEach((f) => f(ev));
     },
-    fireTimer() {
-      timers.forEach((f) => f && f());
+    // Fire the pending timers with this delay (all pending ones if omitted).
+    fireTimer(ms) {
+      timers.forEach((t, i) => {
+        if (t && (ms === undefined || t.ms === ms)) {
+          timers[i] = null;
+          t.f();
+        }
+      });
     },
   };
 }
@@ -325,6 +342,7 @@ console.log('receiver');
   );
   check('valid reply: iframe removed', r.frames[0].parentNode === null);
   check('valid reply: listener removed', r.listeners.length === 0);
+  check('valid reply: no timer pending', r.pending().length === 0);
   r.fireTimer();
   check('timer after reply: still done once', r.doneCount === 1);
 }
@@ -372,20 +390,59 @@ console.log('receiver');
 {
   const s = makeStorage();
   const r = runReceiver({ storage: s });
-  r.fireTimer();
-  check('timeout: done once', r.doneCount === 1);
   check(
-    'timeout: marked as ran',
+    'before load: only the load limit is pending',
+    r.pending().join() === '5000',
+  );
+  r.fireTimer(5000);
+  check('frame never loads: done once at the load limit', r.doneCount === 1);
+  check(
+    'load limit: marked as ran',
     s.getItem('__freenet_identity_handoff__') === '1',
   );
-  check('timeout: iframe removed', r.frames[0].parentNode === null);
+  check('load limit: iframe removed', r.frames[0].parentNode === null);
   r.load();
   r.deliver({ source: r.frameWindow, origin: SOURCE, data: reply });
   check(
-    'late reply after timeout: ignored',
+    'late load and reply after the load limit: ignored',
     r.doneCount === 1 &&
       !s.map.has('__freenet_user_token__') &&
       r.frameWindow.posted.length === 0,
+  );
+}
+{
+  const s = makeStorage();
+  const r = runReceiver({ storage: s });
+  r.load();
+  check(
+    'after load: the load limit is replaced by the reply grace',
+    r.pending().join() === '1000',
+  );
+  check('after load: still waiting', r.doneCount === 0);
+  r.fireTimer(1000);
+  check(
+    'loaded but no reply (404 or silent page): done at the reply grace',
+    r.doneCount === 1 &&
+      s.getItem('__freenet_identity_handoff__') === '1' &&
+      !s.map.has('__freenet_user_token__') &&
+      r.frames[0].parentNode === null,
+  );
+}
+{
+  const s = makeStorage();
+  const r = runReceiver({ storage: s });
+  r.error();
+  check(
+    'frame load error: done at once, marked, nothing pending',
+    r.doneCount === 1 &&
+      s.getItem('__freenet_identity_handoff__') === '1' &&
+      r.pending().length === 0 &&
+      r.frames[0].parentNode === null,
+  );
+  r.load();
+  check(
+    'load after an error: no request sent',
+    r.frameWindow.posted.length === 0 && r.doneCount === 1,
   );
 }
 {
@@ -486,21 +543,85 @@ console.log('source');
 }
 
 // --- 4. "New ID" must stop a later handoff from restoring the old key -----
+// The whole hosted bar script runs against a fake DOM, and the real New ID
+// click handler is invoked, so dropping or moving the marker write fails here.
 
-const compact = hostedBarSrc.replace(/\s+/g, '');
-const newIdAt = compact.indexOf("getElementById('fnnewid')");
-const markAt = compact.indexOf(
-  "localStorage.setItem('__freenet_identity_handoff__'",
-  newIdAt,
-);
-const removeAt = compact.indexOf(
-  "localStorage.removeItem('__freenet_user_token__')",
-  newIdAt,
-);
-check(
-  'hosted bar New ID marks the handoff as ran before clearing the key',
-  newIdAt >= 0 && markAt > newIdAt && removeAt > markAt,
-);
+function runHostedBar({ storage, confirmAnswer }) {
+  const elements = new Map();
+  const element = () => ({
+    listeners: {},
+    style: {},
+    textContent: '',
+    classList: { toggle() {}, remove() {}, add() {} },
+    contains: () => false,
+    setAttribute() {},
+    addEventListener(t, f) {
+      (this.listeners[t] = this.listeners[t] || []).push(f);
+    },
+  });
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, element());
+      return elements.get(id);
+    },
+    addEventListener() {},
+  };
+  const location = {
+    origin: WEB,
+    reloads: 0,
+    reload() {
+      this.reloads++;
+    },
+  };
+  const window = {
+    addEventListener() {},
+    confirm: () => confirmAnswer,
+    location,
+  };
+  new Function(
+    'window',
+    'document',
+    'location',
+    'localStorage',
+    'setTimeout',
+    hostedBarSrc,
+  )(window, document, location, storage, () => 0);
+  const newId = elements.get('fnnewid');
+  (newId ? newId.listeners.click || [] : []).forEach((f) => f({}));
+  return {
+    location,
+    handlers: newId ? (newId.listeners.click || []).length : 0,
+  };
+}
+
+{
+  const s = makeStorage({ __freenet_user_token__: TOKEN });
+  const b = runHostedBar({ storage: s, confirmAnswer: true });
+  check('hosted bar: New ID has a click handler', b.handlers === 1);
+  check(
+    'New ID: old key removed, handoff marked as ran, page reloaded',
+    !s.map.has('__freenet_user_token__') &&
+      s.getItem('__freenet_identity_handoff__') === '1' &&
+      b.location.reloads === 1,
+  );
+  // The reload then runs the receiver on this storage: it must not ask the
+  // source for the old key.
+  const r = runReceiver({ storage: s });
+  check(
+    'reload after New ID: no handoff, the shell mints a fresh key',
+    r.doneCount === 1 && r.frames.length === 0,
+  );
+}
+{
+  const s = makeStorage({ __freenet_user_token__: TOKEN });
+  const b = runHostedBar({ storage: s, confirmAnswer: false });
+  check(
+    'New ID cancelled: storage untouched, no reload',
+    s.getItem('__freenet_user_token__') === TOKEN &&
+      !s.map.has('__freenet_identity_handoff__') &&
+      b.location.reloads === 0,
+  );
+}
 
 if (failures) {
   console.error(`\n${failures} check(s) failed`);

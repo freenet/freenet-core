@@ -4430,7 +4430,9 @@ pub struct WebsocketApiArgs {
     /// user's access key from `identity-handoff-source`. Each must be a
     /// hostname this node serves under the operator's control. Never list a
     /// custom domain someone else owns: the key unlocks every app's data for
-    /// that user. Repeatable. Empty (the default) turns the handoff off.
+    /// that user. Repeatable. The environment variable takes one origin; list
+    /// several with the flag or the config file. Empty (the default) turns
+    /// the handoff off.
     #[arg(
         long = "identity-handoff-origin",
         env = "FREENET_IDENTITY_HANDOFF_ORIGIN"

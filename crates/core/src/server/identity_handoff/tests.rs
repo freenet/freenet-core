@@ -58,6 +58,8 @@ fn origins_are_parsed_strictly() {
         "https://127.0.0.1",
         "https://single",
         "https://bad host.org",
+        "https://try.freenet.org:443:8443",
+        "https://[::1]:443",
         "https://try.freenet.org;frame-ancestors *",
     ] {
         assert!(parse_origin(bad).is_err(), "{bad:?} must be refused");

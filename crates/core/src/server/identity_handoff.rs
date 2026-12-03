@@ -18,10 +18,14 @@
 //!   allowed origin, it answers that shell's request with the key in its own
 //!   `localStorage`, or with `null`. It never mints one.
 //! * **Receiver.** A shell page served on an allowed origin, when it has no key
-//!   yet, loads that page in a hidden iframe and waits at most 1.5 s for the
-//!   answer (`identity_handoff_receiver.js`), then loads or mints the key as on
-//!   any other origin. A key already stored is never overwritten, and a shell
-//!   that has one is not delayed.
+//!   yet, loads that page in a hidden iframe and waits for the answer
+//!   (`identity_handoff_receiver.js`): up to 5 s for the frame to load, then up
+//!   to 1 s for the reply, ending at once if the frame fails to load. It then
+//!   loads or mints the key as on any other origin. A key already stored is
+//!   never overwritten, and a shell that has one is not delayed. The handoff
+//!   runs once per receiving origin whatever its outcome, so if that attempt
+//!   fails or is too slow the browser gets a fresh identity there, which the
+//!   user can replace with the old one through Restore.
 //!
 //! The iframe sees the source origin's own (unpartitioned) storage only because
 //! the receiving origin is the same site (`freenet.org`) in every engine's
@@ -83,7 +87,8 @@ fn parse_origin(raw: &str) -> Result<Origin, String> {
         .strip_prefix("https://")
         .ok_or_else(|| format!("{trimmed:?}: must start with https://"))?;
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@', '\\']) {
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', '\\']) || rest.matches(':').count() > 1
+    {
         return Err(format!(
             "{trimmed:?}: must be https://host or https://host:port, with no path"
         ));
@@ -331,6 +336,9 @@ pub(crate) async fn handoff_page(
     {
         return not_found();
     }
+    // One line per hit, so the source host's traffic can be told apart from
+    // receivers that never reach it. No key or address is logged.
+    tracing::info!("Served the identity-handoff source page");
     handoff.source_page()
 }
 
