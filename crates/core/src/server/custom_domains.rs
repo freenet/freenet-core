@@ -75,6 +75,19 @@
 //! * **Rewriting never bypasses path guards.** A rewritten request is handled
 //!   by the same routes as a direct one, so `sanitize_shell_sub_path`, the
 //!   traversal checks and the sandbox CSP all still apply.
+//! * **The verification page** (`/v{1,2}/hosted/domains`, and its JSON
+//!   `/check`) is served only on the node's own static hosts, GET/HEAD only.
+//!   It validates the name before any lookup, shares the lookup semaphore and
+//!   coalescing, and renders results client-side with `textContent`; nothing
+//!   from the request is put into its HTML. See [`page`].
+//!
+//! # Known limitation
+//!
+//! The notification service worker (`notify_sw.js`) finds an app's open tab by
+//! its `/v1/contract/web/<id>/` prefix. A custom domain's address bar shows
+//! clean paths, so clicking a notification there opens the app in a new window
+//! instead of focusing the existing tab, and the room tag in the notification
+//! is not used to select the room. Nothing leaks between tabs or origins.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -400,6 +413,41 @@ pub(crate) enum Verdict {
     Transient(String),
 }
 
+/// Outcome of the TXT check, for the verification page to pick a fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TxtStatus {
+    /// Not looked up (invalid hostname, or no lookup capacity).
+    NotChecked,
+    Ok,
+    /// No TXT record at `_freenet.<host>`.
+    Missing,
+    /// TXT records exist but none has a `contract=` token.
+    NoContract,
+    /// A `contract=` value is not a contract id.
+    Invalid,
+    /// More than one contract id is named.
+    Ambiguous,
+    /// The lookup failed (timeout, SERVFAIL); retrying may help.
+    LookupFailed,
+}
+
+/// Outcome of the "points at this service" check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PointsStatus {
+    NotChecked,
+    Ok,
+    /// The hostname has no A or AAAA records.
+    NoAddresses,
+    /// Its addresses are not this service's.
+    Elsewhere,
+    /// The hostname's lookup failed; retrying may help.
+    LookupFailed,
+    /// This service's own target did not resolve (not the domain's fault).
+    TargetUnavailable,
+}
+
 /// Structured result of checking a domain, for the verification page.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DomainDiagnosis {
@@ -416,8 +464,11 @@ pub(crate) struct DomainDiagnosis {
     pub txt_found: bool,
     /// Lookup failure, or why the records do not name exactly one contract.
     pub txt_error: Option<String>,
+    pub txt_status: TxtStatus,
     /// The mapped contract id, when the TXT records parse.
     pub contract: Option<String>,
+    /// Every contract id named, when they conflict.
+    pub ambiguous_contracts: Vec<String>,
     pub host_addresses: Vec<IpAddr>,
     pub host_lookup_error: Option<String>,
     pub target_hosts: Vec<String>,
@@ -425,6 +476,7 @@ pub(crate) struct DomainDiagnosis {
     pub target_lookup_error: Option<String>,
     /// The hostname shares at least one address with a target.
     pub points_at_us: bool,
+    pub points_status: PointsStatus,
     pub verified: bool,
     /// The failure may go away on retry (timeout, SERVFAIL, busy).
     pub transient: bool,
@@ -445,13 +497,16 @@ impl DomainDiagnosis {
             txt_records: Vec::new(),
             txt_found: false,
             txt_error: None,
+            txt_status: TxtStatus::NotChecked,
             contract: None,
+            ambiguous_contracts: Vec::new(),
             host_addresses: Vec::new(),
             host_lookup_error: None,
             target_hosts: targets.to_vec(),
             target_addresses: Vec::new(),
             target_lookup_error: None,
             points_at_us: false,
+            points_status: PointsStatus::NotChecked,
             verified: false,
             transient: false,
             cache_ttl_secs: 0,
@@ -699,9 +754,6 @@ impl CustomDomains {
     /// bounded by the lookup semaphore and coalesced with any lookup already
     /// in flight) and store the result, so a customer who has just fixed their
     /// DNS is not held back by a cached failure. For the verification page.
-    // Consumer: the verification page (`/v1/hosted/domains/check`), built
-    // separately. Exercised by this module's tests until then.
-    #[allow(dead_code)]
     pub(crate) async fn diagnose(self: &Arc<Self>, domain: &str) -> DomainDiagnosis {
         let mut d = DomainDiagnosis::new(domain, &self.targets);
         let name = match normalize_hostname(domain) {
@@ -903,10 +955,19 @@ impl CustomDomains {
                 ttl = ttl.min(answer.ttl);
                 match parse_txt_records(&answer.data) {
                     Ok(id) => {
+                        d.txt_status = TxtStatus::Ok;
                         d.contract = Some(id.to_string());
                         Some(id)
                     }
                     Err(e) => {
+                        d.txt_status = match &e {
+                            TxtError::NoContract => TxtStatus::NoContract,
+                            TxtError::InvalidContract(_) => TxtStatus::Invalid,
+                            TxtError::Ambiguous(ids) => {
+                                d.ambiguous_contracts = ids.clone();
+                                TxtStatus::Ambiguous
+                            }
+                        };
                         d.txt_error = Some(e.to_string());
                         definite.get_or_insert(format!("{TXT_LABEL}.{name}: {e}"));
                         None
@@ -915,11 +976,13 @@ impl CustomDomains {
             }
             Err(DnsError::NotFound) => {
                 let msg = format!("no TXT record at {TXT_LABEL}.{name}");
+                d.txt_status = TxtStatus::Missing;
                 d.txt_error = Some(msg.clone());
                 definite.get_or_insert(msg);
                 None
             }
             Err(DnsError::Transient(e)) => {
+                d.txt_status = TxtStatus::LookupFailed;
                 d.txt_error = Some(e.clone());
                 transient.get_or_insert(format!("TXT lookup failed: {e}"));
                 None
@@ -935,11 +998,13 @@ impl CustomDomains {
             Err(DnsError::NotFound) => {
                 let msg = format!("{name} has no A or AAAA records");
                 d.host_lookup_error = Some(msg.clone());
+                d.points_status = PointsStatus::NoAddresses;
                 definite.get_or_insert(msg);
                 None
             }
             Err(DnsError::Transient(e)) => {
                 d.host_lookup_error = Some(e.clone());
+                d.points_status = PointsStatus::LookupFailed;
                 transient.get_or_insert(format!("address lookup failed: {e}"));
                 None
             }
@@ -958,6 +1023,9 @@ impl CustomDomains {
                 // The operator's target not resolving is not the domain
                 // owner's fault, so never cache it as a definite "no".
                 d.target_lookup_error = Some(e.clone());
+                if host_addrs.is_some() {
+                    d.points_status = PointsStatus::TargetUnavailable;
+                }
                 transient
                     .get_or_insert(format!("could not resolve this service's own address: {e}"));
                 None
@@ -966,6 +1034,11 @@ impl CustomDomains {
 
         if let (Some(host), Some(targets)) = (&host_addrs, &target_addrs) {
             d.points_at_us = host.iter().any(|a| targets.contains(a));
+            d.points_status = if d.points_at_us {
+                PointsStatus::Ok
+            } else {
+                PointsStatus::Elsewhere
+            };
             if !d.points_at_us {
                 definite.get_or_insert(format!(
                     "{name} does not point at {} (its addresses are not ones {} resolves to)",
@@ -1002,6 +1075,15 @@ impl CustomDomains {
     // -----------------------------------------------------------------------
     // Request classification
     // -----------------------------------------------------------------------
+
+    /// The Host is one of the node's static allowed hosts (the same exact,
+    /// lowercased match `AllowedHosts::contains_static` makes).
+    fn is_own_static_host(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|h| self.static_hosts.contains(&h.to_ascii_lowercase()))
+    }
 
     fn classify_host(&self, headers: &HeaderMap) -> HostClass {
         let Some(raw) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
@@ -1172,6 +1254,14 @@ async fn custom_domain_middleware(
         return authorize(&domains, req.uri()).await;
     }
 
+    // The verification page lives on the node's own hosts only. On a custom
+    // host these paths fall through to the rewrite below (contract space).
+    if let Some(endpoint) = page::endpoint_for(req.uri().path()) {
+        if matches!(class, HostClass::PassThrough) && domains.is_own_static_host(req.headers()) {
+            return page::serve(&domains, endpoint, req.method(), req.uri()).await;
+        }
+    }
+
     let name = match class {
         HostClass::PassThrough => return next.run(req).await,
         HostClass::Invalid => return not_set_up_page(domains.public_origin()),
@@ -1293,5 +1383,6 @@ async fn authorize(domains: &Arc<CustomDomains>, uri: &Uri) -> Response {
     }
 }
 
+mod page;
 #[cfg(test)]
 mod tests;

@@ -1214,3 +1214,307 @@ fn bridge_options_are_json_and_cannot_close_the_script() {
     assert_eq!(v["cleanUrls"], true);
     assert_eq!(v["publicOrigin"], "https://try.example.org</script><b>");
 }
+
+// ---------------------------------------------------------------------------
+// Verification page and check endpoint
+// ---------------------------------------------------------------------------
+
+async fn check_json(
+    router: &axum::Router,
+    host: &str,
+    domain: &str,
+) -> (StatusCode, HeaderMap, serde_json::Value) {
+    let uri = format!(
+        "/v1/hosted/domains/check?domain={}",
+        url_encode_component(domain)
+    );
+    let (status, headers, body) = send(router, get(host, &uri)).await;
+    (status, headers, serde_json::from_str(&body).expect(&body))
+}
+
+fn url_encode_component(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn domains_page_is_served_on_the_nodes_own_hosts_only() {
+    let h = harness();
+    for host in [
+        TARGET,
+        "TRY.example.org",
+        "localhost:7530",
+        "127.0.0.1:7530",
+    ] {
+        for path in ["/v1/hosted/domains", "/v2/hosted/domains"] {
+            let (status, headers, body) = send(&h.router, get(host, path)).await;
+            assert_eq!(status, StatusCode::OK, "{host}{path}");
+            assert!(
+                body.contains("<h1>Use your own domain</h1>"),
+                "{host}{path}"
+            );
+            assert!(body.contains("data-target=\"try.example.org\""));
+            assert!(body.contains(page::DOCS_URL));
+            assert!(body.contains("function describeChecks("), "script inlined");
+            assert!(!body.contains("{script}") && !body.contains("{style}"));
+            let csp = headers
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(csp.contains("default-src 'none'"), "{csp}");
+            assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+            assert_eq!(headers.get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        }
+    }
+    assert_eq!(h.hits.load(Ordering::SeqCst), 0, "answered before routing");
+
+    // A custom host: these paths are contract space, as before.
+    let c = id(1).to_string();
+    for path in [
+        "/v1/hosted/domains",
+        "/v1/hosted/domains/check?domain=x.example.com",
+    ] {
+        let (status, _, body) = send(&h.router, get("app.example.com", path)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(
+            body.starts_with(&format!("/v1/contract/web/{c}{path}")),
+            "{path}: {body}"
+        );
+    }
+    // An unmapped host gets the not-set-up page, not the verification page.
+    let (status, _, body) = send(&h.router, get("unknown.example.com", "/v1/hosted/domains")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!body.contains("Use your own domain"));
+    // An IP that is not one of the node's hosts passes through to the router
+    // (which has no such route) instead of getting the page.
+    let before = h.hits.load(Ordering::SeqCst);
+    let (_, _, body) = send(&h.router, get("10.0.0.5:7530", "/v1/hosted/domains")).await;
+    assert_eq!(body, "/v1/hosted/domains ext=-");
+    assert_eq!(h.hits.load(Ordering::SeqCst), before + 1);
+    // No Host header: not served.
+    let req = axum::http::Request::builder()
+        .uri("/v1/hosted/domains")
+        .body(Body::empty())
+        .unwrap();
+    let (_, _, body) = send(&h.router, req).await;
+    assert_eq!(body, "/v1/hosted/domains ext=-");
+}
+
+#[tokio::test]
+async fn domains_endpoints_are_get_only() {
+    let h = harness();
+    for path in [
+        "/v1/hosted/domains",
+        "/v1/hosted/domains/check?domain=app.example.com",
+    ] {
+        for method in ["POST", "PUT", "DELETE"] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, TARGET)
+                .body(Body::empty())
+                .unwrap();
+            let (status, headers, _) = send(&h.router, req).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+            assert_eq!(headers.get(header::ALLOW).unwrap(), "GET, HEAD");
+        }
+    }
+    assert_eq!(h.dns.txt_calls("_freenet.app.example.com"), 0);
+}
+
+#[tokio::test]
+async fn check_endpoint_reports_a_verified_domain() {
+    let h = harness();
+    let (status, headers, v) = check_json(&h.router, TARGET, "App.Example.com").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    assert_eq!(v["verified"], true);
+    assert_eq!(v["hostname"], "app.example.com");
+    assert_eq!(v["txt_status"], "ok");
+    assert_eq!(v["points_status"], "ok");
+    assert_eq!(v["contract"], id(1).to_string());
+    assert_eq!(v["target_hosts"][0], TARGET);
+    // A fresh lookup each time (the page's purpose is to see a DNS fix).
+    check_json(&h.router, TARGET, "app.example.com").await;
+    assert_eq!(h.dns.txt_calls("_freenet.app.example.com"), 2);
+}
+
+#[tokio::test]
+async fn check_endpoint_reports_each_failure_kind() {
+    let h = harness();
+    let addr = |ip: &str| {
+        Ok(DnsAnswer {
+            data: vec![ip.parse().unwrap()],
+            ttl: Duration::from_secs(300),
+        })
+    };
+    let records = |rs: &[String]| {
+        Ok(DnsAnswer {
+            data: rs.iter().map(|r| txt(r)).collect(),
+            ttl: Duration::from_secs(300),
+        })
+    };
+    // No TXT, pointing at us.
+    h.dns.set_ip("notxt.example.com", addr(TARGET_IP));
+    // TXT without contract=.
+    h.dns.set_ip("nocontract.example.com", addr(TARGET_IP));
+    h.dns.set_txt(
+        "_freenet.nocontract.example.com",
+        records(&["v=spf1 -all".into()]),
+    );
+    // Bad id.
+    h.dns.set_ip("badid.example.com", addr(TARGET_IP));
+    h.dns.set_txt(
+        "_freenet.badid.example.com",
+        records(&["contract=nope".into()]),
+    );
+    // Two ids.
+    h.dns.set_ip("two.example.com", addr(TARGET_IP));
+    h.dns.set_txt(
+        "_freenet.two.example.com",
+        records(&[format!("contract={}", id(1)), format!("contract={}", id(2))]),
+    );
+    // Valid TXT, pointing elsewhere.
+    h.dns.map("away.example.com", 1, Duration::from_secs(300));
+    h.dns.set_ip("away.example.com", addr(OTHER_IP));
+    // Valid TXT, no addresses at all.
+    h.dns.set_txt(
+        "_freenet.noaddr.example.com",
+        records(&[format!("contract={}", id(1))]),
+    );
+    // SERVFAIL on the TXT.
+    h.dns.map("flaky.example.com", 1, Duration::from_secs(300));
+    h.dns.set_txt(
+        "_freenet.flaky.example.com",
+        Err(DnsError::Transient("SERVFAIL".into())),
+    );
+
+    for (domain, txt_status, points_status, transient) in [
+        ("notxt.example.com", "missing", "ok", false),
+        ("nocontract.example.com", "no_contract", "ok", false),
+        ("badid.example.com", "invalid", "ok", false),
+        ("two.example.com", "ambiguous", "ok", false),
+        ("away.example.com", "ok", "elsewhere", false),
+        ("noaddr.example.com", "ok", "no_addresses", false),
+        ("flaky.example.com", "lookup_failed", "ok", true),
+    ] {
+        let (status, _, v) = check_json(&h.router, TARGET, domain).await;
+        assert_eq!(status, StatusCode::OK, "{domain}");
+        assert_eq!(v["verified"], false, "{domain}");
+        assert_eq!(v["txt_status"], txt_status, "{domain}: {v}");
+        assert_eq!(v["points_status"], points_status, "{domain}: {v}");
+        assert_eq!(v["transient"], transient, "{domain}");
+    }
+    let (_, _, v) = check_json(&h.router, TARGET, "two.example.com").await;
+    assert_eq!(v["ambiguous_contracts"].as_array().unwrap().len(), 2);
+    let (_, _, v) = check_json(&h.router, TARGET, "away.example.com").await;
+    assert_eq!(v["host_addresses"][0], OTHER_IP);
+    assert_eq!(v["target_addresses"][0], TARGET_IP);
+
+    // Our own target failing to resolve is not the domain's fault. (A fresh
+    // harness: the one above has the target's addresses cached.)
+    let h = harness();
+    h.dns.map("fine.example.com", 1, Duration::from_secs(300));
+    h.dns
+        .set_ip(TARGET, Err(DnsError::Transient("timeout".into())));
+    let (_, _, v) = check_json(&h.router, TARGET, "fine.example.com").await;
+    assert_eq!(v["points_status"], "target_unavailable", "{v}");
+    assert_eq!(v["transient"], true);
+}
+
+#[tokio::test]
+async fn check_endpoint_refuses_invalid_input_without_a_lookup() {
+    let h = harness();
+    let long = "a".repeat(5000);
+    for domain in [
+        "bad host",
+        "localhost",
+        "1.2.3.4",
+        "-x.example.com",
+        "x",
+        &long,
+    ] {
+        let (status, headers, v) = check_json(&h.router, TARGET, domain).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{domain}");
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(v["hostname_valid"], false);
+        assert!(v["hostname_error"].is_string());
+        assert!(
+            v["domain"].as_str().unwrap().len() <= 256,
+            "echo is bounded"
+        );
+    }
+    // The service's own hostname is not a custom domain.
+    let (status, _, v) = check_json(&h.router, TARGET, TARGET).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["verified"], false);
+    assert!(v["hostname_error"].is_string());
+    // Missing or empty parameter.
+    for uri in [
+        "/v1/hosted/domains/check",
+        "/v1/hosted/domains/check?domain=",
+        "/v1/hosted/domains/check?domain=%20",
+    ] {
+        let (status, _, body) = send(&h.router, get(TARGET, uri)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert!(body.contains("\"error\""), "{body}");
+    }
+    assert!(
+        h.dns.txt_calls.lock().is_empty(),
+        "no TXT query for invalid input: {:?}",
+        h.dns.txt_calls.lock()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_endpoint_is_bounded_by_the_lookup_semaphore() {
+    let dns = mock();
+    dns.map("a.example.com", 1, Duration::from_secs(300));
+    dns.map("b.example.com", 2, Duration::from_secs(300));
+    let d = domains_with(&dns, 1, Duration::from_secs(60));
+    d.target_addresses().await.unwrap();
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d);
+    let gate = dns.hold();
+    let held = {
+        let router = router.clone();
+        tokio::spawn(async move { check_json(&router, TARGET, "a.example.com").await })
+    };
+    while dns.txt_calls("_freenet.a.example.com") == 0 {
+        tokio::task::yield_now().await;
+    }
+    let (status, _, v) = check_json(&router, TARGET, "b.example.com").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["transient"], true, "{v}");
+    assert_eq!(v["txt_status"], "not_checked");
+    assert_eq!(
+        dns.txt_calls("_freenet.b.example.com"),
+        0,
+        "fails fast, no query"
+    );
+    gate.add_permits(1000);
+    assert_eq!(held.await.unwrap().2["verified"], true);
+}
+
+#[test]
+fn page_html_escaping() {
+    assert_eq!(
+        page::escape_html_for_test("<a href=\"x\">'&'</a>"),
+        "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
+    );
+}

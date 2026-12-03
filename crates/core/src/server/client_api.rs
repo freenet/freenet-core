@@ -2674,7 +2674,29 @@ mod tests {
             .layer(Extension(crate::server::HostedMode(false)))
             .layer(Extension(allowed_hosts))
             .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+        // Feature off: without the wrapper the verification page does not
+        // exist; the real router 404s it.
+        for path in [
+            "/v1/hosted/domains",
+            "/v1/hosted/domains/check?domain=a.example.com",
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .header(axum::http::header::HOST, "try.freenet.org")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "{path}");
+        }
         let router = super::super::custom_domains::wrap_router(router, domains);
+        // Feature on: served on the public host.
+        let req = axum::http::Request::builder()
+            .uri("/v1/hosted/domains")
+            .header(axum::http::header::HOST, "try.freenet.org")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
 
         let send = |host: &str, uri: &str, document: bool| {
             let mut req = axum::http::Request::builder()
