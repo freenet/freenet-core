@@ -28278,7 +28278,7 @@ fn run_put_stop_sim_with(seed: u64, cost_window: Option<usize>, sparse: bool) ->
         );
         for n in 1..=NUM_NODES {
             if n != ranked_pre[0] && n != ranked_pre[NUM_NODES - 1] {
-                sim.with_node_connection_limits(&NodeLabel::node(&network, n), 9, 2);
+                sim.with_node_connection_limits(&NodeLabel::node(&network, n), 13, 4);
             }
         }
     }
@@ -28367,20 +28367,60 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
     );
 }
 
-/// A PUT whose chain reaches under-connected peers must not stop at one. The
-/// ring's middle nodes keep 2 connections against a `min_connections` of 9
-/// (derived floor 3), so a hop that the chain descended to usually has no
-/// connected peer strictly closer to the key and, before the fix, claimed
-/// terminus there and left the contract far from the key. The control run
-/// has the same stop rule but well-connected hops.
+/// A PUT whose chain reaches under-connected peers must not stop at one. In
+/// the sparse run every node but the originator and the node nearest the key
+/// keeps at most 4 connections while its `min_connections` is 13 (derived
+/// floor 5), so a hop the chain descended to usually has no connected peer
+/// strictly closer to the key and, before the fix, claimed terminus there:
+/// with the rule's suppression removed these runs leave copies only at the
+/// originator and a far relay (e.g. seed 0x6D570002, no forced pick: hosts at
+/// 0.479 and 0.1875, nearest node 0.0208). With the fix the PUT carries on and
+/// reaches the nearest node. The control run, with the same forced pick but a
+/// well-connected network, reaches it too, so the sparseness is what the
+/// assertion tests.
+///
+/// GET findability is not asserted here: as the sibling test notes, a GET
+/// caches copies along its path, which would hide where the PUT stopped. Host
+/// placement is the measure; the live finding was GETs missing PUTs that
+/// stopped at peers with few connections.
 #[test_log::test]
 fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
-    let seed = 0x6D57_0002_u64;
-    let sparse = run_put_stop_sim_with(seed, None, true);
-    eprintln!(
-        "seed={seed:x}: sparse PUT hosts at {:?} (nearest node {:.4}), counter {}",
-        sparse.host_distances,
-        sparse.nearest_node_distance,
-        freenet::dev_tool::put_underconnected_forward_total()
+    let reaches_nearest = |run: &PutStopRun| {
+        run.host_distances
+            .first()
+            .is_some_and(|d| (d - run.nearest_node_distance).abs() < 1e-3)
+    };
+    // Seeds and forced-pick windows that leave the PUT short of the nearest
+    // node without the suppression (verified red on the pre-fix stop rule).
+    for (seed, window) in [
+        (0x6D57_0002_u64, None),
+        (0x6D57_0002, Some(3)),
+        (0x6D57_0003, Some(3)),
+    ] {
+        let before = freenet::dev_tool::put_underconnected_forward_total();
+        let run = run_put_stop_sim_with(seed, window, true);
+        let fired = freenet::dev_tool::put_underconnected_forward_total() - before;
+        eprintln!(
+            "seed={seed:x} window={window:?}: hosts {:?}, nearest node {:.4}, under-connected forwards {fired}",
+            run.host_distances, run.nearest_node_distance
+        );
+        assert!(
+            fired > 0,
+            "seed={seed:x} window={window:?}: the scenario never exercised an under-connected relay"
+        );
+        assert!(
+            reaches_nearest(&run),
+            "seed={seed:x} window={window:?}: the PUT stopped at an under-connected relay: hosts {:?}, nearest node {:.4}",
+            run.host_distances,
+            run.nearest_node_distance
+        );
+    }
+
+    let control = run_put_stop_sim_with(0x6D57_0002, Some(3), false);
+    assert!(
+        reaches_nearest(&control),
+        "control: the well-connected network must reach the nearest node (hosts {:?}, nearest {:.4})",
+        control.host_distances,
+        control.nearest_node_distance
     );
 }
