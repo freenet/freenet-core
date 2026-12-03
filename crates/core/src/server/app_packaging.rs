@@ -240,6 +240,7 @@ impl WebApp {
         web: Builder<Cursor<Vec<u8>>>,
     ) -> Result<Self, WebContractError> {
         debug!("Creating WebApp from metadata ({} bytes)", metadata.len());
+        check_metadata_len(&metadata)?;
         let buf = web.into_inner().unwrap().into_inner();
         let mut encoder = XzEncoder::new(Cursor::new(buf), 6);
         let mut compressed = vec![];
@@ -259,6 +260,7 @@ impl WebApp {
             metadata.len(),
             compressed_web.len()
         );
+        check_metadata_len(&metadata)?;
         Ok(Self {
             metadata,
             web: compressed_web,
@@ -822,6 +824,18 @@ pub(crate) async fn remove_dir_all_permissive_async(path: PathBuf) -> std::io::R
 /// #6561).
 const MAX_METADATA_SIZE: u64 = 64 * 1024;
 
+/// Refuse to build a container whose metadata the unpacking side would reject,
+/// so a publisher learns at pack time rather than after publishing.
+fn check_metadata_len(metadata: &[u8]) -> Result<(), WebContractError> {
+    if metadata.len() as u64 > MAX_METADATA_SIZE {
+        return Err(WebContractError::UnpackingError(anyhow::anyhow!(
+            "Exceeded metadata size limit of {MAX_METADATA_SIZE} bytes: {} bytes",
+            metadata.len()
+        )));
+    }
+    Ok(())
+}
+
 impl<'a> TryFrom<&'a [u8]> for WebApp {
     type Error = WebContractError;
 
@@ -839,8 +853,7 @@ impl<'a> TryFrom<&'a [u8]> for WebApp {
             .map_err(|e| WebContractError::UnpackingError(anyhow::anyhow!(e)))?;
         if metadata_size > MAX_METADATA_SIZE {
             return Err(WebContractError::UnpackingError(anyhow::anyhow!(
-                "Exceeded metadata size of 64 KiB: {} bytes",
-                metadata_size
+                "Exceeded metadata size limit of {MAX_METADATA_SIZE} bytes: {metadata_size} bytes"
             )));
         }
         let remaining = total_len.saturating_sub(state.position());
@@ -1875,9 +1888,17 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("Exceeded metadata size"), "got: {msg}");
         assert!(
-            msg.contains("64 KiB"),
+            msg.contains(&MAX_METADATA_SIZE.to_string()),
             "message must state the limit: {msg}"
         );
+    }
+
+    #[test]
+    fn packing_metadata_over_limit_is_refused() {
+        let too_big = vec![0u8; MAX_METADATA_SIZE as usize + 1];
+        assert!(WebApp::from_compressed(too_big.clone(), vec![]).is_err());
+        let ok = vec![0u8; MAX_METADATA_SIZE as usize];
+        assert!(WebApp::from_compressed(ok, vec![]).is_ok());
     }
 
     #[cfg(unix)]
