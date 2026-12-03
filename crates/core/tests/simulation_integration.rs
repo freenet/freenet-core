@@ -28404,24 +28404,32 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
 /// from the control in routing eligibility as well as in connection count.
 /// That matches the field case (still-joining peers). A hop the chain descended to usually has no connected
 /// peer strictly closer to the key and, before the fix, claimed terminus there.
-/// Pre-fix results (rule suppression removed), measured on this readiness
-/// topology, nearest node 0.0208 in both:
 ///
-/// - seed 0x6D570002, no forced pick: hosts 0.0625, 0.1042, 0.1458, 0.1875 and
-///   two near the originator (0.4791, 0.4792); the nearest host is 0.0625.
-/// - seed 0x6D570004, no forced pick: hosts 0.1042 and the originator
-///   (0.4792); the nearest host is 0.1042.
+/// The assertion is an aggregate over seeds, because whether a seed's chain
+/// meets an under-connected relay, and whether the stop then misplaces the
+/// copy, depends on routing internals that move whenever main's routing
+/// changes (a fixed pair of seeds stopped exercising the rule after one
+/// rebase). So: at least one seed must exercise the rule (counter > 0), and
+/// every seed that did must end with the nearest node holding a copy.
 ///
-/// With the fix the PUT carries on and reaches the nearest node in both. The
-/// control run (same network, no sparse nodes) reaches it too and the rule
-/// fires zero times in it, so the sparseness is what the assertion tests;
-/// `run_put_stop_sim_with` also asserts that zero for every non-sparse run, so
-/// the P3' PUT-stop sims keep exercising the stop rule itself.
+/// Measured on this readiness topology, nearest node 0.0208 in all, no forced
+/// pick. With the fix (2 runs) every seed fires the counter (seed 0x6D57000C
+/// 3 times, 0x6D570002 once, 0x6D570006 twice) and reaches the nearest node.
+/// With the rule suppression removed, seed 0x6D57000C fails on placement: hosts
+/// are 0.1459 and the originator (0.4792), so the nearest host is 0.1459 with
+/// the counter at 1. Seeds 0x6D570002 and 0x6D570006 still reach the nearest
+/// node without the fix (hosts 0.0208 and 0.4792), so they exercise the rule
+/// but do not discriminate; 0x6D57000C is the one that catches a regression.
+///
+/// The control run (same network, no sparse nodes) reaches the nearest node
+/// and the rule fires zero times in it. `run_put_stop_sim_with` also asserts
+/// that zero for every non-sparse run, so the P3' PUT-stop sims keep
+/// exercising the stop rule itself.
 ///
 /// Streaming only: five seeds (0x6D570003..7) at a 32 KiB state, which takes
 /// the non-streaming relay path, all reached the nearest node even without the
 /// fix (the stopping relay's replication copy lands on the nearest node), so
-/// none discriminates and both seeds here stream. (Measured on the earlier
+/// none discriminates and the seeds here all stream. (Measured on the earlier
 /// floor-driven topology, before the readiness-driven one used here.)
 ///
 /// GET findability is not asserted here: as the sibling test notes, a GET
@@ -28442,7 +28450,7 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
     // under-connected relay depends on routing internals that change with main,
     // so no single seed is asserted to exercise the rule.
     let mut exercised = 0;
-    for seed in [0x6D57_0002_u64, 0x6D57_0003, 0x6D57_0004] {
+    for seed in [0x6D57_000C_u64, 0x6D57_0002, 0x6D57_0006] {
         let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
         let run = run_put_stop_sim_with(seed, None, true, STREAMED_STATE_LEN);
         let fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - before;
