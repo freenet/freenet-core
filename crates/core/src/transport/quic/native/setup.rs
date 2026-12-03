@@ -486,7 +486,7 @@ mod tests {
     use super::*;
     use crate::config::GlobalRng;
     use crate::transport::demux::{PUNCH_FIRST_BYTE, PUNCH_LEN};
-    use crate::transport::quic::native::punch::PUNCH_BUDGET_BYTES;
+    use crate::transport::quic::native::punch::{INITIALS_PER_DIAL, PUNCH_BUDGET_BYTES};
     use crate::transport::quic::tests::{
         Pair, bounded, drive, other_hello_version, pair, pair_with, settings_with_hello,
     };
@@ -530,7 +530,8 @@ mod tests {
             let w = waiters.clone();
             let (client, server) = drive(&pair.time, LIMIT, async move {
                 let router = route(&b, &w);
-                let deadline = clock.now() + Duration::from_secs(60);
+                let started = clock.now();
+                let deadline = started + Duration::from_secs(60);
                 let budgets = (PunchBudget::default(), PunchBudget::default());
                 let to_b = NativePeer {
                     addr: b_addr,
@@ -548,9 +549,8 @@ mod tests {
                 );
                 router.abort();
                 // A setup that finished before OVERLAP_BEFORE_END's point
-                // started no second attempt, so the client was charged once:
-                // three more client charges fit the destination's budget, as
-                // they would with none taken (64 KiB holds four).
+                // started no second attempt, so the client was charged once.
+                let charged_once_left = left_after(1, 2, clock.now() - started);
                 let mut more = 0;
                 while budgets
                     .0
@@ -559,7 +559,7 @@ mod tests {
                 {
                     more += 1;
                 }
-                assert_eq!(more, 3, "charged for one attempt");
+                assert_eq!(more, charged_once_left, "charged for one attempt");
                 both
             })
             .await;
@@ -675,6 +675,31 @@ mod tests {
         more
     }
 
+    /// The client charges a fresh destination budget still has room for
+    /// `after` its first of `taken` charges. The budget's refill makes the
+    /// count depend on the time and on CLIENT_BYTES_PER_DIAL, so the tests
+    /// compare against this rather than a literal. Panics if `unlike`
+    /// charges, the count the test means to rule out, would leave the same
+    /// room, since the check could then not tell the two apart.
+    fn left_after(taken: usize, unlike: usize, after: Duration) -> usize {
+        let count = |taken: usize| {
+            let addr = SocketAddr::from(([198, 51, 100, 1], 1));
+            let start = Duration::from_secs(100);
+            let budget = PunchBudget::default();
+            for _ in 0..taken {
+                assert_eq!(budget.charge(addr, CLIENT_BYTES_PER_DIAL, start), Ok(()));
+            }
+            charges_left(&budget, addr, start + after)
+        };
+        let left = count(taken);
+        assert_ne!(
+            left,
+            count(unlike),
+            "{taken} and {unlike} charges look alike"
+        );
+        left
+    }
+
     /// A first attempt that fails with an error before the overlap timer is
     /// the setup's error: no second attempt starts and none is charged.
     #[test]
@@ -686,8 +711,9 @@ mod tests {
             let addr = pair.b_addr;
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let c = calls.clone();
-            let budget = charged_once(addr, clock.now());
-            let end = clock.now() + NATIVE_WINDOW;
+            let start = clock.now();
+            let budget = charged_once(addr, start);
+            let end = start + NATIVE_WINDOW;
             let (clock2, c2) = (clock.clone(), clock.clone());
             let result = drive(&pair.time, LIMIT, async move {
                 let attempt = || {
@@ -701,25 +727,30 @@ mod tests {
                 };
                 let result =
                     race_attempts(attempt, &budget, test_peer(addr, &test_key()), &c2, end).await;
-                (result, charges_left(&budget, addr, c2.now()))
+                let charged_once_left = left_after(1, 2, c2.now() - start);
+                (
+                    result,
+                    charges_left(&budget, addr, c2.now()),
+                    charged_once_left,
+                )
             })
             .await;
             assert!(matches!(result.0, Err(NativeSetupError::AlreadyWaiting)));
             assert_eq!(calls.load(Ordering::SeqCst), 1, "no second attempt");
-            assert_eq!(result.1, 3, "no second charge");
+            assert_eq!(result.1, result.2, "no second charge");
         });
     }
 
     /// Runs `race_attempts` against a script: attempt `i` (0 first, 1
     /// second) finishes after `plan[i].0` ms from its own start, with its
     /// index if `plan[i].1` and an error otherwise (AlreadyWaiting for the
-    /// first, TooLate for the second). `spent` further charges are taken
+    /// first, TooLate for the second). `spent` further bytes are charged
     /// first. Returns the result, attempts started, time taken and charges
     /// still available.
     async fn run_race(
         name: &'static str,
         plan: [(u64, bool); 2],
-        spent: usize,
+        spent: u64,
     ) -> (Result<usize, NativeSetupError>, usize, Duration, usize) {
         let net = crate::transport::test_net::subnet();
         let pair = pair(name, net.addr(1), net.addr(2), None).await;
@@ -727,8 +758,8 @@ mod tests {
         let addr = pair.b_addr;
         let start = clock.now();
         let budget = charged_once(addr, start);
-        for _ in 0..spent {
-            assert_eq!(budget.charge(addr, CLIENT_BYTES_PER_DIAL, start), Ok(()));
+        if spent > 0 {
+            assert_eq!(budget.charge(addr, spent, start), Ok(()));
         }
         let end = start + NATIVE_WINDOW;
         let calls = Arc::new(AtomicUsize::new(0));
@@ -762,10 +793,11 @@ mod tests {
     #[test]
     fn a_refused_second_attempt_leaves_the_first_running() {
         bounded(|| async {
-            // Four charges (64 KiB) spent: the refill by 3 s does not cover
-            // a fifth.
+            // The whole 64 KiB spent: the refill by 3 s (about 3.3 KB) does
+            // not cover a second charge.
+            let rest = PUNCH_BUDGET_BYTES - CLIENT_BYTES_PER_DIAL;
             let (result, calls, _, _) =
-                run_race("native-race-refused", [(5_000, true), (0, true)], 3).await;
+                run_race("native-race-refused", [(5_000, true), (0, true)], rest).await;
             assert_eq!(result.expect("the first succeeds"), 0);
             assert_eq!(calls, 1, "no second attempt");
         });
@@ -833,10 +865,9 @@ mod tests {
             );
             assert_eq!(calls, 2);
             assert_eq!(took, NATIVE_WINDOW);
-            // The destination's budget refills about 8.7 KB over the window, so
-            // three more fit after two charges (as in the silent-peer test);
-            // `calls` is what shows the second was started and charged.
-            assert_eq!(left, 3);
+            // Two charges' room left, as in the silent-peer test; `calls` is
+            // what shows the second was started.
+            assert_eq!(left, left_after(2, 1, took));
         });
     }
 
@@ -850,7 +881,7 @@ mod tests {
             assert_eq!(result.expect("the first succeeds"), 0);
             assert_eq!(calls, 1);
             assert_eq!(took, Duration::from_secs(3));
-            assert_eq!(left, 3, "charged once");
+            assert_eq!(left, left_after(1, 2, took), "charged once");
         });
     }
 
@@ -908,7 +939,11 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 2, "both attempts ran");
             assert_eq!(alive_after_return, 1, "exactly one result survives");
             assert_eq!(live.load(Ordering::SeqCst), 0, "the winner dropped too");
-            assert_eq!(left, 2, "both attempts charged");
+            assert_eq!(
+                left,
+                left_after(2, 1, finish_at - start),
+                "both attempts charged"
+            );
         });
     }
 
@@ -1115,9 +1150,6 @@ mod tests {
                     };
                     let ended = clock.now();
                     // The client's overlapping second attempt was charged too.
-                    // The destination's 64 KiB refills about 8.7 KB over the
-                    // 8 s window, so three more client charges fit after two
-                    // were taken, and four after one.
                     if client_side {
                         let mut more = 0;
                         while budget
@@ -1126,7 +1158,11 @@ mod tests {
                         {
                             more += 1;
                         }
-                        assert_eq!(more, 3, "charged for two attempts");
+                        assert_eq!(
+                            more,
+                            left_after(2, 1, ended - started),
+                            "charged for two attempts"
+                        );
                     }
                     // Let the dropped dial's close go out before counting.
                     clock.sleep(Duration::from_secs(2)).await;
@@ -1151,6 +1187,18 @@ mod tests {
                     (b_addr, a_addr)
                 };
                 assert_eq!(punches(&pair, from, to), 32, "client {client_side}");
+                if client_side {
+                    // Each dial sent what INITIALS_PER_DIAL's derivation
+                    // counts for an unanswered dial: a two-Initial
+                    // ClientHello, two probes at each of four timeouts, and
+                    // the close.
+                    let dials: Vec<usize> = padded_per_dial(&pair, from, to)
+                        .iter()
+                        .map(Vec::len)
+                        .collect();
+                    assert_eq!(dials, [11, 11], "padded datagrams per dial");
+                    assert!(dials.iter().all(|n| *n as u64 <= INITIALS_PER_DIAL));
+                }
                 // Everything this side sent toward the peer, punches, Initials
                 // and the close included, is within what it was charged.
                 let bytes: u64 = pair
@@ -1183,6 +1231,29 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// The padded (at least 1200-byte) long-header datagrams `from` sent to
+    /// `to`, per dial: grouped by the client's source connection ID, which
+    /// stays the same across a Retry, in the order the dials started. Each
+    /// entry holds the send times in milliseconds.
+    fn padded_per_dial(pair: &Pair, from: SocketAddr, to: SocketAddr) -> Vec<Vec<u64>> {
+        let mut dials: Vec<(Vec<u8>, Vec<u64>)> = Vec::new();
+        for sent in pair.sent() {
+            let bytes = &sent.bytes;
+            if sent.from != from || sent.to != to || bytes.len() < 1200 || bytes[0] & 0x80 == 0 {
+                continue;
+            }
+            let dcid_len = bytes[5] as usize;
+            let scid_len = bytes[6 + dcid_len] as usize;
+            let scid = bytes[7 + dcid_len..7 + dcid_len + scid_len].to_vec();
+            let at_ms = sent.at_ns / 1_000_000;
+            match dials.iter_mut().find(|(id, _)| *id == scid) {
+                Some((_, times)) => times.push(at_ms),
+                None => dials.push((scid, vec![at_ms])),
+            }
+        }
+        dials.into_iter().map(|(_, times)| times).collect()
     }
 
     /// A client answered with one Retry and then nothing sends no more than
@@ -1244,11 +1315,18 @@ mod tests {
                 bytes <= 2 * CLIENT_BYTES_PER_DIAL,
                 "{bytes} B > 2 x {CLIENT_BYTES_PER_DIAL} B"
             );
-            assert_eq!(
-                padded, 21,
-                "the first attempt's 10 Initials and close, and the second's 9 \
-                 Initials (from 3 s, ignored) and close"
-            );
+            // Per dial, against INITIALS_PER_DIAL's derivation: the
+            // retried first sends its two-Initial ClientHello twice (before
+            // and after the Retry), two probes at each of four timeouts and
+            // the close; the second, from 3 s, its ClientHello, the four
+            // timeouts' probes and the close.
+            let dials: Vec<usize> = padded_per_dial(&pair, a_addr, b_addr)
+                .iter()
+                .map(Vec::len)
+                .collect();
+            assert_eq!(dials, [13, 11], "padded datagrams per dial");
+            assert!(dials.iter().all(|n| *n as u64 <= INITIALS_PER_DIAL));
+            assert_eq!(padded, 24, "every padded datagram belongs to a dial");
         });
     }
 

@@ -2163,11 +2163,13 @@ Hello (native/hello.rs, frozen layout) is exchanged on one uni stream each
   are the UDP handshake's (connection_handler::native_version).
 Punches (native/punch.rs): byte 0x03 + 8 GlobalRng bytes, sent on the
   endpoint's socket with try_send (charged unpaced), at once and every
-  250 ms, at most 32 per setup (288 B). A client also sends at most 12
-  padded Initials (quinn sends two probes per timeout: 9 in 8 s and a
-  close; a Retry does not reset the probe count, so one more after a Retry,
-  11 of 12), so a client setup is charged 14688 B per attempt (twice, 29376 B,
-  when it starts its overlapping second attempt) and a server setup 288 B,
+  250 ms, at most 32 per setup (288 B). A client also sends at most 14
+  padded Initials (INITIALS_PER_DIAL): the hybrid ClientHello takes two
+  Initials, and quinn sends two probes per timeout, so 10 in 8 s and a
+  close; a Retry does not reset the probe count and the ClientHello is sent
+  again in two Initials, so 13 of 14 after a Retry. A client setup is
+  charged 17088 B per attempt (twice, 34176 B, when it starts its
+  overlapping second attempt) and a server setup 288 B,
   each charge before anything is sent. PunchBudget: 64 KiB per destination
   per minute (an IPv4 address, or an IPv6 /64), and 1 MiB per minute for the
   node (provisional); 4096 destinations remembered, and a new one replaces
@@ -2200,12 +2202,13 @@ Setup (native/setup.rs): one window, 8 s cut to the caller's deadline, not
   caller's decision.
 Not decided here (A5): fairness between the requesters that steer setups,
   for both budgets. A client setup that overlaps (a silent or lossy
-  destination) is charged CLIENT_BYTES_PER_DIAL twice, 29376 B, so a
-  requester steering about 2 such setups a minute at one destination empties
-  that destination's budget (PUNCH_BUDGET_BYTES, 64 KiB; about 4 a minute
-  when each setup takes one attempt), blocking native setups to every peer
-  behind it; steering about 35 a minute (about 71 with one attempt each)
-  empties the node budget (NODE_PUNCH_BUDGET_BYTES, 1 MiB), blocking native
+  destination) is charged CLIENT_BYTES_PER_DIAL (17088 B: punches plus
+  INITIALS_PER_DIAL 14, sized for the two-Initial hybrid ClientHello) twice,
+  34176 B, so a requester steering about 1.9 such setups a minute at one
+  destination empties that destination's budget (PUNCH_BUDGET_BYTES, 64 KiB;
+  about 3.8 a minute when each setup takes one attempt), blocking native
+  setups to every peer behind it; steering about 31 a minute (about 61 with
+  one attempt each) empties the node budget (NODE_PUNCH_BUDGET_BYTES, 1 MiB), blocking native
   setups to every destination. Both must be fair before UDP is removed.
   The proven-peer allowance changes who is starved, not whether: setups to
   proven peers no longer draw on the shared budgets while their allowance
@@ -2486,7 +2489,8 @@ Simulation: every node shares [::1], so the per-destination punch budget
   The server takes up to MAX_IN_FLIGHT (2) attempts per waiter and runs
   their handshakes at once. Gate 15 then 96-100% per cell (100 seeds). Cost:
   a client setup can spend two charges, so about two overlapped setups per
-  destination per minute fit PUNCH_BUDGET_BYTES instead of four. Jitter at
+  destination per minute fit PUNCH_BUDGET_BYTES instead of four (1.9 and 3.8
+  since the hybrid ClientHello raised INITIALS_PER_DIAL from 12 to 14). Jitter at
   the window edges (gate 17) still fails mostly one-sided (PR-4, option b).
   Gate 17's binding-expiry half is NOT demonstrated: at a 5 s lifetime no
   binding expires inside a setup (measured), and a lifetime short enough to

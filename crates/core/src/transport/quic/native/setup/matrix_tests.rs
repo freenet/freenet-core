@@ -85,6 +85,11 @@ fn is_quic_handshake(datagram: &[u8]) -> bool {
     }
 }
 
+/// Whether `datagram` is a QUIC long-header Initial packet.
+fn is_quic_initial(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|first| first & 0xF0 == 0xC0)
+}
+
 /// How one run ended, by side.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RunEnd {
@@ -102,6 +107,11 @@ struct CellRun {
     end: RunEnd,
     filtered: u64,
     expired: u64,
+    /// The largest datagram either side sent.
+    largest: usize,
+    /// The lengths of the client's first flight: the long-header Initials
+    /// it sent at the instant of its first.
+    first_flight: Vec<usize>,
 }
 
 /// Runs one setup in `cell` with `seed` at `port` of `net` (each run binds
@@ -140,17 +150,28 @@ async fn run_cell(
     let one_way = cell.rtt / 2;
     let loss = cell.punch_loss_pct;
     let extra = cell.extra;
+    let largest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_flight = Arc::new(std::sync::Mutex::new((None::<u64>, Vec::new())));
+    let (seen, flight, flight_clock) = (largest.clone(), first_flight.clone(), pair.time.clone());
     set_packet_delivery_callback(
         &network,
-        Some(Arc::new(move |_, _, _, datagram: &[u8]| {
+        Some(Arc::new(move |_, from, _, datagram: &[u8]| {
+            seen.fetch_max(datagram.len(), Ordering::SeqCst);
             let punch = datagram.len() == PUNCH_LEN && datagram.first() == Some(&PUNCH_FIRST_BYTE);
             if punch && loss > 0 && draw() % 100 < loss {
                 return PacketDeliveryDecision::Drop;
             }
-            if extra.handshake_loss_pct > 0
+            let lost = extra.handshake_loss_pct > 0
                 && is_quic_handshake(datagram)
-                && draw() % 100 < extra.handshake_loss_pct
-            {
+                && draw() % 100 < extra.handshake_loss_pct;
+            if from == client_addr && is_quic_initial(datagram) {
+                let now = flight_clock.now_nanos();
+                let mut flight = flight.lock().unwrap();
+                if *flight.0.get_or_insert(now) == now {
+                    flight.1.push(datagram.len());
+                }
+            }
+            if lost {
                 return PacketDeliveryDecision::Drop;
             }
             let jitter_nanos = u64::try_from(extra.jitter.as_nanos()).unwrap_or(u64::MAX);
@@ -242,10 +263,13 @@ async fn run_cell(
             server: server.err().map(|e| format!("{e}")),
         },
     };
+    let first_flight = std::mem::take(&mut first_flight.lock().unwrap().1);
     CellRun {
         end,
         filtered,
         expired,
+        largest: largest.load(Ordering::SeqCst),
+        first_flight,
     }
 }
 
@@ -305,6 +329,50 @@ fn native_setups_establish_behind_each_nat_class() {
     for cell in pr_rows() {
         let (ok, total, failures) = run_seeds(cell, 0..5);
         assert_eq!(ok, total, "{cell:?}: {failures:?}");
+    }
+}
+
+/// The smallest path MTU an IPv6 path may have (RFC 8200), and the IPv6 and
+/// UDP headers a datagram carries on it. An IPv4 path that carries the
+/// IPv6 minimum carries these datagrams too: its headers are smaller.
+const PATH_MTU: usize = 1280;
+const IPV6_UDP_HEADERS: usize = 40 + 8;
+
+// What the test below relies on, checked at build time: a full-size QUIC
+// datagram fits the minimum path MTU, and the receive buffers (sized from the
+// Ethernet MTU) hold it whole.
+const _: () = assert!(
+    crate::transport::quic::config::MAX_UDP_PAYLOAD as usize + IPV6_UDP_HEADERS <= PATH_MTU
+);
+const _: () = assert!(
+    crate::transport::quic::config::MAX_UDP_PAYLOAD as usize
+        <= crate::transport::packet_data::MAX_RECV_PACKET_SIZE
+);
+
+/// The hybrid ClientHello's two Initials fit the minimum path MTU through
+/// every NAT class: the client's first flight is two Initials of exactly
+/// the 1200-byte payload, no datagram either side sends is larger than the
+/// minimum MTU allows, and the setup establishes. The simulated network has
+/// no MTU of its own, so this is where an assumption that a larger datagram
+/// gets through (a payload raised past 1232 bytes, or a ClientHello sent in
+/// one oversized Initial) fails.
+#[test]
+fn the_client_hello_initials_fit_the_path_mtu_behind_each_nat_class() {
+    let payload = usize::from(crate::transport::quic::config::MAX_UDP_PAYLOAD);
+    for cell in pr_rows() {
+        for run in run_seeds_full(cell, 0..2) {
+            assert_eq!(run.end, RunEnd::Established, "{cell:?}");
+            assert_eq!(
+                run.first_flight,
+                [payload, payload],
+                "{cell:?}: the first flight"
+            );
+            assert!(
+                run.largest + IPV6_UDP_HEADERS <= PATH_MTU,
+                "{cell:?}: a {} B datagram does not fit a {PATH_MTU} B path",
+                run.largest
+            );
+        }
     }
 }
 
