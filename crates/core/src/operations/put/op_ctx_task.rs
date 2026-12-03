@@ -2981,6 +2981,20 @@ async fn run_relay_put<CB>(
 /// The guard only fires when all three locations are known; a node with
 /// no location (pre-join / unknown addr) or an unresolvable upstream
 /// cannot reason about "closer", so it falls back to forward-always.
+///
+/// # Under-connected relays never stop
+///
+/// "No connected peer is strictly closer" is only evidence about the network
+/// when the relay has enough neighbours for it to be. A relay with a handful
+/// of connections (or one still joining) almost never has a closer neighbour,
+/// so it stopped wherever it was: weather-harness PUTs (n=124, 2026-12-01..02)
+/// ending at peers with <= 8 connections were found by later GETs 86.7% of the
+/// time, against 98.2% at 25+. `PutHopCtx::resolve` therefore applies this
+/// predicate and then suppresses the stop for an under-connected relay
+/// (`ConnectionManager::is_underconnected_for_put_terminus`): it forwards to
+/// the router's pick, or, with no next hop, uses the bootstrap-gateway
+/// fallback. The skip list and HTL still bound the chain. This function stays
+/// the pure geometric rule.
 fn put_routing_should_terminate(
     upstream_loc: Option<Location>,
     own_loc: Option<Location>,
@@ -3306,6 +3320,8 @@ where
     let mut hop_source = super::path_log::HopSource::Router;
     let (next_peer, next_addr, hop_overridden) = match next_hop {
         Some(peer) => {
+            // An under-connected relay never takes this branch
+            // (`hop.terminate` is false; see `put_routing_should_terminate`).
             // Greedy-routing terminus guard (#4363): finalize here only when
             // the chain has provably descended to this node (the
             // closest-seen point) AND no connected peer is strictly closer to

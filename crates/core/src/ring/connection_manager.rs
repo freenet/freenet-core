@@ -8981,10 +8981,7 @@ mod tests {
         let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 6, 10, false, 0);
         assert!(cm.is_underconnected_for_put_terminus(), "no connections");
         let peer = |port: u16| {
-            PeerKeyLocation::new(
-                TransportKeypair::new().public().clone(),
-                make_addr(port),
-            )
+            PeerKeyLocation::new(TransportKeypair::new().public().clone(), make_addr(port))
         };
         cm.insert_raw_connection_for_test(Location::new(0.1), peer(9001));
         assert!(cm.is_underconnected_for_put_terminus(), "one connection");
