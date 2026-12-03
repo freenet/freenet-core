@@ -118,7 +118,7 @@ fn combine(ml_kem: &[u8], x25519: &[u8; 32]) -> SharedSecret {
 ///
 /// `pub(crate)`, like [`ClientKeyExchange`] and [`CLIENT_SHARE_LEN`], only
 /// for the known-answer harness in `hybrid_kx/aws-lc-interop/`, which compiles
-/// this file as its own module; nothing else in the crate calls it.
+/// this file as its own module; nothing outside this module calls it.
 ///
 /// Secret copies: `StaticSecret::from(*scalar)` and `Array::from(*message)`
 /// take their input by value, so each makes a copy that the compiler may leave

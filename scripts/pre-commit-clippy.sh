@@ -5,8 +5,12 @@
 
 set -e
 
-# Get list of changed Rust files from staged changes
-changed_files=$(git diff --cached --name-only --diff-filter=ACMR | grep '\.rs$' || true)
+# Get list of changed Rust files from staged changes. The aws-lc interop
+# harness (crates/core/src/transport/quic/hybrid_kx/aws-lc-interop) is
+# excluded: it is a standalone crate that builds aws-lc-sys, which deny.toml
+# bans from the workspace and which needs cmake and a C toolchain. It is run
+# by hand to regenerate the known-answer vectors (recipe in its src/main.rs).
+changed_files=$(git diff --cached --name-only --diff-filter=ACMR | grep '\.rs$' | grep -v '/aws-lc-interop/' || true)
 
 if [ -z "$changed_files" ]; then
     echo "No Rust files changed, skipping clippy"

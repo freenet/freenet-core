@@ -633,9 +633,11 @@ fn run_gate_cells(gate: &str, cells: Vec<Cell>) -> Vec<GateCell> {
 }
 
 /// A gate cell's recorded count: setups established, by which side starts
-/// late and by how much (ms). The gates these tables cover measure the same
-/// count for every class pair, since the NATs pass every datagram once a
-/// punch has opened them.
+/// late and by how much (ms). The gates these tables cover measured the same
+/// count for every class pair in [`class_pairs`] (all five measured, #6566),
+/// since the NATs pass every datagram once a punch has opened them; if a
+/// change makes one pair differ, [`assert_gate`] fails for that pair and the
+/// table must be keyed by class pair.
 type Recorded = (Late, u64, usize);
 
 /// Gate 15's counts of 100, measured at the head that set its 0.90 floor
@@ -674,9 +676,9 @@ fn cell_label(cell: &Cell) -> String {
 
 /// Every cell of `results` at `floor` or more, and one-sided setups at most
 /// `one_sided_pct` percent of the runs. With a `recorded` table, every cell
-/// must be in it, and a failure names each cell whose count moved, from what
-/// to what, so a drift reads as a change in one cell rather than a bare
-/// floor breach.
+/// must be in it and must establish exactly its recorded count: the gates are
+/// deterministic, so any change, up or down, fails and names each cell that
+/// moved, from what to what. A rise is fixed by recording the new count.
 fn assert_gate(
     gate: &str,
     results: &[GateCell],
@@ -699,9 +701,11 @@ fn assert_gate(
                 ));
             }
         }
-        for line in &moved {
-            println!("native-matrix gate {gate}: {line}");
-        }
+        assert!(
+            moved.is_empty(),
+            "gate {gate}: recorded counts moved (record the new counts if the \
+             change is intended): {moved:#?}"
+        );
     }
     let below: Vec<_> = results
         .iter()
@@ -710,7 +714,7 @@ fn assert_gate(
         .collect();
     assert!(
         below.is_empty(),
-        "gate {gate} cells below {floor}; recorded counts moved: {moved:#?}; cells: {below:#?}"
+        "gate {gate} cells below {floor}: {below:#?}"
     );
     let runs: usize = results.iter().map(|r| r.total).sum();
     let one_sided: usize = results.iter().map(|r| r.one_sided).sum();

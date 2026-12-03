@@ -2266,9 +2266,12 @@ fn a_quic_handshake_with_only_the_hybrid_group_completes() {
 }
 
 /// The size of each datagram `client` sent before `server` first replied,
-/// asserting each is one long-header QUIC v1 Initial packet (first byte
-/// 0b1100_xxxx: long header, fixed bit, type Initial), so a count of two
-/// is two Initials and not one Initial with a coalesced packet after it.
+/// asserting each starts with a long-header QUIC v1 Initial packet (first
+/// byte 0b1100_xxxx: long header, fixed bit, type Initial). The first byte
+/// cannot show whether another packet is coalesced after that Initial; a
+/// count of two means two Initials here only because, before the server's
+/// first reply, the client holds Initial keys and nothing else, so it has no
+/// other packet to coalesce.
 fn client_first_flight(log: &[Sent], client: SocketAddr, server: SocketAddr) -> Vec<usize> {
     let first_reply = log
         .iter()
