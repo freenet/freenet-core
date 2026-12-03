@@ -694,8 +694,8 @@ desired_location, so the joiner's targeting takes effect:
     Exception to "terminus near the target": a PRIVATE joiner makes THIS
     relay its terminus (accept if should_accept allows, else reject with
     JoinerOutOfScope); a PUBLIC joiner whose only closer neighbours are
-    private makes it the terminus too, then routes uphill over in-scope
-    neighbours as usual (topology reasons on reject).
+    private makes it the terminus too: accept if should_accept allows, else
+    route uphill over in-scope neighbours (topology reasons on reject).
     A relay without a public own address (LAN, loopback, every simulation)
     applies no scope rule.
 

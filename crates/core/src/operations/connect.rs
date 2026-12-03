@@ -691,9 +691,10 @@ pub(crate) enum RejectReason {
     /// has a public address (`ScopeFilter`, #6378): either the address was
     /// filled in by a relay across the internet (refused before any routing),
     /// or it came from this relay's packet source or a non-global upstream,
-    /// may not be forwarded and could not be accepted. A policy refusal, not a topology condition. A PUBLIC joiner
-    /// whose only hops were removed by the rule gets the ordinary topology
-    /// reason, so this one marks private joiners only.
+    /// may not be forwarded and could not be accepted. A policy refusal, not
+    /// a topology condition. A PUBLIC joiner whose only hops were removed by
+    /// the rule gets the ordinary topology reason, so this one marks private
+    /// joiners only.
     JoinerOutOfScope,
 }
 
