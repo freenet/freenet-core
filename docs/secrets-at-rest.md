@@ -123,7 +123,10 @@ read one at a time.
 | does not verify | unreadable entries, none fail | unverified |
 
 Unverified changes nothing (as before #6368). An I/O error on the check file
-never stops the node.
+never stops the node. Independently of all states, a write over a single secret
+blob that does not authenticate is always refused (#6323) and counted in
+`secret_overwrites_refused_unauthenticated`; once the KEK is confirmed right,
+`remove_secret` clears that one secret.
 
 On a mismatch the node still runs, but every change to Local-scope delegate
 secrets (write, remove, import, snapshot restore) is refused with a storage

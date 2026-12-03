@@ -3792,7 +3792,7 @@ static REFUSED_UNAUTHENTICATED_OVERWRITES: std::sync::atomic::AtomicU64 =
 
 /// Number of `store_secret` calls refused since process start because the
 /// existing blob did not authenticate (#6323).
-#[allow(dead_code)] // read by tests; available to diagnostics
+/// Reported in `resource_utilization`.
 pub fn refused_unauthenticated_overwrites() -> u64 {
     REFUSED_UNAUTHENTICATED_OVERWRITES.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -3817,7 +3817,9 @@ fn note_refused_unauthenticated_overwrite(
         cause = %cause,
         refused_total = total,
         "refused to overwrite an existing secret that does not authenticate; the data \
-         is left on disk and reads report it absent. remove_secret clears it"
+         is left on disk and reads report it absent. Check the node KEK first \
+         (`freenet secrets kek-status`): if the KEK is right, remove_secret clears the \
+         damaged secret"
     );
 }
 
