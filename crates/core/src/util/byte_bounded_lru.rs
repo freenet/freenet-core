@@ -805,6 +805,31 @@ mod tests {
         assert_eq!(small.cap().get(), 2);
     }
 
+    fn cfg_pred_implies_test(pred: &str) -> bool {
+        if pred == "test" {
+            return true;
+        }
+        if let Some(all_args) = pred.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (idx, b) in all_args.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => {
+                        if cfg_pred_implies_test(&all_args[start..idx]) {
+                            return true;
+                        }
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            return cfg_pred_implies_test(&all_args[start..]);
+        }
+        false
+    }
+
     /// Return `Some(true)` for an inner test-only cfg attribute (`#![cfg(test)]`
     /// or `#![cfg(all(..., test, ...))]`), `Some(false)` for the corresponding
     /// outer attribute, and `None` for any other attribute (including
@@ -819,33 +844,7 @@ mod tests {
             return None;
         };
         let cfg_arg = body.strip_prefix("cfg(")?.strip_suffix(')')?;
-        if cfg_arg == "test" {
-            return Some(is_inner);
-        }
-        if let Some(all_args) = cfg_arg
-            .strip_prefix("all(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            let mut depth = 0usize;
-            let mut start = 0usize;
-            for (idx, b) in all_args.bytes().enumerate() {
-                match b {
-                    b'(' => depth += 1,
-                    b')' => depth = depth.saturating_sub(1),
-                    b',' if depth == 0 => {
-                        if &all_args[start..idx] == "test" {
-                            return Some(is_inner);
-                        }
-                        start = idx + 1;
-                    }
-                    _ => {}
-                }
-            }
-            if &all_args[start..] == "test" {
-                return Some(is_inner);
-            }
-        }
-        None
+        cfg_pred_implies_test(cfg_arg).then_some(is_inner)
     }
 
     /// Find the matching `]` for an attribute starting at `open_bracket` (`[`).
@@ -915,10 +914,13 @@ mod tests {
         // Skip stacked outer attributes (e.g. `#[allow(...)]`, `#[derive(...)]`).
         loop {
             k = skip_ws(bytes, k);
-            if k + 1 < bytes.len() && bytes[k] == b'#' && bytes[k + 1] == b'[' {
-                if let Some(end) = find_attr_end(bytes, k + 1) {
-                    k = end + 1;
-                    continue;
+            if bytes.get(k) == Some(&b'#') {
+                let after_hash = skip_ws(bytes, k + 1);
+                if bytes.get(after_hash) == Some(&b'[') {
+                    if let Some(end) = find_attr_end(bytes, after_hash) {
+                        k = end + 1;
+                        continue;
+                    }
                 }
             }
             break;
@@ -935,13 +937,29 @@ mod tests {
                         k = skip_balanced(bytes, k, b'(', b')');
                     }
                 }
-                "default" | "async" | "unsafe" | "extern" => {
+                "default" | "async" | "unsafe" => {
                     k = next;
                 }
+                "extern" => {
+                    k = skip_ws(bytes, next);
+                    // Skip optional blanked ABI string literal (e.g. `extern "C" fn`).
+                    if bytes.get(k) == Some(&b'"') {
+                        k += 1;
+                        while k < bytes.len() && bytes[k] != b'"' {
+                            k += 1;
+                        }
+                        if k < bytes.len() {
+                            k += 1;
+                        }
+                    }
+                }
                 "const" => {
-                    // Distinguish `const fn` / `const unsafe fn` / `const extern fn`
-                    // from a `const ITEM: T = ...;` declaration.
+                    // Distinguish inline `const { ... }` block, `const fn` /
+                    // `const unsafe fn` / `const extern fn`, and `const ITEM: T = ...;`.
                     let after_const = skip_ws(bytes, next);
+                    if bytes.get(after_const) == Some(&b'{') {
+                        return CfgTestTargetKind::MemberOrStmt;
+                    }
                     let (kw2, _) = read_ident(bytes, after_const);
                     if matches!(kw2, "fn" | "unsafe" | "extern") {
                         k = next;
@@ -949,8 +967,18 @@ mod tests {
                         return CfgTestTargetKind::SemiOnly;
                     }
                 }
+                "union" => {
+                    // `union` is a weak keyword: only an item when followed by a type name
+                    // (`union Name { ... }`), otherwise a field/variable (`union: expr,`).
+                    let after_union = skip_ws(bytes, next);
+                    let (name, _) = read_ident(bytes, after_union);
+                    if !name.is_empty() {
+                        return CfgTestTargetKind::BlockOrSemi;
+                    }
+                    return CfgTestTargetKind::MemberOrStmt;
+                }
                 "use" | "static" | "type" | "let" => return CfgTestTargetKind::SemiOnly,
-                "fn" | "mod" | "struct" | "enum" | "union" | "trait" | "impl" => {
+                "fn" | "mod" | "struct" | "enum" | "trait" | "impl" => {
                     return CfgTestTargetKind::BlockOrSemi;
                 }
                 _ => return CfgTestTargetKind::MemberOrStmt,
@@ -968,10 +996,12 @@ mod tests {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'#' {
-                let open_bracket = if bytes.get(i + 1) == Some(&b'[') {
-                    Some(i + 1)
-                } else if bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[') {
-                    Some(i + 2)
+                let after_hash = skip_ws(bytes, i + 1);
+                let open_bracket = if bytes.get(after_hash) == Some(&b'[') {
+                    Some(after_hash)
+                } else if bytes.get(after_hash) == Some(&b'!') {
+                    let after_bang = skip_ws(bytes, after_hash + 1);
+                    (bytes.get(after_bang) == Some(&b'[')).then_some(after_bang)
                 } else {
                     None
                 };
@@ -1044,7 +1074,9 @@ mod tests {
                                                             j = next + 1;
                                                             break;
                                                         }
-                                                        Some(b'.') | Some(b'?') => continue,
+                                                        Some(b'.') | Some(b'?') | Some(b'=') => {
+                                                            continue;
+                                                        }
                                                         _ => {
                                                             let (kw, _) = read_ident(bytes, next);
                                                             if kw == "else" {
@@ -1083,58 +1115,126 @@ mod tests {
         out
     }
 
-    /// Scan `LruCache::[::<...>::]<method>` references in comment- and
-    /// literal-stripped source, ignoring larger identifiers such as
-    /// `ByteBoundedLruCache::...`.
-    fn find_lru_method_refs(prod_code: &str) -> Vec<&'static str> {
-        let squashed: String = prod_code.chars().filter(|c| !c.is_whitespace()).collect();
-        let bytes = squashed.as_bytes();
+    /// Skip a balanced `<...>` generic argument list starting at `open`,
+    /// ignoring `->` return arrows and `<`/`>` inside `{ ... }`, `(...)`, or `[...]`.
+    fn skip_angle_generics(bytes: &[u8], open: usize) -> Option<usize> {
+        let mut angle = 0usize;
+        let mut brace = 0usize;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut k = open;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'<' if brace == 0 && paren == 0 && bracket == 0 => angle += 1,
+                b'>' if brace == 0
+                    && paren == 0
+                    && bracket == 0
+                    && !(k > 0 && bytes[k - 1] == b'-') =>
+                {
+                    angle = angle.saturating_sub(1);
+                    if angle == 0 {
+                        return Some(k + 1);
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        None
+    }
+
+    /// Return true when `ident_start` is the final type segment inside a
+    /// qualified path `<[path::]LruCache[...]>::...` (as opposed to a turbofish
+    /// type argument like `Wrapper::<LruCache>::new()`).
+    fn is_qualified_lru_path_start(bytes: &[u8], ident_start: usize) -> bool {
         let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        // Split needles so this helper cannot match itself if refactored.
-        let prefix = concat!("Lru", "Cache::");
-        let mut hits = Vec::new();
-        for (pos, _) in squashed.match_indices(prefix) {
-            if pos > 0 && is_ident(bytes[pos - 1]) {
+        let mut j = ident_start;
+        loop {
+            while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            if j >= 2 && bytes[j - 2] == b':' && bytes[j - 1] == b':' {
+                j -= 2;
+                while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                    j -= 1;
+                }
+                while j > 0 && is_ident(bytes[j - 1]) {
+                    j -= 1;
+                }
                 continue;
             }
-            let mut k = pos + prefix.len();
-            // Skip optional struct-level turbofish: `LruCache::<K, V, S>::`.
-            if bytes.get(k) == Some(&b'<') {
-                let mut angle = 0usize;
-                while k < bytes.len() {
-                    match bytes[k] {
-                        b'<' => angle += 1,
-                        b'>' if k > 0 && bytes[k - 1] == b'-' => {}
-                        b'>' => {
-                            angle = angle.saturating_sub(1);
-                            if angle == 0 {
-                                k += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    k += 1;
+            break;
+        }
+        if j == 0 || bytes[j - 1] != b'<' {
+            return false;
+        }
+        let mut before_lt = j - 1;
+        while before_lt > 0 && bytes[before_lt - 1].is_ascii_whitespace() {
+            before_lt -= 1;
+        }
+        before_lt == 0 || bytes[before_lt - 1] != b':'
+    }
+
+    /// Scan `LruCache::[::<...>::]<method>` and `<[path::]LruCache[...]>::<method>`
+    /// references in comment- and literal-stripped source while preserving
+    /// identifier/keyword token boundaries (so `return LruCache::new(cap)` and
+    /// `LruCache::new as fn(...)` are matched, while `ByteBoundedLruCache::new`
+    /// and `Wrapper::<LruCache>::new` are ignored).
+    fn find_lru_method_refs(prod_code: &str) -> Vec<&'static str> {
+        let bytes = prod_code.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        // Split needles so this helper cannot match itself if refactored.
+        let type_name = concat!("Lru", "Cache");
+        let mut hits = Vec::new();
+        for (pos, _) in prod_code.match_indices(type_name) {
+            let after_name = pos + type_name.len();
+            if (pos > 0 && is_ident(bytes[pos - 1]))
+                || (after_name < bytes.len() && is_ident(bytes[after_name]))
+            {
+                continue;
+            }
+            let mut k = skip_ws(bytes, after_name);
+            if is_qualified_lru_path_start(bytes, pos) {
+                if bytes.get(k) == Some(&b'<') {
+                    let Some(next) = skip_angle_generics(bytes, k) else {
+                        continue;
+                    };
+                    k = skip_ws(bytes, next);
                 }
-                if squashed[k..].starts_with("::") {
-                    k += 2;
+                if bytes.get(k) == Some(&b'>') {
+                    k = skip_ws(bytes, k + 1);
                 } else {
                     continue;
                 }
             }
-            let rest = &squashed[k..];
-            let targets: [(&str, &'static str); 3] = [
-                (concat!("n", "ew"), "LruCache::new"),
-                (concat!("with_", "hasher"), "LruCache::with_hasher"),
-                (concat!("spa", "rse"), "LruCache::sparse"),
-            ];
-            for (method, label) in targets {
-                if let Some(after) = rest.strip_prefix(method) {
-                    if after.as_bytes().first().is_none_or(|b| !is_ident(*b)) {
-                        hits.push(label);
-                        break;
-                    }
+            if !prod_code[k..].starts_with("::") {
+                continue;
+            }
+            k = skip_ws(bytes, k + 2);
+            // Skip optional struct-level turbofish: `LruCache::<K, V, S>::`.
+            if bytes.get(k) == Some(&b'<') {
+                let Some(next) = skip_angle_generics(bytes, k) else {
+                    continue;
+                };
+                k = skip_ws(bytes, next);
+                if !prod_code[k..].starts_with("::") {
+                    continue;
                 }
+                k = skip_ws(bytes, k + 2);
+            }
+            let (method, _) = read_ident(bytes, k);
+            if method == concat!("n", "ew") {
+                hits.push("LruCache::new");
+            } else if method == concat!("with_", "hasher") {
+                hits.push("LruCache::with_hasher");
+            } else if method == concat!("spa", "rse") {
+                hits.push("LruCache::sparse");
             }
         }
         hits
@@ -1156,17 +1256,26 @@ mod tests {
         // Self-check the detector on synthetic bypasses so it cannot go vacuous.
         let sample = crate::contract::source_pin_util::strip_comments_and_literals(
             r#"
-            fn ok() { let _ = ByteBoundedLruCache::new(cap, 1, f); }
+            fn ok() {
+                let _ = ByteBoundedLruCache::new(cap, 1, f);
+                let _ = Wrapper::<LruCache>::new();
+            }
             #[cfg(test)]
             mod inner_tests {
                 fn allowed_in_tests() { let _ = LruCache::new(cap); }
             }
             #[cfg(all(test, feature = "simulation_tests"))]
             fn allowed_in_sim_tests() { let _ = LruCache::new(cap); }
+            #[cfg(all(all(test, unix), feature = "x"))]
+            fn allowed_nested_all() { let _ = LruCache::new(cap); }
             mod inner_attr_tests {
                 #![cfg(test)]
                 fn allowed_inner() { let _ = LruCache::new(cap); }
             }
+            #[cfg(any(test, feature = "testing"))]
+            fn compiled_in_testing_feature() { let _ = LruCache::new(cap); }
+            #[cfg(not(test))]
+            fn prod_only_fn() { let _ = LruCache::new(cap); }
             fn after_cfg_test_field() {
                 let _s = Wrapper {
                     #[cfg(test)]
@@ -1175,13 +1284,36 @@ mod tests {
                         c1: LruCache::sparse(cap),
                         c2: lru::LruCache::new(cap),
                     },
+                    #[cfg(test)]
+                    union: 1,
+                    c3: LruCache::new(cap),
+                    #[cfg(test)]
+                    trailing_no_comma: LruCache::new(cap)
                 };
+                match ev {
+                    #[cfg(test)]
+                    Event::Test { id } => { let _ = LruCache::new(cap); }
+                    Event::Prod => {}
+                }
+                #[cfg(test)]
+                const { let _ = LruCache::new(cap); }
+                let _ = LruCache::new(cap);
             }
-            fn turbofish_and_fn_items() {
+            fn keyword_and_qualified_paths() {
                 let _ = LruCache::with_hasher(cap, h);
                 let _ = LruCache::<u64, u64>::new(cap);
+                let _ = LruCache::<u64, [u8; { 2 > 1 }]>::new(cap);
                 let _ = LruCache::<u64, u64, H>::with_hasher(cap, h);
+                let _ = <LruCache<u64, u64>>::new(cap);
+                let _ = <lru::LruCache<u64, u64, H>>::with_hasher(cap, h);
                 let _ = caps.into_iter().map(LruCache::new);
+                let _ = LruCache::new as fn(NonZeroUsize) -> LruCache<u64, u64>;
+                if cond {
+                    return LruCache::new(cap);
+                }
+                loop {
+                    break LruCache::new(cap);
+                }
             }
             "#,
         );
@@ -1197,13 +1329,23 @@ mod tests {
         assert_eq!(
             find_eager_lru_constructors(&prod_sample),
             vec![
-                "LruCache::new",
-                "LruCache::with_hasher",
-                "LruCache::new",
-                "LruCache::with_hasher",
-                "LruCache::new",
+                "LruCache::new",         // cfg(any(test, feature = "testing"))
+                "LruCache::new",         // cfg(not(test))
+                "LruCache::new",         // lru::LruCache::new after cfg(test) field
+                "LruCache::new",         // after cfg(test) `union: 1,` field
+                "LruCache::new",         // after cfg(test) `const { ... }` block
+                "LruCache::with_hasher", // LruCache::with_hasher
+                "LruCache::new",         // LruCache::<u64, u64>::new
+                "LruCache::new",         // LruCache::<u64, [u8; { 2 > 1 }]>::new
+                "LruCache::with_hasher", // LruCache::<u64, u64, H>::with_hasher
+                "LruCache::new",         // <LruCache<u64, u64>>::new
+                "LruCache::with_hasher", // <lru::LruCache<u64, u64, H>>::with_hasher
+                "LruCache::new",         // .map(LruCache::new)
+                "LruCache::new",         // LruCache::new as fn(...)
+                "LruCache::new",         // return LruCache::new(cap)
+                "LruCache::new",         // break LruCache::new(cap)
             ],
-            "detector self-check failed to catch eager constructors after #[cfg(test)]"
+            "detector self-check failed to catch eager constructors"
         );
 
         fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
