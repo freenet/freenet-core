@@ -2151,6 +2151,7 @@ fn pipe_ends_are_counted_by_source_and_cause() {
         QuicFedSent,
         UdpFedSourceError,
         QuicFedStall,
+        NativePreOpenStall,
         UdpFedPathClosed,
     }
     for (network, case, source, dropped, end) in [
@@ -2176,6 +2177,13 @@ fn pipe_ends_are_counted_by_source_and_cause() {
             "transfer_failed",
         ),
         (
+            "quic-send-pipe-attr-native-pre-open-stall",
+            Case::NativePreOpenStall,
+            [0, 1, 0, 0],
+            [0, 1, 0],
+            "transfer_failed",
+        ),
+        (
             "quic-send-pipe-attr-path",
             Case::UdpFedPathClosed,
             [0, 0, 0, 1],
@@ -2188,22 +2196,25 @@ fn pipe_ends_are_counted_by_source_and_cause() {
             network,
             QuicPathLimits {
                 counters: Some(node),
+                udp_fallback: !matches!(case, Case::NativePreOpenStall),
                 ..QuicPathLimits::DEFAULT
             },
             QuicPathLimits::DEFAULT,
             move |mut rig| async move {
                 let total = 2 * FRAGMENT_PAYLOAD_SIZE as u64;
                 let handle = match case {
-                    Case::QuicFedSent | Case::QuicFedStall => {
+                    Case::QuicFedSent | Case::QuicFedStall | Case::NativePreOpenStall => {
                         StreamHandle::new_quic(StreamId::next(), total)
                     }
                     Case::UdpFedSourceError | Case::UdpFedPathClosed => {
                         StreamHandle::new(StreamId::next(), total)
                     }
                 };
-                handle
-                    .push_fragment(1, bytes_of(FRAGMENT_PAYLOAD_SIZE))
-                    .unwrap();
+                if !matches!(case, Case::NativePreOpenStall) {
+                    handle
+                        .push_fragment(1, bytes_of(FRAGMENT_PAYLOAD_SIZE))
+                        .unwrap();
+                }
                 if matches!(case, Case::QuicFedSent) {
                     handle
                         .push_fragment(2, bytes_of(FRAGMENT_PAYLOAD_SIZE))
@@ -2223,7 +2234,9 @@ fn pipe_ends_are_counted_by_source_and_cause() {
                 match case {
                     Case::QuicFedSent => {}
                     Case::UdpFedSourceError => handle.cancel(),
-                    Case::QuicFedStall => rig.path.settle(Duration::from_secs(7)).await,
+                    Case::QuicFedStall | Case::NativePreOpenStall => {
+                        rig.path.settle(Duration::from_secs(7)).await
+                    }
                     Case::UdpFedPathClosed => {
                         rig.route
                             .path()

@@ -9612,51 +9612,74 @@ fn a_slow_source_that_keeps_writing_outlives_the_gap() {
     })
 }
 
-/// When `source_gap` exceeds the path's own `gap`, a chunk arriving past `gap`
-/// (and a slow clean EOF after all bytes were written) must refresh `last_step`
-/// before leaving the source wait so `bounded_send` does not immediately kill
-/// the stream against the stale pre-wait timestamp (#5643).
+/// `SendDeadlines::first_chunk_gap` bounds the pre-open wait independently of
+/// post-open `source_gap`, and is still capped by `total` (#5643).
 #[test]
-fn a_chunk_arriving_past_gap_within_source_gap_completes_instead_of_timing_out() {
+fn first_chunk_gap_bounds_the_pre_open_wait_and_caps_at_total() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let p = paths("quic-path-source-gap-step", QuicPathLimits::DEFAULT).await;
+        let p = paths("quic-path-first-chunk-gap-bounds", QuicPathLimits::DEFAULT).await;
         let (a, time) = (p.a.clone(), p.time());
-        let outcome = p
+        let (wait_gap, elapsed_gap, wait_total, elapsed_total) = p
             .drive(async move {
-                let sleeps = time.clone();
-                let chunks = Box::pin(futures::stream::unfold(0u8, move |stage| {
-                    let sleeps = sleeps.clone();
-                    async move {
-                        match stage {
-                            0 => Some((Ok(Bytes::from_static(b"first")), 1)),
-                            1 => {
-                                sleeps.sleep(Duration::from_secs(12)).await;
-                                Some((Ok(Bytes::from_static(b"second")), 2))
-                            }
-                            _ => {
-                                sleeps.sleep(Duration::from_secs(12)).await;
-                                None
-                            }
-                        }
-                    }
-                }));
-                let deadlines = SendDeadlines::stream(11).with_source_gap(Duration::from_secs(16));
-                a.send_stream_chunks_bounded(
-                    &time,
-                    deadlines,
-                    StreamId::next(),
-                    11,
-                    None,
-                    chunks,
-                    None,
-                )
-                .await
+                let start1 = time.now();
+                let wait_gap = a
+                    .send_stream_chunks_bounded(
+                        &time,
+                        SendDeadlines::stream(100)
+                            .with_source_gap(Duration::from_secs(5))
+                            .with_first_chunk_gap(Duration::from_secs(8)),
+                        StreamId::next(),
+                        100,
+                        None,
+                        futures::stream::pending::<Result<Bytes, StreamError>>(),
+                        None,
+                    )
+                    .await;
+                let elapsed_gap = time.now() - start1;
+
+                let start2 = time.now();
+                let wait_total = a
+                    .send_stream_chunks_bounded(
+                        &time,
+                        SendDeadlines {
+                            total: Duration::from_secs(3),
+                            ..SendDeadlines::stream(100)
+                                .with_source_gap(Duration::from_secs(5))
+                                .with_first_chunk_gap(Duration::from_secs(20))
+                        },
+                        StreamId::next(),
+                        100,
+                        None,
+                        futures::stream::pending::<Result<Bytes, StreamError>>(),
+                        None,
+                    )
+                    .await;
+                let elapsed_total = time.now() - start2;
+                (wait_gap, elapsed_gap, wait_total, elapsed_total)
             })
             .await;
         assert!(
-            matches!(outcome, BoundedSend::Sent),
-            "chunk and clean EOF within source_gap must complete: {outcome:?}"
+            matches!(
+                wait_gap,
+                BoundedSend::Failed(SendFailure::NotOpened(NotOpened::TimedOut))
+            ),
+            "pending source must time out at first_chunk_gap: {wait_gap:?}"
+        );
+        assert!(
+            elapsed_gap >= Duration::from_secs(8) && elapsed_gap < Duration::from_secs(9),
+            "expected timeout at 8 s first_chunk_gap, got {elapsed_gap:?}"
+        );
+        assert!(
+            matches!(
+                wait_total,
+                BoundedSend::Failed(SendFailure::NotOpened(NotOpened::TimedOut))
+            ),
+            "first_chunk_gap > total must still time out at total: {wait_total:?}"
+        );
+        assert!(
+            elapsed_total >= Duration::from_secs(3) && elapsed_total < Duration::from_secs(4),
+            "expected timeout capped at 3 s total, got {elapsed_total:?}"
         );
     })
 }

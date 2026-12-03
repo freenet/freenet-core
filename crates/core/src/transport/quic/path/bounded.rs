@@ -420,11 +420,10 @@ impl SendProgress {
     /// longer and more data would go to UDP. A live lossy path does not need
     /// it: its long waits are quinn's, after the pacer's take, and the write
     /// they end in is a step, so the next take is offered a fresh gap.
-    /// A non-empty chunk arriving from the source (or clean EOF after all
-    /// bytes were delivered) marks a step before leaving the source wait
-    /// (`send_stream_chunks_with`), so the pacer is offered a fresh gap for
-    /// writing that chunk instead of inheriting the time spent waiting on the
-    /// upstream source (#5643).
+    /// A non-empty chunk arriving from the source marks a step before leaving
+    /// the source wait (`send_stream_chunks_with`), so the pacer is offered a
+    /// fresh gap for writing that chunk instead of inheriting the time spent
+    /// waiting on the upstream source (#5643).
     pub(super) fn time_left(&self) -> Duration {
         match &self.0.deadlines {
             Some((deadlines, started)) => Duration::from_nanos(
@@ -450,7 +449,8 @@ impl SendProgress {
         self.0.stage.store(STAGE_OPENED, Ordering::Release);
     }
 
-    /// One more part of the message was written.
+    /// One more part of the message was written, or a non-empty source chunk
+    /// arrived in `send_stream_chunks_with` (#5643).
     pub(super) fn step(&self) {
         self.0.last_step.store((self.0.now)(), Ordering::Release);
     }

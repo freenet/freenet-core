@@ -563,7 +563,7 @@ The upgrade driver builds a `QuicPath` and sends control frames on it. Data goes
 
 **Send deadlines and gap**
 - The gap is judged on CONNECTION progress (`bounded::ConnectionWatch`): out only after its own gap AND no new ack for `STALL_PROGRESS_WINDOW`; never past total. Cap holds count only within `route::hold_credit` of the last ack.
-- A stalled source is bounded by `SendDeadlines::source_gap`; control sends have no gap. A pipe whose sink is UDP keeps 5 s (its receiver gives up then); a QUIC pipe takes min(source gap, `receiver_gap`).
+- A stalled source is bounded by `SendDeadlines::first_chunk_gap` before opening (defaulting to `source_gap` / `gap`) and `SendDeadlines::source_gap` once open; control sends have no gap. A pipe whose sink is UDP keeps 5 s (its receiver gives up then); a QUIC pipe waits up to the source's full `fragment_gap_limit` for chunk #1 before opening and clamps post-open inter-chunk waits to `min(source gap, receiver_gap)` (#5643). A non-empty chunk arriving from the source calls `source_wait.step()` before `waiting_on_source(false)` so the subsequent paced write gets a fresh gap.
 - A streamed send yields before each piece but the first while another holds a permit (`Outgoing::take_turns`); NEVER yield after the last piece, or the end takes a datagram of its own.
 
 **Shadow mode** (`QuicPathLimits::SHADOW`, `accept_data = false`; DEFAULT accepts)
