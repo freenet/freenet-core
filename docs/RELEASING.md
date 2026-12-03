@@ -222,43 +222,6 @@ baked-in key set decodes) is also never a strike: it is a fault in that build.
 Rolling back to a release older than #6564 means classical (Ed25519-only)
 checks again, which is why `.sig` stays published and correct.
 
-#### Recovery signing
-
-Use only when the online release key material (the Ed25519 release key, the PQ
-seed, or both) is lost or must be retired. Nodes since #6564 accept a release
-verified by the recovery key set. Every step below works with the lost
-secrets still unset.
-
-1. Cut with the recovery input:
-   `gh workflow run release.yml -f version=X.Y.Z -f ship_sha=<sha> -f recovery_signature=true`.
-   `validate` then only warns about a missing `FREENET_RELEASE_SIGNING_KEY` or
-   `FREENET_RELEASE_PQ_SIGNING_SEED` (the baked-in key sets must still be the
-   real ones), and the tag is annotated with `Freenet-Release-Signing: recovery`.
-   For a tag that already exists, dispatch
-   `gh workflow run cross-compile.yml --ref vX.Y.Z -f recovery_signature=true`
-   instead.
-2. `cross-compile.yml` sees the trailer (or the input), skips the online hybrid
-   signing, signs `.sig` only if `FREENET_RELEASE_SIGNING_KEY` is present (a
-   warning otherwise), uploads the assets and `SHA256SUMS.txt` to the draft,
-   and then FAILS on purpose with instructions. The dev-room failure notice is
-   not sent for this stop.
-3. On the offline machine, download that `SHA256SUMS.txt` from the draft and
-   sign it with the committed recovery key set:
-   `freenet-release-sign sign --seed-file <recovery seed> --derive-ed25519 --manifest SHA256SUMS.txt --keyset recovery-keyset.bin --out SHA256SUMS.txt.sigset`.
-4. `gh release upload vX.Y.Z SHA256SUMS.txt.sigset`, then "Re-run failed jobs"
-   on the same run. The re-run uploads nothing (the draft's assets are what the
-   signature covers), takes the verifier and the Gate A binary from the
-   draft's own x86_64 tarball after checking it against the draft manifest,
-   verifies with `--expect recovery` (this release, the previous release and
-   the oldest hybrid release), and publishes.
-
-**What losing the Ed25519 release key means.** Without it there is no
-`SHA256SUMS.txt.sig`, and everything that verifies only `.sig` cannot install
-the release: nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
-`scripts/gateway-auto-update.sh` and the Docker image builds. Those need a new
-Ed25519 key (all the copies in the table above) and, for old nodes, a manual
-reinstall. Nodes since #6564 keep auto-updating through the recovery key set.
-
 #### Rotation after a loss
 
 The release key set baked into a binary cannot change for nodes already running
