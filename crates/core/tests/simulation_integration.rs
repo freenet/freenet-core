@@ -28329,6 +28329,9 @@ fn run_put_stop_sim_with(
         .collect();
     host_distances.sort_by(f64::total_cmp);
     if !sparse {
+        // The counter is per thread, so this relies on `create_runtime` being a
+        // current-thread runtime (the whole sim runs on this thread); under a
+        // multi-thread runtime the `== 0` checks would become vacuous.
         // Sim regular nodes have min_connections 25 (the harness does not pass
         // the network's min to them) but max 6, so their floor is
         // `ceil(min(25, 6) / 3)` = 2 and converged nodes are not
@@ -28395,9 +28398,14 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
 /// still joining for the whole run and the rule treats it as under-connected
 /// (the readiness half of `put_is_underconnected`; the floor half is covered by
 /// unit tests, and cannot fire here because max 4 gives a floor of 2, which
-/// these nodes reach). A hop the chain descended to usually has no connected
+/// these nodes reach). A readiness threshold of 5 also keeps those nodes not
+/// self-ready, so their neighbours exclude them from `k_closest` and
+/// `routing_candidates` for the 60 s not-ready window: the sparse run differs
+/// from the control in routing eligibility as well as in connection count.
+/// That matches the field case (still-joining peers). A hop the chain descended to usually has no connected
 /// peer strictly closer to the key and, before the fix, claimed terminus there.
-/// Pre-fix results (rule suppression removed), nearest node 0.0208 in both:
+/// Pre-fix results (rule suppression removed), measured on this readiness
+/// topology, nearest node 0.0208 in both:
 ///
 /// - seed 0x6D570002, no forced pick: hosts 0.0625, 0.1042, 0.1458, 0.1875 and
 ///   two near the originator (0.4791, 0.4792); the nearest host is 0.0625.
@@ -28462,6 +28470,8 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
         "control: hosts {:?}, nearest node {:.4}, under-connected forwards {control_fired}",
         control.host_distances, control.nearest_node_distance
     );
+    // Per-thread counter: relies on `create_runtime` being current_thread,
+    // otherwise this `== 0` would be vacuous.
     assert_eq!(
         control_fired, 0,
         "control: no relay is under-connected, so the rule must not fire"

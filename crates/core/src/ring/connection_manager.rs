@@ -828,6 +828,9 @@ pub(crate) struct VersionGateRefusalStats {
 /// reach": a node configured with a `max_connections` below its
 /// `min_connections` cannot reach the latter, so the smaller of the two is the
 /// target. Production is unchanged (min 25 is below max 64 or 200, floor 9).
+/// An operator who sets max below min therefore lowers the floor
+/// proportionally. The field data is in absolute counts (the split is at 8
+/// connections), so that scaling is an assumption.
 pub(crate) fn put_terminus_floor(min_connections: usize, max_connections: usize) -> usize {
     min_connections
         .min(max_connections)
