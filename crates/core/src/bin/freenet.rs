@@ -4801,6 +4801,9 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn jemalloc_reads_exported_malloc_conf() {
+        // SAFETY: `mallctl` matches the unprefixed C ABI exported by jemalloc
+        // (`tikv-jemallocator/unprefixed_malloc_on_supported_platforms`) on
+        // `linux-gnu`.
         unsafe extern "C" {
             fn mallctl(
                 name: *const std::ffi::c_char,
@@ -4811,7 +4814,7 @@ mod tests {
             ) -> std::ffi::c_int;
         }
 
-        // SAFETY precondition for callers: `T` must match the exact C ABI type
+        // SAFETY: callers must ensure `T` matches the exact C ABI type
         // documented for `name` in jemalloc's `src/ctl.c`.
         unsafe fn read_mallctl<T: Default>(name: &std::ffi::CStr) -> T {
             let mut value = T::default();
@@ -4913,6 +4916,8 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     #[test]
     fn mimalloc_is_linked_and_handles_multithreaded_allocations() {
+        // SAFETY: `mi_version` and `mi_is_in_heap_region` match the C ABI
+        // exported by `libmimalloc-sys` / mimalloc v3 `include/mimalloc.h`.
         unsafe extern "C" {
             fn mi_version() -> std::ffi::c_int;
             fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
